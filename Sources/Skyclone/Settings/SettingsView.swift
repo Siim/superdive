@@ -4,7 +4,7 @@ import SwiftUI
 /// Settings, saved as you change them (UserDefaults, Codable).
 struct SettingsView: View {
     @Bindable var settings: SettingsStore
-    let shortcutAvailable: (Shortcut, HotKeyCenter.Slot) -> Bool
+    let shortcutProblem: (Shortcut, HotKeyCenter.Slot) -> String?
     let recordingShortcut: (Bool) -> Void
     @State private var advanced = false
 
@@ -117,11 +117,11 @@ struct SettingsView: View {
         Section("Shortcuts") {
             LabeledContent("Talk") {
                 ShortcutRecorder(title: "Talk", shortcut: $settings.app.talkShortcut,
-                                 isAvailable: { shortcutAvailable($0, .talk) }, onRecording: recordingShortcut)
+                                 problem: { shortcutProblem($0, .talk) }, onRecording: recordingShortcut)
             }
             LabeledContent("Type") {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
-                                 isAvailable: { shortcutAvailable($0, .type) }, onRecording: recordingShortcut)
+                                 problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
             }
             Text("Talk starts or stops listening, and stops a running task. Type opens the text field.")
                 .font(.caption)

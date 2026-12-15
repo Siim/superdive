@@ -5,7 +5,7 @@ import SwiftUI
 struct OverlayView: View {
     let model: OverlayModel
     let screen: CGRect
-    /// The display that holds the annotation's centre draws its label; others draw only the ring part.
+    /// All displays, so an annotation is drawn only on the one that holds it (its ring is clamped into that display).
     let screens: [CGRect]
 
     var body: some View {
@@ -15,11 +15,10 @@ struct OverlayView: View {
                 TargetOutline(rect: ScreenGeometry.local(target.rect, inScreen: screen), shown: target.shown)
                     .id(target.id)
             }
-            if let annotation = model.annotation {
+            if let annotation = model.annotation, holds(annotation.rect) {
                 PointAnnotation(
                     target: ScreenGeometry.local(annotation.rect, inScreen: screen),
                     label: annotation.label,
-                    showsLabel: ScreenGeometry.screen(holding: annotation.rect, in: screens).map { screens[$0] == screen } ?? true,
                     display: CGRect(origin: .zero, size: screen.size),
                     shown: annotation.shown
                 )
@@ -29,6 +28,11 @@ struct OverlayView: View {
         .frame(width: screen.width, height: screen.height, alignment: .topLeading)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func holds(_ rect: CGRect) -> Bool {
+        guard let index = ScreenGeometry.screen(holding: rect, in: screens) else { return screen == screens.first }
+        return screens[index] == screen
     }
 }
 
@@ -72,7 +76,6 @@ struct TargetOutline: View {
 struct PointAnnotation: View {
     let target: CGRect
     let label: String
-    let showsLabel: Bool
     let display: CGRect
     let shown: Bool
     @Environment(\.colorSchemeContrast) private var contrast
@@ -103,7 +106,7 @@ struct PointAnnotation: View {
                 .stroke(HUDColor.warn, lineWidth: strong ? 3.5 : 2.5)
                 .frame(width: ring.width, height: ring.height)
                 .offset(x: ring.minX, y: ring.minY)
-            if showsLabel {
+            Group {
                 Text(label)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white)
@@ -114,7 +117,7 @@ struct PointAnnotation: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: strong ? 1 : 0.92)))
+                        .fill(Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: strong ? 1 : 0.96)))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(HUDColor.warn.opacity(strong ? 1 : 0.6), lineWidth: 1))
                     .fixedSize()

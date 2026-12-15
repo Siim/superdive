@@ -96,22 +96,32 @@ struct ReviewSummary: Equatable, Sendable {
         static let mailApps = ["mail", "outlook", "spark", "mimestream", "superhuman", "gmail"]
 
         static func classify(step: Step, app: String?) -> Verb {
-            let haystack = [step.target, step.text, step.summary].compactMap { $0 }.joined(separator: " ").lowercased()
+            // Only the control's description and the keys say what the action does. Typed text doesn't
+            // ("send me the report" in a message body is not a Send button).
+            let words = [step.target, step.keys].compactMap { $0 }.joined(separator: " ").lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            let phrase = " " + words.joined(separator: " ") + " "
+            // Whole words and phrases only, so "unsubscribe" is not "subscribe" and "postcode" is not "post".
+            func has(_ candidates: String...) -> Bool { candidates.contains { phrase.contains(" \($0) ") } }
             let appName = (app ?? "").lowercased()
-            func has(_ words: String...) -> Bool { words.contains { haystack.contains($0) } }
             let noun: String? = mailApps.contains(where: appName.contains) ? "email"
                 : messagingApps.contains(where: appName.contains) ? "message" : nil
 
             if step.kind == .key, let keys = step.keys?.lowercased(), keys.hasSuffix("return") || keys.hasSuffix("enter") {
-                return Verb(approve: "Send \(noun ?? "message")", progressive: "Sending", takesRecipient: true, isGeneric: false)
+                // Return sends in mail and chat apps; elsewhere say what it is.
+                guard let noun else {
+                    return Verb(approve: "Press \(step.keys ?? "Return")", progressive: "Going ahead", takesRecipient: false,
+                                isGeneric: true)
+                }
+                return Verb(approve: "Send \(noun)", progressive: "Sending", takesRecipient: true, isGeneric: false)
             }
-            if has("send", "reply") {
+            if has("send") {
                 return Verb(approve: noun.map { "Send \($0)" } ?? "Send", progressive: "Sending", takesRecipient: true, isGeneric: false)
             }
             if has("delete", "trash", "remove", "erase") {
                 return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
             }
-            if has("buy", "pay", "purchase", "place order", "checkout", "check out", "subscribe") {
+            if has("buy", "pay", "purchase", "place order", "checkout", "check out", "subscribe", "order now") {
                 return Verb(approve: "Pay", progressive: "Paying", takesRecipient: false, isGeneric: false)
             }
             if has("post", "publish", "tweet", "share") {

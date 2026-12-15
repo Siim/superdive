@@ -125,10 +125,11 @@ final class AppModel {
         center.register(.type, shortcut: settings.app.typeShortcut) { [weak self] in self?.type() }
     }
 
-    func shortcutAvailable(_ shortcut: Shortcut, for slot: HotKeyCenter.Slot) -> Bool {
+    /// Why `shortcut` can't be used for `slot`, or nil when it can.
+    func shortcutProblem(_ shortcut: Shortcut, for slot: HotKeyCenter.Slot) -> String? {
         let other = slot == .talk ? settings.app.typeShortcut : settings.app.talkShortcut
-        guard shortcut != other else { return false }
-        return HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot)
+        if shortcut == other { return "\(shortcut.display) is already the \(slot == .talk ? "Type" : "Talk") shortcut." }
+        return HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot) ? nil : "\(shortcut.display) is taken by another app."
     }
 
     func recordingShortcut(_ recording: Bool) {
@@ -150,17 +151,28 @@ final class AppModel {
             let view = SetupView(permissions: permissions, keys: keys) { [weak self] in self?.tryFirstTask() }
             setupWindow = makeWindow(title: "Set up Superdive", content: view, size: CGSize(width: 480, height: 700),
                                      autosave: "SuperdiveSetup")
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: setupWindow,
+                                                   queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.permissions.stopPolling() }
+            }
         }
+        permissions.refresh()
+        permissions.startPolling()
         present(setupWindow)
     }
 
     func showSettings() {
         if settingsWindow == nil {
             let view = SettingsView(settings: settings,
-                                    shortcutAvailable: { [weak self] in self?.shortcutAvailable($0, for: $1) ?? false },
+                                    shortcutProblem: { [weak self] in self?.shortcutProblem($0, for: $1) },
                                     recordingShortcut: { [weak self] in self?.recordingShortcut($0) })
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
+            // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: settingsWindow,
+                                                   queue: .main) { _ in
+                NotificationCenter.default.post(name: .superdiveEndShortcutRecording, object: nil)
+            }
         }
         present(settingsWindow)
     }

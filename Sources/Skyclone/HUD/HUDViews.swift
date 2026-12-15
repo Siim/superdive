@@ -147,13 +147,29 @@ struct StripLine: View {
                     }
                 }
             case .listening:
-                let empty = model.session.partialTranscript.isEmpty
-                Text(model.stripText)
-                    .foregroundStyle(empty ? HUDColor.muted : HUDColor.foreground)
-                    .lineLimit(1)
-                    .truncationMode(.head)
+                // "Listening…" plus the live transcript, its end kept in view.
+                let transcript = model.session.partialTranscript
+                HStack(spacing: 6) {
+                    Text(model.isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening)
+                        .foregroundStyle(HUDColor.muted)
+                        .fixedSize()
+                    if !transcript.isEmpty {
+                        Text(transcript)
+                            .foregroundStyle(HUDColor.foreground)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
             case .needsYou:
                 Text("Needs you").font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.warn)
+            case .paused:
+                // U3: "Paused · You're in control"
+                HStack(spacing: 5) {
+                    Text(HUDCopy.pill(.paused)).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
+                        .fixedSize()
+                    Text("·").foregroundStyle(HUDColor.faint)
+                    Text(model.stripText).foregroundStyle(HUDColor.secondary).lineLimit(1)
+                }
             case .failed where model.card == .failure:
                 Text("Couldn't finish").font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
             case .done where model.reply != nil:
@@ -317,7 +333,7 @@ struct PlanRow: View {
 
     private var textColor: Color {
         switch status {
-        case .done: Color.white.opacity(0.5)
+        case .done: HUDColor.doneRow
         case .current: HUDColor.foreground
         case .upcoming: HUDColor.muted
         }

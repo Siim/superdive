@@ -50,6 +50,7 @@ final class HUDController {
     @ObservationIgnored private var visible = false
     @ObservationIgnored private var hideGeneration = 0
     @ObservationIgnored private var previousApp: NSRunningApplication?
+    @ObservationIgnored private var activationObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var escapeMonitors: [Any] = []
 
     init(model: HUDModel, capturable: Bool) {
@@ -229,6 +230,18 @@ final class HUDController {
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousApp = front
         }
+        // If the user switches apps while the field is open, the app to restore is the last one they were in.
+        if activationObserver == nil {
+            activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                MainActor.assumeIsolated {
+                    guard let self, let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+                    self.previousApp = app
+                }
+            }
+        }
         panel.allowsKey = true
         if !visible { show() }
         panel.makeKeyAndOrderFront(nil)
@@ -237,8 +250,18 @@ final class HUDController {
     /// Gives the keyboard back. With `restore`, the app the user was in comes back to the front
     /// (with its focused field) before anything is submitted.
     private func endTyping(restore: Bool) async {
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
         panel.allowsKey = false
         panel.makeFirstResponder(nil)
+        // Clearing allowsKey doesn't take key status away. Re-ordering the panel, which can no longer become
+        // key, hands the keyboard back to the active app's key window.
+        if panel.isKeyWindow {
+            panel.orderOut(nil)
+            if visible { panel.orderFrontRegardless() }
+        }
         guard let app = previousApp else { return }
         previousApp = nil
         guard restore, !app.isTerminated else { return }

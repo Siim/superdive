@@ -42,6 +42,10 @@ final class DemoSessionController: SessionController {
     @ObservationIgnored private var meter: Task<Void, Never>?
     @ObservationIgnored private var answer: Bool?
     @ObservationIgnored private var resumed = false
+    /// Set by pause() (a correction): the script freezes in `wait` until resume().
+    @ObservationIgnored private var heldByUser = false
+    /// The transcript Scribe would have committed; partial text is never submitted.
+    @ObservationIgnored private var committed = ""
     @ObservationIgnored private var state: PilotState = .idle
 
     init(hold: Scene?, approvalMode: @escaping @MainActor () -> ApprovalMode,
@@ -72,7 +76,8 @@ final class DemoSessionController: SessionController {
         script?.cancel()
         script = Task { [weak self] in
             guard let self else { return }
-            if self.state == .paused || self.state == .acting {
+            if self.heldByUser || self.state == .paused || self.state == .acting {
+                self.heldByUser = false
                 await self.correction(request)
             } else {
                 await self.pointAtAppleMenu(request: request)
@@ -90,29 +95,44 @@ final class DemoSessionController: SessionController {
         partialTranscript = ""
         script = Task { [weak self] in
             guard let self else { return }
-            for partial in ["open", "open safari", "open safari and search", "open safari and search for weather"] {
+            let partials = ["show", "show me", "show me the", "show me the apple menu"]
+            for partial in partials {
                 try? await Task.sleep(for: .milliseconds(450))
                 if Task.isCancelled { return }
                 self.partialTranscript = partial
             }
+            // End of speech: the last phrase is committed and submitted, as Scribe's VAD commit would.
+            try? await Task.sleep(for: .milliseconds(500))
+            if Task.isCancelled { return }
+            self.committed = partials.last ?? ""
+            self.stopListening()
         }
     }
 
     func stopListening() {
-        let committed = partialTranscript
+        let text = committed
+        committed = ""
         setMic(false)
         partialTranscript = ""
+        if heldByUser {
+            // A spoken correction during a paused task.
+            if !text.isEmpty { submit(text) }
+            return
+        }
         script?.cancel()
-        if !committed.isEmpty { submit(committed) }
+        if !text.isEmpty { submit(text) }
     }
 
     func pause() {
-        guard state == .acting || state == .waiting || state == .planning else { return }
+        guard state == .acting || state == .waiting || state == .planning || state == .routing else { return }
+        heldByUser = true
         emit(.state(.paused))
     }
 
     func stop() {
         script?.cancel()
+        heldByUser = false
+        committed = ""
         setMic(false)
         partialTranscript = ""
         screenObserved = false
@@ -128,7 +148,13 @@ final class DemoSessionController: SessionController {
         }
     }
 
-    func resume() { resumed = true }
+    func resume() {
+        resumed = true
+        if heldByUser {
+            heldByUser = false
+            emit(.state(.acting))
+        }
+    }
 
     func answerConfirm(_ approved: Bool) { answer = approved }
 
@@ -402,6 +428,7 @@ final class DemoSessionController: SessionController {
 
     private func wait(_ seconds: Double) async throws {
         try await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+        while heldByUser { try await Task.sleep(for: .milliseconds(100)) }
     }
 
     /// Holds forever at the scene named by --demo-scene.

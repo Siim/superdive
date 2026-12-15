@@ -144,16 +144,13 @@ final class HUDModel {
         }
     }
 
+    /// Two widths only, so the HUD rarely changes width: the 340 pt pill to talk or type a request, and
+    /// 400 pt for everything about a task (its strip, plan, review card and answer). It grows upward.
     var width: CGFloat {
-        switch card {
-        case .review: HUDMetrics.reviewWidth
-        case .answer: HUDMetrics.answerWidth
-        case .plan, .failure: HUDMetrics.cardWidth
-        case nil:
-            switch phase {
-            case .acting, .waiting, .teach, .paused, .failed: HUDMetrics.taskStripWidth
-            default: HUDMetrics.stripWidth
-            }
+        switch phase {
+        case .composing, .hidden: HUDMetrics.stripWidth
+        case .listening where !isTaskActive: HUDMetrics.stripWidth
+        default: HUDMetrics.taskWidth
         }
     }
 
@@ -240,7 +237,17 @@ final class HUDModel {
         // Anything but idle after idle (or after a finished task) is a new task, even one that fails at once.
         let terminal: Set<PilotState> = [.done, .failed, .stopped]
         if !wasActive, state != .idle, !(terminal.contains(previous) && terminal.contains(state)) {
+            // A finished task's HUD still up: switch to the new task at once, so its Done or Failed (with no
+            // Stop) never lingers. From a hidden HUD the usual 250 ms debounce applies.
+            let wasShowing = !dismissed && shownState != nil
             resetTask()
+            flushTask?.cancel()
+            if wasShowing {
+                shownState = debouncer.force(state)
+                return
+            }
+            debouncer.reset()
+            shownState = nil
         }
         if terminal.contains(state), isComposing { cancelComposing() }
         if state == .paused { cancelCountdown(decline: previous == .confirming) }
@@ -324,11 +331,8 @@ final class HUDModel {
 
     // MARK: Buttons
 
+    /// Stop: ends the task, or drops what is being dictated. Never submits anything.
     func stop() {
-        if session.micLive, !isTaskActive {
-            session.stopListening()
-            return
-        }
         clearReview()
         session.stop()
     }
@@ -336,6 +340,7 @@ final class HUDModel {
     func resume() { session.resume() }
 
     func dismiss() {
+        flushTask?.cancel()
         dismissed = true
         hideTask?.cancel()
         debouncer.reset()
@@ -367,15 +372,22 @@ final class HUDModel {
 
     /// The mic button during a task: pause, then listen for the correction.
     func correctByVoice() {
-        if [.acting, .waiting, .planning].contains(pilotState) { session.pause() }
+        if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
         session.startListening()
     }
 
     /// Opens the text field: a new request when idle, "What should change?" during a task.
     func beginComposing() {
-        if session.micLive { session.stopListening() }
-        if [.acting, .waiting, .planning].contains(pilotState) { session.pause() }
-        if !isTaskActive { dismissed = true }
+        // The review card has no text field: answer it first. Opening the keyboard here would take focus
+        // from the user's app with nothing to type into.
+        guard phase != .needsYou else {
+            Announcer.announce("Answer the review first: \(review?.approve ?? "approve") or Cancel.")
+            return
+        }
+        // Typing turns the mic off. With no task this drops the dictation; during a task it commits the correction.
+        if session.micLive { isTaskActive ? session.stopListening() : session.stop() }
+        if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
+        if !isTaskActive, !dismissed { dismiss() }
         isComposing = true
         planExpanded = planExpanded && isTaskActive
         beginTyping()

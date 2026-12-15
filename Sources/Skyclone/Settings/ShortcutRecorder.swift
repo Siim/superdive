@@ -1,16 +1,23 @@
 import AppKit
 import SwiftUI
 
-/// Click, then press the new shortcut. Escape cancels. Global shortcuts are paused while recording.
+extension Notification.Name {
+    /// Ends any shortcut recording: another recorder started, or the Settings window closed.
+    static let superdiveEndShortcutRecording = Notification.Name("superdive.endShortcutRecording")
+}
+
+/// Click, then press the new shortcut. Escape cancels. Global shortcuts are paused while recording, and only
+/// one recorder records at a time.
 struct ShortcutRecorder: View {
     let title: String
     @Binding var shortcut: Shortcut
-    let isAvailable: (Shortcut) -> Bool
+    /// Why `candidate` can't be used, or nil when it can.
+    let problem: (Shortcut) -> String?
     let onRecording: (Bool) -> Void
 
     @State private var recording = false
     @State private var monitor: Any?
-    @State private var problem: String?
+    @State private var message: String?
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -23,15 +30,17 @@ struct ShortcutRecorder: View {
             }
             .accessibilityLabel(recording ? "Recording \(title) shortcut. Press the new keys." : "\(title) shortcut, \(shortcut.spoken)")
             .accessibilityHint("Click, then press a new shortcut. Escape cancels.")
-            if let problem {
-                Text(problem).font(.caption).foregroundStyle(.red)
+            if let message {
+                Text(message).font(.caption).foregroundStyle(.red)
             }
         }
         .onDisappear { stop() }
+        .onReceive(NotificationCenter.default.publisher(for: .superdiveEndShortcutRecording)) { _ in stop() }
     }
 
     private func start() {
-        problem = nil
+        NotificationCenter.default.post(name: .superdiveEndShortcutRecording, object: nil)
+        message = nil
         recording = true
         onRecording(true)
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -61,15 +70,15 @@ struct ShortcutRecorder: View {
         let candidate = Shortcut(keyCode: UInt32(event.keyCode), modifiers: modifiers,
                                  key: Shortcut.keyName(keyCode: UInt32(event.keyCode), characters: event.charactersIgnoringModifiers))
         guard candidate.isUsable else {
-            problem = "Use at least one of ⌃, ⌥ or ⌘."
+            message = "Use at least one of ⌃, ⌥ or ⌘."
             return
         }
-        guard candidate == shortcut || isAvailable(candidate) else {
-            problem = "\(candidate.display) is taken by another app."
+        if candidate != shortcut, let reason = self.problem(candidate) {
+            message = reason
             return
         }
         shortcut = candidate
-        problem = nil
+        message = nil
         stop()
     }
 }

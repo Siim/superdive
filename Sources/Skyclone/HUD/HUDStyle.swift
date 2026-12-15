@@ -6,12 +6,9 @@ enum HUDMetrics {
     static let stripWidth: CGFloat = 340
     static let stripHeight: CGFloat = 44
     static let stripRadius: CGFloat = 22
-    /// A task's strip carries the step line and two or three buttons, so it runs wider than the 340 pt
-    /// idle and listening pill.
-    static let taskStripWidth: CGFloat = 400
-    static let cardWidth: CGFloat = 380
-    static let reviewWidth: CGFloat = 400
-    static let answerWidth: CGFloat = 420
+    /// A task's HUD (strip and card) carries the step line and two or three buttons, so it runs wider than
+    /// the 340 pt pill used to talk or type.
+    static let taskWidth: CGFloat = 400
     static let cardRadius: CGFloat = 16
     static let padding: CGFloat = 12
     static let buttonHeight: CGFloat = 28
@@ -22,10 +19,13 @@ enum HUDMetrics {
 /// The HUD is always dark (it sits on the HUD material), so these are the dark values of Superscribe's
 /// Theme plus the mock's status colours.
 enum HUDColor {
+    /// Increase Contrast lifts the dimmer text so it stays legible (U8).
+    static var increased: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     static let foreground = Color.white
-    static let secondary = Color.white.opacity(0.85)
-    static let muted = Color.white.opacity(0.62)
-    static let faint = Color.white.opacity(0.45)
+    static var secondary: Color { Color.white.opacity(increased ? 0.95 : 0.85) }
+    static var muted: Color { Color.white.opacity(increased ? 0.85 : 0.62) }
+    static var faint: Color { Color.white.opacity(increased ? 0.75 : 0.45) }
+    static var doneRow: Color { Color.white.opacity(increased ? 0.75 : 0.5) }
     static let surface = Color.white.opacity(0.09)
     static let hover = Color(.sRGB, red: 0.93, green: 0.98, blue: 1.0, opacity: 0.11)
     static let rule = Color(.sRGB, red: 0.89, green: 0.96, blue: 0.98, opacity: 0.13)
@@ -177,7 +177,7 @@ struct StatusDot: View {
             .opacity(breathing && dim ? 0.35 : 1)
             .onAppear { startBreathing() }
             .onChange(of: breathing) { startBreathing() }
-            .accessibilityHidden(true)
+            .accessibilityHidden(true) // The strip line carries the status in words.
     }
 
     private func startBreathing() {

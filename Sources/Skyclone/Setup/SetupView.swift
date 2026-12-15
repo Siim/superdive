@@ -62,6 +62,7 @@ struct SetupView: View {
             }
             Spacer()
             Button("Show me the Apple menu", action: tryIt)
+                .disabled(!ready)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .accessibilityHint("Runs a first task that only points, without clicking")
@@ -175,10 +176,13 @@ struct KeyRow: View {
             }
             HStack(spacing: 8) {
                 Button("Paste") { keys.paste(kind) }
-                    .accessibilityHint("Saves the key on the clipboard and tests it")
+                    .accessibilityLabel("Paste \(kind.title) key")
+                    .accessibilityHint("Saves the \(kind.title) key on the clipboard and tests it")
                 Button("Test") { keys.test(kind) }
                     .disabled(entry.masked == nil || entry.isTesting)
+                    .accessibilityLabel("Test \(kind.title) key")
                 Button(entry.masked == nil ? "Type…" : "Replace…") { replacing = true }
+                    .accessibilityLabel(entry.masked == nil ? "Type \(kind.title) key" : "Replace \(kind.title) key")
                 Spacer()
                 if entry.isTesting { ProgressView().controlSize(.small) }
             }
@@ -204,7 +208,7 @@ struct PrivacyNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Where your data goes", systemImage: "lock.shield").font(.headline)
-            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. Your request as text, plus a screenshot when it re-plans, goes to the Brain you choose: Claude Code, Codex or Antigravity. Frames and audio stay in memory and are never saved, except one screenshot for a Codex re-plan, deleted as soon as Codex answers. Capture stops when a task pauses or ends.")
+            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; Jev also gets your request as text with your installed app names, to sort simple commands. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. The Brain you choose (Claude Code, Codex or Antigravity) gets your request as text, what the computer said recently when listening to computer audio is on, and a screenshot when it re-plans. Frames and audio stay in memory and are never saved, except one screenshot for a Codex re-plan, deleted as soon as Codex answers. Capture stops when a task pauses or ends.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

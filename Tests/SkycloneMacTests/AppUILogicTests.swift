@@ -209,6 +209,21 @@ import Testing
         #expect(ReviewSummary.make(step: steps[2], plan: nil, index: nil, app: "Slack").approve == "Send message")
     }
 
+    @Test func returnIsSendOnlyInMailAndChatApps() {
+        let enter = Step(kind: .key, keys: "return", risky: true)
+        #expect(ReviewSummary.make(step: enter, plan: nil, index: nil, app: "Mail").approve == "Send email")
+        #expect(ReviewSummary.make(step: enter, plan: nil, index: nil, app: "Terminal").approve == "Press return")
+    }
+
+    @Test func verbsMatchWholeWordsOfTheControlOnly() {
+        let unsubscribe = Step(kind: .click, target: "the Unsubscribe link", risky: true)
+        #expect(ReviewSummary.make(step: unsubscribe, plan: nil, index: nil, app: nil).approve == "Click")
+        let typed = Step(kind: .type, target: "the comment box", text: "please send me the report", risky: true)
+        #expect(ReviewSummary.make(step: typed, plan: nil, index: nil, app: nil).approve != "Send")
+        let post = Step(kind: .click, target: "the blue Post button", risky: true)
+        #expect(ReviewSummary.make(step: post, plan: nil, index: nil, app: "X").approve == "Post")
+    }
+
     @Test func showsTheTotalPrice() {
         let step = Step(kind: .click, target: "the Pay €24.90 button", risky: true)
         let summary = ReviewSummary.make(step: step, plan: nil, index: nil, app: nil)

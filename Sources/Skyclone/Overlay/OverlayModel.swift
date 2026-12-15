@@ -28,7 +28,7 @@ final class OverlayModel {
 
     var isEmpty: Bool { target == nil && annotation == nil }
 
-    /// Called when a target is shown, so the HUD can move out of its way.
+    /// Called when a target or annotation is shown, so the HUD can move out of its way.
     @ObservationIgnored var onTarget: (CGRect) -> Void = { _ in }
 
     @ObservationIgnored private var nextID = 0
@@ -45,6 +45,7 @@ final class OverlayModel {
             nextID += 1
             annotationTask?.cancel()
             annotation = Annotation(id: nextID, rect: rect, label: label, shown: true)
+            onTarget(rect)
         case .stepFinished:
             fadeTarget()
         case .step:

@@ -49,6 +49,15 @@ struct StatusDebouncer {
         return pending
     }
 
+    /// Shows `state` now, whatever it is. Used for the first state of a new task, so the previous task's
+    /// Done or Failed never lingers (without Stop) while the new task's Planning waits out its 250 ms.
+    mutating func force(_ state: PilotState) -> PilotState {
+        pending = nil
+        deadline = nil
+        shown = state
+        return state
+    }
+
     /// Forgets everything, e.g. when the HUD is dismissed.
     mutating func reset() {
         shown = nil

@@ -107,8 +107,11 @@ final class PermissionCenter {
         case .inputMonitoring:
             if status(.inputMonitoring) != .granted { _ = CGRequestListenEventAccess() }
         case .accessibility:
-            let options = ["AXTrustedCheckOptionPrompt": false] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
+            // Prompting is what adds Superdive to the Accessibility list.
+            if status(.accessibility) != .granted {
+                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            }
         case .microphone:
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                 AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in

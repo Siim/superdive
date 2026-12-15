@@ -16,6 +16,8 @@ final class KeyCenter {
     private(set) var entries: [APIKeyKind: Entry] = [:]
 
     @ObservationIgnored private let store: any SecretStore
+    /// Bumped on every save and test, so a slow result for an older key can't overwrite a newer one.
+    @ObservationIgnored private var generation: [APIKeyKind: Int] = [:]
     @ObservationIgnored var tester: any KeyTester
 
     init(store: any SecretStore = KeychainSecretStore(), tester: any KeyTester = DefaultKeyTester()) {
@@ -80,8 +82,11 @@ final class KeyCenter {
         }
         update(kind) { $0.isTesting = true; $0.message = "Testing…"; $0.isError = false }
         let tester = self.tester
+        let ticket = (generation[kind] ?? 0) + 1
+        generation[kind] = ticket
         Task {
             let result = await tester.test(key, kind: kind)
+            guard generation[kind] == ticket else { return }
             update(kind) { entry in
                 entry.isTesting = false
                 switch result {
