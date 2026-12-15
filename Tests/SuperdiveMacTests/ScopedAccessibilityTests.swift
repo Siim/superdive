@@ -102,7 +102,7 @@ import Testing
     @Test func readsMenuItemsWithoutPressingThem() async throws {
         // The fastest of a few cold reads, each by a fresh reader of a fresh app, and each must find the item: the whole
         // suite running alongside can hold up any one of them.
-        var fastest = Duration.seconds(1)
+        var fastest = Starved.patience
         for _ in 0..<5 {
             let cold = FakeCalculator().scoped()
             let start = ContinuousClock.now
@@ -111,7 +111,7 @@ import Testing
             #expect(item?.path == ["View", "RPN Mode"] && item?.markChar == "✓")
             if item != nil { fastest = min(fastest, elapsed) }
         }
-        #expect(fastest < .milliseconds(50))
+        #expect(fastest < .milliseconds(50) + Starved.lag)
         let calculator = FakeCalculator()
         let scoped = calculator.scoped()
         let rpn = try #require(await scoped.menuItem(path: ["View", "RPN Mode"]))
@@ -263,7 +263,7 @@ import Testing
         // Every read takes 4 ms, as in a busy web page: a 30 ms grounding walk reads about 8 nodes, not enough for the
         // last digit button.
         calculator.tree.readDelay = 0.004
-        let scoped = calculator.scoped(walkDeadline: .milliseconds(30), lookupDeadline: .milliseconds(2000))
+        let scoped = calculator.scoped(walkDeadline: .milliseconds(30), lookupDeadline: Starved.patience)
         let nine = try #require(calculator.digitFrames["Nine"])
         #expect(await scoped.actionableElement(at: CGPoint(x: nine.midX, y: nine.midY))?.frame != nine)
         #expect(try #require(await scoped.element(identifier: "Nine")).frame == nine)

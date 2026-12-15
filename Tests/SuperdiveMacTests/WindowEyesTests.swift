@@ -262,7 +262,7 @@ final class MinimizedAnswers: Sendable {
     @Test func reusesAFreshCaptureAndSharesOneUnderWay() async throws {
         let source = FakeWindowSource()
         source.set { $0.shotDelay = .milliseconds(20) }
-        let eyes = WindowEyes(target: target, source: source, minimized: { false }, reuseWithin: .milliseconds(200))
+        let eyes = WindowEyes(target: target, source: source, minimized: { false }, reuseWithin: Starved.patience)
         try await eyes.start()
         let warm = source.shots.load(ordering: .relaxed)
         #expect(warm == 1)
