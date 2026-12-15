@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import class SuperdiveCore.Pilot
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.HarnessKind
@@ -33,6 +34,20 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var talkShortcut: Shortcut = .talk
     var typeShortcut: Shortcut = .type
     var showDebugStrip = false
+    /// Standing preferences sent to the Brain with every new request ("Use Apple Mail for email"). At most
+    /// `customInstructionsLimit` characters.
+    var customInstructions = "" {
+        didSet {
+            let clamped = Self.clampInstructions(customInstructions, editedFrom: oldValue)
+            if clamped != customInstructions { customInstructions = clamped }
+        }
+    }
+    /// A Dock icon that starts a session, with a Dock menu. Off: menu bar only.
+    var showInDock = false
+    /// Where the session panel sits, remembered across sessions and relaunches.
+    var panelAnchor: PanelAnchor = .topCenter
+
+    static let customInstructionsLimit = 1000
 
     init() {}
 
@@ -45,6 +60,39 @@ struct AppPreferences: Codable, Equatable, Sendable {
         talkShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .talkShortcut) ?? defaults.talkShortcut
         typeShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .typeShortcut) ?? defaults.typeShortcut
         showDebugStrip = try container.decodeIfPresent(Bool.self, forKey: .showDebugStrip) ?? defaults.showDebugStrip
+        customInstructions = Self.clampInstructions(
+            try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions)
+        showInDock = try container.decodeIfPresent(Bool.self, forKey: .showInDock) ?? defaults.showInDock
+        // An anchor this build doesn't know (a newer one's) falls back to the default rather than losing every setting.
+        panelAnchor = (try? container.decodeIfPresent(PanelAnchor.self, forKey: .panelAnchor)) ?? defaults.panelAnchor
+    }
+
+    /// The custom instructions as the Brain gets them: trimmed, nil when there are none.
+    var brainInstructions: String? {
+        let trimmed = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func clampInstructions(_ text: String) -> String {
+        text.count > customInstructionsLimit ? String(text.prefix(customInstructionsLimit)) : text
+    }
+
+    /// `text`, an edit of `old`, cut to the limit where it was edited: what the edit inserted (typed or pasted) is cut,
+    /// never the instructions around it, so typing near the start of full instructions can't drop their end.
+    static func clampInstructions(_ text: String, editedFrom old: String) -> String {
+        guard text.count > customInstructionsLimit else { return text }
+        let before = Array(old), after = Array(text)
+        // The edit replaced before[prefix ..< before.count - suffix] with after[prefix ..< after.count - suffix].
+        var prefix = 0
+        while prefix < before.count, prefix < after.count, before[prefix] == after[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < before.count - prefix, suffix < after.count - prefix,
+              before[before.count - 1 - suffix] == after[after.count - 1 - suffix] { suffix += 1 }
+        let room = customInstructionsLimit - prefix - suffix
+        // Kept text over the limit already (only an older value could be): cut at the end.
+        guard room >= 0 else { return clampInstructions(text) }
+        let inserted = after[prefix ..< after.count - suffix].prefix(room)
+        return String(after[..<prefix] + inserted + after[(after.count - suffix)...])
     }
 }
 
@@ -100,4 +148,28 @@ final class SettingsStore {
         guard let data = defaults.data(forKey: key) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
+}
+
+/// What the Pilot takes from Settings before each task and each plan made ahead: its settings and the user's custom
+/// instructions, handed over together so neither can be left behind.
+struct PilotSetup: Equatable, Sendable {
+    var settings: PilotSettings
+    var instructions: String?
+
+    func apply(to pilot: some PilotSettingsTarget) async {
+        await pilot.update(settings)
+        await pilot.update(instructions: instructions)
+    }
+}
+
+/// The Pilot, or a test's stand-in for it.
+protocol PilotSettingsTarget: Actor {
+    func update(_ settings: PilotSettings)
+    func update(instructions: String?)
+}
+
+extension Pilot: PilotSettingsTarget {}
+
+extension SettingsStore {
+    var pilotSetup: PilotSetup { PilotSetup(settings: pilot, instructions: app.brainInstructions) }
 }

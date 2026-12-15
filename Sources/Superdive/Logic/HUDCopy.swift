@@ -27,6 +27,13 @@ enum HUDCopy {
     static let requestPlaceholder = "What should Superdive do?"
     static let yourTurn = "Your turn"
     static let planUpdated = "Plan updated"
+    /// The open session panel's idle line and the orb's name.
+    static let controlComputer = "Control computer"
+    /// The hover X's tooltip. During a task Talk stops it, so the shortcut isn't offered as the way to minimize.
+    static func minimize(duringTask: Bool) -> String {
+        duringTask ? "Minimize to the orb" : "Minimize to the orb (press Talk twice)"
+    }
+    static let openSession = "Open Superdive"
 
     static func waiting(app: String?) -> String {
         guard let app, !app.isEmpty else { return "Waiting for the screen to load…" }

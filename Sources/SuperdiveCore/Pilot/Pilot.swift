@@ -163,6 +163,14 @@ public actor Pilot {
 
     public func update(_ settings: PilotSettings) { self.settings = settings }
 
+    /// The user's custom instructions (Settings), sent with every Brain request; nil or blank sends none.
+    public private(set) var instructions: String?
+
+    public func update(instructions: String?) {
+        let trimmed = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.instructions = trimmed?.isEmpty == false ? trimmed : nil
+    }
+
     public var isRunning: Bool { current != nil }
     public var isPaused: Bool { paused }
 
@@ -285,7 +293,7 @@ public actor Pilot {
         }
         let (task, deep) = Self.deepRequest(trimmed)
         let request = BrainRequest(task: task, observation: observation, heard: heard,
-                                   effort: deep ? settings.deepEffort : nil)
+                                   effort: deep ? settings.deepEffort : nil, instructions: instructions)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: request.effort != nil, emit: emitter)
         speculation = Speculation(text: text, pid: front?.pid, app: observation.app, window: window, focus: place,
@@ -494,7 +502,7 @@ public actor Pilot {
         }
         turns += 1
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
-                                   heard: heard, effort: effort)
+                                   heard: heard, effort: effort, instructions: instructions)
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)

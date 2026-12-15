@@ -1,12 +1,40 @@
 import SuperdiveCore
 import SwiftUI
 
-/// The HUD: a 44 pt strip with the status, the current line and Stop at the top right; a card below it
-/// only for the plan list, the review card and answers.
+/// The HUD: the session panel. A 44 pt strip with the status, the current line and Stop at the top right; a card below
+/// it only for the plan list, the review card and answers. With nothing going on it is the idle bar ("Control
+/// computer"); minimized, the orb. The controller cross-fades the panel when it swaps between the two.
 struct HUDRootView: View {
     let model: HUDModel
     let onSize: (CGSize) -> Void
+
+    var body: some View {
+        ZStack {
+            if model.showsOrb, let state = model.orbState {
+                SessionOrb(model: model, state: state)
+            } else {
+                SessionPanel(model: model)
+            }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            model.contentHeight = size.height
+            onSize(size)
+        }
+        .environment(\.colorScheme, .dark)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Superdive")
+        // The hover X needs a pointer: VoiceOver gets the same as an action.
+        .accessibilityActions {
+            if model.canMinimize { Button("Minimize") { model.minimize() } }
+        }
+    }
+}
+
+/// The panel in full, with an X at its top left while the pointer is over it that minimizes it to the orb.
+struct SessionPanel: View {
+    let model: HUDModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,15 +51,135 @@ struct HUDRootView: View {
         }
         .frame(width: model.width)
         .hudSurface(radius: model.isRounded ? HUDMetrics.stripRadius : HUDMetrics.cardRadius)
-        .fixedSize(horizontal: false, vertical: true)
-        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.86), value: model.card)
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-            model.contentHeight = size.height
-            onSize(size)
+        .overlay(alignment: .topLeading) {
+            // Offered whenever the orb can stand in for the panel, and on a paused task (reaching for the X pauses one):
+            // never over a review, a teach step or the text field, which have their own way out.
+            if hovering, model.canMinimize {
+                MinimizeButton(help: model.minimizeHelp) { model.minimize() }
+                    .padding(3)
+                    .transition(.opacity)
+            }
         }
-        .environment(\.colorScheme, .dark)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Superdive")
+        .fixedSize(horizontal: false, vertical: true)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.86), value: model.card)
+        .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+/// The hover X: a small dark disc at the panel's top-left corner, like a notification's close button.
+struct MinimizeButton: View {
+    let help: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 7, weight: .heavy))
+                .foregroundStyle(HUDColor.foreground)
+                .frame(width: 16, height: 16)
+                .background(Circle().fill(hovering ? Color(white: 0.32) : Color(white: 0.2)))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+        .accessibilityLabel("Minimize")
+    }
+}
+
+/// Superdive's Facet pointer as a SwiftUI shape, split by its seam.
+struct FacetGlyph: Shape {
+    var seam: CGFloat = 1.1
+
+    nonisolated func path(in rect: CGRect) -> Path {
+        Path(BrandMark.glyph(fitting: rect, seam: seam).cgPath)
+    }
+}
+
+/// The minimized panel: the Facet mark in a 44 pt glass circle, ringed by what the session is doing. A click brings the
+/// panel back; right-click (or VoiceOver) also resumes a paused task, stops what is going on, or closes the session when
+/// nothing is.
+struct SessionOrb: View {
+    let model: HUDModel
+    let state: OrbState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            OrbRing(state: state, motion: state.motion(reduceMotion: reduceMotion), level: model.session.micLevel)
+                .id(state)
+                .transition(.opacity)
+            FacetGlyph()
+                .fill(state == .idle || state == .paused ? HUDColor.secondary : HUDColor.foreground)
+                .frame(width: 14, height: 18)
+                .offset(x: 0.5, y: 0.5)
+        }
+        .frame(width: HUDMetrics.orbSize, height: HUDMetrics.orbSize)
+        .hudSurface(radius: HUDMetrics.orbSize / 2)
+        .contentShape(Circle())
+        .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.35, dampingFraction: 0.8), value: state)
+        .onTapGesture { model.restore() }
+        .contextMenu {
+            ForEach(model.orbActions, id: \.self) { action in
+                Button(action.title) { model.perform(action) }
+            }
+        }
+        .help("\(HUDCopy.controlComputer) · click to open")
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(HUDCopy.controlComputer)
+        .accessibilityValue(state.label)
+        .accessibilityHint("Opens the Superdive panel")
+        .accessibilityAction { model.restore() }
+        .accessibilityActions {
+            // Open is the default action above.
+            ForEach(model.orbActions.filter { $0 != .open }, id: \.self) { action in
+                Button(action.title) { model.perform(action) }
+            }
+        }
+    }
+}
+
+/// The orb's ring: a faint hairline when idle, a green ring that swells with the mic level while listening, a blue arc
+/// that turns while acting, and a still dashed ring for a paused task (the paused strip's grey). Under Reduce Motion the
+/// rings stand still (`OrbMotion.still`).
+struct OrbRing: View {
+    let state: OrbState
+    let motion: OrbMotion
+    let level: Double
+    @State private var turning = false
+
+    var body: some View {
+        ZStack {
+            switch state {
+            case .idle:
+                Circle().strokeBorder(HUDColor.rule, lineWidth: 1).padding(4)
+            case .listening:
+                Circle().strokeBorder(HUDColor.ok.opacity(0.9), lineWidth: 2)
+                    .padding(4)
+                    .scaleEffect(motion == .pulse ? 0.9 + 0.12 * min(1, max(0, level)) : 1)
+                    .animation(.linear(duration: 0.08), value: level)
+            case .acting:
+                Circle().stroke(HUDColor.accent.opacity(0.25), lineWidth: 2).padding(5)
+                if motion == .spin {
+                    Circle().trim(from: 0, to: 0.28)
+                        .stroke(HUDColor.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .padding(5)
+                        .rotationEffect(.degrees(turning ? 360 : 0))
+                        .onAppear {
+                            withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { turning = true }
+                        }
+                } else {
+                    Circle().stroke(HUDColor.accent, lineWidth: 2).padding(5)
+                }
+            case .paused:
+                Circle().strokeBorder(HUDColor.idle, style: StrokeStyle(lineWidth: 2, dash: [3, 3])).padding(4)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -58,6 +206,8 @@ struct HUDStrip: View {
 
     @ViewBuilder private var lead: some View {
         switch model.phase {
+        case .idle:
+            FacetGlyph(seam: 0.9).fill(HUDColor.foreground).frame(width: 10, height: 13).accessibilityHidden(true)
         case .listening: MicMeter(level: model.session.micLevel)
         case .planning: StatusDot(color: HUDColor.accent, breathing: true)
         case .acting: StatusDot(color: HUDColor.accent)
@@ -75,6 +225,9 @@ struct HUDStrip: View {
                 ComputerAudioBadge()
             }
             switch model.phase {
+            case .idle:
+                HUDIconButton(systemName: "mic", label: "Talk") { model.toggleListening() }
+                HUDIconButton(systemName: "keyboard", label: "Type") { model.beginComposing() }
             case .teach:
                 EmptyView()
             case .acting, .waiting, .planning:
@@ -137,6 +290,8 @@ struct StripLine: View {
     var body: some View {
         Group {
             switch model.phase {
+            case .idle:
+                Text(HUDCopy.controlComputer).font(.system(size: 13, weight: .medium)).foregroundStyle(HUDColor.secondary)
             case .acting:
                 HStack(spacing: 5) {
                     if model.planUpdated {

@@ -87,15 +87,20 @@ public struct BrainRequest: Sendable, Equatable {
     public var heard: String?
     /// Reasoning effort for this call ("low" … "max"); nil uses the harness setting. Re-plans and "think hard" raise it.
     public var effort: String?
+    /// The user's custom instructions from Settings ("Use Apple Mail for email"): standing preferences, trusted like the
+    /// task. Set on every turn; the first message of a session carries them and follow-ups don't repeat them, since the
+    /// session keeps that context. Nil when the user wrote none.
+    public var instructions: String?
 
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil, effort: String? = nil) {
+                heard: String? = nil, effort: String? = nil, instructions: String? = nil) {
         self.task = task
         self.observation = observation
         self.history = history
         self.replanReason = replanReason
         self.heard = heard
         self.effort = effort
+        self.instructions = instructions
     }
 }
 

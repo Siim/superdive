@@ -11,6 +11,26 @@ extension LaunchOptions {
     var scene: DemoSessionController.Scene? { demoScene.flatMap(DemoSessionController.Scene.init(rawValue:)) }
 }
 
+/// A menu item that runs a closure (the Dock menu's items).
+final class ActionMenuItem: NSMenuItem {
+    private let handler: @MainActor () -> Void
+
+    init(title: String, handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(fire), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    @objc private func fire() {
+        // Menus run their actions on the main thread.
+        let handler = self.handler
+        MainActor.assumeIsolated { handler() }
+    }
+}
+
 /// Wires the session, HUD, overlay, shortcuts and windows together.
 @MainActor
 @Observable
@@ -30,6 +50,10 @@ final class AppModel {
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var setupWindow: NSWindow?
     @ObservationIgnored private var settingsWindow: NSWindow?
+    /// The last events, redacted, for Send Feedback. In memory only.
+    @ObservationIgnored private var feedbackLog = FeedbackLog()
+    /// Whether the Dock icon was last shown (nil before launch set it).
+    @ObservationIgnored private var dockShown: Bool?
 
     private init() {
         let settings = self.settings
@@ -68,16 +92,29 @@ final class AppModel {
             for await event in events {
                 guard let self else { return }
                 if trace { EventTrace.write(EventTrace.line(event, typed: &typed)) }
+                self.feedbackLog.record(event)
                 self.hud.apply(event)
                 self.overlay.apply(event)
             }
         }
         registerShortcuts()
+        var registered = [settings.app.talkShortcut, settings.app.typeShortcut]
         observeChanges { [weak self] in
             guard let self else { return }
-            _ = (self.settings.app.talkShortcut, self.settings.app.typeShortcut)
+            // Any preference change lands here (every keystroke in Custom instructions): re-register only on a new one.
+            let shortcuts = [self.settings.app.talkShortcut, self.settings.app.typeShortcut]
+            guard shortcuts != registered else { return }
+            registered = shortcuts
             self.registerShortcuts()
         }
+        // Applied now, and again whenever Settings › Show in Dock changes.
+        observeChanges { [weak self] in
+            guard let self else { return }
+            _ = self.settings.app.showInDock
+            self.applyDockPresence()
+        }
+        setStatusItemTooltip()
+        if let panel = options.panel { hud.openSession(minimized: panel == .orb) }
 
         switch options.show {
         case "setup": showSetup()
@@ -152,6 +189,98 @@ final class AppModel {
     func tryFirstTask() {
         guard FirstTask.blocker(ready: true, taskRunning: session.hasTask) == nil else { return }
         session.submit(FirstTask.request)
+    }
+
+    // MARK: Dock, feedback and the status item
+
+    /// Settings › Show in Dock: a regular app with a Dock icon and menu, or (the default) menu bar only.
+    private func applyDockPresence() {
+        let show = settings.app.showInDock
+        guard show != dockShown else { return }
+        let first = dockShown == nil
+        dockShown = show
+        let window = NSApp.keyWindow
+        NSApp.setActivationPolicy(show ? .regular : .accessory)
+        // Run outside the bundle (swift run) there's no icon file: the Dock shows the Ink icon drawn in code.
+        if show, Bundle.main.bundleURL.pathExtension != "app" { NSApp.applicationIconImage = BrandMark.appIcon(size: 512) }
+        // Switching the policy from Settings can send its window behind other apps: keep it in front.
+        if !first, let window, window.isVisible {
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    /// The running app was opened again (Show in Dock): a click on the Dock icon starts a session listening, anything
+    /// else only brings the panel back (`HUDModel.reopened(by:)`). Returns whether it was handled.
+    func reopened() -> Bool {
+        // Listening that starts here opens the Jev connection itself (`HUDModel.toggleListening`).
+        hud.reopened(by: Self.reopenSender())
+    }
+
+    /// The bundle identifier of the app that sent the reopen Apple Event being handled now: the Dock for a click on
+    /// its icon; Finder, Spotlight, `open`, a launcher or a script otherwise. Nil when the event doesn't say.
+    private static func reopenSender() -> String? {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              let pid = event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value, pid > 0
+        else { return nil }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+
+    /// The Dock icon's menu: Talk, Type, Send Feedback… and Settings… (macOS adds Quit below them).
+    func dockMenu() -> NSMenu? {
+        guard settings.app.showInDock else { return nil }
+        let menu = NSMenu()
+        for item in AppMenuItem.dock {
+            menu.addItem(ActionMenuItem(title: item.title) { [weak self] in self?.perform(item) })
+        }
+        return menu
+    }
+
+    func perform(_ item: AppMenuItem) {
+        switch item {
+        case .talk: talk()
+        case .type: type()
+        case .sendFeedback: sendFeedback()
+        case .settings: showSettings()
+        case .quit: NSApplication.shared.terminate(nil)
+        }
+    }
+
+    /// Send Feedback…: opens a prefilled GitHub issue with the versions, the settings with nothing personal in them and
+    /// the redacted log. Never keys, requests, transcripts or custom instructions (`FeedbackReport`).
+    func sendFeedback() {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let report = FeedbackReport(
+            version: FeedbackReport.version(info: Bundle.main.infoDictionary),
+            system: "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+            settings: FeedbackReport.settingsLines(pilot: settings.pilot, service: settings.service, app: settings.app),
+            log: feedbackLog.lines)
+        NSWorkspace.shared.open(report.url)
+    }
+
+    /// The status item's "Open Superdive" tooltip. MenuBarExtra has no API for it, so it goes on the status bar button
+    /// once SwiftUI has made it.
+    private func setStatusItemTooltip(attempt: Int = 0) {
+        let buttons = NSApp.windows
+            .filter { String(describing: Swift.type(of: $0)).contains("StatusBar") }
+            .compactMap { $0.contentView.flatMap(Self.statusButton(in:)) }
+        if buttons.isEmpty {
+            guard attempt < 20 else { return }
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                self?.setStatusItemTooltip(attempt: attempt + 1)
+            }
+            return
+        }
+        for button in buttons { button.toolTip = HUDCopy.openSession }
+    }
+
+    private static func statusButton(in view: NSView) -> NSStatusBarButton? {
+        if let button = view as? NSStatusBarButton { return button }
+        for subview in view.subviews {
+            if let button = statusButton(in: subview) { return button }
+        }
+        return nil
     }
 
     // MARK: Windows

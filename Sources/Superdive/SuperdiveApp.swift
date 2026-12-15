@@ -19,12 +19,20 @@ struct SuperdiveApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // No Dock icon, also when run as a bare executable outside the .app bundle.
+        // No Dock icon, also when run as a bare executable outside the .app bundle, unless Settings › Show in Dock is on
+        // (`start` applies it).
         NSApp.setActivationPolicy(.accessory)
         AppModel.shared.start()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// A click on the Dock icon (Show in Dock) starts a session; opened again any other way, the panel comes back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        !AppModel.shared.reopened()
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? { AppModel.shared.dockMenu() }
 }
 
 /// The status item: the template mark, with a dot while the mic is live or the screen is observed, and a ring while
@@ -43,9 +51,9 @@ struct MenuContent: View {
     let app: AppModel
 
     var body: some View {
-        Button("Talk") { app.talk() }
+        Button(AppMenuItem.talk.title) { app.talk() }
             .keyboardShortcut(app.settings.app.talkShortcut.keyboardShortcut)
-        Button("Type") { app.type() }
+        Button(AppMenuItem.type.title) { app.type() }
             .keyboardShortcut(app.settings.app.typeShortcut.keyboardShortcut)
         if app.session.isSensing {
             Divider()
@@ -54,11 +62,12 @@ struct MenuContent: View {
             if app.session.computerAudioOn { Text("Computer audio is on") }
         }
         Divider()
-        Button("Settings…") { app.showSettings() }
+        Button(AppMenuItem.settings.title) { app.showSettings() }
             .keyboardShortcut(",")
         Button("Setup…") { app.showSetup() }
+        Button(AppMenuItem.sendFeedback.title) { app.sendFeedback() }
         Divider()
-        Button("Quit Superdive") { NSApplication.shared.terminate(nil) }
+        Button(AppMenuItem.quit.title) { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")
     }
 }

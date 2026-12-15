@@ -12,6 +12,8 @@ import enum SuperdiveCore.ConfirmMode
 /// What the HUD is showing.
 enum HUDPhase: Equatable, Sendable {
     case hidden
+    /// The session panel is open with nothing going on: "Control computer", with Talk and Type.
+    case idle
     /// The text field is open with no task running.
     case composing
     case listening
@@ -30,6 +32,50 @@ enum HUDPhase: Equatable, Sendable {
         switch self {
         case .listening, .planning, .acting, .waiting, .needsYou, .paused, .teach: true
         default: false
+        }
+    }
+}
+
+/// What the minimized session panel (the orb) shows.
+enum OrbState: Equatable, Sendable {
+    case idle, listening, acting
+    /// A paused task the user minimized: it waits for Resume (the orb's menu, or the panel).
+    case paused
+
+    /// How the orb moves: a ring that follows the mic level while listening and an arc that turns while acting. Reduce
+    /// Motion keeps it still: the ring is drawn without motion, and changes of state cross-fade.
+    func motion(reduceMotion: Bool) -> OrbMotion {
+        guard !reduceMotion else { return .still }
+        switch self {
+        case .idle, .paused: return .still
+        case .listening: return .pulse
+        case .acting: return .spin
+        }
+    }
+
+    /// Its spoken state, after "Control computer".
+    var label: String {
+        switch self {
+        case .idle: "Ready"
+        case .listening: "Listening"
+        case .acting: "Working"
+        case .paused: "Paused"
+        }
+    }
+}
+
+enum OrbMotion: Equatable, Sendable { case still, pulse, spin }
+
+/// What the orb's right-click menu and its VoiceOver actions offer.
+enum OrbAction: Equatable, Hashable, Sendable {
+    case open, resume, stop, close
+
+    var title: String {
+        switch self {
+        case .open: HUDCopy.openSession
+        case .resume: "Resume"
+        case .stop: "Stop"
+        case .close: "Close"
         }
     }
 }
@@ -78,6 +124,25 @@ final class HUDModel {
     var draft = ""
     private(set) var isComposing = false
     private(set) var dismissed = true
+    /// The session panel is open: from the first Talk, Type, Dock click or task until the user closes it (the orb's
+    /// Close). While open the panel never hides; with nothing going on it shows the idle bar.
+    private(set) var sessionOpen = false
+    /// The user minimized the panel to the orb (the shortcut pressed again before anything was heard, or the hover X).
+    /// It shows the panel again by itself whenever it needs the user (`orbState` nil).
+    private(set) var minimized = false
+    /// The user minimized the panel during this pause. Reaching for the hover X while a task runs pauses it (the pointer
+    /// leaving the user's work is a takeover), so a paused task may wait in the orb. A pause that comes while the task
+    /// runs in the orb still shows the panel, with Resume.
+    private var pausedInOrb = false
+    /// Talk pressed again with nothing heard yet. Once the mic has closed it minimizes or restores the panel, unless a
+    /// sentence still in flight was committed and started a task (`settleQuietPress`).
+    private var quietPress: QuietPress?
+
+    private struct QuietPress: Equatable {
+        /// The session's `tasksStarted` at the press: a sentence committed since then is a request, not a toggle.
+        var tasksStarted: Int
+        var minimizes: Bool
+    }
     /// Bumped to move keyboard focus into the text field.
     private(set) var focusToken = 0
     /// Measured content height, for the corner radius of a grown text field.
@@ -110,6 +175,7 @@ final class HUDModel {
         self.session = session
         self.settings = settings
         observeChanges { [weak self] in self?.announcePhase() }
+        observeChanges { [weak self] in self?.settleQuietPress() }
     }
 
     // MARK: Derived
@@ -129,9 +195,10 @@ final class HUDModel {
         if isComposing, !isTaskActive { return .composing }
         // From the mic closing (or the text field) to the task's first state: Planning, not a blink of nothing.
         if isStartingTask { return .planning }
-        guard !dismissed, let state = shownState else { return .hidden }
+        let nothing: HUDPhase = sessionOpen ? .idle : .hidden
+        guard !dismissed, let state = shownState else { return nothing }
         switch state {
-        case .idle: return .hidden
+        case .idle: return nothing
         case .routing, .planning: return .planning
         // A teach step waits for the screen to show the user did it: that is their turn, not a page loading.
         case .acting: return teachLabel != nil ? .teach : .acting
@@ -153,22 +220,75 @@ final class HUDModel {
             return planExpanded || isComposing ? .plan : nil
         case .listening:
             return isTaskActive && planExpanded ? .plan : nil
-        case .hidden, .composing, .stopped:
+        case .hidden, .idle, .composing, .stopped:
             return nil
         }
     }
 
-    /// Two widths only, so the HUD rarely changes width: the 340 pt pill to talk or type a request, and
-    /// 400 pt for everything about a task (its strip, plan, review card and answer). It grows upward.
-    var width: CGFloat {
+    /// What the orb shows for the current phase, or nil when the panel must show in full: the user's turn (a review,
+    /// a pause that came by itself, a teach step, the text field, a correction by voice), the words of a request being
+    /// spoken, a failure and an answer to read.
+    var orbState: OrbState? {
+        // Telling a running task what to change, in the field or by voice, is the user's turn: Stop, Resume, the plan and
+        // what they're saying stay in sight.
+        if isComposing { return nil }
         switch phase {
-        case .composing, .hidden: HUDMetrics.stripWidth
-        case .listening where !isTaskActive: HUDMetrics.stripWidth
-        default: HUDMetrics.taskWidth
+        case .idle, .stopped: return .idle
+        case .done: return reply == nil ? .idle : nil
+        case .listening:
+            guard !isTaskActive, !session.hasTask else { return nil }
+            // A request spoken from the orb: the ring until words come, then the panel, so what is heard is in sight
+            // before it runs (as a typed request is, in the field).
+            return session.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .listening : nil
+        case .planning, .acting, .waiting: return .acting
+        // Minimized during this pause; a notice (why Resume couldn't go on) shows the panel.
+        case .paused: return pausedInOrb && session.notice == nil ? .paused : nil
+        case .hidden, .composing, .needsYou, .teach, .failed: return nil
         }
     }
 
-    var isRounded: Bool { card == nil && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2 }
+    /// The hover X and VoiceOver's Minimize: whenever the orb can stand in for the panel, and on a paused task, since a
+    /// mouse user's trip to the X pauses a running task (takeover). Never over a review, a teach step or the text field.
+    var canMinimize: Bool { !showsOrb && !isComposing && (orbState != nil || phase == .paused) }
+
+    /// The X's tooltip: Talk pressed twice minimizes only with no task (during one, Talk stops it).
+    var minimizeHelp: String { HUDCopy.minimize(duringTask: isTaskActive || session.hasTask) }
+
+    /// The orb's menu: Open always; Stop whenever something is going on (a task, or listening), so a task running in
+    /// the orb stops without the panel coming back first, and Resume for a task paused in the orb; Close (the session
+    /// ends) only with nothing going on.
+    var orbActions: [OrbAction] {
+        if canCloseSession { return [.open, .close] }
+        return phase == .paused ? [.open, .resume, .stop] : [.open, .stop]
+    }
+
+    private var canCloseSession: Bool {
+        !isTaskActive && !isStartingTask && !session.micLive && !session.hasTask && !isComposing
+    }
+
+    /// A new request is being given (listening, or the text field, with no task): the panel follows the pointer to its
+    /// display, as the HUD did when it opened for each request.
+    var takesNewRequest: Bool {
+        (phase == .listening || phase == .composing) && !isTaskActive && !session.hasTask
+    }
+
+    /// The panel is minimized to the orb and nothing needs the user.
+    var showsOrb: Bool { minimized && orbState != nil }
+
+    /// Two widths only, so the HUD rarely changes width: the 340 pt pill to talk or type a request, and
+    /// 400 pt for everything about a task (its strip, plan, review card and answer). It grows downward from the top.
+    var width: CGFloat {
+        if showsOrb { return HUDMetrics.orbSize }
+        switch phase {
+        case .composing, .hidden, .idle: return HUDMetrics.stripWidth
+        case .listening where !isTaskActive: return HUDMetrics.stripWidth
+        default: return HUDMetrics.taskWidth
+        }
+    }
+
+    var isRounded: Bool {
+        showsOrb || (card == nil && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2)
+    }
 
     var outcomeText: String { outcome.map(HUDCopy.outcome) ?? "" }
 
@@ -181,6 +301,7 @@ final class HUDModel {
     var stripText: String {
         switch phase {
         case .hidden, .composing: ""
+        case .idle: HUDCopy.controlComputer
         case .listening:
             if isTaskActive { session.partialTranscript.isEmpty ? HUDCopy.correctionPrompt : session.partialTranscript }
             else { session.partialTranscript.isEmpty ? HUDCopy.listening : session.partialTranscript }
@@ -258,6 +379,8 @@ final class HUDModel {
         let wasStarting = isStartingTask
         let previous = pilotState
         pilotState = state
+        // Only the pause it was minimized in waits in the orb: the next one (a takeover while it runs) shows the panel.
+        if state != .paused { pausedInOrb = false }
         if state == .planning || state == .routing, plan != nil { newTurn = true }
         // Anything but idle after idle (or after a finished task) is a new task, even one that fails at once.
         let terminal: Set<PilotState> = [.done, .failed, .stopped]
@@ -311,6 +434,8 @@ final class HUDModel {
         planExpanded = expandsPlanByDefault
         hasAnnotation = false
         dismissed = false
+        // A task opens the session panel, however it was asked for (Setup's Try it, a --run launch).
+        sessionOpen = true
         hideTask?.cancel()
         clearReview()
         onReset()
@@ -360,6 +485,7 @@ final class HUDModel {
     /// Stop: ends the task, or drops what is being dictated. Never submits anything.
     func stop() {
         clearReview()
+        quietPress = nil
         session.stop()
     }
 
@@ -402,16 +528,122 @@ final class HUDModel {
         Announcer.announce("Copied")
     }
 
+    /// The Talk shortcut (when it doesn't stop a task) and the mic buttons. Pressed again, it commits what is still in
+    /// flight, as it always has. With no words showing and no task, the press also minimizes the panel to the orb, or
+    /// brings it back from the orb, once listening has ended with nothing heard: the shortcut pressed twice toggles the
+    /// two. Listening that starts from the orb stays in the orb until words come.
     func toggleListening() {
         if session.micLive {
+            let nothingShowing = session.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !isTaskActive && !session.hasTask && !isStartingTask
+            // Never dropped: no words showing doesn't mean none were said (Scribe may still be connecting, or the first
+            // partial still on its way), and those words still run.
             session.stopListening()
+            quietPress = nothingShowing && sessionOpen
+                ? QuietPress(tasksStarted: session.tasksStarted, minimizes: !minimized) : nil
         } else {
+            quietPress = nil
             if isComposing { cancelComposing() }
             // A new request by voice: the last task's result goes, as it does for typing, so it can't flash back up
             // between the mic closing and the new task's first status.
             if !isTaskActive, !dismissed { dismiss() }
+            sessionOpen = true
+            // The idle bar's mic goes straight here: the Jev connection opens now, as for the shortcut.
+            session.prewarm()
             session.startListening()
         }
+    }
+
+    // MARK: Session panel
+
+    /// Opens the session panel without starting anything (`--panel`), in full or as the orb.
+    func openSession(minimized: Bool = false) {
+        sessionOpen = true
+        self.minimized = minimized
+    }
+
+    /// Minimizes the panel to the orb (the hover X). An open text field closes; what needs the user (a review, a pause
+    /// that comes later) still shows the panel until it's answered. A paused task waits in the orb, with Resume.
+    func minimize() {
+        guard sessionOpen || phase != .hidden else { return }
+        quietPress = nil
+        enterOrb()
+    }
+
+    private func enterOrb() {
+        if isComposing { cancelComposing() }
+        sessionOpen = true
+        minimized = true
+        if phase == .paused { pausedInOrb = true }
+    }
+
+    /// Brings the panel back from the orb (a click on it).
+    func restore() {
+        quietPress = nil
+        minimized = false
+    }
+
+    /// Talk pressed again with nothing showing: once the mic has closed, the panel minimizes to the orb (or comes back
+    /// from it), unless a sentence still in flight was committed and started a task, which runs where it is.
+    private func settleQuietPress() {
+        guard let press = quietPress, !session.micLive else { return }
+        quietPress = nil
+        guard session.tasksStarted == press.tasksStarted, !session.hasTask else { return }
+        if press.minimizes { enterOrb() } else { minimized = false }
+    }
+
+    /// The orb's Close: the session panel goes until the next Talk, Type or Dock click. Only with nothing going on, so
+    /// a running task always keeps its Stop on screen.
+    func closeSession() {
+        guard canCloseSession else { return }
+        if !dismissed { dismiss() }
+        minimized = false
+        sessionOpen = false
+    }
+
+    /// An item of the orb's menu, or its VoiceOver action.
+    func perform(_ action: OrbAction) {
+        switch action {
+        case .open: restore()
+        case .resume: resume()
+        case .stop: stop()
+        case .close: closeSession()
+        }
+    }
+
+    // MARK: Placement
+
+    /// Where the panel goes for `size` on a screen whose visible frame is `visible`: at the top anchor the user last
+    /// snapped it to (top centre at first), or above the bottom while moved aside for a target (`edge`).
+    func panelFrame(size: CGSize, visible: CGRect, edge: HUDPlacement.Edge) -> CGRect {
+        HUDPlacement.frame(size: size, visible: visible, edge: edge, anchor: settings.app.panelAnchor)
+    }
+
+    /// The dragged panel was let go with its centre at `midX` on a screen whose visible frame is `visible`: it snaps to
+    /// the top anchor of that third of the screen, remembered (AppPreferences) for later sessions and launches.
+    func snapPanel(midX: CGFloat, visible: CGRect) {
+        let anchor = PanelAnchor.nearest(toMidX: midX, in: visible)
+        if settings.app.panelAnchor != anchor { settings.app.panelAnchor = anchor }
+    }
+
+    /// The Dock's bundle identifier: the sender of the reopen event a click on the Dock icon makes.
+    static let dockBundleID = "com.apple.dock"
+
+    /// The running app was opened again, by the app `sender` (its bundle identifier, nil when unknown). Only with
+    /// Settings › Show in Dock on; off, AppKit handles it as before. A click on the Dock icon starts a session: the panel
+    /// comes back from the orb and, with nothing going on, listening starts (during a task, listening or a review it
+    /// only shows the panel). Opened any other way (Finder, Spotlight, `open -a`, a launcher, a script) the panel only
+    /// comes back: the mic opens for the user's own Dock click, shortcut or button, never for another app. Returns
+    /// whether it was handled.
+    @discardableResult
+    func reopened(by sender: String?) -> Bool {
+        guard settings.app.showInDock else { return false }
+        sessionOpen = true
+        restore()
+        guard sender == Self.dockBundleID else { return true }
+        guard !session.micLive, !isTaskActive, !isStartingTask, !session.hasTask, !isComposing else { return true }
+        toggleListening()
+        return true
     }
 
     /// The mic button during a task: pause, then listen for the correction.
@@ -430,8 +662,13 @@ final class HUDModel {
         }
         // Typing turns the mic off. With no task this drops the dictation; during a task it commits the correction.
         if session.micLive { isTaskActive ? session.stopListening() : session.stop() }
+        // Typing is what the user does now: a Talk pressed twice just before doesn't minimize the field away.
+        quietPress = nil
         if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
         if !isTaskActive, !dismissed { dismiss() }
+        sessionOpen = true
+        // The idle bar's keyboard goes straight here: the Jev connection opens now, as for the shortcut.
+        session.prewarm()
         isComposing = true
         planExpanded = planExpanded && isTaskActive
         composeGeneration += 1
@@ -485,7 +722,8 @@ final class HUDModel {
         }
     }
 
-    /// Stopped goes after 3 s and a plain Done after 6 s. Answers, failures and pointing stay until dismissed.
+    /// Stopped goes after 3 s and a plain Done after 6 s, back to the idle bar of the open session (the panel itself
+    /// never hides by itself). Answers, failures and pointing stay until dismissed.
     private func scheduleAutoHide() {
         hideTask?.cancel()
         guard autoHides else { return }
@@ -508,7 +746,7 @@ final class HUDModel {
         guard phase != lastAnnounced else { return }
         lastAnnounced = phase
         switch phase {
-        case .hidden, .composing, .needsYou: break
+        case .hidden, .idle, .composing, .needsYou: break
         case .listening: Announcer.announce(isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening)
         case .acting: Announcer.announce("Acting. \(text)")
         case .teach: Announcer.announce(HUDCopy.teach(text))

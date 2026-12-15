@@ -43,18 +43,46 @@ enum ScreenGeometry {
     }
 }
 
-/// Where the HUD sits: 24 pt above the bottom of the visible frame, or 24 pt below its top when it would
-/// cover the target. All rects here are AppKit screen rects.
+/// Where along the top of the screen the session panel sits. Dragged, it snaps to the nearest one, which is remembered
+/// across sessions and relaunches (AppPreferences).
+enum PanelAnchor: String, Codable, CaseIterable, Sendable {
+    case topLeft, topCenter, topRight
+
+    /// The anchor for a panel let go with its centre at `midX` on a screen whose visible frame is `visible`: the left,
+    /// middle or right third of the screen.
+    static func nearest(toMidX midX: CGFloat, in visible: CGRect) -> PanelAnchor {
+        let third = visible.width / 3
+        if midX < visible.minX + third { return .topLeft }
+        if midX > visible.maxX - third { return .topRight }
+        return .topCenter
+    }
+}
+
+/// Where the HUD sits: 24 pt below the top of the visible frame at its anchor (top centre unless dragged to a top
+/// corner), or 24 pt above the bottom when it would cover the target. All rects here are AppKit screen rects.
 enum HUDPlacement {
     enum Edge: Equatable, Sendable { case bottom, top }
 
     static let margin: CGFloat = 24
+    /// The edge the panel opens at, snaps to and goes back to once a task that moved it aside is over.
+    static let home: Edge = .top
 
-    /// The HUD frame for `size` on a screen whose visible frame is `visible`.
-    /// `centerX` keeps a dragged HUD's horizontal position; nil centres it.
-    static func frame(size: CGSize, visible: CGRect, edge: Edge, centerX: CGFloat? = nil) -> CGRect {
+    /// The HUD frame for `size` on a screen whose visible frame is `visible`, at `anchor`'s side of the screen (the
+    /// top corners sit `margin` in from the side).
+    /// `centerX` places its centre there instead; nil uses the anchor.
+    static func frame(size: CGSize, visible: CGRect, edge: Edge, anchor: PanelAnchor = .topCenter,
+                      centerX: CGFloat? = nil) -> CGRect {
         let y = edge == .bottom ? visible.minY + margin : visible.maxY - margin - size.height
-        let x = (centerX ?? visible.midX) - size.width / 2
+        let x: CGFloat
+        if let centerX {
+            x = centerX - size.width / 2
+        } else {
+            switch anchor {
+            case .topLeft: x = visible.minX + margin
+            case .topCenter: x = visible.midX - size.width / 2
+            case .topRight: x = visible.maxX - margin - size.width
+            }
+        }
         return clamp(CGRect(x: x, y: y, width: size.width, height: size.height), into: visible)
     }
 

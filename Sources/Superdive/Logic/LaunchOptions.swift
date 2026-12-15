@@ -29,6 +29,13 @@ struct LaunchOptions: Equatable {
     var audioFile: URL?
     /// `--trace` (debug): Pilot events, HUD phases and sensor changes on stderr, timed from launch (`EventTrace`).
     var trace = false
+    /// `--panel open|orb`: open the session panel at launch, in full or minimized to the orb (for screenshots of its
+    /// states, with `--demo-scene` and `--capturable`).
+    var panel: Panel?
+
+    enum Panel: String, Equatable {
+        case open, orb
+    }
 
     init(arguments: [String]) {
         func value(_ flag: String) -> String? {
@@ -40,6 +47,7 @@ struct LaunchOptions: Equatable {
         expandPlan = arguments.contains("--expand-plan")
         trace = arguments.contains("--trace")
         show = value("--show")
+        panel = value("--panel").flatMap(Panel.init(rawValue:))
         if let scene = value("--demo-scene") {
             demoScene = scene
             demo = true

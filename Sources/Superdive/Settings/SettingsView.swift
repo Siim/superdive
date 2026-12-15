@@ -13,11 +13,13 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            instructionsSection
             brainSection
             jevSection
             controlSection
             listeningSection
             shortcutsSection
+            appSection
             Section {
                 DisclosureGroup("Advanced thresholds", isExpanded: $advanced) {
                     ThresholdsView(settings: settings)
@@ -29,6 +31,38 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520)
         .frame(maxHeight: .infinity)
+    }
+
+    // MARK: Custom instructions
+
+    private var instructionsSection: some View {
+        Section {
+            TextEditor(text: $settings.app.customInstructions)
+                .font(.body)
+                .frame(minHeight: 72, maxHeight: 140)
+                .scrollContentBackground(.hidden)
+                .padding(4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(alignment: .topLeading) {
+                    if settings.app.customInstructions.isEmpty {
+                        Text("For example: Use Apple Mail for email.")
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .accessibilityLabel("Custom instructions")
+        } header: {
+            Text("Custom instructions")
+        } footer: {
+            HStack(alignment: .firstTextBaseline) {
+                Text("How you like things done. Superdive follows them in every new task unless you ask otherwise.")
+                Spacer()
+                Text("\(settings.app.customInstructions.count)/\(AppPreferences.customInstructionsLimit)")
+                    .monospacedDigit()
+            }
+        }
     }
 
     // MARK: Brain
@@ -131,9 +165,19 @@ struct SettingsView: View {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
                                  problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
             }
-            Text("Talk starts or stops listening, and stops a running task. Type opens the text field.")
+            Text("Talk starts or stops listening, and stops a running task. Press it again before you speak to minimize the panel to the orb, or to bring it back. Type opens the text field.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private var appSection: some View {
+        Section {
+            Toggle("Show in Dock", isOn: $settings.app.showInDock)
+        } header: {
+            Text("Dock")
+        } footer: {
+            Text("Click the Dock icon to start talking. Its menu has Talk, Type, Send Feedback… and Settings. Off, Superdive lives in the menu bar only.")
         }
     }
 }

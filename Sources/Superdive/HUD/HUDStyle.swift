@@ -10,6 +10,8 @@ enum HUDMetrics {
     /// the 340 pt pill used to talk or type.
     static let taskWidth: CGFloat = 400
     static let cardRadius: CGFloat = 16
+    /// The minimized session panel: a 44 pt glass circle (the strip's height, so its radius is the strip's).
+    static let orbSize: CGFloat = 44
     static let padding: CGFloat = 12
     static let buttonHeight: CGFloat = 28
     static let planRowHeight: CGFloat = 28
