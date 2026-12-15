@@ -64,6 +64,9 @@ struct ReviewSummary: Equatable, Sendable {
         if let total = price(in: [step.target, step.text, message].compactMap { $0 }) {
             rows.append(Row(label: "Total", value: total))
         }
+        // Several items selected where a delete acts: the card says how many go.
+        let deletedItems = action.deletes ? place?.selectedItems.flatMap { $0 > 1 ? $0 : nil } : nil
+        if let deletedItems { rows.append(Row(label: "Items", value: "\(deletedItems)")) }
         // What the Guard is asked about: the control found and, when another app owns it, that app (`Pilot.asFound`).
         // Typed content doesn't say it, so it is never left out.
         rows.append(Row(label: "Action", value: step.summary))
@@ -74,6 +77,8 @@ struct ReviewSummary: Equatable, Sendable {
         let title: String
         if let recipient, action.takesRecipient {
             title = "\(action.approve) to \(recipient)?"
+        } else if let deletedItems {
+            title = "\(action.approve) \(deletedItems) items?"
         } else if action.isGeneric {
             title = "\(step.summary)?"
         } else {
@@ -111,6 +116,9 @@ struct ReviewSummary: Equatable, Sendable {
         var takesRecipient: Bool
         var isGeneric: Bool
 
+        /// Deletes, trashes, removes or erases.
+        var deletes: Bool { approve == "Delete" }
+
         static let messagingApps = SendApps.messaging
         static let mailApps = SendApps.mail
 
@@ -133,6 +141,10 @@ struct ReviewSummary: Equatable, Sendable {
                                 isGeneric: true)
                 }
                 return Verb(approve: "Send \(noun)", progressive: "Sending", takesRecipient: true, isGeneric: false)
+            }
+            // Keys by what they press, not how the plan spelled them: "cmd+backspace", "⌘⌫" and "cmd+del" delete too.
+            if step.kind == .key, let chord = step.keys.flatMap(KeyChord.init(parsing:)), SafetyRules.deletes(chord) {
+                return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
             }
             if has("send") {
                 return Verb(approve: noun.map { "Send \($0)" } ?? "Send", progressive: "Sending", takesRecipient: true, isGeneric: false)
@@ -170,6 +182,8 @@ struct ReviewPlace: Equatable, Sendable {
     var app: String?
     var window: String?
     var recipient: String?
+    /// How many items the focused list or view has selected (Finder's files): what a delete there deletes.
+    var selectedItems: Int?
 
     static let titleLimit = 60
     static let recipientLimit = 120

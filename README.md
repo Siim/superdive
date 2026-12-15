@@ -16,8 +16,8 @@ Simple commands ("open Safari", "click Compose", "scroll down", "press command N
 
 ## Staying in control
 
-- Move your mouse or press a key: Superdive pauses at once and never resumes on its own.
-- Press Escape twice, or the shortcut again, to stop.
+- Move your mouse or press a key: Superdive pauses at once and goes on only when you press Resume (or, if you turn it on in Settings, once you let go for a few seconds).
+- Press Escape twice within a second, or Stop on the HUD, to stop. Talk never stops a task: during one it pauses it for a spoken correction, and pressed again sends what you said.
 - Sending, deleting, paying and posting wait for your explicit OK. Terminals, password managers and System Settings ask before every action.
 - Superdive never reads or types into password fields, and pauses while one is active.
 - Screen frames and audio stay in memory. The one exception is a single screenshot file for a Codex re-plan, which is deleted when Codex returns.

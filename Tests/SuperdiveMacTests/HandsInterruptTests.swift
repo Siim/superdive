@@ -1,0 +1,446 @@
+import CoreGraphics
+import Foundation
+import Synchronization
+import Testing
+import SuperdiveCore
+@testable import SuperdiveMac
+
+/// Records every event `CGEventHands` posts instead of posting it, and runs `onPost` with the count so far, where a test
+/// takes over (engages the brake) or stops the task part-way through an action.
+private final class RecordingPoster: EventPoster {
+    struct Posted: Sendable, Equatable {
+        var type: UInt32
+        var location: CGPoint
+        var keyCode: Int64
+        var flags: UInt64
+        var text: String
+        var scrollDelta: Int64
+        var scrollPhase: Int64
+    }
+
+    let posted = Mutex<[Posted]>([])
+    let onPost = Mutex<(@Sendable (Int) -> Void)?>(nil)
+    private let start: CGPoint
+
+    init(pointer start: CGPoint) {
+        self.start = start
+    }
+
+    func post(_ event: CGEvent) {
+        var length = 0
+        var units = [UniChar](repeating: 0, count: 24)
+        event.keyboardGetUnicodeString(maxStringLength: 24, actualStringLength: &length, unicodeString: &units)
+        let record = Posted(type: event.type.rawValue, location: event.location,
+                            keyCode: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags.rawValue,
+                            text: String(utf16CodeUnits: units, count: length),
+                            scrollDelta: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase))
+        let count = posted.withLock { list -> Int in
+            list.append(record)
+            return list.count
+        }
+        onPost.withLock { $0 }?(count)
+    }
+
+    var events: [Posted] { posted.withLock { $0 } }
+
+    /// Where the pointer is: where the last mouse event put it.
+    var pointer: CGPoint {
+        let mouse: Set<UInt32> = [CGEventType.mouseMoved.rawValue, CGEventType.leftMouseDown.rawValue,
+                                  CGEventType.leftMouseUp.rawValue]
+        return events.last { mouse.contains($0.type) }?.location ?? start
+    }
+
+    func count(of type: CGEventType) -> Int { events.filter { $0.type == type.rawValue }.count }
+}
+
+/// The task an `onPost` stops (Stop part-way through an action).
+private final class TaskSlot: Sendable {
+    private let held = Mutex<Task<Void, any Error>?>(nil)
+
+    func cancel() { held.withLock { $0 }?.cancel() }
+
+    /// Runs `body` in a task this slot holds before the body starts, so an `onPost` can always stop it.
+    func start(_ body: @escaping @Sendable () async throws -> Void) -> Task<Void, any Error> {
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let task = Task {
+            for await _ in gate {}
+            try await body()
+        }
+        held.withLock { $0 = task }
+        open.finish()
+        return task
+    }
+}
+
+@Suite struct HandsInterruptTests {
+    private let modifierCodes = Set(KeyCodes.modifierKeys.values.map(Int64.init))
+
+    /// Hands over `poster`. A scroll with no point goes under the pointer (over the app in front) unless `unaimed` says
+    /// otherwise, and `pane` answers what scroll area is at a point (none by default).
+    private func hands(_ poster: RecordingPoster, brake: ActionBrake, speed: CursorSpeed = .slow,
+                       unaimed: (@Sendable () async -> CGPoint?)? = nil,
+                       pane: @escaping @Sendable (CGPoint) async -> ScrollPane? = { _ in nil }) -> CGEventHands {
+        CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: speed, brake: brake, poster: poster,
+                     pointer: { poster.pointer }, secureFocus: { false }, unaimedScroll: unaimed ?? { poster.pointer },
+                     scrollPane: pane)
+    }
+
+    @Test func aGlideCutOffPartWayNeverClicks() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        // The user grabs the mouse as the fifth glide sample is posted.
+        poster.onPost.withLock { $0 = { count in if count == 5 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: false)) {
+            try await hands.perform(.click(at: CGPoint(x: 900, y: 700), button: .left, count: 1))
+        }
+        #expect(poster.events.count == 5, "nothing after the next event boundary")
+        #expect(poster.count(of: .mouseMoved) == 5)
+        #expect(poster.count(of: .leftMouseDown) == 0 && poster.count(of: .leftMouseUp) == 0, "the click never lands")
+    }
+
+    @Test func typingCutOffPartWayStopsAtTheNextCharacter() async {
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        // A key the user presses lands while the third character goes out (its down and up are events 5 and 6).
+        poster.onPost.withLock { $0 = { count in if count == 6 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: true)) {
+            try await hands.perform(.type("hello there, see you at five", into: nil))
+        }
+        #expect(poster.events.map(\.text) == ["h", "h", "e", "e", "l", "l"], "three characters, then nothing")
+    }
+
+    @Test func aTakeoverDuringLongTextStopsBeforeTheNextChunk() async {
+        // Long text goes 20 UTF-16 units per event for speed; the brake is checked before every posted event, so a
+        // takeover lets through at most the chunk in flight.
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        let text = "Hi Anna, thanks for the notes from Tuesday. I'll send the revised budget tomorrow morning."
+        poster.onPost.withLock { $0 = { count in if count == 1 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await hands.perform(.type(text, into: nil)) }
+        let first = String(text.prefix(TextChunker.maxUnits))
+        #expect(poster.events.map(\.text) == [first, first], "the first chunk's down and up, then nothing")
+    }
+
+    @Test func aStopAfterPartOfTheTextLandedSaysSo() async {
+        // Stop once the Return of "Hi\nSee you at 5" is in: the first line may have been sent, so the Pilot must hear
+        // that part of the action happened (not a bare cancellation, which reads as nothing sent).
+        let poster = RecordingPoster(pointer: .zero)
+        let hands = hands(poster, brake: ActionBrake())
+        let task = TaskSlot()
+        let returnCode = Int64(KeyCodes.returnKey)
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in
+                if let last = poster.events.last, last.keyCode == returnCode, last.type == CGEventType.keyUp.rawValue {
+                    task.cancel()
+                }
+            }
+        }
+        let typing = task.start { try await hands.perform(.type("Hi\nSee you at 5", into: nil)) }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await typing.value }
+        #expect(!poster.events.map(\.text).contains("S"), "nothing after Stop")
+    }
+
+    @Test func aChordCutOffPartWayLetsGoOfTheModifiersItHeld() async {
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        let chord = KeyChord(modifiers: [.command, .shift, .option], key: "delete")
+        // Taken over once two of the three modifiers are down.
+        poster.onPost.withLock { $0 = { count in if count == 2 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: false)) { try await hands.perform(.keys(chord)) }
+        let codes = poster.events.map(\.keyCode)
+        let option = Int64(KeyCodes.modifierKeys[.option]!), shift = Int64(KeyCodes.modifierKeys[.shift]!)
+        #expect(codes == [option, shift, shift, option], "down in order, then up in reverse: nothing left held")
+        #expect(!codes.contains(Int64(KeyCodes.code(for: "delete")!)), "Empty Trash never fires")
+        let modifiers: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate]
+        #expect(CGEventFlags(rawValue: poster.events.last!.flags).intersection(modifiers).isEmpty)
+    }
+
+    @Test func aScrollCutOffPartWayEndsItsGesture() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 300, y: 300))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        poster.onPost.withLock { $0 = { count in if count == 3 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await hands.perform(.scroll(.down, at: nil)) }
+        let phases = poster.events.map(\.scrollPhase)
+        #expect(phases == [1, 2, 2, 4], "three ticks of eight, then the gesture ends")
+        #expect(poster.events.last?.scrollDelta == 0)
+    }
+
+    @Test func anEngagedBrakeStopsEveryActionBeforeItsFirstEventUntilReleased() async throws {
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake, speed: .instant)
+        brake.engage()
+        #expect(brake.engagedAt != nil)
+        await #expect(throws: ActionInterrupted(partial: false)) { try await hands.perform(.keys(KeyChord(key: "return"))) }
+        await #expect(throws: ActionInterrupted(partial: false)) { try await hands.perform(.type("hi", into: nil)) }
+        await #expect(throws: ActionInterrupted(partial: false)) { try await hands.perform(.openApp("Notes")) }
+        #expect(poster.events.isEmpty)
+        brake.release()
+        try await hands.perform(.keys(KeyChord(key: "return")))
+        #expect(poster.events.count == 2)
+        #expect(hands.lastPosted != nil)
+    }
+
+    @Test func aStopMidChordStillLetsGoOfEveryKey() async {
+        let poster = RecordingPoster(pointer: .zero)
+        let hands = hands(poster, brake: ActionBrake())
+        let chord = KeyChord(modifiers: [.command, .shift], key: "d")
+        let task = TaskSlot()
+        let dCode = Int64(KeyCodes.code(for: "d")!)
+        // Stopped while D is held down for Mail's Send.
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in if poster.events.last?.keyCode == dCode { task.cancel() } }
+        }
+        let running = task.start { try await hands.perform(.keys(chord)) }
+        _ = try? await running.value
+        #expect(running.isCancelled)
+        let codes = poster.events.map(\.keyCode)
+        #expect(codes.count == 6, "every key that went down came up: \(codes)")
+        #expect(Set(codes.prefix(3)) == Set(codes.suffix(3)))
+    }
+
+    @Test func aStopMidGlideNeverClicksAndAStopMidClickLetsTheButtonUp() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let hands = hands(poster, brake: ActionBrake())
+        let task = TaskSlot()
+        poster.onPost.withLock { $0 = { count in if count == 3 { task.cancel() } } }
+        let glide = task.start { try await hands.perform(.click(at: CGPoint(x: 800, y: 600), button: .left, count: 1)) }
+        await #expect(throws: CancellationError.self) { try await glide.value }
+        #expect(poster.count(of: .leftMouseDown) == 0)
+
+        // Already over the point: no glide. Stopped as the button goes down, it still comes up.
+        let here = RecordingPoster(pointer: CGPoint(x: 50, y: 50))
+        let still = self.hands(here, brake: ActionBrake())
+        let clicking = TaskSlot()
+        here.onPost.withLock { $0 = { count in if count == 1 { clicking.cancel() } } }
+        let click = clicking.start { try await still.perform(.click(at: CGPoint(x: 50, y: 50), button: .left, count: 1)) }
+        _ = try? await click.value
+        #expect(click.isCancelled)
+        #expect(here.events.map(\.type) == [CGEventType.leftMouseDown.rawValue, CGEventType.leftMouseUp.rawValue])
+    }
+
+    @Test func aBrakeAfterTheLastGlideSampleStillKeepsTheClickFromLanding() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        let target = CGPoint(x: 600, y: 400)
+        // The user grabs the mouse as the glide's last sample (the target itself) goes out.
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in if poster.events.last?.location == target { brake.engage() } }
+        }
+        await #expect(throws: ActionInterrupted(partial: false)) {
+            try await hands.perform(.click(at: target, button: .left, count: 1))
+        }
+        #expect(poster.count(of: .mouseMoved) > 1)
+        #expect(poster.count(of: .leftMouseDown) == 0, "the click never lands")
+    }
+
+    @Test func anEngagedBrakeKeepsAClickWithNoGlideAndAnAXPressFromLanding() async {
+        // Already over the point: nothing to glide, so the click's own check is the only one.
+        let poster = RecordingPoster(pointer: CGPoint(x: 50, y: 50))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        brake.engage()
+        await #expect(throws: ActionInterrupted(partial: false)) {
+            try await hands.perform(.click(at: CGPoint(x: 50, y: 50), button: .left, count: 1))
+        }
+        #expect(poster.events.isEmpty)
+        // A press never reaches Accessibility: this control is gone, which a press would have found out and refused.
+        let gone = UIElement(id: 4242, role: "AXButton", label: "Send", frame: .zero)
+        await #expect(throws: ActionInterrupted(partial: false)) { try await hands.perform(.press(gone)) }
+        #expect(poster.events.isEmpty)
+    }
+
+    @Test func stopWinsOverAnEngagedBrake() async {
+        // Stop while the brake is on: the task ends (CancellationError), where a brake alone would pause it.
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake, speed: .instant)
+        brake.engage()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let task = Task {
+            for await _ in gate {}
+            try await hands.perform(.keys(KeyChord(key: "return")))
+        }
+        task.cancel()
+        open.finish()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(poster.events.isEmpty)
+    }
+
+    @Test func anAppOpeningWhenTheUserTakesOverIsNeverBroughtForward() async {
+        // The user took over while the app launched: waiting for it stops, before the nudge that would raise it over
+        // the user's work.
+        let brake = ActionBrake()
+        let hands = hands(RecordingPoster(pointer: .zero), brake: brake, speed: .instant)
+        brake.engage()
+        let started = ContinuousClock.now
+        await #expect(throws: ActionInterrupted(partial: false)) {
+            try await hands.waitUntilFrontmost(pid: 999_999, timeout: Starved.patience)
+        }
+        #expect(started.duration(to: .now) < Starved.patience - Starved.lag,
+                "stopped waiting rather than running out the timeout")
+    }
+
+    @Test func eachTakeoverMeasuresHowLongInputWentOnAfterIt() async throws {
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        #expect(brake.overruns.isEmpty)
+        poster.onPost.withLock { $0 = { count in if count == 5 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted.self) {
+            try await hands.perform(.click(at: CGPoint(x: 900, y: 700), button: .left, count: 1))
+        }
+        #expect(brake.overruns.count == 1, "measured while still engaged")
+        brake.release()
+        poster.onPost.withLock { $0 = nil }
+        // The task goes on after Resume: its later events are no input after that takeover.
+        try await Task.sleep(for: .milliseconds(60))
+        try await hands.perform(.keys(KeyChord(key: "return")))
+        let overruns = brake.overruns
+        #expect(overruns.count == 1)
+        #expect((overruns.first ?? .seconds(1)) < .milliseconds(30), "\(overruns)")
+        // A second takeover is measured on its own.
+        brake.engage()
+        brake.release()
+        #expect(brake.overruns.count == 2 && brake.overruns.last == .zero, "nothing posted after it")
+    }
+
+    @Test func stopMeasuresHowLongInputWentOnAfterIt() async {
+        // For the live check that Stop ends input at once (G3): Stop mid-glide, as Escape twice or Ctrl-C does.
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        #expect(brake.stopOverrun == nil, "not stopped")
+        let task = TaskSlot()
+        poster.onPost.withLock { $0 = { count in
+            if count == 3 {
+                brake.stopped()
+                task.cancel()
+            }
+        } }
+        let glide = task.start { try await hands.perform(.click(at: CGPoint(x: 800, y: 600), button: .left, count: 1)) }
+        _ = try? await glide.value
+        let overrun = brake.stopOverrun ?? .seconds(1)
+        #expect(overrun < .milliseconds(30), "\(overrun)")
+        #expect(!brake.isEngaged, "Stop doesn't engage the brake")
+    }
+
+    @Test func eachRunIsMeasuredOnItsOwn() async throws {
+        // The app and `superdive listen` run many tasks with one brake: a run's Stop and takeovers are its own.
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        brake.stopped()
+        brake.engage()
+        brake.release()
+        #expect(brake.stopOverrun != nil && brake.overruns.count == 1)
+        #expect(brake.measurements.count == 2)
+        #expect(brake.measurements.first?.hasPrefix("takeover → last synthetic event: ") == true)
+        #expect(brake.measurements.last?.hasPrefix("stop → last synthetic event: ") == true)
+        brake.engage()
+        brake.runStarted()
+        #expect(!brake.isEngaged, "the run starts free")
+        #expect(brake.stopOverrun == nil && brake.overruns.isEmpty && brake.measurements.isEmpty)
+        // Stop in this run is measured from now, not from the first Stop of the session.
+        try await hands.perform(.keys(KeyChord(key: "a")))
+        brake.stopped()
+        #expect(brake.stopOverrun == .zero, "nothing posted after this Stop")
+    }
+
+    @Test func modifierKeysAreKnown() {
+        #expect(modifierCodes.count == KeyModifier.allCases.count)
+    }
+}
+
+/// Scrolling where the step says (G5): a pane the keyboard focus isn't in, and a scroll with no point.
+@Suite struct HandsScrollPlaceTests {
+    private let keyTypes: Set<UInt32> = [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue,
+                                         CGEventType.flagsChanged.rawValue]
+
+    private func hands(_ poster: RecordingPoster, unaimed: @escaping @Sendable () async -> CGPoint? = { nil },
+                       pane: @escaping @Sendable (CGPoint) async -> ScrollPane?) -> CGEventHands {
+        CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: .instant, brake: ActionBrake(),
+                     poster: poster, pointer: { poster.pointer }, secureFocus: { false }, unaimedScroll: unaimed,
+                     scrollPane: pane)
+    }
+
+    @Test func toTheBottomOfAPaneTheFocusIsntInScrollsThatPaneByTheWheel() async throws {
+        // Finder: the file list has the focus, the step named the sidebar. End and cmd+down would go to the file list,
+        // and cmd+down there opens the selected file.
+        let sidebar = CGPoint(x: 200, y: 300)
+        let poster = RecordingPoster(pointer: sidebar)
+        let positions = Mutex<[Double]>([0.2, 0.6, 1.0])
+        let hands = hands(poster) { _ in
+            ScrollPane(position: positions.withLock { $0.isEmpty ? 1 : $0.removeFirst() }, holdsFocus: false)
+        }
+        try await hands.perform(.scroll(.bottom, at: sidebar))
+        #expect(poster.events.filter { keyTypes.contains($0.type) }.isEmpty, "no key reaches the focus")
+        let wheel = poster.events.filter { $0.type == CGEventType.scrollWheel.rawValue }
+        #expect(wheel.count == 2 * (CGEventHands.scrollSteps + 1), "two gestures, until it got to the bottom")
+        #expect(wheel.allSatisfy { $0.location == sidebar })
+        #expect(wheel.filter { $0.scrollPhase != 4 }.allSatisfy { $0.scrollDelta < 0 }, "down")
+
+        // Already at the top: nothing to do.
+        let top = RecordingPoster(pointer: sidebar)
+        try await self.hands(top) { _ in ScrollPane(position: 0, holdsFocus: false) }.perform(.scroll(.top, at: sidebar))
+        #expect(top.events.isEmpty)
+    }
+
+    @Test func toTheBottomOfThePaneTheFocusIsInPressesEnd() async throws {
+        let list = CGPoint(x: 600, y: 400)
+        let end = Int64(KeyCodes.code(for: "end")!), down = Int64(KeyCodes.code(for: "down")!)
+        // End didn't get there (a web text field): cmd+down, into the same pane.
+        let poster = RecordingPoster(pointer: list)
+        try await hands(poster) { _ in ScrollPane(position: 0.5, holdsFocus: true) }.perform(.scroll(.bottom, at: list))
+        let pressed = poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.keyCode)
+        #expect(pressed.contains(end) && pressed.contains(down))
+        #expect(poster.count(of: .scrollWheel) == 0)
+        // No scroll area there to read: End alone, never cmd+down (enclosing folder in Finder, for cmd+up).
+        let unknown = RecordingPoster(pointer: list)
+        try await hands(unknown) { _ in nil }.perform(.scroll(.bottom, at: list))
+        let keys = unknown.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.keyCode)
+        #expect(keys == [end])
+    }
+
+    @Test func aScrollWithNoPointNeverLandsOverAnotherApp() async throws {
+        // The pointer was left over another app: the scroll goes into the front app's window, the pointer first.
+        let window = CGPoint(x: 500, y: 400)
+        let poster = RecordingPoster(pointer: CGPoint(x: 1500, y: 900))
+        try await hands(poster, unaimed: { window }, pane: { _ in nil }).perform(.scroll(.down, at: nil))
+        let wheel = poster.events.filter { $0.type == CGEventType.scrollWheel.rawValue }
+        #expect(!wheel.isEmpty && wheel.allSatisfy { $0.location == window })
+        #expect(poster.pointer == window, "the window under the pointer is what scrolls")
+        // The app in front has no window on screen: nothing scrolls.
+        let none = RecordingPoster(pointer: CGPoint(x: 1500, y: 900))
+        await #expect(throws: SuperdiveError.self) {
+            try await hands(none, unaimed: { nil }, pane: { _ in nil }).perform(.scroll(.down, at: nil))
+        }
+        #expect(none.events.isEmpty)
+    }
+
+    @Test func anUnaimedScrollGoesIntoTheFrontAppsWindow() {
+        func window(_ pid: pid_t, _ frame: CGRect, layer: Int = 0) -> [String: Any] {
+            [kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowLayer as String: NSNumber(value: layer),
+             kCGWindowBounds as String: frame.dictionaryRepresentation as NSDictionary]
+        }
+        let screens = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let windows = [window(30, CGRect(x: 1700, y: 0, width: 30, height: 24), layer: 25),  // a menu-bar item
+                       window(50, CGRect(x: 1000, y: 500, width: 900, height: 500)),           // another app, on top
+                       window(40, CGRect(x: 100, y: 100, width: 800, height: 600))]            // the app in front
+        func point(_ pointer: CGPoint, front: pid_t, in list: [[String: Any]] = windows) -> CGPoint? {
+            AXAccessibility.unaimedScrollPoint(pointer: pointer, front: front, windows: list, screens: screens, excluding: 1)
+        }
+        #expect(point(CGPoint(x: 300, y: 300), front: 40) == CGPoint(x: 300, y: 300), "over its window: the pane pointed at")
+        #expect(point(CGPoint(x: 1500, y: 900), front: 40) == CGPoint(x: 500, y: 400), "over another app's: its middle")
+        let halfOff = [window(40, CGRect(x: -400, y: 100, width: 800, height: 600))]
+        #expect(point(CGPoint(x: 1500, y: 900), front: 40, in: halfOff) == CGPoint(x: 200, y: 400), "its part on screen")
+        #expect(point(CGPoint(x: 1500, y: 900), front: 30) == nil, "no window of its own: nowhere")
+    }
+}

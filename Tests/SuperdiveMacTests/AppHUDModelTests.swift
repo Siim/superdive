@@ -112,6 +112,27 @@ private func until(_ condition: () -> Bool) async {
         #expect(hud.isTaskActive)
     }
 
+    @Test func talkWhileATaskIsStillBeingPreparedPausesIt() {
+        // The request went off; the task's first state hasn't arrived (the HUD still knows only the last task's Done).
+        apply(.state(.routing), .state(.acting), .state(.done), .outcome(.done(nil)))
+        session.hasTask = true
+        session.tasksStarted = 1
+        hud.correctByVoice()
+        #expect(session.calls == ["pause", "startListening"], "it doesn't act while the user talks the correction")
+    }
+
+    @Test func aTakeoverDuringACountdownHoldsTheStepInsteadOfDecliningIt() {
+        // Talk's own modifier is a takeover: the task pauses, and the step waits for an explicit answer after Resume
+        // (the session shows its card again), so talking never declines the step and ends the task.
+        session.confirmMode = .countdown(.seconds(5))
+        let send = Step(kind: .key, keys: "return", risky: true)
+        apply(.state(.routing), .state(.acting), .confirm(send), .state(.confirming))
+        #expect(hud.countdown != nil)
+        apply(.state(.paused))
+        #expect(hud.countdown == nil, "nothing goes ahead by itself")
+        #expect(!session.calls.contains("answer false"))
+    }
+
     @Test func resumeWithoutTheFieldResumesAtOnce() {
         apply(.state(.routing), .state(.acting), .state(.paused))
         hud.resume()

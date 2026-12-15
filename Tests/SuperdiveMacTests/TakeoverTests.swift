@@ -1,4 +1,5 @@
 import CoreGraphics
+import Synchronization
 import Testing
 @testable import SuperdiveMac
 
@@ -73,19 +74,49 @@ import Testing
         #expect(filter.handle(.init(kind: .flagsChanged, time: 0)) == .takeover)
     }
 
-    @Test func doubleEscapeWithin600ms() {
+    @Test func doubleEscapeWithinOneSecond() {
         var filter = TakeoverFilter()
+        #expect(filter.escapeWindow == 1.0, "Skydive's window")
         #expect(filter.handle(key(escape, at: 10.0)) == .ignore, "the first Escape is not a takeover")
-        #expect(filter.handle(key(escape, at: 10.6)) == .doubleEscape)
+        #expect(filter.handle(key(escape, at: 10.95)) == .doubleEscape)
         // A third Escape starts over.
-        #expect(filter.handle(key(escape, at: 10.7)) == .ignore)
+        #expect(filter.handle(key(escape, at: 11.0)) == .ignore)
     }
 
     @Test func slowEscapesDontStop() {
         var filter = TakeoverFilter()
         #expect(filter.handle(key(escape, at: 1.0)) == .ignore)
-        #expect(filter.handle(key(escape, at: 1.61)) == .ignore)
-        #expect(filter.handle(key(escape, at: 2.0)) == .doubleEscape, "the late one re-armed the stop")
+        #expect(filter.handle(key(escape, at: 2.01)) == .ignore)
+        #expect(filter.handle(key(escape, at: 2.5)) == .doubleEscape, "the late one re-armed the stop")
+    }
+
+    @Test func outsideATaskOnlyEscapeTwiceCounts() {
+        var filter = TakeoverFilter()
+        filter.escapeOnly = true
+        filter.reset(anchor: .zero)
+        // Talking a request in: nothing the user does is a takeover.
+        #expect(filter.handle(move(400, 300)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 400, y: 300), time: 0)) == .ignore)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 400, y: 300), time: 0)) == .ignore)
+        #expect(filter.handle(key(0, at: 0.5)) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 0.6)) == .ignore)
+        // Escape twice still stops, and moving the pointer between the two doesn't break the pair.
+        #expect(filter.handle(key(escape, at: 1.0)) == .ignore)
+        #expect(filter.handle(move(900, 700, at: 1.2)) == .ignore)
+        #expect(filter.handle(key(escape, at: 1.4)) == .doubleEscape)
+        // Back to a task: the same input is a takeover again.
+        filter.escapeOnly = false
+        #expect(filter.handle(key(0, at: 2.0)) == .takeover)
+    }
+
+    @Test func escapeTwiceStopsAcrossTheSwitchFromEscapeAloneToTakeover() {
+        // The first Escape while the request was spoken, the second once the task's takeover started.
+        var filter = TakeoverFilter()
+        filter.escapeOnly = true
+        #expect(filter.handle(key(escape, at: 1.0)) == .ignore)
+        filter.escapeOnly = false
+        filter.reset(anchor: .zero)
+        #expect(filter.handle(key(escape, at: 1.4)) == .doubleEscape)
     }
 
     @Test func autorepeatAndSyntheticEscapesDontCount() {
@@ -286,5 +317,62 @@ import Testing
             #expect(TakeoverMonitor.eventMask & (CGEventMask(1) << CGEventMask(type.rawValue)) != 0)
         }
         #expect(TakeoverMonitor.eventMask & (CGEventMask(1) << CGEventMask(CGEventType.keyUp.rawValue)) == 0)
+    }
+
+    @Test func everyInputOfTheUsersIsTimedOverTheHUDToo() {
+        // What auto-resume waits on: input that isn't a takeover counts as well (moves over the HUD), Superdive's own and
+        // jitter don't.
+        var filter = TakeoverFilter()
+        filter.reset(anchor: CGPoint(x: 100, y: 100))
+        #expect(filter.lastUserInput == nil)
+        #expect(filter.handle(move(102, 101, at: 1)) == .ignore)
+        #expect(filter.lastUserInput == nil, "jitter")
+        #expect(filter.handle(move(400, 300, at: 2, synthetic: true)) == .ignore)
+        #expect(filter.lastUserInput == nil, "Superdive's own move")
+        let overHUD = TakeoverFilter.Input(kind: .mouseMoved, location: CGPoint(x: 420, y: 310), time: 3, isExcluded: true)
+        #expect(filter.handle(overHUD) == .ignore, "over the HUD: no takeover")
+        #expect(filter.lastUserInput == 3, "but the user's input")
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 420, y: 310), time: 4, isExcluded: true)) == .ignore)
+        #expect(filter.lastUserInput == 4)
+        #expect(filter.handle(key(escape, at: 5)) == .ignore, "one Escape is no takeover")
+        #expect(filter.lastUserInput == 5)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 6, isSynthetic: true)) == .ignore)
+        #expect(filter.lastUserInput == 5)
+        #expect(filter.handle(move(600, 300, at: 7)) == .takeover)
+        #expect(filter.lastUserInput == 7)
+    }
+}
+
+@Suite struct TakeoverMonitorBrakeTests {
+    private func moved(to point: CGPoint) -> CGEvent {
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!
+    }
+
+    @Test func aTakeoverEngagesTheBrakeBeforeItsCallbackRuns() {
+        let monitor = TakeoverMonitor()
+        let brake = ActionBrake()
+        monitor.brake = brake
+        let engagedAtCallback = Mutex<[Bool]>([])
+        monitor.onTakeover = { engagedAtCallback.withLock { $0.append(brake.isEngaged) } }
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 100, y: 100)))
+        #expect(!brake.isEngaged, "the first move only sets where the pointer is")
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 300, y: 250)))
+        #expect(brake.isEngaged)
+        #expect(engagedAtCallback.withLock { $0 } == [true], "engaged on the tap's thread, before any hop")
+        #expect(monitor.userInputAt != nil)
+    }
+
+    @Test func inputThatIsNoTakeoverLeavesTheBrakeAlone() {
+        let monitor = TakeoverMonitor()
+        let brake = ActionBrake()
+        monitor.brake = brake
+        monitor.reviewing = true
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 100, y: 100)))
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 300, y: 250)))
+        #expect(!brake.isEngaged, "travel to the review card")
+        monitor.escapeOnly = true
+        monitor.reviewing = false
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 600, y: 500)))
+        #expect(!brake.isEngaged, "no task: nothing to brake")
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import os
 import SuperdiveMac
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.Action
@@ -56,6 +57,16 @@ import struct SuperdiveCore.TypedTexts
 ///   planned ahead (`Pilot.prepare`): screen capture starts then (and the indicator shows it), so that plan sees the
 ///   screen as one made at commit does; `run` adopts it when the sentence matches. Words that never become a request
 ///   drop it, and capture stops again.
+/// - User input wins mid-action: a takeover, a pause asked for on the HUD (a correction) or the screen locking engages
+///   the brake (`ActionBrake`), so the action in flight stops at its next event; Resume and each new run release it.
+///   Stop cancels the task, which Hands check at the same boundaries.
+/// - Escape twice stops at every moment (`StopWatch`): while the user talks a request in with no task, the tap runs
+///   hearing only Escape twice. A task won't start on a locked Mac, and a running one pauses when it locks.
+/// - Opt-in auto-resume (`AutoResume`, off by default): after a takeover the task goes on once the user has let go for
+///   a few seconds, counting down on the paused HUD; any input while it counts down (over the HUD too) cancels it, and
+///   the task waits for Resume. Never while the user corrects the task, talks, left a review card, or after a lock.
+///   Secure input (a password typed, which the tap can't see) holds the wait, and a countdown that runs out goes on only
+///   with the task's app already in front: it never brings that app forward under the user's hands.
 @MainActor
 @Observable
 final class LiveSessionController: SessionController {
@@ -103,8 +114,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var watch = TaskWatch()
     /// The explicit review whose card the HUD shows (or will show again), while it waits.
     @ObservationIgnored private var review: ShownReview?
-    /// The Guard request of the countdown review whose card the HUD shows.
-    @ObservationIgnored private var countdownReview: Int?
+    /// The countdown review whose card the HUD shows. A takeover holds it as `review` for an explicit answer.
+    @ObservationIgnored private var countdownReview: ShownReview?
     /// The user took over while `review` waited: the task is paused and the card comes back on Resume.
     @ObservationIgnored private var reviewHeld = false
     /// The Guard request of a card shown again after Resume. The Pilot stays paused until it is answered.
@@ -124,6 +135,17 @@ final class LiveSessionController: SessionController {
     /// Drops a plan made ahead for words that never became a request. The next run waits for it, so it can't stop that run.
     @ObservationIgnored private var dropPlanAhead: Task<Void, Never>?
     @ObservationIgnored private var lastPrewarm: ContinuousClock.Instant?
+    /// Pauses a running task when the screen locks.
+    @ObservationIgnored private let screenLock = ScreenLockMonitor()
+    /// Opt-in: going on by itself once the user lets go after taking over.
+    @ObservationIgnored private var autoResume = AutoResume()
+    @ObservationIgnored private var autoResumeTimer: Task<Void, Never>?
+    /// The countdown the paused HUD shows, while it does.
+    @ObservationIgnored private var countdownNotice: String?
+    /// The user is correcting the paused task in the HUD's text field: it doesn't go on by itself meanwhile.
+    @ObservationIgnored private var correcting = false
+    /// The task paused because the Mac locked: it goes on only when the user presses Resume, never by itself.
+    @ObservationIgnored private var pausedByLock = false
 
     private struct ShownReview {
         let number: Int
@@ -152,6 +174,8 @@ final class LiveSessionController: SessionController {
         gate.onResolve = { [weak self] number in
             Task { @MainActor in self?.reviewEnded(number) }
         }
+        screenLock.onLock = { [weak self] in self?.screenLocked() }
+        screenLock.onUnlock = { [weak self] in self?.screenUnlocked() }
         trackUserApp()
     }
 
@@ -166,6 +190,13 @@ final class LiveSessionController: SessionController {
             _ = self.settings.app.listenToComputerAudio
             self.listener.syncComputerAudio()
         }
+        // Escape twice stops at every moment, also while the user talks a request in.
+        observeChanges { [weak self] in
+            guard let self else { return }
+            _ = self.listener.micLive
+            self.syncStopWatch()
+        }
+        screenLock.start()
         warm(currentEngine(jevKey: keys.key(.jev)))
     }
 
@@ -185,6 +216,9 @@ final class LiveSessionController: SessionController {
             // What the user did before correcting is accounted for in the correction.
             monitor.clearPassiveInput()
             pausePending = false
+            resetAutoResume()
+            correcting = false
+            pausedByLock = false
             clearNotice()
             updateMonitor()
             // The HUD moves on to the corrected run now (its card, Paused and Resume go), as the replaced run's last
@@ -207,25 +241,32 @@ final class LiveSessionController: SessionController {
     /// Talk. During a task the HUD has already paused it, and the sentence is a correction.
     func startListening() {
         guard !listener.micLive else { return }
+        // A correction by voice: the task doesn't go on by itself while the user talks.
+        cancelAutoResume()
         clearNotice()
         if let problem = listener.start() { return voiceFailed(problem) }
     }
 
-    /// Talk again: what is still being said is committed and runs.
+    /// Talk again, or the HUD's mic button: what is still being said is committed and runs.
     func stopListening() {
         listener.finish()
     }
 
     func pause() {
         guard runner != nil, !stopping else { return }
+        // Asked for on the HUD (a correction): the action in flight stops at its next event too.
+        engine?.services.brake.engage()
         pauseSoon()
     }
 
     func stop() {
         if listener.stop() { listeningEnded() }
         endReview()
+        resetAutoResume()
         clearNotice()
         guard let runner else { return }
+        // For the live check that Stop ends input at once (the Stop button, Escape twice).
+        engine?.services.brake.stopped()
         // Over for the user: Talk now listens for a new request, and a request is a new task.
         stopping = true
         hasTask = false
@@ -233,11 +274,23 @@ final class LiveSessionController: SessionController {
     }
 
     func resume() {
+        resume(byUser: true)
+    }
+
+    /// `byUser`: Resume pressed; false when auto-resume's countdown ran out (`countDownToResume`).
+    private func resume(byUser: Bool) {
         guard let runner, !stopping, let engine else { return }
+        // Nothing acts on a locked Mac: the task stays paused until the user is back.
+        if ScreenLock.isLocked() { return screenLocked() }
         watch.resumed()
         pausePending = false
+        resetAutoResume()
+        pausedByLock = false
+        correcting = false
         clearNotice()
-        allowTripBack()
+        // Clicked on the HUD, the pointer's trip back isn't a takeover. Not after a countdown: nothing was clicked, and
+        // the user's hand may be on the mouse (over the HUD, where moves don't take over), so any move is theirs.
+        if byUser { allowTripBack() }
         // A review still waiting (the user stepped away from it, or it came while they were in control) is answered
         // first: resuming the Pilot now would take its card away while the Guard still waits.
         let waiting = review.flatMap { gate.isPending(request: $0.number) ? $0 : nil }
@@ -280,6 +333,7 @@ final class LiveSessionController: SessionController {
                 // Capture starts first; the Pilot's next look waits for it, so it re-observes before acting.
                 engine.eyes.resume()
                 screenObserved = true
+                engine.services.brake.release()
                 await engine.pilot.resume()
             }
         }
@@ -289,7 +343,7 @@ final class LiveSessionController: SessionController {
         let shown = review
         // Only the request whose card the HUD shows: a card left over from a request that has ended (declined with a
         // replaced run) can't answer a newer one.
-        let number = shown?.number ?? countdownReview
+        let number = shown?.number ?? countdownReview?.number
         let reshown = reviewReshown
         review = nil
         countdownReview = nil
@@ -301,8 +355,10 @@ final class LiveSessionController: SessionController {
         guard let number, gate.isPending(request: number) else { return }
         if approved { relay.approved() }
         gate.answer(approved, request: number)
-        if reshown == number, let pilot = engine?.pilot {
+        if reshown == number, let engine {
             // The card came back after Resume with the Pilot still paused: it goes on now.
+            engine.services.brake.release()
+            let pilot = engine.pilot
             Task { await pilot.resume() }
         } else if approved, watch.paused {
             // Answered while the user is in control: the Pilot acts only after Resume, which brings back the app the
@@ -314,6 +370,11 @@ final class LiveSessionController: SessionController {
 
     func untilActionsFinish() async {
         guard runner != nil, let engine else { return }
+        // The HUD takes the keyboard for a correction: the typing in flight stops before its next posted event, and the
+        // task doesn't go on by itself meanwhile.
+        engine.services.brake.engage()
+        correcting = true
+        cancelAutoResume()
         // Before the run exists there is nothing to pause yet: it is paused as soon as it does.
         if !watch.paused { pausePending = true }
         await engine.pilot.pause()
@@ -333,6 +394,8 @@ final class LiveSessionController: SessionController {
 
     /// The longest the pointer's trip back from the HUD after Approve or Resume can last without counting as a takeover.
     static let pointerGrace: Duration = .seconds(1)
+    /// Where the takeover and stop measurements go (`ActionBrake.measurements`).
+    static let log = Logger(subsystem: "com.haugas.superdive", category: "safety")
     /// A shortcut opens the Jev connection again only after this long.
     static let prewarmInterval: Duration = .seconds(20)
     /// What a point-only task (Setup's first task) says when the Pilot tries to act.
@@ -376,6 +439,8 @@ final class LiveSessionController: SessionController {
         hasTask = true
         stopping = false
         runner = Task { await drive(text, replacing: previous, correcting: correcting, pointOnly: pointOnly, id: id) }
+        // Escape twice stops it while it plans and capture starts, before `prepare` turns takeover on.
+        syncStopWatch()
     }
 
     private func drive(_ text: String, replacing previous: Task<Void, Never>?, correcting: Bool, pointOnly: Bool,
@@ -387,6 +452,9 @@ final class LiveSessionController: SessionController {
             relay.runStarted()
             ran = true
             engine.hands.refusal = pointOnly ? Self.pointOnlyRefusal : nil
+            // A takeover before the run is the run's pause (`pausePending`), not a brake on its first action. The run's
+            // takeovers and Stop are measured on their own (`ActionBrake.measurements`).
+            engine.services.brake.runStarted()
             let pilot = engine.pilot
             async let outcome = pilot.run(text)
             await pauseIfTakenOver(pilot)
@@ -424,6 +492,7 @@ final class LiveSessionController: SessionController {
     /// emits nothing: the HUD shows Paused and its Resume again, and capture stays off.
     private func holdPaused(notice message: String?) {
         pausePending = false
+        cancelAutoResume()
         watch.hold()
         updateMonitor()
         if let pilot = engine?.pilot { Task { await pilot.pause() } }
@@ -451,6 +520,11 @@ final class LiveSessionController: SessionController {
     /// Everything a run needs: the permissions, the Jev key, an engine for the current settings, screen capture,
     /// takeover and the user's app in front. Says why and returns nil when the task can't run.
     private func prepare(continuing: Bool) async -> Engine? {
+        // Nothing acts on a locked Mac: say so, rather than fail later on blank frames.
+        if ScreenLock.isLocked() {
+            fail(ScreenLock.lockedMessage, setup: false, fresh: !continuing)
+            return nil
+        }
         if let missing = Permission.setupRows.first(where: { $0.isRequired && Permissions.status($0) != .granted }) {
             fail("Superdive needs \(missing.title) before it can act. Allow it in Setup.", setup: true, fresh: !continuing)
             return nil
@@ -473,6 +547,8 @@ final class LiveSessionController: SessionController {
         }
         screenObserved = true
         do {
+            // From Escape twice alone (while the request was spoken) to full takeover.
+            monitor.escapeOnly = false
             try monitor.start()
         } catch {
             fail("Superdive needs Input Monitoring so you can take over at any moment. Allow it in Setup.", setup: true,
@@ -495,7 +571,14 @@ final class LiveSessionController: SessionController {
         runner = nil
         stopping = false
         hasTask = false
-        monitor.stop()
+        resetAutoResume()
+        correcting = false
+        pausedByLock = false
+        // Takeover goes; Escape twice stays while the user is talking.
+        syncStopWatch()
+        // For the live takeover and stop checks: how long synthetic input went on after each (Console: subsystem
+        // com.haugas.superdive, category safety).
+        for line in engine?.services.brake.measurements ?? [] { Self.log.info("\(line, privacy: .public)") }
         engine?.eyes.end()
         engine?.hands.refusal = nil
         screenObserved = false
@@ -564,7 +647,7 @@ final class LiveSessionController: SessionController {
 
     /// The gate stopped waiting on request `number`, however that came about.
     private func reviewEnded(_ number: Int) {
-        guard review?.number == number || countdownReview == number else { return }
+        guard review?.number == number || countdownReview?.number == number else { return }
         clearReview()
     }
 
@@ -574,6 +657,8 @@ final class LiveSessionController: SessionController {
     private func leftReview() {
         guard reviewing != nil, let engine else { return }
         reviewHeld = true
+        // The card waits for an explicit answer: nothing goes on by itself.
+        cancelAutoResume()
         guard reviewReshown == nil else {
             // A card shown again after Resume: the Pilot never resumed, so pausing it changes nothing and the card
             // would stay up. The task is paused here instead; the card goes, and Resume shows it again.
@@ -601,11 +686,151 @@ final class LiveSessionController: SessionController {
         continuation.yield(.state(.confirming))
     }
 
-    /// The user took over (on the tap thread, which has already asked the Pilot to pause). A run that hasn't started
-    /// yet (the task starting, or a correction restarting it) couldn't be paused: it is, as soon as it exists.
+    /// The user took over (on the tap thread, which has already asked the Pilot to pause and engaged the brake), or gave
+    /// input again while paused. A run that hasn't started yet (the task starting, or a correction restarting it)
+    /// couldn't be paused: it is, as soon as it exists. With auto-resume on, it waits for the user to let go
+    /// (`armAutoResume`).
     private func tookOver() {
+        armAutoResume()
         guard runner != nil, !watch.paused else { return }
         pausePending = true
+    }
+
+    // MARK: Stop, lock and auto-resume
+
+    /// Escape twice stops at every moment (`StopWatch`): with a task the tap watches everything (`prepare` starts it),
+    /// and hears Escape twice from the moment the task is asked for; while the user talks a request in, it hears only
+    /// Escape twice; with neither it is off.
+    private func syncStopWatch() {
+        let mode = StopWatch.mode(taskRunning: runner != nil, micLive: listener.micLive)
+        switch StopWatch.change(for: mode, armed: monitor.isArmed) {
+        case .keep:
+            break
+        case .escapeOnly:
+            monitor.escapeOnly = true
+            // Without Input Monitoring, the Stop button still stops.
+            if !monitor.isArmed { try? monitor.start() }
+        case .stop:
+            monitor.stop()
+            monitor.escapeOnly = false
+        }
+    }
+
+    /// The screen locked while a task runs: the action in flight stops at its next event, and the task pauses until the
+    /// user unlocks and presses Resume. It never goes on by itself meanwhile, and the HUD says why until then.
+    private func screenLocked() {
+        guard runner != nil, !stopping, let engine else { return }
+        engine.services.brake.engage()
+        pausedByLock = true
+        cancelAutoResume()
+        pauseSoon()
+        keepNotice(ScreenLock.pausedMessage)
+    }
+
+    /// Unlocked again: the task paused for the lock waits for Resume, and the HUD says so.
+    private func screenUnlocked() {
+        guard pausedByLock, runner != nil, !stopping else { return }
+        keepNotice(ScreenLock.unlockedMessage)
+    }
+
+    /// The user took over or gave input while paused: with auto-resume on, the task goes on once they have let go for
+    /// the set time (`AutoResume`). Not while they correct the task, answer a review they left or talk, nor after the
+    /// Mac locked. Called for every takeover event, so it stays cheap: the lock state is read only by the countdown.
+    private func armAutoResume() {
+        guard mayAutoResume() else { return cancelAutoResume() }
+        let seconds = min(max(settings.app.autoResumeSeconds, AutoResume.secondsRange.lowerBound),
+                          AutoResume.secondsRange.upperBound)
+        autoResume.delay = .seconds(seconds)
+        autoResume.input(at: .now)
+        guard autoResume.isWaiting else { return endCountdown() }
+        guard autoResumeTimer == nil else { return }
+        autoResumeTimer = Task { [weak self] in await self?.countDownToResume() }
+    }
+
+    private func mayAutoResume() -> Bool {
+        AutoResume.mayWait(enabled: settings.app.autoResume, taskRunning: runner != nil, stopping: stopping,
+                           correcting: correcting, reviewHeld: reviewHeld, micLive: listener.micLive, locked: pausedByLock)
+    }
+
+    /// Shows the countdown on the paused HUD once the user has let go, and resumes when it is over. Input the takeover
+    /// doesn't report (moves over the HUD) counts too: any input while the countdown shows cancels it (`AutoResume`).
+    private func countDownToResume() async {
+        while !Task.isCancelled {
+            if let input = monitor.userInputAt, let last = autoResume.lastInput, input > last {
+                autoResume.input(at: input)
+            }
+            let now = ContinuousClock.now
+            // Keys typed under secure input (a password field, Secure Keyboard Entry) never reach the takeover tap: the
+            // user may be typing, so the wait holds until it ends. So does a button or modifier held still (a drag).
+            if AXAccessibility.shared.isSecureInputActive() || Self.userHoldsInput() { autoResume.hold(at: now) }
+            guard autoResume.isWaiting, mayAutoResume() else { return endCountdown() }
+            if autoResume.isDue(at: now) {
+                // Locked since (the notification may come late): it waits for the user.
+                if ScreenLock.isLocked() { return screenLocked() }
+                autoResumeTimer = nil
+                // Only when the task's app is already in front: bringing it forward would put the user's next keys,
+                // meant for the app they went to, there. Input after this (clicking that app) starts a new wait.
+                let waiting = review.flatMap { gate.isPending(request: $0.number) ? $0 : nil }
+                let target = waiting?.app ?? taskApp
+                guard AutoResume.goesOn(target: target?.processIdentifier, targetQuit: target?.isTerminated ?? false,
+                                        front: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                        own: ProcessInfo.processInfo.processIdentifier) else {
+                    cancelAutoResume()
+                    return keepNotice(HUDCopy.notResumingElsewhere(app: target?.localizedName))
+                }
+                // Resume looks at the screen again before acting.
+                return resume(byUser: false)
+            }
+            if let left = autoResume.secondsLeft(at: now), watch.paused {
+                let shown = HUDCopy.resuming(in: left)
+                if notice != shown {
+                    notice = shown
+                    countdownNotice = shown
+                }
+            } else if let shown = countdownNotice {
+                // Held (secure input): the countdown goes from the HUD until it shows again.
+                if notice == shown { notice = nil }
+                countdownNotice = nil
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// Whether the user holds a mouse button or a modifier down right now (`AutoResume.isHeld`).
+    private static func userHoldsInput() -> Bool {
+        let buttons: [CGMouseButton] = [.left, .right, .center]
+        return AutoResume.isHeld(
+            buttonDown: buttons.contains { CGEventSource.buttonState(.combinedSessionState, button: $0) },
+            flags: CGEventSource.flagsState(.combinedSessionState))
+    }
+
+    /// Nothing waits any more (a correction, a review, talking, a lock); input afterwards may start a new wait, unless
+    /// the user cancelled the countdown.
+    private func cancelAutoResume() {
+        autoResume.cancel()
+        endCountdown()
+    }
+
+    /// Resume, Stop or a new task: auto-resume starts from scratch.
+    private func resetAutoResume() {
+        autoResume.reset()
+        endCountdown()
+    }
+
+    /// Stops the countdown and takes it off the HUD.
+    private func endCountdown() {
+        autoResumeTimer?.cancel()
+        autoResumeTimer = nil
+        if let shown = countdownNotice, notice == shown { notice = nil }
+        countdownNotice = nil
+    }
+
+    /// Shows `message` until the task resumes or ends (`clearNotice`), not for `noticeDuration`.
+    private func keepNotice(_ message: String) {
+        noticeTimer?.cancel()
+        noticeTimer = nil
+        notice = message
+        Announcer.announce(message)
     }
 
     /// After Approve or Resume clicked on the HUD, the pointer's trip back to the user's work isn't a takeover. Not when
@@ -628,6 +853,9 @@ final class LiveSessionController: SessionController {
     /// it tries again (`ActionHeld`). That costs a look, not a pause: the user only did their turn. Otherwise the HUD
     /// moves out of the way and the action goes ahead.
     private func beforeAction(_ action: Action) async -> Bool {
+        // Locked since the last look (the notification may come late): the brake stops the action before its first
+        // event, and the task pauses.
+        if ScreenLock.isLocked() { screenLocked() }
         if let engine, TakeoverMonitor.isBlind(to: monitor.passiveInputAt, lastLook: engine.eyes.lastLook) {
             // The look the Pilot takes now covers it.
             monitor.clearPassiveInput()
@@ -681,8 +909,9 @@ final class LiveSessionController: SessionController {
                 reviewPlace = place
                 let shown = ReviewGate.shownMode(mode, paused: watch.paused, corrected: !corrections.isEmpty)
                 confirmMode = shown
-                review = shown == .explicit ? ShownReview(number: number, step: step, app: front) : nil
-                countdownReview = shown == .explicit ? nil : number
+                let asked = ShownReview(number: number, step: step, app: front)
+                review = shown == .explicit ? asked : nil
+                countdownReview = shown == .explicit ? nil : asked
                 reviewHeld = false
                 reviewReshown = nil
             }
@@ -690,6 +919,14 @@ final class LiveSessionController: SessionController {
             pausePending = false
             engine?.eyes.pause()
             screenObserved = false
+            // A takeover during a countdown (Talk's own modifier among them) stops it but never declines the step,
+            // which would end the task: it waits as a review the user left, shown again after Resume for an explicit
+            // answer.
+            if let held = countdownReview, gate.isPending(request: held.number) {
+                countdownReview = nil
+                review = held
+                reviewHeld = true
+            }
         case .state(let state) where pausePending && ![.done, .failed, .stopped].contains(state):
             if let pilot = engine?.pilot { Task { await pilot.pause() } }
         default:
@@ -722,7 +959,11 @@ final class LiveSessionController: SessionController {
         guard let app else { return nil }
         let pid = app.processIdentifier
         let read = await Task.detached { RecipientField.read(pid: pid) }.value
-        return ReviewPlace(app: app.localizedName, window: read.window, recipient: read.recipient)
+        // What a delete there deletes: the card says how many items go. Read from the keyboard focus, so only while the
+        // app is in front (not while the user is elsewhere).
+        let inFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        let selected = inFront ? await AXAccessibility.shared.selectedItemCount() : nil
+        return ReviewPlace(app: app.localizedName, window: read.window, recipient: read.recipient, selectedItems: selected)
     }
 
     // MARK: Voice
@@ -856,13 +1097,17 @@ final class LiveSessionController: SessionController {
                 await self?.forward(event)
             }
         }
-        let pilot = fresh.pilot, gate = gate
+        let pilot = fresh.pilot, gate = gate, brake = fresh.services.brake
+        // User input wins: a takeover engages the brake right on the tap's thread, so the action in flight stops at its
+        // next event, before any of the hops below.
+        monitor.brake = fresh.services.brake
         monitor.onTakeover = { [weak self] in
             Task { await pilot.pause() }
             Task { @MainActor in self?.tookOver() }
         }
         monitor.onDoubleEscape = { [weak self] in
             // The panic stop reaches the Pilot and the review from the tap at once, not after the main thread.
+            brake.stopped()
             gate.cancel()
             Task { await pilot.stop() }
             Task { @MainActor in self?.stop() }

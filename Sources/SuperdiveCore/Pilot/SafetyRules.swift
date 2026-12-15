@@ -1,0 +1,342 @@
+import Foundation
+
+/// Safety checked in code before the Pilot acts, whatever the Brain wrote (its `risky` flag only adds to these):
+///
+/// - Key chords that delete or send are risky by rule, per app (`isRisky(_:app:)`): Finder's Move to Trash, Delete
+///   Immediately and Empty Trash, Mail's Send.
+/// - A delete right after select-all deletes everything selected: risky, unless it only clears a text field
+///   (`clearsOnlyAField`). Deleting several files shows how many on an explicit card (the Pilot asks Accessibility).
+/// - Typed shell commands that delete folders, wipe or format disks, or run as an administrator are refused
+///   (`refusal(typing:)`), and so are Disk Utility's Erase, Partition and Restore (`refusal(control:target:apps:)`):
+///   Superdive won't do them at all, so there is no card to approve.
+/// - macOS's own password and permission prompts (`isSystemPrompt`) are never answered: the task stops for the user.
+/// - An editor's built-in terminal (VS Code, Cursor) needs an explicit OK like a terminal app (`isEditorTerminal`).
+public enum SafetyRules {
+    // MARK: Key chords
+
+    /// Applies in every app.
+    static let anyApp = "*"
+    public static let finder = "com.apple.finder"
+
+    /// Key chords that delete or send, by the bundle ID of the app in front (`anyApp`: everywhere).
+    static let riskyChords: [String: [String]] = [
+        anyApp: [
+            "cmd+option+delete",        // Finder: Delete Immediately
+            "cmd+shift+option+delete",  // Finder: Empty Trash without asking
+            "cmd+return",               // Sends in Outlook, Gmail, Slack and most web composers
+        ],
+        "com.apple.finder": ["cmd+delete", "cmd+shift+delete"],  // Move to Trash, Empty Trash
+        "com.apple.mail": ["cmd+shift+d", "cmd+delete"],         // Send, Delete
+        "com.microsoft.Outlook": ["cmd+delete"],
+        "com.apple.Photos": ["cmd+delete"],
+    ]
+
+    private static let parsedChords: [String: [KeyChord]] = riskyChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
+
+    /// Whether `chord` deletes or sends in the app with `bundleID` (a helper inside it counts as that app).
+    public static func isRisky(_ chord: KeyChord, app bundleID: String?) -> Bool {
+        if parsedChords[anyApp]?.contains(chord) == true { return true }
+        guard let bundleID else { return false }
+        return parsedChords.contains { app, chords in
+            app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
+        }
+    }
+
+    /// Delete or Forward Delete, alone or with modifiers: what deletes the selection.
+    public static func deletes(_ chord: KeyChord) -> Bool {
+        chord.key == "delete" || chord.key == "forwarddelete"
+    }
+
+    public static func isSelectAll(_ chord: KeyChord) -> Bool {
+        chord == KeyChord(modifiers: [.command], key: "a")
+    }
+
+    /// Roles whose select-all covers their own text and nothing more.
+    static let singleLineRoles: Set<String> = ["AXTextField", "AXComboBox", "AXSearchField"]
+
+    /// Whether a delete after select-all with `focus` focused only clears one text field: editing, not deleting files
+    /// or a document.
+    public static func clearsOnlyAField(_ focus: UIElement?) -> Bool {
+        guard let focus else { return false }
+        return singleLineRoles.contains(focus.role) || focus.subrole == "AXSearchField"
+    }
+
+    /// Whether `focus` is text being edited, where Delete deletes characters rather than selected items.
+    public static func editsText(_ focus: UIElement?) -> Bool {
+        guard let focus else { return false }
+        return TypingPace.fieldRoles.contains(focus.role) || focus.subrole == "AXSearchField"
+    }
+
+    /// Whether a control described by `label` or `target` deletes what is selected ("Move to Trash", "Delete").
+    public static func deletesSelection(label: String?, target: String?) -> Bool {
+        let words = [label, target].compactMap { $0?.lowercased() }.joined(separator: " ")
+            .split(whereSeparator: { !$0.isLetter }).map(String.init)
+        return words.contains { ["delete", "trash", "remove", "erase"].contains($0) }
+    }
+
+    // MARK: Refusals
+
+    /// Why Superdive won't type `text`, or nil when it may: a shell command in it deletes folders or files en masse,
+    /// wipes, formats or repartitions a disk, or runs as an administrator. Checked in any app: it's the user's to run.
+    /// A list to slow a mistake down, not a sandbox: a determined command gets past any such list.
+    public static func refusal(typing text: String) -> String? {
+        for command in commands(in: unwrappingLookups(text)) {
+            if let what = destructive(command) { return "Superdive won't \(what). Do it yourself if you're sure." }
+        }
+        return nil
+    }
+
+    /// `$(which rm)`, `` `which rm` `` and `$(command -v rm)` run the command they look up: they become its name.
+    static func unwrappingLookups(_ text: String) -> String {
+        text.replacing(#/\$\(\s*(?:which|command\s+-[vV]|type\s+-p|whence)\s+([^\s()`]+)\s*\)/#) { String($0.output.1) }
+            .replacing(#/`\s*(?:which|command\s+-[vV]|type\s+-p|whence)\s+([^\s()`]+)\s*`/#) { String($0.output.1) }
+    }
+
+    /// `word` as the shell reads it, quotes and escapes gone: `\rm`, `'rm'` and `"rm"` all run rm.
+    static func unquoted(_ word: String) -> String {
+        word.filter { !"'\"\\".contains($0) }
+    }
+
+    /// Commands that delete the files they are given: run by `xargs` or `find -exec`, on many at once.
+    static let deleters: Set<String> = ["rm", "shred", "srm", "unlink"]
+
+    /// The name `word` runs: `/bin/rm` is rm.
+    static func commandName(_ word: String) -> String {
+        (word as NSString).lastPathComponent.lowercased()
+    }
+
+    /// Words that run another command after them.
+    static let wrappers: Set<String> = ["env", "command", "exec", "nohup", "time", "nice", "xargs", "builtin", "then",
+                                        "do", "else", "!", "eval", "timeout", "gtimeout", "caffeinate", "arch", "noglob",
+                                        "stdbuf", "taskpolicy"]
+
+    /// Wrappers whose own options (and numbers: `nice -n 10`, `timeout 60`) come before the command they run.
+    static let optionWrappers: Set<String> = ["env", "nohup", "time", "nice", "xargs", "timeout", "gtimeout", "caffeinate",
+                                              "arch", "stdbuf", "taskpolicy"]
+
+    /// Shells whose `-c` runs the string after it as a command line: `bash -c 'rm -rf ~'`.
+    static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish", "tcsh", "csh"]
+
+    /// `-c`, or short options that include it (`-lc`, `-ec`): the shell runs the next argument.
+    static func isCommandFlag(_ argument: String) -> Bool {
+        argument.hasPrefix("-") && !argument.hasPrefix("--") && argument.dropFirst().contains("c")
+    }
+
+    /// Where the script of AppleScript's `do shell script "…"` begins in `words` (Script Editor, `osascript -e`), or nil.
+    static func shellScriptStart(in words: ArraySlice<String>) -> Int? {
+        let lowered = words.map { $0.lowercased() }
+        guard lowered.count > 3 else { return nil }
+        for index in 0..<(lowered.count - 3) where lowered[index..<(index + 3)] == ["do", "shell", "script"] {
+            return words.startIndex + index + 3
+        }
+        return nil
+    }
+
+    /// The commands in `text`: what follows the start of a line or a shell separator (; & | ( ) { } `), as words.
+    static func commands(in text: String) -> [[String]] {
+        var lines = ""
+        for character in text {
+            lines.append(character.isNewline || ";&|(){}`".contains(character) ? "\n" : character)
+        }
+        return lines.split(whereSeparator: \.isNewline)
+            .map { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// What `words` (one command) would do that Superdive won't, or nil.
+    static func destructive(_ words: [String]) -> String? {
+        var rest = words.map(unquoted)[...]
+        // AppleScript's `do shell script "…"` runs what it quotes; `with administrator privileges`, as an administrator.
+        if let start = shellScriptStart(in: rest) {
+            let script = Array(rest[start...])
+            let lowered = Set(script.map { $0.lowercased() })
+            if lowered.contains("administrator"), lowered.contains("privileges") { return "run commands as an administrator" }
+            if let what = destructive(script) { return what }
+        }
+        var fromXargs = false
+        var takesOptions = false
+        // `sudo`'s own words come first, so it is found before what it runs: `env FOO=1 xargs rm -rf` is `rm -rf`, and
+        // `nice -n 10 rm -rf` is too.
+        while let first = rest.first {
+            if wrappers.contains(first) || (first.contains("=") && !first.hasPrefix("-")) {
+                if first == "xargs" { fromXargs = true }
+                if wrappers.contains(first) { takesOptions = optionWrappers.contains(first) }
+            } else if !(takesOptions && (first.hasPrefix("-") || first.first?.isNumber == true)) {
+                break
+            }
+            rest = rest.dropFirst()
+        }
+        guard let first = rest.first else { return nil }
+        let name = commandName(first)
+        let arguments = Array(rest.dropFirst())
+        // `xargs rm` deletes every file in its input, whatever flags come between.
+        if fromXargs, rest.contains(where: { deleters.contains(commandName($0)) }) {
+            return "delete folders or many files at once"
+        }
+        // `bash -c 'rm -rf ~'` runs what follows -c.
+        if shells.contains(name), let flag = arguments.firstIndex(where: isCommandFlag) {
+            return destructive(Array(arguments[(flag + 1)...]))
+        }
+        switch name {
+        case "sudo", "doas":
+            return "run commands as an administrator"
+        // "su" and "shred" are words too ("Su pedido ha sido enviado", "Shred the old statements"): only shell-shaped.
+        case "su" where switchesUser(arguments):
+            return "run commands as an administrator"
+        case "shred" where namesFiles(arguments), "srm" where namesFiles(arguments):
+            return "shred files"
+        case "rm" where arguments.contains(where: isRecursiveFlag) || arguments.contains(where: { $0.contains("*") }):
+            return "delete folders or many files at once"
+        case "find" where findDeletes(arguments):
+            return "delete folders or many files at once"
+        case "diskutil" where isDiskWipe(arguments):
+            return "erase, format or repartition a disk"
+        case "dd" where arguments.contains { $0.lowercased().hasPrefix("of=/dev/") }:
+            return "overwrite a disk"
+        case _ where name.hasPrefix("mkfs") || name == "newfs" || name.hasPrefix("newfs_"):
+            return "format a disk"
+        default:
+            return nil
+        }
+    }
+
+    /// `find … -delete`, or `-exec rm` (and `-execdir`, `-ok`, `-okdir`) on what it finds.
+    static func findDeletes(_ arguments: [String]) -> Bool {
+        if arguments.contains("-delete") { return true }
+        return zip(arguments, arguments.dropFirst()).contains { option, command in
+            ["-exec", "-execdir", "-ok", "-okdir"].contains(option) && deleters.contains(commandName(command))
+        }
+    }
+
+    /// `su` as a command rather than the word or the name: alone, with a command to run (`-c`), or with options and at
+    /// most one user name (`su -`, `su -l admin`, `su root`). "Su Lin will join at 5" and "Su - see you at 5" aren't.
+    static func switchesUser(_ arguments: [String]) -> Bool {
+        if arguments.contains(where: { isCommandFlag($0) || $0.hasPrefix("--command") }) { return true }
+        let operands = arguments.filter { !$0.hasPrefix("-") }
+        guard let user = operands.first else { return true }
+        return operands.count == 1 && user.wholeMatch(of: #/[a-z_][a-z0-9._-]*/#) != nil
+    }
+
+    /// Whether `arguments` name files as a shell would: an option, or a path, a wildcard, a variable or a file name
+    /// with an extension. "Shred the old bank statements." names none.
+    static func namesFiles(_ arguments: [String]) -> Bool {
+        arguments.contains { argument in
+            argument.hasPrefix("-") || argument.hasPrefix("~") || argument.contains(where: { "/*?$".contains($0) })
+                || argument.firstMatch(of: #/.\.[A-Za-z0-9]{1,8}$/#) != nil
+        }
+    }
+
+    /// `-r`, `-R`, `-rf`, `-fR` … or `--recursive`.
+    static func isRecursiveFlag(_ argument: String) -> Bool {
+        if argument == "--recursive" { return true }
+        guard argument.hasPrefix("-"), !argument.hasPrefix("--") else { return false }
+        return argument.dropFirst().contains { $0 == "r" || $0 == "R" }
+    }
+
+    /// `diskutil eraseDisk …`, `zeroDisk`, `partitionDisk`, `apfs deleteContainer` and the like.
+    static func isDiskWipe(_ arguments: [String]) -> Bool {
+        guard var verb = arguments.first?.lowercased() else { return false }
+        if ["apfs", "cs", "ar", "appleraid", "corestorage"].contains(verb) {
+            guard arguments.count > 1 else { return false }
+            verb = arguments[1].lowercased()
+            return verb.hasPrefix("erase") || verb.hasPrefix("delete")
+        }
+        return verb.hasPrefix("erase") || verb.hasPrefix("zero") || verb.hasPrefix("random")
+            || ["secureerase", "partitiondisk", "splitpartition", "mergepartitions", "reformat"].contains(verb)
+    }
+
+    public static let diskUtility = "com.apple.DiskUtility"
+
+    static let diskWipeMessage =
+        "Superdive won't erase, partition or restore a disk. Do it yourself in Disk Utility if you're sure."
+    static let diskUtilityConfirmMessage =
+        "Superdive won't press Return or Space in Disk Utility, where they can confirm erasing a disk. Do it yourself if you're sure."
+
+    /// Why Superdive won't click a control in Disk Utility named by `label` (as read) or `target` (as planned), or nil.
+    /// `apps` are the bundle IDs of the app in front and of what the click lands on.
+    public static func refusal(control label: String?, target: String?, apps: [String?]) -> String? {
+        guard apps.contains(where: { $0 == diskUtility }) else { return nil }
+        let words = [label, target].compactMap { $0?.lowercased() }.joined(separator: " ")
+            .split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard words.contains(where: { word in ["erase", "partition", "restore"].contains { word.hasPrefix($0) } }) else {
+            return nil
+        }
+        return diskWipeMessage
+    }
+
+    /// Disk Utility's menu shortcuts for Erase…, Partition… and Restore… (⇧⌘E, ⇧⌘P, ⇧⌘R).
+    static let diskUtilityWipeChords: [KeyChord] = ["shift+cmd+e", "shift+cmd+p", "shift+cmd+r"]
+        .compactMap(KeyChord.init(parsing:))
+
+    /// Keys that answer a sheet's default button (Return: Erase on the Erase sheet) or press the focused button (Space).
+    static let confirmKeys: Set<String> = ["return", "space"]
+
+    /// Why Superdive won't press `chord` with Disk Utility in front or holding the keyboard focus (`apps`), or nil: by key
+    /// as by click, it doesn't open Erase, Partition or Restore, nor answer their sheets. Return or Space with Command or
+    /// Control (Spotlight's ⌘Space, a shortcut) goes to a menu or macOS, not to a sheet's button.
+    public static func refusal(chord: KeyChord, apps: [String?]) -> String? {
+        guard apps.contains(where: { $0 == diskUtility }) else { return nil }
+        if diskUtilityWipeChords.contains(chord) { return diskWipeMessage }
+        if confirmKeys.contains(chord.key), chord.modifiers.isDisjoint(with: [.command, .control]) {
+            return diskUtilityConfirmMessage
+        }
+        return nil
+    }
+
+    /// Why Superdive won't type `text` into `field` with Disk Utility in front or owning the field (`apps`), or nil. A line
+    /// break is a Return press, and a space on a focused button presses it: either may confirm an Erase sheet.
+    public static func refusal(typing text: String, into field: UIElement?, apps: [String?]) -> String? {
+        guard apps.contains(where: { $0 == diskUtility }) else { return nil }
+        if text.contains(where: \.isNewline) || (text.contains(" ") && !editsText(field)) {
+            return diskUtilityConfirmMessage
+        }
+        return nil
+    }
+
+    // MARK: Prompts and terminals
+
+    /// macOS's own prompts for a password, Touch ID or a permission (SecurityAgent, coreautha, the TCC and Gatekeeper
+    /// prompts, UserNotificationCenter alerts). Only a person answers them.
+    public static let promptOwners: Set<String> = [
+        "com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.coreautha", "com.apple.tcc.AuthorizationPromptService", "com.apple.coreservices.uiagent",
+        // The Accessibility permission prompt ("… would like to control this computer"); its launchd label is
+        // com.apple.universalaccessAuthWarn, but windows carry the bundle ID.
+        "com.apple.CoreLocationAgent", "com.apple.accessibility.universalAccessAuthWarn",
+    ]
+
+    /// Whether any of `bundleIDs` (the app in front, what a step acts on, where keys go) is a macOS prompt.
+    public static func isSystemPrompt(_ bundleIDs: [String?]) -> Bool {
+        bundleIDs.contains { $0.map(promptOwners.contains) ?? false }
+    }
+
+    public static let promptMessage =
+        "Needs you: macOS is asking you directly for a password or a permission. Answer it yourself, then ask again."
+
+    /// Editors with a built-in terminal.
+    static let editors: Set<String> = [
+        "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf",
+    ]
+
+    /// Whether `focus` is an editor's built-in terminal (its input is labelled "Terminal 1, zsh" and the like): keys and
+    /// typing there run commands, as in a terminal app.
+    public static func isEditorTerminal(_ focus: UIElement?, owner fallbackOwner: String? = nil) -> Bool {
+        guard let focus, let owner = focus.ownerBundleID ?? fallbackOwner, editors.contains(owner) else { return false }
+        return focus.label?.lowercased().contains("terminal") ?? false
+    }
+}
+
+/// Typing for apps that can't take input at full speed (G29).
+enum TypingPace {
+    /// The gap between characters typed slowly.
+    static let slowGap: Duration = .milliseconds(20)
+
+    /// Roles whose value is the text typed into them.
+    static let fieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+
+    /// Whether the app with `bundleID` is on the user's slow-typing list (a helper inside it counts as that app).
+    static func isSlow(_ bundleID: String?, list: [String]) -> Bool {
+        guard let bundleID else { return false }
+        return list.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+    }
+}

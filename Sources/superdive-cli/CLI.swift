@@ -253,6 +253,11 @@ enum RunCommand {
     static func run(_ options: Options) async throws -> Int32 {
         let request = options.text
         guard !request.isEmpty else { CLI.usage() }
+        // Nothing acts on a locked Mac.
+        if ScreenLock.isLocked() {
+            print(ScreenLock.lockedMessage)
+            return 1
+        }
         var service = ServiceSettings()
         if let brain = options.flags["brain"].flatMap(HarnessKind.init(rawValue:)) {
             service.brain = brain
@@ -277,14 +282,32 @@ enum RunCommand {
                 }
             }
         }
+        let brake = services.brake
         await lines.start { _ in
-            if await pilot.isPaused { await pilot.resume() }
+            guard await pilot.isPaused else { return }
+            brake.release()
+            await pilot.resume()
         }
+        // User input wins: a takeover engages the brake on the tap's thread, so the action in flight stops at its next
+        // event, then the Pilot pauses.
+        monitor.brake = brake
         monitor.onTakeover = { Task { await pilot.pause() } }
-        monitor.onDoubleEscape = { Task { await pilot.stop() } }
+        monitor.onDoubleEscape = {
+            brake.stopped()
+            Task { await pilot.stop() }
+        }
+        // Nothing acts on a locked Mac: the action in flight stops and the task pauses until Enter.
+        let lockWatch = ScreenLockWatch.start {
+            brake.engage()
+            await pilot.pause()
+            print(ScreenLock.pausedMessage)
+        }
         signal(SIGINT, SIG_IGN)
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-        interrupt.setEventHandler { Task { await pilot.stop() } }
+        interrupt.setEventHandler {
+            brake.stopped()
+            Task { await pilot.stop() }
+        }
         interrupt.resume()
 
         try await services.eyes.start()
@@ -297,6 +320,9 @@ enum RunCommand {
 
         let outcome = await pilot.run(request)
         monitor.stop()
+        lockWatch.cancel()
+        // For the takeover and stop checks: how long synthetic input went on after each takeover, and after Stop.
+        for line in brake.measurements { print(line) }
         await services.eyes.stop()
         interrupt.cancel()
         try? await Task.sleep(for: .milliseconds(50))

@@ -54,6 +54,9 @@ public struct TakeoverFilter: Sendable {
     public var jitter: CGFloat
     /// Two Escapes within this many seconds stop the task.
     public var escapeWindow: Double
+    /// No task runs (the user is talking a request in): only Escape twice counts, as a stop. Nothing is a takeover,
+    /// and pointer moves don't break an Escape pair. Takes precedence over every other mode.
+    public var escapeOnly = false
     /// The user is meant to act (a teach step): only Escape twice counts, as a stop. A click, scroll or key that would
     /// have been a takeover is remembered (`lastPassiveInput`), so an action the Pilot decided on before it can be held
     /// back.
@@ -75,6 +78,13 @@ public struct TakeoverFilter: Sendable {
     /// rested, so the next move is a new gesture and a takeover.
     public var tripGap: Double = 0.15
 
+    /// When (on `Input.time`'s clock) the user last gave any input, over Superdive's own HUD included and whether or not
+    /// it was a takeover: a key, a modifier, a click, a scroll, a drag, or a move beyond `jitter`. Superdive's own events
+    /// don't count. Auto-resume waits for it to stop, and input during its countdown cancels it.
+    public private(set) var lastUserInput: Double?
+    /// Where the pointer was at the last user input or Superdive move: the reference for `lastUserInput`'s jitter.
+    private var inputAnchor: CGPoint?
+
     /// Where the pointer was last seen: the reference for jitter.
     public private(set) var anchor: CGPoint?
     private var firstEscapeAt: Double?
@@ -88,19 +98,24 @@ public struct TakeoverFilter: Sendable {
         tripOver = false
     }
 
-    public init(excludedRects: [CGRect] = [], jitter: CGFloat = 3, escapeWindow: Double = 0.6) {
+    /// Skydive's window for Escape twice.
+    public static let defaultEscapeWindow = 1.0
+
+    public init(excludedRects: [CGRect] = [], jitter: CGFloat = 3, escapeWindow: Double = defaultEscapeWindow) {
         self.excludedRects = excludedRects
         self.jitter = jitter
         self.escapeWindow = escapeWindow
     }
 
-    /// Sets the jitter reference, e.g. to the pointer position when the monitor starts.
+    /// Sets the jitter reference, e.g. to the pointer position when the monitor starts. A first Escape already pressed
+    /// stays armed: Escape twice within the window stops across it (the tap going from Escape alone to full takeover).
     public mutating func reset(anchor: CGPoint?) {
         self.anchor = anchor
-        firstEscapeAt = nil
+        inputAnchor = anchor
     }
 
     public mutating func handle(_ input: Input) -> Decision {
+        noteInput(input)
         switch input.kind {
         case .mouseMoved, .mouseDown, .mouseDragged, .scroll:
             return handleMouse(input)
@@ -130,6 +145,7 @@ public struct TakeoverFilter: Sendable {
     /// moved the pointer between a lesson's steps. Either way a stray key disarms a pending first Escape.
     private mutating func takeover(at time: Double, changesScreen: Bool, isMove: Bool = false) -> Decision {
         firstEscapeAt = nil
+        if escapeOnly { return .ignore }
         if reviewing { return .leftReview }
         if passive {
             if changesScreen { lastPassiveInput = time }
@@ -139,6 +155,10 @@ public struct TakeoverFilter: Sendable {
     }
 
     private mutating func handleMouse(_ input: Input) -> Decision {
+        if escapeOnly {
+            anchor = input.location
+            return .ignore
+        }
         let previous = anchor
         // Our own moves, the HUD, a teach step and travel to or back from the HUD still move the pointer: follow them so
         // the next user move is measured from there.
@@ -159,6 +179,20 @@ public struct TakeoverFilter: Sendable {
         anchor = input.location
         let isMove = input.kind == .mouseMoved
         return takeover(at: input.time, changesScreen: !isMove, isMove: isMove)
+    }
+
+    /// Times the user's input (`lastUserInput`) before any mode decides what it means.
+    private mutating func noteInput(_ input: Input) {
+        if input.kind == .mouseMoved {
+            // Superdive's own moves, and the user's beyond jitter, set where the next move is measured from.
+            guard let last = inputAnchor else {
+                inputAnchor = input.location
+                return
+            }
+            guard input.isSynthetic || hypot(input.location.x - last.x, input.location.y - last.y) > jitter else { return }
+            inputAnchor = input.location
+        }
+        if !input.isSynthetic { lastUserInput = input.time }
     }
 
     /// In the pointer grace, a move that follows the last one within `tripGap` is still the trip back from the HUD.

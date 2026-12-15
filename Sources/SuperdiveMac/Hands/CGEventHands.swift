@@ -8,13 +8,29 @@ import Synchronization
 ///
 /// Every event carries `SuperdiveEventTag` in `eventSourceUserData` and is posted at the HID tap, so it looks like
 /// hardware input to apps while `TakeoverMonitor` can still tell it from the user's.
+///
+/// User input wins mid-action: before every posted event (each glide sample, click, character or chunk of long text,
+/// chord part and scroll tick) it checks the `brake` (a takeover) and the task's cancellation (Stop), and drops the
+/// rest of the action at that boundary. A cut-off glide never clicks. What is already down is still let go: a mouse
+/// button goes up, a key and the modifiers held for it go up, and a scroll gesture ends, so nothing stays pressed
+/// behind the user's own input. A brake throws `ActionInterrupted` (saying whether anything with an effect landed
+/// first); a stop throws `CancellationError`, or `ActionInterrupted(partial: true)` once something with an effect
+/// landed (the Return that sent a message's first line), so the Pilot never reports that nothing was sent.
 public final class CGEventHands: Hands, @unchecked Sendable {
     // @unchecked: `source` is only used to create events (thread-safe in CoreGraphics); `speed` is behind a Mutex.
 
     public let accessibility: AXAccessibility
     public let apps: any AppCatalog
+    /// Engaged by a takeover: the action in flight stops at its next event.
+    public let brake: ActionBrake?
     private let source: CGEventSource?
     private let speedSetting: Mutex<CursorSpeed>
+    private let poster: any EventPoster
+    private let pointer: @Sendable () -> CGPoint
+    private let secureFocus: (@Sendable () async -> Bool)?
+    private let unaimedScroll: (@Sendable () async -> CGPoint?)?
+    private let scrollPaneAt: (@Sendable (CGPoint) async -> ScrollPane?)?
+    private let lastPost = Mutex<ContinuousClock.Instant?>(nil)
 
     /// How visibly the pointer travels.
     public var speed: CursorSpeed {
@@ -25,10 +41,30 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// How long the button stays down in a click.
     public let clickHold: Duration = .milliseconds(10)
 
-    public init(accessibility: AXAccessibility = .shared, apps: any AppCatalog = InstalledApps.shared,
-                speed: CursorSpeed = .instant) {
+    /// When the last event was posted. How long input went on after each takeover is `ActionBrake.overruns`.
+    public var lastPosted: ContinuousClock.Instant? { lastPost.withLock { $0 } }
+
+    public convenience init(accessibility: AXAccessibility = .shared, apps: any AppCatalog = InstalledApps.shared,
+                            speed: CursorSpeed = .instant, brake: ActionBrake? = nil) {
+        self.init(accessibility: accessibility, apps: apps, speed: speed, brake: brake, poster: HIDEventPoster(),
+                  pointer: { Self.cursorLocation() }, secureFocus: nil)
+    }
+
+    /// `poster` receives every event; `pointer` says where the pointer is; `secureFocus` says whether a password field
+    /// has the focus, `unaimedScroll` where a scroll with no point goes and `scrollPane` what scroll area is at a point
+    /// (nil: ask Accessibility). Tests replace them.
+    init(accessibility: AXAccessibility, apps: any AppCatalog, speed: CursorSpeed, brake: ActionBrake?,
+         poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
+         secureFocus: (@Sendable () async -> Bool)?, unaimedScroll: (@Sendable () async -> CGPoint?)? = nil,
+         scrollPane: (@Sendable (CGPoint) async -> ScrollPane?)? = nil) {
         self.accessibility = accessibility
         self.apps = apps
+        self.brake = brake
+        self.poster = poster
+        self.pointer = pointer
+        self.secureFocus = secureFocus
+        self.unaimedScroll = unaimedScroll
+        scrollPaneAt = scrollPane
         speedSetting = Mutex(speed)
         let source = CGEventSource(stateID: .privateState)
         // Don't hold back the user's hardware events after ours: takeover must see them at once.
@@ -38,20 +74,42 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     public func perform(_ action: Action) async throws {
-        switch action {
-        case let .click(point, button, count):
-            try await click(at: point, button: button, count: count)
-        case let .press(element, clickIfFails):
-            try await press(element, clickIfFails: clickIfFails)
-        case let .type(text, into):
-            try await type(text, into: into)
-        case let .keys(chord):
-            try await press(chord)
-        case let .scroll(direction, point):
-            try await scroll(direction, at: point)
-        case let .openApp(name):
-            try await openApp(name)
+        let stroke = Stroke()
+        do {
+            switch action {
+            case let .click(point, button, count):
+                try await click(at: point, button: button, count: count, stroke: stroke)
+            case let .press(element, clickIfFails):
+                try await press(element, clickIfFails: clickIfFails, stroke: stroke)
+            case let .type(text, into):
+                try await type(text, into: into, stroke: stroke)
+            case let .keys(chord):
+                try await press(chord, stroke: stroke)
+            case let .scroll(direction, point):
+                try await scroll(direction, at: point, stroke: stroke)
+            case let .openApp(name):
+                try checkpoint(stroke)
+                try await openApp(name)
+            }
+        } catch is CancellationError where stroke.landed {
+            // Stopped part-way: what landed is said, as for a takeover.
+            throw ActionInterrupted(partial: true)
         }
+    }
+
+    // MARK: Event boundaries
+
+    /// One action's events so far: whether anything with an effect (a click, a key, a character, a scroll tick) was
+    /// posted, so an action cut off part-way says so. Pointer moves don't count.
+    private final class Stroke {
+        var landed = false
+    }
+
+    /// Before each event: Stop (cancellation) or a takeover (the brake) drops the rest of the action. Stop comes first:
+    /// a stopped task ends, where a cut-off one pauses.
+    private func checkpoint(_ stroke: Stroke) throws {
+        if Task.isCancelled { throw CancellationError() }
+        if brake?.isEngaged == true { throw ActionInterrupted(partial: stroke.landed) }
     }
 
     // MARK: Pointer
@@ -65,7 +123,11 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// visible cursor and updates hover state. (No `CGWarpMouseCursorPosition`: a warp briefly suppresses the user's
     /// own hardware events, which would delay takeover.)
     public func move(to point: CGPoint) async throws {
-        let start = Self.cursorLocation()
+        try await move(to: point, stroke: Stroke())
+    }
+
+    private func move(to point: CGPoint, stroke: Stroke) async throws {
+        let start = pointer()
         let distance = hypot(point.x - start.x, point.y - start.y)
         let path = CursorPath.points(from: start, to: point, duration: speed.duration(forDistance: distance))
         let interval = Duration.seconds(1 / CursorPath.rate)
@@ -76,14 +138,20 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 deadline += interval
                 try await clock.sleep(until: deadline, tolerance: .milliseconds(1))
             }
+            try checkpoint(stroke)
             try post(mouse: .mouseMoved, at: step, button: .left)
         }
     }
 
     public func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1) async throws {
+        try await click(at: point, button: button, count: count, stroke: Stroke())
+    }
+
+    private func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1, stroke: Stroke) async throws {
         try validate(point)
-        if hypot(Self.cursorLocation().x - point.x, Self.cursorLocation().y - point.y) > 0.5 {
-            try await move(to: point)
+        let here = pointer()
+        if hypot(here.x - point.x, here.y - point.y) > 0.5 {
+            try await move(to: point, stroke: stroke)
         }
         let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = button == .right
             ? (.rightMouseDown, .rightMouseUp, .right)
@@ -91,8 +159,11 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         let clicks = min(3, max(1, count))
         for clickState in 1...clicks {
             if clickState > 1 { try await Task.sleep(for: .milliseconds(30)) }
+            try checkpoint(stroke)
             try post(mouse: down, at: point, button: cgButton, clickState: clickState)
-            try await Task.sleep(for: clickHold)
+            stroke.landed = true
+            // The button never stays down: the up follows whatever happens meanwhile.
+            try? await Task.sleep(for: clickHold)
             try post(mouse: up, at: point, button: cgButton, clickState: clickState)
         }
     }
@@ -110,12 +181,20 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     private func post(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag)
-        event.post(tap: .cghidEventTap)
+        poster.post(event)
+        let now = ContinuousClock.now
+        lastPost.withLock { $0 = now }
+        brake?.posted(at: now)
     }
 
     // MARK: Press
 
     public func press(_ element: UIElement, clickIfFails: Bool = true) async throws {
+        try await press(element, clickIfFails: clickIfFails, stroke: Stroke())
+    }
+
+    private func press(_ element: UIElement, clickIfFails: Bool, stroke: Stroke) async throws {
+        try checkpoint(stroke)
         switch await accessibility.press(element) {
         case .pressed, .timedOut:
             return
@@ -126,27 +205,34 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             guard frame.width > 0, frame.height > 0 else {
                 throw SuperdiveError.refused("That control is gone from the screen.")
             }
-            try await click(at: CGPoint(x: frame.midX, y: frame.midY))
+            try await click(at: CGPoint(x: frame.midX, y: frame.midY), stroke: stroke)
         }
     }
 
     // MARK: Keyboard
 
     public func type(_ text: String, into point: CGPoint? = nil) async throws {
+        try await type(text, into: point, stroke: Stroke())
+    }
+
+    private func type(_ text: String, into point: CGPoint?, stroke: Stroke) async throws {
         if let point {
-            try await click(at: point)
+            try await click(at: point, stroke: stroke)
             try await Task.sleep(for: .milliseconds(60))
         }
-        if await accessibility.focusIsSecure() {
+        let secure = if let secureFocus { await secureFocus() } else { await accessibility.focusIsSecure() }
+        if secure {
             throw SuperdiveError.refused("Superdive doesn't type into password fields.")
         }
         // Some apps (Calculator, games, terminals) read one character per key event, so short text goes one
-        // grapheme per event. Long text goes in 20-unit chunks for speed.
+        // grapheme per event. Long text goes in 20-unit chunks for speed: the brake is checked before every posted
+        // event, so a takeover lets at most the one chunk in flight through (about 4 ms).
         let pieces = text.count <= 48 ? text.flatMap { TextChunker.pieces(String($0)) } : TextChunker.pieces(text)
         for piece in pieces {
+            try checkpoint(stroke)
             switch piece {
             case .returnKey:
-                try await tap(key: KeyCodes.returnKey, flags: [])
+                try await tap(key: KeyCodes.returnKey, flags: [], stroke: stroke)
             case .text(var units):
                 guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
@@ -157,32 +243,54 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 }
                 post(down)
                 post(up)
+                stroke.landed = true
                 try await Task.sleep(for: .milliseconds(4))
             }
         }
     }
 
     public func press(_ chord: KeyChord) async throws {
+        try await press(chord, stroke: Stroke())
+    }
+
+    private func press(_ chord: KeyChord, stroke: Stroke) async throws {
         guard let (code, flags) = KeyCodes.resolve(chord) else {
             throw SuperdiveError.invalidOutput("unknown key \(chord.key)")
         }
-        // Modifier keys go down first and up last, like fingers on a keyboard.
-        let modifiers = chord.modifiers.sorted()
-        var held: CGEventFlags = []
-        for modifier in modifiers {
-            held.formUnion(KeyCodes.flags(for: [modifier]))
-            try postKey(KeyCodes.modifierKeys[modifier]!, down: true, flags: held)
+        // Modifier keys go down first and up last, like fingers on a keyboard. Cut off part-way, the ones down go up:
+        // a modifier left down would change every key the user presses next.
+        var held: [KeyModifier] = []
+        var heldFlags: CGEventFlags = []
+        do {
+            for modifier in chord.modifiers.sorted() {
+                try checkpoint(stroke)
+                heldFlags.formUnion(KeyCodes.flags(for: [modifier]))
+                try postKey(KeyCodes.modifierKeys[modifier]!, down: true, flags: heldFlags)
+                held.append(modifier)
+            }
+            try checkpoint(stroke)
+            try await tap(key: code, flags: flags, stroke: stroke)
+        } catch {
+            letGo(held, flags: heldFlags)
+            throw error
         }
-        try await tap(key: code, flags: flags)
-        for modifier in modifiers.reversed() {
-            held.subtract(KeyCodes.flags(for: [modifier]))
-            try postKey(KeyCodes.modifierKeys[modifier]!, down: false, flags: held)
+        letGo(held, flags: heldFlags)
+    }
+
+    /// Releases the modifiers in `held` (pressed in that order, `flags` all down), last pressed first.
+    private func letGo(_ held: [KeyModifier], flags: CGEventFlags) {
+        var flags = flags
+        for modifier in held.reversed() {
+            flags.subtract(KeyCodes.flags(for: [modifier]))
+            try? postKey(KeyCodes.modifierKeys[modifier]!, down: false, flags: flags)
         }
     }
 
-    private func tap(key: CGKeyCode, flags: CGEventFlags) async throws {
+    /// A key down and up. The up always follows, also when the task is stopped meanwhile.
+    private func tap(key: CGKeyCode, flags: CGEventFlags, stroke: Stroke) async throws {
         try postKey(key, down: true, flags: flags)
-        try await Task.sleep(for: .milliseconds(8))
+        stroke.landed = true
+        try? await Task.sleep(for: .milliseconds(8))
         try postKey(key, down: false, flags: flags)
     }
 
@@ -200,15 +308,68 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     static let scrollSteps = 8
 
     public func scroll(_ direction: ScrollDirection, at point: CGPoint? = nil) async throws {
+        try await scroll(direction, at: point, stroke: Stroke())
+    }
+
+    /// Gestures at most for a scroll to the top or bottom by the wheel (`wheelToEnd`), and the pixels per tick in them.
+    static let wheelToEndGestures = 30
+    static let wheelToEndStep: Int32 = 144
+
+    /// Scrolls at `point`, or with no point under the pointer while it is over a window of the app in front, otherwise in
+    /// that app's frontmost window (`AXAccessibility.unaimedScrollPoint`): never over another app's window. The pointer
+    /// goes there first: the window under it is what scrolls.
+    private func scroll(_ direction: ScrollDirection, at point: CGPoint?, stroke: Stroke) async throws {
+        let location: CGPoint
         if let point {
-            try validate(point)
-            try await move(to: point)
+            location = point
+        } else if let found = await unaimedScrollPoint() {
+            location = found
+        } else {
+            throw SuperdiveError.refused("Nothing to scroll: the app in front has no window on screen.")
         }
-        let location = point ?? Self.cursorLocation()
+        try validate(location)
+        if hypot(pointer().x - location.x, pointer().y - location.y) > 0.5 {
+            try await move(to: location, stroke: stroke)
+        }
         switch direction {
         case .up, .down:
-            let delta = direction == .up ? Self.scrollStep : -Self.scrollStep
+            try await wheel(direction == .up ? Self.scrollStep : -Self.scrollStep, at: location, stroke: stroke)
+        case .top, .bottom:
+            let toTop = direction == .top
+            let pane = await scrollPane(at: location)
+            if let pane, !pane.holdsFocus {
+                // The keyboard focus is in another pane (the step named this one): keys would scroll that one, and
+                // cmd+arrow there may open the selected file (cmd+down in Finder) or leave the folder (cmd+up).
+                return try await wheelToEnd(toTop, at: location, from: pane.position, stroke: stroke)
+            }
+            try await press(KeyChord(key: toTop ? "home" : "end"), stroke: stroke)
+            try await Task.sleep(for: .milliseconds(120))
+            // Home/End don't reach every view (web text fields, some lists). When the scroll position is readable and
+            // didn't get there, use cmd+arrow. When it isn't readable, stop: cmd+up means "enclosing folder" in Finder.
+            if let position = await scrollPane(at: location)?.position,
+               toTop ? position > 0.01 : position < 0.99 {
+                try await press(KeyChord(modifiers: [.command], key: toTop ? "up" : "down"), stroke: stroke)
+            }
+        }
+    }
+
+    private func unaimedScrollPoint() async -> CGPoint? {
+        if let unaimedScroll { return await unaimedScroll() }
+        return await accessibility.unaimedScrollPoint()
+    }
+
+    private func scrollPane(at point: CGPoint) async -> ScrollPane? {
+        if let scrollPaneAt { return await scrollPaneAt(point) }
+        return await accessibility.scrollPane(at: point)
+    }
+
+    /// One wheel gesture at `location`: `scrollSteps` ticks of `delta` pixels. A gesture that began ends, also when it
+    /// is cut off: an app left mid-gesture may keep scrolling.
+    private func wheel(_ delta: Int32, at location: CGPoint, stroke: Stroke) async throws {
+        var began = false
+        do {
             for step in 0..<Self.scrollSteps {
+                try checkpoint(stroke)
                 guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1,
                                           wheel1: delta, wheel2: 0, wheel3: 0)
                 else { throw SuperdiveError.permission("Accessibility") }
@@ -216,25 +377,38 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                 event.setIntegerValueField(.scrollWheelEventScrollPhase, value: step == 0 ? 1 : 2)  // began, changed
                 post(event)
+                began = true
+                stroke.landed = true
                 try await Task.sleep(for: .milliseconds(8))
             }
-            if let end = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: 0, wheel2: 0, wheel3: 0) {
-                end.location = location
-                end.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-                end.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4)  // ended
-                post(end)
-            }
-        case .top, .bottom:
-            let toTop = direction == .top
-            try await press(KeyChord(key: toTop ? "home" : "end"))
-            try await Task.sleep(for: .milliseconds(120))
-            // Home/End don't reach every view (web text fields, some lists). When the scroll position is readable and
-            // didn't get there, use cmd+arrow. When it isn't readable, stop: cmd+up means "enclosing folder" in Finder.
-            if let position = await accessibility.verticalScrollPosition(at: location),
-               toTop ? position > 0.01 : position < 0.99 {
-                try await press(KeyChord(modifiers: [.command], key: toTop ? "up" : "down"))
-            }
+        } catch {
+            if began { endScroll(at: location) }
+            throw error
         }
+        endScroll(at: location)
+    }
+
+    /// Scrolls the pane at `location` to its top or bottom by the wheel, which reaches the pane under the pointer
+    /// whatever has the keyboard focus: gestures until its position (`from` before the first) says it got there, at
+    /// most `wheelToEndGestures`. One gesture when the position can't be read.
+    private func wheelToEnd(_ toTop: Bool, at location: CGPoint, from start: Double?, stroke: Stroke) async throws {
+        var position = start
+        for _ in 0..<Self.wheelToEndGestures {
+            if let position, toTop ? position <= 0.01 : position >= 0.99 { return }
+            try await wheel(toTop ? Self.wheelToEndStep : -Self.wheelToEndStep, at: location, stroke: stroke)
+            guard position != nil else { return }
+            position = await scrollPane(at: location)?.position
+            guard position != nil else { return }
+        }
+    }
+
+    private func endScroll(at location: CGPoint) {
+        guard let end = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: 0, wheel2: 0,
+                                wheel3: 0) else { return }
+        end.location = location
+        end.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        end.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4)  // ended
+        post(end)
     }
 
     // MARK: Apps
@@ -273,12 +447,16 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         return nil
     }
 
-    private func waitUntilFrontmost(pid: pid_t, timeout: Duration) async throws {
+    /// Waits for the app just opened to come to the front, nudging it once. Taken over meanwhile, it stops waiting and
+    /// never nudges: the user's app stays in front. Opening again only brings the app forward, so nothing landed that a
+    /// second try would repeat (`ActionInterrupted.partial` is false).
+    func waitUntilFrontmost(pid: pid_t, timeout: Duration) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         var nudged = false
         while clock.now < deadline {
             if await accessibility.frontmostApp()?.pid == pid { return }
+            try checkpoint(Stroke())
             // A background process may not be allowed to activate apps; after a moment, ask through Accessibility.
             if !nudged, deadline - clock.now < timeout - .milliseconds(500) {
                 nudged = true

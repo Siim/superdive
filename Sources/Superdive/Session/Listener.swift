@@ -9,10 +9,11 @@ import enum SuperdiveCore.TranscriptEvent
 
 /// Voice in, over one `Ears`: the Talk shortcut's microphone (#13) and the computer's own audio (#14).
 ///
-/// - Talk opens the mic. The first committed sentence goes to `onSentence` and closes it; Talk again commits what is
-///   still in flight first, and so does silence once nothing has been heard for `ListenState.idleTimeout`. Partials are
-///   shown, and handed to `onSteady` to plan ahead once they hold still. They never run. Microphone access and the
-///   ElevenLabs key are asked for here, the first time voice is used.
+/// - Talk opens the mic. The first committed sentence goes to `onSentence` and closes it; Talk again, or the HUD's mic
+///   button (`finish`), commits what is still in flight first, and so does silence once nothing has been heard for
+///   `ListenState.idleTimeout`. Only Stop drops it (`stop`). Partials are shown, and handed to `onSteady` to plan ahead
+///   once they hold still. They never run. Microphone access and the ElevenLabs key are asked for here, the first time
+///   voice is used.
 /// - Computer audio follows its Settings toggle. The same `Ears` is the Pilot's `Overhearing` port, so the Brain gets
 ///   the last five minutes as `heard`. Turning it off stops capture and clears that transcript.
 @MainActor
@@ -86,7 +87,7 @@ final class Listener {
         return nil
     }
 
-    /// Talk again: closes the mic once the words in flight are committed, so they still run.
+    /// Talk again, or the HUD's mic button: closes the mic once the words in flight are committed, so they still run.
     func finish() {
         let flushNow = state.finish()
         cancelSteadyCheck()

@@ -36,13 +36,34 @@ enum ListenCommand {
                 if let text = EventText.line(event, typed: &typed) { print("\r+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)") }
             }
         }
-        await lines.start { _ in if await pilot.isPaused { await pilot.resume() } }
+        let brake = services.brake
+        await lines.start { _ in
+            guard await pilot.isPaused else { return }
+            brake.release()
+            await pilot.resume()
+        }
+        // User input wins: a takeover engages the brake on the tap's thread, so the action in flight stops at its next
+        // event, then the Pilot pauses.
+        monitor.brake = brake
         monitor.onTakeover = { Task { await pilot.pause() } }
-        monitor.onDoubleEscape = { Task { await pilot.stop() } }
+        monitor.onDoubleEscape = {
+            brake.stopped()
+            Task { await pilot.stop() }
+        }
+        // Nothing acts on a locked Mac: a running task stops at its next event and pauses until Enter.
+        let lockWatch = ScreenLockWatch.start {
+            guard await pilot.isRunning else { return }
+            brake.engage()
+            await pilot.pause()
+            print("\r  \(ScreenLock.pausedMessage)")
+        }
         signal(SIGINT, SIG_IGN)
         let quit = AsyncStream<Void>.makeStream()
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-        interrupt.setEventHandler { quit.continuation.yield() }
+        interrupt.setEventHandler {
+            brake.stopped()
+            quit.continuation.yield()
+        }
         interrupt.resume()
 
         try await services.eyes.start()
@@ -79,11 +100,20 @@ enum ListenCommand {
                     print("\r» \(heard)   (commit \(f(lag)) ms after the last partial)")
                     let word = heard.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
                     if ["stop", "cancel", "stop it", "never mind"].contains(word) {
+                        brake.stopped()
                         await pilot.stop()
                     } else if running != nil, await pilot.isRunning {
                         print("  (busy: say \"stop\" first)")
+                    } else if ScreenLock.isLocked() {
+                        print("  \(ScreenLock.lockedMessage)")
                     } else {
-                        running = Task { _ = await pilot.run(heard) }
+                        // A takeover during the last task braked it; this one starts free, and is measured on its own.
+                        brake.runStarted()
+                        running = Task {
+                            _ = await pilot.run(heard)
+                            // For the takeover and stop checks (G2, G3).
+                            for line in brake.measurements { print("\r  \(line)") }
+                        }
                     }
                 case .error(_, let message):
                     print("\r  speech error: \(message)")
@@ -106,6 +136,7 @@ enum ListenCommand {
         await loop.value
         await pilot.stop()
         await ears.stopListening(flush: false)
+        lockWatch.cancel()
         monitor.stop()
         await services.eyes.stop()
         printer.cancel()
