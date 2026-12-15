@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .executable(name: "Superdive", targets: ["Superdive"]),
         .executable(name: "superdive-cli", targets: ["superdive-cli"]),
+        .executable(name: "BackgroundFixture", targets: ["BackgroundFixture"]),
     ],
     targets: [
         // Domain, Pilot engine, Jev client, Brain harnesses, Scribe codec. No AppKit.
@@ -24,8 +25,15 @@ let package = Package(
             linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
                                            "-Xlinker", "Sources/Superdive/Info.plist"])]
         ),
-        // Headless runner over the same Pilot: run, point, listen, bench.
+        // Headless runner over the same Pilot: run, point, listen, bench, bgcheck.
         .executableTarget(name: "superdive-cli", dependencies: ["SuperdiveCore", "SuperdiveMac"], swiftSettings: strict),
+        // The measuring stick for background mode (`superdive bgcheck`): a tiny AppKit app that is only ever launched
+        // without activation, and logs what reaches it. Wrapped into BackgroundFixture.app by bgcheck or bundle.sh.
+        .executableTarget(
+            name: "BackgroundFixture", exclude: ["Info.plist"], swiftSettings: strict,
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
+                                           "-Xlinker", "Sources/BackgroundFixture/Info.plist"])]
+        ),
         .testTarget(name: "SuperdiveCoreTests", dependencies: ["SuperdiveCore"], swiftSettings: strict),
         // Also the CLI's terminal pieces (`@testable import superdive_cli`).
         .testTarget(name: "SuperdiveMacTests", dependencies: ["SuperdiveMac", "SuperdiveCore", "superdive-cli"],

@@ -162,6 +162,11 @@ struct FeedbackLog: Equatable {
             case .failed: return "outcome failed"
             case .stopped: return "outcome stopped"
             }
+        // Background mode: where the task runs and the agent cursor's gesture, never the app, window, point or crop.
+        case .venue(.foreground): return "venue front"
+        case .venue(.background): return "venue background"
+        case .agentCursor(_, let gesture): return "agent cursor \(gesture.rawValue)"
+        case .preview: return "preview"
         }
     }
 

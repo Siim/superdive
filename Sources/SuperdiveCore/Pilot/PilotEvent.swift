@@ -88,4 +88,10 @@ public enum PilotEvent: Sendable, Equatable {
     case usage(Usage)
     case note(String)
     case outcome(Outcome)
+    /// Where the task runs from now on (background mode). The HUD, overlay, takeover and capture follow it.
+    case venue(Venue)
+    /// Where the drawn agent cursor goes before a background action, in global points.
+    case agentCursor(CGPoint, AgentGesture)
+    /// A crop of the background target around the control, for the review card: the user may not see the window.
+    case preview(Frame)
 }

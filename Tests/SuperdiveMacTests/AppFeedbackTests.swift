@@ -1,13 +1,16 @@
 import CoreGraphics
 import Foundation
 import Testing
+import struct SuperdiveCore.AppInfo
 import enum SuperdiveCore.ApprovalMode
+import struct SuperdiveCore.Frame
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.Plan
 import struct SuperdiveCore.ServiceSettings
 import struct SuperdiveCore.Step
+import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.Timing
 import struct SuperdiveCore.Usage
 
@@ -58,6 +61,15 @@ import struct SuperdiveCore.Usage
         #expect(lines[8].hasSuffix("review click"))
         #expect(lines[12].hasSuffix("outcome failed"))
         #expect(lines[13].hasPrefix("    1.3 s"))
+    }
+
+    @Test func backgroundModeEventsLeaveOutTheAppWindowPointAndCrop() {
+        let target = TargetWindow(app: AppInfo(name: "Anna's secret notes", bundleID: "com.example.secret"), windowID: 42)
+        let frame = Frame(sequence: 1, capturedAt: .now, image: Data("secret".utf8), format: .jpeg,
+                          pixelSize: CGSize(width: 42, height: 42), displayFrame: CGRect(x: 42, y: 42, width: 42, height: 42))
+        let lines = [PilotEvent.venue(.foreground), .venue(.background(target)), .agentCursor(CGPoint(x: 42, y: 42), .press),
+                     .preview(frame)].map(FeedbackLog.line)
+        #expect(lines == ["venue front", "venue background", "agent cursor press", "preview"])
     }
 
     @Test func timingsKeepTheirNumbers() {

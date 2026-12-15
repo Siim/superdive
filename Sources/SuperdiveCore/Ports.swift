@@ -135,6 +135,14 @@ public enum ConfirmMode: Sendable, Equatable {
 /// Review gate for risky steps. Returns true to go ahead.
 public protocol ActionGuard: Sendable {
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool
+    /// A background step needs `app` in front (`reason` completes "This step needs <app> in front: …"). Only an
+    /// explicit yes brings it forward: no countdown, and no answer means no. Defaults to false.
+    func allowForeground(_ step: Step, app: String, reason: String) async -> Bool
+}
+
+extension ActionGuard {
+    /// Never moves a background task to the front unless the gate asks the user and they say yes.
+    public func allowForeground(_ step: Step, app: String, reason: String) async -> Bool { false }
 }
 
 /// Installed app names, running apps first.
