@@ -37,6 +37,13 @@ public protocol Accessibility: Sendable {
     func summary(limit: Int) async -> [UIElement]
     /// True while some app holds secure event input (a password field). Takeover can't see keys then.
     func isSecureInputActive() -> Bool
+    /// On-screen elements whose label fits `target` (menu bar, menu-bar extras and the focused window), nearest
+    /// to `near` first. Bounded to about 60 ms. Finds tiny controls Jev's box can't place (e.g. the Apple menu).
+    func labelled(_ target: String, near: CGPoint?) async -> [UIElement]
+}
+
+extension Accessibility {
+    public func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { [] }
 }
 
 /// Jev: fast typed decisions.
