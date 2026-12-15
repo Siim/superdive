@@ -11,9 +11,9 @@ public enum ApprovalMode: Sendable, Equatable, Codable {
 /// Thresholds and limits for the Pilot. Every value is a user setting.
 public struct PilotSettings: Sendable, Equatable, Codable {
     /// Act only when `targetVisible` is at least this.
-    public var visibleThreshold: Double = 0.7
-    /// Act only when the box confidence is at least this.
-    public var boxConfidence: Double = 0.6
+    public var visibleThreshold: Double = 0.6
+    /// Act only when the box confidence is at least this. Correct small boxes measured 0.52–0.57 live.
+    public var boxConfidence: Double = 0.45
     /// Act only when p(screen is ready) is at least this.
     public var readyThreshold: Double = 0.7
     /// A step is done when `done` is at least this.
@@ -42,6 +42,10 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// How long a `wait` step may wait.
     public var waitTimeout: Duration = .seconds(15)
     public var approval: ApprovalMode = .explicit
+    /// Brain effort when re-planning after something went wrong: think harder when stuck.
+    public var replanEffort: String? = "high"
+    /// Brain effort for requests that start with "think hard" or "carefully".
+    public var deepEffort: String = "xhigh"
     /// Bundle IDs where every action needs an explicit OK (terminals, password managers, System Settings).
     public var sensitiveApps: [String] = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",

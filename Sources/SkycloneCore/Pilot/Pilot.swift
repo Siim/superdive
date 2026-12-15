@@ -1,0 +1,684 @@
+import CoreGraphics
+import Foundation
+
+/// Everything the Pilot talks to.
+public struct PilotPorts: Sendable {
+    public var eyes: any Eyes
+    public var accessibility: any Accessibility
+    public var reflexes: any Reflexes
+    public var brain: any Brain
+    public var hands: any Hands
+    public var guardian: any ActionGuard
+    public var apps: any AppCatalog
+    public var overhearing: (any Overhearing)?
+
+    public init(eyes: any Eyes, accessibility: any Accessibility, reflexes: any Reflexes, brain: any Brain,
+                hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog, overhearing: (any Overhearing)? = nil) {
+        self.eyes = eyes
+        self.accessibility = accessibility
+        self.reflexes = reflexes
+        self.brain = brain
+        self.hands = hands
+        self.guardian = guardian
+        self.apps = apps
+        self.overhearing = overhearing
+    }
+}
+
+/// The session engine. Per step: OBSERVE → GROUND → (CONFIRM) → FIRE → VERIFY. Only FIRE acts, and it fires once;
+/// a click may re-fire once with the other method when the screen shows it had no effect.
+public actor Pilot {
+    public nonisolated let events: AsyncStream<PilotEvent>
+    private let sink: AsyncStream<PilotEvent>.Continuation
+    private let ports: PilotPorts
+    public private(set) var settings: PilotSettings
+
+    private var current: Task<Outcome, Never>?
+    private var paused = false
+    private var pauseCount = 0
+    private var pausedSince: ContinuousClock.Instant?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    // Per task.
+    private var startedAt = ContinuousClock.now
+    /// Time paused or waiting on a review, which doesn't count against the time limit.
+    private var excluded: Duration = .zero
+    /// Capture time of the last action. Observations must come after it (the epoch rule).
+    private var lastAction: ContinuousClock.Instant?
+    private var lastActDuration: Duration = .zero
+    private var firedRisky = false
+    private var usage = Usage()
+    /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
+    private var taskEffort: String?
+
+    public init(ports: PilotPorts, settings: PilotSettings = PilotSettings()) {
+        (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
+        self.ports = ports
+        self.settings = settings
+    }
+
+    deinit { sink.finish() }
+
+    public func update(_ settings: PilotSettings) { self.settings = settings }
+
+    public var isRunning: Bool { current != nil }
+    public var isPaused: Bool { paused }
+
+    /// Runs one request to its outcome. A request already running is stopped first.
+    @discardableResult
+    public func run(_ request: String) async -> Outcome {
+        if let previous = current {
+            previous.cancel()
+            releaseWaiters()
+            _ = await previous.value
+        }
+        let task = Task { await self.drive(request) }
+        current = task
+        let outcome = await task.value
+        current = nil
+        paused = false
+        releaseWaiters()
+        emit(.usage(usage))
+        emit(.outcome(outcome))
+        switch outcome {
+        case .done: emit(.state(.done))
+        case .failed: emit(.state(.failed))
+        case .stopped: emit(.state(.stopped))
+        }
+        return outcome
+    }
+
+    /// Stops the running task from any state.
+    public func stop() {
+        current?.cancel()
+        paused = false
+        releaseWaiters()
+    }
+
+    /// Takeover: freeze before the next action. Never resumes on its own.
+    public func pause() {
+        guard current != nil, !paused else { return }
+        paused = true
+        pauseCount += 1
+        pausedSince = .now
+        emit(.state(.paused))
+    }
+
+    /// Resume after a takeover. The step re-observes the screen before acting.
+    public func resume() {
+        guard paused else { return }
+        paused = false
+        if let since = pausedSince { excluded += since.duration(to: .now) }
+        pausedSince = nil
+        releaseWaiters()
+        emit(.state(.acting))
+    }
+
+    // MARK: - Task
+
+    private func drive(_ request: String) async -> Outcome {
+        startedAt = .now
+        excluded = .zero
+        lastAction = nil
+        firedRisky = false
+        usage = Usage()
+        pauseCount = 0
+        taskEffort = nil
+        do {
+            emit(.state(.routing))
+            let apps = await ports.apps.appNames()
+            let plan: Plan
+            let userDirected: Bool
+            if let command = Grammar.parse(request, apps: apps) {
+                emit(.note("Fast path"))
+                plan = Plan(steps: [command.step])
+                userDirected = true
+            } else if let routed = await routed(request, apps: apps) {
+                plan = routed
+                userDirected = true
+            } else {
+                let (task, deep) = Self.deepRequest(request)
+                taskEffort = deep ? settings.deepEffort : nil
+                plan = try await askBrain(task: task, reason: nil, history: [])
+                userDirected = false
+            }
+            return try await execute(plan, task: request, userDirected: userDirected)
+        } catch is CancellationError {
+            return stopped()
+        } catch let limit as LimitReached {
+            return .failed(limit.message)
+        } catch let error as SkycloneError {
+            return Task.isCancelled ? stopped() : .failed(error.description)
+        } catch let error as PlanError {
+            return .failed("The plan wasn't usable (\(error)).")
+        } catch {
+            return Task.isCancelled ? stopped() : .failed("Something went wrong: \(error.localizedDescription)")
+        }
+    }
+
+    private func stopped() -> Outcome {
+        .stopped(firedRisky ? "Stopped." : "Stopped. Nothing sent.")
+    }
+
+    private func routed(_ request: String, apps: [String]) async -> Plan? {
+        guard let route = try? await ports.reflexes.route(request, apps: apps) else { return nil }
+        usage = usage + route.usage
+        emit(.route(route))
+        guard route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold else { return nil }
+        switch route.intent {
+        case .openApp:
+            guard let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold else { return nil }
+            return Plan(steps: [Step(kind: .openApp, app: app)])
+        case .scroll:
+            guard let direction = route.direction else { return nil }
+            return Plan(steps: [Step(kind: .scroll, direction: direction)])
+        case .pressKeys:
+            guard let keys = route.keys, (route.keysProbability ?? 0) >= settings.routeThreshold,
+                  let chord = KeyChord(parsing: keys) else { return nil }
+            return Plan(steps: [Step(kind: .key, keys: chord.description)])
+        default:
+            return nil
+        }
+    }
+
+    private func askBrain(task: String, reason: String?, history: [String]) async throws -> Plan {
+        emit(.state(.planning))
+        var observation = try? await ports.eyes.observe(after: lastAction, detail: .look)
+        if observation != nil {
+            observation?.elements = await ports.accessibility.summary(limit: 120)
+            if observation?.app == nil { observation?.app = await ports.accessibility.frontmostApp() }
+        }
+        let heard = await ports.overhearing?.recentTranscript()
+        let effort = reason == nil ? taskEffort : (taskEffort ?? settings.replanEffort)
+        let plan = try await ports.brain.plan(BrainRequest(task: task, observation: observation, history: history,
+                                                           replanReason: reason, heard: heard, effort: effort))
+        try Task.checkCancellation()
+        return try plan.validated(maxSteps: settings.maxSteps)
+    }
+
+    private func execute(_ first: Plan, task: String, userDirected first_userDirected: Bool) async throws -> Outcome {
+        var plan = first
+        var userDirected = first_userDirected
+        var index = 0, executed = 0, replans = 0
+        var history: [String] = []
+        var explicitOnly = Set<Int>()
+        var reply = plan.reply
+        emit(.plan(plan))
+        if let reply { emit(.reply(reply)) }
+
+        while index < plan.steps.count {
+            try checkLimits(executed: executed)
+            let step = plan.steps[index]
+            emit(.step(index: index, step))
+            emit(.state(.acting))
+            switch try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly.contains(index)) {
+            case .done:
+                emit(.stepFinished(index: index))
+                history.append("Done: \(step.summary)")
+                if step.kind == .say { reply = step.text }
+                index += 1
+                executed += 1
+            case .skipped:
+                emit(.stepFinished(index: index))
+                history.append("Already true, skipped: \(step.summary)")
+                index += 1
+            case .declined:
+                return stopped()
+            case .replan(let reason):
+                history.append("Problem at \"\(step.summary)\": \(reason)")
+                guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(reason)") }
+                replans += 1
+                let seenRisky = Set(plan.steps.filter(\.risky).map(\.summary))
+                plan = try await askBrain(task: task, reason: reason, history: history)
+                userDirected = false
+                index = 0
+                // A risky step that first appears in a re-plan always needs an explicit OK.
+                explicitOnly = Set(plan.steps.indices.filter { plan.steps[$0].risky && !seenRisky.contains(plan.steps[$0].summary) })
+                emit(.note("Plan updated"))
+                emit(.plan(plan))
+                if let newReply = plan.reply {
+                    reply = newReply
+                    emit(.reply(newReply))
+                }
+            }
+        }
+        return .done(reply)
+    }
+
+    // MARK: - Steps
+
+    private enum StepResult: Equatable {
+        case done, skipped, declined
+        case replan(String)
+    }
+
+    private func perform(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        switch step.kind {
+        case .say:
+            emit(.reply(step.text ?? ""))
+            return .done
+        case .wait:
+            return try await waitUntil(step.doneWhen, timeout: settings.waitTimeout,
+                                       failure: "Waited too long for \(step.doneWhen ?? "the screen")")
+        case .scroll:
+            try await fire(.scroll(step.direction ?? .down, at: nil))
+            try await settleAfterAction()
+            return .done
+        case .openApp:
+            let app = step.app ?? ""
+            let front = await ports.accessibility.frontmostApp()
+            guard try await approve(step, risky: step.risky, app: front, explicitOnly: explicitOnly) else { return .declined }
+            try await fire(.openApp(app))
+            if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+            try await settleAfterAction()
+            if let now = await ports.accessibility.frontmostApp(), Self.sameApp(now.name, app) { return .done }
+            return .replan("\(app) didn't come to the front.")
+        case .key:
+            guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
+            // Return sends in chat and mail apps: risky unless the user asked for exactly this key.
+            let sends = chord.key == "return" && !userDirected
+            let front = await ports.accessibility.frontmostApp()
+            guard try await approve(step, risky: step.risky || sends, app: front, explicitOnly: explicitOnly) else { return .declined }
+            try await fire(.keys(chord))
+            if step.risky || sends { firedRisky = true }
+            return try await verifyDone(step, refire: nil)
+        case .type:
+            return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        case .click, .doubleClick, .rightClick, .point:
+            return try await targetStep(step, explicitOnly: explicitOnly)
+        }
+    }
+
+    private func targetStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
+        guard let target = step.target else { return .replan("The step had no target.") }
+        var approved = false
+        var stale = 0
+        while true {
+            let located: Located
+            switch try await locate(step, target: target, askDone: step.kind != .point, askRisk: step.kind != .point && !approved) {
+            case .result(let result): return result
+            case .found(let found): located = found
+            }
+            let rect = located.element?.frame ?? located.box
+
+            if step.kind == .point {
+                emit(.annotation(rect, label: step.text ?? target))
+                guard let doneWhen = step.doneWhen else { return .done }
+                // Teach mode: the user does it; wait for the screen to show it.
+                emit(.state(.waiting))
+                return try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4, failure: "Waited for you to \(step.summary)")
+            }
+
+            let label = located.element?.label
+            let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
+            if !approved {
+                guard try await approve(step, risky: risky, app: located.observation.app, explicitOnly: explicitOnly) else {
+                    return .declined
+                }
+                approved = true
+            }
+
+            // FIRE only on a verdict that still matches the screen.
+            let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
+                                                         since: located.observation.frame.sequence)
+            let appChanged = await frontmostChanged(from: located.observation.app)
+            if regionChanged || appChanged {
+                stale += 1
+                if stale > settings.maxRetries { return .replan("\(target) kept moving.") }
+                continue
+            }
+            emit(.target(rect, label: label ?? target))
+            let action = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: false)
+            do {
+                try await fire(action, pauseMark: located.pauseMark)
+            } catch is Interrupted {
+                continue
+            }
+            if risky { firedRisky = true }
+            emit(.timing(Timing(observe: located.observeTime, reflex: located.reflexTime, act: lastActDuration)))
+            let refire = Refire(step: step, located: located, risky: risky)
+            return try await verifyDone(step, refire: refire)
+        }
+    }
+
+    private func typeStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        let text = step.text ?? ""
+        var into: CGPoint?
+        var field: UIElement?
+        var pauseMark = pauseCount
+        var app = await ports.accessibility.frontmostApp()
+        if let target = step.target {
+            switch try await locate(step, target: target, askDone: false, askRisk: false) {
+            case .result(let result): return result
+            case .found(let located):
+                into = located.point
+                field = located.element
+                pauseMark = located.pauseMark
+                app = located.observation.app ?? app
+                emit(.target(located.element?.frame ?? located.box, label: located.element?.label ?? target))
+            }
+        } else {
+            field = await ports.accessibility.focusedElement()
+        }
+        if field?.isSecure == true { throw SkycloneError.refused("Superdive doesn't type into password fields.") }
+        // A typed newline sends in chat apps: risky unless the user dictated exactly this text.
+        let risky = step.risky || (text.contains("\n") && !userDirected)
+        guard try await approve(step, risky: risky, app: app, explicitOnly: explicitOnly) else { return .declined }
+        do {
+            try await fire(.type(text, into: into), pauseMark: pauseMark)
+        } catch is Interrupted {
+            return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        }
+        if risky { firedRisky = true }
+        try await settleAfterAction()
+        // Typing is checked against the field's real value, never by reading pixels, and never re-typed.
+        if !text.contains("\n"), let value = await ports.accessibility.focusedValue() {
+            if Self.squash(value).contains(Self.squash(text)) { return .done }
+            if step.doneWhen == nil { return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).") }
+        }
+        if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+        return .done
+    }
+
+    // MARK: - Locate (OBSERVE + GROUND)
+
+    private struct Located: Sendable {
+        var observation: Observation
+        var verdict: Verdict
+        var box: CGRect
+        var point: CGPoint
+        var element: UIElement?
+        var pauseMark: Int
+        var observeTime: Duration
+        var reflexTime: Duration
+    }
+
+    private enum Locating {
+        case found(Located)
+        case result(StepResult)
+    }
+
+    private func locate(_ step: Step, target: String, askDone: Bool, askRisk: Bool) async throws -> Locating {
+        var misses = 0
+        var loadingSince: ContinuousClock.Instant?
+        while true {
+            try await waitIfPaused()
+            try checkTime()
+            let mark = pauseCount
+            let start = ContinuousClock.now
+            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            let observation = try await ports.eyes.observe(after: lastAction, detail: .look)
+            let observed = ContinuousClock.now
+            let ask = ReflexAsk(doneWhen: askDone ? step.doneWhen : nil, target: target, screen: true,
+                                risk: askRisk ? "\(step.summary), the control as it appears in `screen`" : nil, count: true)
+            let verdict = try await ports.reflexes.verdict(ask, in: observation)
+            let answered = ContinuousClock.now
+            usage = usage + verdict.usage
+            if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
+
+            let visible = verdict.targetVisible ?? 0
+            switch blocker(verdict) {
+            case .loading:
+                let since = loadingSince ?? answered
+                loadingSince = since
+                if since.duration(to: answered) > settings.loadingCap {
+                    return .result(.replan("\(observation.app?.name ?? "The app") kept loading."))
+                }
+                emit(.state(.waiting))
+                try await Task.sleep(for: .milliseconds(80))
+                continue
+            case .dialog where visible < settings.visibleThreshold:
+                return .result(.replan("An unexpected dialog appeared."))
+            case .error where visible < settings.visibleThreshold:
+                return .result(.replan("The app is showing an error."))
+            default:
+                if loadingSince != nil { emit(.state(.acting)) }
+                loadingSince = nil
+            }
+
+            guard visible >= settings.visibleThreshold, let box = verdict.target,
+                  (verdict.targetConfidence ?? 1) >= settings.boxConfidence else {
+                misses += 1
+                if misses >= settings.maxRetries { return .result(.replan("Couldn't find \(target).")) }
+                continue
+            }
+
+            let boxRect = Grounding.rect(of: box, in: observation.frame)
+            var point = boxRect.center
+            var element: UIElement?
+            if let found = await ports.accessibility.actionableElement(at: point), Grounding.accepts(found, for: boxRect) {
+                element = found
+                point = found.frame.center
+            } else if Grounding.needsRefine(box, below: settings.refineBelow),
+                      let refined = try await refine(target, around: boxRect, in: observation) {
+                point = refined
+                if let found = await ports.accessibility.actionableElement(at: refined), found.frame.contains(refined),
+                   Grounding.accepts(found, for: CGRect(origin: refined, size: .zero).insetBy(dx: -12, dy: -12)) {
+                    element = found
+                    point = found.frame.center
+                }
+            }
+
+            // Lookalike controls: Jev picks among the real candidates, and the pick must contain the box centre.
+            if let chosen = element {
+                let twins = await ports.accessibility.lookalikes(of: chosen)
+                if !twins.isEmpty {
+                    let candidates = [chosen] + twins
+                    let display = observation.frame.displayFrame
+                    let labels = candidates.map { "\($0.label ?? $0.role) at the \(Grounding.region(of: $0.frame, in: display))" }
+                    let pick = try await ports.reflexes.pick(labels, for: target)
+                    guard candidates.indices.contains(pick.index), pick.probability >= 0.6,
+                          candidates[pick.index].frame.contains(boxRect.center) else {
+                        return .result(.replan("Several things match \(target). Describe it more specifically."))
+                    }
+                    element = candidates[pick.index]
+                    point = candidates[pick.index].frame.center
+                }
+            } else if verdict.targetCount == .several, (verdict.targetConfidence ?? 0) < 0.8 {
+                return .result(.replan("Several things match \(target). Describe it more specifically."))
+            }
+
+            return .found(Located(observation: observation, verdict: verdict, box: boxRect, point: point, element: element,
+                                  pauseMark: mark, observeTime: start.duration(to: observed),
+                                  reflexTime: observed.duration(to: answered)))
+        }
+    }
+
+    /// Second Box question on a sharper crop; accepted only when it agrees with the first box.
+    private func refine(_ target: String, around box: CGRect, in observation: Observation) async throws -> CGPoint? {
+        let region = Grounding.refineRegion(around: box, display: observation.frame.displayFrame)
+        guard let crop = try? await ports.eyes.crop(region) else { return nil }
+        let verdict = try await ports.reflexes.verdict(ReflexAsk(target: target, screen: false),
+                                                       in: Observation(frame: crop, app: observation.app))
+        usage = usage + verdict.usage
+        guard (verdict.targetVisible ?? 0) >= settings.visibleThreshold, let refinedBox = verdict.target else { return nil }
+        let refined = Grounding.rect(of: refinedBox, in: crop).center
+        return Grounding.agrees(refined: refined, with: box, frame: observation.frame) ? refined : nil
+    }
+
+    // MARK: - VERIFY
+
+    private struct Refire: Sendable {
+        var step: Step
+        var located: Located
+        var risky: Bool
+    }
+
+    private func verifyDone(_ step: Step, refire: Refire?) async throws -> StepResult {
+        guard let doneWhen = step.doneWhen else {
+            try await settleAfterAction()
+            return .done
+        }
+        var refired = false
+        var deadline = ContinuousClock.now + settings.verifyTimeout
+        let loadingDeadline = ContinuousClock.now + settings.loadingCap
+        while true {
+            try await waitIfPaused()
+            try checkTime()
+            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
+            usage = usage + verdict.usage
+            if (verdict.done ?? 0) >= settings.doneThreshold { return .done }
+            let now = ContinuousClock.now
+            if blocker(verdict) == .loading, now < loadingDeadline {
+                deadline = max(deadline, min(now + .milliseconds(500), loadingDeadline))
+            }
+            guard now >= deadline else { continue }
+            // One re-fire, only for clicks that visibly did nothing, using the other actuation method.
+            if let refire, !refired, !refire.risky,
+               [.click, .doubleClick, .rightClick].contains(step.kind),
+               !(await ports.eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)) {
+                refired = true
+                let action = Self.clickAction(step.kind, point: refire.located.point, element: refire.located.element,
+                                              preferPress: true)
+                try await fire(action)
+                deadline = ContinuousClock.now + settings.verifyTimeout
+                continue
+            }
+            return .replan("Did \"\(step.summary)\", but \"\(doneWhen)\" didn't happen (outcome unknown).")
+        }
+    }
+
+    private func waitUntil(_ condition: String?, timeout: Duration, failure: String) async throws -> StepResult {
+        guard let condition else {
+            try await Task.sleep(for: .seconds(1))
+            return .done
+        }
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            try await waitIfPaused()
+            let observation = try await ports.eyes.observe(after: nil, detail: .glance)
+            let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
+            usage = usage + verdict.usage
+            if (verdict.done ?? 0) >= settings.doneThreshold { return .done }
+            try await ports.eyes.settle(after: observation.frame.capturedAt, timeout: .milliseconds(400))
+        }
+        return .replan(failure)
+    }
+
+    // MARK: - CONFIRM
+
+    private func approve(_ step: Step, risky: Bool, app: AppInfo?, explicitOnly: Bool) async throws -> Bool {
+        let sensitive = app?.bundleID.map { settings.sensitiveApps.contains($0) } ?? false
+        guard risky || sensitive else { return true }
+        let mode: ConfirmMode
+        if explicitOnly || sensitive {
+            mode = .explicit
+        } else {
+            switch settings.approval {
+            case .explicit: mode = .explicit
+            case .countdown(let seconds): mode = .countdown(.seconds(seconds))
+            }
+        }
+        emit(.confirm(step))
+        emit(.state(.confirming))
+        let started = ContinuousClock.now
+        let approved = await ports.guardian.confirm(step, mode: mode)
+        excluded += started.duration(to: .now)
+        try Task.checkCancellation()
+        emit(.state(.acting))
+        return approved
+    }
+
+    // MARK: - FIRE
+
+    private struct Interrupted: Error {}
+
+    /// Posts one action. With a `pauseMark`, a pause since that mark means the verdict is stale: throws `Interrupted`.
+    private func fire(_ action: Action, pauseMark: Int? = nil) async throws {
+        if ports.accessibility.isSecureInputActive() {
+            pause()
+            emit(.note("Paused while a password field has secure input."))
+        }
+        try await waitIfPaused()
+        if let pauseMark, pauseMark != pauseCount { throw Interrupted() }
+        let started = ContinuousClock.now
+        lastAction = started
+        try await ports.hands.perform(action)
+        lastActDuration = started.duration(to: .now)
+    }
+
+    private func settleAfterAction() async throws {
+        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+    }
+
+    // MARK: - Helpers
+
+    private struct LimitReached: Error { let message: String }
+
+    private func checkLimits(executed: Int) throws {
+        if executed >= settings.maxSteps { throw LimitReached(message: "Stopped after \(settings.maxSteps) steps.") }
+        try checkTime()
+    }
+
+    private func checkTime() throws {
+        try Task.checkCancellation()
+        var spent = startedAt.duration(to: .now) - excluded
+        if let pausedSince { spent -= pausedSince.duration(to: .now) }
+        if spent > settings.timeLimit { throw LimitReached(message: "Took longer than the time limit.") }
+    }
+
+    private func waitIfPaused() async throws {
+        while paused {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        try Task.checkCancellation()
+    }
+
+    private func releaseWaiters() {
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+
+    private func frontmostChanged(from app: AppInfo?) async -> Bool {
+        guard let pid = app?.pid, pid != 0, let front = await ports.accessibility.frontmostApp() else { return false }
+        return front.pid != pid
+    }
+
+    /// The reason the screen isn't ready, judged by probability (Jev leans toward earlier options).
+    private func blocker(_ verdict: Verdict) -> ScreenState? {
+        let probabilities = verdict.screenProbabilities
+        guard !probabilities.isEmpty else { return verdict.screen == .ready ? nil : verdict.screen }
+        guard (probabilities[.ready] ?? 0) < settings.readyThreshold else { return nil }
+        return [ScreenState.loading, .dialog, .error].max { (probabilities[$0] ?? 0) < (probabilities[$1] ?? 0) }
+    }
+
+    private func emit(_ event: PilotEvent) { sink.yield(event) }
+
+    static func clickAction(_ kind: StepKind, point: CGPoint, element: UIElement?, preferPress: Bool) -> Action {
+        switch kind {
+        case .doubleClick: return .click(at: point, button: .left, count: 2)
+        case .rightClick: return .click(at: point, button: .right, count: 1)
+        default:
+            // Synthetic clicks by default. AXPress for menu items, and as the re-fire alternative on native controls.
+            if let element, !element.inWebArea, element.actions.contains("AXPress"),
+               preferPress || element.role == "AXMenuItem" {
+                return .press(element)
+            }
+            return .click(at: point, button: .left, count: 1)
+        }
+    }
+
+    /// "think hard: …" / "carefully, …" asks for a deeper Brain. Returns the task without the prefix.
+    static func deepRequest(_ request: String) -> (String, Bool) {
+        let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        for prefix in ["think hard about ", "think hard:", "think hard,", "think hard ", "think carefully:", "think carefully,",
+                       "think carefully ", "carefully:", "carefully,", "carefully "] where lower.hasPrefix(prefix) {
+            let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            return (rest.isEmpty ? trimmed : rest, true)
+        }
+        return (trimmed, false)
+    }
+
+    static func sameApp(_ a: String, _ b: String) -> Bool {
+        let left = a.lowercased(), right = b.lowercased()
+        return left == right || left.contains(right) || right.contains(left)
+    }
+
+    static func squash(_ text: String) -> String {
+        text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+}

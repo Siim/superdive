@@ -59,14 +59,17 @@ public struct BrainRequest: Sendable, Equatable {
     public var replanReason: String?
     /// What the computer said recently (system-audio transcript from Scribe), oldest first. Nil when not listening.
     public var heard: String?
+    /// Reasoning effort for this call ("low" … "max"); nil uses the harness setting. Re-plans and "think hard" raise it.
+    public var effort: String?
 
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil) {
+                heard: String? = nil, effort: String? = nil) {
         self.task = task
         self.observation = observation
         self.history = history
         self.replanReason = replanReason
         self.heard = heard
+        self.effort = effort
     }
 }
 

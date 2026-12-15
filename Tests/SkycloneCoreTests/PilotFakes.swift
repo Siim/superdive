@@ -1,0 +1,190 @@
+import CoreGraphics
+import Foundation
+@testable import SkycloneCore
+
+/// A lock-guarded box for test state shared with fakes.
+final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func get() -> Value { lock.withLock { value } }
+    func set(_ newValue: Value) { lock.withLock { value = newValue } }
+    @discardableResult func mutate<T>(_ body: (inout Value) -> T) -> T { lock.withLock { body(&value) } }
+}
+
+let testDisplay = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+let testApp = AppInfo(name: "TestApp", bundleID: "com.example.test", pid: 42)
+
+final class FakeEyes: Eyes, @unchecked Sendable {
+    let sequence = Locked<UInt64>(0)
+    let observeCount = Locked(0)
+    /// Answers `changed(_:since:)`; receives the call number (1-based).
+    let changedAnswers = Locked<[Bool]>([])
+    let app = Locked<AppInfo?>(testApp)
+
+    func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+        observeCount.mutate { $0 += 1 }
+        let next = sequence.mutate { value -> UInt64 in value += 1; return value }
+        let frame = Frame(sequence: next, capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
+                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: testDisplay)
+        return Observation(frame: frame, app: app.get())
+    }
+
+    func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {}
+
+    func crop(_ region: CGRect) async throws -> Frame {
+        Frame(sequence: sequence.get(), capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
+              pixelSize: CGSize(width: 600, height: 600), displayFrame: region)
+    }
+
+    func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool {
+        changedAnswers.mutate { answers in answers.isEmpty ? false : answers.removeFirst() }
+    }
+}
+
+final class FakeAccessibility: Accessibility, @unchecked Sendable {
+    let elements = Locked<[UIElement]>([])
+    let twins = Locked<[UIElement]>([])
+    let focused = Locked<UIElement?>(nil)
+    let value = Locked<String?>(nil)
+    let secureInput = Locked(false)
+    let front = Locked<AppInfo?>(testApp)
+
+    func frontmostApp() async -> AppInfo? { front.get() }
+    func actionableElement(at point: CGPoint) async -> UIElement? {
+        elements.get().filter { $0.frame.contains(point) }.min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+    }
+    func lookalikes(of element: UIElement) async -> [UIElement] { twins.get().filter { $0.id != element.id } }
+    func focusedElement() async -> UIElement? { focused.get() }
+    func focusedValue() async -> String? { value.get() }
+    func summary(limit: Int) async -> [UIElement] { Array(elements.get().prefix(limit)) }
+    func isSecureInputActive() -> Bool { secureInput.get() }
+}
+
+final class ScriptedReflexes: Reflexes, @unchecked Sendable {
+    let asks = Locked<[ReflexAsk]>([])
+    let verdictHandler: Locked<@Sendable (ReflexAsk, Observation, Int) async -> Verdict>
+    let pickResult = Locked<(index: Int, probability: Double)>((0, 0.9))
+    let routeResult = Locked<Route?>(nil)
+    let routeCalls = Locked(0)
+
+    init(_ handler: @escaping @Sendable (ReflexAsk, Observation, Int) async -> Verdict = { _, obs, _ in
+        Verdict(frameSequence: obs.frame.sequence)
+    }) {
+        verdictHandler = Locked(handler)
+    }
+
+    func verdict(_ ask: ReflexAsk, in observation: Observation) async throws -> Verdict {
+        let call = asks.mutate { list -> Int in list.append(ask); return list.count }
+        return await verdictHandler.get()(ask, observation, call)
+    }
+
+    func pick(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double) {
+        pickResult.get()
+    }
+
+    func route(_ request: String, apps: [String]) async throws -> Route {
+        routeCalls.mutate { $0 += 1 }
+        guard let route = routeResult.get() else { throw SkycloneError.missingKey("Jev") }
+        return route
+    }
+}
+
+final class ScriptedBrain: Brain, @unchecked Sendable {
+    let plans: Locked<[Plan]>
+    let requests = Locked<[BrainRequest]>([])
+
+    init(_ plans: [Plan]) { self.plans = Locked(plans) }
+
+    func plan(_ request: BrainRequest) async throws -> Plan {
+        requests.mutate { $0.append(request) }
+        return plans.mutate { list in list.isEmpty ? Plan(reply: "Nothing left to do.", steps: []) : list.removeFirst() }
+    }
+}
+
+final class RecordingHands: Hands, @unchecked Sendable {
+    let actions = Locked<[Action]>([])
+    let onPerform = Locked<@Sendable (Action) -> Void>({ _ in })
+
+    func perform(_ action: Action) async throws {
+        actions.mutate { $0.append(action) }
+        onPerform.get()(action)
+    }
+}
+
+final class FakeGuard: ActionGuard, @unchecked Sendable {
+    let answer = Locked(true)
+    let modes = Locked<[ConfirmMode]>([])
+
+    func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
+        modes.mutate { $0.append(mode) }
+        return answer.get()
+    }
+}
+
+struct FakeApps: AppCatalog {
+    var names = ["Notes", "Safari", "Mail", "Calculator", "Google Chrome"]
+    func appNames() async -> [String] { names }
+}
+
+/// Builds a Pilot over fakes with fast timeouts.
+struct PilotRig {
+    let eyes = FakeEyes()
+    let ax = FakeAccessibility()
+    let reflexes: ScriptedReflexes
+    let brain: ScriptedBrain
+    let hands = RecordingHands()
+    let guardian = FakeGuard()
+    let pilot: Pilot
+    let events = Locked<[PilotEvent]>([])
+
+    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], configure: (inout PilotSettings) -> Void = { _ in }) {
+        self.reflexes = reflexes
+        self.brain = ScriptedBrain(plans)
+        var settings = PilotSettings()
+        settings.settleTimeout = .milliseconds(5)
+        settings.verifyTimeout = .milliseconds(60)
+        settings.loadingCap = .milliseconds(80)
+        settings.waitTimeout = .milliseconds(80)
+        configure(&settings)
+        pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain, hands: hands,
+                                        guardian: guardian, apps: FakeApps()), settings: settings)
+        let events = self.events
+        let stream = pilot.events
+        Task { for await event in stream { events.mutate { $0.append(event) } } }
+    }
+
+    func run(_ request: String) async -> Outcome {
+        let outcome = await pilot.run(request)
+        try? await Task.sleep(for: .milliseconds(10))
+        return outcome
+    }
+}
+
+extension Verdict {
+    /// A ready screen with a visible, confident target box centred at (x, y) in fractions.
+    static func found(_ observation: Observation, x: Double, y: Double, size: Double = 0.05, done: Double? = 0.1,
+                      visible: Double = 0.9, confidence: Double = 0.8, risk: Double? = 0.05) -> Verdict {
+        Verdict(frameSequence: observation.frame.sequence, done: done,
+                target: JevBox(top: y - size / 2, bottom: y + size / 2, left: x - size / 2, right: x + size / 2),
+                targetConfidence: confidence, targetVisible: visible, screen: .ready, screenConfidence: 0.9,
+                screenProbabilities: [.ready: 0.9, .loading: 0.05, .dialog: 0.03, .error: 0.02], risk: risk,
+                targetCount: .one)
+    }
+
+    static func screen(_ observation: Observation, _ state: ScreenState, done: Double? = nil, visible: Double = 0.1) -> Verdict {
+        var probabilities: [ScreenState: Double] = [.ready: 0.05, .loading: 0.05, .dialog: 0.05, .error: 0.05]
+        probabilities[state] = 0.85
+        return Verdict(frameSequence: observation.frame.sequence, done: done, targetVisible: visible, screen: state,
+                       screenProbabilities: probabilities)
+    }
+
+    static func done(_ observation: Observation, _ probability: Double = 0.95) -> Verdict {
+        Verdict(frameSequence: observation.frame.sequence, done: probability, screen: .ready,
+                screenProbabilities: [.ready: 0.9])
+    }
+}
+
+func button(_ id: Int, _ label: String, _ frame: CGRect, web: Bool = false) -> UIElement {
+    UIElement(id: id, role: "AXButton", label: label, frame: frame, actions: ["AXPress"], inWebArea: web)
+}
