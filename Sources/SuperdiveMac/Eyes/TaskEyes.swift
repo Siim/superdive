@@ -74,7 +74,7 @@ public final class TaskEyes: Eyes, Sendable {
     // MARK: Lifecycle
 
     /// Starts capture for a task (or restarts a paused one) and waits until frames flow, also when a start was already
-    /// under way. Throws when capture can't start, e.g. `SuperdiveError.permission("Screen Recording")`.
+    /// under way. Throws when capture can't start, e.g. `SuperdiveError.permission(Permission.screenRecording.title)`.
     public func begin() async throws {
         var start = requestStart()
         while let current = start {

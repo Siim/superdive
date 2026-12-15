@@ -64,7 +64,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     }
 
     /// Starts ScreenCaptureKit capture for the display holding the frontmost window (or main display).
-    /// Throws `SuperdiveError.permission("Screen Recording")` if Screen Recording permission is missing.
+    /// Throws `SuperdiveError.permission(Permission.screenRecording.title)` if Screen Recording permission is missing.
     public func start() async throws {
         try await lifecycle.start()
     }
@@ -450,7 +450,7 @@ private actor StreamLifecycle {
 
         // Fast preflight without prompting; also map any SCStream TCC error below.
         guard CGPreflightScreenCaptureAccess() else {
-            throw SuperdiveError.permission("Screen Recording")
+            throw SuperdiveError.permission(Permission.screenRecording.title)
         }
 
         let content: SCShareableContent
@@ -602,14 +602,14 @@ private actor StreamLifecycle {
             switch code {
             case .userDeclined, .attemptToStartStreamState:
                 if code == .userDeclined || !CGPreflightScreenCaptureAccess() {
-                    return .permission("Screen Recording")
+                    return .permission(Permission.screenRecording.title)
                 }
             default:
                 break
             }
         }
         if !CGPreflightScreenCaptureAccess() {
-            return .permission("Screen Recording")
+            return .permission(Permission.screenRecording.title)
         }
         return .refused("Screen capture failed: \(nsError.localizedDescription)")
     }

@@ -22,7 +22,7 @@ public actor SystemAudioSource: AudioCaptureSource {
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
-            throw SuperdiveError.permission("Screen Recording")
+            throw SuperdiveError.permission(Permission.screenRecording.title)
         }
         guard let display = content.displays.first else {
             throw SuperdiveError.refused("No display to capture audio from.")
@@ -38,7 +38,7 @@ public actor SystemAudioSource: AudioCaptureSource {
             try await stream.startCapture()
         } catch {
             pipeline.finish()
-            throw SuperdiveError.permission("Screen Recording")
+            throw SuperdiveError.permission(Permission.screenRecording.title)
         }
         self.stream = stream
         self.output = output

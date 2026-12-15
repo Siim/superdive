@@ -14,13 +14,20 @@
 
 Simple commands ("open Safari", "click Compose", "scroll down", "press command N") skip the Brain and finish in about one Jev round trip. Multi-step tasks call the Brain once, then run at Jev speed.
 
+## Guides
+
+- [User guide](docs/user-guide.md): setup, talking and typing, the HUD, review cards, taking over and stopping, corrections, settings and troubleshooting.
+- [Safety](docs/safety.md): what Superdive will and won't do, when it asks you, sensitive apps, limits, what is sent where and what stays on disk.
+- [Privacy](docs/privacy.md): who gets what, and why the Brain follows your own Claude, Codex or Antigravity data and training settings.
+
 ## Staying in control
 
-- Move your mouse or press a key: Superdive pauses at once and never resumes on its own.
-- Press Escape twice, or the shortcut again, to stop.
-- Sending, deleting, paying and posting wait for your explicit OK. Terminals, password managers and System Settings ask before every action.
+- Move your mouse or press a key (one Escape alone only arms the stop): Superdive pauses at once and doesn't resume on its own unless you turn that on in Settings.
+- Press Stop or Escape twice (within 1.0 seconds) to stop, at any moment. Talk never stops a task: with the open mic, the default voice mode, it mutes or unmutes; with push to talk it starts listening or sends.
+- Sending, deleting, paying and posting wait for your OK on a review card. If you turn on the countdown (Settings › Staying in control), a card goes ahead when the countdown ends unless you cancel; [Safety](docs/safety.md#review-rules) lists the cards that always wait. In terminals, password managers and System Settings every click, key press and typed text waits for your explicit OK.
 - Superdive never reads or types into password fields, and pauses while one is active.
-- Screen frames and audio stay in memory. The one exception is a single screenshot file for a Codex re-plan, which is deleted when Codex returns.
+- Screen frames and audio stay in memory. The one exception is when Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or when the check for it fails): the screenshot then goes in a private temporary file that is deleted when Codex returns.
+- The Brain runs through your own signed-in Claude Code, Codex or Antigravity, so its data and training settings are your account's. See [Privacy](docs/privacy.md).
 
 ## Build
 
@@ -30,6 +37,8 @@ Requires macOS 26 or later on Apple silicon, and Xcode 27 (Swift 6.2 or later).
 swift build && swift test
 scripts/bundle.sh          # dist/Superdive.app and dist/superdive (the CLI)
 ```
+
+`bundle.sh` signs with your Developer ID when you have one, so macOS keeps Superdive's permissions across rebuilds; at launch Superdive asks for each missing one, Screen Recording first, then Accessibility.
 
 Keys are never stored in this repository. Paste them in Superdive's Setup window (saved in the Keychain, where the CLI reads them too), or set `JEV_API_KEY` and `ELEVENLABS_API_KEY`, or put them in `~/.config/superdive/dev.env`. Keys saved under the old Skyclone names (com.haugas.skyclone, ~/.config/skyclone/dev.env) still work. The first time the CLI reads a key the app saved, macOS asks whether it may; choose Always Allow. An ad-hoc signed build asks again after each rebuild.
 

@@ -153,7 +153,7 @@ public final class TakeoverMonitor: Sendable {
 
     /// Creates the tap and starts listening. Already started (watching for Escape twice while the user talked), it only
     /// starts over from where the pointer is now, as a new tap would.
-    /// Throws `SuperdiveError.permission("Input Monitoring")` when macOS refuses the tap.
+    /// Throws `SuperdiveError.permission(Permission.inputMonitoring.title)` when macOS refuses the tap.
     public func start() throws {
         let pointer = CGEvent(source: nil)?.location
         state.withLock { state in
@@ -192,7 +192,7 @@ public final class TakeoverMonitor: Sendable {
         thread.start()
         ready.wait()
         guard box.tap != nil else {
-            throw SuperdiveError.permission("Input Monitoring")
+            throw SuperdiveError.permission(Permission.inputMonitoring.title)
         }
         running.withLock { $0 = box }
     }

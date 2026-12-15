@@ -119,7 +119,9 @@ actor ScreenshotWindowSource: WindowShotSource {
 
     /// The live lookup: the window among all of SCShareableContent's, and its desktop-independent filter.
     static func findWindow(_ windowID: UInt32, appName: String) async throws -> WindowFilter {
-        guard CGPreflightScreenCaptureAccess() else { throw SuperdiveError.permission("Screen Recording") }
+        guard CGPreflightScreenCaptureAccess() else {
+            throw SuperdiveError.permission(Permission.screenRecording.title)
+        }
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -190,7 +192,7 @@ actor ScreenshotWindowSource: WindowShotSource {
 
     static func mapError(_ error: any Error, appName: String) -> SuperdiveError {
         if let superdive = error as? SuperdiveError { return superdive }
-        if !CGPreflightScreenCaptureAccess() { return .permission("Screen Recording") }
+        if !CGPreflightScreenCaptureAccess() { return .permission(Permission.screenRecording.title) }
         return .refused("Couldn't capture \(appName)'s window: \((error as NSError).localizedDescription)")
     }
 }
