@@ -29,10 +29,8 @@ enum HUDCopy {
     static let planUpdated = "Plan updated"
     /// The open session panel's idle line and the orb's name.
     static let controlComputer = "Control computer"
-    /// The hover X's tooltip. During a task Talk stops it, so the shortcut isn't offered as the way to minimize.
-    static func minimize(duringTask: Bool) -> String {
-        duringTask ? "Minimize to the orb" : "Minimize to the orb (press Talk twice)"
-    }
+    /// The hover X's tooltip: the X is the only way to minimize the panel.
+    static let minimize = "Minimize to the orb"
     static let openSession = "Open Superdive"
 
     static func waiting(app: String?) -> String {

@@ -127,22 +127,13 @@ final class HUDModel {
     /// The session panel is open: from the first Talk, Type, Dock click or task until the user closes it (the orb's
     /// Close). While open the panel never hides; with nothing going on it shows the idle bar.
     private(set) var sessionOpen = false
-    /// The user minimized the panel to the orb (the shortcut pressed again before anything was heard, or the hover X).
-    /// It shows the panel again by itself whenever it needs the user (`orbState` nil).
+    /// The user minimized the panel to the orb (the hover X, or VoiceOver's Minimize; never the Talk shortcut). It
+    /// shows the panel again by itself whenever it needs the user (`orbState` nil).
     private(set) var minimized = false
     /// The user minimized the panel during this pause. Reaching for the hover X while a task runs pauses it (the pointer
     /// leaving the user's work is a takeover), so a paused task may wait in the orb. A pause that comes while the task
     /// runs in the orb still shows the panel, with Resume.
     private var pausedInOrb = false
-    /// Talk pressed again with nothing heard yet. Once the mic has closed it minimizes or restores the panel, unless a
-    /// sentence still in flight was committed and started a task (`settleQuietPress`).
-    private var quietPress: QuietPress?
-
-    private struct QuietPress: Equatable {
-        /// The session's `tasksStarted` at the press: a sentence committed since then is a request, not a toggle.
-        var tasksStarted: Int
-        var minimizes: Bool
-    }
     /// Bumped to move keyboard focus into the text field.
     private(set) var focusToken = 0
     /// Measured content height, for the corner radius of a grown text field.
@@ -175,7 +166,6 @@ final class HUDModel {
         self.session = session
         self.settings = settings
         observeChanges { [weak self] in self?.announcePhase() }
-        observeChanges { [weak self] in self?.settleQuietPress() }
     }
 
     // MARK: Derived
@@ -250,9 +240,6 @@ final class HUDModel {
     /// The hover X and VoiceOver's Minimize: whenever the orb can stand in for the panel, and on a paused task, since a
     /// mouse user's trip to the X pauses a running task (takeover). Never over a review, a teach step or the text field.
     var canMinimize: Bool { !showsOrb && !isComposing && (orbState != nil || phase == .paused) }
-
-    /// The X's tooltip: Talk pressed twice minimizes only with no task (during one, Talk stops it).
-    var minimizeHelp: String { HUDCopy.minimize(duringTask: isTaskActive || session.hasTask) }
 
     /// The orb's menu: Open always; Stop whenever something is going on (a task, or listening), so a task running in
     /// the orb stops without the panel coming back first, and Resume for a task paused in the orb; Close (the session
@@ -485,7 +472,6 @@ final class HUDModel {
     /// Stop: ends the task, or drops what is being dictated. Never submits anything.
     func stop() {
         clearReview()
-        quietPress = nil
         session.stop()
     }
 
@@ -528,21 +514,15 @@ final class HUDModel {
         Announcer.announce("Copied")
     }
 
-    /// The Talk shortcut (when it doesn't stop a task) and the mic buttons. Pressed again, it commits what is still in
-    /// flight, as it always has. With no words showing and no task, the press also minimizes the panel to the orb, or
-    /// brings it back from the orb, once listening has ended with nothing heard: the shortcut pressed twice toggles the
-    /// two. Listening that starts from the orb stays in the orb until words come.
+    /// The Talk shortcut and the mic buttons. Pressed again, it commits what is still in flight, never drops it, and
+    /// never minimizes or restores the panel (that is the hover X and a click on the orb). Listening that starts from
+    /// the orb stays in the orb until words come.
     func toggleListening() {
         if session.micLive {
-            let nothingShowing = session.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !isTaskActive && !session.hasTask && !isStartingTask
-            // Never dropped: no words showing doesn't mean none were said (Scribe may still be connecting, or the first
-            // partial still on its way), and those words still run.
+            // No words showing doesn't mean none were said (Scribe may still be connecting, or the first partial still
+            // on its way), and those words still run.
             session.stopListening()
-            quietPress = nothingShowing && sessionOpen
-                ? QuietPress(tasksStarted: session.tasksStarted, minimizes: !minimized) : nil
         } else {
-            quietPress = nil
             if isComposing { cancelComposing() }
             // A new request by voice: the last task's result goes, as it does for typing, so it can't flash back up
             // between the mic closing and the new task's first status.
@@ -566,11 +546,6 @@ final class HUDModel {
     /// that comes later) still shows the panel until it's answered. A paused task waits in the orb, with Resume.
     func minimize() {
         guard sessionOpen || phase != .hidden else { return }
-        quietPress = nil
-        enterOrb()
-    }
-
-    private func enterOrb() {
         if isComposing { cancelComposing() }
         sessionOpen = true
         minimized = true
@@ -579,17 +554,7 @@ final class HUDModel {
 
     /// Brings the panel back from the orb (a click on it).
     func restore() {
-        quietPress = nil
         minimized = false
-    }
-
-    /// Talk pressed again with nothing showing: once the mic has closed, the panel minimizes to the orb (or comes back
-    /// from it), unless a sentence still in flight was committed and started a task, which runs where it is.
-    private func settleQuietPress() {
-        guard let press = quietPress, !session.micLive else { return }
-        quietPress = nil
-        guard session.tasksStarted == press.tasksStarted, !session.hasTask else { return }
-        if press.minimizes { enterOrb() } else { minimized = false }
     }
 
     /// The orb's Close: the session panel goes until the next Talk, Type or Dock click. Only with nothing going on, so
@@ -662,8 +627,6 @@ final class HUDModel {
         }
         // Typing turns the mic off. With no task this drops the dictation; during a task it commits the correction.
         if session.micLive { isTaskActive ? session.stopListening() : session.stop() }
-        // Typing is what the user does now: a Talk pressed twice just before doesn't minimize the field away.
-        quietPress = nil
         if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
         if !isTaskActive, !dismissed { dismiss() }
         sessionOpen = true

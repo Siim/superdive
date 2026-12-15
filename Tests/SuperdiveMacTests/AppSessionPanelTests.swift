@@ -11,15 +11,6 @@ import struct SuperdiveCore.Step
 
 // G13: the HUD is a persistent session panel. HUDModel comes from AppUISharedHUDModel.swift, driven by events.
 
-/// Polls `condition` for up to a second.
-@MainActor
-private func until(_ condition: () -> Bool) async {
-    for _ in 0..<200 {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-}
-
 /// Lets the HUD follow a change of the session's (it observes the session, a main-actor turn later).
 @MainActor
 private func settled() async {
@@ -76,29 +67,30 @@ private func settled() async {
         #expect(hud.phase == .idle)
     }
 
-    @Test func talkPressedAgainBeforeAnythingIsHeardMinimizesToTheOrbAndBack() async {
+    @Test func talkPressedAgainBeforeAnythingIsHeardNeverMinimizesOnlyTheXDoes() async {
         talk()
         hud.toggleListening()
         // Committed, never dropped: words still on their way to Scribe run (the next test).
         #expect(session.calls == ["startListening", "stopListening"])
-        #expect(!hud.minimized, "not before listening has ended")
-        // It ended with nothing heard: the press was to minimize.
         session.micLive = false
-        await until { hud.minimized }
-        #expect(hud.minimized)
+        await settled()
+        #expect(!hud.minimized, "Talk never minimizes the panel")
+        #expect(hud.phase == .idle)
+        // The hover X does.
+        hud.minimize()
         #expect(hud.showsOrb)
         #expect(hud.orbState == .idle)
         #expect(hud.width == HUDMetrics.orbSize)
         #expect(hud.isRounded)
-        // From the orb, Talk listens in the orb.
+        // From the orb, Talk listens in the orb, and pressed again before anything is heard the orb stays.
         talk()
         #expect(hud.phase == .listening)
         #expect(hud.orbState == .listening)
-        #expect(hud.showsOrb)
-        // Pressed again before anything is heard: the panel comes back.
         await talkAgain()
         #expect(session.calls == ["startListening", "stopListening", "startListening", "stopListening"])
-        #expect(!hud.minimized)
+        #expect(hud.minimized, "Talk never brings the panel back either: a click on the orb does")
+        #expect(hud.showsOrb)
+        hud.restore()
         #expect(!hud.showsOrb)
         #expect(hud.phase == .idle)
     }
@@ -209,10 +201,8 @@ private func settled() async {
 
     @Test func aPausedTaskCanBeMinimizedAndResumedFromTheOrb() {
         hud.openSession()
-        #expect(hud.minimizeHelp == "Minimize to the orb (press Talk twice)")
         apply(.state(.routing), .state(.acting))
         #expect(hud.canMinimize)
-        #expect(hud.minimizeHelp == "Minimize to the orb", "during a task Talk stops it")
         // A mouse user reaching for the X: the pointer leaving their work is a takeover, so the task pauses on the way.
         apply(.state(.paused))
         #expect(hud.phase == .paused)

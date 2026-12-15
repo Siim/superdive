@@ -55,7 +55,7 @@ struct SessionPanel: View {
             // Offered whenever the orb can stand in for the panel, and on a paused task (reaching for the X pauses one):
             // never over a review, a teach step or the text field, which have their own way out.
             if hovering, model.canMinimize {
-                MinimizeButton(help: model.minimizeHelp) { model.minimize() }
+                MinimizeButton(help: HUDCopy.minimize) { model.minimize() }
                     .padding(3)
                     .transition(.opacity)
             }
