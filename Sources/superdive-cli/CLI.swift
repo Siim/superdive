@@ -16,6 +16,7 @@ struct CLI {
             case "run": exit(try await RunCommand.run(Options(rest)))
             case "bench": try await BenchCommand.run(Options(rest))
             case "listen": exit(try await ListenCommand.run(Options(rest)))
+            case "bgcheck": exit(await BGCheckCommand.run(rest))
             case "-h", "--help", "help": usage(status: 0)
             default: usage()
             }
@@ -36,6 +37,7 @@ struct CLI {
                                              The open mic: each committed sentence runs as a task; say "stop" to stop it
           bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
                                              and click times (clicks only a pad of its own under the pointer)
+        \(BGCheckCommand.usage)
 
         Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
         """)
@@ -351,6 +353,10 @@ enum EventText {
             case .failed(let message): return "FAILED: \(Step.redacting(typed, in: message))"
             case .stopped(let message): return "STOPPED: \(message)"
             }
+        case .venue(.foreground): return "venue: in front"
+        case .venue(.background(let target)): return "venue: \(target.app.name) in the background (window \(target.windowID))"
+        case .agentCursor(let point, let gesture): return "  agent cursor \(gesture.rawValue) at (\(f(point.x)), \(f(point.y)))"
+        case .preview: return nil
         }
     }
 }

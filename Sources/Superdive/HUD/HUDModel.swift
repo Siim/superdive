@@ -370,6 +370,9 @@ final class HUDModel {
             showReview(for: step)
         case .timing, .usage, .note:
             break
+        case .venue, .agentCursor, .preview:
+            // Background mode (BG7 and BG9 wire these); the Pilot doesn't emit them yet.
+            break
         case .outcome(let value):
             outcome = value
             clearReview()

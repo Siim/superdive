@@ -218,3 +218,21 @@ import Testing
         #expect(forHidden?.id == 1)
     }
 }
+
+@Suite struct WindowCaptureSizeTests {
+    @Test(arguments: [
+        // (points w, h, scale, cap, expected w, h)
+        (230.0, 498.0, 2.0, 3136, 460, 996),      // Calculator at 2×: native pixels
+        (231.0, 497.0, 2.0, 3136, 462, 994),      // stays even
+        (1728.0, 1117.0, 2.0, 3136, 3136, 2028),  // a full-screen window, capped on the long side
+        (400.0, 300.0, 1.0, 3136, 400, 300),      // 1× display
+        (0.0, 0.0, 2.0, 3136, 2, 2),              // degenerate
+        (101.0, 51.0, 0.0, 3136, 102, 52),        // unknown scale counts as 1
+    ])
+    func windowCaptureSizes(width: Double, height: Double, scale: Double, cap: Int, expectedWidth: Int, expectedHeight: Int) {
+        let size = EyesGeometry.windowCaptureSize(pointSize: CGSize(width: width, height: height), scale: scale, maxLongSide: cap)
+        #expect(size == PixelSize(width: expectedWidth, height: expectedHeight))
+        #expect(size.width % 2 == 0 && size.height % 2 == 0)
+        #expect(max(size.width, size.height) <= cap)
+    }
+}

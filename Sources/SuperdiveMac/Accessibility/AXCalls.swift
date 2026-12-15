@@ -27,6 +27,14 @@ enum AX {
     static let identifier = "AXIdentifier"
     static let menuBar = "AXMenuBar"
     static let extrasMenuBar = "AXExtrasMenuBar"
+    static let minimized = "AXMinimized"
+    static let closeButton = "AXCloseButton"
+    static let edited = "AXEdited"
+    static let focused = "AXFocused"
+    static let main = "AXMain"
+    static let menuItemMarkChar = "AXMenuItemMarkChar"
+    static let menuItemCmdChar = "AXMenuItemCmdChar"
+    static let menuItemCmdModifiers = "AXMenuItemCmdModifiers"
 
     /// The attributes read for every element Superdive reports, in one round trip.
     static let elementAttributes = [role, subrole, title, description, placeholder, position, size, enabled]
