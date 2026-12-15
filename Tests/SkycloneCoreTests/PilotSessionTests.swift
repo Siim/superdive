@@ -135,7 +135,7 @@ enum TurnDeath: String, CaseIterable, Sendable {
             [.step(keyStep("cmd+n")), .end(reply: "ok")],
         ])
         let rig = PilotRig(reflexes: dialogReflexes(), brain: brain)
-        #expect(await run(rig) == .done("ok"))
+        #expect(await run(rig) == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+n")])
         #expect(brain.opened == 1)
         #expect(brain.closed == 1)
@@ -210,7 +210,7 @@ enum TurnDeath: String, CaseIterable, Sendable {
             return .screen(obs, .dialog, visible: 0.1)
         }
         let rig = PilotRig(reflexes: reflexes, brain: brain) { $0.maxReplans = 1 }
-        #expect(await run(rig) == .done("ok"))
+        #expect(await run(rig) == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+n")])
         #expect(brain.opened == 2)
         #expect(brain.closedAtOpen.get() == [[], [true]])

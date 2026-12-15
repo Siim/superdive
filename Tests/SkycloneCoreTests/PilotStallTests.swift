@@ -95,7 +95,7 @@ private struct SlowOneShotBrain: Brain {
         } + [.end(reply: "ok")]
         let brain = StreamingBrain([beats])
         let rig = PilotRig(brain: brain) { $0.turnStallTimeout = .milliseconds(300) }
-        #expect(await run(rig) == .done("ok"))
+        #expect(await run(rig) == .done(nil))
         #expect(rig.hands.actions.get().count == 8)
         #expect(brain.requests.get().count == 1)
     }
@@ -104,7 +104,7 @@ private struct SlowOneShotBrain: Brain {
         // The whole turn arrived at once; step 1 then takes longer to verify than the stall window.
         let brain = StreamingBrain([[.step(keyStep("cmd+a", doneWhen: "a")), .step(keyStep("cmd+b")), .end(reply: "ok")]])
         let rig = PilotRig(reflexes: slowReflexes(), brain: brain) { $0.turnStallTimeout = .milliseconds(100) }
-        #expect(await run(rig) == .done("ok"))
+        #expect(await run(rig) == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+b")])
         #expect(brain.requests.get().count == 1)
     }
@@ -128,7 +128,7 @@ private struct SlowOneShotBrain: Brain {
         // past the 150 ms stall timeout, inside the three windows (450 ms) a thinking turn gets.
         let brain = StreamingBrain([[.pause(.milliseconds(250)), .step(keyStep("cmd+a")), .end(reply: "ok")]])
         let rig = PilotRig(brain: brain) { $0.turnStallTimeout = .milliseconds(150) }
-        #expect(await run(rig, "think hard: \(request)") == .done("ok"))
+        #expect(await run(rig, "think hard: \(request)") == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])
         #expect(brain.requests.get().map(\.effort) == ["xhigh"])
     }
@@ -171,7 +171,7 @@ private struct SlowOneShotBrain: Brain {
 
     @Test func aOneShotTurnMayTakeLongerThanTheStallTimeout() async {
         let rig = PilotRig(brain: SlowOneShotBrain(delay: .milliseconds(250))) { $0.turnStallTimeout = .milliseconds(50) }
-        #expect(await run(rig) == .done("ok"))
+        #expect(await run(rig) == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])
     }
 
@@ -333,7 +333,7 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
             let third = Task { await pilot.run(newest) }
             try? await Task.sleep(for: .milliseconds(30))
             held.open()
-            #expect(await third.value == .done("ok"))
+            #expect(await third.value == .done(nil))
             #expect(await second.value == .stopped("Stopped. Nothing sent."))
             #expect(await first.value == .stopped("Stopped. Nothing sent."))
             #expect(brain.requests.get().map(\.task) == [request, newest])
@@ -370,7 +370,7 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
             await pilot.stop()
         }
         defer { rescue.cancel() }
-        #expect(await pilot.run(request) == .done("ok"))
+        #expect(await pilot.run(request) == .done(nil))
         #expect(started.duration(to: .now) < .seconds(1))
         #expect(await older.value == .stopped("Stopped. Nothing sent."))
         #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+c")])
