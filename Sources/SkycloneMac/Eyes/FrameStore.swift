@@ -1,0 +1,544 @@
+import CoreGraphics
+import CoreVideo
+import Foundation
+import SkycloneCore
+import Synchronization
+
+/// Immutable snapshot of the latest in-RAM frame captured by ScreenCaptureKit.
+internal struct StoredFrame: Sendable {
+    var sequence: UInt64
+    var capturedAt: ContinuousClock.Instant
+    var pixelBuffer: SendablePixelBuffer
+    var bufferSize: PixelSize
+    /// Captured display bounds in global CoreGraphics points (origin top-left of main display, y down).
+    var displayFrame: CGRect
+    var displayID: CGDirectDisplayID
+}
+
+/// Lock-based (`Mutex`) latest-frame store fed directly from the serial `.userInteractive` capture queue.
+/// Zero actor hops on the hot 24 fps frame path.
+internal final class FrameStore: Sendable {
+    private struct ObserveWaiter: Sendable {
+        let id: UInt64
+        let after: ContinuousClock.Instant?
+        let continuation: CheckedContinuation<StoredFrame, any Error>
+    }
+
+    private struct SettleWaiter: Sendable {
+        let id: UInt64
+        let after: ContinuousClock.Instant
+        let deadline: ContinuousClock.Instant
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private struct State: Sendable {
+        var isRunning: Bool = false
+        var latest: StoredFrame?
+        var nextSequence: UInt64 = 0
+        var activeDisplayID: CGDirectDisplayID = 0
+        var activeDisplayFrame: CGRect = .zero
+
+        var history = ChangeHistory(capacity: EyesLimits.defaultHistoryCapacity)
+        var settleMachine: SettleStateMachine
+
+        var fpsCounter = FPSCounter(window: .seconds(3))
+        var encodeHistogram = LatencyHistogram(capacity: 256)
+        var framesCaptured: UInt64 = 0
+        var framesDropped: UInt64 = 0
+        var idleCallbacks: UInt64 = 0
+        var framesEncoded: UInt64 = 0
+
+        var nextWaiterID: UInt64 = 1
+        var observeWaiters: [ObserveWaiter] = []
+        var settleWaiters: [SettleWaiter] = []
+
+        init(settleConfig: SettleConfig) {
+            self.settleMachine = SettleStateMachine(config: settleConfig)
+        }
+    }
+
+    private let state: Mutex<State>
+
+    init(settleConfig: SettleConfig = SettleConfig()) {
+        self.state = Mutex(State(settleConfig: settleConfig))
+    }
+
+    var isRunning: Bool {
+        state.withLock { $0.isRunning }
+    }
+
+    var activeDisplayID: CGDirectDisplayID {
+        state.withLock { $0.activeDisplayID }
+    }
+
+    /// Marks capture active and resets counters for a fresh capture session.
+    func markStarted(displayID: CGDirectDisplayID, displayFrame: CGRect, at now: ContinuousClock.Instant) {
+        state.withLock { state in
+            state.isRunning = true
+            state.latest = nil
+            state.activeDisplayID = displayID
+            state.activeDisplayFrame = displayFrame
+            state.history.reset()
+            state.settleMachine.reset()
+            state.fpsCounter.start(at: now)
+            state.encodeHistogram.reset()
+            state.framesCaptured = 0
+            state.framesDropped = 0
+            state.idleCallbacks = 0
+            state.framesEncoded = 0
+        }
+    }
+
+    /// Records a display switch via `updateContentFilter`.
+    func markDisplaySwitched(displayID: CGDirectDisplayID, displayFrame: CGRect, at now: ContinuousClock.Instant) {
+        state.withLock { state in
+            state.activeDisplayID = displayID
+            state.activeDisplayFrame = displayFrame
+            state.latest = nil
+            let seq = state.nextSequence
+            state.history.recordDisplaySwitch(atSequence: seq, newDisplayFrame: displayFrame)
+            state.settleMachine.onDisplaySwitch(at: now)
+        }
+    }
+
+    /// Marks capture stopped and fails/wakes any pending waiters so nothing hangs.
+    func markStopped() {
+        let (obsWaiters, setWaiters) = state.withLock { state -> ([ObserveWaiter], [SettleWaiter]) in
+            state.isRunning = false
+            state.latest = nil
+            state.fpsCounter.reset()
+            state.settleMachine.reset()
+            let ow = state.observeWaiters
+            let sw = state.settleWaiters
+            state.observeWaiters.removeAll(keepingCapacity: false)
+            state.settleWaiters.removeAll(keepingCapacity: false)
+            return (ow, sw)
+        }
+
+        let stopError = SkycloneError.refused("Screen capture stopped.")
+        for waiter in obsWaiters {
+            waiter.continuation.resume(throwing: stopError)
+        }
+        for waiter in setWaiters {
+            waiter.continuation.resume()
+        }
+    }
+
+    /// Hot-path ingestion called directly from the serial `.userInteractive` capture DispatchQueue.
+    func ingestFrame(
+        pixelBuffer: SendablePixelBuffer,
+        bufferSize: PixelSize,
+        displayID: CGDirectDisplayID,
+        displayFrame: CGRect,
+        changedCells: CellChangeMask,
+        dirtyRects: [CGRect],
+        hasDirtyRects: Bool,
+        capturedAt now: ContinuousClock.Instant
+    ) {
+        let (satisfiedObs, satisfiedSettle) = state.withLock { state -> ([(ObserveWaiter, StoredFrame)], [SettleWaiter]) in
+            guard state.isRunning else { return ([], []) }
+
+            state.nextSequence += 1
+            let seq = state.nextSequence
+
+            let stored = StoredFrame(
+                sequence: seq,
+                capturedAt: now,
+                pixelBuffer: pixelBuffer,
+                bufferSize: bufferSize,
+                displayFrame: displayFrame,
+                displayID: displayID
+            )
+            state.latest = stored
+            state.framesCaptured += 1
+            state.fpsCounter.recordFrame(at: now)
+
+            state.history.record(
+                FrameChangeRecord(
+                    sequence: seq,
+                    displayFrame: displayFrame,
+                    changedCells: changedCells,
+                    dirtyRects: dirtyRects
+                )
+            )
+            state.settleMachine.onFrame(
+                at: now,
+                changedFraction: changedCells.changedFraction,
+                hasDirtyRects: hasDirtyRects
+            )
+
+            let obs = drainObserveWaitersLocked(&state, frame: stored)
+            let set = drainSettleWaitersLocked(&state, now: now)
+            return (obs, set)
+        }
+
+        for (waiter, frame) in satisfiedObs {
+            waiter.continuation.resume(returning: frame)
+        }
+        for waiter in satisfiedSettle {
+            waiter.continuation.resume()
+        }
+    }
+
+    /// Hot-path ingestion of `SCFrameStatus.idle` directly from the serial capture queue.
+    func ingestIdle(at now: ContinuousClock.Instant) {
+        let (satisfiedObs, satisfiedSettle) = state.withLock { state -> ([(ObserveWaiter, StoredFrame)], [SettleWaiter]) in
+            guard state.isRunning else { return ([], []) }
+
+            state.idleCallbacks += 1
+            state.settleMachine.onIdle(at: now)
+
+            // If an observer is waiting strictly after `after` and we already hold a valid buffer,
+            // `.idle` confirms the display pixels at `now` are identical to `latest` — promote a fresh timestamp.
+            var obs: [(ObserveWaiter, StoredFrame)] = []
+            if var latest = state.latest, !state.observeWaiters.isEmpty {
+                let anyReady = state.observeWaiters.contains { waiter in
+                    guard let after = waiter.after else { return true }
+                    return now > after
+                }
+                if anyReady {
+                    state.nextSequence += 1
+                    latest.sequence = state.nextSequence
+                    latest.capturedAt = now
+                    state.latest = latest
+                    state.history.record(
+                        FrameChangeRecord(
+                            sequence: latest.sequence,
+                            displayFrame: latest.displayFrame,
+                            changedCells: CellChangeMask(),
+                            dirtyRects: []
+                        )
+                    )
+                    obs = drainObserveWaitersLocked(&state, frame: latest)
+                }
+            }
+
+            let set = drainSettleWaitersLocked(&state, now: now)
+            return (obs, set)
+        }
+
+        for (waiter, frame) in satisfiedObs {
+            waiter.continuation.resume(returning: frame)
+        }
+        for waiter in satisfiedSettle {
+            waiter.continuation.resume()
+        }
+    }
+
+    func recordDroppedFrame() {
+        state.withLock { state in
+            if state.isRunning {
+                state.framesDropped += 1
+            }
+        }
+    }
+
+    func recordEncodeLatency(_ ms: Double) {
+        state.withLock { state in
+            state.framesEncoded += 1
+            state.encodeHistogram.record(ms)
+        }
+    }
+
+    func latestFrame() -> StoredFrame? {
+        state.withLock { $0.latest }
+    }
+
+    func hasChanged(in region: CGRect?, since sequence: UInt64) -> Bool {
+        state.withLock { $0.history.hasChanged(in: region, since: sequence) }
+    }
+
+    func stats(at now: ContinuousClock.Instant = .now) -> EyesStats {
+        state.withLock { state in
+            EyesStats(
+                fps: state.isRunning ? state.fpsCounter.fps(at: now) : 0,
+                encodeMsP50: state.encodeHistogram.p50,
+                encodeMsP95: state.encodeHistogram.p95,
+                framesDropped: state.framesDropped,
+                framesCaptured: state.framesCaptured,
+                idleCallbacks: state.idleCallbacks,
+                framesEncoded: state.framesEncoded
+            )
+        }
+    }
+
+    // MARK: - Waiting for a fresh frame (`observe(after:)`)
+
+    /// Returns the newest frame captured strictly after `after` (or any frame if `after == nil`).
+    ///
+    /// If ScreenCaptureKit goes completely silent on a static display while a valid buffer is already in RAM,
+    /// confirms stasis after `staticFallbackDelay` (~95 ms) and mints a fresh timestamped snapshot so callers
+    /// never deadlock on an unchanged screen.
+    func waitForFrame(
+        after: ContinuousClock.Instant?,
+        firstFrameTimeout: Duration = .seconds(5),
+        staticFallbackDelay: Duration = .milliseconds(95)
+    ) async throws -> StoredFrame {
+        // Fast path: check under Mutex first.
+        enum Immediate {
+            case ready(StoredFrame)
+            case notRunning
+            case wait(hasLatest: Bool)
+        }
+
+        let immediate: Immediate = state.withLock { state in
+            guard state.isRunning else { return .notRunning }
+            if let latest = state.latest {
+                if let after {
+                    if latest.capturedAt > after {
+                        return .ready(latest)
+                    }
+                    return .wait(hasLatest: true)
+                } else {
+                    return .ready(latest)
+                }
+            }
+            return .wait(hasLatest: false)
+        }
+
+        switch immediate {
+        case .ready(let frame):
+            return frame
+        case .notRunning:
+            throw SkycloneError.refused("Screen capture is not running. Call start() first.")
+        case .wait(let hasLatest):
+            return try await awaitNextFrame(
+                after: after,
+                hasLatestAtStart: hasLatest,
+                firstFrameTimeout: firstFrameTimeout,
+                staticFallbackDelay: staticFallbackDelay
+            )
+        }
+    }
+
+    private func awaitNextFrame(
+        after: ContinuousClock.Instant?,
+        hasLatestAtStart: Bool,
+        firstFrameTimeout: Duration,
+        staticFallbackDelay: Duration
+    ) async throws -> StoredFrame {
+        let waiterID = state.withLock { state -> UInt64 in
+            let id = state.nextWaiterID
+            state.nextWaiterID += 1
+            return id
+        }
+
+        // Launch a timer task to enforce either static-screen stasis promotion or first-frame timeout.
+        let timeoutTask = Task { [weak self] in
+            if let after, hasLatestAtStart {
+                let target = max(ContinuousClock.now, after).advanced(by: staticFallbackDelay)
+                try? await Task.sleep(until: target, clock: .continuous)
+                guard !Task.isCancelled, let self else { return }
+                self.promoteStaticFrameForWaiter(id: waiterID, after: after)
+            } else {
+                let deadline = ContinuousClock.now.advanced(by: firstFrameTimeout)
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                guard !Task.isCancelled, let self else { return }
+                self.failObserveWaiter(id: waiterID, error: SkycloneError.timeout("Waiting for screen frame"))
+            }
+        }
+        defer { timeoutTask.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                enum Action {
+                    case resume(StoredFrame)
+                    case fail(any Error)
+                    case queued
+                }
+
+                let action: Action = state.withLock { state in
+                    guard state.isRunning else {
+                        return .fail(SkycloneError.refused("Screen capture is not running. Call start() first."))
+                    }
+                    if let latest = state.latest {
+                        if let after {
+                            if latest.capturedAt > after {
+                                return .resume(latest)
+                            }
+                        } else {
+                            return .resume(latest)
+                        }
+                    }
+                    state.observeWaiters.append(
+                        ObserveWaiter(id: waiterID, after: after, continuation: continuation)
+                    )
+                    return .queued
+                }
+
+                switch action {
+                case .resume(let frame):
+                    continuation.resume(returning: frame)
+                case .fail(let error):
+                    continuation.resume(throwing: error)
+                case .queued:
+                    break
+                }
+            }
+        } onCancel: {
+            timeoutTask.cancel()
+            self.failObserveWaiter(id: waiterID, error: CancellationError())
+        }
+    }
+
+    private func promoteStaticFrameForWaiter(id: UInt64, after: ContinuousClock.Instant) {
+        let now = ContinuousClock.now
+        let promoted: (ObserveWaiter, StoredFrame)? = state.withLock { state in
+            guard state.isRunning,
+                  let idx = state.observeWaiters.firstIndex(where: { $0.id == id }),
+                  var latest = state.latest else {
+                return nil
+            }
+            let waiter = state.observeWaiters.remove(at: idx)
+            let stamp = now > after ? now : after.advanced(by: .microseconds(1))
+            state.nextSequence += 1
+            latest.sequence = state.nextSequence
+            latest.capturedAt = stamp
+            state.latest = latest
+            state.history.record(
+                FrameChangeRecord(
+                    sequence: latest.sequence,
+                    displayFrame: latest.displayFrame,
+                    changedCells: CellChangeMask(),
+                    dirtyRects: []
+                )
+            )
+            return (waiter, latest)
+        }
+        if let (waiter, frame) = promoted {
+            waiter.continuation.resume(returning: frame)
+        }
+    }
+
+    private func failObserveWaiter(id: UInt64, error: any Error) {
+        let waiter: ObserveWaiter? = state.withLock { state in
+            guard let idx = state.observeWaiters.firstIndex(where: { $0.id == id }) else { return nil }
+            return state.observeWaiters.remove(at: idx)
+        }
+        waiter?.continuation.resume(throwing: error)
+    }
+
+    // MARK: - Waiting for screen settle (`settle(after:timeout:)`)
+
+    /// Waits until no significant screen change occurs after `after` for `quietDuration` (~85 ms),
+    /// an `SCFrameStatus.idle` confirms stasis, or `timeout` elapses. Never throws on timeout.
+    func waitForSettle(after: ContinuousClock.Instant, timeout: Duration) async throws {
+        let start = ContinuousClock.now
+        let deadline = timeout <= .zero ? start : start.advanced(by: timeout)
+
+        while true {
+            try Task.checkCancellation()
+
+            let now = ContinuousClock.now
+            let evaluation: SettleEvaluation = state.withLock { state in
+                guard state.isRunning else { return .settled }
+                return state.settleMachine.evaluate(after: after, deadline: deadline, now: now)
+            }
+
+            switch evaluation {
+            case .settled:
+                return
+            case .waitUntil(let wakeAt):
+                await waitUntilSettleEventOrTime(after: after, deadline: deadline, wakeAt: wakeAt)
+            }
+        }
+    }
+
+    private func waitUntilSettleEventOrTime(
+        after: ContinuousClock.Instant,
+        deadline: ContinuousClock.Instant,
+        wakeAt: ContinuousClock.Instant
+    ) async {
+        let waiterID = state.withLock { state -> UInt64 in
+            let id = state.nextWaiterID
+            state.nextWaiterID += 1
+            return id
+        }
+
+        let timerTask = Task { [weak self] in
+            try? await Task.sleep(until: wakeAt, clock: .continuous)
+            self?.wakeSettleWaiter(id: waiterID)
+        }
+        defer { timerTask.cancel() }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = state.withLock { state in
+                    guard state.isRunning else { return true }
+                    let eval = state.settleMachine.evaluate(
+                        after: after,
+                        deadline: deadline,
+                        now: .now
+                    )
+                    if eval == .settled {
+                        return true
+                    }
+                    state.settleWaiters.append(
+                        SettleWaiter(id: waiterID, after: after, deadline: deadline, continuation: continuation)
+                    )
+                    return false
+                }
+                if shouldResumeImmediately {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            timerTask.cancel()
+            self.wakeSettleWaiter(id: waiterID)
+        }
+    }
+
+    private func wakeSettleWaiter(id: UInt64) {
+        let waiter: SettleWaiter? = state.withLock { state in
+            guard let idx = state.settleWaiters.firstIndex(where: { $0.id == id }) else { return nil }
+            return state.settleWaiters.remove(at: idx)
+        }
+        waiter?.continuation.resume()
+    }
+
+    // MARK: - Locked waiter draining
+
+    private func drainObserveWaitersLocked(
+        _ state: inout State,
+        frame: StoredFrame
+    ) -> [(ObserveWaiter, StoredFrame)] {
+        guard !state.observeWaiters.isEmpty else { return [] }
+        var satisfied: [(ObserveWaiter, StoredFrame)] = []
+        var remaining: [ObserveWaiter] = []
+        remaining.reserveCapacity(state.observeWaiters.count)
+
+        for waiter in state.observeWaiters {
+            if let after = waiter.after {
+                if frame.capturedAt > after {
+                    satisfied.append((waiter, frame))
+                } else {
+                    remaining.append(waiter)
+                }
+            } else {
+                satisfied.append((waiter, frame))
+            }
+        }
+        state.observeWaiters = remaining
+        return satisfied
+    }
+
+    private func drainSettleWaitersLocked(
+        _ state: inout State,
+        now: ContinuousClock.Instant
+    ) -> [SettleWaiter] {
+        guard !state.settleWaiters.isEmpty else { return [] }
+        var ready: [SettleWaiter] = []
+        var remaining: [SettleWaiter] = []
+        remaining.reserveCapacity(state.settleWaiters.count)
+
+        for waiter in state.settleWaiters {
+            if state.settleMachine.evaluate(after: waiter.after, deadline: waiter.deadline, now: now) == .settled {
+                ready.append(waiter)
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        state.settleWaiters = remaining
+        return ready
+    }
+}
