@@ -453,8 +453,10 @@ extension BGCheck {
                 if value != "abc" { try? await Task.sleep(for: .milliseconds(20)) }
             } while value != "abc" && typed.duration(to: .now) < .seconds(1)
             let log = await waitText("log:", containing: "keydown", timeout: .seconds(1))
+            // Whether the field holds what was typed, never what it holds instead (the user may have typed there).
             return Measurement(worked: value == "abc" && log?.contains("trusted=true") == true,
-                               focusText + "; value “\(value ?? "")”; \(log ?? "no keydown")")
+                               focusText + "; value " + (value == "abc" ? "abc" : value.map { "not abc (\($0.count) characters)" }
+                                                         ?? "unreadable") + "; \(log ?? "no keydown")")
         }
         await row("web-posted-click", in: rows, target: target) {
             guard let button = await scoped.element(role: "AXButton", label: "Web button"),

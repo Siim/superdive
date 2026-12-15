@@ -120,8 +120,11 @@ extension BGCheck {
             guard (try? await eyes.start()) != nil, (try? await eyes.observe(after: nil, detail: .glance)) != nil else {
                 return .unknown("capture didn't start")
             }
-            let code = await scoped2.withTargetWindow {
+            guard let code = await change(windowOf: scoped2, {
                 AXUIElementSetAttributeValue($0, AX.minimized as CFString, kCFBooleanTrue).rawValue
+            }) else {
+                await eyes.stop()
+                return .skip("stopped: you're in the fixture")
             }
             var minimized = false
             for _ in 0..<50 where !minimized {
@@ -131,7 +134,7 @@ extension BGCheck {
             do {
                 _ = try await eyes.observe(after: .now, detail: .glance)
                 await eyes.stop()
-                return Measurement(worked: false, "minimized (AX \(code ?? -1)): the look returned an image")
+                return Measurement(worked: false, "minimized (AX \(code)): the look returned an image")
             } catch {
                 await eyes.stop()
                 // Left minimized: the fixture quits next, taking the window with it.
@@ -246,13 +249,16 @@ extension BGCheck {
             let eyes = WindowEyes(target: main, accessibility: scoped)
             guard (try? await eyes.start()) != nil else { return .unknown("capture didn't start") }
             let moved = CGPoint(x: start.x + 40, y: start.y)
-            _ = await scoped.withTargetWindow { window in
+            guard await change(windowOf: scoped, { window in
                 var point = moved
                 return AXUIElementSetAttributeValue(window, AX.position as CFString, AXValueCreate(.cgPoint, &point)!).rawValue
+            }) != nil else {
+                await eyes.stop()
+                return .skip("stopped: you're in the fixture")
             }
             try? await Task.sleep(for: .milliseconds(150))
             let frame = (try? await eyes.observe(after: .now, detail: .glance))?.frame.displayFrame
-            _ = await scoped.withTargetWindow { window in
+            _ = await change(windowOf: scoped) { window in
                 var point = start
                 return AXUIElementSetAttributeValue(window, AX.position as CFString, AXValueCreate(.cgPoint, &point)!).rawValue
             }
@@ -454,7 +460,7 @@ extension BGCheck {
         let log = session.log
         let posted = events(for: main)
         func scrollBar(_ value: Double) async -> Int32? {
-            guard let area = await scoped.element(identifier: "fixture.scroll") else { return nil }
+            guard let area = await scoped.element(identifier: "fixture.scroll"), await mayAct(in: scoped) else { return nil }
             return await scoped.withLiveElement(area) { area in
                 guard let bar = AX.element(AX.attribute(area, AX.verticalScrollBar)) else { return Int32(-1) }
                 return AXUIElementSetAttributeValue(bar, AX.value as CFString, NSNumber(value: value)).rawValue
@@ -667,9 +673,9 @@ extension BGCheck {
         await row("q-keys-ax-main", in: rows, target: second) {
             let before = UserImpact.snapshot(targetPID: second.app.pid, targetWindow: second.windowID)
             let mark = log.mark
-            guard let code = await scoped2.withTargetWindow({
+            guard let code = await change(windowOf: scoped2, {
                 AXUIElementSetAttributeValue($0, AX.main as CFString, kCFBooleanTrue).rawValue
-            }) else { return .unknown("second window not found") }
+            }) else { return .unknown("second window not found, or you're in the fixture") }
             try? await Task.sleep(for: .milliseconds(200))
             let windows = await mainAndFocusedWindows(scoped)
             let after = UserImpact.snapshot(targetPID: second.app.pid, targetWindow: second.windowID)
@@ -679,7 +685,7 @@ extension BGCheck {
                 $0.name == "text" && $0["id"] == "field2" && ($0["value"] ?? "").hasSuffix("hey")
             }
             let mainField = log.events(after: mark).contains { $0.name == "text" && $0["id"] == "field" }
-            let restore = await scoped.withTargetWindow {
+            let restore = await change(windowOf: scoped) {
                 AXUIElementSetAttributeValue($0, AX.main as CFString, kCFBooleanTrue).rawValue
             }
             try? await Task.sleep(for: .milliseconds(150))
