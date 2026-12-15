@@ -62,14 +62,16 @@ codesign --verify --strict "$APP"
 if [[ "$NOTARIZE" == true ]]; then
     # notarytool's stored credentials: `xcrun notarytool store-credentials <profile>` once per Mac.
     PROFILE="${SUPERDIVE_NOTARY_PROFILE:-superscribe-notarize-2}"
+    # The submission goes from a temporary archive: dist/Superdive.zip only ever holds the stapled, assessed app.
     ZIP="dist/Superdive.zip"
+    SUBMIT="$(mktemp -d)/Superdive.zip"
     rm -f "$ZIP"
-    ditto -c -k --keepParent "$APP" "$ZIP"
-    xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
+    ditto -c -k --keepParent "$APP" "$SUBMIT"
+    xcrun notarytool submit "$SUBMIT" --keychain-profile "$PROFILE" --wait
+    rm -f "$SUBMIT"
     xcrun stapler staple "$APP"
-    rm -f "$ZIP"
-    ditto -c -k --keepParent "$APP" "$ZIP"
     spctl --assess --type execute --verbose=2 "$APP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
     echo "Notarized and stapled: $APP, $ZIP"
 fi
 echo "Built $APP and dist/superdive"
