@@ -30,11 +30,12 @@ struct SessionRelay {
 
     static let nothingSent = "Stopped. Nothing sent."
 
-    /// A new task (not a correction) starts: approvals and steps of the last one don't count.
-    mutating func taskStarted() {
+    /// A new task (not a correction) starts: approvals and steps of the last one don't count. `done`: the steps a task
+    /// it carries on already did, which its corrections are told too.
+    mutating func taskStarted(done carried: [String] = []) {
         approvedEarlier = false
         approvedNow = false
-        done = []
+        done = carried
         current = nil
     }
 

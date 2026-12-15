@@ -140,8 +140,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var watch = TaskWatch()
     /// The explicit review whose card the HUD shows (or will show again), while it waits.
     @ObservationIgnored private var review: ShownReview?
-    /// The Guard request of the countdown review whose card the HUD shows.
-    @ObservationIgnored private var countdownReview: Int?
+    /// The countdown review whose card the HUD shows. A takeover holds it as `review` for an explicit answer.
+    @ObservationIgnored private var countdownReview: ShownReview?
     /// The user took over while `review` waited: the task is paused and the card comes back on Resume.
     @ObservationIgnored private var reviewHeld = false
     /// The Guard request of a card shown again after Resume. The Pilot stays paused until it is answered.
@@ -422,7 +422,7 @@ final class LiveSessionController: SessionController {
         let shown = review
         // Only the request whose card the HUD shows: a card left over from a request that has ended (declined with a
         // replaced run) can't answer a newer one.
-        let number = shown?.number ?? countdownReview
+        let number = shown?.number ?? countdownReview?.number
         let reshown = reviewReshown
         review = nil
         countdownReview = nil
@@ -449,8 +449,8 @@ final class LiveSessionController: SessionController {
 
     func untilActionsFinish() async {
         guard runner != nil, let engine else { return }
-        // The HUD takes the keyboard for a correction: the typing in flight stops at its next character, and the task
-        // doesn't go on by itself meanwhile.
+        // The HUD takes the keyboard for a correction: the typing in flight stops before its next posted event, and the
+        // task doesn't go on by itself meanwhile.
         engine.services.brake.engage()
         correcting = true
         cancelAutoResume()
@@ -506,7 +506,7 @@ final class LiveSessionController: SessionController {
         request = original
         self.corrections = corrections
         tasksStarted += 1
-        relay.taskStarted()
+        relay.taskStarted(done: done)
         begin(Correction.request(original: original, corrections: corrections, done: done), replacing: previous,
               correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request)
     }
@@ -740,7 +740,7 @@ final class LiveSessionController: SessionController {
 
     /// The gate stopped waiting on request `number`, however that came about.
     private func reviewEnded(_ number: Int) {
-        guard review?.number == number || countdownReview == number else { return }
+        guard review?.number == number || countdownReview?.number == number else { return }
         clearReview()
     }
 
@@ -1002,8 +1002,9 @@ final class LiveSessionController: SessionController {
                 reviewPlace = place
                 let shown = ReviewGate.shownMode(mode, paused: watch.paused, corrected: !corrections.isEmpty)
                 confirmMode = shown
-                review = shown == .explicit ? ShownReview(number: number, step: step, app: front) : nil
-                countdownReview = shown == .explicit ? nil : number
+                let asked = ShownReview(number: number, step: step, app: front)
+                review = shown == .explicit ? asked : nil
+                countdownReview = shown == .explicit ? nil : asked
                 reviewHeld = false
                 reviewReshown = nil
             }
@@ -1011,6 +1012,14 @@ final class LiveSessionController: SessionController {
             pausePending = false
             engine?.eyes.pause()
             screenObserved = false
+            // A takeover during a countdown (Talk's own modifier among them) stops it but never declines the step,
+            // which would end the task: it waits as a review the user left, shown again after Resume for an explicit
+            // answer.
+            if let held = countdownReview, gate.isPending(request: held.number) {
+                countdownReview = nil
+                review = held
+                reviewHeld = true
+            }
         case .state(let state) where pausePending && ![.done, .failed, .stopped].contains(state):
             if let pilot = engine?.pilot { Task { await pilot.pause() } }
         default:
@@ -1299,6 +1308,7 @@ extension LiveSessionController: SpokenRouterHost {
     var noTask: Bool { runner == nil }
     var taskPaused: Bool { watch.paused || pausePending }
     var reviewWaiting: Bool { review.map { gate.isPending(request: $0.number) } ?? false }
+    var speakersMayEcho: Bool { listener.ears.mayHearSpeakers }
     var lastRequest: String? { request }
     var wordsShowing: String { listener.partialTranscript }
 
@@ -1322,6 +1332,8 @@ extension LiveSessionController: SpokenRouterHost {
             if !trimmed.isEmpty { correct(trimmed, staysPaused: run == .correctPaused(words)) }
         case .continueLast(let words):
             guard let original = request else { break }
+            // Marked as a correction, so a trace keeps hiding the texts the task it carries on typed.
+            continuation.yield(.note(TypedTexts.correctionNote(words)))
             startTask(original, corrections: corrections + [words], replacing: nil, done: relay.done)
         }
         if plannedAhead, runner == nil { abandonPlanAhead() }

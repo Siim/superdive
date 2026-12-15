@@ -152,7 +152,7 @@ public final class TakeoverMonitor: Sendable {
     ].reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
 
     /// Creates the tap and starts listening. Already started (watching for Escape twice while the user talked), it only
-    /// starts over from where the pointer is now, as a new tap would.
+    /// starts over from where the pointer is now, as a new tap would; an Escape already pressed still counts.
     /// Throws `SuperdiveError.permission("Input Monitoring")` when macOS refuses the tap.
     public func start() throws {
         let pointer = CGEvent(source: nil)?.location

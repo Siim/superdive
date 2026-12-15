@@ -2,8 +2,8 @@ import Foundation
 import SuperdiveCore
 
 /// Send Feedback…: a prefilled GitHub issue with the app and macOS versions, the settings with nothing personal in them
-/// and a redacted log of the last events. Never keys, requests, transcripts, typed text, replies, targets, notes or
-/// custom instructions: only the shape of what happened.
+/// and a redacted log of the last events: kinds of events plus timings and counts, never words. Never keys, requests,
+/// transcripts, typed text, replies, targets, notes or custom instructions.
 struct FeedbackReport: Equatable {
     static let newIssue = URL(string: "https://github.com/Siim/superdive/issues/new")!
     /// GitHub's new-issue links stop working well before 8 KB.
@@ -35,7 +35,7 @@ struct FeedbackReport: Equatable {
         \(fence)
         </details>
 
-        <details><summary>Redacted log, last \(logLines.count) events (no requests, transcripts, typed text, replies or keys)</summary>
+        <details><summary>Redacted log, last \(logLines.count) events: kinds of events plus timings and counts, never words</summary>
 
         \(fence)
         \(logLines.isEmpty ? "(no events yet)" : logLines.joined(separator: "\n"))
@@ -70,7 +70,8 @@ struct FeedbackReport: Equatable {
     }
 
     /// The settings that shape behaviour, with nothing the user wrote: the custom instructions show only as a length,
-    /// the sensitive apps as a count, and thresholds only when changed from their defaults.
+    /// the sensitive apps as a count, models and effort by name only when Settings suggests them (a typed one is
+    /// `custom`), and thresholds only when changed from their defaults.
     static func settingsLines(pilot: PilotSettings, service: ServiceSettings, app: AppPreferences) -> [String] {
         let defaults = PilotSettings()
         let approval: String
@@ -79,9 +80,13 @@ struct FeedbackReport: Equatable {
         case .countdown(let seconds): approval = "countdown \(seconds) s"
         }
         func onOff(_ value: Bool) -> String { value ? "on" : "off" }
+        // Free text fields: a private model id or a pasted key never goes in the link.
+        func suggested(_ value: String, _ known: [String]) -> String { known.contains(value) ? value : "custom" }
+        let model = suggested(service.brainModel, BrainFactory.suggestedModels.values.flatMap { $0 })
+        let effort = suggested(service.brainEffort, BrainFactory.efforts.values.flatMap { $0 })
         var lines = [
-            "brain: \(service.brain.rawValue), model \(service.brainModel), effort \(service.brainEffort)",
-            "jev: \(service.jevModel), \(service.framesPerSecond) fps",
+            "brain: \(service.brain.rawValue), model \(model), effort \(effort)",
+            "jev: \(suggested(service.jevModel, [ServiceSettings().jevModel])), \(service.framesPerSecond) fps",
             "approval: \(approval)",
             "cursor: \(app.cursorSpeed.rawValue)",
             "computer audio: \(onOff(app.listenToComputerAudio))",
@@ -126,9 +131,9 @@ struct FeedbackLog: Equatable {
         if lines.count > Self.capacity { lines.removeFirst(lines.count - Self.capacity) }
     }
 
-    /// An event by its shape only: states, step kinds, counts, timings and outcome kinds. Anything that can hold what
-    /// the user said, typed or has on screen (requests, step text and targets, replies, notes, outcome messages) is left
-    /// out.
+    /// An event by its kind, plus timings and counts (numbers and enum names only, so never words): states, step kinds,
+    /// route probabilities, token and step counts, timings and outcome kinds. Anything that can hold what the user said,
+    /// typed or has on screen (requests, step text and targets, replies, notes, outcome messages) is left out.
     static func line(_ event: PilotEvent) -> String {
         switch event {
         case .state(let state): return "state \(state.rawValue)"

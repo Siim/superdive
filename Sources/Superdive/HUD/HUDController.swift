@@ -64,8 +64,8 @@ final class HUDController {
     @ObservationIgnored private var snapTask: Task<Void, Never>?
     /// Whether the orb was showing at the last sync, to cross-fade the swap between it and the panel.
     @ObservationIgnored private var showedOrb = false
-    /// Whether a new request was being given at the last sync (`HUDModel.takesNewRequest`).
-    @ObservationIgnored private var tookNewRequest = false
+    /// When a new request brings the panel to the pointer's display.
+    @ObservationIgnored private var pointerFollow = PointerFollow()
     @ObservationIgnored private var screen: NSScreen?
     @ObservationIgnored private var contentSize = CGSize(width: HUDMetrics.stripWidth, height: HUDMetrics.stripHeight)
     @ObservationIgnored private var settingFrame = false
@@ -144,14 +144,12 @@ final class HUDController {
             if visible { crossFade() }
         }
         // Moved aside for a target while the task ran: once it's over the panel goes back to the top.
-        if phase == .idle, edge != HUDPlacement.home, !dragging {
+        if model.restsAtAnchor, edge != HUDPlacement.home, !dragging {
             edge = HUDPlacement.home
             place(animated: false)
         }
         // The panel stays up all session: each new request brings it to the display the user is on.
-        let newRequest = model.takesNewRequest
-        if newRequest, !tookNewRequest { followPointer() }
-        tookNewRequest = newRequest
+        if pointerFollow.follows(model) { followPointer() }
     }
 
     private func followPointer() {

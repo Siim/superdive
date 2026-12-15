@@ -107,11 +107,11 @@ public struct TakeoverFilter: Sendable {
         self.escapeWindow = escapeWindow
     }
 
-    /// Sets the jitter reference, e.g. to the pointer position when the monitor starts.
+    /// Sets the jitter reference, e.g. to the pointer position when the monitor starts. A first Escape already pressed
+    /// stays armed: Escape twice within the window stops across it (the tap going from Escape alone to full takeover).
     public mutating func reset(anchor: CGPoint?) {
         self.anchor = anchor
         inputAnchor = anchor
-        firstEscapeAt = nil
     }
 
     public mutating func handle(_ input: Input) -> Decision {
