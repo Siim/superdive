@@ -78,11 +78,15 @@ public struct AppInfo: Sendable, Equatable {
     public var name: String
     public var bundleID: String?
     public var pid: Int32
+    /// The bundle ID its elements name as their owner (`UIElement.ownerBundleID`), when known: `bundleID`, or for an app
+    /// shipped inside another's bundle (Instruments in Xcode's), the outermost app's.
+    public var ownerBundleID: String?
 
-    public init(name: String, bundleID: String? = nil, pid: Int32 = 0) {
+    public init(name: String, bundleID: String? = nil, pid: Int32 = 0, ownerBundleID: String? = nil) {
         self.name = name
         self.bundleID = bundleID
         self.pid = pid
+        self.ownerBundleID = ownerBundleID
     }
 }
 
