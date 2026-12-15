@@ -633,6 +633,7 @@ public actor Pilot {
                     index += 1
                     continue
                 case .skipped:
+                    emit(.note("Already true, skipped: \(step.doneWhen ?? step.summary)"))
                     emit(.stepFinished(index: index))
                     history.append("Already true, skipped: \(step.summary)")
                     verified = true
@@ -643,6 +644,7 @@ public actor Pilot {
                 case .declined:
                     return stopped()
                 case .replan(let reason, let look), .blocked(let reason, let look):
+                    emit(.note("Re-planning: \(reason)"))
                     history.append("Problem at \"\(step.summary)\": \(reason)")
                     replan = (reason, look)
                     if doneCheckFailed {
@@ -1065,9 +1067,12 @@ public actor Pilot {
         /// on top there since (Don't Save over Save, in the same app).
         var landed: Landing?
         var stale = 0
+        // A click that sends is never skipped as already done: what it sends shows before it is sent (live: X's
+        // composer holding the text read as "the feed shows the post", and the task said "Posting" with nothing posted).
+        let mayBeDone = step.kind != .point && !RiskWords.sends(step.target)
         while true {
             let located: Located
-            switch try await locate(step, target: target, askDone: step.kind != .point, askRisk: step.kind != .point) {
+            switch try await locate(step, target: target, askDone: mayBeDone, askRisk: step.kind != .point) {
             case .result(let result): return result
             case .found(let found): located = found
             }
@@ -1721,6 +1726,10 @@ public actor Pilot {
             func missed() -> Locating? {
                 misses += 1
                 guard misses >= settings.maxRetries else { return nil }
+                // For the trace: how sure Jev was on the last look, which the reason the Brain hears leaves out.
+                emit(.note(String(format: "Not found after %d looks: visible %.2f, box confidence %.2f, count %@",
+                                  misses, verdict.targetVisible ?? 0, verdict.targetConfidence ?? 0,
+                                  verdict.targetCount?.rawValue ?? "-")))
                 return .result(coveredInMenuBar ? .replan("Couldn't find \(target).", look: true)
                                                 : .blocked("Couldn't find \(target).", missing: true))
             }
