@@ -122,13 +122,15 @@ public struct Step: Codable, Sendable, Equatable {
     /// `message` (a failure reason, a note) as traces and logs show it: each of `typed`, texts the task types, that it
     /// holds as a whole word or phrase in any case (a done condition may quote one), as its length only (`redacted`).
     /// So is each line and clause of one, without the punctuation that ends it: "Meet me at Kalamaja 12" of "Meet me at
-    /// Kalamaja 12.", "my PIN is 4921" of "Hi Anna, my PIN is 4921".
+    /// Kalamaja 12.", "my PIN is 4921" of "Hi Anna, my PIN is 4921". Both are matched in NFC, as the regex tells apart
+    /// the encodings that `String` (and so the cache) holds equal: a composed "Tõnis" hides a decomposed one.
     public static func redacting(_ typed: some Sequence<String>, in message: String) -> String {
         let phrases = typed.flatMap { text in
             ([Substring(text)] + text.split(separator: /\R|[,;:.!?]+(?=\s|$)/)).map { (words: String($0), text: text) }
         }
-        return phrases.sorted { $0.words.count > $1.words.count }.reduce(message) { message, phrase in
-            let words = phrase.words.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = message.precomposedStringWithCanonicalMapping
+        return phrases.sorted { $0.words.count > $1.words.count }.reduce(normalized) { message, phrase in
+            let words = phrase.words.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !words.isEmpty, let regex = wholeWords(words) else { return message }
             return regex.stringByReplacingMatches(in: message, range: NSRange(message.startIndex..., in: message),
                                                   withTemplate: NSRegularExpression.escapedTemplate(for: redacted(phrase.text)))
@@ -221,12 +223,12 @@ extension Plan {
 /// The texts the task under way types, as a trace or log follows the Pilot's events: what `Step.redacting` and
 /// `Step.redactedSummary(typed:)` show as their length only. Each plan adds the texts it types (`Plan.typedTexts`), and
 /// they stay for the whole task, its re-plans and corrections included (a run a correction replaces never reports its
-/// outcome to the app). A new task, the first `.routing` after an outcome, starts with none, so a text an earlier task
-/// typed (a PIN) never hides a later task's words. A correction's run is never a new task, whatever came before its
-/// `.routing` (`correctionNote`).
+/// outcome to the app). A new task, the first `.routing` or `.plan` after an outcome, starts with none, so a text an
+/// earlier task typed (a PIN) never hides a later task's words. A correction's run is never a new task, whatever came
+/// before its `.routing` (`correctionNote`).
 public struct TypedTexts {
     public private(set) var texts: Set<String> = []
-    /// An outcome came: the task is over, and the next `.routing` starts another.
+    /// An outcome came: the task is over, and the next `.routing` or `.plan` starts another.
     private var ended = false
 
     public init() {}
@@ -249,6 +251,11 @@ public struct TypedTexts {
         case .note(let note) where note.hasPrefix(Self.correctionPrefix):
             ended = false
         case .plan(let plan):
+            // A task that starts paused shows no `.routing` (`TaskWatch` holds it back): its first plan starts it.
+            if ended {
+                texts = []
+                ended = false
+            }
             texts.formUnion(plan.typedTexts)
         case .outcome:
             ended = true

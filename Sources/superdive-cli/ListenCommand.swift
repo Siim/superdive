@@ -16,8 +16,9 @@ enum ListenCommand {
         let services = Services(service: service, jevKey: keys.key(.jev))
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
+        let guardian = TerminalGuard(lines: lines, monitor: monitor)
         let pilot = services.pilot(brain: BrainChoice.make(options.flags["brain"] == "none" ? nil : service),
-                                   guardian: TerminalGuard(lines: lines, monitor: monitor))
+                                   guardian: guardian)
         let ears: Ears
         if let file = options.flags["audio-file"] {
             // Speech from a file instead of the mic, for checks without speakers (e.g. `say -o cmd.aiff "open calculator"`).
@@ -31,9 +32,8 @@ enum ListenCommand {
 
         let start = ContinuousClock.now
         let printer = Task {
-            var typed = TypedTexts()
             for await event in pilot.events {
-                if let text = EventText.line(event, typed: &typed) { print("\r+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)") }
+                if let text = guardian.line(event) { print("\r+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)") }
             }
         }
         await lines.start { _ in if await pilot.isPaused { await pilot.resume() } }

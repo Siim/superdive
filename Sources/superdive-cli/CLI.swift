@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Synchronization
 import SuperdiveCore
 import SuperdiveMac
 
@@ -205,24 +206,41 @@ actor TerminalLines {
 
 /// Asks y/N in the terminal. While the user answers, which means typing, takeover is passive: only Esc×2 counts, and it
 /// still stops the task. A task stopped meanwhile (Esc×2, Ctrl-C) ends the question, declined.
+///
+/// The question names the step as it is only on a terminal (`interactive`), where the user reading it decides. Stdout
+/// sent to a file or a pipe, which may be kept, gets it as the plan and step lines show it: the texts the task types
+/// as their length only (`line`).
 final class TerminalGuard: ActionGuard, @unchecked Sendable {
     let lines: TerminalLines
     let monitor: TakeoverMonitor
+    let interactive: Bool
+    private let typed = Mutex(TypedTexts())
 
-    init(lines: TerminalLines, monitor: TakeoverMonitor) {
+    init(lines: TerminalLines, monitor: TakeoverMonitor, interactive: Bool = isatty(STDOUT_FILENO) == 1) {
         self.lines = lines
         self.monitor = monitor
+        self.interactive = interactive
+    }
+
+    /// The event's line (`EventText.line`), following the texts the task types for the question too.
+    func line(_ event: PilotEvent) -> String? {
+        typed.withLock { EventText.line(event, typed: &$0) }
+    }
+
+    /// The question about `step`, which names it as the type's doc says.
+    func question(_ step: Step, mode: ConfirmMode) -> String {
+        let shown = interactive ? step.summary : step.redactedSummary(typed: typed.withLock { $0.texts })
+        switch mode {
+        case .explicit: return "\n  ⚠︎ Needs you: \(shown)\n    Allow? [y/N] "
+        case .countdown(let duration):
+            return "\n  ⚠︎ Going ahead in \(f(ms(duration) / 1000)) s: \(shown)\n    Allow? [Y/n] "
+        }
     }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         monitor.passive = true
         defer { monitor.passive = false }
-        switch mode {
-        case .explicit:
-            print("\n  ⚠︎ Needs you: \(step.summary)\n    Allow? [y/N] ", terminator: "")
-        case .countdown(let duration):
-            print("\n  ⚠︎ Going ahead in \(f(ms(duration) / 1000)) s: \(step.summary)\n    Allow? [Y/n] ", terminator: "")
-        }
+        print(question(step, mode: mode), terminator: "")
         fflush(stdout)
         let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
         if Task.isCancelled { return false }
@@ -248,13 +266,13 @@ enum RunCommand {
 
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
-        let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor))
+        let guardian = TerminalGuard(lines: lines, monitor: monitor)
+        let pilot = services.pilot(brain: brain, guardian: guardian)
 
         let start = ContinuousClock.now
         let printer = Task {
-            var typed = TypedTexts()
             for await event in pilot.events {
-                if let text = EventText.line(event, typed: &typed) {
+                if let text = guardian.line(event) {
                     print("+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)")
                 }
             }
