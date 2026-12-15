@@ -5,9 +5,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.haugas.skyclone</string>
 	<key>CFBundleName</key>
-	<string>Skyclone</string>
+	<string>Superdive</string>
 	<key>CFBundleDisplayName</key>
-	<string>Skyclone</string>
+	<string>Superdive</string>
 	<key>CFBundleExecutable</key>
 	<string>Skyclone</string>
 	<key>CFBundlePackageType</key>
@@ -21,11 +21,11 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Skyclone listens while you talk to it, so you can control your Mac by voice.</string>
+	<string>Superdive listens while you talk to it, so you can control your Mac by voice.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>Skyclone watches the screen while a task runs, so it can find what to click.</string>
+	<string>Superdive watches the screen while a task runs, so it can find what to click.</string>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>Skyclone clicks and types for you, and reads control names to aim precisely.</string>
+	<string>Superdive clicks and types for you, and reads control names to aim precisely.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>
