@@ -100,7 +100,7 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 | Waiting for a loading screen before re-planning | 8 s | Not in Settings |
 | A Brain turn that sends nothing | 30 s, then it re-plans (90 s for "think hard") | Not in Settings |
 
-When a step says what should show, the screen is checked for it before the next step. A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Nothing else is repeated, typed text included: it is never selected and typed over by itself. If characters went missing, or any other result can't be seen, the Brain re-plans from the screen.
+When a step says what should show, the screen is checked for it before the next step. A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Nothing else is repeated, typed text included: it is never selected and typed over by itself. If Superdive detects missing characters, or any other result can't be seen, the Brain re-plans from the screen.
 
 ## What is sent where
 

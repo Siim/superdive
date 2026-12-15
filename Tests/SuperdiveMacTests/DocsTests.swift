@@ -238,7 +238,7 @@ import Testing
         #expect(request(reviewWaiting: true) == .holdForReview)
         #expect(request(reviewWaiting: false) == .correct)
         let guide = try read("docs/user-guide.md")
-        #expect(guide.contains("While a review waits for your explicit answer, what you say is dropped"))
+        #expect(guide.contains("While a review waits for your explicit answer, spoken corrections are dropped"))
         #expect(!guide.contains("While a review card waits, answer it first: what you say then is dropped."))
     }
 
@@ -246,8 +246,8 @@ import Testing
     @Test func theGuideSaysCustomInstructionsGoWhenTheBrainPlans() throws {
         #expect(Grammar.parse("open Safari", apps: ["Safari"]) != nil)
         let guide = try read("docs/user-guide.md")
-        #expect(guide.contains("| Custom instructions | How you like things done, sent to the Brain whenever it "
-            + "plans |"))
+        #expect(guide.contains("| Custom instructions | How you like things done: preferences the Brain uses when "
+            + "it plans |"))
         #expect(!guide.contains("with every new task"))
     }
 
