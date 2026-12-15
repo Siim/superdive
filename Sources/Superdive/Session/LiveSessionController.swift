@@ -625,7 +625,7 @@ final class LiveSessionController: SessionController {
         }
         // A correction keeps the engine its task started with; settings and keys apply from the next task.
         let engine = continuing ? (self.engine ?? currentEngine(jevKey: jevKey)) : currentEngine(jevKey: jevKey)
-        await engine.pilot.update(settings.pilot)
+        await settings.pilotSetup.apply(to: engine.pilot)
         do {
             try await engine.eyes.begin()
         } catch let SuperdiveError.permission(name) {
@@ -1092,8 +1092,8 @@ final class LiveSessionController: SessionController {
     private func readyToPlanAhead() {
         guard runner == nil, let jevKey = keys.key(.jev) else { return }
         let engine = currentEngine(jevKey: jevKey)
-        let pilot = engine.pilot, pilotSettings = settings.pilot
-        Task { await pilot.update(pilotSettings) }
+        let pilot = engine.pilot, setup = settings.pilotSetup
+        Task { await setup.apply(to: pilot) }
     }
 
     /// A partial that held still while no task runs: the Pilot starts planning it, with the screen. Capture starts now,
