@@ -471,6 +471,37 @@ import Testing
         await session.close()
     }
 
+    /// `at` is in pixels of the image Codex was sent: a 768 px JPEG on app-server and on `codex exec` alike.
+    @Test func codexStepCoordinatesUseTheFittedSize() async throws {
+        let process = CodexServerProcess(turns: [
+            CodexWire.turn([#"{"kind":"click","target":"the Pen tool","at":[384,240]}"# + "\n",
+                            #"{"end":true,"reply":null,"more":false}"#]),
+        ])
+        let (session, _) = try await Self.open(process)
+        let request = BrainRequest(task: "pick the Pen tool",
+                                   observation: Observation(frame: BrainClaudeSessionTests.pngFrame(width: 1024, height: 640)))
+        let (events, error) = await brainCollect(session.turn(request))
+        #expect(error == nil)
+        #expect(events == [.step(Step(kind: .click, target: "the Pen tool", at: [0.5, 0.5])), .end(reply: nil, more: false)])
+        #expect(process.prompt(0)?.contains("It is 768×480 px; at and path use its pixels (x to the right, y down).") == true)
+        await session.close()
+
+        // `codex exec` gets the same fitted 768×480 file (codex would resize a bigger one itself and move the points).
+        let answer = #"{"reply":null,"more":false,"steps":[{"kind":"click","target":"the Pen tool","at":[384,240]}]}"#
+        let stdin = Mutex("")
+        let runner = FakeRunner(respond: { run in
+            stdin.withLock { $0 = String(decoding: run.stdin, as: UTF8.self) }
+            try Data(answer.utf8).write(to: URL(fileURLWithPath: BrainCodexTests.value(after: "--output-last-message",
+                                                                                    in: run.arguments)!))
+            return fakeResult(BrainFixtures.codexSuccessStdout)
+        })
+        let exec = CodexBrain(model: "gpt-6-sol", effort: "low", runner: runner, executable: Self.codex, transport: .exec)
+        let frame = BrainClaudeSessionTests.pngFrame(width: 1024, height: 640)
+        let plan = try await exec.plan(BrainRequest(task: "pick the Pen tool", observation: Observation(frame: frame)))
+        #expect(plan.steps == [Step(kind: .click, target: "the Pen tool", at: [0.5, 0.5])])
+        #expect(stdin.withLock { $0 }.contains("It is 768×480 px;"))
+    }
+
     @Test func aContinuationWithoutReasonSaysContinueAndSendsTheChangedTaskAndHeard() async throws {
         let process = CodexServerProcess(turns: [
             CodexWire.turn([#"{"end":true,"reply":null,"more":true}"#]),

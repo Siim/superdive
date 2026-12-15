@@ -13,6 +13,25 @@ public enum Grounding {
                       height: abs(bottom - top) * display.height)
     }
 
+    /// An [x, y] fraction of the frame's screenshot (a step's `path` point, or `at`) in global points.
+    public static func point(fraction: [Double], in frame: Frame) -> CGPoint? {
+        guard fraction.count == 2 else { return nil }
+        let display = frame.displayFrame
+        return CGPoint(x: display.minX + clamp(fraction[0]) * display.width,
+                       y: display.minY + clamp(fraction[1]) * display.height)
+    }
+
+    /// A step's `at` in global points: a point becomes a `pointSide` square around it, and a box
+    /// [left, top, right, bottom] maps like `rect(of:in:)`.
+    /// Nil for anything but 2 or 4 values.
+    public static func rect(fractions: [Double], in frame: Frame, pointSide: Double = 24) -> CGRect? {
+        guard fractions.count == 4 else {
+            guard let center = point(fraction: fractions, in: frame) else { return nil }
+            return CGRect(x: center.x - pointSide / 2, y: center.y - pointSide / 2, width: pointSide, height: pointSide)
+        }
+        return rect(of: JevBox(top: fractions[1], bottom: fractions[3], left: fractions[0], right: fractions[2]), in: frame)
+    }
+
     /// An Accessibility element is the target when it contains the box centre and isn't much bigger than the box.
     /// Floors keep coarse boxes (Jev edges come in 0.01 steps) from rejecting ordinary buttons and wide text fields;
     /// panels and windows stay far above them.

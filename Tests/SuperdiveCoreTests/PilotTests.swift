@@ -114,6 +114,16 @@ import Testing
         #expect(rig.brain.requests.get().last?.effort == nil)
     }
 
+    /// The Brain can write a drag before the Pilot performs one: the step re-plans and nothing acts.
+    @Test func aDragStepReplansWithoutActing() async {
+        let drag = Step(kind: .drag, target: "the white canvas", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = PilotRig(plans: [Plan(steps: [drag]), Plan(reply: "Can't draw yet", steps: [])])
+        let outcome = await rig.run("draw a dog picture in Sketch")
+        #expect(outcome == .done("Can't draw yet"))
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "Drag isn't available yet.")
+    }
+
     @Test func unexpectedDialogReplansButAnIntendedSheetDoesNot() async {
         let blocked = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .screen(obs, .dialog, visible: 0.2) },
                                plans: [Plan(steps: [Step(kind: .click, target: "the Archive button")])])

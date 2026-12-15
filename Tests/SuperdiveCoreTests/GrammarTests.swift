@@ -71,6 +71,18 @@ import Testing
         #expect(abs(rect.height - 98.2) < 0.001)
     }
 
+    @Test func brainFractionsMapThroughTheDisplayFrame() {
+        #expect(Grounding.point(fraction: [0.5, 0.25], in: frame) == CGPoint(x: 1512 + 756, y: 245.5))
+        // A point becomes a 24 pt square around it; a box maps like a Jev box.
+        #expect(Grounding.rect(fractions: [0.5, 0.25], in: frame) == CGRect(x: 1512 + 744, y: 233.5, width: 24, height: 24))
+        #expect(Grounding.rect(fractions: [0.25, 0.5, 0.5, 0.6], in: frame)
+            == Grounding.rect(of: JevBox(top: 0.5, bottom: 0.6, left: 0.25, right: 0.5), in: frame))
+        // Anything but 2 or 4 values is nil, never an out-of-range crash.
+        #expect(Grounding.point(fraction: [0.5], in: frame) == nil)
+        #expect(Grounding.rect(fractions: [], in: frame) == nil)
+        #expect(Grounding.rect(fractions: [0.1, 0.2, 0.3], in: frame) == nil)
+    }
+
     @Test func clampsOutOfRangeEdges() {
         let rect = Grounding.rect(of: JevBox(top: -0.1, bottom: 0.1, left: 0.9, right: 1.2), in: frame)
         #expect(rect.minY == 0)

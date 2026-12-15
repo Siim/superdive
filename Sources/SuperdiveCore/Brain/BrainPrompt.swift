@@ -49,9 +49,9 @@ public enum BrainPrompt {
     static let jsonFormat = """
     OUTPUT: one JSON object and nothing else: no prose, no Markdown, no code fences.
     {"reply": string or null, "steps": [step, ...], "more": true, false or null}
-    Every step has all nine fields: kind, target, text, keys, app, direction, doneWhen, risky, unless. Use null for \
-    fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have the same \
-    fields except unless.
+    Every step has all eleven fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path. Use \
+    null for fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have \
+    the same fields except unless.
     more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
 
@@ -63,7 +63,7 @@ public enum BrainPrompt {
     Never comment before, between or after the lines; anything the user should read goes in reply.
     - Each step is ONE line holding a compact JSON object. The pilot starts a step as soon as its line is complete.
     - A step line has "kind" plus only the fields that kind uses. Leave out every null field, and leave out "risky" \
-    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless.
+    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path.
     - The last line is always the end line: {"end":true,"reply":"short text" or null,"more":true or false}
     - more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
@@ -156,8 +156,10 @@ public enum BrainPrompt {
     repeat steps that already worked.
     """
 
-    /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it.
-    public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json) -> String {
+    /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it, and
+    /// `imageSize` the pixel size of the image it sends.
+    public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json,
+                            imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
         sections.append("Task: " + oneLine(request.task, limit: maxTaskCharacters))
         sections += screenSections(request.observation, missing: "No observation of the screen is available.")
@@ -166,7 +168,7 @@ public enum BrainPrompt {
         }
         if let reason = reasonSection(request.replanReason) { sections.append(reason) }
         if let heard = heardSection(request.heard) { sections.append(heard) }
-        sections.append(screenshotNote(screenshotAttached))
+        sections.append(screenshotNote(screenshotAttached, imageSize: imageSize))
         sections.append(closing(format))
         return sections.joined(separator: "\n\n")
     }
@@ -174,7 +176,7 @@ public enum BrainPrompt {
     /// A follow-up message on a session that already has the task and earlier context: only what changed.
     /// `newHistory` holds the lines added since the last message; `heard` is nil unless it changed.
     public static func followUp(for request: BrainRequest, newHistory: [String], heard: String?, taskChanged: Bool,
-                                screenshotAttached: Bool) -> String {
+                                screenshotAttached: Bool, imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
         if taskChanged { sections.append("Task: " + oneLine(request.task, limit: maxTaskCharacters)) }
         sections.append(reasonSection(request.replanReason)
@@ -184,7 +186,7 @@ public enum BrainPrompt {
             sections.append(historySection(newHistory, title: "New history since your last answer (oldest first"))
         }
         if let heard = heardSection(heard) { sections.append(heard) }
-        sections.append(screenshotNote(screenshotAttached))
+        sections.append(screenshotNote(screenshotAttached, imageSize: imageSize))
         sections.append(closing(.lines))
         return sections.joined(separator: "\n\n")
     }
@@ -193,10 +195,17 @@ public enum BrainPrompt {
         format == .json ? "Reply with the plan JSON only." : "Reply with the step lines and the end line only."
     }
 
-    static func screenshotNote(_ attached: Bool) -> String {
-        attached
-            ? "A screenshot of the current screen is attached. Describe targets as they look in it."
-            : "No screenshot is attached. Rely on the Accessibility summary and describe targets by their visible label text."
+    /// `imageSize`: the attached image's pixel size, which `at` and `path` are written in.
+    static func screenshotNote(_ attached: Bool, imageSize: CGSize? = nil) -> String {
+        guard attached else {
+            return "No screenshot is attached. Rely on the Accessibility summary and describe targets by their visible "
+                + "label text. Leave at and path null and plan no drags."
+        }
+        let size = imageSize.map {
+            " It is \(Int($0.width.rounded()))×\(Int($0.height.rounded())) px; at and path use its pixels "
+                + "(x to the right, y down)."
+        } ?? ""
+        return "A screenshot of the current screen is attached." + size + " Describe targets as they look in it."
     }
 
     static func screenSections(_ observation: Observation?, missing: String) -> [String] {

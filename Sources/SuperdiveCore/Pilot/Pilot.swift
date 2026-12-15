@@ -141,6 +141,9 @@ public actor Pilot {
     private var feed: TurnFeed?
     /// Brain turns this task: first plan, re-plans and continuations.
     private var turns = 0
+    /// The look the current Brain turn was planned on: its steps' `at` and `path` are fractions of this frame. Nil for
+    /// Grammar and Router plans, and for a turn planned without a look.
+    private var turnLook: TurnLook?
 
     // Speculation (planning on a stable partial transcript).
     private var speculation: Speculation?
@@ -155,9 +158,17 @@ public actor Pilot {
         var window: String?
         /// The focus at its look: where its keys, and typing at the focus, were planned to go (`plannedOn`).
         var focus: Focus
+        /// The look its turn is planned on.
+        var look: TurnLook
         var startedAt: ContinuousClock.Instant
         var session: any BrainSession
         var feed: TurnFeed
+    }
+
+    private struct TurnLook {
+        var frame: Frame
+        /// The focused window then, nil when unknown.
+        var window: CGRect?
     }
 
     /// Speculation older than this is never adopted.
@@ -286,6 +297,8 @@ public actor Pilot {
         let window = await ports.accessibility.focusedWindowTitle()
         guard let observation = await brainObservation(after: nil, detail: .look) else { return }
         let place = await readFocus()
+        let accessibility = ports.accessibility
+        async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
         guard !superseded() else { return }
         let opened = await ports.brain.open()
@@ -298,8 +311,14 @@ public actor Pilot {
                                    effort: deep ? settings.deepEffort : nil)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: request.effort != nil, emit: emitter)
+        let look = TurnLook(frame: observation.frame, window: await windowFrame)
+        // A stop, a run or a newer partial may have come while the window frame was read.
+        guard !superseded() else {
+            await opened.close()
+            return
+        }
         speculation = Speculation(text: text, pid: front?.pid, app: observation.app, window: window, focus: place,
-                                  startedAt: began, session: opened, feed: buffered)
+                                  look: look, startedAt: began, session: opened, feed: buffered)
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
@@ -341,6 +360,7 @@ public actor Pilot {
         session = candidate.session
         turns = 1
         feed = candidate.feed
+        turnLook = candidate.look
         // Its look is the task's first; the task's pause mark from its start goes with it (`drive`). Its steps are
         // planned for the focus then, not as the task began (`plannedOn`): a field the app focused since never gets them.
         if let app = candidate.app { taskApp = app }
@@ -378,6 +398,8 @@ public actor Pilot {
         executed = 0
         history = []
         turns = 0
+        // Grammar and Router plans have no look; a Brain turn sets one.
+        turnLook = nil
         // Where the user is as they ask: where a command the Grammar or the Router plans goes.
         await notePlace()
         let outcome = await plan(request)
@@ -489,7 +511,10 @@ public actor Pilot {
         emit(.state(.planning))
         let mark = markNow
         let observation = await brainObservation(after: lastAction, detail: detail)
-        // The turn's steps are decided on this look.
+        // The turn's steps are decided on this look. Its window frame is read alongside, off the request's path.
+        turnLook = nil
+        let accessibility = ports.accessibility
+        async let windowFrame = accessibility.focusedWindowFrame()
         if let observation { await plannedOn(observation, mark: mark) }
         let heard = await ports.overhearing?.recentTranscript()
         try Task.checkCancellation()
@@ -513,6 +538,7 @@ public actor Pilot {
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)
         feed = next
+        if let observation { turnLook = TurnLook(frame: observation.frame, window: await windowFrame) }
         return next
     }
 
@@ -874,6 +900,9 @@ public actor Pilot {
             return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
         case .click, .doubleClick, .rightClick, .point:
             return try await targetStep(step, explicitOnly: explicitOnly)
+        case .drag:
+            // The Brain can write one, but nothing performs it yet: nothing acts.
+            return .replan("Drag isn't available yet.")
         }
     }
 
@@ -2374,7 +2403,8 @@ public actor Pilot {
 
     static func timingKind(_ step: Step) -> Timing.Kind {
         switch step.kind {
-        case .click, .doubleClick, .rightClick: .click
+        // A drag isn't performed yet (`perform`), so nothing reports one.
+        case .click, .doubleClick, .rightClick, .drag: .click
         case .point: step.doneWhen == nil ? .point : .teach
         case .type: .type
         case .key: .key
