@@ -88,7 +88,11 @@ enum TurnDeath: String, CaseIterable, Sendable {
             [.step(keyStep("cmd+a")), .hold(fired)] + death.beats(never),
             [.end(reply: "ok")],
         ])
-        let rig = PilotRig(reflexes: dialogReflexes(), brain: brain) { $0.turnStallTimeout = .milliseconds(100) }
+        // Only the quiet turn needs a short stall timeout. Silence counts from the step, so a starved runner still
+        // firing it 100 ms later would give any other dying turn up as quiet before its death arrived.
+        let rig = PilotRig(reflexes: dialogReflexes(), brain: brain) {
+            if death == .quiet { $0.turnStallTimeout = .milliseconds(100) }
+        }
         rig.hands.onPerform.set { _ in fired.open() }
         #expect(await run(rig) == .done("ok"))
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])

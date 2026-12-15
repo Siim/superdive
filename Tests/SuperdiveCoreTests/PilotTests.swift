@@ -721,11 +721,15 @@ import Testing
         rig.ax.secureInput.set(true)
         let pilot = rig.pilot
         let ax = rig.ax
-        Task {
-            try? await Task.sleep(for: .milliseconds(60))
+        let events = rig.events
+        // Secure input ends, and the user resumes, once the Pilot has paused for it, however long a starved runner
+        // takes to get there. A Pilot that never paused acts and finishes meanwhile.
+        let release = Task {
+            _ = await Starved.eventually { events.get().contains(.state(.paused)) }
             ax.secureInput.set(false)
             await pilot.resume()
         }
+        defer { release.cancel() }
         _ = await rig.run("click the OK button")
         #expect(rig.events.get().contains(.state(.paused)))
         #expect(rig.hands.actions.get().count == 1)

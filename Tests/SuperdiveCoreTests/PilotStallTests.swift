@@ -6,8 +6,8 @@ import Testing
 private let request = "select everything and then bold it"
 
 /// Runs `request`, stopping the Pilot if it hasn't finished within `limit`, so a hang fails the test instead of
-/// hanging it.
-private func run(_ rig: PilotRig, _ request: String = request, within limit: Duration = .seconds(5)) async -> Outcome {
+/// hanging it. Wall-clock numbers in this file leave room for a starved runner (`Starved`).
+private func run(_ rig: PilotRig, _ request: String = request, within limit: Duration = Starved.patience) async -> Outcome {
     let pilot = rig.pilot
     let watchdog = Task {
         try await Task.sleep(for: limit)
@@ -23,6 +23,14 @@ private func slowReflexes() -> ScriptedReflexes {
         try? await Task.sleep(for: .milliseconds(250))
         return .done(obs)
     }
+}
+
+/// How long the Pilot waited on the first turn before it started the re-plan: timed between the turns' starts, so a
+/// slow start to the task or to its end doesn't count.
+private func waitBeforeReplanning(_ brain: StreamingBrain) throws -> Duration {
+    let asked = brain.requestedAt.get()
+    try #require(asked.count >= 2)
+    return asked[0].duration(to: asked[1])
 }
 
 /// A Brain without streaming: each plan arrives in one burst after `delay`.
@@ -53,16 +61,18 @@ private struct SlowOneShotBrain: Brain {
         #expect(brain.sessions.get().map { $0.requests.get().count } == [1, 1])
     }
 
-    @Test func aTurnThatNeverSendsAnythingIsGivenUpAndReplanned() async {
-        // The commonest stall: a harness that hangs before its first step.
+    @Test func aTurnThatNeverSendsAnythingIsGivenUpAndReplanned() async throws {
+        // The commonest stall: a harness that hangs before its first step. It is given up within ten stall timeouts,
+        // not left hanging until the watchdog stops the task; the timeout is long enough for a starved runner's
+        // lateness to fit inside that.
         let never = Gate()
         let brain = StreamingBrain([[.hold(never), .end()], [.end(reply: "ok")]])
-        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = .milliseconds(100) }
-        let started = ContinuousClock.now
-        #expect(await run(rig, within: .seconds(2)) == .done("ok"))
-        #expect(started.duration(to: .now) < .seconds(1))
+        let stall = Duration.milliseconds(250)
+        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = stall }
+        #expect(await run(rig) == .done("ok"))
+        #expect(try waitBeforeReplanning(brain) < stall + Starved.lag)
         #expect(rig.hands.actions.get().isEmpty)
-        #expect(brain.requests.get().last?.replanReason == "The Brain went quiet for 100 ms.")
+        #expect(brain.requests.get().last?.replanReason == "The Brain went quiet for 250 ms.")
         #expect(brain.sessions.get().first?.cancelledTurns.get() == 1)
     }
 
@@ -142,16 +152,16 @@ private struct SlowOneShotBrain: Brain {
         #expect(brain.requests.get().map(\.effort) == ["xhigh", "xhigh"])
     }
 
-    @Test func aDeepTurnThatNeverSendsAnythingIsGivenUpAfterThreeStallTimeouts() async {
-        // A dead harness under "think hard" re-plans well before the time limit, not at it.
+    @Test func aDeepTurnThatNeverSendsAnythingIsGivenUpAfterThreeStallTimeouts() async throws {
+        // A dead harness under "think hard" re-plans after three stall timeouts, well before the time limit, not at it.
         let never = Gate()
         let brain = StreamingBrain([[.hold(never), .end()], [.end(reply: "ok")]])
-        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = .milliseconds(50) }
-        let started = ContinuousClock.now
-        #expect(await run(rig, "think hard: \(request)", within: .seconds(2)) == .done("ok"))
-        #expect(started.duration(to: .now) >= .milliseconds(150))
-        #expect(started.duration(to: .now) < .seconds(1))
-        #expect(brain.requests.get().last?.replanReason == "The Brain went quiet for 150 ms.")
+        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = .milliseconds(125) }
+        #expect(await run(rig, "think hard: \(request)") == .done("ok"))
+        let waited = try waitBeforeReplanning(brain)
+        #expect(waited >= .milliseconds(375))
+        #expect(waited < .milliseconds(375) + Starved.lag)
+        #expect(brain.requests.get().last?.replanReason == "The Brain went quiet for 375 ms.")
         #expect(brain.requests.get().map(\.effort) == ["xhigh", "xhigh"])
         #expect(brain.sessions.get().first?.cancelledTurns.get() == 1)
     }
@@ -162,9 +172,10 @@ private struct SlowOneShotBrain: Brain {
         let brain = StreamingBrain([[.step(keyStep("cmd+a")), .hold(never), .end()]])
         let rig = PilotRig(brain: brain) {
             $0.turnStallTimeout = .zero
-            $0.timeLimit = .milliseconds(200)
+            // Long enough for the first step to run before it, however slow the runner.
+            $0.timeLimit = Starved.lag
         }
-        #expect(await run(rig, within: .seconds(2)) == .failed("Took longer than the time limit."))
+        #expect(await run(rig) == .failed("Took longer than the time limit."))
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])
         #expect(brain.requests.get().count == 1)
     }
@@ -180,7 +191,8 @@ private struct SlowOneShotBrain: Brain {
     @Test func aHeldTurnPastTheTimeLimitFails() async {
         let never = Gate()
         let brain = StreamingBrain([[.step(keyStep("cmd+a")), .hold(never), .end()]])
-        let rig = PilotRig(brain: brain) { $0.timeLimit = .milliseconds(150) }
+        // Long enough for the first step to run before it, however slow the runner.
+        let rig = PilotRig(brain: brain) { $0.timeLimit = Starved.lag }
         let outcome = await run(rig)
         #expect(outcome == .failed("Took longer than the time limit."))
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])
@@ -189,34 +201,41 @@ private struct SlowOneShotBrain: Brain {
     }
 
     @Test func theWaitEndsWhenTheTimeLeftRunsOut() async {
-        // Verifying step 1 spends 400 ms of the 500 ms limit, so the wait for step 2 may last only about 100 ms more:
-        // waiting a whole limit from there would end near 900 ms.
+        // Verifying step 1 lasts until 2.25 s into the task, of its 2.5 s limit, so the wait for step 2 may last only
+        // about 250 ms more and the task ends near 2.5 s: waiting a whole limit from there would end near 4.75 s. That
+        // gap is what verifying spent, more than a starved runner can be late. Verifying ends at a set time into the
+        // task, not after a set time, so a slow start can't use up the 250 ms left before the wait.
         let never = Gate()
         let brain = StreamingBrain([[.step(keyStep("cmd+a", doneWhen: "a")), .hold(never), .end()]])
+        let started = ContinuousClock.now
+        let verified = started + Starved.lag + .milliseconds(250)
         let reflexes = ScriptedReflexes { _, obs, _ in
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.sleep(until: verified)
             return .done(obs)
         }
+        let limit = Starved.lag + .milliseconds(500)
         let rig = PilotRig(reflexes: reflexes, brain: brain) {
-            $0.timeLimit = .milliseconds(500)
+            $0.timeLimit = limit
             $0.turnStallTimeout = .seconds(10)
         }
-        let started = ContinuousClock.now
-        #expect(await run(rig, within: .seconds(3)) == .failed("Took longer than the time limit."))
-        #expect(started.duration(to: .now) < .milliseconds(750))
+        #expect(await run(rig) == .failed("Took longer than the time limit."))
+        #expect(started.duration(to: .now) < limit + Starved.lag)
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])
     }
 
     @Test func pausedTimeDuringTheWaitDoesNotCountAgainstTheLimit() async {
+        // The limit leaves a starved runner time for both steps; the pause outlasts the whole of it, so counted, it
+        // would end the task.
         let more = Gate()
         let brain = StreamingBrain([[.step(keyStep("cmd+a")), .hold(more), .step(keyStep("cmd+b")), .end()]])
-        let rig = PilotRig(brain: brain) { $0.timeLimit = .milliseconds(200) }
+        let limit = Starved.lag
+        let rig = PilotRig(brain: brain) { $0.timeLimit = limit }
         let pilot = rig.pilot
         rig.hands.onPerform.set { action in
             guard action == pressed("cmd+a") else { return }
             Task {
                 await pilot.pause()
-                try? await Task.sleep(for: .milliseconds(400))
+                try? await Task.sleep(for: limit + .milliseconds(250))
                 more.open()
                 await pilot.resume()
             }
@@ -232,28 +251,26 @@ private struct SlowOneShotBrain: Brain {
         let brain = StreamingBrain([[.step(keyStep("cmd+a")), .hold(never), .end()]])
         let rig = PilotRig(brain: brain)
         let pilot = rig.pilot
+        let stopped = Locked<ContinuousClock.Instant?>(nil)
         rig.hands.onPerform.set { _ in
             Task {
                 try? await Task.sleep(for: .milliseconds(30))
+                stopped.set(.now)
                 await pilot.stop()
             }
         }
-        let started = ContinuousClock.now
         let outcome = await run(rig)
         #expect(outcome == .stopped("Stopped. Nothing sent."))
-        #expect(started.duration(to: .now) < .seconds(2))
+        // Timed from the stop, so a slow start doesn't count. Had only the watchdog's stop worked, it would end far later.
+        #expect(stopped.get().map { $0.duration(to: .now) < Starved.lag } == true)
         #expect(brain.closed == 1)
         #expect(brain.sessions.get().first?.cancelledTurns.get() == 1)
     }
 }
 
-/// Polls until `rig`'s hands performed `action`, or `limit` passes.
-private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration = .seconds(2)) async -> Bool {
-    let deadline = ContinuousClock.now + limit
-    while !rig.hands.actions.get().contains(action), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(1))
-    }
-    return rig.hands.actions.get().contains(action)
+/// Polls until `rig`'s hands performed `action`, or `Starved.patience` passes.
+private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
+    await Starved.eventually { rig.hands.actions.get().contains(action) }
 }
 
 /// Tasks that end, or are replaced, while paused or running.
@@ -262,7 +279,9 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
         let first = Gate(), second = Gate()
         let brain = StreamingBrain([[.step(keyStep("cmd+a")), .hold(first), .end()],
                                     [.step(keyStep("cmd+b")), .hold(second), .end()]])
-        let rig = PilotRig(brain: brain) { $0.timeLimit = .milliseconds(150) }
+        // Long enough for the first step to run before it, however slow the runner.
+        let limit = Starved.lag
+        let rig = PilotRig(brain: brain) { $0.timeLimit = limit }
         let pilot = rig.pilot
         // The user takes over during the first task, then stops it.
         rig.hands.onPerform.set { action in
@@ -273,9 +292,10 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
             }
         }
         #expect(await run(rig) == .stopped("Stopped. Nothing sent."))
+        // With the limit switched off, the second task would wait until the watchdog stopped it.
         let started = ContinuousClock.now
-        #expect(await run(rig, within: .seconds(2)) == .failed("Took longer than the time limit."))
-        #expect(started.duration(to: .now) < .seconds(1))
+        #expect(await run(rig) == .failed("Took longer than the time limit."))
+        #expect(started.duration(to: .now) < limit + Starved.lag)
     }
 
     @Test func aNewRequestStopsTheRunningOneAndCanItselfBeStopped() async {
@@ -292,7 +312,7 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
         #expect(await pilot.isRunning)
         // An unstoppable task would finish once its turn ends instead; this lets it, so a regression fails, not hangs.
         let rescue = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: Starved.patience)
             second.open()
         }
         defer { rescue.cancel() }
@@ -319,15 +339,15 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
                                         [.step(keyStep("cmd+c")), .end(reply: "ok")]])
             let rig = PilotRig(reflexes: reflexes, brain: brain)
             let pilot = rig.pilot
+            let first = Task { await pilot.run(request) }
+            #expect(await Starved.eventually { inJev.isOpen })
+            // Started once A is in Jev, so however long a starved runner took to get there, it can't fire early.
             let rescue = Task {
-                try await Task.sleep(for: .seconds(3))
+                try await Task.sleep(for: Starved.patience)
                 held.open()
                 await pilot.stop()
             }
             defer { rescue.cancel() }
-            let first = Task { await pilot.run(request) }
-            let deadline = ContinuousClock.now + .seconds(2)
-            while !inJev.isOpen, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(1)) }
             let second = Task { await pilot.run(older) }
             try? await Task.sleep(for: .milliseconds(30))
             let third = Task { await pilot.run(newest) }
@@ -357,21 +377,19 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
         }
         let older = Task { await pilot.run(request) }
         // The first task reaches its second step and waits there, paused.
-        let deadline = ContinuousClock.now + .seconds(2)
-        while !rig.events.get().contains(.step(index: 1, keyStep("cmd+b"))), ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(1))
-        }
+        #expect(await Starved.eventually { rig.events.get().contains(.step(index: 1, keyStep("cmd+b"))) })
         try? await Task.sleep(for: .milliseconds(20))
         #expect(await pilot.isPaused)
         let started = ContinuousClock.now
-        // Without stopping the paused task, `run` would wait on it until someone resumed or stopped it.
+        // Without stopping the paused task, `run` would wait on it until someone resumed or stopped it: here, until
+        // the rescue, which is further out than a starved runner can be late.
         let rescue = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: Starved.patience)
             await pilot.stop()
         }
         defer { rescue.cancel() }
         #expect(await pilot.run(request) == .done(nil))
-        #expect(started.duration(to: .now) < .seconds(1))
+        #expect(started.duration(to: .now) < Starved.lag)
         #expect(await older.value == .stopped("Stopped. Nothing sent."))
         #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+c")])
     }

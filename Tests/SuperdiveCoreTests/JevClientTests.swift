@@ -244,14 +244,16 @@ private let oneNoul = [JevNamedQuestion("q", .noul(instructions: "Is it so?"))]
         let start = ContinuousClock.now
         let reply = try await client.ask(state: ["a": "b"], questions: oneNoul)
         let elapsed = ContinuousClock.now - start
-        #expect(elapsed >= .milliseconds(990) && elapsed < .milliseconds(1500))
+        // The 30 s asked for is capped at 1 s; a starved runner may finish it late, but never 30 s late.
+        #expect(elapsed >= .milliseconds(990) && elapsed < .seconds(1) + Starved.lag)
         #expect(reply.latency >= .milliseconds(990))
 
         let quick = FakeTransport([.init(status: 529, body: ""), .init(status: 200, body: noulReply)])
         let quickStart = ContinuousClock.now
         _ = try await JevClient(apiKey: "k", model: "jev-1.14.0", transport: quick).ask(state: ["a": "b"], questions: oneNoul)
         let quickElapsed = ContinuousClock.now - quickStart
-        #expect(quickElapsed >= .milliseconds(145) && quickElapsed < .milliseconds(600))
+        // 150 ms, not the 1 s cap: waiting the cap would take at least 1 s, so 850 ms late is the most room there is.
+        #expect(quickElapsed >= .milliseconds(145) && quickElapsed < .seconds(1))
     }
 
     @Test func networkErrorsMapToSuperdiveErrors() async {
