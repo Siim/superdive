@@ -75,6 +75,63 @@ import Testing
                                    CGRect(x: 102, y: 98, width: 801, height: 600)))
     }
 
+    @Test func aBrainBoxFencesThePathToItsEdges() async {
+        // The Brain boxed the canvas on the path's look: a stroke may reach its edges, never past them.
+        let boxed = Step(kind: .drag, target: "the white canvas", at: [0.2, 0.3, 0.6, 0.7], path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = PilotRig(reflexes: Self.canvas(), plans: [Plan(steps: [boxed])])
+        #expect(await rig.run(Self.request) == .done(nil))
+        #expect(rig.hands.actions.get() == [.drag(Self.points)])
+
+        var past = boxed
+        past.path = [[0.2, 0.3], [0.615, 0.7]] // 15 pt into the panel beside it, inside 2 % of the display
+        let bleeding = PilotRig(reflexes: Self.canvas(), plans: [Plan(steps: [past]), Plan(reply: "Left it.", steps: [])])
+        _ = await bleeding.run(Self.request)
+        #expect(bleeding.hands.actions.get().isEmpty)
+        #expect(bleeding.brain.requests.get().last?.replanReason == "The path leaves the white canvas, so nothing was dragged.")
+    }
+
+    @Test func aDropOnDiskUtilitysEraseIsRefused() async {
+        let disk = AppInfo(name: "Disk Utility", bundleID: SafetyRules.diskUtility, pid: 9)
+        let rig = PilotRig(reflexes: Self.canvas(), plans: [Plan(steps: [Self.drag])])
+        rig.eyes.app.set(disk)
+        rig.ax.front.set(disk)
+        rig.ax.elements.set([button(1, "Erase", CGRect(x: 590, y: 690, width: 20, height: 20))])
+        let outcome = await rig.run(Self.request)
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.guardian.steps.get().isEmpty, "refused, never asked")
+        #expect(outcome == .failed("Superdive won't erase, partition or restore a disk. Do it yourself in Disk Utility if you're sure."))
+    }
+
+    @Test func anOKCoversTheControlsAtBothEnds() async {
+        // The folder under the drop turns into another while the Guard asks: that OK isn't for it.
+        let photo = button(1, "Photo", CGRect(x: 190, y: 290, width: 20, height: 20))
+        let projects = button(2, "Projects", CGRect(x: 590, y: 690, width: 20, height: 20))
+        let clients = button(2, "Clients", projects.frame)
+        var move = Self.drag
+        move.risky = true
+        let rig = PilotRig(reflexes: Self.canvas(), plans: [Plan(steps: [move])]) { $0.approval = .countdown(seconds: 3) }
+        rig.ax.elements.set([photo, projects])
+        rig.guardian.onConfirm.set { [ax = rig.ax] _ in ax.elements.set([photo, clients]) }
+        #expect(await rig.run(Self.request) == .done(nil))
+        #expect(rig.guardian.steps.get().map(\.target) == ["Photo to Projects", "Photo to Clients"])
+        #expect(rig.hands.actions.get() == [.drag(Self.points)])
+    }
+
+    @Test func draggingSelectedFilesToTheTrashNeedsAnExplicitOK() async {
+        // Finder's selection can't be read here, so it may be many files: a countdown isn't enough.
+        let finder = AppInfo(name: "Finder", bundleID: SafetyRules.finder, pid: 7)
+        let rig = PilotRig(reflexes: Self.canvas(), plans: [Plan(steps: [Self.drag])]) {
+            $0.approval = .countdown(seconds: 3)
+        }
+        rig.eyes.app.set(finder)
+        rig.ax.front.set(finder)
+        rig.ax.elements.set([UIElement(id: 1, role: "AXDockItem", label: "Trash",
+                                       frame: CGRect(x: 590, y: 690, width: 20, height: 20), ownerBundleID: "com.apple.dock")])
+        _ = await rig.run(Self.request)
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get() == [.drag(Self.points)])
+    }
+
     @Test func aDragInFinderAsksTheGuardAndADeclineFiresNothing() async {
         let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 7)
         let rig = PilotRig(reflexes: Self.canvas(), plans: [Plan(steps: [Self.drag])])

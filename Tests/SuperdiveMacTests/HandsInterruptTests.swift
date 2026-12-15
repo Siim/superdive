@@ -119,6 +119,38 @@ private final class TaskSlot: Sendable {
         #expect(poster.events.map(\.text) == ["h", "h", "e", "e", "l", "l"], "three characters, then nothing")
     }
 
+    @Test func aTakeoverDuringLongTextStopsBeforeTheNextChunk() async {
+        // Long text goes 20 UTF-16 units per event for speed; the brake is checked before every posted event, so a
+        // takeover lets through at most the chunk in flight.
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        let text = "Hi Anna, thanks for the notes from Tuesday. I'll send the revised budget tomorrow morning."
+        poster.onPost.withLock { $0 = { count in if count == 1 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await hands.perform(.type(text, into: nil)) }
+        let first = String(text.prefix(TextChunker.maxUnits))
+        #expect(poster.events.map(\.text) == [first, first], "the first chunk's down and up, then nothing")
+    }
+
+    @Test func aStopAfterPartOfTheTextLandedSaysSo() async {
+        // Stop once the Return of "Hi\nSee you at 5" is in: the first line may have been sent, so the Pilot must hear
+        // that part of the action happened (not a bare cancellation, which reads as nothing sent).
+        let poster = RecordingPoster(pointer: .zero)
+        let hands = hands(poster, brake: ActionBrake())
+        let task = TaskSlot()
+        let returnCode = Int64(KeyCodes.returnKey)
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in
+                if let last = poster.events.last, last.keyCode == returnCode, last.type == CGEventType.keyUp.rawValue {
+                    task.cancel()
+                }
+            }
+        }
+        let typing = task.start { try await hands.perform(.type("Hi\nSee you at 5", into: nil)) }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await typing.value }
+        #expect(!poster.events.map(\.text).contains("S"), "nothing after Stop")
+    }
+
     @Test func aChordCutOffPartWayLetsGoOfTheModifiersItHeld() async {
         let poster = RecordingPoster(pointer: .zero)
         let brake = ActionBrake()
@@ -375,9 +407,29 @@ private final class TaskSlot: Sendable {
             $0 = { _ in if poster.count(of: .leftMouseDragged) == 2 { task.cancel() } }
         }
         let drag = task.start { try await hands.perform(.drag([CGPoint(x: 100, y: 100), CGPoint(x: 400, y: 100)])) }
-        await #expect(throws: CancellationError.self) { try await drag.value }
+        // The button went down and part of the stroke landed: Stop says so, as for a takeover.
+        await #expect(throws: ActionInterrupted(partial: true)) { try await drag.value }
         #expect(poster.count(of: .leftMouseDragged) == 2)
         #expect(poster.events.last?.type == up)
+    }
+
+    @Test func aTakeoverWhileADragHoldsStillLetsGoAtOnce() async {
+        let start = CGPoint(x: 100, y: 100), end = CGPoint(x: 400, y: 100)
+        // The user grabs the mouse right as the button goes down (before the stroke moves), then right as the stroke
+        // reaches its end (as it holds still before letting go).
+        for (type, at) in [(CGEventType.leftMouseDown, start), (.leftMouseDragged, end)] {
+            let poster = RecordingPoster(pointer: start)
+            let brake = ActionBrake()
+            poster.onPost.withLock { [poster] in
+                $0 = { _ in if let last = poster.events.last, last.type == type.rawValue, last.location == at { brake.engage() } }
+            }
+            await #expect(throws: ActionInterrupted(partial: true)) {
+                try await hands(poster, brake: brake).perform(.drag([start, end]))
+            }
+            #expect(poster.events.last?.type == up)
+            #expect(brake.overruns.count == 1 && brake.overruns.allSatisfy { $0 < .milliseconds(50) },
+                    "\(type.rawValue): \(brake.overruns)")
+        }
     }
 
     @Test func aDragBrakedDuringTheGlidePressesNothing() async {

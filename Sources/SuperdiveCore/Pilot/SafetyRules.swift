@@ -334,29 +334,6 @@ enum TypingPace {
     /// Roles whose value is the text typed into them.
     static let fieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
 
-    /// Whether `value`, read back from the field just typed into, is `typed` with characters missing and nothing else:
-    /// the app dropped some, and the field holds nothing but what Superdive typed, so it may be selected and typed
-    /// over. A field that changed the text (autocorrect, completion) or held text before isn't.
-    static func dropped(typed: String, field value: String) -> Bool {
-        guard !value.isEmpty, value.count < typed.count else { return false }
-        var remaining = value[...]
-        for character in typed where remaining.first == character {
-            remaining = remaining.dropFirst()
-            if remaining.isEmpty { return true }
-        }
-        return false
-    }
-
-    /// Whether `now`, the focus read after typing, is still `typedInto`, the field the text went to: the same role and
-    /// owner where it was (`Pilot.Focus.frameSlack`). Its size may change as text goes in (a text area that grows). A
-    /// form that moved the focus on when a field filled (a card number, one box per digit of a code) has it elsewhere,
-    /// holding the rest of the text: selecting and typing it all again there would fill the wrong field.
-    static func isSameField(_ now: UIElement, as typedInto: UIElement) -> Bool {
-        let slack = Pilot.Focus.frameSlack
-        return now.role == typedInto.role && now.subrole == typedInto.subrole && now.ownerBundleID == typedInto.ownerBundleID
-            && abs(now.frame.minX - typedInto.frame.minX) <= slack && abs(now.frame.minY - typedInto.frame.minY) <= slack
-    }
-
     /// Whether the app with `bundleID` is on the user's slow-typing list (a helper inside it counts as that app).
     static func isSlow(_ bundleID: String?, list: [String]) -> Bool {
         guard let bundleID else { return false }
