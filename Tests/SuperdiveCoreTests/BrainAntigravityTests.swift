@@ -104,10 +104,13 @@ import Testing
         let home = try Self.makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let runner = FakeRunner(respond: { _ in fakeResult(BrainFixtures.antigravityNewConversation) })
-        let brain = AntigravityBrain(runner: runner, timeout: .milliseconds(300), pollInterval: .milliseconds(50), home: home)
+        // Long enough that a starved runner's lateness fits inside six timeouts, which is still far short of the 90 s
+        // default a brain that ignored it would use.
+        let timeout = Duration.milliseconds(400)
+        let brain = AntigravityBrain(runner: runner, timeout: timeout, pollInterval: .milliseconds(50), home: home)
         let started = ContinuousClock.now
         await #expect(throws: SuperdiveError.timeout("Antigravity")) { try await brain.plan(BrainRequest(task: "x")) }
-        #expect(ContinuousClock.now - started < .seconds(2))
+        #expect(ContinuousClock.now - started < timeout + Starved.lag)
     }
 
     @Test func transcriptStates() {

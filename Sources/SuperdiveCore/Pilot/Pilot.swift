@@ -860,6 +860,10 @@ public actor Pilot {
         /// another (another row's Delete, Send in another conversation), nor a countdown for a sensitive app. Risk is
         /// judged on every look, since each may find another control.
         var approved: (role: String?, label: String?, point: CGPoint, window: String?, owners: [String?], app: AppInfo?)?
+        /// What a click at `approved`'s point landed on as the Guard was asked (`Landing`). The click goes on that OK only
+        /// while it still does, after a re-locate that finds the same control too: never on another control that came
+        /// on top there since (Don't Save over Save, in the same app).
+        var landed: Landing?
         var stale = 0
         while true {
             let located: Located
@@ -884,30 +888,42 @@ public actor Pilot {
             let owners = await owners(of: located)
             let app = located.observation.app
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
-            /// click (`destination(of:)`), so only a change while the Guard asks tells them apart.
-            var given: (window: String?, owners: [String?])?
+            /// click (`destination(of:)`), so only a change while the Guard asks tells them apart, and what a click there
+            /// landed on then (`landed`).
+            var given: (window: String?, owners: [String?], landing: Landing?)?
             if risky || isSensitive(app, owners: owners) {
                 let here = await destination(of: located)
                 let window = here.window
+                // The OK goes by the apps of that one reading (`owners(of:)` as `destination(of:)` reads them), never
+                // those read before it: another app's control that came on top in between would take this one's OK.
+                let owners = [located.owner] + here.owners
                 let found = (role: located.element?.role, label: label, point: located.point, window: window,
                              owners: owners, app: app)
                 if approved.map({ $0 != found }) ?? true {
+                    let landing = await landing(at: located.point)
                     guard try await approve(Self.asFound(step, label: label, owners: owners, app: app), risky: risky,
                                             app: app, owners: owners, explicitOnly: explicitOnly) else {
                         return .declined
                     }
                     approved = found
+                    landed = landing
                 }
-                given = here
+                given = (here.window, here.owners, landed)
             }
 
             // FIRE only on a verdict that still matches the screen, and with an OK only where it was given: the same
-            // pixels in another conversation, or under another app's window, find the target again (and ask again).
+            // pixels in another conversation, under another app's window, or under another control that came on top at
+            // the point (Don't Save over Save, in the same app and maybe outside the region watched), find the target
+            // again (and ask again).
             let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
                                                          since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: located.observation.app)
             var elsewhere = false
-            if let given { elsewhere = await destination(of: located) != given }
+            if let given {
+                let now = await destination(of: located)
+                let landing = await landing(at: located.point)
+                elsewhere = (window: now.window, owners: now.owners, landing: landing) != given
+            }
             if regionChanged || appChanged || elsewhere {
                 report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                        ground: located.groundTime)
@@ -1072,11 +1088,13 @@ public actor Pilot {
     }
 
     /// The apps a step aimed at `located` acts on, when known: the owner of the element found there (what an AXPress
-    /// reaches) and the owner of the window on top at the point (what a click lands on, from the window server). They
-    /// differ when Accessibility found nothing there, or found a control of the app in front under another app's open
-    /// menu or panel.
+    /// reaches), the owner of what a hit-test at the point finds now and the owner of the window on top at the point
+    /// (what a click lands on, from Accessibility and from the window server). They differ when Accessibility found
+    /// nothing there, or found a control of the app in front under another app's open menu or panel, or found it at
+    /// the box while the click snapped to its centre lands on another app's control on top there.
     private func owners(of located: Located) async -> [String?] {
-        [located.owner, await ports.accessibility.windowOwner(at: located.point)]
+        [located.owner, await ports.accessibility.actionableElement(at: located.point)?.ownerBundleID,
+         await ports.accessibility.windowOwner(at: located.point)]
     }
 
     /// Where a step aimed at `located` acts beyond the control, read again right before it acts: the focused window's
@@ -1087,6 +1105,18 @@ public actor Pilot {
         let hit = await ports.accessibility.actionableElement(at: located.point)
         return (Focus.steadyTitle(await ports.accessibility.focusedWindowTitle()),
                 [hit?.ownerBundleID, await ports.accessibility.windowOwner(at: located.point)])
+    }
+
+    /// What a click at a point lands on, as a hit-test there finds it: its role, label and frame. Each hit-test hands out
+    /// a new element, so these tell whether it is still the same control.
+    private struct Landing: Equatable {
+        var role: String
+        var label: String?
+        var frame: CGRect
+    }
+
+    private func landing(at point: CGPoint) async -> Landing? {
+        await ports.accessibility.actionableElement(at: point).map { Landing(role: $0.role, label: $0.label, frame: $0.frame) }
     }
 
     /// `step` as the Guard is asked about it: aimed at the control found, by its real label (the plan's words may name
@@ -1253,6 +1283,10 @@ public actor Pilot {
             /// Found by label (`Accessibility.labelled`) instead of under the box: picked among every control that
             /// fits, so lookalikes don't apply, and it may lie outside the box.
             var byLabel = false
+            /// A neighbour whose label fits taken instead of the hit (`labelCorrection`): it may lie outside the box.
+            var snapped = false
+            /// Placed by a sharper look (`refine`): the point, or the control there, may lie outside the box.
+            var byRefine = false
             /// Jev says several things match and isn't sure which one it boxed. The control found by label nearest
             /// that box would be no better a guess (a neighbouring row's identical button), so none stands in for what
             /// the box found, and nothing found under it re-plans as before.
@@ -1300,6 +1334,7 @@ public actor Pilot {
             } else if element == nil, Grounding.needsRefine(box, below: settings.refineBelow),
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
+                byRefine = true
                 let refinedHit = await ports.accessibility.actionableElement(at: refined)
                 if let refinedHit { pointHit = refinedHit }
                 if let found = refinedHit, found.frame.contains(refined),
@@ -1327,6 +1362,7 @@ public actor Pilot {
                     emit(.note("Snapped to \(corrected.label ?? corrected.role) instead of \(hit.label ?? hit.role)"))
                     element = control
                     point = corrected.frame.center
+                    snapped = true
                 } else if !ambiguous, !Grounding.label(hitLabel, overlaps: target),
                           let found = await nearestByLabel(menuBar ? await labelled
                                                                    : await accessibility.labelled(target, near: boxRect.center),
@@ -1375,9 +1411,11 @@ public actor Pilot {
                 return .result(.replan("Several things match \(target). Describe it more specifically."))
             }
 
-            // A control found by label may lie outside the box: the region checked for changes before firing and
-            // before a re-fire covers it too. Other paths watch the box, as before.
-            let watched = byLabel ? element.map { boxRect.union($0.frame) } ?? boxRect : boxRect
+            // A control found by label, a neighbour snapped to by its label, or a point placed by a refine (or the control
+            // there) may lie outside the box: the region checked for changes before firing and before a re-fire covers
+            // it too, even where Accessibility finds nothing to tell. Other paths watch the box, as before.
+            let watched = byLabel || snapped || byRefine
+                ? element.map { boxRect.union($0.frame) } ?? boxRect.union(CGRect(origin: point, size: .zero)) : boxRect
             return located(watched, point: point, element: element, pointHit: pointHit)
         }
     }
@@ -1803,19 +1841,22 @@ public actor Pilot {
     }
 
     private func readFocus() async -> Focus {
-        Focus(element: await ports.accessibility.focusedElement(), window: await ports.accessibility.focusedWindowTitle(),
-              pid: await ports.accessibility.frontmostApp()?.pid)
+        let element = await ports.accessibility.focusedElement()
+        let window = await ports.accessibility.focusedWindowTitle()
+        let front = await ports.accessibility.frontmostApp()
+        return Focus(element: element, window: window, pid: front?.pid, app: front?.ownerBundleID ?? front?.bundleID)
     }
 
     /// Where keys, or typing at the focus, go: where the step was decided (`focus`: at the Brain's look, or once the
     /// last action settled), its field and the app in front then as well as the window, so a field or an app that took
     /// the keyboard since, while the Brain wrote the step, never gets them (`drifted`). What wasn't read then is taken
     /// as it is now: an app may focus a field on its own once open (Notes' note body), so with nothing focused then, the
-    /// field focused now in that app is where they go. With no focus known since the last action, the focus now.
+    /// field focused now in that app is where they go, never one another app owns (Slack's panel on top, the app in
+    /// front unchanged). With no focus known since the last action, the focus now.
     private func decidedFocus() async -> Focus {
         let now = await readFocus()
         guard let known = focus else { return now }
-        var place = known.role == nil ? now : known
+        var place = known.role == nil && (now.owner == nil || now.owner == known.app) ? now : known
         place.window = known.window ?? now.window
         place.pid = known.pid ?? now.pid
         return place
@@ -1832,8 +1873,11 @@ public actor Pilot {
         var window: String?
         /// The pid of the app in front, read with the focus: keys go to it, or to another app's panel on top (`owner`).
         var pid: Int32?
+        /// That app's bundle ID as its elements name their owner (`AppInfo.ownerBundleID`), when known: whose a field
+        /// focused since may be (`decidedFocus`).
+        var app: String?
 
-        init(element: UIElement?, window: String?, pid: Int32? = nil) {
+        init(element: UIElement?, window: String?, pid: Int32? = nil, app: String? = nil) {
             role = element?.role
             subrole = element?.subrole
             label = element?.label
@@ -1841,6 +1885,7 @@ public actor Pilot {
             owner = element?.ownerBundleID
             self.window = window
             self.pid = pid
+            self.app = app
         }
 
         /// How far the focused element may move, or change size, and still be the same one (points): a reflow by a
