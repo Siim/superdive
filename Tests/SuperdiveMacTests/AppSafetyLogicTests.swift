@@ -25,11 +25,11 @@ import Testing
         #expect(StopWatch.change(for: .off, armed: true) == .stop)
     }
 
-    @Test func theTalkShortcutStopsAndDiscardsWhateverIsUnderWay() {
-        #expect(TalkShortcut.action(micLive: false, taskActive: false) == .listen)
-        #expect(TalkShortcut.action(micLive: true, taskActive: false) == .stop, "a request being dictated is dropped")
-        #expect(TalkShortcut.action(micLive: false, taskActive: true) == .stop)
-        #expect(TalkShortcut.action(micLive: true, taskActive: true) == .stop, "a correction being dictated, and its task")
+    @Test func theTalkShortcutListensThenSendsAndNeverStopsOrDiscards() {
+        #expect(TalkShortcut.action(micLive: false, taskActive: false) == .listen, "a new request")
+        #expect(TalkShortcut.action(micLive: true, taskActive: false) == .send, "the request being dictated goes at once")
+        #expect(TalkShortcut.action(micLive: false, taskActive: true) == .correct, "the task pauses for a correction")
+        #expect(TalkShortcut.action(micLive: true, taskActive: true) == .send, "the correction goes; the task isn't stopped")
     }
 }
 

@@ -106,16 +106,15 @@ final class AppModel {
 
     // MARK: Shortcuts and menu actions
 
-    /// Talk: starts listening, or stops whatever is under way and discards it (`TalkShortcut`): listening, dictation, and
-    /// a task at any moment, also one still being prepared, before its first status.
+    /// Talk (`TalkShortcut`): starts listening, during a task (also one still being prepared, before its first status)
+    /// for a correction; pressed again, it sends what was said. It never stops or discards anything.
     func talk() {
         switch TalkShortcut.action(micLive: session.micLive, taskActive: hud.isTaskActive || session.hasTask) {
-        case .stop:
-            if hud.isComposing { hud.cancelComposing() }
-            hud.stop()
-        case .listen:
+        case .listen, .send:
             session.prewarm()
             hud.toggleListening()
+        case .correct:
+            hud.correctByVoice()
         }
     }
 

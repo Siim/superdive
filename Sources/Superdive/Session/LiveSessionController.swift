@@ -247,7 +247,7 @@ final class LiveSessionController: SessionController {
         if let problem = listener.start() { return voiceFailed(problem) }
     }
 
-    /// The HUD's mic button again: what is still being said is committed and runs. (The Talk shortcut stops instead.)
+    /// Talk again, or the HUD's mic button: what is still being said is committed and runs.
     func stopListening() {
         listener.finish()
     }
@@ -265,7 +265,7 @@ final class LiveSessionController: SessionController {
         resetAutoResume()
         clearNotice()
         guard let runner else { return }
-        // For the live check that Stop ends input at once (the Stop button, the Talk shortcut).
+        // For the live check that Stop ends input at once (the Stop button, Escape twice).
         engine?.services.brake.stopped()
         // Over for the user: Talk now listens for a new request, and a request is a new task.
         stopping = true
@@ -708,7 +708,7 @@ final class LiveSessionController: SessionController {
             break
         case .escapeOnly:
             monitor.escapeOnly = true
-            // Without Input Monitoring, the Stop button and the Talk shortcut still stop.
+            // Without Input Monitoring, the Stop button still stops.
             if !monitor.isArmed { try? monitor.start() }
         case .stop:
             monitor.stop()

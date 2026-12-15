@@ -138,7 +138,7 @@ struct SettingsView: View {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
                                  problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
             }
-            Text("Talk starts listening. Pressed again, it stops: what you were saying is dropped, and a running task stops. Type opens the text field, or closes it; during a task it pauses it for a correction. Escape twice always stops.")
+            Text("Talk starts listening; during a task it pauses it for a correction. Pressed again, it sends what you said. Type opens the text field, or closes it; during a task it pauses it for a correction. Neither stops anything: press Escape twice, or Stop.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

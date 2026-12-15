@@ -69,7 +69,7 @@ public final class ActionBrake: Sendable {
         state.withLock { state in state.engaged ? state.overruns + [Self.overrun(state)] : state.overruns }
     }
 
-    /// Stop was asked for (Escape twice, Ctrl-C, the Stop button, the Talk shortcut, "stop"), for `stopOverrun`. Only the
+    /// Stop was asked for (Escape twice, Ctrl-C, the Stop button, "stop"), for `stopOverrun`. Only the
     /// first time in a run counts (`runStarted`). It doesn't engage the brake: stopping cancels the task, which Hands
     /// check at the same event boundaries.
     public func stopped() {
