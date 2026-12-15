@@ -62,22 +62,22 @@ private struct DevFile: ~Copyable {
 }
 
 @Suite struct KeysStoreTests {
-    private func store(secrets: MemorySecrets = MemorySecrets(), env: [String: String] = [:], devFile: URL? = nil,
+    private func store(secrets: MemorySecrets = MemorySecrets(), env: [String: String] = [:], devFiles: [URL] = [],
                        transport: RecordingTransport = RecordingTransport { _ in (200, "[]") }) -> KeyStore {
-        KeyStore(secrets: secrets, environment: env, devFile: devFile, transport: transport)
+        KeyStore(secrets: secrets, environment: env, devFiles: devFiles, transport: transport)
     }
 
     @Test func keychainWinsOverEnvironmentAndDevFile() throws {
         let file = try DevFile("JEV_API_KEY=file-jev\nELEVENLABS_API_KEY=file-el\n")
         let keys = store(secrets: MemorySecrets(["jev": "chain-jev", "elevenlabs": "chain-el"]),
-                         env: ["JEV_API_KEY": "env-jev", "ELEVENLABS_API_KEY": "env-el"], devFile: file.url)
+                         env: ["JEV_API_KEY": "env-jev", "ELEVENLABS_API_KEY": "env-el"], devFiles: [file.url])
         #expect(keys.resolve(.jev) == ResolvedKey(value: "chain-jev", source: .keychain))
         #expect(keys.resolve(.elevenLabs) == ResolvedKey(value: "chain-el", source: .keychain))
     }
 
     @Test func environmentWinsOverDevFile() throws {
         let file = try DevFile("JEV_API_KEY=file-jev\nELEVENLABS_API_KEY=file-el\n")
-        let keys = store(env: ["TYPESAFE_API_KEY": "env-typesafe", "ELEVENLABS_API_KEY": " env-el \n"], devFile: file.url)
+        let keys = store(env: ["TYPESAFE_API_KEY": "env-typesafe", "ELEVENLABS_API_KEY": " env-el \n"], devFiles: [file.url])
         #expect(keys.resolve(.jev) == ResolvedKey(value: "env-typesafe", source: .environment(variable: "TYPESAFE_API_KEY")))
         #expect(keys.resolve(.elevenLabs) == ResolvedKey(value: "env-el", source: .environment(variable: "ELEVENLABS_API_KEY")))
     }
@@ -95,9 +95,75 @@ private struct DevFile: ~Copyable {
         ELEVENLABS_API_KEY = 'file-el'
         UNRELATED=1
         """)
-        let keys = store(env: ["JEV_API_KEY": "   ", "PATH": "/usr/bin"], devFile: file.url)
+        let keys = store(env: ["JEV_API_KEY": "   ", "PATH": "/usr/bin"], devFiles: [file.url])
         #expect(keys.resolve(.jev) == ResolvedKey(value: "file-jev", source: .devFile(variable: "JEV_API_KEY")))
         #expect(keys.resolve(.elevenLabs) == ResolvedKey(value: "file-el", source: .devFile(variable: "ELEVENLABS_API_KEY")))
+    }
+
+    @Test func newDevFileWinsOverTheOldOne() throws {
+        let new = try DevFile("JEV_API_KEY=new-jev\n")
+        let old = try DevFile("JEV_API_KEY=old-jev\nELEVENLABS_API_KEY=old-el\n")
+        let keys = store(devFiles: [new.url, old.url, URL(fileURLWithPath: "/nonexistent/dev.env")])
+        #expect(keys.key(.jev) == "new-jev")
+        // A key only the old file has is still found, so existing setups keep working.
+        #expect(keys.resolve(.elevenLabs) == ResolvedKey(value: "old-el", source: .devFile(variable: "ELEVENLABS_API_KEY")))
+    }
+
+    /// The Keychain fallback, without the Keychain: what each service gives decides, in order.
+    @Test func anUnreadableOrBlankNewItemDoesntHideTheOldOne() throws {
+        struct Denied: Error, Equatable {}
+        let services = [KeyStore.service, KeyStore.legacyService]
+        func read(_ items: [String: Result<String?, Denied>]) throws -> String? {
+            try KeychainSecretStore.firstSecret(in: services) { try items[$0]?.get() ?? nil }
+        }
+        // Access to the item the app saved was denied (or no prompt could show): the CLI's old item still works.
+        #expect(try read([KeyStore.service: .failure(Denied()), KeyStore.legacyService: .success("old-key")]) == "old-key")
+        // A blank item under the new service doesn't hide a real one under the old.
+        #expect(try read([KeyStore.service: .success(" \n"), KeyStore.legacyService: .success("old-key")]) == "old-key")
+        #expect(try read([KeyStore.service: .success("new-key"), KeyStore.legacyService: .success("old-key")]) == "new-key")
+        #expect(try read([:]) == nil)
+        // Nothing readable anywhere: the first error is the answer.
+        #expect(throws: Denied.self) {
+            try read([KeyStore.service: .failure(Denied()), KeyStore.legacyService: .success(nil)])
+        }
+    }
+
+    @Test func sharedLocationsUseTheSuperdiveNames() {
+        #expect(KeyStore.service == "com.haugas.superdive")
+        #expect(KeyStore.legacyService == "com.haugas.skyclone")
+        #expect(KeyStore.defaultDevFile.path.hasSuffix("/.config/superdive/dev.env"))
+        #expect(KeyStore.legacyDevFile.path.hasSuffix("/.config/skyclone/dev.env"))
+        #expect(KeychainSecretStore().service == KeyStore.service)
+    }
+
+    /// Existing setups keep working only while the default store reads the old Keychain service and both dev files.
+    @Test func theDefaultStoreReadsTheOldLocationsToo() throws {
+        let keys = KeyStore()
+        let keychain = try #require(keys.secrets as? KeychainSecretStore)
+        #expect(keychain.service == KeyStore.service)
+        #expect(keychain.readFallbacks == [KeyStore.legacyService])
+        #expect(keys.devFiles == [KeyStore.defaultDevFile, KeyStore.legacyDevFile])
+    }
+
+    /// A throwaway service pair, so the user's own Keychain items are never touched.
+    @Test func keychainReadsTheOldService() throws {
+        let suffix = UUID().uuidString
+        let account = KeyKind.jev.account
+        let old = KeychainSecretStore(service: "com.haugas.skyclone.tests.\(suffix)")
+        let new = KeychainSecretStore(service: "com.haugas.superdive.tests.\(suffix)", readFallbacks: [old.service])
+        defer {
+            try? old.delete(account: account)
+            try? new.delete(account: account)
+        }
+        try old.write("dummy-old", account: account)
+        let keys = KeyStore(secrets: new, environment: [:], devFiles: [])
+        #expect(keys.resolve(.jev) == ResolvedKey(value: "dummy-old", source: .keychain))
+        try keys.save("dummy-new", for: .jev)
+        #expect(keys.key(.jev) == "dummy-new")
+        #expect(try old.read(account: account) == "dummy-old", "saving writes only the new service")
+        try keys.delete(.jev)
+        #expect(keys.key(.jev) == nil)
+        #expect(try old.read(account: account) == nil, "deleting also removes the old-service copy")
     }
 
     @Test func emptyOrUnreadableKeychainFallsThrough() {
@@ -109,7 +175,7 @@ private struct DevFile: ~Copyable {
     }
 
     @Test func missingKeyThrowsWithTheServiceName() {
-        let keys = store(devFile: URL(fileURLWithPath: "/nonexistent/skyclone/dev.env"))
+        let keys = store(devFiles: [URL(fileURLWithPath: "/nonexistent/superdive/dev.env")])
         #expect(keys.resolve(.jev) == nil)
         #expect(throws: SkycloneError.missingKey("ElevenLabs")) { try keys.require(.elevenLabs) }
         #expect(throws: SkycloneError.missingKey("Jev")) { try keys.require(.jev) }

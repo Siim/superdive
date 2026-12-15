@@ -44,6 +44,68 @@ private actor FakeAudioSource: AudioCaptureSource {
     }
 }
 
+/// A microphone whose `start()` waits until the test lets it go, like the first-use permission prompt. Like
+/// `MicrophoneSource`, a start that the test releases opens the device whatever happened meanwhile, unless `honoursStop`.
+private actor GatedAudioSource: AudioCaptureSource {
+    private(set) var waiting = 0
+    private(set) var opens = 0
+    private var chunks: AsyncStream<Data>.Continuation?
+    private var gates: [CheckedContinuation<Void, Never>] = []
+    private var token = 0
+    let honoursStop: Bool
+
+    init(honoursStop: Bool = false) { self.honoursStop = honoursStop }
+
+    var isOpen: Bool { chunks != nil }
+
+    func start() async throws -> AudioCapture {
+        stop()
+        let token = self.token
+        waiting += 1
+        await withCheckedContinuation { gates.append($0) }
+        if honoursStop, token != self.token { throw CancellationError() }
+        opens += 1
+        let (chunkStream, chunks) = AsyncStream.makeStream(of: Data.self)
+        let (levels, levelSink) = AsyncStream.makeStream(of: Float.self)
+        levelSink.finish()
+        self.chunks = chunks
+        return AudioCapture(chunks: chunkStream, levels: levels)
+    }
+
+    func stop() {
+        token += 1
+        chunks?.finish()
+        chunks = nil
+    }
+
+    /// Lets every waiting start go on.
+    func release() {
+        let pending = gates
+        gates = []
+        pending.forEach { $0.resume() }
+    }
+}
+
+/// Holds whoever waits on it until the test opens it.
+private actor Gate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+
+    var isWaiting: Bool { !waiters.isEmpty }
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters = []
+        pending.forEach { $0.resume() }
+    }
+}
+
 /// A Scribe session driven by the test.
 private actor FakeSession: SpeechSession {
     nonisolated let events: AsyncStream<TranscriptEvent>
@@ -242,6 +304,62 @@ private let silent = Data(count: 1280)
         #expect(await mic.starts == 2)
         await ears.stopListening()
         withExtendedLifetime(second) {}
+    }
+
+    @Test func stopWhileTheMicrophoneIsStillOpeningLeavesItClosed() async throws {
+        let mic = GatedAudioSource()
+        let factory = SessionFactory()
+        let ears = Ears(microphone: mic, computer: FakeAudioSource(), makeSession: factory.make)
+        let listening = Task { try await ears.listen() }
+        #expect(await eventually { await mic.waiting == 1 })
+        // Stop while the permission prompt is up, then the user clicks Allow.
+        await ears.stopListening(flush: false)
+        await mic.release()
+        await #expect(throws: CancellationError.self) { _ = try await listening.value }
+        #expect(await mic.opens == 1)
+        #expect(await !mic.isOpen, "the microphone a stopped listen opened is closed again")
+        #expect(await !ears.isListening)
+        #expect(factory.sessions.isEmpty, "no Scribe session for a stopped listen")
+    }
+
+    @Test func aStaleListenLeavesTheNewerListensMicrophoneOpen() async throws {
+        // Like MicrophoneSource: a start that a stop or a newer start overtook doesn't open the device.
+        let mic = GatedAudioSource(honoursStop: true)
+        let factory = SessionFactory()
+        let ears = Ears(microphone: mic, computer: FakeAudioSource(), makeSession: factory.make)
+        let first = Task { try await ears.listen() }
+        #expect(await eventually { await mic.waiting == 1 })
+        // Stop, then Talk again, both while the first start waits.
+        await ears.stopListening(flush: false)
+        let second = Task { try await ears.listen() }
+        #expect(await eventually { await mic.waiting == 2 })
+        await mic.release()
+        await #expect(throws: CancellationError.self) { _ = try await first.value }
+        let events = try await second.value
+        #expect(await mic.opens == 1)
+        #expect(await mic.isOpen, "the newer listen keeps its microphone")
+        #expect(await ears.isListening)
+        await ears.stopListening(flush: false)
+        withExtendedLifetime(events) {}
+        #expect(await !mic.isOpen)
+    }
+
+    @Test func aConnectThatFailsAfterAStopClosesTheMicrophone() async throws {
+        let mic = FakeAudioSource()
+        let gate = Gate()
+        let factory = SessionFactory { session in
+            await gate.wait()
+            await session.setConnectError(ScribeErrorKind.connection.userError())
+        }
+        let ears = makeEars(factory, mic: mic)
+        let listening = Task { try await ears.listen() }
+        #expect(await eventually { await gate.isWaiting })
+        #expect(await mic.isOpen)
+        // Stop while Scribe connects; then the connection fails.
+        await ears.stopListening(flush: false)
+        await gate.open()
+        await #expect(throws: ScribeErrorKind.connection.userError()) { _ = try await listening.value }
+        #expect(await !mic.isOpen)
     }
 
     @Test func micLevelsReachTheMeter() async throws {

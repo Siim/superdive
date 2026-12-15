@@ -21,7 +21,7 @@ public actor FileAudioSource: AudioCaptureSource {
             for piece in chunker.append(silence) + chunker.append(pcm) + chunker.append(silence + silence) {
                 if Task.isCancelled { break }
                 chunkSink.yield(piece)
-                levelSink.yield(AudioLevel.meter(rms: AudioLevel.rms(piece)))
+                levelSink.yield(AudioLevel.rms(piece))
                 try? await Task.sleep(for: .milliseconds(40))
             }
             chunkSink.finish()

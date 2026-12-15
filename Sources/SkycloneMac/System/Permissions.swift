@@ -4,7 +4,7 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
-/// The TCC permissions Skyclone needs.
+/// The TCC permissions Superdive needs.
 public enum Permission: String, Sendable, CaseIterable, Equatable {
     /// ScreenCaptureKit frames.
     case screenRecording
@@ -17,14 +17,24 @@ public enum Permission: String, Sendable, CaseIterable, Equatable {
     /// Speech input.
     case microphone
 
+    /// The name System Settings uses.
+    public var title: String {
+        switch self {
+        case .screenRecording: "Screen Recording"
+        case .accessibility, .postEvents: "Accessibility"
+        case .inputMonitoring: "Input Monitoring"
+        case .microphone: "Microphone"
+        }
+    }
+
     /// One line for the first-run checklist.
     public var reason: String {
         switch self {
-        case .screenRecording: "To see the screen and find what you ask for."
-        case .accessibility: "To find buttons precisely and press them."
-        case .inputMonitoring: "To hand control back the moment you touch the mouse or keyboard."
+        case .screenRecording: "To see the screen while a task runs, so it can find what to click."
+        case .accessibility: "To click and type for you, and read control names to aim precisely."
+        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over."
         case .postEvents: "To move the pointer, click and type for you."
-        case .microphone: "To hear what you say."
+        case .microphone: "To hear you when you press Talk. Only needed for voice."
         }
     }
 

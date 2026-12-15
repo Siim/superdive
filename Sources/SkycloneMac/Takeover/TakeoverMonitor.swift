@@ -5,9 +5,11 @@ import Synchronization
 
 /// Watches the user's mouse and keyboard while Skyclone acts, with a listen-only session event tap on its own thread.
 ///
-/// Events tagged with `SkycloneEventTag`, pointer jitter up to 3 pt and mouse events inside `excludedRects` are
-/// ignored. Any other user input calls `onTakeover`; two Escape presses within 600 ms call `onDoubleEscape` instead
-/// (the first Escape alone calls nothing). Callbacks run on the monitor's thread; hop to your own actor in them.
+/// Events tagged with `SkycloneEventTag`, pointer jitter up to 3 pt and mouse events inside `excludedRects` or where
+/// `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape presses within 600 ms call
+/// `onDoubleEscape` instead (the first Escape alone calls nothing). While `passive`, only the double Escape counts; while
+/// `reviewing`, pointer travel is the user's and a click, scroll or key away from the HUD calls `onLeftReview`.
+/// Callbacks run on the monitor's thread; hop to your own actor in them.
 public final class TakeoverMonitor: Sendable {
     public typealias Callback = @Sendable () -> Void
 
@@ -15,6 +17,10 @@ public final class TakeoverMonitor: Sendable {
         var filter = TakeoverFilter()
         var onTakeover: Callback?
         var onDoubleEscape: Callback?
+        var onLeftReview: Callback?
+        var isExcluded: (@Sendable (CGPoint) -> Bool)?
+        /// Until then, pointer travel is not a takeover (see `allowPointerTravel`).
+        var pointerGraceUntil: ContinuousClock.Instant?
     }
 
     private final class Running: @unchecked Sendable {
@@ -34,6 +40,36 @@ public final class TakeoverMonitor: Sendable {
         set { state.withLock { $0.filter.excludedRects = newValue } }
     }
 
+    /// Asked on the tap thread for each mouse event: true where the input is on Superdive's own window whose frame
+    /// moves (the HUD), so pressing Stop or Resume there is never a takeover. Keep it fast and lock-free or nearly so.
+    public var isExcluded: (@Sendable (CGPoint) -> Bool)? {
+        get { state.withLock { $0.isExcluded } }
+        set { state.withLock { $0.isExcluded = newValue } }
+    }
+
+    /// The user is meant to act (a teach step): only Escape twice counts.
+    public var passive: Bool {
+        get { state.withLock { $0.filter.passive } }
+        set { state.withLock { $0.filter.passive = newValue } }
+    }
+
+    /// An explicit review waits: pointer travel is the user's, but a click, scroll or key away from the HUD calls
+    /// `onLeftReview` (see `TakeoverFilter.reviewing`).
+    public var reviewing: Bool {
+        get { state.withLock { $0.filter.reviewing } }
+        set { state.withLock { $0.filter.reviewing = newValue } }
+    }
+
+    /// For at most `duration` from now, the pointer's one continuous trip back to the user's work after Approve or
+    /// Resume on the HUD is not a takeover. Clicks, scrolls and keys still are, and so is any move once the pointer has
+    /// rested (`TakeoverFilter.tripGap`).
+    public func allowPointerTravel(for duration: Duration) {
+        state.withLock { state in
+            state.pointerGraceUntil = .now + duration
+            state.filter.startTrip()
+        }
+    }
+
     public var onTakeover: Callback? {
         get { state.withLock { $0.onTakeover } }
         set { state.withLock { $0.onTakeover = newValue } }
@@ -42,6 +78,11 @@ public final class TakeoverMonitor: Sendable {
     public var onDoubleEscape: Callback? {
         get { state.withLock { $0.onDoubleEscape } }
         set { state.withLock { $0.onDoubleEscape = newValue } }
+    }
+
+    public var onLeftReview: Callback? {
+        get { state.withLock { $0.onLeftReview } }
+        set { state.withLock { $0.onLeftReview = newValue } }
     }
 
     /// True while the tap exists and is enabled.
@@ -118,15 +159,22 @@ public final class TakeoverMonitor: Sendable {
             break
         }
         guard let kind = Self.kind(of: type, event: event) else { return }
-        let input = TakeoverFilter.Input(
-            kind: kind, location: event.location, time: Double(event.timestamp) / 1e9,
-            isSynthetic: event.getIntegerValueField(.eventSourceUserData) == SkycloneEventTag)
+        let location = event.location
+        let isMouse = kind == .mouseMoved || kind == .mouseDown || kind == .scroll
+        // Asked outside the state lock: the predicate takes its own.
+        let excluded = isMouse ? (state.withLock { $0.isExcluded }?(location) ?? false) : false
+        let now = ContinuousClock.now
         let (decision, callback) = state.withLock { state -> (TakeoverFilter.Decision, Callback?) in
+            let input = TakeoverFilter.Input(
+                kind: kind, location: location, time: Double(event.timestamp) / 1e9,
+                isSynthetic: event.getIntegerValueField(.eventSourceUserData) == SkycloneEventTag, isExcluded: excluded,
+                inPointerGrace: state.pointerGraceUntil.map { now < $0 } ?? false)
             let decision = state.filter.handle(input)
             switch decision {
             case .ignore: return (decision, nil)
             case .takeover: return (decision, state.onTakeover)
             case .doubleEscape: return (decision, state.onDoubleEscape)
+            case .leftReview: return (decision, state.onLeftReview)
             }
         }
         if decision != .ignore { callback?() }

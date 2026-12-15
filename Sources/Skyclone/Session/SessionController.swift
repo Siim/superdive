@@ -1,0 +1,87 @@
+import SkycloneCore
+
+/// The one seam between the app's UI and the engine (Pilot, Ears, Eyes, Hands).
+///
+/// The UI only reads these properties and calls these methods; it never sees the adapters.
+/// Conformers should be `@Observable`, so the HUD follows the mic level, transcript and sensor flags
+/// without polling. `DemoSessionController` scripts a session; the real controller bridges the Pilot.
+@MainActor
+protocol SessionController: AnyObject {
+    /// Pilot events, in order, for every task this session runs. The app is the only consumer.
+    var events: AsyncStream<PilotEvent> { get }
+
+    /// The request being worked on (typed, or the committed transcript). Nil before the first one.
+    var request: String? { get }
+    /// How the pending `.confirm` must be answered. Read when `.confirm` arrives.
+    var confirmMode: ConfirmMode { get }
+
+    /// Microphone level, 0...1, while `micLive`.
+    var micLevel: Double { get }
+    /// The live, uncommitted transcript. Shown only; never acted on.
+    var partialTranscript: String { get }
+    /// Privacy indicators (U8): each is true only while that sensor is actually running.
+    var micLive: Bool { get }
+    var screenObserved: Bool { get }
+    var computerAudioOn: Bool { get }
+
+    /// True from a request until its task is over or stopped, including while the task is still being prepared (before
+    /// the Pilot's first state arrives).
+    var hasTask: Bool { get }
+    /// Requests that started a new task (not corrections), so far. When it moves, the HUD shows Planning at once and
+    /// keeps it until that task's first state arrives, so the HUD doesn't blink out between Listening (or the text
+    /// field) and the task.
+    var tasksStarted: Int { get }
+
+    /// Starts a task from typed text or committed speech. While a task runs (or is paused for a
+    /// correction) it is a correction: the original request stays as context.
+    func submit(_ request: String)
+    /// Opens the mic. Committed speech is submitted by the controller itself.
+    func startListening()
+    /// Closes the mic once the words still in flight are committed, and submits that sentence. Partial text is never
+    /// submitted.
+    func stopListening()
+    /// Freezes the running task while the user corrects it. Never resumes by itself.
+    func pause()
+    /// Stops the task (or listening) now.
+    func stop()
+    /// Looks at the screen again, then continues a paused task.
+    func resume()
+    /// Answers the pending `.confirm`. False cancels the risky step.
+    func answerConfirm(_ approved: Bool)
+
+    /// Where the pending `.confirm` acts (the front app and its window), for the review card. Read when `.confirm`
+    /// arrives.
+    var reviewPlace: ReviewPlace? { get }
+    /// The app the task is working in, when known (for "Waiting for <app> to load…").
+    var frontApp: String? { get }
+    /// A short message the paused HUD shows for a few seconds in place of "You're in control.": why a spoken correction
+    /// went unheard, or why Resume couldn't go on. Nil otherwise.
+    var notice: String? { get }
+    /// Try again after a task ended: runs the last task again as it last ran, corrections included.
+    func retry()
+    /// Returns once no action of the Pilot's is in flight (it is paused first), so the HUD can take the keyboard
+    /// without catching the end of the Pilot's typing. At once when no task runs.
+    func untilActionsFinish() async
+    /// A shortcut was pressed: open the Jev connection now, so the first decision doesn't pay for it.
+    func prewarm()
+}
+
+extension SessionController {
+    /// True while there is anything to show for the privacy indicators.
+    var isSensing: Bool { micLive || screenObserved || computerAudioOn }
+
+    /// A scripted session reports its tasks through events only.
+    var hasTask: Bool { false }
+    var tasksStarted: Int { 0 }
+
+    var reviewPlace: ReviewPlace? { nil }
+    var frontApp: String? { nil }
+    var notice: String? { nil }
+
+    func retry() {
+        if let request { submit(request) }
+    }
+
+    func untilActionsFinish() async {}
+    func prewarm() {}
+}

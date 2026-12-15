@@ -27,6 +27,8 @@ public actor Ears: Overhearing {
     private let levelSink: AsyncStream<Float>.Continuation
 
     private var listenGeneration = 0
+    /// The `listen` that last started the microphone. Only it may stop a microphone it started once it is out of date.
+    private var microphoneStartedBy: Int?
     private var overhearGeneration = 0
     private var listening: Listening?
     private var overhearing: Overhear?
@@ -46,9 +48,11 @@ public actor Ears: Overhearing {
         (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
     }
 
-    /// Real microphone, ScreenCaptureKit system audio and Scribe, with the ElevenLabs key from `keys`.
-    public static func live(keys: KeyStore = KeyStore(), settings: ServiceSettings = ServiceSettings()) -> Ears {
-        Ears(microphone: MicrophoneSource(), computer: SystemAudioSource(),
+    /// Real microphone, ScreenCaptureKit system audio and Scribe, with the ElevenLabs key from `keys`. `microphone`
+    /// replaces the mic, e.g. with `FileAudioSource` for checks without speakers.
+    public static func live(keys: KeyStore = KeyStore(), settings: ServiceSettings = ServiceSettings(),
+                            microphone: any AudioCaptureSource = MicrophoneSource()) -> Ears {
+        Ears(microphone: microphone, computer: SystemAudioSource(),
              listenConfig: ScribeConfig(model: settings.scribeModel),
              overhearConfig: ScribeConfig(model: settings.scribeModel, vadSilenceThresholdSecs: 0.8)) { config in
             ScribeSession(config: config, apiKey: try keys.require(.elevenLabs))
@@ -85,17 +89,24 @@ public actor Ears: Overhearing {
         config.keyterms = keyterms
 
         // The microphone opens first, so words said while the socket connects are buffered, not lost.
+        microphoneStartedBy = id
         let capture = try await microphone.start()
+        // Stopped while the microphone was opening (the first-use permission prompt can take a while): close it again.
+        guard listenGeneration == id else {
+            await releaseMicrophone(startedBy: id)
+            throw CancellationError()
+        }
         let session: any SpeechSession
         do {
             session = try await makeSession(config)
             try await session.connect()
         } catch {
-            if listenGeneration == id { await microphone.stop() }
+            await releaseMicrophone(startedBy: id)
             throw error
         }
         guard listenGeneration == id else {
             await session.close()
+            await releaseMicrophone(startedBy: id)
             throw CancellationError()
         }
 
@@ -122,6 +133,14 @@ public actor Ears: Overhearing {
         }
         listening = Listening(id: id, session: session, output: output, sender: sender, tasks: [meter, pump])
         return stream
+    }
+
+    /// Stops the microphone that `listen` call `id` started, unless a newer `listen` has started it since (that one owns
+    /// it now). Used when `id` fails or turns out to be out of date before its session is set up.
+    private func releaseMicrophone(startedBy id: Int) async {
+        guard microphoneStartedBy == id else { return }
+        microphoneStartedBy = nil
+        await microphone.stop()
     }
 
     /// Closes the microphone. With `flush`, first commits words still in flight and waits briefly for their text.
