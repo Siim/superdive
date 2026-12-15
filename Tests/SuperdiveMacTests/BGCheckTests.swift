@@ -233,6 +233,18 @@ import Testing
         #expect(await check.press(seven, in: scoped) == nil)
     }
 
+    @MainActor @Test func aWindowChangeSkipsOnlyForTheUserNeverForAMissingWindow() async throws {
+        let calculator = FakeCalculator()
+        let scoped = calculator.scoped()
+        let check = BGCheck(options: .init(executable: URL(fileURLWithPath: "/usr/bin/true")))
+        // Nobody's in Calculator, and the window server still has its window, but AX has no window: a failed lookup.
+        calculator.tree.set(calculator.tree.app, AX.windows, [] as NSArray)
+        #expect(try await check.change(windowOf: scoped) { _ in 0 } == nil)
+        // The user is in Calculator: the one reason to skip.
+        calculator.server.frontmost = FakeCalculator.pid
+        await #expect(throws: BGCheck.UserInApp.self) { try await check.change(windowOf: scoped) { _ in 0 } }
+    }
+
     @MainActor @Test func focusOnAnInputCountsOnlyInTheAppsKeyAndMainWindow() async throws {
         let calculator = FakeCalculator()
         let input = calculator.tree.add("AXTextField", parent: calculator.window, frame: CGRect(x: 170, y: 470, width: 100, height: 20),
@@ -261,6 +273,11 @@ import Testing
 
     @MainActor @Test func theFrontAppTapCantVouchForAnAppThatWasntInFrontWhenItStarted() {
         #expect(BGCheck.missingTaps(session: true, front: true, frontExists: true, frontMoved: true) == ["front app"])
+    }
+
+    @MainActor @Test func anAppThatCameInFrontAndLeftDuringTheRowStillHadNoTap() {
+        // Neither snapshot has a front app of the user's, but one became active in between.
+        #expect(BGCheck.missingTaps(session: true, front: true, frontExists: false, frontMoved: true) == ["front app"])
     }
 
     @MainActor @Test func aLookupRowThatFoundNothingStillEncodesAsJSON() async throws {

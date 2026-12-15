@@ -248,9 +248,10 @@ public final class BGCheck {
     }
 
     /// The agent-event taps that can't count a row's events: the session tap when it isn't running, and the front app's
-    /// when there is a front app and the tap isn't running or `frontMoved` (it watches an app no longer in front).
+    /// when there is a front app and the tap isn't running, or when `frontMoved` (another app came in front, even one
+    /// gone again by the end: the tap doesn't watch it).
     static func missingTaps(session: Bool, front: Bool, frontExists: Bool, frontMoved: Bool = false) -> [String] {
-        (session ? [] : ["session"]) + ((front && !frontMoved) || !frontExists ? [] : ["front app"])
+        (session ? [] : ["session"]) + (frontMoved || (frontExists && !front) ? ["front app"] : [])
     }
 
     // MARK: Helpers
@@ -314,9 +315,14 @@ public final class BGCheck {
         return !activatedPIDs.contains(pid)
     }
 
-    /// Runs `body` on `scoped`'s target window while `mayAct` says yes; nil when it says no or the window is gone.
-    func change<T: Sendable>(windowOf scoped: ScopedAccessibility, _ body: @escaping @Sendable (AXUIElement) -> T) async -> T? {
-        guard await mayAct(in: scoped) else { return nil }
+    /// `mayAct` said no: the user is in the app, or took it up during the run.
+    struct UserInApp: Error {}
+
+    /// Runs `body` on `scoped`'s target window while `mayAct` says yes; nil when the window is gone. Throws when it says
+    /// no, so a row can skip for that alone: a window it can't find is a failed lookup, never a reason to skip.
+    func change<T: Sendable>(windowOf scoped: ScopedAccessibility,
+                             _ body: @escaping @Sendable (AXUIElement) -> T) async throws(UserInApp) -> T? {
+        guard await mayAct(in: scoped) else { throw UserInApp() }
         return await scoped.withTargetWindow(body)
     }
 

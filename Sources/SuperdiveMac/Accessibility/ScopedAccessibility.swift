@@ -481,9 +481,12 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// The target's AXWindow: by its window ID (private `_AXUIElementGetWindow`), else by matching the frame the window
     /// server has for that ID. Never by title.
     private func targetWindow() -> AXUIElement? {
+        // The cached window, once it showed another ID: never the target by frame, should its next read fail.
+        var rejected: AXUIElement?
         if let cachedWindow {
             if let id = reader.windowID(of: cachedWindow) {
                 if id == target.windowID { return cachedWindow }
+                rejected = cachedWindow
             } else if AX.string(reader.attribute(cachedWindow, AX.role)) != nil {
                 return cachedWindow
             }
@@ -498,7 +501,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
                 cachedWindow = window
                 return window
             }
-            if id == nil { unread.append(window) }
+            if id == nil, rejected.map({ CFEqual($0, window) }) != true { unread.append(window) }
         }
         guard let record = server.window(target.windowID) else { return nil }
         // Only windows whose ID can't be read: one with another ID is another window, however alike (a tab of the

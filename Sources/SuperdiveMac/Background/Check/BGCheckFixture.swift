@@ -120,9 +120,16 @@ extension BGCheck {
             guard (try? await eyes.start()) != nil, (try? await eyes.observe(after: nil, detail: .glance)) != nil else {
                 return .unknown("capture didn't start")
             }
-            guard let code = await change(windowOf: scoped2, {
-                AXUIElementSetAttributeValue($0, AX.minimized as CFString, kCFBooleanTrue).rawValue
-            }) else {
+            let code: Int32
+            do {
+                guard let changed = try await change(windowOf: scoped2, {
+                    AXUIElementSetAttributeValue($0, AX.minimized as CFString, kCFBooleanTrue).rawValue
+                }) else {
+                    await eyes.stop()
+                    return .unknown("second window not found")
+                }
+                code = changed
+            } catch {
                 await eyes.stop()
                 return .skip("stopped: you're in the fixture")
             }
@@ -249,16 +256,21 @@ extension BGCheck {
             let eyes = WindowEyes(target: main, accessibility: scoped)
             guard (try? await eyes.start()) != nil else { return .unknown("capture didn't start") }
             let moved = CGPoint(x: start.x + 40, y: start.y)
-            guard await change(windowOf: scoped, { window in
-                var point = moved
-                return AXUIElementSetAttributeValue(window, AX.position as CFString, AXValueCreate(.cgPoint, &point)!).rawValue
-            }) != nil else {
+            do {
+                guard try await change(windowOf: scoped, { window in
+                    var point = moved
+                    return AXUIElementSetAttributeValue(window, AX.position as CFString, AXValueCreate(.cgPoint, &point)!).rawValue
+                }) != nil else {
+                    await eyes.stop()
+                    return .unknown("the window isn't in the AX tree")
+                }
+            } catch {
                 await eyes.stop()
                 return .skip("stopped: you're in the fixture")
             }
             try? await Task.sleep(for: .milliseconds(150))
             let frame = (try? await eyes.observe(after: .now, detail: .glance))?.frame.displayFrame
-            _ = await change(windowOf: scoped) { window in
+            _ = try? await change(windowOf: scoped) { window in
                 var point = start
                 return AXUIElementSetAttributeValue(window, AX.position as CFString, AXValueCreate(.cgPoint, &point)!).rawValue
             }
@@ -673,7 +685,7 @@ extension BGCheck {
         await row("q-keys-ax-main", in: rows, target: second) {
             let before = UserImpact.snapshot(targetPID: second.app.pid, targetWindow: second.windowID)
             let mark = log.mark
-            guard let code = await change(windowOf: scoped2, {
+            guard let code = try? await change(windowOf: scoped2, {
                 AXUIElementSetAttributeValue($0, AX.main as CFString, kCFBooleanTrue).rawValue
             }) else { return .unknown("second window not found, or you're in the fixture") }
             try? await Task.sleep(for: .milliseconds(200))
@@ -685,7 +697,7 @@ extension BGCheck {
                 $0.name == "text" && $0["id"] == "field2" && ($0["value"] ?? "").hasSuffix("hey")
             }
             let mainField = log.events(after: mark).contains { $0.name == "text" && $0["id"] == "field" }
-            let restore = await change(windowOf: scoped) {
+            let restore = try? await change(windowOf: scoped) {
                 AXUIElementSetAttributeValue($0, AX.main as CFString, kCFBooleanTrue).rawValue
             }
             try? await Task.sleep(for: .milliseconds(150))
