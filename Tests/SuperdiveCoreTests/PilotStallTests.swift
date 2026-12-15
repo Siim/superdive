@@ -99,14 +99,17 @@ private struct SlowOneShotBrain: Brain {
     }
 
     @Test func aSlowTurnThatKeepsWritingIsNotGivenUp() async {
-        // A step every 50 ms, well inside the 300 ms window, though the whole turn takes over 400 ms.
-        let beats: [Beat] = (0..<8).flatMap { index -> [Beat] in
-            [.pause(.milliseconds(50)), .step(keyStep(index.isMultiple(of: 2) ? "cmd+a" : "cmd+b"))]
+        // A step every 250 ms: a starved runner's lateness on top still fits inside the window, though the whole turn
+        // takes longer than the window.
+        let beat = Duration.milliseconds(250), window = beat + Starved.lag
+        let steps = Int(window / beat) + 1
+        let beats: [Beat] = (0..<steps).flatMap { index -> [Beat] in
+            [.pause(beat), .step(keyStep(index.isMultiple(of: 2) ? "cmd+a" : "cmd+b"))]
         } + [.end(reply: "ok")]
         let brain = StreamingBrain([beats])
-        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = .milliseconds(300) }
+        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = window }
         #expect(await run(rig) == .done(nil))
-        #expect(rig.hands.actions.get().count == 8)
+        #expect(rig.hands.actions.get().count == steps)
         #expect(brain.requests.get().count == 1)
     }
 
@@ -134,10 +137,12 @@ private struct SlowOneShotBrain: Brain {
     // MARK: Turns that think first
 
     @Test func aDeepTurnMayThinkLongerThanTheStallTimeoutBeforeItsFirstStep() async {
-        // "think hard" raises the effort; the Brain thinks before it writes, and can't say it is thinking. 250 ms is
-        // past the 150 ms stall timeout, inside the three windows (450 ms) a thinking turn gets.
-        let brain = StreamingBrain([[.pause(.milliseconds(250)), .step(keyStep("cmd+a")), .end(reply: "ok")]])
-        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = .milliseconds(150) }
+        // "think hard" raises the effort; the Brain thinks before it writes, and can't say it is thinking. It thinks
+        // past the stall timeout, and with a starved runner's lateness on top still fits inside the three timeouts a
+        // thinking turn gets.
+        let stall = Starved.lag
+        let brain = StreamingBrain([[.pause(stall + .milliseconds(250)), .step(keyStep("cmd+a")), .end(reply: "ok")]])
+        let rig = PilotRig(brain: brain) { $0.turnStallTimeout = stall }
         #expect(await run(rig, "think hard: \(request)") == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])
         #expect(brain.requests.get().map(\.effort) == ["xhigh"])

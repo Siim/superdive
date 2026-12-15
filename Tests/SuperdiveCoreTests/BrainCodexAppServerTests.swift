@@ -669,7 +669,8 @@ import Testing
     ] as [(String?, SuperdiveError)])
     func aTimedOutTurnReportsWhyCodexKeptRetrying(retry: String?, expected: SuperdiveError) async throws {
         let process = CodexServerProcess(turns: [retry.map { [$0] } ?? []])
-        let (session, _) = try await Self.open(process, timeout: .milliseconds(200))
+        // Long enough for a starved runner to start the turn and read the retried error before it.
+        let (session, _) = try await Self.open(process, timeout: Starved.lag)
         let (_, error) = await brainCollect(session.turn(BrainRequest(task: "x")))
         #expect(error as? SuperdiveError == expected)
         #expect(await brainEventually { process.methods.contains("thread/unsubscribe") })
@@ -848,10 +849,13 @@ import Testing
         let process = CodexServerProcess(
             turns: [Self.firstStepOnly, CodexWire.turn(Self.escapeLines, turn: "turn-2")],
             interruptLines: { turn, _ in completes ? [CodexWire.completed(turn: turn, status: "interrupted")] : [] })
-        let (session, server) = try await Self.open(process, timeout: .seconds(30), interruptTimeout: .milliseconds(300))
+        // Long enough for a starved runner to get back a completion that comes before it.
+        let deadline = Starved.lag
+        let (session, server) = try await Self.open(process, timeout: .seconds(30), interruptTimeout: deadline)
         let other = try await Self.session(on: server) // another task's thread on the same server
         var consumer = Consumer(session.turn(BrainRequest(task: "x")))
         #expect(await consumer.next() == Self.calculatorEvents[0])
+        let dropped = ContinuousClock.now
         await consumer.cancel()
         #expect(await brainEventually { process.turnMethods.contains("turn/interrupt") })
         let second = await brainCollect(session.turn(BrainRequest(task: "x", replanReason: "r")))
@@ -868,7 +872,7 @@ import Testing
             return
         }
         #expect(second.events == Self.escapeEvents)
-        try await Task.sleep(for: .milliseconds(500)) // past the interrupt's deadline
+        try await Task.sleep(until: dropped + deadline + .milliseconds(250)) // past the interrupt's deadline
         #expect(await session.isOpen)
         #expect(await other.isOpen)
         await session.close()
@@ -1122,9 +1126,10 @@ import Testing
         let stuck = CodexServerProcess(gating: "thread/start") // its pipe is full: the write never ends
         let fresh = CodexServerProcess(turns: [CodexWire.turn(Self.escapeLines)])
         let runner = CodexServerRunner(make: { $0 == 0 ? stuck : fresh })
-        let server = CodexAppServer(executable: Self.codex, runner: runner, handshakeTimeout: .milliseconds(300))
+        // Long enough for a starved runner to get each answer the fresh server gives before it.
+        let server = CodexAppServer(executable: Self.codex, runner: runner, handshakeTimeout: Starved.lag)
         let opening = Task { try await Self.session(on: server) }
-        #expect(await brainEventually { stuck.terminated })
+        #expect(await Starved.eventually { stuck.terminated })
         stuck.openGate() // nothing once it went; otherwise lets the open finish
         let result = await opening.result
         #expect(throws: CodexRPCError.timedOut(method: "thread/start")) { try result.get() }
