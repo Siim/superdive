@@ -97,11 +97,18 @@ struct SettingsView: View {
                 ForEach(CursorSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
+            Toggle("Go on by itself after I let go of the mouse", isOn: $settings.app.autoResume)
+                .help("Off: after you take over, Superdive waits for Resume. On: once you let go of the mouse and keyboard, the HUD counts down and Superdive looks at the screen again and goes on. Touching the mouse or keyboard during the countdown cancels it, and Superdive waits for Resume.")
+            if settings.app.autoResume {
+                Stepper(value: $settings.app.autoResumeSeconds, in: AutoResume.secondsRange) {
+                    LabeledContent("After", value: "\(settings.app.autoResumeSeconds) s without input")
+                }
+            }
         } header: {
             Text("Staying in control")
         } footer: {
             Text(approvalIsCountdown.wrappedValue
-                 ? "Escape, Cancel or touching the mouse stops the countdown. Steps in a re-plan, Terminal, password managers and System Settings always ask."
+                 ? "Escape, Cancel or touching the mouse stops the countdown. Steps in a re-plan, deleting several files, Terminal, password managers and System Settings always ask."
                  : "Superdive shows what it's about to do and waits for you. Return never approves. \(settings.app.cursorSpeed.detail)")
         }
     }
@@ -131,7 +138,7 @@ struct SettingsView: View {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
                                  problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
             }
-            Text("Talk starts or stops listening, and stops a running task. Type opens the text field.")
+            Text("Talk starts listening. Pressed again, it stops: what you were saying is dropped, and a running task stops. Type opens the text field, or closes it; during a task it pauses it for a correction. Escape twice always stops.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -171,6 +178,8 @@ struct SuggestedField: View {
 /// The Pilot's thresholds and limits.
 struct ThresholdsView: View {
     @Bindable var settings: SettingsStore
+    /// The slow-typing list as typed: written back as bundle IDs on every change, never rewritten while typing.
+    @State private var slowTyping = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -191,6 +200,14 @@ struct ThresholdsView: View {
             Stepper(value: $settings.pilot.maxReplans, in: 0...5) {
                 LabeledContent("Re-plans", value: "\(settings.pilot.maxReplans)")
             }
+            LabeledContent("Type slowly in") {
+                TextField("Bundle IDs", text: $slowTyping, prompt: Text("com.example.app, …"))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Apps to type slowly in")
+                    .onAppear { slowTyping = settings.pilot.slowTypingApps.joined(separator: ", ") }
+                    .onChange(of: slowTyping) { _, text in settings.pilot.slowTypingApps = Self.bundleIDs(in: text) }
+            }
+            .help("Apps that drop characters typed at full speed get one character every 20 ms. Elsewhere, missing characters are typed again once at that pace.")
             Button("Reset to defaults") { settings.resetThresholds() }
         }
         .padding(.vertical, 4)
@@ -199,6 +216,11 @@ struct ThresholdsView: View {
     private var timeLimit: Binding<Int> {
         Binding(get: { Int(settings.pilot.timeLimit.components.seconds) },
                 set: { settings.pilot.timeLimit = .seconds($0) })
+    }
+
+    /// The bundle IDs in `text`, separated by commas or spaces.
+    static func bundleIDs(in text: String) -> [String] {
+        text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
     }
 }
 

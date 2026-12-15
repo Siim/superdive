@@ -106,17 +106,20 @@ final class AppModel {
 
     // MARK: Shortcuts and menu actions
 
-    /// Talk: toggles listening, or stops a running task (also one still being prepared, before its first status).
+    /// Talk: starts listening, or stops whatever is under way and discards it (`TalkShortcut`): listening, dictation, and
+    /// a task at any moment, also one still being prepared, before its first status.
     func talk() {
-        if hud.isTaskActive || session.hasTask, !session.micLive {
+        switch TalkShortcut.action(micLive: session.micLive, taskActive: hud.isTaskActive || session.hasTask) {
+        case .stop:
+            if hud.isComposing { hud.cancelComposing() }
             hud.stop()
-        } else {
+        case .listen:
             session.prewarm()
             hud.toggleListening()
         }
     }
 
-    /// Type: opens the HUD text field (a correction while a task runs).
+    /// Type: opens the HUD text field (a correction while a task runs), or closes it. It never stops anything.
     func type() {
         session.prewarm()
         if hud.isComposing {

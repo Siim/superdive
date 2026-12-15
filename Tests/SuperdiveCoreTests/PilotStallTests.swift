@@ -459,6 +459,7 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
         custom.replanEffort = "high"
         custom.deepEffort = "max"
         custom.sensitiveApps = ["com.example.vault"]
+        custom.slowTypingApps = ["com.example.slow"]
         // Every setting differs from its default, so a key the decoder forgets shows up as a mismatch.
         for (changed, original) in zip(Mirror(reflecting: custom).children, Mirror(reflecting: PilotSettings()).children) {
             #expect(String(describing: changed.value) != String(describing: original.value),

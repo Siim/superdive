@@ -6,6 +6,9 @@ public final class Services: Sendable {
     public let eyes: ScreenCaptureEyes
     public let accessibility: AXAccessibility
     public let hands: CGEventHands
+    /// Stops the action in flight when the user takes over (`CGEventHands`). Engage it from the takeover tap; release
+    /// it on Resume and before each task.
+    public let brake: ActionBrake
     public let apps: InstalledApps
     public let jev: JevClient
     public let reflexes: JevReflexes
@@ -16,7 +19,9 @@ public final class Services: Sendable {
         eyes = ScreenCaptureEyes(settings: service)
         accessibility = .shared
         apps = .shared
-        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: cursor)
+        let brake = ActionBrake()
+        self.brake = brake
+        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: cursor, brake: brake)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: URLSessionTransport())
         reflexes = JevReflexes(client: jev)
     }

@@ -52,6 +52,9 @@ public protocol Accessibility: Sendable {
     func focusedWindowFrame() async -> CGRect?
     /// Where the pointer is (global points, y down), nil when unknown.
     func pointerLocation() async -> CGPoint?
+    /// How many items the focused list, outline, table or icon view has selected (Finder's files), nil when unknown or
+    /// when the focus isn't one. A delete there deletes them all.
+    func selectedItemCount() async -> Int?
 }
 
 extension Accessibility {
@@ -60,6 +63,7 @@ extension Accessibility {
     public func focusedWindowTitle() async -> String? { nil }
     public func focusedWindowFrame() async -> CGRect? { nil }
     public func pointerLocation() async -> CGPoint? { nil }
+    public func selectedItemCount() async -> Int? { nil }
 }
 
 /// Jev: fast typed decisions.

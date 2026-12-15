@@ -28,6 +28,17 @@ enum HUDCopy {
     static let yourTurn = "Your turn"
     static let planUpdated = "Plan updated"
 
+    /// The paused strip while auto-resume waits for the user to let go.
+    static func resuming(in seconds: Int) -> String {
+        "Going on in \(max(seconds, 1)) s. Move the mouse to stay in control."
+    }
+
+    /// The paused strip when auto-resume ran out with another app in front: it doesn't bring the task's app forward.
+    static func notResumingElsewhere(app: String?) -> String {
+        guard let app, !app.isEmpty else { return "Not going on by itself here. Press Resume to go on." }
+        return "Not going on by itself while \(app) isn't in front. Click it, or press Resume."
+    }
+
     static func waiting(app: String?) -> String {
         guard let app, !app.isEmpty else { return "Waiting for the screen to load…" }
         return "Waiting for \(app) to load…"
