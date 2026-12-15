@@ -21,10 +21,13 @@ final class FakeEyes: Eyes, @unchecked Sendable {
     /// Answers `changed(_:since:)`; receives the call number (1-based).
     let changedAnswers = Locked<[Bool]>([])
     let app = Locked<AppInfo?>(testApp)
+    /// The detail asked for each frame, by sequence.
+    let details = Locked<[UInt64: FrameDetail]>([:])
 
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
         observeCount.mutate { $0 += 1 }
         let next = sequence.mutate { value -> UInt64 in value += 1; return value }
+        details.mutate { $0[next] = detail }
         let frame = Frame(sequence: next, capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
                           pixelSize: CGSize(width: 1000, height: 1000), displayFrame: testDisplay)
         return Observation(frame: frame, app: app.get())
@@ -37,8 +40,13 @@ final class FakeEyes: Eyes, @unchecked Sendable {
               pixelSize: CGSize(width: 600, height: 600), displayFrame: region)
     }
 
+    /// Runs whenever `changed` answers true.
+    let onChanged = Locked<@Sendable () -> Void>({})
+
     func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool {
-        changedAnswers.mutate { answers in answers.isEmpty ? false : answers.removeFirst() }
+        let answer = changedAnswers.mutate { answers in answers.isEmpty ? false : answers.removeFirst() }
+        if answer { onChanged.get()() }
+        return answer
     }
 }
 
@@ -90,15 +98,22 @@ final class ScriptedReflexes: Reflexes, @unchecked Sendable {
     }
 }
 
+/// A one-shot Brain. The Pilot reaches it through `open()`, which wraps it in a `OneShotSession`.
 final class ScriptedBrain: Brain, @unchecked Sendable {
     let plans: Locked<[Plan]>
     let requests = Locked<[BrainRequest]>([])
+    let opened = Locked(0)
 
     init(_ plans: [Plan]) { self.plans = Locked(plans) }
 
     func plan(_ request: BrainRequest) async throws -> Plan {
         requests.mutate { $0.append(request) }
         return plans.mutate { list in list.isEmpty ? Plan(reply: "Nothing left to do.", steps: []) : list.removeFirst() }
+    }
+
+    func open() async -> any BrainSession {
+        opened.mutate { $0 += 1 }
+        return OneShotSession(brain: self)
     }
 }
 
@@ -115,9 +130,13 @@ final class RecordingHands: Hands, @unchecked Sendable {
 final class FakeGuard: ActionGuard, @unchecked Sendable {
     let answer = Locked(true)
     let modes = Locked<[ConfirmMode]>([])
+    let steps = Locked<[Step]>([])
+    let onConfirm = Locked<@Sendable (Step) -> Void>({ _ in })
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         modes.mutate { $0.append(mode) }
+        steps.mutate { $0.append(step) }
+        onConfirm.get()(step)
         return answer.get()
     }
 }
@@ -138,7 +157,8 @@ struct PilotRig {
     let pilot: Pilot
     let events = Locked<[PilotEvent]>([])
 
-    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], configure: (inout PilotSettings) -> Void = { _ in }) {
+    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
+         configure: (inout PilotSettings) -> Void = { _ in }) {
         self.reflexes = reflexes
         self.brain = ScriptedBrain(plans)
         var settings = PilotSettings()
@@ -147,7 +167,7 @@ struct PilotRig {
         settings.loadingCap = .milliseconds(80)
         settings.waitTimeout = .milliseconds(80)
         configure(&settings)
-        pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain, hands: hands,
+        pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain ?? self.brain, hands: hands,
                                         guardian: guardian, apps: FakeApps()), settings: settings)
         let events = self.events
         let stream = pilot.events
@@ -158,6 +178,11 @@ struct PilotRig {
         let outcome = await pilot.run(request)
         try? await Task.sleep(for: .milliseconds(10))
         return outcome
+    }
+
+    /// Every `.plan` the Pilot emitted, in order.
+    var plans: [Plan] {
+        events.get().compactMap { if case .plan(let plan) = $0 { plan } else { nil } }
     }
 }
 
