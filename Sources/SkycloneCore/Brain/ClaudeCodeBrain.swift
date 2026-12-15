@@ -1,17 +1,20 @@
 import Foundation
 
-/// Plans through Claude Code (`claude -p`), one stream-json user message per plan.
+/// Plans through Claude Code (`claude -p` with stream-json in and out and partial messages), one process per task.
+///
+/// `open()` returns a `ClaudeSession`: the process stays up for the task and each re-plan or continuation is another
+/// message on its stdin. Steps stream as NDJSON lines (see `BrainPrompt.streamingSystem`). `plan(_:)` is one turn
+/// on a fresh session, collected into a `Plan`.
 ///
 /// Warm spare: Claude Code takes a few hundred ms to boot before it reads stdin. The Brain keeps one process
-/// already started with the same flags and waiting on stdin, uses it for the next plan, and immediately starts a
-/// replacement. Each process still answers exactly one message (stdin is closed after it), so no conversation
-/// state carries over between plans. A spare lives at most `spareLifetime`; a dead or expired spare is replaced
-/// by a cold start.
+/// already started with the same flags and waiting on stdin, hands it to the next session, and immediately starts a
+/// replacement. A spare is used while it is younger than `spareLifetime`; a dead or expired spare is replaced by a
+/// cold start. A process lives at most `spareLifetime + sessionLifetime`.
 public actor ClaudeCodeBrain: HarnessBrain {
     public nonisolated let kind = HarnessKind.claudeCode
     public nonisolated let model: String
     public nonisolated let effort: String
-    /// Whether the most recent plan ran on a warm spare.
+    /// Whether the most recent plan or session ran on a warm spare.
     public private(set) var lastPlanUsedWarmSpare = false
 
     private let runner: any ProcessRunner
@@ -20,13 +23,17 @@ public actor ClaudeCodeBrain: HarnessBrain {
     private let timeout: Duration
     private let keepsWarmSpare: Bool
     private let spareLifetime: Duration
+    private let sessionLifetime: Duration
     private let maxSteps: Int
     private var executable: URL?
     private var spare: Spare?
+    /// Bumped by `shutdown()`, so a spare that finishes starting afterwards is discarded.
+    private var generation = 0
 
     struct Spare: Sendable {
         let process: any RunningProcess
         let workspace: HarnessWorkspace
+        let startedAt: ContinuousClock.Instant
     }
 
     static let knownPaths = [
@@ -34,7 +41,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
         "~/.bun/bin/claude", "~/.claude/local/claude",
     ]
     static let requiredFlags = [
-        "--print", "--input-format", "--output-format", "--verbose", "--json-schema", "--system-prompt", "--tools",
+        "--print", "--input-format", "--output-format", "--verbose", "--include-partial-messages", "--system-prompt", "--tools",
         "--no-session-persistence", "--safe-mode", "--model", "--effort", "--strict-mcp-config",
         "--disable-slash-commands",
     ]
@@ -44,7 +51,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
     public init(model: String = "claude-sonnet-5-5", effort: String = "low",
                 runner: any ProcessRunner = FoundationProcessRunner(), executable: URL? = nil,
                 timeout: Duration = .seconds(90), keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60),
-                maxSteps: Int = PlanSchema.maxSteps,
+                sessionLifetime: Duration = .seconds(30 * 60), maxSteps: Int = PlanSchema.maxSteps,
                 home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.model = model
         self.effort = effort
@@ -53,6 +60,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
         self.timeout = timeout
         self.keepsWarmSpare = keepsWarmSpare
         self.spareLifetime = spareLifetime
+        self.sessionLifetime = sessionLifetime
         self.maxSteps = maxSteps
         self.home = home
     }
@@ -62,24 +70,28 @@ public actor ClaudeCodeBrain: HarnessBrain {
         spare?.workspace.remove()
     }
 
-    /// The exact argument list (after the executable).
+    /// The exact argument list (after the executable). No `--json-schema`: it turns the answer into one
+    /// StructuredOutput tool call that arrives all at once, while plain text lines stream.
     public static func arguments(model: String, effort: String) -> [String] {
         [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--json-schema", PlanSchema.json, "--system-prompt", BrainPrompt.system, "--tools", "",
+            "--include-partial-messages", "--system-prompt", BrainPrompt.streamingSystem, "--tools", "",
             "--no-session-persistence", "--safe-mode", "--model", model, "--effort", effort,
             "--strict-mcp-config", "--disable-slash-commands",
         ]
     }
 
-    /// The one stream-json user message: the screenshot after its label when there is one, then the prompt. Ends in LF.
+    /// One stream-json user message: the prompt, then the screenshot when there is one (dynamic content last).
+    /// Ends in LF.
     public static func message(prompt: String, image: Frame?) throws -> Data {
-        var content: [ClaudeStreamContent] = []
+        try message(prompt: prompt, attaching: image.map { ($0.image, $0.format) })
+    }
+
+    static func message(prompt: String, attaching image: (data: Data, format: ImageFormat)?) throws -> Data {
+        var content: [ClaudeStreamContent] = [.text(prompt)]
         if let image {
-            content.append(.text("Screenshot of the current screen:"))
-            content.append(.image(mediaType: image.format.mimeType, base64: image.image.base64EncodedString()))
+            content.append(.image(mediaType: image.format.mimeType, base64: image.data.base64EncodedString()))
         }
-        content.append(.text(prompt))
         let envelope = ClaudeStreamMessage(message: .init(content: content))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -88,27 +100,51 @@ public actor ClaudeCodeBrain: HarnessBrain {
         }
     }
 
+    /// One turn on a fresh session, collected. The session closes when the plan returns.
     public func plan(_ request: BrainRequest) async throws -> Plan {
         do {
-            try Self.checkModel(model)
-            let image = request.observation?.frame
-            let message = try Self.message(prompt: BrainPrompt.user(for: request, screenshotAttached: image != nil), image: image)
-            let current = try await take()
-            defer {
-                current.process.closeStdin()
-                current.process.terminate()
-                current.workspace.remove()
+            let session = try await openSession()
+            do {
+                let plan = try await Self.collect(session.turn(request))
+                await session.close()
+                return plan
+            } catch {
+                await session.close()
+                throw error
             }
-            // A failed write means the process already exited; its stderr explains why.
-            try? await current.process.write(message)
-            current.process.closeStdin()
-            if keepsWarmSpare { await refill() }
-            let line = try await Self.resultLine(from: current.process, timeout: timeout)
-            try Task.checkCancellation()
-            return try Self.parse(resultLine: line, stderr: current.process.stderr(), model: model, maxSteps: maxSteps)
         } catch {
             throw HarnessErrors.map(error, kind: kind)
         }
+    }
+
+    /// A session on the warm spare (or a cold start). When the process can't start, every turn fails with why.
+    public func open() async -> any BrainSession {
+        do { return try await openSession() } catch {
+            let mapped = HarnessErrors.map(error, kind: kind)
+            return FailedBrainSession(error: mapped as? SkycloneError ?? .brain("\(kind.label) couldn't be started."))
+        }
+    }
+
+    public func openSession() async throws -> ClaudeSession {
+        try Self.checkModel(model)
+        let (current, warm) = try await take()
+        let session = ClaudeSession(process: current.process, workspace: current.workspace, model: model, effort: effort,
+                                    usedWarmSpare: warm, timeout: timeout, maxSteps: maxSteps)
+        if keepsWarmSpare { await refill() }
+        return session
+    }
+
+    /// Steps until the end line, as a Plan.
+    static func collect(_ events: AsyncThrowingStream<PlanEvent, any Error>) async throws -> Plan {
+        var steps: [Step] = []
+        for try await event in events {
+            switch event {
+            case .step(let step): steps.append(step)
+            case .end(let reply, let more): return Plan(reply: reply, steps: steps, more: more)
+            }
+        }
+        try Task.checkCancellation()
+        throw ClaudeSession.missingEndLine
     }
 
     public func prewarm() async {
@@ -117,6 +153,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
     }
 
     public func shutdown() async {
+        generation += 1
         spare?.process.terminate()
         spare?.workspace.remove()
         spare = nil
@@ -182,8 +219,8 @@ public actor ClaudeCodeBrain: HarnessBrain {
         do {
             let process = try await runner.start(ProcessRequest(
                 executable: executable, arguments: Self.arguments(model: model, effort: effort), environment: environment,
-                workingDirectory: workspace.cwd, timeout: spareLifetime))
-            return Spare(process: process, workspace: workspace)
+                workingDirectory: workspace.cwd, timeout: spareLifetime + sessionLifetime))
+            return Spare(process: process, workspace: workspace, startedAt: .now)
         } catch {
             workspace.remove()
             if case ProcessFailure.notFound = error { self.executable = nil } // moved or uninstalled: look again next time
@@ -191,24 +228,25 @@ public actor ClaudeCodeBrain: HarnessBrain {
         }
     }
 
-    /// The warm spare when it's still alive, else a cold start.
-    private func take() async throws -> Spare {
+    /// The warm spare when it's alive and younger than `spareLifetime`, else a cold start.
+    private func take() async throws -> (Spare, warm: Bool) {
         if let spare {
             self.spare = nil
-            if spare.process.isRunning {
+            if spare.process.isRunning, ContinuousClock.now - spare.startedAt < spareLifetime {
                 lastPlanUsedWarmSpare = true
-                return spare
+                return (spare, true)
             }
             spare.process.terminate()
             spare.workspace.remove()
         }
         lastPlanUsedWarmSpare = false
-        return try await spawn()
+        return (try await spawn(), false)
     }
 
     private func refill() async {
+        let started = generation
         guard spare == nil, let fresh = try? await spawn() else { return }
-        if spare == nil {
+        if spare == nil, generation == started {
             spare = fresh
         } else {
             fresh.process.terminate()
@@ -218,49 +256,18 @@ public actor ClaudeCodeBrain: HarnessBrain {
 
     // MARK: Output
 
-    /// Reads stdout lines until the `{"type":"result",…}` event. Nil when stdout ends first.
-    static func resultLine(from process: any RunningProcess, timeout: Duration) async throws -> String? {
-        try await withThrowingTaskGroup(of: String?.self) { group in
-            group.addTask {
-                for await line in process.lines where line.contains("\"result\"") {
-                    if HarnessJSON.object(line)?["type"] as? String == "result" { return line }
-                }
-                return nil
-            }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                throw SkycloneError.timeout(HarnessKind.claudeCode.label)
-            }
-            defer { group.cancelAll() }
-            return try await group.next() ?? nil
-        }
-    }
-
-    /// The result event as a validated Plan: `structured_output`, else JSON extracted from `result`.
-    static func parse(resultLine: String?, stderr: Data, model: String, maxSteps: Int) throws -> Plan {
-        let kind = HarnessKind.claudeCode
-        let stderrText = String(decoding: stderr, as: UTF8.self)
-        guard let resultLine, let object = HarnessJSON.object(resultLine) else {
-            throw HarnessErrors.classify(stderrText, kind: kind, model: model, markers: .claude)
-        }
+    /// The error a `{"type":"result",…}` event reports, or nil for a successful turn.
+    static func resultError(_ object: [String: Any], stderr: Data, model: String) -> SkycloneError? {
         let isError = object["is_error"] as? Bool ?? false
         let subtype = object["subtype"] as? String ?? "success"
+        guard isError || subtype != "success" else { return nil }
         let text = object["result"] as? String
-        if isError || subtype != "success" {
-            let errors = (object["errors"] as? [Any])?.compactMap { $0 as? String }.joined(separator: "\n")
-            let message = [text, errors, HarnessErrors.firstLine(stderrText)].compactMap { $0 }.first { !$0.isEmpty }
-                ?? (subtype == "success" ? "" : subtype)
-            throw HarnessErrors.classify(message, status: HarnessJSON.int(object["api_error_status"]), kind: kind,
-                                         model: model, markers: .claude)
-        }
-        if let structured = object["structured_output"] as? [String: Any] {
-            return try PlanDecoding.plan(from: structured, kind: kind, maxSteps: maxSteps)
-        }
-        if let text, let extracted = HarnessJSON.extractObject(text) {
-            return try PlanDecoding.plan(from: extracted, kind: kind, maxSteps: maxSteps)
-        }
-        if object["stop_reason"] as? String == "refusal" { throw SkycloneError.refused("Claude declined this task.") }
-        throw SkycloneError.invalidOutput("Claude Code answered without a plan.")
+        let errors = (object["errors"] as? [Any])?.compactMap { $0 as? String }.joined(separator: "\n")
+        let stderrText = String(decoding: stderr, as: UTF8.self)
+        let message = [text, errors, HarnessErrors.firstLine(stderrText)].compactMap { $0 }.first { !$0.isEmpty }
+            ?? (subtype == "success" ? "" : subtype)
+        return HarnessErrors.classify(message, status: HarnessJSON.int(object["api_error_status"]), kind: .claudeCode,
+                                      model: model, markers: .claude)
     }
 
     static func checkModel(_ model: String) throws {

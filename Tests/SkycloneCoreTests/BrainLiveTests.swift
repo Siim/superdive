@@ -53,6 +53,110 @@ struct BrainLiveTests {
         #expect(cold.steps.contains { $0.kind == .openApp })
     }
 
+    static func ms(_ duration: Duration) -> Int {
+        Int(duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// One turn, timed to its first `.step` and to `.end`.
+    static func timedTurn(_ session: ClaudeSession, _ request: BrainRequest, label: String) async throws -> [PlanEvent] {
+        let started = ContinuousClock.now
+        var firstStep: Duration?
+        var events: [PlanEvent] = []
+        for try await event in session.turn(request) {
+            events.append(event)
+            if case .step = event, firstStep == nil { firstStep = ContinuousClock.now - started }
+            if case .end(let reply, let more) = event {
+                print("[live] \(label): first step \(firstStep.map { "\(ms($0)) ms" } ?? "none"), end \(ms(ContinuousClock.now - started)) ms, "
+                      + "reply=\(reply ?? "nil"), more=\(more)")
+            }
+        }
+        for case .step(let step) in events {
+            print("[live]   \(step.kind.rawValue) — \(step.summary)" + (step.doneWhen.map { " (done when: \($0))" } ?? "")
+                  + (step.risky ? " [risky]" : "") + (step.unless.isEmpty ? "" : " [unless: \(step.unless.map(\.when))]"))
+        }
+        return events
+    }
+
+    /// Streams turn 1 on the warm spare, then a re-plan on the same process.
+    @Test func claudeCodeSession() async throws {
+        let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: Self.runner)
+        guard await Self.ready(brain) else { return }
+        await brain.prewarm()
+        try await Task.sleep(for: .seconds(3)) // let the spare boot
+        let session = try await brain.openSession()
+        print("[live] session on warm spare: \(session.usedWarmSpare)")
+        let first = try await Self.timedTurn(session, BrainRequest(task: Self.task), label: "Claude session turn 1")
+        #expect(first.contains { if case .step(let step) = $0 { step.kind == .openApp } else { false } })
+        #expect(first.last.map { if case .end = $0 { true } else { false } } == true)
+        let second = try await Self.timedTurn(session, BrainRequest(
+            task: Self.task,
+            history: ["Opened Calculator", "Typed 12*7= but the display still shows 0"],
+            replanReason: "the Calculator display still shows 0 after typing"), label: "Claude session turn 2 (re-plan)")
+        #expect(second.last.map { if case .end = $0 { true } else { false } } == true)
+        #expect(await session.turnsSent == 2)
+        await session.close()
+        await brain.shutdown()
+    }
+
+    /// Reads turn 1 through a TurnFeed and cancels it after the first step, as the Pilot does when it re-plans
+    /// mid-stream, then runs turn 2 on the same process: the interrupt keeps the session usable. `atOnce` starts
+    /// turn 2 right after the cancel, as the Pilot does, so the interrupt and turn 2's message go out while turn 1
+    /// still streams and turn 1's tail arrives after turn 2's message. Otherwise turn 2 waits until turn 1's
+    /// interrupted result was read, which times the interrupt.
+    @Test(arguments: [false, true])
+    func claudeCodeSessionSurvivesADroppedTurn(atOnce: Bool) async throws {
+        let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: Self.runner, keepsWarmSpare: false)
+        guard await Self.ready(brain) else { return }
+        let session = try await brain.openSession()
+        let started = ContinuousClock.now
+        let feed = TurnFeed.streaming(session.turn(BrainRequest(
+            task: "open TextEdit, start a new document, type a shopping list of eight items one per line, "
+                + "make the first line bold, and save it to the Desktop as list.rtf")), live: false, maxSteps: 25, emit: { _ in })
+        guard case .step(let step) = try await feed.item(at: 0) else {
+            Issue.record("turn 1 had no first step")
+            await session.close()
+            return
+        }
+        let firstStep = ContinuousClock.now - started
+        feed.cancel()
+        let cancelled = ContinuousClock.now
+        print("[live] dropped turn (\(atOnce ? "re-plan at once" : "re-plan once absorbed")): first step "
+              + "\(Self.ms(firstStep)) ms (\(step.kind.rawValue) — \(step.summary))")
+        if !atOnce {
+            #expect(await brainEventually { await session.interruptsSent == 1 })
+            var absorbed: Duration?
+            for _ in 0..<500 where absorbed == nil {
+                if await session.unansweredTurns == 0 { absorbed = ContinuousClock.now - cancelled } else {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+            }
+            print("[live]   interrupted result absorbed \(absorbed.map { "\(Self.ms($0)) ms" } ?? "not within 5 s") after cancel")
+            // A working interrupt stops the answer at once (about 20 ms); an ignored one leaves the rest of it to come.
+            #expect(absorbed.map { $0 < .seconds(1) } == true)
+            #expect(session.isProcessRunning)
+            #expect(await session.isOpen)
+        }
+
+        let second = ContinuousClock.now
+        let events = try await Self.timedTurn(session, BrainRequest(
+            task: "open Calculator and compute 12 times 7", replanReason: "The user changed the task."),
+            label: "Claude session turn 2 after the drop")
+        let elapsed = ContinuousClock.now - second
+        #expect(events.last.map { if case .end = $0 { true } else { false } } == true)
+        #expect(elapsed < .seconds(10))
+        // Turn 1 was stopped mid-answer and absorbed its own result; none of its steps reached turn 2.
+        #expect(await session.interruptedResults == ["error_during_execution"])
+        let steps = events.compactMap { if case .step(let step) = $0 { step } else { nil } }
+        #expect(steps.contains { $0.app == "Calculator" })
+        #expect(!steps.contains { $0.app == "TextEdit" })
+        #expect(session.isProcessRunning)
+        #expect(await session.isOpen)
+        #expect(await session.turnsSent == 2)
+        #expect(await session.interruptsSent == 1)
+        await session.close()
+        #expect(!session.isProcessRunning)
+    }
+
     /// Tries every suggested model: an account may not offer all of them.
     @Test func codex() async throws {
         guard await Self.ready(CodexBrain(runner: Self.runner)) else { return }
