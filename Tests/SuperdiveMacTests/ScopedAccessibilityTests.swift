@@ -194,6 +194,18 @@ import Testing
         #expect(await scoped.isMinimized() == nil)
     }
 
+    @Test func aWindowThatShowedAnotherIDStaysAnotherWindowWhenItsNextReadFails() async {
+        let calculator = FakeCalculator()
+        // As above, but the tab's ID answers one read and then fails for a moment.
+        let tab = calculator.tree.add("AXWindow", parent: calculator.tree.app, frame: FakeCalculator.frame, title: "Calculator",
+                                      windowID: 213_772)
+        calculator.tree.add("AXButton", parent: tab, frame: CGRect(x: 163, y: 844, width: 57, height: 47), identifier: "Seven",
+                            actions: ["AXPress"])
+        calculator.tree.set(calculator.tree.app, AX.windows, [tab] as NSArray)
+        calculator.tree.windowIDReadsLeft = [tab: 1]
+        #expect(await calculator.scoped().element(identifier: "Seven") == nil)
+    }
+
     @Test func summaryIsTheWindowThenItsMenuCommands() async {
         let calculator = FakeCalculator()
         let elements = await calculator.scoped().summary(limit: 80)

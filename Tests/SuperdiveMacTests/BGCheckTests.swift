@@ -222,6 +222,17 @@ import Testing
         #expect(await check.press(seven, in: scoped) == nil)
     }
 
+    @MainActor @Test func anActivationWaitingOnTheMainQueueStopsTheNextAction() async throws {
+        let calculator = FakeCalculator()
+        let scoped = calculator.scoped()
+        let check = BGCheck(options: .init(executable: URL(fileURLWithPath: "/usr/bin/true")))
+        let seven = try #require(await scoped.element(identifier: "Seven"))
+        // The user took Calculator up and left while bgcheck was busy: NSWorkspace's activation waits on the main queue
+        // and runs at bgcheck's next await, the lookup of the user's apps right before the press.
+        DispatchQueue.main.async { MainActor.assumeIsolated { _ = check.activatedPIDs.insert(FakeCalculator.pid) } }
+        #expect(await check.press(seven, in: scoped) == nil)
+    }
+
     @MainActor @Test func focusOnAnInputCountsOnlyInTheAppsKeyAndMainWindow() async throws {
         let calculator = FakeCalculator()
         let input = calculator.tree.add("AXTextField", parent: calculator.window, frame: CGRect(x: 170, y: 470, width: 100, height: 20),
