@@ -46,6 +46,15 @@ import Testing
         #expect(Grammar.parse(request, apps: apps) == nil)
     }
 
+    /// Drawing is planned by the Brain with the app's own tools: no fast path reads "draw" or "drag", even with the app
+    /// installed.
+    @Test func drawRequestsAreNotFastPathed() {
+        for request in ["draw a dog picture in Sketch", "Draw a rectangle", "drag the slider to the right",
+                        "think hard: draw a simple cartoon dog in Sketch"] {
+            #expect(Grammar.parse(request, apps: apps + ["Sketch"]) == nil, "\(request)")
+        }
+    }
+
     @Test func pressTheNamedControlClicksIt() {
         #expect(Grammar.parse("press the Continue button", apps: apps) == .click(target: "the Continue button", kind: .click))
     }
@@ -69,6 +78,25 @@ import Testing
         #expect(abs(rect.minY - 491) < 0.001)
         #expect(abs(rect.width - 378) < 0.001)
         #expect(abs(rect.height - 98.2) < 0.001)
+    }
+
+    @Test func brainFractionsMapThroughTheDisplayFrame() {
+        #expect(Grounding.point(fraction: [0.5, 0.25], in: frame) == CGPoint(x: 1512 + 756, y: 245.5))
+        // A point becomes a 24 pt square around it; a box maps like a Jev box.
+        #expect(Grounding.rect(fractions: [0.5, 0.25], in: frame) == CGRect(x: 1512 + 744, y: 233.5, width: 24, height: 24))
+        #expect(Grounding.rect(fractions: [0.25, 0.5, 0.5, 0.6], in: frame)
+            == Grounding.rect(of: JevBox(top: 0.5, bottom: 0.6, left: 0.25, right: 0.5), in: frame))
+        // Anything but 2 or 4 values is nil, never an out-of-range crash.
+        #expect(Grounding.point(fraction: [0.5], in: frame) == nil)
+        #expect(Grounding.rect(fractions: [], in: frame) == nil)
+        #expect(Grounding.rect(fractions: [0.1, 0.2, 0.3], in: frame) == nil)
+    }
+
+    @Test func aFractionOfOneStaysOnTheDisplay() {
+        // The display's far edge is the first point of the one beside it; a box still reaches it.
+        let corner = Grounding.point(fraction: [1, 1], in: frame)
+        #expect(corner.map { frame.displayFrame.contains($0) } == true)
+        #expect(Grounding.rect(fractions: [0.5, 0.5, 1, 1], in: frame)?.maxX == frame.displayFrame.maxX)
     }
 
     @Test func clampsOutOfRangeEdges() {

@@ -168,6 +168,7 @@ struct ReviewSummary: Equatable, Sendable {
             case .doubleClick: "Double-click"
             case .rightClick: "Right-click"
             case .scroll: "Scroll"
+            case .drag: "Drag"
             default: "Click"
             }
             return Verb(approve: verb, progressive: "Going ahead", takesRecipient: false, isGeneric: true)

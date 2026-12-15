@@ -49,6 +49,16 @@ import Testing
         #expect(filter.handle(move(820, 400)) == .takeover)
     }
 
+    @Test func syntheticDragsAreIgnoredAndMoveTheAnchor() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: .zero)
+        #expect(filter.handle(.init(kind: .mouseDragged, location: CGPoint(x: 800, y: 400), time: 0, isSynthetic: true))
+                == .ignore)
+        // The user's hand barely moved relative to where our drag left the pointer.
+        #expect(filter.handle(move(801, 401)) == .ignore)
+        #expect(filter.handle(move(820, 400)) == .takeover)
+    }
+
     @Test func excludedRectsAreNotATakeover() {
         let hud = CGRect(x: 1000, y: 20, width: 300, height: 80)
         var filter = TakeoverFilter(excludedRects: [hud])

@@ -101,6 +101,8 @@ public actor ClaudeSession: BrainSession {
         var assembler = PlanLineAssembler()
         var steps = 0
         var sawText = false
+        /// The pixel size of the screenshot its message attached, nil when none: `at` and `path` are in its pixels.
+        let imageSize: CGSize?
         /// The turn's deadline while its consumer reads it.
         var timer: Task<Void, Never>?
         /// Whether its interrupt was written. One per turn, whether it was dropped, superseded or both.
@@ -108,10 +110,12 @@ public actor ClaudeSession: BrainSession {
         /// Once interrupted, the deadline for its result.
         var interruptTimer: Task<Void, Never>?
 
-        init(id: Int, handle: TurnHandle, continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation) {
+        init(id: Int, handle: TurnHandle, continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation,
+             imageSize: CGSize?) {
             self.id = id
             self.handle = handle
             self.continuation = continuation
+            self.imageSize = imageSize
         }
 
         func stopTimers() {
@@ -223,7 +227,7 @@ public actor ClaudeSession: BrainSession {
         if closed { return continuation.finish(throwing: CancellationError()) }
         if let failure { return continuation.finish(throwing: failure) }
         noteEffort(pending.request.effort)
-        let message: Data
+        let message: (data: Data, imageSize: CGSize?)
         do { message = try self.message(for: pending.request) } catch { return continuation.finish(throwing: error) }
         // Older turns still waiting for their result are superseded and interrupted before this message goes out.
         var writes: [Data] = []
@@ -231,7 +235,7 @@ public actor ClaudeSession: BrainSession {
             finish(older, throwing: CancellationError())
             if let interrupt = interruption(for: older) { writes.append(interrupt) }
         }
-        let turn = Turn(id: turnsSent, handle: pending.handle, continuation: continuation)
+        let turn = Turn(id: turnsSent, handle: pending.handle, continuation: continuation, imageSize: message.imageSize)
         turnsSent += 1
         queue.append(turn)
         let id = turn.id
@@ -241,7 +245,7 @@ public actor ClaudeSession: BrainSession {
             await self?.timedOut(id)
         }
         startReading()
-        writes.append(message)
+        writes.append(message.data)
         // A failed write means the process is gone; the reader reports why once stdout ends.
         for data in writes { try? await process.write(data) }
     }
@@ -275,27 +279,29 @@ public actor ClaudeSession: BrainSession {
         Data((#"{"type":"control_request","request_id":"\#(requestID)","request":{"subtype":"interrupt"}}"# + "\n").utf8)
     }
 
-    /// The first message carries the whole request; later ones only what changed since the last message.
-    private func message(for request: BrainRequest) throws -> Data {
+    /// The first message carries the whole request; later ones only what changed since the last message. Also returns
+    /// the pixel size of the screenshot it attaches, nil when none.
+    private func message(for request: BrainRequest) throws -> (data: Data, imageSize: CGSize?) {
         let first = turnsSent == 0
         let history = request.history
         let newHistory = history.count >= sentHistoryCount ? Array(history.dropFirst(sentHistoryCount)) : history
         let heard = request.heard?.trimmingCharacters(in: .whitespacesAndNewlines)
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
         let taskChanged = sentTask != nil && sentTask != request.task
-        var image: (data: Data, format: ImageFormat)?
+        var image: (data: Data, format: ImageFormat, size: CGSize)?
         if let frame = request.observation?.frame {
-            image = first ? (frame.image, frame.format) : BrainImage.fitted(frame, maxSide: replanImageMaxSide)
+            image = first
+                ? (frame.image, frame.format, frame.pixelSize) : BrainImage.fitted(frame, maxSide: replanImageMaxSide)
         }
         let prompt = first
-            ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines)
+            ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
-                                   taskChanged: taskChanged, screenshotAttached: image != nil)
-        let data = try ClaudeCodeBrain.message(prompt: prompt, attaching: image)
+                                   taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size)
+        let data = try ClaudeCodeBrain.message(prompt: prompt, attaching: image.map { ($0.data, $0.format) })
         sentTask = request.task
         sentHistoryCount = history.count
         if heardChanged { sentHeard = heard }
-        return data
+        return (data, image?.size)
     }
 
     private func noteEffort(_ requested: String?) {
@@ -353,7 +359,7 @@ public actor ClaudeSession: BrainSession {
     private func handle(_ line: String, in turn: Turn) {
         guard let continuation = turn.continuation else { return }
         do {
-            switch try PlanLine.parse(line, index: turn.steps, maxSteps: maxSteps) {
+            switch try PlanLine.parse(line, index: turn.steps, maxSteps: maxSteps, imageSize: turn.imageSize) {
             case .skip: break
             case .step(let step):
                 turn.steps += 1
@@ -407,7 +413,10 @@ public actor ClaudeSession: BrainSession {
             let whole = object["structured_output"] as? [String: Any]
                 ?? text.flatMap(HarnessJSON.extractObject).flatMap { $0["steps"] is [Any] ? $0 : nil }
             if let whole {
-                do { deliver(try PlanDecoding.plan(from: whole, kind: .claudeCode, maxSteps: maxSteps), to: turn) } catch {
+                do {
+                    deliver(try PlanDecoding.plan(from: whole, kind: .claudeCode, maxSteps: maxSteps,
+                                                  imageSize: turn.imageSize), to: turn)
+                } catch {
                     finish(turn, throwing: error)
                 }
             } else if let text {

@@ -584,6 +584,19 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(rig.hands.actions.get().isEmpty, "nothing trashed without an OK")
     }
 
+    @Test func draggingSeveralItemsToTheTrashAsksExplicitlyWhenNothingElseCallsItRisky() async {
+        // The plan doesn't mark the drag risky, Jev sees little risk, neither end has a label to read and the app in
+        // front doesn't move items by rule: the planned target and the selection alone make it explicit, as for a click.
+        let drag = Step(kind: .drag, target: "the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty, "nothing dragged to the Trash without an OK")
+    }
+
     @Test func aSecondLookThatFindsSeveralFilesSelectedAsksAgainExplicitly() async {
         let trash = Step(kind: .click, target: "the Move to Trash item", doneWhen: "the files are in the Trash")
         let rig = SafetyRig(plans: [Plan(steps: [trash])]) { $0.approval = .countdown(seconds: 5) }
@@ -624,6 +637,41 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         _ = await rig.run(request)
         #expect(rig.guardian.steps.get().map(\.summary) == ["Click Move to Bin (delete 12 items)"])
         #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aDragsCardSaysItDeletesAndHowManyWhenTheTrashHasNoLabel() async {
+        // The file under the press is labelled; nothing labelled is read under the drop, the Trash the plan names.
+        let drag = Step(kind: .drag, target: "report.pdf to the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([button(1, "report.pdf", CGRect(x: 190, y: 290, width: 20, height: 20))])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.steps.get().map(\.summary) == ["Drag in report.pdf (delete 12 items) (2 points)"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aDragToTheTrashIsJudgedAgainOnTheSelectionLeftWhenItsOKComes() async {
+        // Approved explicitly for 12 files; the user selects 30 while the card waits, without taking over.
+        let drag = Step(kind: .drag, target: "report.pdf to the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([button(1, "report.pdf", CGRect(x: 190, y: 290, width: 20, height: 20))])
+        rig.access.selected.set(12)
+        rig.guardian.onConfirm.set { [selected = rig.access.selected, answer = rig.guardian.answer] _ in
+            answer.set(selected.get() == 12)  // the OK for 12 given, the card for 30 declined
+            selected.set(30)
+        }
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit, .explicit], "asked again, explicitly")
+        #expect(rig.guardian.steps.get().map(\.summary)
+            == ["Drag in report.pdf (delete 12 items) (2 points)", "Drag in report.pdf (delete 30 items) (2 points)"])
+        #expect(rig.hands.actions.get().isEmpty, "the OK for 12 never drags 30")
     }
 
     @Test func aDeleteIsJudgedAgainOnTheSelectionLeftWhenItsOKComes() async {

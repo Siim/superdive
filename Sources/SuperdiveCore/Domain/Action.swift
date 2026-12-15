@@ -16,4 +16,6 @@ public enum Action: Sendable, Equatable {
     case keys(KeyChord)
     case scroll(ScrollDirection, at: CGPoint?)
     case openApp(String)
+    /// The left button goes down at the first point, moves through the rest held, and comes up at the last.
+    case drag([CGPoint])
 }

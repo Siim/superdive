@@ -42,6 +42,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var turnStallTimeout: Duration = .seconds(30)
     /// How long the screen may keep loading before the step re-plans.
     public var loadingCap: Duration = .seconds(8)
+    /// A screen Jev calls loading whose pixels haven't changed for this long since it first said so is ready: a blank or
+    /// half-drawn page that is still (an empty canvas) isn't loading. Spinners and pages still drawing change pixels.
+    public var stillLoadingGrace: Duration = .milliseconds(1500)
     /// Upper bound on waiting for the screen to settle after an action.
     public var settleTimeout: Duration = .milliseconds(600)
     /// How long to keep checking `doneWhen` after an action before a re-fire or re-plan.
@@ -96,6 +99,7 @@ extension PilotSettings {
         try read(.maxTurns, &maxTurns)
         try read(.turnStallTimeout, &turnStallTimeout)
         try read(.loadingCap, &loadingCap)
+        try read(.stillLoadingGrace, &stillLoadingGrace)
         try read(.settleTimeout, &settleTimeout)
         try read(.verifyTimeout, &verifyTimeout)
         try read(.waitTimeout, &waitTimeout)

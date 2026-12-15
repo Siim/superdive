@@ -116,6 +116,8 @@ public actor CodexSession: BrainSession {
         var item: String?
         var steps = 0
         var sawText = false
+        /// The pixel size of the screenshot it attached, nil when none: `at` and `path` are in its pixels.
+        let imageSize: CGSize?
         /// Whether the end line was read.
         var ended = false
         var completed = false
@@ -128,10 +130,12 @@ public actor CodexSession: BrainSession {
         /// Once interrupted, the deadline for its `turn/completed`.
         var interruptTimer: Task<Void, Never>?
 
-        init(number: Int, handle: TurnHandle, continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation) {
+        init(number: Int, handle: TurnHandle, continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation,
+             imageSize: CGSize?) {
             self.number = number
             self.handle = handle
             self.continuation = continuation
+            self.imageSize = imageSize
         }
 
         func stopTimers() {
@@ -148,6 +152,8 @@ public actor CodexSession: BrainSession {
         let task: String
         let historyCount: Int
         let heard: String?
+        /// The pixel size of the screenshot it attaches, nil when none: `at` and `path` are in its pixels.
+        let imageSize: CGSize?
     }
 
     init(server: CodexAppServer, threadID: String, events: AsyncStream<CodexEvent>, instructionSources: [String],
@@ -281,7 +287,8 @@ public actor CodexSession: BrainSession {
         }
         let outgoing = outgoing(for: pending.request)
         turnNumbers += 1
-        let turn = Turn(number: turnNumbers, handle: pending.handle, continuation: continuation)
+        let turn = Turn(number: turnNumbers, handle: pending.handle, continuation: continuation,
+                        imageSize: outgoing.imageSize)
         current = turn
         early = []
         let number = turn.number, timeout = timeout
@@ -390,12 +397,13 @@ public actor CodexSession: BrainSession {
         let taskChanged = sentTask != nil && sentTask != request.task
         let image = request.observation.map { BrainImage.fitted($0.frame, maxSide: imageMaxSide) }
         let prompt = first
-            ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines)
+            ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
-                                   taskChanged: taskChanged, screenshotAttached: image != nil)
+                                   taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size)
         let url = image.map { "data:\($0.format.mimeType);base64,\($0.data.base64EncodedString())" }
         return Outgoing(params: CodexProtocol.turnStart(thread: threadID, text: prompt, imageURL: url, effort: effort),
-                        task: request.task, historyCount: history.count, heard: heardChanged ? heard : nil)
+                        task: request.task, historyCount: history.count, heard: heardChanged ? heard : nil,
+                        imageSize: image?.size)
     }
 
     private func commit(_ outgoing: Outgoing) {
@@ -472,7 +480,7 @@ public actor CodexSession: BrainSession {
     private func handle(_ line: String, in turn: Turn) {
         guard let continuation = turn.continuation else { return }
         do {
-            switch try PlanLine.parse(line, index: turn.steps, maxSteps: maxSteps, kind: .codex) {
+            switch try PlanLine.parse(line, index: turn.steps, maxSteps: maxSteps, kind: .codex, imageSize: turn.imageSize) {
             case .skip: break
             case .step(let step):
                 turn.steps += 1

@@ -335,11 +335,12 @@ import Testing
 
     @Test func theScrollToLookForATargetGoesIntoTheWindowWhereverThePointerIs() async {
         // A lesson's next point isn't on screen. The user did the last step and moved on: the pointer is over the tab
-        // they clicked (or over another app); the Pilot scrolls the window's middle to look.
+        // they clicked (or over another app); the Pilot scrolls the window's middle to look. (The first miss went back
+        // to the Brain, which asked for the same point again: the second miss is the one scrolled for.)
+        let point = Step(kind: .point, target: "the Signatures section", doneWhen: "the Signatures section is open")
         for pointer in [CGPoint(x: 150, y: 120), CGPoint(x: 900, y: 900)] {
             let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
-                               plans: [Plan(steps: [Step(kind: .point, target: "the Signatures section",
-                                                         doneWhen: "the Signatures section is open")])])
+                               plans: [Plan(steps: [point]), Plan(steps: [point])])
             rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 600, height: 400))
             rig.ax.windowOwnerAnswer.set { _ in testApp.bundleID }
             rig.ax.pointer.set(pointer)

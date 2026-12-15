@@ -4,7 +4,7 @@ import Foundation
 /// The Brain's system prompts and the per-request user prompts.
 ///
 /// The system prompt is static so the harness can cache it: keep it above 1024 tokens (below that the prompt
-/// cache never hits) and around 1.4–1.8k. Everything that changes per request goes in the user message, last.
+/// cache never hits) and around 2.2–2.8k. Everything that changes per request goes in the user message, last.
 public enum BrainPrompt {
     /// Caps for the user prompt sections.
     public static let maxElementLines = 120
@@ -49,9 +49,9 @@ public enum BrainPrompt {
     static let jsonFormat = """
     OUTPUT: one JSON object and nothing else: no prose, no Markdown, no code fences.
     {"reply": string or null, "steps": [step, ...], "more": true, false or null}
-    Every step has all nine fields: kind, target, text, keys, app, direction, doneWhen, risky, unless. Use null for \
-    fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have the same \
-    fields except unless.
+    Every step has all eleven fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path. Use \
+    null for fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have \
+    the same fields except unless.
     more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
 
@@ -63,7 +63,7 @@ public enum BrainPrompt {
     Never comment before, between or after the lines; anything the user should read goes in reply.
     - Each step is ONE line holding a compact JSON object. The pilot starts a step as soon as its line is complete.
     - A step line has "kind" plus only the fields that kind uses. Leave out every null field, and leave out "risky" \
-    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless.
+    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path.
     - The last line is always the end line: {"end":true,"reply":"short text" or null,"more":true or false}
     - more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
@@ -90,6 +90,12 @@ public enum BrainPrompt {
     - scroll: direction = up, down, top or bottom. target = the area to scroll in, or null for the front window.
     - wait: doneWhen = the visible condition to wait for, e.g. "the page shows search results".
     - point: target = the thing to show; text = a short label shown next to the pointer. point never clicks.
+    - drag: press at the first point of path, move through the rest with the button held, release at the last. \
+    target = the area the whole path stays inside, e.g. "the white canvas between the Layers list and the Inspector". \
+    path = 2 to 32 [x,y] points in screenshot pixels. A shape is a key step for its tool, then a drag from one corner \
+    of the shape's box to the opposite corner; a line goes from end to end; a pencil stroke goes through 4 to 12 \
+    points. Make every drag at least 10 px long. Example: \
+    {"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}
     - say: text = a short answer shown on screen.
 
     TARGETS. A target is a literal, specific visual description of exactly one thing: its visible label text, \
@@ -97,6 +103,12 @@ public enum BrainPrompt {
     Mail window", "the search field with placeholder Search at the top of the Finder window", "the 7 key on the \
     Calculator keypad". Bad: "the send button" (which one?), "the button to submit" (intent, not looks), "the \
     third row" (Jev can't count). Quote label text exactly as it appears on screen.
+
+    LOCATING. at = where target is in the attached screenshot, in its pixels: [x,y] for a point, or \
+    [left,top,right,bottom] for an area. Keep target too: the pilot checks the spot against it. Add at when a re-plan \
+    reason says "Couldn't find", "Several things match" or "Found …, not …" and you can see the thing, and for a spot \
+    nothing else names (a point on a canvas). If you can't see it, never guess: scroll the area it is in, open the menu \
+    or panel that shows it, or use the app's keyboard shortcut.
 
     DONE CONDITIONS. doneWhen is a literal condition someone can verify by looking at the screen after the step, \
     e.g. "a new empty note is open", "the To field shows anna@example.com", "the Calculator display shows 84". Never \
@@ -125,6 +137,9 @@ public enum BrainPrompt {
     "target":"the Don't Save button in the dialog","risky":true}]}]}
 
     PLANNING
+    - Do the task in the app the user names, with that app's own tools: its menus, toolbar, keyboard shortcuts, \
+    canvas and fields. Never route around them by writing code, a script, SVG or HTML in Terminal or another app and \
+    pasting or importing the result, unless the user asks for that.
     - Prefer open_app over clicking the Dock. Prefer keyboard shortcuts when they are reliable in that app \
     (cmd+n for a new document or message, cmd+l for a browser's address bar, cmd+f to find, cmd+, for settings).
     - Use as few steps as the task needs, at most 25.
@@ -137,9 +152,24 @@ public enum BrainPrompt {
     per action with doneWhen describing the screen after the user does it themselves.
     - If the task is impossible, unsafe or unclear, return no steps and explain briefly in reply.
 
+    DRAWING. To draw a picture in a drawing or design app:
+    - Split it into 5 to 12 simple parts (ovals, rectangles, lines, pencil strokes) and place each by its box in \
+    screenshot pixels on the empty canvas. Big parts first, details last: later shapes cover earlier ones.
+    - Each part is a key step for the tool (one letter in most apps; in Sketch r rectangle, o oval, l line, p \
+    pencil), then a drag. The app goes back to its select tool after each shape, so pick the tool again for every \
+    part. On a canvas, letters switch tools and digits may change opacity: type only into a field that visibly has \
+    focus.
+    - Never zoom, scroll or resize panels while drawing: every path is placed on the screenshot you were given.
+    - Colours and exact sizes come after all parts are drawn: select the shape, click the app's own field (a fill \
+    colour or hex field, X, Y, W, H), type the value and press return.
+    - Put doneWhen only on the last step of each group of parts ("a brown oval body and a round head are on the \
+    canvas"), and set more = true after the outline so you see it before the details. Fix a wrong part with cmd+z \
+    and draw it again.
+
     SAFETY
     - risky = true for any step that sends, submits, deletes, pays, buys, posts, publishes or shares, and for a \
-    return or cmd+return key in a chat, mail or social app (it sends). Otherwise false.
+    return or cmd+return key in a chat, mail or social app (it sends), and for a drag that moves or deletes files, \
+    mail or messages. Otherwise false.
     - Never type passwords, passcodes, card numbers or other secrets, even if you can see or guess them. If the \
     task needs one, plan up to the field (the step that brings it up needs a doneWhen), end with a point step at \
     the field whose text says what to enter, and say in reply that the user must enter it.
@@ -156,8 +186,10 @@ public enum BrainPrompt {
     repeat steps that already worked.
     """
 
-    /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it.
-    public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json) -> String {
+    /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it, and
+    /// `imageSize` the pixel size of the image it sends.
+    public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json,
+                            imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
         sections.append("Task: " + oneLine(request.task, limit: maxTaskCharacters))
         sections += screenSections(request.observation, missing: "No observation of the screen is available.")
@@ -166,7 +198,7 @@ public enum BrainPrompt {
         }
         if let reason = reasonSection(request.replanReason) { sections.append(reason) }
         if let heard = heardSection(request.heard) { sections.append(heard) }
-        sections.append(screenshotNote(screenshotAttached))
+        sections.append(screenshotNote(screenshotAttached, imageSize: imageSize))
         sections.append(closing(format))
         return sections.joined(separator: "\n\n")
     }
@@ -174,7 +206,7 @@ public enum BrainPrompt {
     /// A follow-up message on a session that already has the task and earlier context: only what changed.
     /// `newHistory` holds the lines added since the last message; `heard` is nil unless it changed.
     public static func followUp(for request: BrainRequest, newHistory: [String], heard: String?, taskChanged: Bool,
-                                screenshotAttached: Bool) -> String {
+                                screenshotAttached: Bool, imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
         if taskChanged { sections.append("Task: " + oneLine(request.task, limit: maxTaskCharacters)) }
         sections.append(reasonSection(request.replanReason)
@@ -184,7 +216,7 @@ public enum BrainPrompt {
             sections.append(historySection(newHistory, title: "New history since your last answer (oldest first"))
         }
         if let heard = heardSection(heard) { sections.append(heard) }
-        sections.append(screenshotNote(screenshotAttached))
+        sections.append(screenshotNote(screenshotAttached, imageSize: imageSize))
         sections.append(closing(.lines))
         return sections.joined(separator: "\n\n")
     }
@@ -193,10 +225,17 @@ public enum BrainPrompt {
         format == .json ? "Reply with the plan JSON only." : "Reply with the step lines and the end line only."
     }
 
-    static func screenshotNote(_ attached: Bool) -> String {
-        attached
-            ? "A screenshot of the current screen is attached. Describe targets as they look in it."
-            : "No screenshot is attached. Rely on the Accessibility summary and describe targets by their visible label text."
+    /// `imageSize`: the attached image's pixel size, which `at` and `path` are written in.
+    static func screenshotNote(_ attached: Bool, imageSize: CGSize? = nil) -> String {
+        guard attached else {
+            return "No screenshot is attached. Rely on the Accessibility summary and describe targets by their visible "
+                + "label text. Leave at and path null and plan no drags."
+        }
+        let size = imageSize.map {
+            " It is \(Int($0.width.rounded()))×\(Int($0.height.rounded())) px; at and path use its pixels "
+                + "(x to the right, y down)."
+        } ?? ""
+        return "A screenshot of the current screen is attached." + size + " Describe targets as they look in it."
     }
 
     static func screenSections(_ observation: Observation?, missing: String) -> [String] {
