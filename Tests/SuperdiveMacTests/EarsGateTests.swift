@@ -27,23 +27,56 @@ enum TapAudio {
 
     /// Seeded white noise at `dbfs` RMS.
     static func noise(_ count: Int, dbfs: Double, seed: UInt64 = 0x1234_5678) -> [Float] {
+        guard count > 0 else { return [] }
         var state = seed
         let amplitude = Float(pow(10, dbfs / 20) * 3.0.squareRoot())
-        return (0..<count).map { _ in
-            state ^= state >> 12; state ^= state << 25; state ^= state >> 27
-            return (Float((state &* 2_685_821_657_736_338_717) >> 11) / Float(1 << 53) * 2 - 1) * amplitude
+        let scale = Float(2.0 / Double(1 << 53)) * amplitude
+        return Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+            var i = 0
+            while i < count {
+                state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+                buffer[i] = Float((state &* 2_685_821_657_736_338_717) >> 11) * scale - amplitude
+                i += 1
+            }
+            initializedCount = count
         }
     }
 
+    private static let vowelWave: [Float] = {
+        let harmonics = Array(1...25)
+        return (0..<2400).map { index in
+            let t = Double(index) / rate
+            let wave = harmonics.reduce(0.0) { $0 + sin(2 * .pi * 140 * Double($1) * t) / Double($1) }
+            return Float(wave / 1.6)
+        }
+    }()
+
+    private static let syllableEnvelope: [Float] = {
+        let active = Int(0.18 * rate)
+        return (0..<active).map { index in
+            Float(sin(.pi * Double(index) / Double(active)))
+        }
+    }()
+
     /// A 140 Hz harmonic series in 180 ms syllables with 60 ms gaps.
     static func speech(_ count: Int, dbfs: Double) -> [Float] {
+        guard count > 0 else { return [] }
         let amplitude = Float(pow(10, dbfs / 20))
-        return (0..<count).map { index in
-            let t = Double(index) / rate
-            let syllable = t.truncatingRemainder(dividingBy: 0.24)
-            guard syllable < 0.18 else { return 0 }
-            let wave = (1...25).reduce(0.0) { $0 + sin(2 * .pi * 140 * Double($1) * t) / Double($1) }
-            return amplitude * Float(sin(.pi * syllable / 0.18) * wave / 1.6)
+        let period = Int(0.24 * rate)
+        let active = syllableEnvelope.count
+        let wavePeriod = vowelWave.count
+        return vowelWave.withUnsafeBufferPointer { waveBuf in
+            syllableEnvelope.withUnsafeBufferPointer { envBuf in
+                Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                    var i = 0
+                    while i < count {
+                        let phase = i % period
+                        buffer[i] = phase < active ? amplitude * envBuf[phase] * waveBuf[i % wavePeriod] : 0
+                        i += 1
+                    }
+                    initializedCount = count
+                }
+            }
         }
     }
 }
@@ -349,16 +382,19 @@ func sayFile(_ phrase: String, name: String) async throws -> URL {
     }
 
     /// Reads this Mac's route (CoreAudio properties only; nothing is played).
-    @Test func readsThisMacsRoute() {
-        let route = OutputRouteReader.current()
-        let playing = OutputRouteReader.otherProcessPlaying()
+    @Test func readsThisMacsRoute() async {
+        let (route, playing) = await offPool(on: .global(qos: .utility)) {
+            (OutputRouteReader.current(), OutputRouteReader.otherProcessPlaying())
+        }
         print("── output route: \(route.rawValue), another app playing: \(playing)")
         #expect(route != .unknown || ProcessInfo.processInfo.environment["CI"] != nil)
     }
 
     /// Reads which other apps record from a microphone now (CoreAudio properties only; nothing is recorded).
-    @Test func readsTheAppsHoldingTheMicrophone() {
-        let holders = OutputRouteReader.micHolders()
+    @Test func readsTheAppsHoldingTheMicrophone() async {
+        let holders = await offPool(on: .global(qos: .utility)) {
+            OutputRouteReader.micHolders()
+        }
         print("── apps recording: \(holders.count), a call on: \(AddressPolicy.inCall(micHolders: holders))")
         #expect(holders.allSatisfy { !$0.isEmpty })
         #expect(!holders.contains(Bundle.main.bundleIdentifier ?? "-"), "this process is left out")
@@ -376,12 +412,12 @@ private extension Duration {
         let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
         let drain = Task { var count = 0; for await _ in capture.chunks { count += 1 }; return count }
         let cpuNanos = await offPool {
-            let buffers = (0..<600).map { index in TapAudio.buffer([TapAudio.noise(4800, dbfs: -50, seed: UInt64(index + 1))]) }
+            let buffers = (0..<10).map { index in TapAudio.buffer([TapAudio.noise(4800, dbfs: -50, seed: UInt64(index + 1))]) }
             let start = ContinuousClock.now
             // Thread CPU time, not wall clock: `offPool` runs at background QoS and can be preempted while other tests run.
             let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-            for (index, buffer) in buffers.enumerated() {
-                pipeline.process(buffer, end: start + .milliseconds(100 * (index + 1)))
+            for index in 0..<600 {
+                pipeline.process(buffers[index % buffers.count], end: start + .milliseconds(100 * (index + 1)))
             }
             let cpuElapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- cpuStart
             pipeline.finish()
