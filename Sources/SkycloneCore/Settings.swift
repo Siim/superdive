@@ -35,6 +35,11 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var maxReplans: Int = 2
     /// Brain turns per task, counting the first plan, re-plans and continuations.
     public var maxTurns: Int = 6
+    /// A streaming Brain turn that sends nothing (no step, no trailer) for this long is given up and re-planned.
+    /// Streaming keeps the harness process alive, so its own timeout never fires. A turn at raised effort ("think
+    /// hard", a raised re-plan effort) gets three times this before its first step, since it thinks before writing.
+    /// Zero or less turns the check off; `timeLimit` still applies.
+    public var turnStallTimeout: Duration = .seconds(30)
     /// How long the screen may keep loading before the step re-plans.
     public var loadingCap: Duration = .seconds(8)
     /// Upper bound on waiting for the screen to settle after an action.
@@ -56,6 +61,40 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     ]
 
     public init() {}
+}
+
+extension PilotSettings {
+    /// Reads saved settings. A key the saved copy lacks (it predates that setting) keeps its default.
+    public init(from decoder: any Decoder) throws {
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        func read<Value: Decodable>(_ key: CodingKeys, _ value: inout Value) throws {
+            if let found = try saved.decodeIfPresent(Value.self, forKey: key) { value = found }
+        }
+        try read(.visibleThreshold, &visibleThreshold)
+        try read(.boxConfidence, &boxConfidence)
+        try read(.readyThreshold, &readyThreshold)
+        try read(.doneThreshold, &doneThreshold)
+        try read(.notDoneThreshold, &notDoneThreshold)
+        try read(.riskThreshold, &riskThreshold)
+        try read(.routeThreshold, &routeThreshold)
+        try read(.singleThreshold, &singleThreshold)
+        try read(.refineBelow, &refineBelow)
+        try read(.maxSteps, &maxSteps)
+        try read(.timeLimit, &timeLimit)
+        try read(.maxRetries, &maxRetries)
+        try read(.maxReplans, &maxReplans)
+        try read(.maxTurns, &maxTurns)
+        try read(.turnStallTimeout, &turnStallTimeout)
+        try read(.loadingCap, &loadingCap)
+        try read(.settleTimeout, &settleTimeout)
+        try read(.verifyTimeout, &verifyTimeout)
+        try read(.waitTimeout, &waitTimeout)
+        try read(.approval, &approval)
+        try read(.replanEffort, &replanEffort)
+        try read(.deepEffort, &deepEffort)
+        try read(.sensitiveApps, &sensitiveApps)
+    }
 }
 
 /// Model and service choices.

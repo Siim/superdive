@@ -37,6 +37,8 @@ public actor Pilot {
     public private(set) var settings: PilotSettings
 
     private var current: Task<Outcome, Never>?
+    /// Bumped by every `run`: of several waiting for the running task to end, only the newest starts its own.
+    private var runTicket = 0
     private var paused = false
     private var pauseCount = 0
     private var pausedSince: ContinuousClock.Instant?
@@ -100,17 +102,33 @@ public actor Pilot {
     public func run(_ request: String) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
-        if let previous = current {
+        // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
+        runTicket += 1
+        let ticket = runTicket
+        // Stopped as `stop()` would, pause included: a paused task can't end. Another `run` may start a task while
+        // this one waits, so it waits until none is left.
+        var running = current
+        while let previous = running {
             previous.cancel()
-            releaseWaiters()
+            endPause()
             _ = await previous.value
+            guard ticket == runTicket else {
+                let superseded = Outcome.stopped("Stopped. Nothing sent.")
+                emit(.outcome(superseded))
+                return superseded
+            }
+            running = current == previous ? nil : current
         }
         let task = Task { await self.drive(request) }
         current = task
         let outcome = await task.value
+        // A newer `run` stopped this task and owns the Pilot from here on.
+        guard current == task else {
+            emit(.outcome(outcome))
+            return outcome
+        }
         current = nil
-        paused = false
-        releaseWaiters()
+        endPause()
         emit(.usage(usage))
         emit(.outcome(outcome))
         switch outcome {
@@ -124,8 +142,7 @@ public actor Pilot {
     /// Stops the running task from any state, and drops any speculation. The task's Brain session is closed.
     public func stop() {
         current?.cancel()
-        paused = false
-        releaseWaiters()
+        endPause()
         if let dropped = takeSpeculation() {
             Task { await dropped.session.close() }
         }
@@ -148,6 +165,14 @@ public actor Pilot {
         pausedSince = nil
         releaseWaiters()
         emit(.state(.acting))
+    }
+
+    /// Ends a pause without counting it: its task is over or being stopped. A pause left behind would count against
+    /// every later task's time as a fixed negative amount, which turns the time limit off.
+    private func endPause() {
+        paused = false
+        pausedSince = nil
+        releaseWaiters()
     }
 
     // MARK: - Speculation
@@ -186,7 +211,8 @@ public actor Pilot {
         let (task, deep) = Self.deepRequest(trimmed)
         let request = BrainRequest(task: task, observation: observation, heard: heard,
                                    effort: deep ? settings.deepEffort : nil)
-        let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps, emit: emitter)
+        let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
+                                          patient: request.effort != nil, emit: emitter)
         speculation = Speculation(text: text, pid: front?.pid, startedAt: began, session: opened, feed: buffered)
     }
 
@@ -238,6 +264,8 @@ public actor Pilot {
     private func drive(_ request: String) async -> Outcome {
         startedAt = .now
         excluded = .zero
+        // Only a pause begun for this task (after `run`, before it started) carries in, and only from its start.
+        pausedSince = paused ? startedAt : nil
         lastAction = nil
         firedRisky = false
         usage = Usage()
@@ -361,7 +389,9 @@ public actor Pilot {
         turns += 1
         let request = BrainRequest(task: task, observation: observation, history: lines, replanReason: reason,
                                    heard: heard, effort: effort)
-        let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps, emit: emitter)
+        // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
+        let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
+                                      patient: effort != nil, emit: emitter)
         feed = next
         return next
     }
@@ -381,7 +411,8 @@ public actor Pilot {
         while true {
             try checkTime()
             let replan: (reason: String, look: Bool)
-            switch try await current.item(at: index) {
+            let turn = current
+            switch try await waitOn(turn, { try await turn.item(at: index, until: $0) }) {
             case .end(let turnReply, let more):
                 if let said = turnSaid { reply = said } else if let turnReply { reply = turnReply }
                 guard more else { return .done(reply) }
@@ -476,9 +507,12 @@ public actor Pilot {
             result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         }
 
-        // A target below the fold: scroll down and look again, up to twice.
+        // A target below the fold: scroll down and look again, up to twice. Scrolling a window's content can't reveal
+        // a menu-bar item, nor anything in a status bar (the menu bar's status items, or a window's bottom bar).
         var scrolls = 0
-        while case .blocked(_, missing: true) = result, scrolls < 2 {
+        let place = LabelMatch(step.target ?? "")
+        let scrolling = !place.mentionsMenuBar && !place.mentionsStatusBar
+        while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
             do {
@@ -661,6 +695,8 @@ public actor Pilot {
     private struct Located: Sendable {
         var observation: Observation
         var verdict: Verdict
+        /// Jev's box in global points, grown to cover `element` when that isn't under the box centre: the region
+        /// watched for changes before firing and before a re-fire.
         var box: CGRect
         var point: CGPoint
         var element: UIElement?
@@ -677,6 +713,8 @@ public actor Pilot {
     private func locate(_ step: Step, target: String, askDone: Bool, askRisk: Bool) async throws -> Locating {
         var misses = 0
         var loadingSince: ContinuousClock.Instant?
+        let menuBar = LabelMatch(target).mentionsMenuBar
+        let accessibility = ports.accessibility
         while true {
             try await waitIfPaused()
             try checkTime()
@@ -685,12 +723,20 @@ public actor Pilot {
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
             let observation = try await ports.eyes.observe(after: lastAction, detail: .look)
             let observed = ContinuousClock.now
+            let display = observation.frame.displayFrame
+            // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
+            async let labelled: [UIElement] = menuBar ? accessibility.labelled(target, near: nil) : []
             let ask = ReflexAsk(doneWhen: askDone ? step.doneWhen : nil, target: target, screen: true,
                                 risk: askRisk ? "\(step.summary), the control as it appears in `screen`" : nil, count: true)
             let verdict = try await ports.reflexes.verdict(ask, in: observation)
             let answered = ContinuousClock.now
             usage = usage + verdict.usage
             if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
+            func located(_ box: CGRect, point: CGPoint, element: UIElement?) -> Locating {
+                .found(Located(observation: observation, verdict: verdict, box: box, point: point, element: element,
+                               pauseMark: mark, observeTime: start.duration(to: observed),
+                               reflexTime: observed.duration(to: answered)))
+            }
 
             let visible = verdict.targetVisible ?? 0
             switch blocker(verdict) {
@@ -714,6 +760,20 @@ public actor Pilot {
 
             guard visible >= settings.visibleThreshold, let box = verdict.target,
                   (verdict.targetConfidence ?? 1) >= settings.boxConfidence else {
+                // No usable box: a menu-bar item found by label is used when it alone names everything the
+                // description names and a click at its centre lands on it.
+                if menuBar {
+                    switch Grounding.choose(byLabel: Grounding.actionable(await labelled, display: display), target: target) {
+                    case .one(let item):
+                        guard let control = await landing(on: item, target: target) else { break }
+                        emit(.note("Found \(item.label ?? target) by its label"))
+                        return located(control.frame, point: item.frame.center, element: control)
+                    case .several:
+                        return .result(.replan("Several things match \(target). Describe it more specifically."))
+                    case .none:
+                        break
+                    }
+                }
                 misses += 1
                 if misses >= settings.maxRetries { return .result(.blocked("Couldn't find \(target).", missing: true)) }
                 continue
@@ -722,6 +782,13 @@ public actor Pilot {
             let boxRect = Grounding.rect(of: box, in: observation.frame)
             var point = boxRect.center
             var element: UIElement?
+            /// Found by label (`Accessibility.labelled`) instead of under the box: picked among every control that
+            /// fits, so lookalikes don't apply, and it may lie outside the box.
+            var byLabel = false
+            /// Jev says several things match and isn't sure which one it boxed. The control found by label nearest
+            /// that box would be no better a guess (a neighbouring row's identical button), so none stands in for what
+            /// the box found, and nothing found under it re-plans as before.
+            let ambiguous = verdict.targetCount == .several && (verdict.targetConfidence ?? 0) < 0.8
             if let found = await ports.accessibility.actionableElement(at: point),
                Grounding.accepts(found, for: boxRect, display: observation.frame.displayFrame) {
                 element = found
@@ -730,6 +797,13 @@ public actor Pilot {
                 // The centre fell between controls: hit-test inside the box, preferring a label that fits.
                 element = probed
                 point = probed.frame.center
+            } else if menuBar, !ambiguous,
+                      let found = await nearestByLabel(await labelled, box: boxRect, in: observation.frame, target: target) {
+                // Nothing under the box: the menu-bar item already found by label beats a second, sharper Jev look.
+                emit(.note("Found \(found.item.label ?? target) by its label"))
+                element = found.control
+                point = found.item.frame.center
+                byLabel = true
             } else if Grounding.needsRefine(box, below: settings.refineBelow),
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
@@ -741,18 +815,46 @@ public actor Pilot {
                 }
             }
 
-            // A neighbouring control whose label fits the description beats a hit whose label doesn't.
-            if let hit = element, let hitLabel = hit.label, !hitLabel.isEmpty, !Grounding.label(hitLabel, fits: target) {
+            // A neighbouring control whose label fits the description beats a hit whose label doesn't. Failing a
+            // sibling, so does a control found by label near the box, unless the hit's label names part of the
+            // description: "Show Format Bar" is likely "the Format Bar button", labelled at more length. Menu-bar
+            // targets reuse the lookup made while Jev answered; others make one now.
+            if !byLabel, let hit = element, let hitLabel = hit.label, !hitLabel.isEmpty, !Grounding.label(hitLabel, fits: target) {
                 let nearby = await ports.accessibility.summary(limit: 250)
                 if let corrected = Grounding.labelCorrection(for: hit, target: target, box: boxRect, nearby: nearby) {
                     emit(.note("Snapped to \(corrected.label ?? corrected.role) instead of \(hit.label ?? hit.role)"))
                     element = corrected
                     point = corrected.frame.center
+                } else if !ambiguous, !Grounding.label(hitLabel, overlaps: target),
+                          let found = await nearestByLabel(menuBar ? await labelled
+                                                                   : await accessibility.labelled(target, near: boxRect.center),
+                                                           box: boxRect, in: observation.frame, target: target),
+                          found.control.frame != hit.frame {
+                    emit(.note("Snapped to \(found.item.label ?? found.item.role) instead of \(hitLabel)"))
+                    element = found.control
+                    point = found.item.frame.center
+                    byLabel = true
                 }
+            } else if !byLabel, menuBar, !ambiguous, let hit = element, hit.label?.isEmpty ?? true,
+                      let found = await nearestByLabel(await labelled, box: boxRect, in: observation.frame, target: target),
+                      found.control.frame != hit.frame {
+                // An unlabelled menu-bar neighbour under a box a step off (many status items have no label): the item
+                // the lookup made while Jev answered found by its label is meant.
+                emit(.note("Snapped to \(found.item.label ?? found.item.role) instead of \(hit.role)"))
+                element = found.control
+                point = found.item.frame.center
+                byLabel = true
+            } else if element == nil, !menuBar, !ambiguous,
+                      let found = await nearestByLabel(await accessibility.labelled(target, near: boxRect.center),
+                                                       box: boxRect, in: observation.frame, target: target) {
+                emit(.note("Found \(found.item.label ?? target) by its label"))
+                element = found.control
+                point = found.item.frame.center
+                byLabel = true
             }
 
             // Lookalike controls: Jev picks among the real candidates, and the pick must contain the box centre.
-            if let chosen = element {
+            if let chosen = element, !byLabel {
                 let twins = await ports.accessibility.lookalikes(of: chosen)
                 if !twins.isEmpty {
                     let candidates = [chosen] + twins
@@ -766,14 +868,38 @@ public actor Pilot {
                     element = candidates[pick.index]
                     point = candidates[pick.index].frame.center
                 }
-            } else if verdict.targetCount == .several, (verdict.targetConfidence ?? 0) < 0.8 {
+            } else if element == nil, verdict.targetCount == .several, (verdict.targetConfidence ?? 0) < 0.8 {
                 return .result(.replan("Several things match \(target). Describe it more specifically."))
             }
 
-            return .found(Located(observation: observation, verdict: verdict, box: boxRect, point: point, element: element,
-                                  pauseMark: mark, observeTime: start.duration(to: observed),
-                                  reflexTime: observed.duration(to: answered)))
+            // A control found by label may lie outside the box: the region checked for changes before firing and
+            // before a re-fire covers it too. Other paths watch the box, as before.
+            let watched = byLabel ? element.map { boxRect.union($0.frame) } ?? boxRect : boxRect
+            return located(watched, point: point, element: element)
         }
+    }
+
+    /// Of `candidates` found by label (`Accessibility.labelled`, under 60 ms), the one nearest the box among the best
+    /// fits within its agreement slack (`Grounding.nearest`), when a click at its centre lands on it. `item` is what
+    /// the lookup found; `control` is what the click lands on (`landing`).
+    private func nearestByLabel(_ candidates: [UIElement], box: CGRect, in frame: Frame,
+                                target: String) async -> (item: UIElement, control: UIElement)? {
+        guard let item = Grounding.nearest(Grounding.actionable(candidates, display: frame.displayFrame), to: box,
+                                           frame: frame, target: target),
+              let control = await landing(on: item, target: target) else { return nil }
+        return (item, control)
+    }
+
+    /// The control a click at `item`'s centre lands on, when that is `item`: `item` itself for the same frame, or the
+    /// control around it when `item` is its label (`Grounding.lands`). That control's label is what RiskWords read.
+    /// Nil when something else is there, so the item is never clicked blind.
+    private func landing(on item: UIElement, target: String) async -> UIElement? {
+        guard let hit = await ports.accessibility.actionableElement(at: item.frame.center),
+              Grounding.lands(hit, on: item, target: target) else { return nil }
+        // The click lands on `hit`: keep its label when it has one, so the risk check reads the control actually
+        // pressed. Same-frame hits without a label (an image filling its button) keep the looked-up item.
+        if hit.frame == item.frame, hit.label?.isEmpty ?? true { return item }
+        return hit
     }
 
     private func probe(_ box: CGRect, target: String, display: CGRect) async -> UIElement? {
@@ -870,7 +996,9 @@ public actor Pilot {
         // The Guard sees a step only once its whole turn has arrived: a turn cut off mid-plan re-plans instead.
         if let feed {
             if !feed.hasEnded { emit(.note(Self.waitingForPlanNote)) }
-            if let failure = try await feed.awaitEnd() { throw TurnDied(reason: failure) }
+            if case .failed(let failure) = try await waitOn(feed, { try await feed.awaitEnd(until: $0) }) {
+                throw TurnDied(reason: failure)
+            }
         }
         let mode: ConfirmMode
         if explicitOnly || sensitive {
@@ -932,9 +1060,56 @@ public actor Pilot {
 
     private func checkTime() throws {
         try Task.checkCancellation()
+        if spentTime > settings.timeLimit { throw LimitReached(message: "Took longer than the time limit.") }
+    }
+
+    /// Task time so far. Time paused or waiting on a review doesn't count.
+    private var spentTime: Duration {
         var spent = startedAt.duration(to: .now) - excluded
         if let pausedSince { spent -= pausedSince.duration(to: .now) }
-        if spent > settings.timeLimit { throw LimitReached(message: "Took longer than the time limit.") }
+        return spent
+    }
+
+    /// Waits on `turn` with `read` (given a deadline), but never past the task's time limit, and gives a streaming
+    /// turn up once it has sent nothing for `turnStallTimeout` (zero or less turns that off): a stalled harness would
+    /// otherwise hang the task, since streaming keeps its process (and so its timeout) alive. What already arrived is
+    /// read first, so a step that came in while the Pilot was busy still runs. A one-shot turn sends everything at
+    /// once, so its silence means nothing; the harness's process timeout bounds it. A `patient` turn that hasn't sent
+    /// anything yet may be thinking, so it gets `thinkingStallFactor` times as long.
+    private func waitOn(_ turn: TurnFeed,
+                        _ read: (ContinuousClock.Instant) async throws -> TurnFeed.Item?) async throws -> TurnFeed.Item {
+        let stall = session is OneShotSession ? nil : Self.stallWindow(settings.turnStallTimeout)
+        while true {
+            try checkTime()
+            // Paused and review time don't count, so the limit only ever moves later: waking when it would pass is
+            // never late, except by the 50 ms floor that keeps a pause begun right at the limit from spinning.
+            var deadline = ContinuousClock.now + max(settings.timeLimit - spentTime, .milliseconds(50))
+            if let stall {
+                let silence = turn.silence
+                let window = silence.thinking ? stall * Self.thinkingStallFactor : stall
+                if silence.since + window <= .now {
+                    if let item = try await read(.now) { return item }
+                    turn.abandon("The Brain went quiet for \(Self.spoken(window)).")
+                }
+                deadline = min(deadline, silence.since + window)
+            }
+            if let item = try await read(deadline) { return item }
+        }
+    }
+
+    /// A `patient` turn's silence before its first step may be thinking: it is given up only after this many stall
+    /// timeouts (90 s by default), still well inside the time limit, so a re-plan has time to run.
+    static let thinkingStallFactor = 3
+
+    /// The stall timeout in force, or nil when it is off (zero or less).
+    static func stallWindow(_ timeout: Duration) -> Duration? {
+        timeout > .zero ? timeout : nil
+    }
+
+    /// "30 s", or "250 ms" under a second.
+    static func spoken(_ duration: Duration) -> String {
+        let milliseconds = duration / .milliseconds(1)
+        return milliseconds >= 1000 ? "\(Int((milliseconds / 1000).rounded())) s" : "\(Int(milliseconds.rounded())) ms"
     }
 
     private func waitIfPaused() async throws {

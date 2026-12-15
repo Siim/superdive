@@ -15,8 +15,12 @@ public struct LabelMatch: Sendable, Equatable {
     public let keys: Set<String>
     /// The head's words that name the control, without articles and words like "icon" or "logo".
     public let content: Set<String>
-    /// The description places the control in the menu bar, so the focused window needn't be searched.
+    /// The description places the control in the menu bar, so the focused window needn't be searched. "Status bar"
+    /// doesn't count: it usually means a window's bottom bar (Finder, Safari, Xcode, VS Code).
     public let mentionsMenuBar: Bool
+    /// The description places the control in a status bar: the menu bar's status items, or a window's bottom bar.
+    /// Either way, scrolling the window's content can't reveal it.
+    public let mentionsStatusBar: Bool
 
     public init(_ target: String) {
         self.target = target
@@ -24,8 +28,39 @@ public struct LabelMatch: Sendable, Equatable {
         let words = Self.keys(head)
         keys = Set(words)
         content = keys.subtracting(Self.fillerWords)
-        let all = Self.keys(target).joined(separator: " ")
-        mentionsMenuBar = all.contains("menu bar") || all.contains("menubar") || all.contains("status bar")
+        let all = Self.keys(target)
+        mentionsMenuBar = Self.places(all, in: "menu")
+        mentionsStatusBar = Self.places(all, in: "status")
+    }
+
+    /// Whether the description puts the control in the `kind` bar ("menu" or "status"): "in the menu bar", "on my
+    /// Mac's menubar", "a menu bar icon", "the menu bar Wi‑Fi icon". A control that only has the words in its name
+    /// ("the Show Menu Bar checkbox", "the Status Bar setting") isn't placed in the bar.
+    static func places(_ words: [String], in kind: String) -> Bool {
+        let joined = kind + "bar"
+        let placing: Set<String> = ["in", "on", "from", "at", "inside", "within", "into", "up"]
+        let between: Set<String> = ["the", "my", "your", "this", "mac", "macs", "s", "top", "system", "macos"]
+        let nouns: Set<String> = ["icon", "icons", "item", "items", "extra", "extras", "status", "s"]
+        let articles: Set<String> = ["the", "a", "an", "my", "your"]
+        var index = 0
+        while index < words.count {
+            let length: Int
+            if words[index] == joined { length = 1 }
+            else if words[index] == kind, index + 1 < words.count, words[index + 1] == "bar" { length = 2 }
+            else { index += 1; continue }
+            // "in the menu bar": a placing word before it, with only articles or "Mac's" in between.
+            var before = index - 1
+            while before >= 0, between.contains(words[before]) { before -= 1 }
+            if before >= 0, placing.contains(words[before]) { return true }
+            let after = index + length
+            // "a menu bar icon", "the menu bar's clock".
+            if after < words.count, nouns.contains(words[after]) { return true }
+            // "the menu bar Wi‑Fi icon": the description opens with the bar and names an icon or item later.
+            if words[..<index].allSatisfy(articles.contains),
+               words[after...].contains(where: { ["icon", "item", "extra"].contains($0) }) { return true }
+            index = after
+        }
+        return false
     }
 
     /// How well an element with this label (and AX identifier) fits the target: 0 when it doesn't, otherwise in

@@ -38,6 +38,41 @@ import Testing
         #expect(match.mentionsMenuBar)
         #expect(!LabelMatch("the Send button").mentionsMenuBar)
         #expect(LabelMatch("the wifi icon in the menubar").mentionsMenuBar)
+        // A window's bottom bar, usually (VS Code, Xcode, Finder): its window must be searched.
+        #expect(!LabelMatch("the Run button in the status bar").mentionsMenuBar)
+        // Status bars of either kind can't be scrolled into view.
+        #expect(LabelMatch("the Dropbox icon in the status bar").mentionsStatusBar)
+        #expect(LabelMatch("the Run button in the statusbar").mentionsStatusBar)
+        #expect(!LabelMatch("the Dropbox icon in the menu bar").mentionsStatusBar)
+        #expect(!LabelMatch("the Status button").mentionsStatusBar)
+    }
+
+    struct PlacementCase: Sendable, CustomTestStringConvertible {
+        var text: String
+        var menuBar: Bool
+        var statusBar: Bool
+        var testDescription: String { text }
+    }
+
+    /// Only a description that puts the control in the bar counts; a control named after the bar doesn't, so its
+    /// window is still searched and still scrolled.
+    @Test(arguments: [
+        PlacementCase(text: "the Apple logo in the menu bar", menuBar: true, statusBar: false),
+        PlacementCase(text: "the battery icon on my Mac's menubar", menuBar: true, statusBar: false),
+        PlacementCase(text: "the clock up in the top menu bar", menuBar: true, statusBar: false),
+        PlacementCase(text: "a menu bar icon for Dropbox", menuBar: true, statusBar: false),
+        PlacementCase(text: "the menu bar Wi-Fi icon", menuBar: true, statusBar: false),
+        PlacementCase(text: "the Show Menu Bar checkbox", menuBar: false, statusBar: false),
+        PlacementCase(text: "the menu bar checkbox", menuBar: false, statusBar: false),
+        PlacementCase(text: "the Automatically hide and show the menu bar option", menuBar: false, statusBar: false),
+        PlacementCase(text: "the Show Status Bar menu item", menuBar: false, statusBar: false),
+        PlacementCase(text: "the line number in the status bar", menuBar: false, statusBar: true),
+        PlacementCase(text: "the Run button in the statusbar", menuBar: false, statusBar: true),
+    ])
+    func placement(_ test: PlacementCase) {
+        let match = LabelMatch(test.text)
+        #expect(match.mentionsMenuBar == test.menuBar)
+        #expect(match.mentionsStatusBar == test.statusBar)
     }
 
     // MARK: Names

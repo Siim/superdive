@@ -2,7 +2,8 @@ import Foundation
 import SkycloneCore
 import SkycloneMac
 
-/// `superdive listen`: the mic stays open; each committed sentence runs as a task. Partials are shown, never acted on.
+/// `superdive listen`: the mic stays open; each committed sentence runs as a task. Partials are shown, and one that
+/// stays the same for 250 ms is planned ahead (`Pilot.prepare`), never acted on.
 enum ListenCommand {
     static func run(_ options: Options) async throws -> Int32 {
         var service = ServiceSettings()
@@ -52,13 +53,25 @@ enum ListenCommand {
         let loop = Task {
             var running: Task<Void, Never>?
             var spokenAt = ContinuousClock.now
+            // Planning starts on a partial that has stayed the same for 250 ms. Each new text restarts the wait.
+            var pending: (text: String, debounce: Task<Void, Never>)?
             for await event in transcript {
                 switch event {
                 case .partial(let text):
                     spokenAt = .now
                     print("\r  … \(text)", terminator: "")
                     fflush(stdout)
+                    guard text != pending?.text else { continue }
+                    pending?.debounce.cancel()
+                    pending = (text, Task {
+                        // A newer partial, a commit or quitting cancels the wait.
+                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                        guard await !pilot.isRunning, !Task.isCancelled else { return }
+                        await pilot.prepare(text)
+                    })
                 case .committed(let text):
+                    pending?.debounce.cancel()
+                    pending = nil
                     let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !heard.isEmpty else { continue }
                     let lag = ms(spokenAt.duration(to: .now))
@@ -79,9 +92,17 @@ enum ListenCommand {
                     break
                 }
             }
+            // Cancelling stops a debounce that is still waiting; one already past its wait may be inside `prepare`, so
+            // the loop lets it finish.
+            if let debounce = pending?.debounce {
+                debounce.cancel()
+                await debounce.value
+            }
         }
         for await _ in quit.stream { break }
         loop.cancel()
+        // Once the loop has ended, no `prepare` is running or can start, so `stop` drops any speculation it stored.
+        await loop.value
         await pilot.stop()
         await ears.stopListening(flush: false)
         monitor.stop()

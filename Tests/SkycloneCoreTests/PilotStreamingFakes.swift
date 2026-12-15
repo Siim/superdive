@@ -42,6 +42,8 @@ enum Beat: Sendable {
     case end(reply: String? = nil, more: Bool = false)
     /// Holds the stream until the test opens the gate.
     case hold(Gate)
+    /// Sleeps: a Brain that is slow but still writing.
+    case pause(Duration)
     /// Opens a gate the test waits on ("the turn got here").
     case mark(Gate)
     /// The stream throws (a bad line or a dead process).
@@ -85,7 +87,8 @@ final class GatedSession: BrainSession, @unchecked Sendable {
     private unowned let brain: StreamingBrain
     let requests = Locked<[BrainRequest]>([])
     let closedFlag = Locked(false)
-    /// Turns whose consumer stopped listening before the turn finished.
+    /// Turns whose consumer stopped listening before the turn sent `.end` (or finished without one). A consumer that
+    /// drops the stream right after `.end` cancels nothing, whether or not the script has reached `finish()` yet.
     let cancelledTurns = Locked(0)
     /// True once a turn has yielded its `.end`.
     let endsYielded = Locked(0)
@@ -105,6 +108,8 @@ final class GatedSession: BrainSession, @unchecked Sendable {
         let finished = turnFinished
         let ends = endsYielded
         let cancelled = cancelledTurns
+        // Set before `.end` is yielded: the consumer may drop the stream as soon as it reads it.
+        let ended = Locked(false)
         return AsyncThrowingStream { continuation in
             let task = Task {
                 for beat in beats {
@@ -113,8 +118,10 @@ final class GatedSession: BrainSession, @unchecked Sendable {
                     case .step(let step): continuation.yield(.step(step))
                     case .end(let reply, let more):
                         ends.mutate { $0 += 1 }
+                        ended.set(true)
                         continuation.yield(.end(reply: reply, more: more))
                     case .hold(let gate): await gate.wait()
+                    case .pause(let duration): try? await Task.sleep(for: duration)
                     case .mark(let gate): gate.open()
                     case .fail(let message):
                         continuation.finish(throwing: BrainBroke(description: message))
@@ -126,7 +133,7 @@ final class GatedSession: BrainSession, @unchecked Sendable {
                 finished.open()
             }
             continuation.onTermination = { reason in
-                if case .cancelled = reason { cancelled.mutate { $0 += 1 } }
+                if case .cancelled = reason, !ended.get() { cancelled.mutate { $0 += 1 } }
                 task.cancel()
                 finished.open()
             }

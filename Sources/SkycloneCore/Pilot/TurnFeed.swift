@@ -11,6 +11,8 @@ import Synchronization
 /// - Anything after `.end` is ignored, so a turn that finished cleanly can't be killed afterwards.
 /// - While not `live` (speculation) it emits nothing; once live it emits the plan so far each time a step arrives.
 /// - After `cancel()` it emits nothing and stops consuming the stream (which cancels the Brain's turn).
+/// - The reader may give up on a turn that went quiet (`abandon`): it then fails like any other dead turn. A turn that
+///   already ended cleanly can't be given up.
 final class TurnFeed: Sendable {
     enum Item: Sendable, Equatable {
         case step(Step)
@@ -29,6 +31,10 @@ final class TurnFeed: Sendable {
         var failure: String?
         var live: Bool
         var cancelled = false
+        /// When the turn last sent something (a step or its trailer), or started.
+        var lastEvent = ContinuousClock.now
+        /// The turn has sent something.
+        var heard = false
         /// Bumped on every change; a waiter only sleeps if nothing changed since it last looked.
         var version = 0
         var waiters: [Int: CheckedContinuation<Void, Never>] = [:]
@@ -51,17 +57,21 @@ final class TurnFeed: Sendable {
     private let consumer = Mutex<Task<Void, Never>?>(nil)
     private let emit: @Sendable (PilotEvent) -> Void
     private let maxSteps: Int
+    /// The turn asked the Brain to think harder than its default ("think hard", a raised re-plan effort). Its silence
+    /// before the first step may be thinking: a streamed turn can't say it is still thinking.
+    let patient: Bool
 
-    private init(live: Bool, maxSteps: Int, emit: @escaping @Sendable (PilotEvent) -> Void) {
+    private init(live: Bool, maxSteps: Int, patient: Bool, emit: @escaping @Sendable (PilotEvent) -> Void) {
         state = Mutex(State(live: live))
         self.maxSteps = maxSteps
+        self.patient = patient
         self.emit = emit
     }
 
     /// Starts consuming `stream` in the background.
     static func streaming(_ stream: AsyncThrowingStream<PlanEvent, any Error>, live: Bool, maxSteps: Int,
-                          emit: @escaping @Sendable (PilotEvent) -> Void) -> TurnFeed {
-        let feed = TurnFeed(live: live, maxSteps: maxSteps, emit: emit)
+                          patient: Bool = false, emit: @escaping @Sendable (PilotEvent) -> Void) -> TurnFeed {
+        let feed = TurnFeed(live: live, maxSteps: maxSteps, patient: patient, emit: emit)
         let task = Task { [feed] in
             do {
                 for try await event in stream {
@@ -79,7 +89,7 @@ final class TurnFeed: Sendable {
 
     /// A plan that is already complete (the Grammar or Router fast path).
     static func finished(_ plan: Plan, emit: @escaping @Sendable (PilotEvent) -> Void) -> TurnFeed {
-        let feed = TurnFeed(live: true, maxSteps: .max, emit: emit)
+        let feed = TurnFeed(live: true, maxSteps: .max, patient: false, emit: emit)
         feed.state.withLock { state in
             state.steps = plan.steps
             state.trailer = Trailer(reply: plan.reply, more: plan.more)
@@ -91,41 +101,49 @@ final class TurnFeed: Sendable {
 
     // MARK: - Reading
 
-    /// The item at `index`: the step, the trailer once every step was read, or the failure. Waits until known.
-    func item(at index: Int) async throws -> Item {
-        while true {
-            try Task.checkCancellation()
-            let (found, version) = state.withLock { state -> (Item?, Int) in
-                if let failure = state.failure { return (.failed(failure), state.version) }
-                if state.cancelled { return (.failed("The plan was cancelled."), state.version) }
-                if index < state.steps.count { return (.step(state.steps[index]), state.version) }
-                if let trailer = state.trailer { return (.end(reply: trailer.reply, more: trailer.more), state.version) }
-                return (nil, state.version)
-            }
-            if let found { return found }
-            await waitForChange(since: version)
+    /// The item at `index`: the step, the trailer once every step was read, or the failure. Waits until known, or
+    /// until `deadline` passes (nil).
+    func item(at index: Int, until deadline: ContinuousClock.Instant? = nil) async throws -> Item? {
+        try await read(until: deadline) { state in
+            if index < state.steps.count, state.failure == nil, !state.cancelled { return .step(state.steps[index]) }
+            return Self.ending(of: state)
         }
     }
 
-    /// Waits for the trailer. Returns nil once the turn ended cleanly, or why it didn't.
-    func awaitEnd() async throws -> String? {
-        while true {
-            try Task.checkCancellation()
-            let (result, version) = state.withLock { state -> (String??, Int) in
-                if let failure = state.failure { return (.some(failure), state.version) }
-                if state.cancelled { return (.some("The plan was cancelled."), state.version) }
-                if state.trailer != nil { return (.some(nil), state.version) }
-                return (nil, state.version)
-            }
-            if let result { return result }
-            await waitForChange(since: version)
-        }
+    /// How the turn ended: `.end` once its trailer arrived, or `.failed`. Waits until known, or until `deadline`
+    /// passes (nil).
+    func awaitEnd(until deadline: ContinuousClock.Instant? = nil) async throws -> Item? {
+        try await read(until: deadline, Self.ending(of:))
     }
 
     /// Why the turn died, or nil while it is alive or after it ended cleanly.
     var failure: String? { state.withLock { $0.failure } }
 
     var hasEnded: Bool { state.withLock { $0.trailer != nil } }
+
+    /// Since when the turn has been silent: its last event (a step or its trailer), or its start. `thinking` while a
+    /// `patient` turn hasn't sent anything yet, so its silence may be thinking.
+    var silence: (since: ContinuousClock.Instant, thinking: Bool) {
+        state.withLock { state in (state.lastEvent, patient && !state.heard) }
+    }
+
+    private static func ending(of state: State) -> Item? {
+        if let failure = state.failure { return .failed(failure) }
+        if state.cancelled { return .failed("The plan was cancelled.") }
+        if let trailer = state.trailer { return .end(reply: trailer.reply, more: trailer.more) }
+        return nil
+    }
+
+    /// Waits until `look` finds an answer in the state, or until `deadline` passes (nil).
+    private func read(until deadline: ContinuousClock.Instant?, _ look: (State) -> Item?) async throws -> Item? {
+        while true {
+            try Task.checkCancellation()
+            let (found, version) = state.withLock { state in (look(state), state.version) }
+            if let found { return found }
+            if let deadline, deadline <= .now { return nil }
+            await waitForChange(since: version, until: deadline)
+        }
+    }
 
     // MARK: - Control
 
@@ -149,12 +167,26 @@ final class TurnFeed: Sendable {
         consumer.withLock { $0?.cancel() }
     }
 
+    /// The reader gives up on the turn: unless it already finished, it fails with `reason` and the stream is no longer
+    /// read (which cancels the Brain's turn).
+    func abandon(_ reason: String) {
+        let (abandoned, waiters) = state.withLock { state -> (Bool, [CheckedContinuation<Void, Never>]) in
+            guard !state.finished else { return (false, []) }
+            state.failure = reason
+            return (true, state.changed())
+        }
+        for waiter in waiters { waiter.resume() }
+        if abandoned { consumer.withLock { $0?.cancel() } }
+    }
+
     // MARK: - Consumer side
 
     /// Returns false when the consumer should stop reading.
     private func receive(_ event: PlanEvent) -> Bool {
         let (keepGoing, waiters) = state.withLock { state -> (Bool, [CheckedContinuation<Void, Never>]) in
             guard !state.finished else { return (false, []) }
+            state.lastEvent = .now
+            state.heard = true
             switch event {
             case .step(let step):
                 guard state.steps.count < maxSteps else {
@@ -195,6 +227,18 @@ final class TurnFeed: Sendable {
             return state.changed()
         }
         for waiter in waiters { waiter.resume() }
+    }
+
+    /// Returns once the state changes after `version`, or at `deadline`. Whichever comes second is cancelled, so
+    /// neither a waiter nor a sleep outlives the call.
+    private func waitForChange(since version: Int, until deadline: ContinuousClock.Instant?) async {
+        guard let deadline else { return await waitForChange(since: version) }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.waitForChange(since: version) }
+            group.addTask { try? await Task.sleep(until: deadline, clock: .continuous) }
+            await group.next()
+            group.cancelAll()
+        }
     }
 
     private func waitForChange(since version: Int) async {

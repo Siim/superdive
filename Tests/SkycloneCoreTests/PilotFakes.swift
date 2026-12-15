@@ -42,8 +42,11 @@ final class FakeEyes: Eyes, @unchecked Sendable {
 
     /// Runs whenever `changed` answers true.
     let onChanged = Locked<@Sendable () -> Void>({})
+    /// The region of every `changed` call, in order.
+    let changedRegions = Locked<[CGRect?]>([])
 
     func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool {
+        changedRegions.mutate { $0.append(region) }
         let answer = changedAnswers.mutate { answers in answers.isEmpty ? false : answers.removeFirst() }
         if answer { onChanged.get()() }
         return answer
@@ -57,10 +60,33 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
     let value = Locked<String?>(nil)
     let secureInput = Locked(false)
     let front = Locked<AppInfo?>(testApp)
+    /// Controls on screen that only hit-testing finds, outside the focused window's `summary` (menu-bar items).
+    let onScreen = Locked<[UIElement]>([])
+    /// Answers `labelled(_:near:)` from the target and `near`. Every call is recorded in `labelledCalls`.
+    let labelledAnswer = Locked<@Sendable (String, CGPoint?) async -> [UIElement]>({ _, _ in [] })
+    let labelledCalls = Locked<[LabelledCall]>([])
+
+    struct LabelledCall: Equatable {
+        var target: String
+        var near: CGPoint?
+    }
+
+    func labelled(_ target: String, near: CGPoint?) async -> [UIElement] {
+        labelledCalls.mutate { $0.append(LabelledCall(target: target, near: near)) }
+        return await labelledAnswer.get()(target, near)
+    }
 
     func frontmostApp() async -> AppInfo? { front.get() }
+    /// The smallest control containing `point`, of `elements` and `onScreen`.
     func actionableElement(at point: CGPoint) async -> UIElement? {
-        elements.get().filter { $0.frame.contains(point) }.min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+        (elements.get() + onScreen.get()).filter { $0.frame.contains(point) }
+            .min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+    }
+
+    /// The label lookup answers `items`, each on screen where it says: a hit-test at its centre finds it.
+    func find(_ items: [UIElement]) {
+        labelledAnswer.set { _, _ in items }
+        onScreen.set(items)
     }
     func lookalikes(of element: UIElement) async -> [UIElement] { twins.get().filter { $0.id != element.id } }
     func focusedElement() async -> UIElement? { focused.get() }

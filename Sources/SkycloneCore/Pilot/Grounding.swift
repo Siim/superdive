@@ -39,8 +39,113 @@ public enum Grounding {
     /// Whether a refined centre agrees with the first box. Small first boxes are often one or two 0.01 steps off,
     /// so the slack is one box size (at least 1.5 % of the display) on every side.
     public static func agrees(refined: CGPoint, with box: CGRect, frame: Frame) -> Bool {
-        let slack = max(box.width, box.height, max(frame.displayFrame.width, frame.displayFrame.height) * 0.015)
+        let slack = slack(around: box, display: frame.displayFrame, floor: 0.015)
         return box.insetBy(dx: -slack, dy: -slack).contains(refined)
+    }
+
+    /// One box size on every side, but at least `floor` of the display's long side.
+    static func slack(around box: CGRect, display: CGRect, floor: Double) -> CGFloat {
+        max(box.width, box.height, max(display.width, display.height) * floor)
+    }
+
+    // MARK: Controls found by label
+
+    /// Controls found by label (`Accessibility.labelled`) that may be acted on: with a size, on the observed display
+    /// and not secure. The same spot reported twice counts once: clicking either is the same click.
+    public static func actionable(_ candidates: [UIElement], display: CGRect) -> [UIElement] {
+        var kept: [UIElement] = []
+        for element in candidates where !element.isSecure && element.frame.width > 0 && element.frame.height > 0
+            && element.frame.intersects(display) && !kept.contains(where: { $0.frame == element.frame }) {
+            kept.append(element)
+        }
+        return kept
+    }
+
+    /// Among the candidates that fit `target` best, the one nearest Jev's box whose centre is within the `agrees`
+    /// slack around it. A partial fit never stands in for a better one, wherever that is: "Send" is never "the Don't
+    /// Send button", so with "Don't Send" outside the slack there is no pick. Fits within `labelMargin` of the best
+    /// count as equal ("Wi‑Fi" and "Wi‑Fi, connected"). The slack's floor is 2.5 % of the display instead of 1.5 %: a
+    /// menu-bar item is about 22 pt, less than the one or two 0.01 steps a box for it lands off on a wide display.
+    /// Menu titles and status items count only for a box in the menu bar: one just below it (a toolbar, an open
+    /// menu's rows) means something in the window or the menu, never the menu bar.
+    public static func nearest(_ candidates: [UIElement], to box: CGRect, frame: Frame, target: String) -> UIElement? {
+        let display = frame.displayFrame
+        let reachable = inMenuBar(box, display: display)
+            ? candidates : candidates.filter { !isMenuBarItem($0, display: display) }
+        let match = LabelMatch(target)
+        let scored = reachable.map { (element: $0, fit: fit($0, match)) }
+        guard let best = scored.map(\.fit).max() else { return nil }
+        let slack = slack(around: box, display: display, floor: 0.025)
+        let area = box.insetBy(dx: -slack, dy: -slack)
+        func distance(_ element: UIElement) -> CGFloat { hypot(element.frame.midX - box.midX, element.frame.midY - box.midY) }
+        return scored.filter { best - $0.fit < labelMargin - tolerance && area.contains($0.element.frame.center) }
+            .map(\.element).min { distance($0) < distance($1) }
+    }
+
+    /// How far below the top of a display the menu bar reaches: 24 pt, about 37 pt beside a notch, and room for a
+    /// box a step off.
+    static let menuBarStrip: CGFloat = 40
+
+    /// Whether a box is in the menu bar at the top of `display`: its centre is. A box that only reaches into the strip
+    /// (a toolbar button just below a 24 pt menu bar, boxed from y 30) is in the window.
+    public static func inMenuBar(_ rect: CGRect, display: CGRect) -> Bool {
+        rect.midY < display.minY + menuBarStrip
+    }
+
+    /// A menu title or status item: its role says so, or it lies wholly within the menu bar.
+    static func isMenuBarItem(_ element: UIElement, display: CGRect) -> Bool {
+        element.role == "AXMenuBarItem" || element.frame.maxY <= display.minY + menuBarStrip
+    }
+
+    /// Whether a label names any of the words that name the target. "Show Format Bar" shares "format" with "the Format
+    /// Bar button", and "Delete Message" shares "delete" with "the Delete button": a hit labelled at more length than
+    /// described is likely the control meant, so a lookup by label doesn't replace it.
+    public static func label(_ label: String?, overlaps target: String) -> Bool {
+        !LabelMatch(target).content.isDisjoint(with: LabelMatch.keys(label ?? ""))
+    }
+
+    /// Whether a hit-test at `chosen`'s centre found `chosen`: the same frame, or the control whose label `chosen` is
+    /// (a link around its text: containing it, at most 4 times its area, its own label fitting `target`). Anything
+    /// else there means a click wouldn't land on `chosen`: a sheet, a toolbar or another window covering it, a
+    /// different control inside it, or a status item hidden behind the notch where AX still places it.
+    public static func lands(_ hit: UIElement, on chosen: UIElement, target: String) -> Bool {
+        if hit.frame == chosen.frame { return true }
+        let area = { (rect: CGRect) in rect.width * rect.height }
+        return hit.frame.contains(chosen.frame) && area(hit.frame) <= 4 * area(chosen.frame)
+            && LabelMatch(target).score(label: hit.label) > 0
+    }
+
+    /// Which control found by label to act on when Jev gave no usable box.
+    public enum LabelChoice: Sendable, Equatable {
+        case none
+        case one(UIElement)
+        /// Several fit fully, and only a box could tell them apart.
+        case several
+    }
+
+    /// Without a box: the one candidate whose label names every word the description names. With nothing on screen
+    /// to go by, a label naming only part of it ("History" for "the Clipboard History icon") is no evidence: the
+    /// control meant may simply not be there. Several full fits, even a whole label and the name before a comma
+    /// ("Wi‑Fi" and "Wi‑Fi, connected"), are `.several`.
+    public static func choose(byLabel candidates: [UIElement], target: String) -> LabelChoice {
+        let match = LabelMatch(target)
+        let full = candidates.filter { fit($0, match) >= fullFit - tolerance }
+        guard let first = full.first else { return .none }
+        return full.count == 1 ? .one(first) : .several
+    }
+
+    static let labelMargin = 0.1
+    /// The fit of a label naming every word the description names: 1 as the whole label, 0.95 as the name before its
+    /// comma or in its identifier (`LabelMatch.score`). Naming all but one of up to 9 words scores below it.
+    static let fullFit = 0.95
+    /// Rounding room when comparing fits: 1.0 − 0.9 is 0.0999… in floating point.
+    static let tolerance = 1e-9
+
+    /// How well a control found by label fits. One whose label alone doesn't fit was matched by something not shown
+    /// here (its identifier), so it counts as a full fit.
+    static func fit(_ element: UIElement, _ match: LabelMatch) -> Double {
+        let score = match.score(label: element.label)
+        return score > 0 ? score : 1
     }
 
     /// Words for where a rect sits on the display, so lookalike controls can be told apart in text.
