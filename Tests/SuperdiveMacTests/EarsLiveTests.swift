@@ -197,6 +197,35 @@ struct EarsLiveTests {
         #expect(await !ears.isListening)
     }
 
+    /// A thinking pause mid-request ("open Notes … and make a new note called groceries") stays one request: Talk
+    /// used to commit at the first 0.5 s of silence, which ran "Open Notes." and dropped the rest.
+    @Test(.timeLimit(.minutes(1))) func aThinkingPauseDoesNotSplitTheRequest() async throws {
+        let url = URL(fileURLWithPath: "/tmp/superdive-say-pause.aiff")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = ["-o", url.path, "open Notes [[slnc 1000]] and make a new note called groceries"]
+        try say.run()
+        say.waitUntilExit()
+        try #require(say.terminationStatus == 0)
+        _ = try apiKey()
+
+        let ears = Ears.live(keys: keys, microphone: FileAudioSource(url: url))
+        let start = ContinuousClock.now
+        let events = try await ears.listen(keyterms: ["Notes"])
+        var committed: String?
+        for await event in events {
+            if case .committed(let text) = event, !text.isEmpty {
+                committed = text
+                break
+            }
+        }
+        print("── Pause mid-request: committed \"\(committed ?? "-")\" after \(Self.ms(.now - start))")
+        await ears.stopListening(flush: false)
+        let sentence = committed?.lowercased() ?? ""
+        #expect(sentence.contains("notes") && sentence.contains("groceries"))
+    }
+
     @Test func keytermLimitsAreAccepted() async throws {
         let key = try apiKey()
         // 100 terms within 1000 characters: the documented realtime maximum, after the codec caps them.
