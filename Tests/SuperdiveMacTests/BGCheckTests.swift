@@ -139,7 +139,8 @@ import Testing
         // Every Accessibility read takes 1 ms: a first lookup walks many nodes, a cached one reads once.
         let slow = FakeCalculator()
         slow.tree.readDelay = 0.001
-        let judged = await BGCheck.identifierLookupRow(slow.scoped(), identifiers: ["Seven", "Eight", "Nine"])
+        let judged = await BGCheck.identifierLookupRow(slow.scoped(lookupDeadline: Starved.patience),
+                                                       identifiers: ["Seven", "Eight", "Nine"])
         #expect(judged.worked == false)
         #expect(judged.result.contains("first lookups (tree walk)"))
         #expect((judged.milliseconds ?? 0) > 5)
