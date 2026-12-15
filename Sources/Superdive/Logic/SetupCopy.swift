@@ -37,11 +37,13 @@ enum SetupCopy {
 
     /// U8: who gets what, before first use.
     static let privacy = "While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; "
-        + "Jev also gets your request as text with your installed app names, to sort simple commands. When you talk, "
-        + "your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. Each time the "
-        + "Brain you choose (Claude Code, Codex or Antigravity) plans, it gets your request as text, the names and text "
-        + "of the front window's controls, what the computer said recently when listening to computer audio is on, "
-        + "and, for Claude Code and Codex, a screenshot. To save time, Superdive starts planning while you are still "
+        + "Jev also gets your request as text with your installed app names, to sort simple commands. While the mic is "
+        + "on, the speech it hears goes to ElevenLabs Scribe, and computer audio too if you turn that on. With the open "
+        + "mic, Jev also gets the text of what the mic hears, with the front app and the task under way, to tell whether "
+        + "it was said to Superdive, also before any task and for speech that wasn't. Each time the Brain you choose "
+        + "(Claude Code, Codex or Antigravity) plans, it gets your request as text, your custom instructions, the names "
+        + "and text of the front window's controls, what the computer said recently when listening to computer audio is "
+        + "on, and, for Claude Code and Codex, a screenshot. To save time, Superdive starts planning while you are still "
         + "talking: once your words hold still, screen capture starts and the Brain may get your words so far with what "
         + "is on screen, even if you then stop; capture stops again if no request follows. Frames and audio stay in "
         + "memory and are never saved, except when Superdive has to run Codex through codex exec (a Codex without "

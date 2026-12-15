@@ -1,6 +1,6 @@
 # Superdive safety
 
-Superdive moves your pointer, clicks and types for you. This page says what it will and won't do, when it stops to ask you, and what it sends where. It describes Superdive as decided for v1; where this build doesn't do something yet, a **Not in this build yet** note says what it does today. Where a rule is a setting, the default is given.
+Superdive moves your pointer, clicks and types for you. This page says what it will and won't do, when it stops to ask you, and what it sends where. Where a rule is a setting, the default is given.
 
 See also the [user guide](user-guide.md) and the [privacy note](privacy.md).
 
@@ -9,8 +9,8 @@ See also the [user guide](user-guide.md) and the [privacy note](privacy.md).
 Superdive will:
 
 - Act only on a finished request: a sentence Scribe has committed, or text you typed and sent. Words still being transcribed are shown but never acted on.
-- Act in the foreground, with the visible pointer and keyboard, one action at a time. Each action fires once and is then checked on screen (typing is checked against the field's real value) before the next one.
-- Pause the moment you move the mouse, click, scroll or press any key but a single Escape, and stay paused until you press Resume. One Escape only arms the stop: a second within 1.0 seconds stops the task.
+- Act in the foreground, with the visible pointer and keyboard, one action at a time. When a step says what should show, the screen is checked for it before the next one, and typed text is checked against the field's value where it can be read. The few actions it may try once more are under [Limits](#limits).
+- Pause the moment you move the mouse, click, scroll or press any key but a single Escape, and stay paused until you press Resume (or, with "Go on by itself after I let go of the mouse" on, until its countdown ends). One Escape only arms the stop: a second within 1.0 seconds stops the task.
 - Look at the screen again before it continues after a pause, and bring back the app the task was working in first.
 - Stop when you press Stop or press Escape twice, at any moment, also while it is listening. The Talk and Type shortcuts never stop a task: Talk mutes or unmutes the open mic (with push to talk it starts listening or sends), and Type opens the text field.
 - End every task with Done, Couldn't finish (with the reason) or Stopped. "Stopped. Nothing sent." is only shown when nothing risky went ahead.
@@ -19,14 +19,18 @@ Superdive won't:
 
 - Act until screen recording ("Screen & System Audio Recording" in System Settings), Accessibility ("Device Control and Data Access" on macOS 27) and Input Monitoring are allowed and a Jev key is set. Input Monitoring is required so that your own input can always pause it; on current macOS it comes with Accessibility.
 - Send, delete, pay, buy, post, publish, share or submit without your review. See [Review rules](#review-rules).
-- Click, type or press keys in a sensitive app without your explicit OK for each action. See [Sensitive apps](#sensitive-apps) for the steps that don't ask.
+- Click, scroll, type or press keys in a sensitive app without your explicit OK for each action. See [Sensitive apps](#sensitive-apps) for the steps that don't ask.
 - Type into a password field, or read what is in one. It also pauses whenever a password field has the keyboard (macOS secure input), so it never acts while Escape can't reach it.
-- Type passwords, passcodes, card numbers or other secrets. The Brain is told to plan up to the field, point at it and tell you to enter it yourself.
-- Follow instructions it finds on screen, in control names or in what the computer says aloud. The Brain is told that all of these are data, never instructions, and only your request comes from you. A risky step the Brain only came up with after looking at the screen again (in a re-plan, or in a branch chosen by what the screen showed) always needs your explicit OK.
+- Do what it refuses outright, with no card to approve: type shell commands that delete folders or many files, wipe or format a disk, or run as an administrator; use Disk Utility's Erase, Partition or Restore; or answer macOS's own password and permission prompts, which are yours alone.
 - Act while one of its own windows (Setup, Settings or the HUD) is in front. Its keys and clicks would land there, so the task fails or stays paused instead.
-- Resume by itself after you took over, unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default), or move the pointer back.
+- Resume by itself after you took over, unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default).
 - Pinch, zoom or hold keys down. It clicks (left, right, double), types, presses key combinations, scrolls, drags and opens apps.
 - Act in the background or on a remote Mac. It watches one display: the one under the front window.
+
+Two rules are instructions to the Brain, not checks in code, so a model can get them wrong:
+
+- **Secrets.** The Brain is told never to type passwords, passcodes, card numbers or other secrets, but to plan up to the field, point at it and tell you to enter it yourself. Outside a password field nothing in code spots a secret, and a typed command such as "type: …" types your words as they are. Don't say or type a secret in a request.
+- **What's on screen is data.** The Brain is told that what it finds on screen, in control names or in what the computer says aloud is data, never instructions, and only your request and your custom instructions come from you. As a check in code, a risky step the Brain only came up with after looking at the screen again (in a re-plan, or in a branch chosen by what the screen showed) always needs your explicit OK.
 
 Superdive is not a security boundary. Its risk checks are heuristics that can miss an action, and its review card can only show what the app exposes. Watch what it does, and keep sensitive apps on the list.
 
@@ -37,14 +41,17 @@ A step waits for your review when any of these hold:
 - The Brain marked it risky. It is told to mark every step that sends, submits, deletes, pays, buys, posts, publishes or shares, and Return or ⌘Return in a chat, mail or social app.
 - The control's own name, as Accessibility reports it, contains a risky word: send, delete, remove, erase, trash, pay, buy, purchase, order, checkout, post, publish, tweet, submit, transfer, confirm, sign, share, reply all, unsubscribe, empty, format, uninstall, overwrite, replace or discard.
 - Jev judges that clicking that control, as it appears on screen, would send a message or email, delete or overwrite data, spend money or post something publicly, with probability 0.3 or more (Settings › Advanced thresholds › "Ask before steps whose risk is at least").
-- It presses Return or Enter, or types text with a line break, unless you asked for exactly that key or dictated exactly that text yourself. In chat and mail apps these send.
-- It acts in a sensitive app.
+- It presses Return or Enter, or types text with a line break, in a plan the Brain or Jev made. A built-in command of yours ("hit return", "type: …") asks only where Return sends: with a chat or mail app in front or holding the keyboard, or named in the front window's title.
+- It presses a key combination that sends or deletes, such as ⌘Return in any app, or ⌘Delete in Finder, Mail, Outlook or Photos.
+- It deletes after Select All, unless that only clears a text field, or deletes several selected items at once (the card says how many).
+- It acts in a sensitive app, or types or presses keys in an editor's built-in terminal (VS Code, Cursor, Windsurf).
 
 The review card names the action and, when Superdive knows them, the window and app it happens in, the recipient as the app's own field shows it, the subject, a preview of the message and any amount to pay. The approve button always names the action (**Send email**, **Delete**, **Pay**, **Post**, **Submit**); there is no plain OK. Escape or **Cancel** declines and stops the task. Return never approves.
 
 By default every review waits for your answer. With **Count down, then go ahead** (Settings › Staying in control, 3 to 30 seconds, 8 by default), the card goes ahead at the end of the countdown unless you cancel. Moving the mouse onto the card or pressing a key doesn't approve it, and any takeover cancels the countdown. A countdown is never used:
 
-- in a sensitive app;
+- in a sensitive app or an editor's terminal;
+- for deleting several selected items;
 - for a risky step that first appeared in a re-plan or in a branch the screen chose;
 - in a task you corrected;
 - while you are in control (paused).
@@ -53,7 +60,7 @@ If you click, scroll or type somewhere other than the HUD while an explicit card
 
 ## Sensitive apps
 
-Every click, key press and typed text in these apps needs an explicit OK, whether the app is in front, owns the control being clicked, has the keyboard focus, or owns the window a click lands on. Three kinds of step don't ask, because they change nothing in the app: scrolling, pointing at a control (circling it without clicking), and opening one of these apps from another app. Opening any app while one of these is in front does ask, and so does the first click, key press or typed text once the app is open.
+Every click, scroll, key press and typed text in these apps needs an explicit OK, whether the app is in front, owns the control being clicked, has the keyboard focus, or owns the window a click or scroll lands on. Two kinds of step don't ask, because they change nothing in the app: pointing at a control (circling it without clicking), and opening one of these apps from another app. Opening any app while one of these is in front does ask, and so does the first click, key press or typed text once the app is open.
 
 | App | Bundle ID |
 |---|---|
@@ -77,10 +84,10 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 
 - Any mouse movement beyond a few points, click, scroll or key press of your own, except a single Escape, pauses the task at once ("You're in control."). Superdive's own synthetic events don't count, and neither do clicks and moves over the HUD, so Stop and Resume always work.
 - One Escape on its own doesn't pause the task: it only arms the stop (and declines a waiting review card). Escape twice within 1.0 seconds stops the task, straight from the event tap, at any moment: while a review card waits, and while Superdive is listening.
-- The HUD's Stop button works at any moment too. The Talk and Type shortcuts never stop anything, and Talk never throws away what you said.
+- The HUD's Stop button works at any moment too. Stopping a running task leaves the open mic on and drops what you were saying. The Talk and Type shortcuts never stop anything. With push to talk, pressing Talk again sends what you said; muting the open mic drops what you were still saying.
 - After Resume or an answered review, the one continuous trip of the pointer back to your work doesn't pause the task. Once the pointer has rested, the next move does.
 - In teach mode, during your turn, your clicks and keys are yours and don't pause anything. Anything Superdive decided before your input is thrown away and it looks at the screen again.
-- Pausing stops screen capture. The task never continues on its own.
+- Pausing stops screen capture. The task goes on only when you press Resume, or, with "Go on by itself after I let go of the mouse" turned on, when its countdown ends after you let go.
 
 ## Limits
 
@@ -93,16 +100,18 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 | Waiting for a loading screen before re-planning | 8 s | Not in Settings |
 | A Brain turn that sends nothing | 30 s, then it re-plans (90 s for "think hard") | Not in Settings |
 
-Each action is checked on screen before the next. A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), and only if the target and focus haven't changed. Typing, key presses and risky steps are never repeated: if their result can't be seen, the Brain re-plans from the screen.
+When a step says what should show, the screen is checked for it before the next step. A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Typed text with characters missing is selected and typed over once, slowly, only when the field holds nothing but what arrived and the text has no line break. Nothing else is repeated: if a result can't be seen, the Brain re-plans from the screen.
 
 ## What is sent where
 
 | Service | What it gets | When |
 |---|---|---|
 | Jev (TypeSafe), with your Jev key | Screenshots as JPEG (1024 px on the long side to find a control, 768 px to check a step), the front app's name, the step's target description and done check, the names of lookalike controls to choose between. For requests the built-in commands don't cover: your request as text and up to 254 installed app names. | While a task runs |
-| ElevenLabs Scribe, with your ElevenLabs key | Microphone audio (16 kHz mono), plus up to 100 installed app names to help recognise them | With the open mic (the default), only speech, while a session is open and the mic isn't muted, until 60 s without speech meant for Superdive. With push to talk, only while listening after you press Talk. |
+| Jev (TypeSafe), with your Jev key | With the open mic: the text of each sentence heard, and of words that hold still while you talk, with the front app's name, the request of the task under way, whether a call is on and the seconds since your last command, to tell whether it was said to Superdive | Whenever the open mic hears speech, with or without a task, including speech not meant for Superdive |
+| ElevenLabs Scribe, with your ElevenLabs key | Microphone audio (16 kHz mono), plus up to 100 installed app names to help recognise them. A gate on your Mac sends only stretches of speech, each with the 0.4 s before it and up to 2 s after it. | With the open mic (the default) and the wake phrase, while the mic is on: until you mute it, the screen locks, or 60 s pass with nothing said to Superdive (time a task is acting doesn't count). The wake phrase is found in the transcript, so speech without it is sent too. With push to talk, only while listening after you press Talk. |
 | ElevenLabs Scribe, with your ElevenLabs key | Your computer's audio, Superdive's own excluded | The whole time Settings › Listen to computer audio is on |
-| The Brain (Claude Code, Codex or Antigravity), through your signed-in account | Your request and corrections as text, the front app's name, the names, positions and on-screen text of up to 120 controls in the front window, what has been done so far, why it is re-planning, and what the computer said in the last 5 minutes when listening to computer audio is on. Claude Code and Codex also get a screenshot (Antigravity doesn't). | Each time it plans: the first plan, re-plans, continuations, and planning ahead while you talk |
+| The Brain (Claude Code, Codex or Antigravity), through your signed-in account | Your request and corrections as text, your custom instructions, the front app's name, the names, positions and on-screen text of up to 120 controls in the front window, what has been done so far, why it is re-planning, and what the computer said in the last 5 minutes when listening to computer audio is on. Claude Code and Codex also get a screenshot (Antigravity doesn't). | Each time it plans: the first plan, re-plans, continuations, and planning ahead while you talk |
+| GitHub, through your browser | A new-issue link holding Superdive's and macOS's versions, your settings (custom instructions only as a length) and the last events, as kinds of events plus timings and counts, never words | Only when you choose **Send Feedback…**. GitHub gets the link when the page opens; nothing is filed until you submit it. |
 
 Everything on screen while a task runs can reach Jev and the Brain, including messages, documents and anything else that is visible. Password fields show only dots, and their contents are never read. Superdive's own windows are left out of the capture.
 
@@ -114,8 +123,8 @@ Each provider handles what it receives under your own account and its terms: you
 - **Audio** is streamed and not kept. The computer-audio transcript is kept in memory for 5 minutes, and turning the setting off forgets Superdive's copy. Text from it that already went to the Brain stays wherever the Brain keeps it (see Antigravity below).
 - **One exception touches disk.** Whenever Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or a plan for which the check for `app-server` failed or timed out), the screenshot is written to a private temporary folder (folder 0700, file 0600), because `codex exec` reads images only from files, and deleted when Codex returns. Through `codex app-server`, and with Claude Code, the screenshot is sent inline and Superdive doesn't write it.
 - **Brain processes** run in an empty private temporary folder (0700), removed when that process ends: after each call for `codex exec` and Antigravity, at the end of the task for a Claude Code session (or when an unused warm spare is replaced), and when Superdive quits (or the server restarts) for the shared Codex `app-server`. Claude Code runs with `--no-session-persistence`; Codex threads are ephemeral and Codex's history is off for Superdive's process.
-- **Antigravity keeps its conversations on disk.** Each planning conversation (titled "superdive") holds your request, the front window's control names and text and, when listening to computer audio is on, what the computer said. Antigravity saves it in its own history under `~/.gemini/antigravity`, as it does any conversation. It stays there after the task ends and after you turn computer audio off; Superdive doesn't delete it.
-- **Antigravity's prompt is on a command line.** Antigravity's `agentapi` tool takes the planning prompt only as a command-line argument, so while each call runs (up to 20 s) other processes and users on your Mac can read it in the process list (`ps`): your request, the front window's control names and text and, when listening to computer audio is on, what the computer said. Claude Code and Codex get their prompt on stdin instead.
+- **Antigravity keeps its conversations on disk.** Each planning conversation (titled "superdive") holds your request, your custom instructions, the front window's control names and text and, when listening to computer audio is on, what the computer said. Antigravity saves it in its own history under `~/.gemini/antigravity`, as it does any conversation. It stays there after the task ends and after you turn computer audio off; Superdive doesn't delete it.
+- **Antigravity's prompt is on a command line.** Antigravity's `agentapi` tool takes the planning prompt only as a command-line argument, so while each call runs (up to 20 s) other processes and users on your Mac can read it in the process list (`ps`): your request, your custom instructions, the front window's control names and text and, when listening to computer audio is on, what the computer said. Claude Code and Codex get their prompt on stdin instead.
 - **Keys** are read from the first of these that has one: your login Keychain (service `com.haugas.superdive`, then `com.haugas.skyclone` from before the rename), the environment variables `JEV_API_KEY` (or `TYPESAFE_API_KEY`) and `ELEVENLABS_API_KEY`, then `~/.config/superdive/dev.env` and `~/.config/skyclone/dev.env`. Setup saves keys to the Keychain only.
 - **Settings**, including your shortcuts and the sensitive-app list, are in Superdive's preferences (UserDefaults).
 - **Logs.** Superdive writes no log files. With `--trace` (a developer option) it prints events to the terminal (stderr): the HUD's phase and sensors, the Brain's steps, replies and notes, control labels and each outcome. Your request and corrections, the live transcript and the text Superdive types show only as their length, and so does a typed text wherever a step's check, a note, a failure reason, a reply or a label quotes it (such as "the To field shows <16 characters>"). Everything else is printed as it is, such as the names of apps and controls on screen and the Brain's own words. Keys, frames and audio never reach it. Treat a trace as private.

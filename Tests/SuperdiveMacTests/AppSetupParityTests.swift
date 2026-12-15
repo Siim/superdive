@@ -57,6 +57,19 @@ import Testing
         #expect(problem == "⌥⇧Space is already the Type shortcut.")
     }
 
+    /// The same physical keys under another layout's label are still the other slot's (both registrations are off while
+    /// recording, so Carbon can't tell), and Escape with any modifiers is the stop key's (TakeoverFilter knows it by key
+    /// code alone).
+    @Test func sameKeysUnderAnotherLabelAndModifiedEscapeAreRefused() {
+        let typeK = Shortcut(keyCode: 40, modifiers: Shortcut.Modifier.control | Shortcut.Modifier.option, key: "K")
+        let relabelled = Shortcut(keyCode: 40, modifiers: typeK.modifiers, key: "Ķ")
+        #expect(ShortcutCheck.problem(relabelled, other: typeK, otherName: "Type", system: Self.mac) { true }
+                == "⌃⌥Ķ is already the Type shortcut.")
+        let escape = Shortcut(keyCode: 53, modifiers: Shortcut.Modifier.option, key: "Esc")
+        #expect(ShortcutCheck.problem(escape, other: .type, otherName: "Type", system: Self.mac) { true }
+                == "Escape is for stopping a task. Pick another key.")
+    }
+
     /// The slot check AppModel.shortcutProblem makes for Setup and Settings (AppSetupWiringTests checks that it does):
     /// each slot is checked against the other's keys.
     @Test func eachSlotIsCheckedAgainstTheOthersKeys() {

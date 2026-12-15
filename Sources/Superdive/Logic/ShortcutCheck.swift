@@ -77,7 +77,13 @@ enum ShortcutCheck {
     /// last, as it registers it briefly).
     static func problem(_ shortcut: Shortcut, other: Shortcut, otherName: String,
                         system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
-        if shortcut == other { return "\(shortcut.display) is already the \(otherName) shortcut." }
+        // The takeover filter knows Escape by its key alone: with any modifiers it would still arm or make the stop.
+        if shortcut.keyCode == UInt32(kVK_Escape) { return "Escape is for stopping a task. Pick another key." }
+        // The same keys, whatever the label (a keyboard layout names a key differently): both registrations are off
+        // while recording, so trying to register it can't tell.
+        if shortcut.keyCode == other.keyCode, shortcut.modifiers == other.modifiers {
+            return "\(shortcut.display) is already the \(otherName) shortcut."
+        }
         if system.holds(shortcut) {
             return "\(shortcut.display) is a macOS shortcut. Pick another, or turn it off in \(systemSettingsPlace)."
         }

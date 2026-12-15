@@ -84,29 +84,36 @@ import Testing
             + "(\(settings.timeLimit.components.seconds) s) and the number of re-plans (\(settings.maxReplans))"))
     }
 
-    /// Pilot.perform asks in a sensitive app for clicks, keys and typing, but not for a scroll, a point, or opening one
-    /// of these apps from another app, so the page names those instead of promising every action.
+    /// Pilot.perform asks in a sensitive app for clicks, scrolls (`targetedScroll`, `fireUnaimed`), keys and typing, but
+    /// not for a point, or opening one of these apps from another app, so the page names those instead of promising
+    /// every action.
     @Test func theSafetyPageSaysWhichStepsInASensitiveAppAsk() throws {
         let safety = try read("docs/safety.md")
         let sensitive = try section("Sensitive apps", of: safety)
-        #expect(sensitive.contains("Every click, key press and typed text in these apps needs an explicit OK"))
-        for exception in ["scrolling", "pointing at a control", "opening one of these apps from another app"] {
+        #expect(sensitive.contains("Every click, scroll, key press and typed text in these apps needs an explicit OK"))
+        for exception in ["pointing at a control", "opening one of these apps from another app"] {
             #expect(sensitive.contains(exception), "the Sensitive apps section doesn't name \(exception)")
         }
+        #expect(!sensitive.contains("scrolling"), "a scroll there asks too")
         for page in [safety, try read("docs/user-guide.md"), try read("README.md")] {
             #expect(!page.contains("every action in"), "a page promises a review for every action")
             #expect(!page.contains("every single action"))
         }
     }
 
-    /// The pages' marker for what this build does where it differs from the decided v1 behaviour.
+    /// The old marker for a decided behaviour this build didn't have yet. Everything it marked has shipped.
     static let notInThisBuild = "not in this build yet"
+
+    @Test func noPageHasANotInThisBuildNote() throws {
+        for path in ["README.md", "docs/user-guide.md", "docs/safety.md", "docs/privacy.md"] {
+            #expect(!(try read(path)).lowercased().contains(Self.notInThisBuild), "\(path)")
+        }
+    }
 
     /// Decided (#22): Escape twice within 1.0 s stops at any moment, also while listening.
     static let decidedEscapeWindow = 1.0
 
-    /// TakeoverFilter: one Escape only arms the stop; a second within `escapeWindow` stops. The pages give the decided
-    /// window, and this build's in a note for as long as TakeoverFilter's differs.
+    /// TakeoverFilter: one Escape only arms the stop; a second within `escapeWindow` stops. The pages give that window.
     @Test func thePagesSayASingleEscapeDoesNotPause() throws {
         var filter = TakeoverFilter()
         let escape = TakeoverFilter.Input(kind: .keyDown(keyCode: Int64(KeyCodes.escape), isRepeat: false), time: 1)
@@ -120,13 +127,7 @@ import Testing
         #expect(guide.contains("(any key but a single Escape)"))
         #expect(guide.contains("**Escape twice** (within \(decided) seconds)"))
         #expect(try read("README.md").contains("Escape twice (within \(decided) seconds)"))
-        for page in [guide, safety] {
-            if window == decided {
-                #expect(!page.contains("this build stops on Escape twice within"), "the decided window shipped: drop the note")
-            } else {
-                #expect(page.contains("this build stops on Escape twice within \(window) seconds, and only while a task runs"))
-            }
-        }
+        #expect(window == decided)
     }
 
     /// CodexBrain falls back to `codex exec`, which needs the screenshot in a file, whenever the app-server check says
@@ -188,12 +189,28 @@ import Testing
         #expect(privacy.contains("follows that account's own data, retention and training settings"))
     }
 
-    /// The sentences of `text` that say the Talk shortcut ("Talk", or "the shortcut") stops or ends a task, outside
-    /// lines with a "Not in this build yet" note. Decided (#22, #23): Talk never stops a task, in any voice mode, so only
-    /// a note on what this build still does may say it. "Starts or stops listening" isn't a stop, nor is a negation
+    /// The open mic asks Jev about each sentence before it runs, also with no task (`VoiceRouting.route`), and sends
+    /// speech with the gate's pre-roll and hang until `openMicIdle` passes with nothing said to Superdive.
+    @Test func thePagesSayWhatTheOpenMicSends() throws {
+        #expect(VoiceRouting.route("open notes", mode: .openMic, busy: false) == .check("open notes"))
+        let gate = SpeechGateConfig()
+        #expect(gate.preRoll == .milliseconds(400) && gate.hang == .seconds(2))
+        #expect(VoiceRouting.openMicIdle == .seconds(60))
+        let privacy = try read("docs/privacy.md"), safety = try read("docs/safety.md")
+        #expect(privacy.contains("- **Jev**, with the open mic (the default voice mode), also before any task"))
+        #expect(safety.contains("| Jev (TypeSafe), with your Jev key | With the open mic: the text of each sentence heard"))
+        #expect(privacy.contains("each with the 0.4 seconds before it and up to 2 seconds after it"))
+        #expect(safety.contains("each with the 0.4 s before it and up to 2 s after it"))
+        for page in [privacy, safety] {
+            #expect(page.contains("pass with nothing said to Superdive (time a task is acting doesn't count)"))
+        }
+    }
+
+    /// The sentences of `text` that say the Talk shortcut ("Talk", or "the shortcut") stops or ends a task. Decided (#22,
+    /// #23): Talk never stops a task, in any voice mode. "Starts or stops listening" isn't a stop, nor is a negation
     /// ("never stops", "doesn't stop"), and "ends" counts only with "task" ("until your sentence ends").
     static func talkStops(in text: String) -> [String] {
-        text.split(separator: "\n").map(String.init).filter { !$0.lowercased().contains(notInThisBuild) }
+        text.split(separator: "\n").map(String.init)
             .flatMap { $0.components(separatedBy: ". ") }
             .filter { sentence in
                 let names = sentence.range(of: #"\bTalk\b|(?i:\bthe shortcut\b|\bshortcut again\b)"#,
@@ -210,7 +227,7 @@ import Testing
             }
     }
 
-    @Test func onlyANoteOnThisBuildSaysTalkStopsATask() throws {
+    @Test func noPageSaysTalkStopsATask() throws {
         #expect(Self.talkStops(in: "- Stop when you press Stop, press Escape twice, or press the Talk shortcut during a "
             + "task.").count == 1, "the rule catches the promise")
         // The README's line before G24 said it without naming Talk or a task.
@@ -222,20 +239,16 @@ import Testing
         #expect(Self.talkStops(in: "Talk never stops a running task. Pressing Talk sends it: it doesn't stop the task.")
                 .isEmpty)
         #expect(Self.talkStops(in: "Only while listening after you press Talk, at most until your sentence ends").isEmpty)
-        #expect(Self.talkStops(in: "> **Not in this build yet:** Talk during a task stops it.").isEmpty)
         for path in ["README.md", "docs/user-guide.md", "docs/safety.md", "docs/privacy.md"] {
             #expect(Self.talkStops(in: try read(path)) == [], "\(path)")
         }
         let guide = try read("docs/user-guide.md")
-        #expect(guide.contains("Talk never stops a running task and never throws away what you said."))
-        #expect(guide.contains("With push to talk, pressing Talk while you are saying a correction sends it at once: it "
-            + "doesn't stop the task. To stop the task, press Stop or Escape twice."))
-        // The note stays exactly as long as AppModel.talk still stops a task.
-        let talk = try #require(AppSource("Sources/Superdive/AppModel.swift").body(of: "func talk()"))
-        for path in ["docs/user-guide.md", "docs/safety.md"] {
-            #expect(try read(path).contains("Talk during a task stops it, except while you are saying a correction")
-                    == talk.contains("hud.stop()"), "\(path): the note on this build's Talk")
-        }
+        // Muting the open mic drops what was being said (`LiveSessionController.setMicMuted`): only push to talk sends it.
+        #expect(guide.contains("mutes or unmutes the microphone; muting drops what you were still saying."))
+        #expect(guide.contains("Talk never stops a running task. |"))
+        #expect(!guide.contains("never throws away what you said"))
+        #expect(guide.contains("Pressing Talk while you are saying it sends it at once: it doesn't stop the task. To stop "
+            + "the task, press Stop or Escape twice."))
     }
 
     /// PermissionCenter.askMissing walks PermissionWalk.order, one macOS dialog at a time; Input Monitoring comes with
@@ -270,10 +283,11 @@ import Testing
 @MainActor
 @Suite struct DocsShortcutTests {
     let session = HUDTestSession()
+    let settings = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.docs.\(UUID().uuidString)")!)
     let hud: HUDModel
 
     init() {
-        hud = HUDModel(session: session, settings: SettingsStore())
+        hud = HUDModel(session: session, settings: settings)
         hud.endTyping = { _ in }
     }
 
@@ -289,8 +303,6 @@ import Testing
             "While a review card waits, answer the card first: Type doesn't open the field then."))
     }
 
-    /// HUDModel.toggleListening, which AppModel.talk calls while the mic is live: during a task it finishes listening
-    /// (the session then sends the words as a correction) rather than stopping the task.
     /// EventTrace.sensors, the trace's HUD line: the request (which may hold text to type) as its length only.
     @Test func theTraceShowsTheRequestAsItsLength() {
         session.request = "type my PIN 4921"
@@ -299,13 +311,40 @@ import Testing
         #expect(!line.contains("4921"))
     }
 
-    @Test func talkDuringASpokenCorrectionFinishesItRatherThanStopping() {
+    /// HUDModel.talk, which the Talk shortcut and menu item call, in each voice mode during a task: the guide's defaults
+    /// (the open mic, a 0.4 s hold, the wake phrase's examples) and what Talk does. It never stops the task or minimizes
+    /// the panel; only the hover X makes the orb.
+    @Test func talkDoesWhatTheGuideSaysInEachVoiceMode() throws {
+        let guide = try DocsTests().read("docs/user-guide.md")
+        #expect(settings.app.voiceMode == .openMic)
+        #expect(guide.contains("- **Open mic**, the default."))
+        #expect(TalkHold.threshold == .milliseconds(400))
+        #expect(guide.contains("a press held longer than about 0.4 seconds sends when you release it"))
+        for example in ["Superdive, open Notes", "Hey Superdive, open Notes"] {
+            #expect(guide.contains("\"\(example)\""))
+            #expect(WakePhrase.request(in: example) == "open Notes")
+        }
         [PilotEvent.state(.routing), .state(.acting)].forEach(hud.apply)
         session.hasTask = true
-        hud.correctByVoice()
-        session.micLive = true
+        // The open mic and the wake phrase: Talk unmutes, then mutes.
+        for mode in [VoiceMode.openMic, .wakePhrase] {
+            settings.app.voiceMode = mode
+            session.calls.removeAll()
+            #expect(hud.talk() == .unmute)
+            session.micStaysOpen = true
+            #expect(hud.talk() == .mute)
+            session.micStaysOpen = false
+            #expect(session.calls == ["unmute", "mute"], "\(mode)")
+        }
+        // Push to talk: Talk pauses the task and listens for a correction; Talk again sends it.
+        settings.app.voiceMode = .pushToTalk
         session.calls.removeAll()
-        hud.toggleListening()
-        #expect(session.calls == ["stopListening"])
+        #expect(hud.talk() == .correct)
+        #expect(hud.talk() == .finish)
+        #expect(session.calls == ["pause", "startListening", "stopListening"])
+        #expect(hud.isTaskActive && !hud.minimized)
+        #expect(guide.contains("click its **X**: it shrinks to a small orb. Neither shortcut minimizes it."))
+        hud.minimize()
+        #expect(hud.minimized)
     }
 }

@@ -100,16 +100,20 @@ import Testing
     }
 
     @Test func readsMenuItemsWithoutPressingThem() async throws {
-        let calculator = FakeCalculator()
-        let scoped = calculator.scoped()
-        // The fastest of a few reads: the whole suite running alongside can hold up any one of them.
+        // The fastest of a few cold reads, each by a fresh reader of a fresh app, and each must find the item: the whole
+        // suite running alongside can hold up any one of them.
         var fastest = Duration.seconds(1)
         for _ in 0..<5 {
+            let cold = FakeCalculator().scoped()
             let start = ContinuousClock.now
-            _ = await scoped.menuItem(path: ["View", "RPN Mode"])
-            fastest = min(fastest, start.duration(to: .now))
+            let item = await cold.menuItem(path: ["View", "RPN Mode"])
+            let elapsed = start.duration(to: .now)
+            #expect(item?.path == ["View", "RPN Mode"] && item?.markChar == "✓")
+            if item != nil { fastest = min(fastest, elapsed) }
         }
         #expect(fastest < .milliseconds(50))
+        let calculator = FakeCalculator()
+        let scoped = calculator.scoped()
         let rpn = try #require(await scoped.menuItem(path: ["View", "RPN Mode"]))
         #expect(rpn.markChar == "✓")
         #expect(rpn.isEnabled)
