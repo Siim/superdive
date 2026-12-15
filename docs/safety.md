@@ -9,7 +9,7 @@ See also the [user guide](user-guide.md) and the [privacy note](privacy.md).
 Superdive will:
 
 - Act only on a finished request: a sentence Scribe has committed, or text you typed and sent. Words still being transcribed are shown but never acted on.
-- Act in the foreground, with the visible pointer and keyboard, one action at a time. When a step says what should show, the screen is checked for it before the next one, and typed text is checked against the field's value where it can be read. The few actions it may try once more are under [Limits](#limits).
+- Act in the foreground, with the visible pointer and keyboard, one action at a time. When a step says what should show, the screen is checked for it before the next one. A typing step that doesn't say what should show has the field's value checked for the text instead, where it can be read and the text has no line break. The few actions it may try once more are under [Limits](#limits).
 - Pause the moment you move the mouse, click, scroll or press any key but a single Escape, and stay paused until you press Resume (or, with "Go on by itself after I let go of the mouse" on, until its countdown ends). One Escape only arms the stop: a second within 1.0 seconds stops the task.
 - Look at the screen again before it continues after a pause, and bring back the app the task was working in first.
 - Stop when you press Stop or press Escape twice, at any moment, also while it is listening. The Talk and Type shortcuts never stop a task: Talk mutes or unmutes the open mic (with push to talk it starts listening or sends), and Type opens the text field.
@@ -43,7 +43,7 @@ A step waits for your review when any of these hold:
 - Jev judges that clicking that control, as it appears on screen, would send a message or email, delete or overwrite data, spend money or post something publicly, with probability 0.3 or more (Settings › Advanced thresholds › "Ask before steps whose risk is at least").
 - It presses Return or Enter, or types text with a line break, in a plan the Brain or Jev made. A built-in command of yours ("hit return", "type: …") asks only where Return sends: with a chat or mail app in front or holding the keyboard, or named in the front window's title.
 - It presses a key combination that sends or deletes, such as ⌘Return in any app, or ⌘Delete in Finder, Mail, Outlook or Photos.
-- It deletes after Select All, unless that only clears a text field, or deletes several selected items at once (the card says how many).
+- It deletes after Select All, unless that only clears a text field, or deletes several selected items at once (the card says how many). Superdive can count them only where the app says what is selected: where Finder doesn't, its deletes still ask explicitly, without a count; in other apps, the other rules here decide.
 - It acts in a sensitive app, or types or presses keys in an editor's built-in terminal (VS Code, Cursor, Windsurf).
 
 The review card names the action and, when Superdive knows them, the window and app it happens in, the recipient as the app's own field shows it, the subject, a preview of the message and any amount to pay. The approve button always names the action (**Send email**, **Delete**, **Pay**, **Post**, **Submit**); there is no plain OK. Escape or **Cancel** declines and stops the task. Return never approves.
@@ -51,7 +51,7 @@ The review card names the action and, when Superdive knows them, the window and 
 By default every review waits for your answer. With **Count down, then go ahead** (Settings › Staying in control, 3 to 30 seconds, 8 by default), the card goes ahead at the end of the countdown unless you cancel. Moving the mouse onto the card or pressing a key doesn't approve it, and any takeover stops the countdown without declining the step: the task pauses, and on Resume the card shows again and waits for your explicit answer. A countdown is never used:
 
 - in a sensitive app or an editor's terminal;
-- for deleting several selected items;
+- for deleting several items the app says are selected, or for a delete in Finder when Finder doesn't say;
 - for a risky step that first appeared in a re-plan or in a branch the screen chose;
 - in a task you corrected;
 - while you are in control (paused).
