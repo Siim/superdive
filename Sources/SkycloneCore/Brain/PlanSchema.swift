@@ -16,25 +16,51 @@ public enum PlanSchema {
         ["type": ["string", "null"], "description": description]
     }
 
-    static var step: [String: Any] {
+    /// A step's fields. Branch steps (`nested`) have no `unless`: contingencies don't nest.
+    static func step(nested: Bool) -> [String: Any] {
+        var properties: [String: Any] = [
+            "kind": ["type": "string", "enum": StepKind.allCases.map(\.rawValue)],
+            "target": nullableString(
+                "Literal visual description of the one control or field, with its label text, colour and region. "
+                + "Required for click, double_click, right_click and point; for type, the field to click first."),
+            "text": nullableString("type: the exact final text. say: the answer. point: a short label."),
+            "keys": nullableString("key: one chord such as \"cmd+n\" or \"return\"."),
+            "app": nullableString("open_app: the app's name."),
+            "direction": [
+                "type": ["string", "null"],
+                "enum": ScrollDirection.allCases.map(\.rawValue as (ScrollDirection) -> Any) + [NSNull()],
+            ] as [String: Any],
+            "doneWhen": nullableString("A literal condition visible on screen once the step worked, or null."),
+            "risky": ["type": "boolean", "description": "True for sending, submitting, deleting, paying or posting."],
+        ]
+        if !nested {
+            properties["unless"] = [
+                "type": ["array", "null"],
+                "maxItems": StepValidation.maxContingencies,
+                "description": "Up to 2 branches for predictable blockers (a save dialog, a cookie banner, a sign-in "
+                    + "prompt), or null.",
+                "items": contingency,
+            ] as [String: Any]
+        }
+        return [
+            "type": "object",
+            "additionalProperties": false,
+            "required": properties.keys.sorted(),
+            "properties": properties,
+        ]
+    }
+
+    static var contingency: [String: Any] {
         [
             "type": "object",
             "additionalProperties": false,
-            "required": ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky"],
+            "required": ["when", "steps"],
             "properties": [
-                "kind": ["type": "string", "enum": StepKind.allCases.map(\.rawValue)],
-                "target": nullableString(
-                    "Literal visual description of the one control or field, with its label text, colour and region. "
-                    + "Required for click, double_click, right_click and point; for type, the field to click first."),
-                "text": nullableString("type: the exact final text. say: the answer. point: a short label."),
-                "keys": nullableString("key: one chord such as \"cmd+n\" or \"return\"."),
-                "app": nullableString("open_app: the app's name."),
-                "direction": [
-                    "type": ["string", "null"],
-                    "enum": ScrollDirection.allCases.map(\.rawValue as (ScrollDirection) -> Any) + [NSNull()],
+                "when": ["type": "string", "description": "A literal condition visible on screen while the step is blocked."],
+                "steps": [
+                    "type": "array", "minItems": 1, "maxItems": StepValidation.maxContingencySteps,
+                    "items": step(nested: true),
                 ] as [String: Any],
-                "doneWhen": nullableString("A literal condition visible on screen once the step worked, or null."),
-                "risky": ["type": "boolean", "description": "True for sending, submitting, deleting, paying or posting."],
             ] as [String: Any],
         ]
     }
@@ -43,10 +69,14 @@ public enum PlanSchema {
         [
             "type": "object",
             "additionalProperties": false,
-            "required": ["reply", "steps"],
+            "required": ["reply", "steps", "more"],
             "properties": [
                 "reply": nullableString("Short text shown to the user, or null."),
-                "steps": ["type": "array", "maxItems": maxSteps, "items": step] as [String: Any],
+                "steps": ["type": "array", "maxItems": maxSteps, "items": step(nested: false)] as [String: Any],
+                "more": [
+                    "type": ["boolean", "null"],
+                    "description": "True when a fresh look at the screen is needed after these steps.",
+                ] as [String: Any],
             ] as [String: Any],
         ]
     }

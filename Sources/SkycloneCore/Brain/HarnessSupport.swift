@@ -204,7 +204,8 @@ enum HarnessJSON {
 }
 
 enum PlanDecoding {
-    /// Decodes with `Plan`'s own Decodable, then validates. Every failure becomes `SkycloneError.invalidOutput`.
+    /// Decodes with `Plan`'s own Decodable, then validates the steps and their `unless` branches. Every failure becomes
+    /// `SkycloneError.invalidOutput`.
     static func plan(from object: [String: Any], kind: HarnessKind, maxSteps: Int) throws -> Plan {
         let data: Data
         do { data = try JSONSerialization.data(withJSONObject: object) } catch {
@@ -218,9 +219,11 @@ enum PlanDecoding {
         do { decoded = try JSONDecoder().decode(Plan.self, from: data) } catch {
             throw SkycloneError.invalidOutput("\(kind.label) returned a plan Skyclone can't read.")
         }
-        do { return try decoded.validated(maxSteps: maxSteps) } catch let error as PlanError {
+        let validated: Plan
+        do { validated = try decoded.validated(maxSteps: maxSteps) } catch let error as PlanError {
             throw SkycloneError.invalidOutput(describe(error))
         }
+        return try StepValidation.validated(validated)
     }
 
     static func describe(_ error: PlanError) -> String {

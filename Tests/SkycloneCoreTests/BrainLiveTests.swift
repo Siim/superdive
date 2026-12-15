@@ -53,6 +53,51 @@ struct BrainLiveTests {
         #expect(cold.steps.contains { $0.kind == .openApp })
     }
 
+    static func ms(_ duration: Duration) -> Int {
+        Int(duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// One turn, timed to its first `.step` and to `.end`.
+    static func timedTurn(_ session: ClaudeSession, _ request: BrainRequest, label: String) async throws -> [PlanEvent] {
+        let started = ContinuousClock.now
+        var firstStep: Duration?
+        var events: [PlanEvent] = []
+        for try await event in session.turn(request) {
+            events.append(event)
+            if case .step = event, firstStep == nil { firstStep = ContinuousClock.now - started }
+            if case .end(let reply, let more) = event {
+                print("[live] \(label): first step \(firstStep.map { "\(ms($0)) ms" } ?? "none"), end \(ms(ContinuousClock.now - started)) ms, "
+                      + "reply=\(reply ?? "nil"), more=\(more)")
+            }
+        }
+        for case .step(let step) in events {
+            print("[live]   \(step.kind.rawValue) — \(step.summary)" + (step.doneWhen.map { " (done when: \($0))" } ?? "")
+                  + (step.risky ? " [risky]" : "") + (step.unless.isEmpty ? "" : " [unless: \(step.unless.map(\.when))]"))
+        }
+        return events
+    }
+
+    /// Streams turn 1 on the warm spare, then a re-plan on the same process.
+    @Test func claudeCodeSession() async throws {
+        let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: Self.runner)
+        guard await Self.ready(brain) else { return }
+        await brain.prewarm()
+        try await Task.sleep(for: .seconds(3)) // let the spare boot
+        let session = try await brain.openSession()
+        print("[live] session on warm spare: \(session.usedWarmSpare)")
+        let first = try await Self.timedTurn(session, BrainRequest(task: Self.task), label: "Claude session turn 1")
+        #expect(first.contains { if case .step(let step) = $0 { step.kind == .openApp } else { false } })
+        #expect(first.last.map { if case .end = $0 { true } else { false } } == true)
+        let second = try await Self.timedTurn(session, BrainRequest(
+            task: Self.task,
+            history: ["Opened Calculator", "Typed 12*7= but the display still shows 0"],
+            replanReason: "the Calculator display still shows 0 after typing"), label: "Claude session turn 2 (re-plan)")
+        #expect(second.last.map { if case .end = $0 { true } else { false } } == true)
+        #expect(await session.turnsSent == 2)
+        await session.close()
+        await brain.shutdown()
+    }
+
     /// Tries every suggested model: an account may not offer all of them.
     @Test func codex() async throws {
         guard await Self.ready(CodexBrain(runner: Self.runner)) else { return }
