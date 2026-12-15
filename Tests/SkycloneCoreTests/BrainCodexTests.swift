@@ -6,8 +6,9 @@ import Testing
 @Suite struct BrainCodexTests {
     static let codex = URL(fileURLWithPath: "/opt/fake/bin/codex")
 
+    /// The `codex exec` fallback (a CLI without app-server).
     static func brain(_ runner: FakeRunner) -> CodexBrain {
-        CodexBrain(model: "gpt-6-luna", effort: "low", runner: runner, executable: codex)
+        CodexBrain(model: "gpt-6-luna", effort: "low", runner: runner, executable: codex, transport: .exec)
     }
 
     static func value(after flag: String, in arguments: [String]) -> String? {
@@ -127,26 +128,54 @@ import Testing
         }
     }
 
-    @Test func statusChecksVersionExecFlagsAndLogin() async {
+    @Test func statusChecksVersionAppServerAndLogin() async {
         let loggedIn = FakeRunner(respond: { request in
             switch request.arguments {
             case ["--version"]: fakeResult(BrainFixtures.codexVersion)
-            case ["exec", "--help"]: fakeResult(BrainFixtures.codexExecHelp)
+            case ["app-server", "--help"]: fakeResult(CodexServerRunner.appServerHelp)
             case ["login", "status"]: fakeResult(BrainFixtures.codexLoggedIn)
             default: fakeResult("", exit: 2)
             }
         })
-        #expect(await Self.brain(loggedIn).status() == .ready(version: "0.164.0"))
-        #expect(loggedIn.runs.map(\.arguments) == [["--version"], ["exec", "--help"], ["login", "status"]])
+        let brain = CodexBrain(model: "gpt-6-sol", runner: loggedIn, executable: Self.codex)
+        #expect(await brain.status() == .ready(version: "0.164.0"))
+        #expect(loggedIn.runs.map(\.arguments) == [["--version"], ["app-server", "--help"], ["login", "status"]])
 
         let loggedOut = FakeRunner(respond: { request in
             switch request.arguments {
             case ["--version"]: fakeResult(BrainFixtures.codexVersion)
-            case ["exec", "--help"]: fakeResult(BrainFixtures.codexExecHelp)
+            case ["app-server", "--help"]: fakeResult(CodexServerRunner.appServerHelp)
             default: fakeResult(BrainFixtures.codexLoggedOut, exit: 1)
             }
         })
-        #expect(await Self.brain(loggedOut).status() == .signedOut(hint: CodexBrain.signInHint))
+        #expect(await CodexBrain(runner: loggedOut, executable: Self.codex).status() == .signedOut(hint: CodexBrain.signInHint))
+    }
+
+    /// Without app-server, status checks the `codex exec` flags the fallback needs.
+    @Test func statusWithoutAppServerChecksTheExecFlags() async {
+        func runner(execHelp: String) -> FakeRunner {
+            FakeRunner(respond: { request in
+                switch request.arguments {
+                case ["--version"]: fakeResult(BrainFixtures.codexVersion)
+                case ["app-server", "--help"]: fakeResult("", stderr: "error: unrecognized subcommand 'app-server'", exit: 2)
+                case ["exec", "--help"]: fakeResult(execHelp)
+                case ["login", "status"]: fakeResult(BrainFixtures.codexLoggedIn)
+                default: fakeResult("", exit: 2)
+                }
+            })
+        }
+        let complete = runner(execHelp: BrainFixtures.codexExecHelp)
+        #expect(await CodexBrain(runner: complete, executable: Self.codex).status() == .ready(version: "0.164.0"))
+        #expect(complete.runs.map(\.arguments) == [["--version"], ["app-server", "--help"], ["exec", "--help"], ["login", "status"]])
+        let old = runner(execHelp: "Usage: codex exec [OPTIONS]\n  --json\n")
+        guard case .unavailable(let reason) = await CodexBrain(runner: old, executable: Self.codex).status() else {
+            Issue.record("an old CLI should be unavailable")
+            return
+        }
+        #expect(reason.hasPrefix("Codex 0.164.0 is too old (no --ephemeral"))
+        // A Brain that requires app-server says so.
+        let required = CodexBrain(runner: complete, executable: Self.codex, transport: .appServer)
+        #expect(await required.status() == .unavailable(reason: "Codex 0.164.0 has no app-server Skyclone can use. Update it."))
     }
 
     @Test func helpFlagsIncludeShortAndLongForms() {
