@@ -29,6 +29,7 @@ final class HUDTestSession: SessionController {
     var computerAudioOn = false
     var hasTask = false
     var tasksStarted = 0
+    var checkingSentences = false
     var reviewPlace: ReviewPlace?
     var frontApp: String?
     var notice: String?

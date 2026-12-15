@@ -386,11 +386,53 @@ private func settled() async {
         #expect(follows(), "listening for the next request")
         session.partialTranscript = "close all the tabs"
         #expect(follows(), "its words came")
+        // Committed: checked with Jev, then its task starts as the check ends.
         session.partialTranscript = ""
+        session.checkingSentences = true
         #expect(!follows())
+        session.checkingSentences = false
         session.tasksStarted += 1
         session.hasTask = true
         #expect(!follows(), "followed at its words already")
+    }
+
+    /// Words the open mic dropped (side talk) aren't the next request's: one that then comes whole, said on another
+    /// display, brings the panel as its task starts. A typed request followed at the field doesn't move it again.
+    @Test func aWholeRequestAfterSideTalkBringsThePanelToo() async {
+        var follow = PointerFollow()
+        func follows() -> Bool { follow.follows(hud) }
+        hud.openSession()
+        hud.beginComposing()
+        #expect(follows(), "the text field opened")
+        hud.draft = "close all the tabs"
+        hud.submitDraft()
+        #expect(!follows())
+        // The session takes it: its task starts.
+        session.tasksStarted += 1
+        session.hasTask = true
+        await settled()
+        #expect(!follows(), "followed at the field already")
+        apply(.state(.routing), .state(.acting), .outcome(.done(nil)), .state(.done))
+        session.hasTask = false
+        hud.dismiss()
+        session.micStaysOpen = true
+        session.micLive = true
+        #expect(follows(), "listening for the next request")
+        session.partialTranscript = "did you see the game"
+        #expect(follows(), "words came")
+        // Committed, and not said to Superdive: dropped.
+        session.partialTranscript = ""
+        session.checkingSentences = true
+        #expect(!follows())
+        session.checkingSentences = false
+        #expect(!follows())
+        // The next request comes whole.
+        session.checkingSentences = true
+        #expect(!follows())
+        session.checkingSentences = false
+        session.tasksStarted += 1
+        session.hasTask = true
+        #expect(follows(), "its task started")
     }
 
     /// Moved aside for a target, the panel goes back to its anchor once the task's result goes, also while the open mic

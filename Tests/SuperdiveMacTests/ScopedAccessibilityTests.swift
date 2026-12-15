@@ -206,6 +206,21 @@ import Testing
         #expect(await calculator.scoped().element(identifier: "Seven") == nil)
     }
 
+    @Test func aCachedWindowThatShowedAnotherIDStaysAnotherWindowWhenItsNextReadFails() async {
+        let calculator = FakeCalculator()
+        // No window ID could be read, so the tab, alone at the target's frame, was taken for the target.
+        let tab = calculator.tree.add("AXWindow", parent: calculator.tree.app, frame: FakeCalculator.frame, title: "Tab",
+                                      windowID: 213_772)
+        calculator.tree.set(calculator.tree.app, AX.windows, [tab] as NSArray)
+        calculator.tree.privateWindowIDs = false
+        let scoped = calculator.scoped()
+        #expect(await scoped.focusedWindowTitle() == "Tab")
+        // Now the cached tab shows its own ID once, then its next read fails.
+        calculator.tree.privateWindowIDs = true
+        calculator.tree.windowIDReadsLeft = [tab: 1]
+        #expect(await scoped.focusedWindowTitle() == nil)
+    }
+
     @Test func summaryIsTheWindowThenItsMenuCommands() async {
         let calculator = FakeCalculator()
         let elements = await calculator.scoped().summary(limit: 80)

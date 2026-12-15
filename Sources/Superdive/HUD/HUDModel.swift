@@ -75,7 +75,8 @@ enum OrbMotion: Equatable, Sendable { case still, pulse, spin }
 struct PointerFollow {
     private var took = false
     private var gave = false
-    /// The words or the text field of a request were followed since the last task started.
+    /// The words or the text field of a request were followed, and that request is still on its way to its task: words
+    /// the open mic dropped (side talk) leave the next request that comes whole to be followed.
     private var followed = false
     private var tasksStarted = 0
 
@@ -83,10 +84,12 @@ struct PointerFollow {
         let takes = model.takesNewRequest
         let gives = model.givesNewRequest
         let started = model.session.tasksStarted
+        // Committed and being checked (the open mic), or typed and on its way to the session.
+        let onItsWay = model.session.checkingSentences || model.isStartingTask
         let follow = takes && !took || gives && !gave || started != tasksStarted && !followed
         took = takes
         gave = gives
-        followed = gives || followed && started == tasksStarted
+        followed = gives || followed && started == tasksStarted && onItsWay
         tasksStarted = started
         return follow
     }
