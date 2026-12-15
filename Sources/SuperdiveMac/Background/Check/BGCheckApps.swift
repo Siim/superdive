@@ -290,9 +290,9 @@ extension BGCheck {
             if let now = await calculatorDisplay(scoped), now != original { changedAfter = Self.ms(start.duration(to: .now)) }
             else { try? await Task.sleep(for: .milliseconds(5)) }
         }
-        let restored = await restoreDisplay(original, scoped: scoped)
-        guard let changedAfter else { return Measurement(worked: false, "the display didn't change; restored: \(restored)") }
-        return Measurement(worked: true, "display changed \(Self.text(changedAfter)) ms after the press; restored: \(restored)",
+        let (restored, how) = await restoreDisplay(original, scoped: scoped)
+        guard let changedAfter else { return Measurement(worked: false, "the display didn't change; restored: \(how)") }
+        return Measurement(worked: restored, "display changed \(Self.text(changedAfter)) ms after the press; restored: \(how)",
                            milliseconds: changedAfter)
     }
 
@@ -324,17 +324,19 @@ extension BGCheck {
         } ?? nil
     }
 
-    private func restoreDisplay(_ original: String, scoped: ScopedAccessibility) async -> String {
+    /// Whether the display shows `original` again, and how; never quotes the display. Each key is pressed only while
+    /// `mayAct` says yes (`press`), so a user who takes Calculator up mid-row stops it.
+    private func restoreDisplay(_ original: String, scoped: ScopedAccessibility) async -> (Bool, String) {
         func pressKey(_ name: String) async {
             if let key = await scoped.element(identifier: name) { _ = await press(key, in: scoped) }
             try? await Task.sleep(for: .milliseconds(60))
         }
         await pressKey("Delete")
         try? await Task.sleep(for: .milliseconds(150))
-        if await calculatorDisplay(scoped) == original { return "yes (Delete)" }
+        if await calculatorDisplay(scoped) == original { return (true, "yes (Delete)") }
         let digits = original.filter { $0.isNumber || $0 == "." }
         guard !digits.isEmpty, original.allSatisfy({ $0.isNumber || $0 == "." || $0.isWhitespace || $0 == "|" || $0.unicodeScalars.allSatisfy { $0.properties.isDefaultIgnorableCodePoint } }) else {
-            return "no: the display showed “\(original)”"
+            return (false, "no: the display held more than a number")
         }
         await pressKey("Clear")
         await pressKey("AllClear")
@@ -342,7 +344,7 @@ extension BGCheck {
             if character == "." { await pressKey("Decimal") } else if let digit = Int(String(character)) { await pressKey(Self.digitNames[digit]) }
         }
         try? await Task.sleep(for: .milliseconds(150))
-        return await calculatorDisplay(scoped) == original ? "yes (retyped)" : "no: it shows “\(await calculatorDisplay(scoped) ?? "?")”"
+        return await calculatorDisplay(scoped) == original ? (true, "yes (retyped)") : (false, "no: it doesn't show the old number")
     }
 
     // MARK: Safari
@@ -431,7 +433,8 @@ extension BGCheck {
         await row("web-press", in: rows, target: target) {
             guard let button = await scoped.element(role: "AXButton", label: "Web button") else { return .unknown("no web button") }
             let (code, ms) = await timed { await press(button, in: scoped) }
-            let status = await waitText("status:", containing: "clicked", timeout: .seconds(1))
+            // "status: not clicked" until the page handles the click.
+            let status = await waitText("status: clicked ", containing: "trusted=", timeout: .seconds(1))
             return Measurement(worked: status?.contains("trusted=true") == true, "\(status ?? "no click") (AX \(code ?? -1))",
                                milliseconds: ms)
         }
@@ -442,7 +445,13 @@ extension BGCheck {
             // Without verified focus the keys would go to the address bar (measured): never post then.
             guard focused else { return Measurement(worked: false, focusText + "; keys not posted") }
             guard await events(for: target).type("abc") else { return .skip("posting stopped: you're in Safari") }
-            let value = await scoped.withLiveElement(input) { AX.string(AX.attribute($0, AX.value)) } ?? nil
+            // The page takes the keys after they are posted: poll for the whole value.
+            var value: String?
+            let typed = ContinuousClock.now
+            repeat {
+                value = await scoped.withLiveElement(input) { AX.string(AX.attribute($0, AX.value)) } ?? nil
+                if value != "abc" { try? await Task.sleep(for: .milliseconds(20)) }
+            } while value != "abc" && typed.duration(to: .now) < .seconds(1)
             let log = await waitText("log:", containing: "keydown", timeout: .seconds(1))
             return Measurement(worked: value == "abc" && log?.contains("trusted=true") == true,
                                focusText + "; value “\(value ?? "")”; \(log ?? "no keydown")")

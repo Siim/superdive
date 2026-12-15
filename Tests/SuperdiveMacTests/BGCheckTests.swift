@@ -205,6 +205,61 @@ import Testing
         #expect(BGCheck.safariRows.first { $0.id == "safari-launch" }?.intrusive == true)
     }
 
+    @MainActor @Test func bgcheckChangesNothingInAnAppTheUserIsInOrTookUpDuringTheRun() async throws {
+        let calculator = FakeCalculator()
+        let scoped = calculator.scoped()
+        let check = BGCheck(options: .init(executable: URL(fileURLWithPath: "/usr/bin/true")))
+        let seven = try #require(await scoped.element(identifier: "Seven"))
+        // Nobody's in it: the press goes out (to a pid no process has) and returns an AX code.
+        #expect(await check.press(seven, in: scoped) != nil)
+        // The user is in Calculator now, mid-row (a restoring Delete or Clear included).
+        calculator.server.frontmost = FakeCalculator.pid
+        #expect(await check.press(seven, in: scoped) == nil)
+        #expect(await check.set(AX.focused, true, on: seven, in: scoped) == nil)
+        // They left again, but took it up during the run.
+        calculator.server.frontmost = 77
+        check.activatedPIDs = [FakeCalculator.pid]
+        #expect(await check.press(seven, in: scoped) == nil)
+    }
+
+    @MainActor @Test func focusOnAnInputCountsOnlyInTheAppsKeyAndMainWindow() async throws {
+        let calculator = FakeCalculator()
+        let input = calculator.tree.add("AXTextField", parent: calculator.window, frame: CGRect(x: 170, y: 470, width: 100, height: 20),
+                                        title: "Web input")
+        calculator.tree.set(calculator.tree.app, AX.focusedUIElement, input)
+        let scoped = calculator.scoped()
+        let check = BGCheck(options: .init(executable: URL(fileURLWithPath: "/usr/bin/true")))
+        let field = try #require(await scoped.element(role: "AXTextField", label: "Web input"))
+        // The app's focus is on the input, but no focused window is named: keys may go to another window.
+        let (inOtherKey, text) = await check.webFocus(on: field, in: scoped, code: 0)
+        #expect(!inOtherKey)
+        #expect(text.hasSuffix("key and main window: false"))
+        calculator.tree.set(calculator.tree.app, AX.focusedWindow, calculator.window)
+        #expect(await check.webFocus(on: field, in: scoped, code: 0).0)
+    }
+
+    @MainActor @Test func aMenuThatTookTheKeyboardAndGaveItBackFailsItsRow() {
+        let spec = RowSpec("q-popup-press", "BG1", "pop-up", .question)
+        // Gone before the after-snapshot: only the measurement saw it.
+        let stolen = BGCheck.verdict(spec, BGCheck.stealing(180, Measurement(worked: true, "menu opened: true")), sideEffects: [])
+        #expect(stolen.status == .fail)
+        #expect(stolen.sideEffects == ["the target took the keyboard for a moment (after 180.0 ms)"])
+        #expect(BGCheck.verdict(spec, BGCheck.stealing(nil, Measurement(worked: true, "menu opened: true")), sideEffects: []).status
+                == .answered)
+    }
+
+    @MainActor @Test func theFrontAppTapCantVouchForAnAppThatWasntInFrontWhenItStarted() {
+        #expect(BGCheck.missingTaps(session: true, front: true, frontExists: true, frontMoved: true) == ["front app"])
+    }
+
+    @MainActor @Test func aLookupRowThatFoundNothingStillEncodesAsJSON() async throws {
+        let measured = await BGCheck.identifierLookupRow(FakeCalculator().scoped(), identifiers: ["Eleven", "Twelve"])
+        #expect(measured.milliseconds == nil)
+        let report = CheckReport(app: "calculator",
+                                 rows: [BGCheck.verdict(RowSpec("ax-identifier", "BG4", "lookup", .works), measured, sideEffects: [])])
+        #expect(try JSONDecoder().decode(CheckReport.self, from: Data(report.json().utf8)) == report)
+    }
+
     @MainActor @Test func ocrLookalikesCountForTheDigitTheyAre() {
         #expect(BGCheck.readsAs(1, "l"))
         #expect(BGCheck.readsAs(1, " 1 "))
@@ -377,6 +432,27 @@ import Testing
         #expect(throws: FixtureError.self) {
             try FixtureBundle.locate(explicit: nowhere.path, executable: URL(fileURLWithPath: "/usr/bin/true"))
         }
+    }
+
+    @Test func anExplicitPathMustBeTheFixtureItself() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bgcheck-explicit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func bundle(_ name: String, identifier: String) throws -> URL {
+            let app = folder.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            var plist = FixtureBundle.infoPlist
+            plist["CFBundleIdentifier"] = identifier
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: app.appendingPathComponent("Contents/Info.plist"))
+            return app
+        }
+        // Another app by mistake: never launched, driven or force-quit.
+        let other = try bundle("Mail.app", identifier: "com.apple.mail")
+        #expect(throws: FixtureError.self) {
+            try FixtureBundle.locate(explicit: other.path, executable: URL(fileURLWithPath: "/usr/bin/true"))
+        }
+        let fixture = try bundle(FixtureBundle.appName, identifier: FixtureBundle.bundleID)
+        #expect(try FixtureBundle.locate(explicit: fixture.path, executable: URL(fileURLWithPath: "/usr/bin/true")).path == fixture.path)
     }
 
     @Test func aBundleOlderThanItsBinaryIsRebuilt() throws {

@@ -170,6 +170,20 @@ import Testing
         #expect(await fresh.actionableElement(at: CGPoint(x: seven.midX, y: seven.midY)) == nil)
     }
 
+    @Test func aWindowWithAnotherIDIsNeverTheTargetByItsFrame() async {
+        let calculator = FakeCalculator()
+        // The target left AXWindows (its tab was switched away) while the window server still has it; the tab shown now
+        // has the same frame and its own ID.
+        let tab = calculator.tree.add("AXWindow", parent: calculator.tree.app, frame: FakeCalculator.frame, title: "Calculator",
+                                      windowID: 213_772)
+        calculator.tree.add("AXButton", parent: tab, frame: CGRect(x: 163, y: 844, width: 57, height: 47), identifier: "Seven",
+                            actions: ["AXPress"])
+        calculator.tree.set(calculator.tree.app, AX.windows, [tab] as NSArray)
+        let scoped = calculator.scoped()
+        #expect(await scoped.element(identifier: "Seven") == nil)
+        #expect(await scoped.isMinimized() == nil)
+    }
+
     @Test func summaryIsTheWindowThenItsMenuCommands() async {
         let calculator = FakeCalculator()
         let elements = await calculator.scoped().summary(limit: 80)

@@ -300,6 +300,7 @@ public enum BackgroundPolicy {
         public static let noFocus = "Superdive can't tell where the text would go"
         public static let documentCommand = "Undo, Save, Close and Print only work in front"
         public static let editInDocument = "in a document or web page, cut and paste only work in front"
+        public static let clipboard = "the app's own Copy, Cut and Paste would use your clipboard"
         public static let globeKey = "globe-key shortcuts act on windows and the system"
         public static let otherWindow = "keys go to the app's front window, not this one"
         public static let otherWindowCommand = "menu commands act on the app's front window, not this one"
@@ -389,6 +390,15 @@ public enum BackgroundPolicy {
         guard !item.opensWindow else { return .foreground(reason: Reason.newWindow) }
         guard item.path.count == 2 else { return .foreground(reason: Reason.submenuItem) }
         guard !item.inHelpMenu else { return .foreground(reason: Reason.helpMenu) }
+        // By its key equivalent, in any language: what a key step keeps in front stays there when named by its path,
+        // should an app leave the item enabled in the background. Undo, Save, Close and Print; and the app's own Copy,
+        // Cut and Paste, which use the user's clipboard (the key step's substitutes use the agent clipboard).
+        if let key = item.keyEquivalent, key.modifiers == [.command], documentCommandKeys.contains(key.key) {
+            return .foreground(reason: Reason.documentCommand)
+        }
+        if let key = item.keyEquivalent, let edit = EditCommand(key), edit != .selectAll {
+            return .foreground(reason: Reason.clipboard)
+        }
         guard request.keyWindow else { return .foreground(reason: Reason.otherWindowCommand) }
         return item.enabled ? .background([.axMenuItem]) : .foreground(reason: Reason.disabled(item.path))
     }
