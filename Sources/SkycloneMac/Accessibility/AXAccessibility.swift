@@ -7,7 +7,8 @@ import SkycloneCore
 
 /// Accessibility reads for grounding, on one serial queue with short messaging timeouts.
 ///
-/// Every AX call runs on `queue` (never the Swift cooperative pool, because AX IPC blocks), and every app element gets
+/// Every AX call runs on `queue` (never the Swift cooperative pool, because AX IPC blocks), except `labelled`'s
+/// menu-bar extras reads, which fan out over GCD threads, one app per thread. Every app element gets
 /// a messaging timeout of `messagingTimeout` instead of the 6 s default, so a hung app costs at most ~0.1 s per call.
 /// Walks are bounded by node count, depth and a deadline; nothing ever crawls a whole tree.
 ///
@@ -35,6 +36,8 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     private var registry: ElementRegistry<AXUIElement>
     private var snapshotCounter: UInt64 = 0
     private var preparedPIDs: Set<pid_t> = []
+    /// Which apps own menu-bar extras, shared with the background discovery in `AXLabelled.swift`.
+    let extrasOwners = ExtrasOwnerCache()
 
     public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(60)) {
         self.messagingTimeout = messagingTimeout
@@ -159,7 +162,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
     }
 
-    private func newSnapshot() -> UInt64 {
+    func newSnapshot() -> UInt64 {
         snapshotCounter += 1
         return snapshotCounter
     }
@@ -194,7 +197,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return FileManager.default.fileExists(atPath: framework.path)
     }
 
-    private func focusedAppElement() -> AXUIElement? {
+    func focusedAppElement() -> AXUIElement? {
         if let app = AX.element(AX.attribute(systemWide, AX.focusedApplication)), let pid = AX.pid(app) {
             prepare(pid)
             AXUIElementSetMessagingTimeout(app, messagingTimeout)
@@ -222,7 +225,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     // MARK: Elements
 
-    private func makeElement(_ element: AXUIElement, info: AXNodeInfo, snapshot: UInt64, id: Int, inWebArea: Bool,
+    func makeElement(_ element: AXUIElement, info: AXNodeInfo, snapshot: UInt64, id: Int, inWebArea: Bool,
                              actions: [String]? = nil, label: String?? = nil) -> UIElement {
         registry.insert(element, snapshot: snapshot, id: id)
         return UIElement(id: id, snapshot: snapshot, role: info.role, subrole: info.subrole,
@@ -232,7 +235,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// The element's label; static text, which keeps its words in AXValue, falls back to that.
-    private func label(_ element: AXUIElement, info: AXNodeInfo) -> String? {
+    func label(_ element: AXUIElement, info: AXNodeInfo) -> String? {
         if let label = info.label { return label }
         guard info.role == "AXStaticText", !info.isSecure else { return nil }
         return AXRules.label(title: AX.string(AX.attribute(element, AX.value)), description: nil, placeholder: nil)
@@ -314,7 +317,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     /// Breadth-first walk under `roots`, pruning subtrees that are off-screen or outside their scroll area.
     /// `visit` returns false to stop. `seen` skips elements already walked.
-    private func walk(roots: [AXUIElement], inWebArea: Bool, clip: CGRect, maxNodes: Int, maxDepth: Int,
+    func walk(roots: [AXUIElement], inWebArea: Bool, clip: CGRect, maxNodes: Int, maxDepth: Int,
                       deadline: ContinuousClock.Instant, seen: inout Set<AXUIElement>, visit: (WalkNode) -> Bool) {
         var frontier: [(element: AXUIElement, depth: Int, inWebArea: Bool, clip: CGRect)] =
             roots.map { ($0, 0, inWebArea, clip) }
@@ -342,7 +345,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
     }
 
-    private func focusedWindow() -> AXUIElement? {
+    func focusedWindow() -> AXUIElement? {
         guard let app = focusedAppElement() else { return nil }
         if let window = AX.element(AX.attribute(app, AX.focusedWindow)) { return window }
         if let window = AX.element(AX.attribute(app, AX.mainWindow)) { return window }
