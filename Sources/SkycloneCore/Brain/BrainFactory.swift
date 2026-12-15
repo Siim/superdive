@@ -5,7 +5,7 @@ public enum BrainFactory {
     /// Suggested models per harness, default first. Users may type any other model id.
     public static let suggestedModels: [HarnessKind: [String]] = [
         .claudeCode: ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"],
-        .codex: ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol"],
+        .codex: ["gpt-6-sol", "gpt-6-astra", "gpt-6-luna"],
         .antigravity: ["flash", "pro"],
     ]
 

@@ -44,8 +44,8 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// How long a `wait` step may wait.
     public var waitTimeout: Duration = .seconds(15)
     public var approval: ApprovalMode = .explicit
-    /// Brain effort when re-planning after something went wrong: think harder when stuck.
-    public var replanEffort: String? = "high"
+    /// Brain effort when re-planning; nil keeps the task effort. Raising it on Claude forces slow thinking (measured).
+    public var replanEffort: String? = nil
     /// Brain effort for requests that start with "think hard" or "carefully".
     public var deepEffort: String = "xhigh"
     /// Bundle IDs where every action needs an explicit OK (terminals, password managers, System Settings).

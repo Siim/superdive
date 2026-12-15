@@ -110,7 +110,7 @@ import Testing
         #expect(rig.hands.actions.get().isEmpty)
         let reason = rig.brain.requests.get().last?.replanReason ?? ""
         #expect(reason.contains("kept loading"))
-        #expect(rig.brain.requests.get().last?.effort == "high")
+        #expect(rig.brain.requests.get().last?.effort == nil)
     }
 
     @Test func unexpectedDialogReplansButAnIntendedSheetDoesNot() async {
