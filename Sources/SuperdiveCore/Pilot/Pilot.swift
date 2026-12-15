@@ -1241,8 +1241,10 @@ public actor Pilot {
                     // The Guard sees both ends: "report.pdf to Trash" (the plan's area for an unlabelled start).
                     let named = { (text: String?) in text.flatMap { $0.isEmpty ? nil : $0 } }
                     let shown = named(endLabel).map { "\(named(label) ?? target) to \($0)" } ?? label
-                    guard try await approve(Self.asFound(step, label: shown, owners: owners, app: app), risky: risky,
-                                            app: app, owners: owners, explicitly: many != nil,
+                    // It says it deletes, and how many, whatever the ends' labels say (a Trash with none to read).
+                    var asked = Self.asFound(step, label: shown, owners: owners, app: app)
+                    if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
+                    guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: many != nil,
                                             explicitOnly: explicitOnly) else {
                         return .declined
                     }

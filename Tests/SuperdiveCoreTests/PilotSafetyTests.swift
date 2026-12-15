@@ -639,6 +639,21 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(rig.hands.actions.get().isEmpty)
     }
 
+    @Test func aDragsCardSaysItDeletesAndHowManyWhenTheTrashHasNoLabel() async {
+        // The file under the press is labelled; nothing labelled is read under the drop, the Trash the plan names.
+        let drag = Step(kind: .drag, target: "report.pdf to the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([button(1, "report.pdf", CGRect(x: 190, y: 290, width: 20, height: 20))])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.steps.get().map(\.summary) == ["Drag in report.pdf (delete 12 items) (2 points)"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
     @Test func aDeleteIsJudgedAgainOnTheSelectionLeftWhenItsOKComes() async {
         // Approved on a countdown for one file; the user selects 30 while it counts down, without taking over.
         let key = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {
