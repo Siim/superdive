@@ -4,8 +4,9 @@ import SuperdiveMac
 /// Setup's longer text, kept here so tests can read it.
 enum SetupCopy {
     /// The permission names vary by macOS version (and one of them has "and" in it), so the footnote doesn't list them.
-    static let requiredPermissions = "The permissions above are needed before Superdive acts. Status updates when you "
-        + "come back from System Settings."
+    /// PermissionCenter.askMissing asks macOS for each missing one when Setup first opens, one dialog at a time.
+    static let requiredPermissions = "The permissions above are needed before Superdive acts. Superdive asks macOS for "
+        + "them one at a time when it starts, and the status updates when you come back from System Settings."
 
     static let keys = "Keys you paste are kept in your Keychain, never in files. The superdive command-line tool reads "
         + "the same keys."
@@ -20,16 +21,17 @@ enum SetupCopy {
     static let outsideApp = "Superdive is running outside Superdive.app, so macOS asks for this for the app that "
         + "started it, such as Terminal. Build the app with scripts/bundle.sh to give Superdive its own entry."
 
-    /// AppModel.talk: during a task, Talk stops it unless the mic is live, as it is while the user says a correction
-    /// (the HUD's microphone). Then Talk finishes listening, and the words go to the task as a correction.
-    /// What the two shortcuts do, also Settings' Shortcuts footnote.
-    static let shortcutRoles = "Talk starts or stops listening, and stops a running task, except while you are saying "
-        + "a correction: then it sends the correction. Type opens the text field."
+    /// What the two shortcuts do, also Settings' Shortcuts footnote. Decided (#22, #23): Talk never stops a task, and
+    /// stopping is Escape twice or Stop. This build's Talk is push to talk, and AppModel.talk still stops a task while
+    /// the mic is off until the open-mic lane lands, so the copy says neither that Talk stops a task nor that it never
+    /// does. The open mic (Talk mutes or unmutes) brings its own copy.
+    static let shortcutRoles = "Talk starts listening, and a second press sends what you said at once. Type opens the "
+        + "text field. To stop a task, press Escape twice or Stop."
 
     static let shortcuts = shortcutRoles + " Pick keys that no other app or macOS shortcut uses, with ⌃ or ⌥ in "
         + "them. You can change them later in Settings."
 
-    static let talkDetail = "Talk to Superdive. During a task, stop it, or send the correction you are saying."
+    static let talkDetail = "Talk to Superdive. Press it again to send at once."
     static let typeDetail = "Type a request or a correction instead."
 
     /// U8: who gets what, before first use.

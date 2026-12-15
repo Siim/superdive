@@ -24,7 +24,8 @@ public enum Permission: String, Sendable, CaseIterable, Equatable {
         switch self {
         case .screenRecording: "To see the screen while a task runs, so it can find what to click."
         case .accessibility: "To click and type for you, and read control names to aim precisely."
-        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over. Usually comes with Accessibility."
+        // Named as this macOS names the Accessibility list ("Device Control and Data Access" on macOS 27).
+        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over. Usually comes with \(Self.accessibility.title)."
         case .postEvents: "To move the pointer, click and type for you."
         case .microphone: "To hear you when you press Talk. Only needed for voice."
         }

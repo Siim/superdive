@@ -2,7 +2,7 @@
 
 Superdive lives in the menu bar. Tell it what to do, by voice or by typing, and watch your Mac do it. You can take over at any moment.
 
-This guide describes the app as it is built today. For what Superdive will and won't do, see [Safety](safety.md). For what leaves your Mac, see [Privacy](privacy.md).
+This guide describes Superdive as decided for v1. Where this build doesn't do something yet, a **Not in this build yet** note says what it does today. For what Superdive will and won't do, see [Safety](safety.md). For what leaves your Mac, see [Privacy](privacy.md).
 
 ## Getting started
 
@@ -23,16 +23,18 @@ scripts/bundle.sh          # builds dist/Superdive.app and dist/superdive (the C
 open dist/Superdive.app
 ```
 
+`bundle.sh` signs the app with your Developer ID when you have one (otherwise Apple Development, otherwise ad-hoc). With a Developer ID signature, macOS keeps Superdive's permissions across rebuilds and certificate renewals. An ad-hoc signed app has to be allowed again after every rebuild.
+
 Superdive has no Dock icon. Look for its mark in the menu bar. The Setup window opens at launch while a required permission or the Jev key is missing, and again whenever a task can't run for want of one. You can open it any time from the menu bar: **Setup…**.
 
 ### Setup
 
 Setup has one row for each thing Superdive needs, each with its own live status. Work down the window:
 
-1. **Permissions.** Click **Open Settings** on each row. macOS adds Superdive to the list and opens it in System Settings › Privacy & Security; turn Superdive on there. The status changes to **Allowed** when you come back.
+1. **Permissions.** When Setup opens at launch, Superdive asks macOS for each missing permission itself, one system dialog at a time: Screen Recording first, then Accessibility. Allow each one in its dialog or in System Settings › Privacy & Security; the next dialog comes once you have allowed it or come back to Superdive. On current macOS, allowing Accessibility also covers Input Monitoring, so that row turns **Allowed** with it, and Superdive asks for Input Monitoring separately only if it is still missing. Each row's status changes to **Allowed** when you come back. A row still missing has **Open Settings**, which opens its list in System Settings.
+   - **Reopen.** macOS applies a new Screen Recording permission only once Superdive starts again. After Superdive has asked for it, the Screen Recording row says "Just allowed it? macOS applies it once Superdive reopens." Click **Reopen** to quit and open Superdive again.
    - **Not in the list?** The Accessibility (on macOS 27, Device Control and Data Access) and Input Monitoring rows show Superdive's icon. Drag it into the list, or click **Show in Finder**: Superdive is shown in Finder and the list opens, so you can drag it across. Clicking **+** in the list and choosing Superdive works too.
-   - If Superdive runs outside its app (for example with `swift run`), macOS asks for these permissions for the app that started it, such as Terminal, and there is no icon to drag. Build the app with `scripts/bundle.sh` to give it its own entry.
-   - For screen recording and Input Monitoring, macOS may ask you to quit and reopen Superdive before the permission takes effect.
+   - If Superdive runs outside its app (for example with `swift run`), macOS asks for these permissions for the app that started it, such as Terminal, and there is no icon to drag or Reopen button. Build the app with `scripts/bundle.sh` to give it its own entry.
 2. **Keys.** Copy your Jev key and click **Paste**, or click **Type…** and enter it. Superdive tests the key at once and says whether it works. Keys are kept in your login Keychain.
 3. **Shortcuts.** Pick the Talk and Type shortcuts. Click the shortcut, press the new keys, or press Escape to keep the old one. Superdive refuses keys that macOS already uses (such as ⌘Space for Spotlight or ⌃Space for switching input sources), ⌘ shortcuts without ⌃ or ⌥ (apps use those for their menus, such as ⌘V and ⌘W), keys another app holds, and the same keys for both. While the shortcut shows "Press the shortcut…", every key press goes to it, so finish or press Escape before typing elsewhere.
 4. **Voice (optional).** Allow the microphone and add your ElevenLabs key only if you want to talk to Superdive. You can skip this: Superdive asks the first time you press Talk.
@@ -49,20 +51,30 @@ The names of these lists in System Settings depend on your macOS version, and Se
 | Noticing your own mouse and keys, to pause when you take over | Input Monitoring | Input Monitoring |
 | Hearing you, only for voice | Microphone | Microphone |
 
-Screen capture, control and Input Monitoring are required before Superdive acts. The microphone is only for voice.
+Screen capture, control and Input Monitoring are required before Superdive acts; on current macOS, Input Monitoring comes with control. The microphone is only for voice.
 
 ## Talking and typing
 
 | Shortcut | Default | What it does |
 |---|---|---|
-| Talk | ⌥Space | Starts listening. Press it again to finish what you're saying. During a task, it stops the task, except while you are saying a correction: then it finishes the correction and sends it. |
-| Type | ⌥⇧Space | Opens a text field in the HUD. During a task, it opens the correction field and pauses the task. While a review card waits, answer the card first: Type doesn't open the field then. |
+| Talk | ⌥Space | With the open mic (the default voice mode), mutes or unmutes the microphone. With push to talk, starts listening, and a second press sends what you said at once. Talk never stops a running task and never throws away what you said. |
+| Type | ⌥⇧Space | Opens a text field in the HUD. During a task, it opens the correction field and pauses the task. While a review card waits, answer the card first: Type doesn't open the field then. Type never stops anything. |
 
-Both work from any app, and both are also in the menu-bar menu. Change them in Setup or in **Settings… › Shortcuts**.
+Both work from any app, and both are also in the menu-bar menu. Change them in Setup or in **Settings… › Shortcuts**. To stop a task, press Escape twice or **Stop** (see [Taking over and stopping](#taking-over-and-stopping)).
+
+### Voice modes
+
+Choose how Superdive listens in **Settings… › Voice**:
+
+- **Open mic**, the default. The microphone stays open while a session is open, and you just talk. During a task, what you say goes to the task as a correction or a next step, and the task doesn't stop. Talk mutes or unmutes the microphone. Only speech is sent, and the microphone closes after 60 seconds without speech meant for Superdive.
+- **Push to talk.** Press Talk to start listening and press it again to send at once. Or hold Talk while you speak and let go to send: a press held longer than about 0.4 seconds sends when you release it, and a quick tap starts or sends.
+- **Wake phrase.** Superdive waits for its wake phrase before it takes a request.
+
+> **Not in this build yet:** Settings › Voice, the open mic, holding Talk and the wake phrase. This build listens as push to talk with taps: Talk starts listening and a second press sends at once. In this build, Talk during a task stops it, except while you are saying a correction: then it sends the correction and the task goes on.
 
 ### Talking
 
-Press Talk and speak. Your words appear in the HUD as you say them, but nothing acts on half a sentence: only the finished sentence becomes a request. The microphone closes by itself once you finish a sentence, or after 10 seconds without hearing anything. Press Talk again to finish early.
+With push to talk, press Talk and speak. Your words appear in the HUD as you say them, but nothing acts on half a sentence: only the finished request is sent. A pause to think doesn't cut you off: Superdive sends once it predicts you have finished, or after 1.5 seconds of silence. The microphone closes by itself once you finish, or after 10 seconds without hearing anything. Press Talk again to send at once.
 
 To save time, Superdive starts planning while you are still talking, once your words have held still for a moment. If you then stop without a request, that plan is dropped.
 
@@ -110,6 +122,10 @@ The HUD is a small panel at the bottom centre of the screen. It moves to the top
 
 While Superdive acts, an outline shows the control it is about to use.
 
+To get the HUD out of the way, hover over it and click its **X**: it shrinks to a small orb. Neither shortcut minimizes it.
+
+> **Not in this build yet:** the orb. In this build the HUD's **X** dismisses a finished, failed or stopped task.
+
 ## Review cards
 
 Before anything that sends, deletes, pays, posts or submits, and before every click, key press and typed text in Terminal, password managers and System Settings, Superdive stops and shows a review card (scrolling, pointing and opening those apps don't ask; see [Safety](safety.md#sensitive-apps)):
@@ -125,9 +141,11 @@ In **Settings… › Staying in control** you can switch from "Ask me every time
 ## Taking over and stopping
 
 - **Move the mouse, click, scroll or press a key** (any key but a single Escape) and Superdive pauses at once: "You're in control." It never resumes by itself. **Resume** looks at the screen again before it continues, and brings back the app the task was working in first.
-- **Stop** on the HUD ends the task.
-- **Escape twice** (within 0.6 seconds) stops a running task from anywhere. One Escape alone does nothing to the task, except that it cancels a waiting review card.
-- **The Talk shortcut** stops a running task, except while you are saying a correction (after clicking the HUD's microphone): then Talk finishes the correction and sends it, and the task goes on with it. To stop then, press Stop or Escape twice.
+- **Stop** on the HUD ends the task, at any moment, also while Superdive is listening.
+- **Escape twice** (within 1.0 seconds) stops from anywhere, at any moment, also while Superdive is listening. One Escape alone does nothing to the task, except that it cancels a waiting review card.
+- **Talk and Type never stop anything.** Talk mutes or unmutes the open mic, or with push to talk starts listening or sends what you said; Type opens the text field.
+
+> **Not in this build yet:** this build stops on Escape twice within 0.6 seconds, and only while a task runs. Talk during a task stops it, except while you are saying a correction (after clicking the HUD's microphone): then Talk sends the correction and the task goes on with it.
 
 Clicks on the HUD itself, such as Stop or Resume, don't count as taking over. After you press Resume or answer a card, moving the pointer back to your work doesn't either.
 
@@ -137,7 +155,9 @@ Superdive also pauses while a password field has the keyboard, and it never type
 
 While a task runs, click the HUD's microphone or **Type a correction…**, or press the Type shortcut. The task pauses and the HUD asks "What should change?". Say or type the correction. The task starts again with your original request, the steps already done and your corrections, so it doesn't repeat what worked. A corrected run's review cards always wait for your answer.
 
-Pressing Talk while you are saying a correction finishes it early and sends it: it doesn't stop the task. To stop the task instead, press Stop or Escape twice.
+With the open mic you can also just say the correction while the task runs, and the task goes on with it (not in this build yet).
+
+With push to talk, pressing Talk while you are saying a correction sends it at once: it doesn't stop the task. To stop the task, press Stop or Escape twice.
 
 After a task ends, **Try again** reruns it as it last ran, corrections included. A new request after Stop is a new task.
 
@@ -151,6 +171,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (24 by default) |
 | Staying in control | Ask every time, or count down before risky steps; cursor speed (Instant, Fast or Slow) |
 | Listening | Listen to computer audio, so you can say "reply to what she just said". What the computer says is kept in memory for 5 minutes only. |
+| Voice | Open mic (the default), push to talk or wake phrase. Not in this build yet: this build is push to talk. |
 | Shortcuts | Talk and Type |
 | Advanced thresholds | How sure Jev must be before acting, the step budget (25), the time limit (180 s) and the number of re-plans (2) |
 | Debug strip | Shows each decision's observe, Jev and act times, the Brain's wait for its first step, and the task's Jev tokens |
@@ -164,7 +185,8 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | You see | What to do |
 |---|---|
 | "Superdive needs … before it can act. Allow it in Setup." | Setup opens. Turn Superdive on in that list in System Settings. If it isn't listed, drag its icon from Setup into the list. |
-| The status stays "Not set up" after you turned it on | Quit and reopen Superdive. macOS applies some permissions only after a relaunch. After a rebuild of an ad-hoc signed app, macOS may need the permission again: turn it off and on, or remove Superdive from the list and add it again. |
+| The status stays "Not set up" after you turned it on | For Screen Recording, click **Reopen** on its row: macOS applies it only after a relaunch. Otherwise quit and reopen Superdive. |
+| macOS asks for the permissions again after a rebuild | The app was signed ad-hoc, so macOS treats each build as a new app. Build with a Developer ID identity in your keychain and `bundle.sh` signs with it, so the permissions stay. For an ad-hoc build, turn the permission off and on, or remove Superdive from the list and add it again. |
 | "Add your Jev key in Setup first." | Paste your Jev key in Setup and click **Test**. |
 | "Add your ElevenLabs key in Setup to use voice." or "ElevenLabs rejected your key." | Paste or replace the ElevenLabs key in Setup. |
 | "Claude Code is signed out. Sign in from Terminal." (or Codex) | Run `claude` or `codex login` in Terminal. |

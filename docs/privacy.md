@@ -5,7 +5,7 @@ Superdive has no server of its own and sends nothing to its developers: no accou
 ## Who gets what
 
 - **Jev (TypeSafe)**, with your Jev key, while a task runs: screenshots, to find controls and check each step, with the front app's name and the step's description. For requests the built-in commands don't cover, also your request as text and the names of your installed apps, to sort simple commands from tasks for the Brain.
-- **ElevenLabs Scribe**, with your ElevenLabs key: your microphone audio, only while Superdive is listening after you press Talk, with your installed app names as hints. If you turn on Settings › Listen to computer audio, also your computer's audio, the whole time that setting is on.
+- **ElevenLabs Scribe**, with your ElevenLabs key: your microphone audio, with your installed app names as hints. With the open mic, the default voice mode, only speech is sent, while a session is open and the mic isn't muted; the mic closes after 60 seconds without speech meant for Superdive. With push to talk, only while Superdive is listening after you press Talk. (Not in this build yet: the open mic. This build sends microphone audio only while it listens after you press Talk.) If you turn on Settings › Listen to computer audio, also your computer's audio, the whole time that setting is on.
 - **The Brain** (Claude Code, Codex or Antigravity), through the app you are signed in to: each time it plans, your request and corrections as text, the names and text of the front window's controls, what has been done so far, what the computer said in the last 5 minutes when listening to computer audio is on, and, for Claude Code and Codex, a screenshot.
 
 To save time, Superdive starts planning while you are still talking: once your words hold still, screen capture starts and the Brain may get your words so far with what is on screen, even if you then stop. Capture stops again if no request follows.
@@ -32,7 +32,7 @@ Superdive doesn't run a model of its own and doesn't proxy any service. Each ser
 ## Seeing and stopping it
 
 - The menu-bar mark shows a dot while the microphone is live or the screen is being watched, and a ring while computer audio is on. The menu says which.
-- Press Stop or Escape twice to end a task. Screen capture stops with it. The Talk shortcut also ends a task, except while you are saying a correction, when it sends the correction instead.
+- Press Stop or Escape twice to end a task. Screen capture stops with it. Talk mutes or unmutes the open mic (not in this build yet), and the menu-bar mark shows when the microphone is live.
 - Turn off computer audio in Settings › Listening.
 - Remove any permission in System Settings › Privacy & Security. Superdive won't act without it, and opens Setup the next time you ask it to.
 - To stop Superdive using a key, remove it from every place Superdive reads keys from, or revoke it with TypeSafe or ElevenLabs. Superdive uses the first of these that has one: your login Keychain (service `com.haugas.superdive`, then `com.haugas.skyclone` from before the rename), the environment variables `JEV_API_KEY` (or `TYPESAFE_API_KEY`) and `ELEVENLABS_API_KEY`, then the files `~/.config/superdive/dev.env` and `~/.config/skyclone/dev.env`. Setup only saves keys, to the Keychain: remove a Keychain key in Keychain Access, and the others where you set them.

@@ -43,6 +43,11 @@ import Testing
         }
     }
 
+    /// Input Monitoring usually comes with Accessibility (`Permissions.status`); the row names that list as this Mac does.
+    @Test func inputMonitoringsReasonNamesThisMacsAccessibilityList() {
+        #expect(Permission.inputMonitoring.reason.hasSuffix("Usually comes with \(Permission.accessibility.title)."))
+    }
+
     @Test func titleIsTheRunningVersionsName() {
         for permission in Permission.allCases {
             #expect(permission.title == permission.title(on: .running))

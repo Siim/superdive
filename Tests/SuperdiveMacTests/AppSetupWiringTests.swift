@@ -127,11 +127,26 @@ struct AppSource {
         #expect(helper.contains("Permissions.showForAdding(permission, app: app)"))
     }
 
-    /// Settings' Shortcuts footnote is Setup's, which says what Talk does during a spoken correction.
+    /// Settings' Shortcuts footnote is Setup's, which says how to stop and never that Talk stops a task.
     @Test func settingsDescribesTheShortcutsAsSetupDoes() throws {
         let settings = try AppSource("Sources/Superdive/Settings/SettingsView.swift")
         #expect(try #require(settings.body(of: "private var shortcutsSection")).contains("Text(SetupCopy.shortcutRoles)"))
-        #expect(DocsTests.unqualifiedTalkStops(in: SetupCopy.shortcutRoles).isEmpty)
+        #expect(DocsTests.talkStops(in: SetupCopy.shortcutRoles).isEmpty)
         #expect(SetupCopy.shortcuts.hasPrefix(SetupCopy.shortcutRoles))
+    }
+
+    /// Setup's steps (this lane) and the Reopen button (the launch permissions PR) met in the same view: the Screen
+    /// Recording row still offers Reopen once Superdive has asked for it, under the row's help.
+    @Test func theScreenRecordingRowKeepsReopenBesideItsHelp() throws {
+        let setup = try AppSource("Sources/Superdive/Setup/SetupView.swift")
+        let content = try #require(setup.body(of: "private func content(of step: SetupStep)"))
+        let permissions = try #require(content.components(separatedBy: "case .permissions:").dropFirst().first?
+            .components(separatedBy: "case .keys:").first)
+        #expect(permissions.contains("reopen: permission == .screenRecording"))
+        #expect(permissions.contains("&& permissions.askedThisLaunch.contains(permission) ? permissions.reopen : nil"))
+        let row = try #require(setup.body(of: "struct PermissionRow: View"))
+        #expect(row.contains("var reopen: (() -> Void)? = nil"))
+        #expect(AppSource.calls("ForEach(PermissionHelp.items(", before: ["if let reopen {"], in: row))
+        #expect(row.contains("Button(\"Reopen\", action: reopen)"))
     }
 }

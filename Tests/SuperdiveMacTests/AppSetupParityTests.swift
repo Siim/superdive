@@ -160,6 +160,8 @@ import Testing
         for name in ["Screen Recording", "Accessibility", "Input Monitoring"] {
             #expect(!SetupCopy.requiredPermissions.contains(name))
         }
+        // PermissionCenter.askMissing, when Setup opens.
+        #expect(SetupCopy.requiredPermissions.contains("Superdive asks macOS for them one at a time when it starts"))
     }
 
     /// PrivacyNote shows these paragraphs, the Brain-account rule among them.
@@ -176,12 +178,13 @@ import Testing
         #expect(SetupStep.permissions.footnote == SetupCopy.requiredPermissions)
     }
 
-    /// AppModel.talk stops a task only while the mic is off. While the user says a correction (the HUD's microphone),
-    /// Talk finishes it and the task goes on with it, so Setup doesn't promise a stop.
-    @Test func setupSaysTalkSendsASpokenCorrectionRatherThanStopping() {
-        for copy in [SetupCopy.shortcuts, SetupCopy.talkDetail] {
-            #expect(DocsTests.unqualifiedTalkStops(in: copy).isEmpty, "\(copy)")
+    /// Decided (#22, #23): Talk never stops a task, and the way to stop is Escape twice or Stop. Setup says how to stop,
+    /// and never that Talk does.
+    @Test func setupSaysHowToStopAndNeverThatTalkStops() {
+        for copy in [SetupCopy.shortcuts, SetupCopy.talkDetail, SetupCopy.typeDetail] {
+            #expect(DocsTests.talkStops(in: copy).isEmpty, "\(copy)")
         }
+        #expect(SetupCopy.shortcutRoles.hasSuffix("To stop a task, press Escape twice or Stop."))
     }
 }
 

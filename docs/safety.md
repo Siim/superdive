@@ -1,6 +1,6 @@
 # Superdive safety
 
-Superdive moves your pointer, clicks and types for you. This page says what it will and won't do, when it stops to ask you, and what it sends where. It describes the code as it is; where a rule is a setting, the default is given.
+Superdive moves your pointer, clicks and types for you. This page says what it will and won't do, when it stops to ask you, and what it sends where. It describes Superdive as decided for v1; where this build doesn't do something yet, a **Not in this build yet** note says what it does today. Where a rule is a setting, the default is given.
 
 See also the [user guide](user-guide.md) and the [privacy note](privacy.md).
 
@@ -10,14 +10,14 @@ Superdive will:
 
 - Act only on a finished request: a sentence Scribe has committed, or text you typed and sent. Words still being transcribed are shown but never acted on.
 - Act in the foreground, with the visible pointer and keyboard, one action at a time. Each action fires once and is then checked on screen (typing is checked against the field's real value) before the next one.
-- Pause the moment you move the mouse, click, scroll or press any key but a single Escape, and stay paused until you press Resume. One Escape only arms the stop: a second within 0.6 seconds stops the task.
+- Pause the moment you move the mouse, click, scroll or press any key but a single Escape, and stay paused until you press Resume. One Escape only arms the stop: a second within 1.0 seconds stops the task.
 - Look at the screen again before it continues after a pause, and bring back the app the task was working in first.
-- Stop when you press Stop or press Escape twice. The Talk shortcut also stops a task, except while you are saying a correction: then it sends the correction, and the task goes on with it.
+- Stop when you press Stop or press Escape twice, at any moment, also while it is listening. The Talk and Type shortcuts never stop a task: Talk mutes or unmutes the open mic (with push to talk it starts listening or sends), and Type opens the text field.
 - End every task with Done, Couldn't finish (with the reason) or Stopped. "Stopped. Nothing sent." is only shown when nothing risky went ahead.
 
 Superdive won't:
 
-- Act until screen recording ("Screen & System Audio Recording" in System Settings), Accessibility ("Device Control and Data Access" on macOS 27) and Input Monitoring are allowed and a Jev key is set. Input Monitoring is required so that your own input can always pause it.
+- Act until screen recording ("Screen & System Audio Recording" in System Settings), Accessibility ("Device Control and Data Access" on macOS 27) and Input Monitoring are allowed and a Jev key is set. Input Monitoring is required so that your own input can always pause it; on current macOS it comes with Accessibility.
 - Send, delete, pay, buy, post, publish, share or submit without your review. See [Review rules](#review-rules).
 - Click, type or press keys in a sensitive app without your explicit OK for each action. See [Sensitive apps](#sensitive-apps) for the steps that don't ask.
 - Type into a password field, or read what is in one. It also pauses whenever a password field has the keyboard (macOS secure input), so it never acts while Escape can't reach it.
@@ -72,10 +72,13 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 ## Taking over and stopping
 
 - Any mouse movement beyond a few points, click, scroll or key press of your own, except a single Escape, pauses the task at once ("You're in control."). Superdive's own synthetic events don't count, and neither do clicks and moves over the HUD, so Stop and Resume always work.
-- One Escape on its own doesn't pause the task: it only arms the stop (and declines a waiting review card). Escape twice within 0.6 seconds stops the task, straight from the event tap, even while a review card waits. This works while a task runs.
+- One Escape on its own doesn't pause the task: it only arms the stop (and declines a waiting review card). Escape twice within 1.0 seconds stops the task, straight from the event tap, at any moment: while a review card waits, and while Superdive is listening.
+- The HUD's Stop button works at any moment too. The Talk and Type shortcuts never stop anything, and Talk never throws away what you said.
 - After Resume or an answered review, the one continuous trip of the pointer back to your work doesn't pause the task. Once the pointer has rested, the next move does.
 - In teach mode, during your turn, your clicks and keys are yours and don't pause anything. Anything Superdive decided before your input is thrown away and it looks at the screen again.
 - Pausing stops screen capture. The task never continues on its own.
+
+> **Not in this build yet:** this build stops on Escape twice within 0.6 seconds, and only while a task runs. Talk during a task stops it, except while you are saying a correction: then it sends the correction and the task goes on. The open mic isn't in this build either: Talk starts listening, and a second press sends.
 
 ## Limits
 
@@ -95,7 +98,7 @@ Each action is checked on screen before the next. A click that didn't take effec
 | Service | What it gets | When |
 |---|---|---|
 | Jev (TypeSafe), with your Jev key | Screenshots as JPEG (1024 px on the long side to find a control, 768 px to check a step), the front app's name, the step's target description and done check, the names of lookalike controls to choose between. For requests the built-in commands don't cover: your request as text and up to 254 installed app names. | While a task runs |
-| ElevenLabs Scribe, with your ElevenLabs key | Microphone audio (16 kHz mono), plus up to 100 installed app names to help recognise them | Only while listening after you press Talk, at most until your sentence ends or 10 s of silence |
+| ElevenLabs Scribe, with your ElevenLabs key | Microphone audio (16 kHz mono), plus up to 100 installed app names to help recognise them | With the open mic (the default), only speech, while a session is open and the mic isn't muted, until 60 s without speech meant for Superdive. With push to talk, only while listening after you press Talk. This build: only while listening after you press Talk, at most until your request ends or 10 s of silence |
 | ElevenLabs Scribe, with your ElevenLabs key | Your computer's audio, Superdive's own excluded | The whole time Settings › Listen to computer audio is on |
 | The Brain (Claude Code, Codex or Antigravity), through your signed-in account | Your request and corrections as text, the front app's name, the names, positions and on-screen text of up to 120 controls in the front window, what has been done so far, why it is re-planning, and what the computer said in the last 5 minutes when listening to computer audio is on. Claude Code and Codex also get a screenshot (Antigravity doesn't). | Each time it plans: the first plan, re-plans, continuations, and planning ahead while you talk |
 
@@ -113,4 +116,4 @@ Each provider handles what it receives under your own account and its terms: you
 - **Antigravity's prompt is on a command line.** Antigravity's `agentapi` tool takes the planning prompt only as a command-line argument, so while each call runs (up to 20 s) other processes and users on your Mac can read it in the process list (`ps`): your request, the front window's control names and text and, when listening to computer audio is on, what the computer said. Claude Code and Codex get their prompt on stdin instead.
 - **Keys** are read from the first of these that has one: your login Keychain (service `com.haugas.superdive`, then `com.haugas.skyclone` from before the rename), the environment variables `JEV_API_KEY` (or `TYPESAFE_API_KEY`) and `ELEVENLABS_API_KEY`, then `~/.config/superdive/dev.env` and `~/.config/skyclone/dev.env`. Setup saves keys to the Keychain only.
 - **Settings**, including your shortcuts and the sensitive-app list, are in Superdive's preferences (UserDefaults).
-- **Logs.** Superdive writes no log files. With `--trace` (a developer option) it prints events to the terminal (stderr): your request in full, as typed or transcribed, the Brain's steps, replies and notes, control labels and each outcome. A typing step's own text, and the live transcript, show only as their length. Wait steps, notes and failure reasons are printed as they are, and they can quote the Brain's check that a step worked (such as "the To field shows anna@example.com"), which often repeats what was typed. Keys, frames and audio never reach it. Treat a trace as private.
+- **Logs.** Superdive writes no log files. With `--trace` (a developer option) it prints events to the terminal (stderr): the HUD's phase and sensors, the Brain's steps, replies and notes, control labels and each outcome. Your request and corrections, the live transcript and the text Superdive types show only as their length, and so does a typed text wherever a step's check, a note, a failure reason, a reply or a label quotes it (such as "the To field shows <16 characters>"). Everything else is printed as it is, such as the names of apps and controls on screen and the Brain's own words. Keys, frames and audio never reach it. Treat a trace as private.
