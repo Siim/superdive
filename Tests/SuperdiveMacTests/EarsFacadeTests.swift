@@ -355,23 +355,28 @@ extension Array where Element: Sendable {
 
     @Test func anIdleSocketClosesAndTheNextSpeechOpensAnother() async throws {
         let mic = FakeAudioSource()
+        let clock = ManualClock()
         let factory = SessionFactory()
-        let ears = Ears(microphone: mic, computer: FakeAudioSource(), makeSession: factory.make) // the real clock
+        let ears = makeEars(factory, mic: mic, clock: clock)
         await ears.setIdleSocketTimeout(.milliseconds(150))
         let events = try await ears.listen()
         let recorder = Recorder()
         let collector = collect(events, into: recorder)
         await mic.feed(loud)
         let first = try #require(factory.sessions.first)
-        #expect(await eventually { await first.sent.count == 1 })
+        #expect(await eventually { await ears.chunksHandled == 1 })
+        #expect(await first.sent.count == 1)
         #expect(await ears.isMicSocketOpen)
         // Sending keeps it open past the timeout.
-        for _ in 0..<4 {
-            try await Task.sleep(for: .milliseconds(60))
+        for handled in 2...5 {
+            clock.advance(.milliseconds(100))
             await mic.feed(loud)
+            #expect(await eventually { await ears.chunksHandled == handled })
         }
+        try await Task.sleep(for: .milliseconds(200)) // the idle watcher sleeps in real time: let it look at the clock
         #expect(await !first.closed)
         // Nothing sent for the timeout: closed, while the microphone stays open.
+        clock.advance(.milliseconds(200))
         #expect(await eventually { await first.closed })
         #expect(await !ears.isMicSocketOpen)
         #expect(await mic.isOpen)
@@ -379,7 +384,7 @@ extension Array where Element: Sendable {
         #expect(await ears.stats.idleCloses == 1)
         await mic.feed(loud)
         #expect(await eventually { factory.sessions.count == 2 })
-        let second = factory.sessions[1]
+        let second = try #require(factory.sessions.dropFirst().first)
         #expect(await eventually { await second.sent.count == 1 })
         #expect(await eventually { recorder.starts == 2 })
         await ears.stopListening(flush: false)
@@ -1173,6 +1178,29 @@ extension Array where Element: Sendable {
         #expect(await !ears.hasPendingSpeech)
         await ears.stopListening(flush: false)
         #expect(await collector.value == [.started, .partial("open the"), .partial("")])
+    }
+
+    @Test func anEmptyCommitLeavesTheWordsShowingForTheIdleCloseToTake() async throws {
+        let mic = FakeAudioSource()
+        let clock = ManualClock()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic, clock: clock)
+        await ears.setIdleSocketTimeout(.milliseconds(100))
+        let events = try await ears.listen()
+        let recorder = Recorder()
+        let collector = collect(events, into: recorder)
+        await mic.feed(loud)
+        let session = try #require(factory.sessions.first)
+        #expect(await eventually { await session.connected })
+        await session.emit(.partial("open the"))
+        await session.emit(.committed(""))
+        #expect(await eventually { recorder.all.contains(.committed("")) })
+        #expect(await ears.hasPendingSpeech, "the listener still shows the words")
+        clock.advance(.milliseconds(200))
+        #expect(await eventually(checks: 400) { await session.closed })
+        await ears.stopListening(flush: false)
+        // Push to talk's silence check waits for words showing: left showing, it would keep the mic open for good.
+        #expect(await collector.value == [.started, .partial("open the"), .committed(""), .partial("")])
     }
 
     @Test func aFailingConnectWaitsLongerEachTime() async throws {

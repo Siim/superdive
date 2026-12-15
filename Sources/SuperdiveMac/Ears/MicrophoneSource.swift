@@ -41,7 +41,7 @@ public actor MicrophoneSource: AudioCaptureSource {
 
     /// Whether, within `window`, the speakers played another app's sound with nothing cancelling it on the mic: a
     /// display's or AirPlay's, or the built-in ones before voice processing came on or where it failed to start. What the
-    /// mic heard then may be them. Found by the route check, once a second.
+    /// mic heard then may be them. Found as the engine starts, and by the route check once a second.
     public nonisolated func speakersUnprotected(within window: Duration) -> Bool {
         unprotectedAt.withLock { $0.map { .now - $0 < window } ?? false }
     }
@@ -83,7 +83,8 @@ public actor MicrophoneSource: AudioCaptureSource {
     // MARK: Engine
 
     /// A fresh engine tapping into `pipeline`, with voice processing as `voiceProcessing` says. Falls back to the plain
-    /// engine when voice processing can't start.
+    /// engine when voice processing can't start. Speakers already playing with nothing cancelling them are noted at once,
+    /// not only at the next route check.
     private func build(into pipeline: AudioPipeline) throws {
         do {
             try startEngine(into: pipeline, voiceProcessing: voiceProcessing)
@@ -93,6 +94,7 @@ public actor MicrophoneSource: AudioCaptureSource {
             voiceProcessing = false
             try startEngine(into: pipeline, voiceProcessing: false)
         }
+        noteUnprotected()
     }
 
     private func startEngine(into pipeline: AudioPipeline, voiceProcessing: Bool) throws {
@@ -177,9 +179,15 @@ public actor MicrophoneSource: AudioCaptureSource {
     private func checkRoute() async {
         guard pipeline != nil else { return }
         let route = OutputRouteReader.current(), playing = OutputRouteReader.otherProcessPlaying()
-        if route.isOpenAir, playing, !voiceProcessing { unprotectedAt.withLock { $0 = .now } }
+        noteUnprotected(route: route, playing: playing)
         guard wantsVoiceProcessing(route: route, playing: playing) != voiceProcessing else { return }
         await configurationChanged()
+    }
+
+    /// Notes the speakers playing another app's sound with nothing cancelling it on the mic (`speakersUnprotected`).
+    private func noteUnprotected(route: OutputRoute = OutputRouteReader.current(),
+                                 playing: Bool = OutputRouteReader.otherProcessPlaying()) {
+        if route.isOpenAir, playing, !voiceProcessing { unprotectedAt.withLock { $0 = .now } }
     }
 
     private static func tap(_ engine: AVAudioEngine, into pipeline: AudioPipeline) throws {

@@ -124,7 +124,7 @@ final class SpokenRouter {
         case .check(let text):
             // It may have been the speakers: only what the user sends (or says while they don't play) runs.
             if host.speakersMayEcho {
-                host.dropUnusedPlanAhead()
+                wordsLost()
                 return host.showNotice(VoiceRouting.speakersNotice)
             }
             check(text)
@@ -222,14 +222,15 @@ final class SpokenRouter {
             host?.prepareAhead(request)
         case .afterCheck(let words):
             // The open mic hears side talk too: the screen is captured and the Brain asked only for words said to
-            // Superdive, and only while they still show.
+            // Superdive, only while they still show, and never while they may be the speakers' (they won't run).
+            guard host?.speakersMayEcho != true else { return }
             checkAhead(words)
             guard let answer = addressAhead?.answer else { return }
             let context = context(for: words)
             let generation = spoken.generation
             Task { [weak self] in
                 guard let probability = await answer.value, AddressPolicy.isAddressed(probability, context: context),
-                      let self, self.spoken.isCurrent(generation),
+                      let self, self.spoken.isCurrent(generation), self.host?.speakersMayEcho != true,
                       VoiceRouting.sameWords(self.host?.wordsShowing ?? "", words) else { return }
                 self.host?.prepareAhead(words)
             }
