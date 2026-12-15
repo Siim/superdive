@@ -654,6 +654,26 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(rig.hands.actions.get().isEmpty)
     }
 
+    @Test func aDragToTheTrashIsJudgedAgainOnTheSelectionLeftWhenItsOKComes() async {
+        // Approved explicitly for 12 files; the user selects 30 while the card waits, without taking over.
+        let drag = Step(kind: .drag, target: "report.pdf to the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([button(1, "report.pdf", CGRect(x: 190, y: 290, width: 20, height: 20))])
+        rig.access.selected.set(12)
+        rig.guardian.onConfirm.set { [selected = rig.access.selected, answer = rig.guardian.answer] _ in
+            answer.set(selected.get() == 12)  // the OK for 12 given, the card for 30 declined
+            selected.set(30)
+        }
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit, .explicit], "asked again, explicitly")
+        #expect(rig.guardian.steps.get().map(\.summary)
+            == ["Drag in report.pdf (delete 12 items) (2 points)", "Drag in report.pdf (delete 30 items) (2 points)"])
+        #expect(rig.hands.actions.get().isEmpty, "the OK for 12 never drags 30")
+    }
+
     @Test func aDeleteIsJudgedAgainOnTheSelectionLeftWhenItsOKComes() async {
         // Approved on a countdown for one file; the user selects 30 while it counts down, without taking over.
         let key = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {

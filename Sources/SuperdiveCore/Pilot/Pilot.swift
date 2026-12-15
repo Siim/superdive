@@ -1228,9 +1228,9 @@ public actor Pilot {
             // Carrying several selected items to a delete (the Trash) needs an explicit OK, on a card that says how many,
             // whatever the plan and Jev made of the ends (no label to read at either): it is risky by rule, as a click's
             // delete is.
-            let many = SafetyRules.deletesSelection(label: label, target: target)
+            let deletes = SafetyRules.deletesSelection(label: label, target: target)
                 || SafetyRules.deletesSelection(label: endLabel, target: target)
-                ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
+            let many = deletes ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
             let risky = flagged || many != nil
             let controls = [ends.start?.role, label, ends.end?.role, endLabel]
             /// Where the OK was given, read as right before the drag (`dragEnds`).
@@ -1264,6 +1264,10 @@ public actor Pilot {
                 let now = await dragEnds(start, end)
                 elsewhere = now.window != given.window || now.owners != given.owners
                     || [now.start?.role, now.start?.label, now.end?.role, now.end?.label] != given.controls
+            }
+            // So is a delete whose selection the user changed while the Guard asked, as for a click's.
+            if deletes, let now = await manyItemsSelected(in: app, unreadMayBeMany: true), now != approvedMany {
+                elsewhere = true
             }
             if regionChanged || appChanged || elsewhere {
                 timed()
