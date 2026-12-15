@@ -7,14 +7,14 @@ import SkycloneCore
 @testable import SkycloneMac
 
 /// Live checks against the real ElevenLabs Scribe service. Off unless `SKYCLONE_LIVE=1`; the key comes from
-/// `ELEVENLABS_API_KEY` (e.g. `set -a; source ~/.config/skyclone/dev.env; set +a`). Keys are never printed.
+/// `ELEVENLABS_API_KEY` (e.g. `set -a; source ~/.config/superdive/dev.env; set +a`). Keys are never printed.
 /// `SKYCLONE_LIVE_SYSTEM_AUDIO=1` also plays the phrase out loud and transcribes it from the computer's output.
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["SKYCLONE_LIVE"] == "1"), .serialized)
 struct EarsLiveTests {
     static let phrase = "open safari and search for weather in Tallinn"
     static let silence = Data(count: PCMChunker.bytesPerChunk)
 
-    private var keys: KeyStore { KeyStore(secrets: NoSecrets(), devFile: nil) }
+    private var keys: KeyStore { KeyStore(secrets: NoSecrets(), devFiles: []) }
 
     private func apiKey() throws -> String { try keys.require(.elevenLabs) }
 
@@ -163,6 +163,38 @@ struct EarsLiveTests {
         for (at, event) in all { print("   \(Self.ms(at))  \(event)") }
         let committed = all.compactMap { if case .committed(let t) = $0.1 { t } else { nil } }.joined(separator: " ")
         #expect(committed.lowercased().contains("tallinn"))
+    }
+
+    /// The app's `--audio-file`: a `say` file stands in for the mic through `Ears.live`, as the Talk shortcut uses it.
+    /// Nothing is played out loud.
+    @Test(.timeLimit(.minutes(1))) func aFileStandsInForTheMicrophone() async throws {
+        let url = URL(fileURLWithPath: "/tmp/skyclone-say-file.aiff")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = ["-o", url.path, Self.phrase]
+        try say.run()
+        say.waitUntilExit()
+        try #require(say.terminationStatus == 0)
+        _ = try apiKey()
+
+        let ears = Ears.live(keys: keys, microphone: FileAudioSource(url: url))
+        let heardSound = Task { for await level in ears.levels where level > 0.01 { return true }; return false }
+        let start = ContinuousClock.now
+        let events = try await ears.listen(keyterms: ["Safari", "Tallinn"])
+        var committed: String?
+        for await event in events {
+            if case .committed(let text) = event, !text.isEmpty {
+                committed = text
+                break
+            }
+        }
+        print("── FileAudioSource through Ears.live: committed after \(Self.ms(.now - start))")
+        await ears.stopListening(flush: false)
+        heardSound.cancel()
+        #expect(committed?.lowercased().contains("tallinn") == true)
+        #expect(await heardSound.value, "the meter moves with the file's speech")
+        #expect(await !ears.isListening)
     }
 
     @Test func keytermLimitsAreAccepted() async throws {

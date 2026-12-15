@@ -60,6 +60,23 @@ enum HUDCopy {
         "observe \(milliseconds(timing.observe)) · reflex \(milliseconds(timing.reflex)) · act \(milliseconds(timing.act)) ms"
     }
 
+    /// The debug strip's first row: the last decision, numbered. "#3 · observe 42 · reflex 286 · act 18 ms"
+    static func decision(_ stats: TaskStats) -> String {
+        guard let last = stats.decision else { return "observe – · reflex – · act – ms" }
+        return "#\(stats.decisions) · \(timing(last))"
+    }
+
+    /// The second row: the last Brain wait and the last step. "brain 3140 · step 812 ms"
+    static func waits(_ stats: TaskStats) -> String {
+        func shown(_ duration: Duration?) -> String { duration.map { String(milliseconds($0)) } ?? "–" }
+        return "brain \(shown(stats.brain)) · step \(shown(stats.step)) ms"
+    }
+
+    /// "jev 1,204 in · 36 out", or "jev –" until the Pilot reports the task's usage as it ends.
+    static func jevUsage(_ spent: Usage?) -> String {
+        spent.map { "jev \(usage($0))" } ?? "jev –"
+    }
+
     static func milliseconds(_ duration: Duration) -> Int {
         let parts = duration.components
         return Int(parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000)

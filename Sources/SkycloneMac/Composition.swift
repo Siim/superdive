@@ -31,11 +31,22 @@ public final class Services: Sendable {
         return jevReady
     }
 
-    /// A Pilot over these adapters with the given Brain and review gate.
+    /// A Pilot over these adapters with the given Brain and review gate. `eyes` replaces `self.eyes`, e.g. with
+    /// `TaskEyes` over it so capture can pause with the task; `hands` replaces `self.hands`, e.g. with `TaskHands`.
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
-                      overhearing: (any Overhearing)? = nil) -> Pilot {
-        Pilot(ports: PilotPorts(eyes: eyes, accessibility: accessibility, reflexes: reflexes, brain: brain, hands: hands,
-                                guardian: guardian, apps: apps, overhearing: overhearing), settings: settings)
+                      overhearing: (any Overhearing)? = nil, eyes: (any Eyes)? = nil, hands: (any Hands)? = nil) -> Pilot {
+        Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
+                                hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing),
+              settings: settings)
+    }
+}
+
+/// Picks the Brain from the service settings. Nil (`--brain none`) keeps only the Grammar and Router fast paths.
+public enum BrainChoice {
+    public static func make(_ service: ServiceSettings?) -> any Brain {
+        guard let service else { return NoBrain(reason: "Started with --brain none.") }
+        return BrainFactory.make(kind: service.brain, model: service.brainModel, effort: service.brainEffort,
+                                 runner: FoundationProcessRunner())
     }
 }
 

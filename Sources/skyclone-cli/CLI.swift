@@ -33,7 +33,8 @@ struct CLI {
           run "<request>" [--brain claude-code|codex|antigravity|none] [--model M] [--effort E] [--cursor instant|fast|slow]
               [--takeover off]               Do a task end to end; asks y/N before risky steps
           listen [--brain …]                 Talk: each committed sentence runs as a task; say "stop" to stop it
-          bench                              Capture fps, encode, Jev and Accessibility timings
+          bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
+                                             and click times (clicks only a pad of its own under the pointer)
 
         Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
         """)
@@ -308,17 +309,23 @@ enum EventText {
 
 // MARK: - bench
 
+/// Where a decision's time goes, stage by stage, for the 768 px (glance) and 1024 px (look) frames the Pilot sends:
+/// capture rate, JPEG encode, Jev round trip, the Accessibility hit-test and a click. `--samples N` sets the Jev
+/// round trips per size (default 10); `--click off` skips the click, which is timed on a pad of the bench's own under
+/// the pointer.
 enum BenchCommand {
     static func run(_ options: Options) async throws {
+        let samples = max(2, options.int("samples", default: 10))
         let services = Services(jevKey: DevKeys.jev)
         try await services.eyes.start()
         await services.warmUp()
         try await Task.sleep(for: .seconds(3))
-        let stats = services.eyes.stats()
-        print("capture  \(f(stats.fps, 1)) fps, dropped \(stats.framesDropped), encode p50 \(f(stats.encodeMsP50, 2)) ms p95 \(f(stats.encodeMsP95, 2)) ms")
+        let capture = services.eyes.stats()
+        print("capture  \(f(capture.fps, 1)) fps over 3 s, \(capture.framesDropped) dropped")
         for detail in [FrameDetail.glance, .look] {
+            let (size, encodes) = try await services.eyes.encodeTimes(detail: detail, count: 30)
             var observe: [Double] = [], jev: [Double] = []
-            for _ in 0..<8 {
+            for _ in 0..<samples {
                 let start = ContinuousClock.now
                 let observation = try await services.eyes.observe(after: nil, detail: detail)
                 let observed = ContinuousClock.now
@@ -326,7 +333,10 @@ enum BenchCommand {
                 observe.append(ms(start.duration(to: observed)))
                 jev.append(ms(observed.duration(to: .now)))
             }
-            print("\(detail == .look ? "look  " : "glance") observe p50 \(f(percentile(observe, 0.5), 1)) ms · jev p50 \(f(percentile(jev, 0.5))) ms p95 \(f(percentile(jev, 0.95))) ms")
+            let pixels = detail == .glance ? services.service.glancePixels : services.service.lookPixels
+            print("\("\(pixels) px".padding(toLength: 9, withPad: " ", startingAt: 0))\(Int(size.width))×\(Int(size.height))  "
+                  + "encode \(spread(encodes, digits: 2)) · observe p50 \(f(percentile(observe, 0.5), 1)) ms · "
+                  + "jev \(spread(jev)) over \(samples)")
         }
         var hits: [Double] = []
         for index in 0..<20 {
@@ -334,7 +344,45 @@ enum BenchCommand {
             _ = await services.accessibility.actionableElement(at: CGPoint(x: 400 + index * 10, y: 12))
             hits.append(ms(start.duration(to: .now)))
         }
-        print("hit-test p50 \(f(percentile(hits, 0.5), 2)) ms p95 \(f(percentile(hits, 0.95), 2)) ms")
+        print("hit-test \(spread(hits, digits: 2)) over 20 menu-bar points")
         await services.eyes.stop()
+        if options.flags["click"] == "off" {
+            print("click    skipped (--click off)")
+        } else {
+            print(await clickTimes(services.hands))
+        }
+    }
+
+    /// "p50 231 ms p95 298 ms"
+    static func spread(_ values: [Double], digits: Int = 0) -> String {
+        "p50 \(f(percentile(values, 0.5), digits)) ms p95 \(f(percentile(values, 0.95), digits)) ms"
+    }
+
+    /// Ten real clicks, each from button down to button up, on the bench's own pad. Nothing else is ever clicked: the
+    /// pad must be the frontmost window at the pointer before each one.
+    @MainActor
+    static func clickTimes(_ hands: CGEventHands) async -> String {
+        guard Permissions.status(.postEvents) == .granted else {
+            return "click    skipped: posting clicks needs Accessibility"
+        }
+        let (shown, reason) = await ClickPad.show()
+        guard let pad = shown else { return "click    skipped: \(reason ?? "no pad")" }
+        defer { pad.close() }
+        var times: [Double] = []
+        for _ in 0..<10 {
+            if let blocker = pad.blocker {
+                return "click    stopped after \(times.count): \(blocker)"
+            }
+            let start = ContinuousClock.now
+            do {
+                try await hands.click(at: pad.point)
+            } catch {
+                return "click    failed: \(error)"
+            }
+            times.append(ms(start.duration(to: .now)))
+            pad.drain()
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        return "click    \(spread(times, digits: 1)) over 10, button down to up (\(f(ms(hands.clickHold))) ms held)"
     }
 }

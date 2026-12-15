@@ -6,7 +6,6 @@ import struct SkycloneCore.Plan
 import struct SkycloneCore.Step
 import enum SkycloneCore.StepKind
 import enum SkycloneCore.Outcome
-import struct SkycloneCore.Timing
 import struct SkycloneCore.Usage
 import enum SkycloneCore.ConfirmMode
 
@@ -65,8 +64,8 @@ final class HUDModel {
     private(set) var review: ReviewSummary?
     private(set) var countdown: (deadline: Date, total: Double)?
     private(set) var teachLabel: String?
-    private(set) var timing: Timing?
-    private(set) var usage = Usage()
+    /// Where the task's time went and its Jev usage, for the debug strip.
+    private(set) var stats = TaskStats()
     private(set) var planUpdated = false
     private(set) var hasAnnotation = false
 
@@ -97,6 +96,15 @@ final class HUDModel {
     @ObservationIgnored private var planUpdatedTask: Task<Void, Never>?
     @ObservationIgnored private var lastAnnounced: HUDPhase = .hidden
     @ObservationIgnored private var lastRequest: String?
+    /// The session's `tasksStarted` when this HUD last saw a new task's first state. While the session is ahead of it,
+    /// a request is on its way to the Pilot and the HUD shows Planning.
+    private var tasksSeen = 0
+    /// A typed request is on its way: the user's app comes back first, then it goes to the session.
+    private var submitting = false
+    /// A `.state(.planning)` came after the last plan: the next plan starts a new Brain turn.
+    @ObservationIgnored private var newTurn = false
+    /// Bumped each time the text field opens, so a field opened again meanwhile isn't focused twice.
+    @ObservationIgnored private var composeGeneration = 0
 
     init(session: any SessionController, settings: SettingsStore) {
         self.session = session
@@ -113,15 +121,21 @@ final class HUDModel {
         }
     }
 
+    /// A request went to the session (spoken or typed) and its task's first state hasn't arrived yet.
+    var isStartingTask: Bool { (submitting || session.tasksStarted != tasksSeen) && !isTaskActive }
+
     var phase: HUDPhase {
         if session.micLive { return .listening }
         if isComposing, !isTaskActive { return .composing }
+        // From the mic closing (or the text field) to the task's first state: Planning, not a blink of nothing.
+        if isStartingTask { return .planning }
         guard !dismissed, let state = shownState else { return .hidden }
         switch state {
         case .idle: return .hidden
         case .routing, .planning: return .planning
+        // A teach step waits for the screen to show the user did it: that is their turn, not a page loading.
         case .acting: return teachLabel != nil ? .teach : .acting
-        case .waiting: return .waiting
+        case .waiting: return teachLabel != nil ? .teach : .waiting
         case .confirming: return review != nil ? .needsYou : .acting
         case .paused: return .paused
         case .done: return .done
@@ -158,6 +172,9 @@ final class HUDModel {
 
     var outcomeText: String { outcome.map(HUDCopy.outcome) ?? "" }
 
+    /// The task's Jev tokens so far (reported as each run ends).
+    var usage: Usage { stats.usage ?? Usage() }
+
     var request: String? { session.request ?? lastRequest }
 
     /// The line on the strip.
@@ -169,9 +186,9 @@ final class HUDModel {
             else { session.partialTranscript.isEmpty ? HUDCopy.listening : session.partialTranscript }
         case .planning: HUDCopy.planning
         case .acting: currentStep?.summary ?? "Acting"
-        case .waiting: HUDCopy.waiting(app: appName)
+        case .waiting: HUDCopy.waiting(app: appName ?? session.frontApp)
         case .needsYou: review?.title ?? "Needs you"
-        case .paused: HUDCopy.paused
+        case .paused: session.notice ?? HUDCopy.paused
         case .teach: teachLabel ?? HUDCopy.yourTurn
         case .done: reply != nil ? "Answer" : outcomeText
         case .failed: outcomeText
@@ -193,11 +210,14 @@ final class HUDModel {
         case .route:
             break
         case .plan(let newPlan):
-            if let plan, plan != newPlan, isTaskActive {
+            // The plan grows as its steps stream in; only a different plan (a new Brain turn) is an update.
+            let grows = !newTurn && plan.map { newPlan.steps.starts(with: $0.steps) } == true
+            newTurn = false
+            if let plan, plan != newPlan, isTaskActive, !grows {
                 flashPlanUpdated()
             }
+            if !grows { finished = [] }
             plan = newPlan
-            finished = []
         case .step(let index, let step):
             currentIndex = index
             currentStep = step
@@ -209,37 +229,44 @@ final class HUDModel {
             break
         case .annotation(_, let label):
             hasAnnotation = true
-            // Several point steps make a lesson: the user does each one.
-            if let plan, plan.steps.count > 1, plan.steps.allSatisfy({ $0.kind == .point || $0.kind == .say }) {
+            // A point step that waits for the user to do it is a teach step, and so is each step of a lesson (several
+            // point steps): the user does it.
+            if currentStep?.kind == .point, currentStep?.doneWhen != nil {
+                teachLabel = label
+            } else if let plan, plan.steps.count > 1, plan.steps.allSatisfy({ $0.kind == .point || $0.kind == .say }) {
                 teachLabel = label
             }
         case .reply(let text):
             reply = text
         case .confirm(let step):
             showReview(for: step)
-        case .timing(let value):
-            timing = value
-        case .usage(let value):
-            usage = Usage(input: usage.input + value.input, output: usage.output + value.output)
-        case .note:
+        case .timing, .usage, .note:
             break
         case .outcome(let value):
             outcome = value
             clearReview()
             scheduleAutoHide()
         }
+        // After the switch: a new task's first state has reset the stats by now, so they start with it.
+        var next = stats
+        next.receive(event, at: .now)
+        if next != stats { stats = next }
     }
 
     private func receive(_ state: PilotState) {
         let wasActive = isTaskActive
+        let wasStarting = isStartingTask
         let previous = pilotState
         pilotState = state
+        if state == .planning || state == .routing, plan != nil { newTurn = true }
         // Anything but idle after idle (or after a finished task) is a new task, even one that fails at once.
         let terminal: Set<PilotState> = [.done, .failed, .stopped]
         if !wasActive, state != .idle, !(terminal.contains(previous) && terminal.contains(state)) {
-            // A finished task's HUD still up: switch to the new task at once, so its Done or Failed (with no
-            // Stop) never lingers. From a hidden HUD the usual 250 ms debounce applies.
-            let wasShowing = !dismissed && shownState != nil
+            // A finished task's HUD still up, or Planning shown since the request went off: switch to the new task at
+            // once, so its Done or Failed (with no Stop) never lingers and the HUD never blinks. From a hidden HUD the
+            // usual 250 ms debounce applies.
+            let wasShowing = (!dismissed && shownState != nil) || wasStarting
+            tasksSeen = session.tasksStarted
             resetTask()
             flushTask?.cancel()
             if wasShowing {
@@ -280,8 +307,7 @@ final class HUDModel {
         reply = nil
         outcome = nil
         teachLabel = nil
-        usage = Usage()
-        timing = nil
+        stats = TaskStats()
         planExpanded = expandsPlanByDefault
         hasAnnotation = false
         dismissed = false
@@ -293,7 +319,7 @@ final class HUDModel {
     // MARK: Review
 
     private func showReview(for step: Step) {
-        review = ReviewSummary.make(step: step, plan: plan, index: currentIndex, app: appName)
+        review = ReviewSummary.make(step: step, plan: plan, index: currentIndex, app: appName, place: session.reviewPlace)
         planExpanded = false
         countdownTask?.cancel()
         countdown = nil
@@ -337,7 +363,17 @@ final class HUDModel {
         session.stop()
     }
 
-    func resume() { session.resume() }
+    /// Resume. An open correction field closes first and hands the keyboard back to the user's app, so nothing the
+    /// Pilot types next can land in it (and Return there can't submit it as a correction).
+    func resume() {
+        guard isComposing else { return session.resume() }
+        isComposing = false
+        draft = ""
+        Task {
+            await endTyping(true)
+            session.resume()
+        }
+    }
 
     func dismiss() {
         flushTask?.cancel()
@@ -348,10 +384,15 @@ final class HUDModel {
         onReset()
     }
 
+    /// Runs the task again as it last ran, with its corrections. Voice that failed before a request was heard has none:
+    /// listen again instead.
     func tryAgain() {
-        guard let request, !request.isEmpty else { return dismiss() }
+        guard let request = session.request, !request.isEmpty else {
+            dismiss()
+            return session.startListening()
+        }
         dismissed = false
-        session.submit(request)
+        session.retry()
     }
 
     func copyReply() {
@@ -366,6 +407,9 @@ final class HUDModel {
             session.stopListening()
         } else {
             if isComposing { cancelComposing() }
+            // A new request by voice: the last task's result goes, as it does for typing, so it can't flash back up
+            // between the mic closing and the new task's first status.
+            if !isTaskActive, !dismissed { dismiss() }
             session.startListening()
         }
     }
@@ -390,8 +434,21 @@ final class HUDModel {
         if !isTaskActive, !dismissed { dismiss() }
         isComposing = true
         planExpanded = planExpanded && isTaskActive
-        beginTyping()
-        focusToken += 1
+        composeGeneration += 1
+        guard isTaskActive || session.hasTask else {
+            beginTyping()
+            focusToken += 1
+            return
+        }
+        // Pausing freezes the Pilot before its next action, not during one: the field takes the keyboard only once the
+        // Pilot's typing has finished, so the rest of it can't land here (and a typed Return can't submit it).
+        let generation = composeGeneration
+        Task {
+            await session.untilActionsFinish()
+            guard isComposing, generation == composeGeneration else { return }
+            beginTyping()
+            focusToken += 1
+        }
     }
 
     func cancelComposing() {
@@ -408,9 +465,11 @@ final class HUDModel {
         draft = ""
         isComposing = false
         lastRequest = isTaskActive ? (request ?? text) : text
+        submitting = !isTaskActive
         Task {
             await endTyping(true)
             session.submit(text)
+            submitting = false
         }
     }
 

@@ -2,29 +2,11 @@ import AppKit
 import Observation
 import SwiftUI
 
-/// Command-line switches.
-struct LaunchOptions {
-    /// `--demo`: play the scripted session in a loop.
-    var demo = false
-    /// `--demo-scene <name>`: play up to that scene and hold it (implies --demo).
-    var scene: DemoSessionController.Scene?
-    /// `--capturable`: keep the HUD and overlay in screen captures (for screenshots of the UI itself).
-    var capturable = false
-    /// `--expand-plan`: open the plan list for every task.
-    var expandPlan = false
-    /// `--show setup|settings`: open that window at launch.
-    var show: String?
+extension LaunchOptions {
+    init() { self.init(arguments: CommandLine.arguments) }
 
-    init(arguments: [String] = CommandLine.arguments) {
-        demo = arguments.contains("--demo")
-        capturable = arguments.contains("--capturable")
-        expandPlan = arguments.contains("--expand-plan")
-        if let index = arguments.firstIndex(of: "--show"), index + 1 < arguments.count { show = arguments[index + 1] }
-        if let index = arguments.firstIndex(of: "--demo-scene"), index + 1 < arguments.count {
-            scene = DemoSessionController.Scene(rawValue: arguments[index + 1])
-            demo = true
-        }
-    }
+    /// The `--demo-scene` to hold, when it names one.
+    var scene: DemoSessionController.Scene? { demoScene.flatMap(DemoSessionController.Scene.init(rawValue:)) }
 }
 
 /// Wires the session, HUD, overlay, shortcuts and windows together.
@@ -54,15 +36,12 @@ final class AppModel {
                                             approvalMode: { settings.pilot.approval },
                                             listensToComputer: { settings.app.listenToComputerAudio })
         } else {
-            session = UnavailableSessionController()
+            session = LiveSessionController(settings: settings, brain: options.brain, audioFile: options.audioFile)
         }
         hud = HUDModel(session: session, settings: settings)
         hud.expandsPlanByDefault = options.expandPlan
         hud.autoHides = options.scene == nil
     }
-
-    /// The HUD's frame in global CG points, for the Takeover monitor. Thread-safe.
-    var hudFrame: HUDFrameBox? { hudController?.frameBox }
 
     func start() {
         let hudController = HUDController(model: hud, capturable: options.capturable)
@@ -70,11 +49,21 @@ final class AppModel {
         overlayController = OverlayController(model: overlay, capturable: options.capturable)
         hud.onReset = { [weak self] in self?.overlay.clear() }
         overlay.onTarget = { [weak hudController] rect in hudController?.avoid(target: rect) }
+        if let live = session as? LiveSessionController {
+            live.onNeedsSetup = { [weak self] in self?.showSetup() }
+            // The Pilot's clicks never land on the HUD: it moves off the point first.
+            live.moveHUDAside = { [weak hudController] point in hudController?.moveAside(from: point) }
+            // The Takeover tap reads the HUD's frame on its own thread, so clicks on Stop or Resume never pause.
+            live.start(hudFrame: hudController.frameBox)
+        }
 
         let events = session.events
+        let trace = options.trace
+        if trace { startTrace() }
         eventsTask = Task { [weak self] in
             for await event in events {
                 guard let self else { return }
+                if trace { EventTrace.write(EventTrace.line(event)) }
                 self.hud.apply(event)
                 self.overlay.apply(event)
             }
@@ -93,24 +82,45 @@ final class AppModel {
         }
         if let demo = session as? DemoSessionController {
             demo.start()
-        } else if options.show == nil, !permissions.requiredGranted || !keys.hasRequiredKeys {
+        } else if options.show == nil, options.run == nil, !permissions.requiredGranted || !keys.hasRequiredKeys {
             showSetup()
+        }
+        if let request = options.run { session.submit(request) }
+    }
+
+    /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes. The live transcript shows as its
+    /// length.
+    private func startTrace() {
+        let session = session, hud = hud
+        var last = ""
+        observeChanges {
+            let line = "hud \(hud.phase)" + (hud.phase == .paused ? " (\(session.notice ?? "You're in control."))" : "")
+                + " | request \(session.request.map { "\"\($0)\"" } ?? "-")"
+                + " | screen \(session.screenObserved ? "observed" : "off")"
+                + " | mic \(session.micLive ? "live" : "off")"
+                + " | computer audio \(session.computerAudioOn ? "on" : "off")"
+                + " | transcript \(session.partialTranscript.count) characters"
+            guard line != last else { return }
+            last = line
+            EventTrace.write(line)
         }
     }
 
     // MARK: Shortcuts and menu actions
 
-    /// Talk: toggles listening, or stops a running task.
+    /// Talk: toggles listening, or stops a running task (also one still being prepared, before its first status).
     func talk() {
-        if hud.isTaskActive, !session.micLive {
+        if hud.isTaskActive || session.hasTask, !session.micLive {
             hud.stop()
         } else {
+            session.prewarm()
             hud.toggleListening()
         }
     }
 
     /// Type: opens the HUD text field (a correction while a task runs).
     func type() {
+        session.prewarm()
         if hud.isComposing {
             hud.cancelComposing()
         } else {
@@ -141,7 +151,7 @@ final class AppModel {
     }
 
     func tryFirstTask() {
-        session.submit("Show me the Apple menu")
+        session.submit(FirstTask.request)
     }
 
     // MARK: Windows
@@ -165,7 +175,10 @@ final class AppModel {
         if settingsWindow == nil {
             let view = SettingsView(settings: settings,
                                     shortcutProblem: { [weak self] in self?.shortcutProblem($0, for: $1) },
-                                    recordingShortcut: { [weak self] in self?.recordingShortcut($0) })
+                                    recordingShortcut: { [weak self] in self?.recordingShortcut($0) },
+                                    computerAudioProblem: { [weak self] in
+                                        (self?.session as? LiveSessionController)?.computerAudioProblem
+                                    })
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.

@@ -8,12 +8,19 @@ public actor MicrophoneSource: AudioCaptureSource {
     private var engine: AVAudioEngine?
     private var pipeline: AudioPipeline?
     private var configurationObserver: (any NSObjectProtocol)?
+    /// Bumped by every start and stop. A start that finds it moved on after the permission prompt was stopped (or
+    /// replaced) meanwhile, and leaves the microphone closed.
+    private var token = 0
 
     public init() {}
 
+    /// Opens the microphone. Throws `CancellationError` when `stop()` or another `start()` came in while the first-use
+    /// permission prompt was up, so a stop can never be undone by a start still waiting on that prompt.
     public func start() async throws -> AudioCapture {
         stop()
+        let token = self.token
         try await Self.requireAccess()
+        guard token == self.token else { throw CancellationError() }
 
         let engine = AVAudioEngine()
         let (pipeline, capture) = AudioPipeline.make()
@@ -38,6 +45,7 @@ public actor MicrophoneSource: AudioCaptureSource {
     }
 
     public func stop() {
+        token += 1
         if let configurationObserver {
             NotificationCenter.default.removeObserver(configurationObserver)
         }

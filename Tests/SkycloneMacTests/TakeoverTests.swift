@@ -104,6 +104,111 @@ import Testing
         #expect(filter.handle(key(escape, at: 1.3)) == .doubleEscape)
     }
 
+    @Test func inputOverTheMovingHUDIsNotATakeover() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: .zero)
+        #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 600, y: 800), time: 0, isExcluded: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 600, y: 800), time: 0, isExcluded: true)) == .ignore)
+        // The anchor followed the pointer onto the HUD, so leaving it is measured from there.
+        #expect(filter.handle(move(602, 801)) == .ignore)
+        #expect(filter.handle(move(620, 801)) == .takeover)
+    }
+
+    @Test func passiveIgnoresTheUsersInputButStillStopsOnDoubleEscape() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: .zero)
+        filter.passive = true
+        #expect(filter.handle(move(400, 300)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 400, y: 300), time: 0)) == .ignore)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 400, y: 300), time: 0)) == .ignore)
+        #expect(filter.handle(key(0, at: 1.0)) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.0)) == .ignore)
+        #expect(filter.handle(key(escape, at: 2.0)) == .ignore)
+        #expect(filter.handle(key(escape, at: 2.3)) == .doubleEscape)
+
+        // Back to active: the pointer is measured from where the user left it, not where the step began.
+        filter.passive = false
+        #expect(filter.handle(move(401, 301)) == .ignore)
+        #expect(filter.handle(move(420, 300)) == .takeover)
+    }
+
+    @Test func passiveKeysStillBreakAnEscapePair() {
+        var filter = TakeoverFilter()
+        filter.passive = true
+        #expect(filter.handle(key(escape, at: 1.0)) == .ignore)
+        #expect(filter.handle(key(0, at: 1.1)) == .ignore)
+        #expect(filter.handle(key(escape, at: 1.2)) == .ignore)
+        #expect(filter.handle(key(escape, at: 1.3)) == .doubleEscape)
+    }
+
+    @Test func duringAReviewTravelToTheHUDIsTheUsersButActingElsewhereLeavesTheReview() {
+        let hud = CGRect(x: 1000, y: 800, width: 400, height: 120)
+        var filter = TakeoverFilter(excludedRects: [hud])
+        filter.reset(anchor: CGPoint(x: 100, y: 100))
+        filter.reviewing = true
+        filter.passive = true // a teach flag left over never hides a review's rules
+        #expect(filter.handle(move(600, 500)) == .ignore, "moving to the card")
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 0)) == .ignore, "a modifier alone")
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 1100, y: 850), time: 0)) == .ignore,
+                "answering on the HUD")
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 1100, y: 850), time: 0)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 600, y: 500), time: 0)) == .leftReview)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 600, y: 500), time: 0)) == .leftReview)
+        #expect(filter.handle(key(48, at: 1.0)) == .leftReview, "Cmd-Tab's Tab")
+        #expect(filter.handle(key(escape, at: 2.0)) == .ignore)
+        #expect(filter.handle(key(escape, at: 2.2)) == .doubleEscape)
+
+        // Answered: back to watching, measured from where the pointer is now.
+        filter.reviewing = false
+        filter.passive = false
+        #expect(filter.handle(move(601, 501)) == .ignore)
+        #expect(filter.handle(move(640, 500)) == .takeover)
+    }
+
+    @Test func pointerGraceLetsTheUserMoveBackButNotClickOrType() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: CGPoint(x: 1100, y: 850))
+        let back = TakeoverFilter.Input(kind: .mouseMoved, location: CGPoint(x: 400, y: 300), time: 0, inPointerGrace: true)
+        #expect(filter.handle(back) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 400, y: 300), time: 0, inPointerGrace: true))
+                == .takeover)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 0, inPointerGrace: true)) == .takeover)
+        // Once the grace is over, moving on from where the pointer came to rest is a takeover again.
+        #expect(filter.handle(move(402, 301)) == .ignore)
+        #expect(filter.handle(move(430, 300)) == .takeover)
+    }
+
+    @Test func theGraceCoversOneContinuousTripBackFromTheHUD() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: CGPoint(x: 700, y: 860))
+        filter.startTrip()
+        func graced(_ x: CGFloat, _ y: CGFloat, at time: Double) -> TakeoverFilter.Input {
+            TakeoverFilter.Input(kind: .mouseMoved, location: CGPoint(x: x, y: y), time: time, inPointerGrace: true)
+        }
+        // The hand sweeps from the Resume button back to the work, one move every ~10 ms.
+        #expect(filter.handle(graced(650, 780, at: 10.00)) == .ignore)
+        #expect(filter.handle(graced(560, 640, at: 10.01)) == .ignore)
+        #expect(filter.handle(graced(480, 520, at: 10.03)) == .ignore)
+        // The pointer rests, then moves again while the grace still runs: a new gesture, so a takeover.
+        #expect(filter.handle(graced(520, 520, at: 10.40)) == .takeover)
+        #expect(filter.handle(graced(560, 520, at: 10.41)) == .takeover, "the trip stays over")
+        // A new grace (the next Approve) starts a new trip.
+        filter.startTrip()
+        #expect(filter.handle(graced(300, 300, at: 12.00)) == .ignore)
+    }
+
+    @Test func movesOverTheHUDDontStartTheTripClock() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: CGPoint(x: 700, y: 860))
+        filter.startTrip()
+        let onHUD = TakeoverFilter.Input(kind: .mouseMoved, location: CGPoint(x: 705, y: 862), time: 5.0, isExcluded: true,
+                                         inPointerGrace: true)
+        #expect(filter.handle(onHUD) == .ignore)
+        // Leaving the HUD a moment later is still the trip back.
+        let off = TakeoverFilter.Input(kind: .mouseMoved, location: CGPoint(x: 600, y: 700), time: 5.5, inPointerGrace: true)
+        #expect(filter.handle(off) == .ignore)
+    }
+
     @Test func eventMaskCoversTheEvents() {
         for type in [CGEventType.mouseMoved, .leftMouseDown, .rightMouseDown, .scrollWheel, .keyDown, .flagsChanged] {
             #expect(TakeoverMonitor.eventMask & (CGEventMask(1) << CGEventMask(type.rawValue)) != 0)

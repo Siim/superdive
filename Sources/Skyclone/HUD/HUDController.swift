@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import Synchronization
 import SwiftUI
+import let SkycloneMac.SkycloneEventTag
 
 /// The HUD's frame in global CoreGraphics points (origin top-left of the primary display, y down),
 /// readable from any thread. The Takeover event tap reads it so clicks on the HUD (Stop, Resume) never
@@ -52,6 +53,7 @@ final class HUDController {
     @ObservationIgnored private var previousApp: NSRunningApplication?
     @ObservationIgnored private var activationObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var escapeMonitors: [Any] = []
+    @ObservationIgnored private var syntheticKeyMonitor: Any?
 
     init(model: HUDModel, capturable: Bool) {
         self.model = model
@@ -189,6 +191,18 @@ final class HUDController {
         pinned = CGPoint(x: frame.midX, y: edge == .bottom ? frame.minY : frame.maxY)
     }
 
+    /// Moves the HUD to the opposite edge at once when it covers `point` (global CG), also while the pointer is on it:
+    /// the Pilot is about to click there, and the HUD is left out of the screen it sees.
+    func moveAside(from point: CGPoint) {
+        guard visible, let primary = NSScreen.screens.first else { return }
+        let spot = ScreenGeometry.appKitRect(fromGlobal: CGRect(origin: point, size: .zero).insetBy(dx: -2, dy: -2),
+                                             primaryHeight: primary.frame.height)
+        guard panel.frame.intersects(spot) else { return }
+        edge = HUDPlacement.opposite(edge)
+        pinned = nil
+        place(animated: false)
+    }
+
     /// Moves the HUD to the opposite edge when it covers `target` (global CG), never while the pointer is on it.
     func avoid(target: CGRect) {
         guard visible, let primary = NSScreen.screens.first else { return }
@@ -242,6 +256,13 @@ final class HUDController {
                 }
             }
         }
+        // Keys the Pilot posts never reach the field, should any still be on their way: they're meant for the user's app,
+        // and a Return among them must not submit the Pilot's own text as a correction.
+        if syntheticKeyMonitor == nil {
+            syntheticKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
+                event.cgEvent?.getIntegerValueField(.eventSourceUserData) == SkycloneEventTag ? nil : event
+            }
+        }
         panel.allowsKey = true
         if !visible { show() }
         panel.makeKeyAndOrderFront(nil)
@@ -253,6 +274,10 @@ final class HUDController {
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
+        }
+        if let syntheticKeyMonitor {
+            NSEvent.removeMonitor(syntheticKeyMonitor)
+            self.syntheticKeyMonitor = nil
         }
         panel.allowsKey = false
         panel.makeFirstResponder(nil)

@@ -1,3 +1,4 @@
+import SkycloneMac
 import SwiftUI
 
 /// U7: a 480 pt window. One row per permission and key, each checked on its own, with live status.
@@ -11,17 +12,29 @@ struct SetupView: View {
             VStack(alignment: .leading, spacing: 18) {
                 header
                 SetupSection(title: "Permissions", footnote: "Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts. Status updates when you come back from System Settings.") {
-                    ForEach(Permission.allCases) { permission in
+                    let rows = Permission.setupRows.filter(\.isRequired)
+                    ForEach(rows, id: \.self) { permission in
                         PermissionRow(permission: permission, status: permissions.status(permission)) {
                             permissions.openSettings(for: permission)
                         }
-                        if permission != Permission.allCases.last { Divider() }
+                        if permission != rows.last { Divider() }
                     }
                 }
-                SetupSection(title: "Keys", footnote: "Keys are kept in your Keychain, never in files.") {
-                    ForEach(APIKeyKind.allCases) { kind in
+                SetupSection(title: "Keys", footnote: "Keys you paste are kept in your Keychain, never in files. The superdive command-line tool reads the same keys.") {
+                    ForEach(KeyKind.allCases.filter(\.isRequired), id: \.self) { kind in
                         KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
-                        if kind != APIKeyKind.allCases.last { Divider() }
+                    }
+                }
+                // U7: the microphone and ElevenLabs wait until voice is used; Superdive asks for them then.
+                SetupSection(title: "Voice (optional)", footnote: "Only to talk to Superdive or let it hear your computer's audio. You can skip this: Superdive asks the first time you use voice.") {
+                    ForEach(Permission.setupRows.filter { !$0.isRequired }, id: \.self) { permission in
+                        PermissionRow(permission: permission, status: permissions.status(permission)) {
+                            permissions.openSettings(for: permission)
+                        }
+                        Divider()
+                    }
+                    ForEach(KeyKind.allCases.filter { !$0.isRequired }, id: \.self) { kind in
+                        KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
                     }
                 }
                 PrivacyNote()
@@ -61,7 +74,7 @@ struct SetupView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button("Show me the Apple menu", action: tryIt)
+            Button(FirstTask.request, action: tryIt)
                 .disabled(!ready)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -93,6 +106,12 @@ struct PermissionRow: View {
     let status: PermissionStatus
     let open: () -> Void
 
+    /// Only the microphone can say it was refused; the other checks can't tell refused from not asked yet.
+    private var refused: Bool { status == .denied && permission == .microphone }
+    private var label: String {
+        status == .granted ? "Allowed" : refused ? "Not allowed" : "Not set up"
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: permission.symbol)
@@ -110,20 +129,20 @@ struct PermissionRow: View {
                         .padding(.vertical, 1)
                         .background(Capsule().fill(.quaternary))
                 }
-                Text(permission.purpose)
+                Text(permission.reason)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                StatusLabel(granted: status == .granted, text: status.label, warn: status == .denied)
+                StatusLabel(granted: status == .granted, text: label, warn: refused)
             }
             Spacer(minLength: 8)
             if status != .granted {
-                Button(permission == .microphone && status == .notAsked ? "Allow…" : "Open Settings", action: open)
+                Button(permission == .microphone && status == .notDetermined ? "Allow…" : "Open Settings", action: open)
                     .accessibilityHint("Opens \(permission.title) in System Settings")
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(permission.title), \(status.label)")
+        .accessibilityLabel("\(permission.title), \(label)")
     }
 }
 
@@ -141,7 +160,7 @@ struct StatusLabel: View {
 }
 
 struct KeyRow: View {
-    let kind: APIKeyKind
+    let kind: KeyKind
     let entry: KeyCenter.Entry
     let keys: KeyCenter
     @State private var replacing = false
@@ -208,7 +227,7 @@ struct PrivacyNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Where your data goes", systemImage: "lock.shield").font(.headline)
-            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; Jev also gets your request as text with your installed app names, to sort simple commands. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. The Brain you choose (Claude Code, Codex or Antigravity) gets your request as text, what the computer said recently when listening to computer audio is on, and a screenshot when it re-plans. Frames and audio stay in memory and are never saved, except one screenshot for a Codex re-plan, deleted as soon as Codex answers. Capture stops when a task pauses or ends.")
+            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; Jev also gets your request as text with your installed app names, to sort simple commands. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. Each time the Brain you choose (Claude Code, Codex or Antigravity) plans, it gets your request as text, the names and text of the front window's controls, what the computer said recently when listening to computer audio is on, and, for Claude Code and Codex, a screenshot. To save time, Superdive starts planning while you are still talking: the Brain may get your words so far, even if you then stop, but no screenshot until you have finished your request. Frames and audio stay in memory and are never saved, except the screenshot Codex needs, kept in a private temporary file until Codex answers. The screen is captured only while a task runs, and capture stops when it pauses or ends.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -1,69 +1,26 @@
 import AppKit
-import ApplicationServices
-import AVFoundation
-import CoreGraphics
 import Observation
+import SkycloneMac
 
-/// The privacy permissions Superdive asks for.
-enum Permission: String, CaseIterable, Identifiable, Sendable {
-    case screenRecording, accessibility, inputMonitoring, microphone
+extension Permission {
+    /// Setup's rows. Posting events is granted with Accessibility in System Settings, so it has no row of its own.
+    static let setupRows: [Permission] = [.screenRecording, .accessibility, .inputMonitoring, .microphone]
 
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .screenRecording: "Screen Recording"
-        case .accessibility: "Accessibility"
-        case .inputMonitoring: "Input Monitoring"
-        case .microphone: "Microphone"
-        }
-    }
-
-    var purpose: String {
-        switch self {
-        case .screenRecording: "To see the screen while a task runs, so it can find what to click."
-        case .accessibility: "To click and type for you, and read control names to aim precisely."
-        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over."
-        case .microphone: "To hear you when you press Talk. Only needed for voice."
-        }
-    }
+    /// Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts; the mic only for voice.
+    var isRequired: Bool { self != .microphone }
 
     var symbol: String {
         switch self {
         case .screenRecording: "rectangle.dashed.badge.record"
-        case .accessibility: "accessibility"
+        case .accessibility, .postEvents: "accessibility"
         case .inputMonitoring: "keyboard"
         case .microphone: "mic"
         }
     }
-
-    /// Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts.
-    var isRequired: Bool { self != .microphone }
-
-    var settingsURL: URL {
-        let anchor = switch self {
-        case .screenRecording: "Privacy_ScreenCapture"
-        case .accessibility: "Privacy_Accessibility"
-        case .inputMonitoring: "Privacy_ListenEvent"
-        case .microphone: "Privacy_Microphone"
-        }
-        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")!
-    }
 }
 
-enum PermissionStatus: Equatable, Sendable {
-    case granted, denied, notAsked
-
-    var label: String {
-        switch self {
-        case .granted: "Allowed"
-        case .denied: "Not allowed"
-        case .notAsked: "Not set up"
-        }
-    }
-}
-
-/// Live permission status, re-checked when Superdive becomes active and every 2 s while Setup is open.
+/// Live permission status for Setup, from `Permissions` (the one implementation, shared with the CLI). Re-checked when
+/// Superdive becomes active and every 2 s while Setup is open.
 @MainActor
 @Observable
 final class PermissionCenter {
@@ -80,47 +37,30 @@ final class PermissionCenter {
     }
 
     var requiredGranted: Bool {
-        Permission.allCases.filter(\.isRequired).allSatisfy { statuses[$0] == .granted }
+        Permission.setupRows.filter(\.isRequired).allSatisfy { statuses[$0] == .granted }
     }
 
-    func status(_ permission: Permission) -> PermissionStatus { statuses[permission] ?? .notAsked }
+    func status(_ permission: Permission) -> PermissionStatus { statuses[permission] ?? .notDetermined }
 
     func refresh() {
-        var next: [Permission: PermissionStatus] = [:]
-        next[.screenRecording] = CGPreflightScreenCaptureAccess() ? .granted : .notAsked
-        next[.accessibility] = AXIsProcessTrusted() ? .granted : .notAsked
-        next[.inputMonitoring] = CGPreflightListenEventAccess() ? .granted : .notAsked
-        next[.microphone] = switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: .granted
-        case .denied, .restricted: .denied
-        case .notDetermined: .notAsked
-        @unknown default: .notAsked
-        }
+        let next = Dictionary(uniqueKeysWithValues: Permission.setupRows.map { ($0, Permissions.status($0)) })
         if next != statuses { statuses = next }
     }
 
-    /// Asks the system first where that adds Superdive to the list, then opens the right Settings pane.
+    /// Asks the system first where that adds Superdive to the list, then opens the right Settings pane. An unasked
+    /// microphone gets the system prompt instead.
     func openSettings(for permission: Permission) {
-        switch permission {
-        case .screenRecording:
-            if status(.screenRecording) != .granted { _ = CGRequestScreenCaptureAccess() }
-        case .inputMonitoring:
-            if status(.inputMonitoring) != .granted { _ = CGRequestListenEventAccess() }
-        case .accessibility:
-            // Prompting is what adds Superdive to the Accessibility list.
-            if status(.accessibility) != .granted {
-                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(options)
+        if permission == .microphone, status(.microphone) == .notDetermined {
+            Task {
+                await Permissions.request(.microphone)
+                refresh()
             }
-        case .microphone:
-            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-                    Task { @MainActor in self?.refresh() }
-                }
-                return
-            }
+            return
         }
-        NSWorkspace.shared.open(permission.settingsURL)
+        Task {
+            if status(permission) != .granted { await Permissions.request(permission) }
+            Permissions.openSettings(for: permission)
+        }
     }
 
     func startPolling() {

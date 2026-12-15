@@ -79,6 +79,21 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
         store.stats()
     }
 
+    /// Encodes the newest frame `count` times at `detail`'s size, as `observe` does, and returns that size and each
+    /// encode's time in ms. For `superdive bench`: `stats()` mixes every size and is empty until something observes.
+    public func encodeTimes(detail: FrameDetail, count: Int) async throws -> (pixelSize: CGSize, milliseconds: [Double]) {
+        guard isRunning else {
+            throw SkycloneError.refused("Screen capture is not running. Call start() first.")
+        }
+        let stored = try await store.waitForFrame(after: nil)
+        let size = EyesGeometry.encodeSize(sourcePixelSize: stored.bufferSize.cgSize, detail: detail, settings: settings)
+        var times: [Double] = []
+        for _ in 0..<max(1, count) {
+            times.append(try encoder.encode(stored.pixelBuffer, targetWidth: size.width, targetHeight: size.height).encodeMs)
+        }
+        return (size.cgSize, times)
+    }
+
     // MARK: - Eyes protocol
 
     public func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {

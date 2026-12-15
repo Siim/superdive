@@ -73,7 +73,9 @@ import Testing
 
     @Test func everyPermissionExplainsItself() {
         for permission in Permission.allCases {
+            #expect(!permission.title.isEmpty)
             #expect(!permission.reason.isEmpty)
         }
+        #expect(Permission.postEvents.title == Permission.accessibility.title, "granted in the same System Settings list")
     }
 }

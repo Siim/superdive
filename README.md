@@ -31,7 +31,11 @@ swift build && swift test
 scripts/bundle.sh          # dist/Superdive.app and dist/superdive (the CLI)
 ```
 
-Keys are never stored in this repository. Paste them in Superdive's Setup window (saved in the Keychain), or for the CLI set `JEV_API_KEY` and `ELEVENLABS_API_KEY`, or put them in `~/.config/superdive/dev.env`.
+Keys are never stored in this repository. Paste them in Superdive's Setup window (saved in the Keychain, where the CLI reads them too), or set `JEV_API_KEY` and `ELEVENLABS_API_KEY`, or put them in `~/.config/superdive/dev.env`. Keys saved under the old Skyclone names still work. The first time the CLI reads a key the app saved, macOS asks whether it may; choose Always Allow. An ad-hoc signed build asks again after each rebuild.
+
+To see where time goes, turn on Settings › Show the debug strip in the HUD: it shows the last decision's observe, Jev and act times, how long the Brain took to send its first step, and the task's Jev tokens.
+
+The app takes `--run "<request>"` to start a task at launch (for automation), `--brain claude-code|codex|antigravity|none` to override the Brain for one launch, `--audio-file <path>` to make the Talk shortcut play that file into Scribe instead of opening the mic (make one silently with `say -o cmd.aiff "open Calculator"`), `--capturable` to keep its own windows in screen captures, and `--demo` to play a scripted session without the engine.
 
 ## CLI
 
@@ -39,7 +43,8 @@ Keys are never stored in this repository. Paste them in Superdive's Setup window
 superdive point "the Apple menu"                       # where Jev finds it and which control it snaps to
 superdive run "open Calculator and compute 12 times 7"
 superdive listen                                       # talk; each committed sentence runs
-superdive bench                                        # capture fps, encode and Jev latency
+superdive bench                                        # capture fps; encode and Jev p50/p95 at 768 and 1024 px; hit-test; click
+superdive bench --click off                            # without the clicks (they land on a small pad of the bench's own)
 ```
 
 ## How it's built

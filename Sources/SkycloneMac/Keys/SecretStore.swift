@@ -26,21 +26,48 @@ public struct KeychainError: Error, Equatable, Sendable, CustomStringConvertible
 }
 
 /// Generic passwords in the login Keychain under one service.
+///
+/// `readFallbacks` are older services read when `service` has no item, so keys saved before a rename keep working.
+/// Writes go to `service` only; `delete` also removes the fallback items, so a deleted key can't come back from one.
 public struct KeychainSecretStore: SecretStore {
     public let service: String
+    public let readFallbacks: [String]
 
-    public init(service: String = KeyStore.service) {
+    public init(service: String = KeyStore.service, readFallbacks: [String] = []) {
         self.service = service
+        self.readFallbacks = readFallbacks
     }
 
-    private func query(_ account: String) -> [String: Any] {
+    private func query(_ account: String, service: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
          kSecAttrAccount as String: account]
     }
 
     public func read(account: String) throws -> String? {
-        var query = query(account)
+        try Self.firstSecret(in: [service] + readFallbacks) { try read(account: account, service: $0) }
+    }
+
+    /// The first non-blank secret `read` finds among `services`, in order. A service that can't be read (access denied
+    /// at the prompt, no UI allowed over SSH) or holds a blank item doesn't hide the ones after it; the first error is
+    /// thrown only when none of them has a secret.
+    static func firstSecret(in services: [String], read: (String) throws -> String?) throws -> String? {
+        var firstError: (any Error)?
+        for service in services {
+            do {
+                if let secret = try read(service), !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return secret
+                }
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if let firstError { throw firstError }
+        return nil
+    }
+
+    private func read(account: String, service: String) throws -> String? {
+        var query = query(account, service: service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -58,14 +85,17 @@ public struct KeychainSecretStore: SecretStore {
 
     public func write(_ secret: String, account: String) throws {
         let data = Data(secret.utf8)
-        let update = SecItemUpdate(query(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let update = SecItemUpdate(query(account, service: service) as CFDictionary,
+                                   [kSecValueData as String: data] as CFDictionary)
         switch update {
         case errSecSuccess:
             return
         case errSecItemNotFound:
-            var item = query(account)
+            var item = query(account, service: service)
             item[kSecValueData as String] = data
-            item[kSecAttrLabel as String] = "Skyclone \(account) API key"
+            // Never synced or restored to another Mac; readable while the screen is locked once unlocked after boot.
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            item[kSecAttrLabel as String] = "Superdive \(KeyKind(rawValue: account)?.displayName ?? account) API key"
             let status = SecItemAdd(item as CFDictionary, nil)
             guard status == errSecSuccess else { throw KeychainError(status: status) }
         default:
@@ -74,7 +104,9 @@ public struct KeychainSecretStore: SecretStore {
     }
 
     public func delete(account: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError(status: status) }
+        for service in [service] + readFallbacks {
+            let status = SecItemDelete(query(account, service: service) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError(status: status) }
+        }
     }
 }

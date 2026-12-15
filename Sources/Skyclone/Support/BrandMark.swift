@@ -63,23 +63,43 @@ enum BrandMark {
         }
     }
 
-    /// 18 pt template images for the menu bar status item; the sensing one carries a dot at the top right.
-    static func menuBarImage(sensing: Bool) -> NSImage { sensing ? sensingImage : idleImage }
+    /// 18 pt template images for the menu bar status item. While the mic is live or the screen is observed it carries a
+    /// dot at the top right; while computer audio is on, a ring at the bottom right, so that state shows on its own
+    /// (U8) also when the HUD is hidden.
+    static func menuBarImage(sensing: Bool, computerAudio: Bool = false) -> NSImage {
+        menuBarImages[(sensing ? 1 : 0) + (computerAudio ? 2 : 0)]
+    }
 
-    private static let idleImage = makeMenuBarImage(sensing: false)
-    private static let sensingImage = makeMenuBarImage(sensing: true)
+    static func menuBarDescription(sensing: Bool, computerAudio: Bool) -> String {
+        switch (sensing, computerAudio) {
+        case (false, false): "Superdive"
+        case (true, false): "Superdive, active"
+        case (false, true): "Superdive, computer audio on"
+        case (true, true): "Superdive, active, computer audio on"
+        }
+    }
 
-    private static func makeMenuBarImage(sensing: Bool) -> NSImage {
-        let image = NSImage(size: NSSize(width: sensing ? 22 : 18, height: 18), flipped: true) { rect in
+    private static let menuBarImages = [(false, false), (true, false), (false, true), (true, true)]
+        .map { makeMenuBarImage(sensing: $0.0, computerAudio: $0.1) }
+
+    private static func makeMenuBarImage(sensing: Bool, computerAudio: Bool) -> NSImage {
+        let badged = sensing || computerAudio
+        let image = NSImage(size: NSSize(width: badged ? 22 : 18, height: 18), flipped: true) { rect in
             drawGlyph(in: CGRect(x: 0.5, y: 0.5, width: 17, height: 17), color: .black)
             NSColor.black.setFill()
+            NSColor.black.setStroke()
             if sensing {
                 NSBezierPath(ovalIn: CGRect(x: rect.maxX - 5, y: 1, width: 5, height: 5)).fill()
+            }
+            if computerAudio {
+                let ring = NSBezierPath(ovalIn: CGRect(x: rect.maxX - 5.5, y: 11.5, width: 5, height: 5))
+                ring.lineWidth = 1.2
+                ring.stroke()
             }
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = sensing ? "Superdive, active" : "Superdive"
+        image.accessibilityDescription = menuBarDescription(sensing: sensing, computerAudio: computerAudio)
         return image
     }
 

@@ -4,12 +4,11 @@ import struct SkycloneCore.PilotSettings
 import struct SkycloneCore.ServiceSettings
 import enum SkycloneCore.HarnessKind
 import enum SkycloneCore.ApprovalMode
+import enum SkycloneCore.BrainFactory
+import enum SkycloneMac.CursorSpeed
 
 /// How the cursor travels to a target. Instant promises feedback (the outline), not a preview.
-enum CursorSpeed: String, Codable, CaseIterable, Sendable, Identifiable {
-    case instant, fast, slow
-    var id: String { rawValue }
-
+extension CursorSpeed {
     var label: String {
         switch self {
         case .instant: "Instant"
@@ -49,25 +48,6 @@ struct AppPreferences: Codable, Equatable, Sendable {
     }
 }
 
-/// Suggested Brain models per harness. The field stays free text, so new models need no update.
-enum BrainModels {
-    static func suggested(for harness: HarnessKind) -> [String] {
-        switch harness {
-        case .claudeCode: ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"]
-        case .codex: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"]
-        case .antigravity: ["flash", "pro"]
-        }
-    }
-
-    static func efforts(for harness: HarnessKind) -> [String] {
-        switch harness {
-        case .claudeCode: ["low", "medium", "high", "max"]
-        case .codex: ["minimal", "low", "medium", "high"]
-        case .antigravity: []
-        }
-    }
-}
-
 /// Settings persisted in UserDefaults as JSON-encoded Codable values. Writes happen on every change.
 @MainActor
 @Observable
@@ -94,12 +74,12 @@ final class SettingsStore {
     /// Picks a harness and, when the current model belongs to another harness, its first suggested model.
     func selectHarness(_ harness: HarnessKind) {
         guard service.brain != harness else { return }
-        let previous = BrainModels.suggested(for: service.brain)
+        let previous = BrainFactory.suggestedModels(for: service.brain)
         service.brain = harness
         if previous.contains(service.brainModel) || service.brainModel.isEmpty {
-            service.brainModel = BrainModels.suggested(for: harness).first ?? ""
+            service.brainModel = BrainFactory.defaultModel(for: harness)
         }
-        let efforts = BrainModels.efforts(for: harness)
+        let efforts = BrainFactory.efforts[harness] ?? []
         if !efforts.isEmpty, !efforts.contains(service.brainEffort) { service.brainEffort = "low" }
     }
 

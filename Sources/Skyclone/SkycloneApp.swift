@@ -27,13 +27,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
-/// The status item: the template mark, with a dot while Superdive is sensing (mic, screen or computer audio).
+/// The status item: the template mark, with a dot while the mic is live or the screen is observed, and a ring while
+/// computer audio is on.
 struct MenuBarLabel: View {
     let session: any SessionController
 
     var body: some View {
-        Image(nsImage: BrandMark.menuBarImage(sensing: session.isSensing))
-            .accessibilityLabel(session.isSensing ? "Superdive, active" : "Superdive")
+        let sensing = session.micLive || session.screenObserved
+        Image(nsImage: BrandMark.menuBarImage(sensing: sensing, computerAudio: session.computerAudioOn))
+            .accessibilityLabel(BrandMark.menuBarDescription(sensing: sensing, computerAudio: session.computerAudioOn))
     }
 }
 

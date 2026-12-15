@@ -1,7 +1,7 @@
 import Foundation
 import SkycloneCore
 
-/// The two API keys Skyclone uses.
+/// The two API keys Superdive uses.
 public enum KeyKind: String, Sendable, CaseIterable {
     case jev
     case elevenLabs = "elevenlabs"
@@ -41,26 +41,31 @@ public struct ResolvedKey: Sendable, Equatable, CustomStringConvertible, CustomD
     public var debugDescription: String { description }
 }
 
-/// The Jev and ElevenLabs keys. Lookup order: Keychain, then environment variables, then the developer file
-/// `~/.config/skyclone/dev.env` (`KEY=VALUE` lines). `save` and `delete` change only the Keychain.
+/// The Jev and ElevenLabs keys, shared by the app and the CLI. Lookup order: the Keychain (service
+/// `com.haugas.superdive`, then the older `com.haugas.skyclone`), environment variables, then the developer files
+/// `~/.config/superdive/dev.env` and the older `~/.config/skyclone/dev.env` (`KEY=VALUE` lines).
+/// `save` and `delete` change only the Keychain.
 public struct KeyStore: Sendable {
-    public static let service = "com.haugas.skyclone"
-    public static var defaultDevFile: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appending(path: ".config/skyclone/dev.env")
-    }
+    public static let service = "com.haugas.superdive"
+    /// Read only, so keys saved before the rename keep working.
+    public static let legacyService = "com.haugas.skyclone"
+    public static var defaultDevFile: URL { home.appending(path: ".config/superdive/dev.env") }
+    public static var legacyDevFile: URL { home.appending(path: ".config/skyclone/dev.env") }
+    private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
 
-    private let secrets: any SecretStore
+    // Internal, not private, so tests can check what the defaults read.
+    let secrets: any SecretStore
     private let environment: [String: String]
-    private let devFile: URL?
+    let devFiles: [URL]
     private let transport: any KeyTestTransport
 
-    public init(secrets: any SecretStore = KeychainSecretStore(),
+    public init(secrets: any SecretStore = KeychainSecretStore(readFallbacks: [KeyStore.legacyService]),
                 environment: [String: String] = ProcessInfo.processInfo.environment,
-                devFile: URL? = KeyStore.defaultDevFile,
+                devFiles: [URL] = [KeyStore.defaultDevFile, KeyStore.legacyDevFile],
                 transport: any KeyTestTransport = URLSession(configuration: .ephemeral)) {
         self.secrets = secrets
         self.environment = environment
-        self.devFile = devFile
+        self.devFiles = devFiles
         self.transport = transport
     }
 
@@ -75,7 +80,8 @@ public struct KeyStore: Sendable {
                 return ResolvedKey(value: value, source: .environment(variable: name))
             }
         }
-        if let devFile, let text = try? String(contentsOf: devFile, encoding: .utf8) {
+        for devFile in devFiles {
+            guard let text = try? String(contentsOf: devFile, encoding: .utf8) else { continue }
             let values = Self.parseDevFile(text)
             for name in kind.variableNames {
                 if let value = Self.clean(values[name]) {
@@ -105,7 +111,7 @@ public struct KeyStore: Sendable {
         try secrets.write(key, account: kind.account)
     }
 
-    /// Deletes the saved key. Environment and dev-file keys are untouched.
+    /// Deletes the saved key, also from the older Keychain service. Environment and dev-file keys are untouched.
     public func delete(_ kind: KeyKind) throws {
         try secrets.delete(account: kind.account)
     }

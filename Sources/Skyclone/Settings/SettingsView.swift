@@ -1,4 +1,5 @@
 import SkycloneCore
+import SkycloneMac
 import SwiftUI
 
 /// Settings, saved as you change them (UserDefaults, Codable).
@@ -6,6 +7,8 @@ struct SettingsView: View {
     @Bindable var settings: SettingsStore
     let shortcutProblem: (Shortcut, HotKeyCenter.Slot) -> String?
     let recordingShortcut: (Bool) -> Void
+    /// Why computer audio went off although it was turned on.
+    var computerAudioProblem: () -> String? = { nil }
     @State private var advanced = false
 
     var body: some View {
@@ -20,7 +23,7 @@ struct SettingsView: View {
                     ThresholdsView(settings: settings)
                 }
                 Toggle("Show the debug strip in the HUD", isOn: $settings.app.showDebugStrip)
-                    .help("Last decision's observe, reflex and act times, and the task's Jev usage")
+                    .help("Last decision's observe, reflex and act times, the Brain's wait for its first step, and the task's Jev usage")
             }
         }
         .formStyle(.grouped)
@@ -36,8 +39,8 @@ struct SettingsView: View {
                 ForEach(HarnessKind.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             SuggestedField(title: "Model", text: $settings.service.brainModel,
-                           suggestions: BrainModels.suggested(for: settings.service.brain))
-            let efforts = BrainModels.efforts(for: settings.service.brain)
+                           suggestions: BrainFactory.suggestedModels(for: settings.service.brain))
+            let efforts = BrainFactory.efforts[settings.service.brain] ?? []
             if efforts.isEmpty {
                 LabeledContent("Effort") { Text("Not used by \(settings.service.brain.label)").foregroundStyle(.secondary) }
             } else {
@@ -91,7 +94,7 @@ struct SettingsView: View {
                 }
             }
             Picker("Cursor speed", selection: $settings.app.cursorSpeed) {
-                ForEach(CursorSpeed.allCases) { Text($0.label).tag($0) }
+                ForEach(CursorSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
         } header: {
@@ -109,7 +112,12 @@ struct SettingsView: View {
         } header: {
             Text("Listening")
         } footer: {
-            Text("Lets you say “reply to what she just said”. What the computer says is transcribed by ElevenLabs and kept in memory for 5 minutes only.")
+            VStack(alignment: .leading, spacing: 4) {
+                if let problem = computerAudioProblem(), !settings.app.listenToComputerAudio {
+                    Text(problem).foregroundStyle(.red)
+                }
+                Text("Lets you say “reply to what she just said”. What the computer says is transcribed by ElevenLabs and kept in memory for 5 minutes only. Turning this off forgets it.")
+            }
         }
     }
 

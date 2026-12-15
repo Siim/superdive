@@ -1,0 +1,553 @@
+import Foundation
+import SkycloneCore
+import Synchronization
+import Testing
+
+// The live session's pure pieces, compiled in through the AppUIShared*.swift symlinks (Sources/Skyclone/Logic).
+
+/// Polls `condition` for up to a second.
+private func until(_ condition: () -> Bool) async {
+    for _ in 0..<200 {
+        if condition() { return }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+@Suite struct ReviewGateTests {
+    let send = Step(kind: .click, target: "the Send button", risky: true)
+
+    @Test func theUsersAnswerResumesThePilot() async {
+        let gate = ReviewGate()
+        let review = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.mode(ofRequest: 1) != nil }
+        #expect(gate.isPending)
+        gate.answer(true)
+        #expect(await review.value)
+        #expect(!gate.isPending)
+    }
+
+    @Test func cancelDeclines() async {
+        let gate = ReviewGate()
+        let review = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending }
+        gate.cancel()
+        #expect(await review.value == false)
+    }
+
+    @Test func stoppingThePilotsTaskDeclines() async {
+        let gate = ReviewGate()
+        let review = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending }
+        review.cancel()
+        #expect(await review.value == false)
+        #expect(!gate.isPending)
+    }
+
+    @Test func aTaskAlreadyStoppedIsDeclinedAtOnce() async {
+        let gate = ReviewGate()
+        let review = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await gate.confirm(send, mode: .countdown(.seconds(8)))
+        }
+        #expect(await review.value == false)
+        #expect(!gate.isPending)
+        // Its mode is still readable, so the session never waits for a request that came and went.
+        #expect(gate.mode(ofRequest: 1) == .countdown(.seconds(8)))
+    }
+
+    @Test func eachRequestsModeIsReadableOnceAsked() async {
+        let gate = ReviewGate()
+        #expect(gate.mode(ofRequest: 1) == nil)
+        let first = Task { await gate.confirm(send, mode: .countdown(.seconds(5))) }
+        await until { gate.mode(ofRequest: 1) != nil }
+        #expect(gate.mode(ofRequest: 1) == .countdown(.seconds(5)))
+        #expect(gate.mode(ofRequest: 2) == nil)
+        gate.answer(true)
+        _ = await first.value
+
+        let second = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.mode(ofRequest: 2) != nil }
+        #expect(gate.mode(ofRequest: 2) == .explicit)
+        gate.answer(false)
+        #expect(await second.value == false)
+    }
+
+    @Test func anAnswerWithNothingPendingIsIgnored() async {
+        let gate = ReviewGate()
+        gate.answer(true)
+        let review = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending }
+        #expect(gate.isPending, "the stray approval didn't carry over")
+        gate.cancel()
+        #expect(await review.value == false)
+    }
+
+    @Test func aNewerRequestDeclinesAStaleOne() async {
+        let gate = ReviewGate()
+        let stale = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending }
+        let fresh = Task { await gate.confirm(send, mode: .explicit) }
+        #expect(await stale.value == false)
+        await until { gate.mode(ofRequest: 2) != nil }
+        gate.answer(true)
+        #expect(await fresh.value)
+    }
+
+    @Test func aNumberedAnswerReachesOnlyItsRequest() async {
+        let gate = ReviewGate()
+        let first = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 1) }
+        // A card left over from a request that has ended can't approve a newer one.
+        let second = Task { await gate.confirm(send, mode: .explicit) }
+        #expect(await first.value == false)
+        await until { gate.isPending(request: 2) }
+        gate.answer(true, request: 1)
+        #expect(gate.isPending(request: 2))
+        gate.answer(true, request: 2)
+        #expect(await second.value)
+    }
+
+    @Test func pendingIsKnownPerRequest() async {
+        let gate = ReviewGate()
+        let first = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 1) }
+        #expect(!gate.isPending(request: 2))
+        let second = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 2) }
+        #expect(!gate.isPending(request: 1), "the newer request declined it")
+        #expect(await first.value == false)
+        gate.decline(request: 1) // stale: leaves the newer one waiting
+        #expect(gate.isPending(request: 2))
+        gate.decline(request: 2)
+        #expect(await second.value == false)
+    }
+
+    @Test func everyWayAReviewEndsIsReported() async {
+        let gate = ReviewGate()
+        let ended = Mutex<[Int]>([])
+        gate.onResolve = { number in ended.withLock { $0.append(number) } }
+        // Answered.
+        let first = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 1) }
+        gate.answer(true)
+        _ = await first.value
+        // Replaced by a newer request, which is then cancelled (Stop).
+        let second = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 2) }
+        let third = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 3) }
+        gate.cancel()
+        _ = await (second.value, third.value)
+        // The Pilot's task is cancelled.
+        let fourth = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 4) }
+        fourth.cancel()
+        _ = await fourth.value
+        #expect(ended.withLock { $0 } == [1, 2, 3, 4])
+    }
+}
+
+@Suite struct TaskWatchTests {
+    let send = Step(kind: .click, target: "the Send button", risky: true)
+    let export = Step(kind: .point, target: "Export", text: "Click Export", doneWhen: "the Export sheet is open")
+
+    func pass(_ events: [PilotEvent], _ watch: inout TaskWatch) -> [Bool] {
+        events.map { watch.passes($0) }
+    }
+
+    @Test func whilePausedOnlyPausedReviewsAndTheEndReachTheHUD() {
+        var watch = TaskWatch()
+        #expect(pass([.state(.acting), .state(.paused)], &watch) == [true, true])
+        #expect(watch.paused)
+        // The Pilot goes on planning, waiting and asking while paused; it acts only after Resume.
+        let meanwhile: [PilotEvent] = [.state(.planning), .note("Plan updated"), .plan(Plan(steps: [send])),
+                                       .state(.waiting), .state(.acting), .confirm(send), .state(.confirming),
+                                       .state(.acting), .state(.routing)]
+        #expect(pass(meanwhile, &watch) == [false, true, true, false, false, true, true, false, false])
+        watch.resumed()
+        #expect(pass([.state(.acting)], &watch) == [true])
+    }
+
+    @Test func heldPausedWithoutThePilotSayingSo() {
+        var watch = TaskWatch()
+        // Resume was pressed, then the user took over again before the Pilot went on (it is still paused).
+        _ = watch.passes(.state(.paused))
+        watch.resumed()
+        watch.hold()
+        #expect(watch.paused)
+        #expect(pass([.state(.acting), .state(.planning)], &watch) == [false, false])
+        #expect(pass([.state(.stopped)], &watch) == [true])
+        #expect(!watch.paused)
+    }
+
+    @Test func theRunsEndShowsAndClearsPaused() {
+        var watch = TaskWatch()
+        _ = watch.passes(.state(.paused))
+        #expect(pass([.outcome(.stopped("Stopped.")), .state(.stopped)], &watch) == [true, true])
+        #expect(!watch.paused)
+        #expect(pass([.state(.routing)], &watch) == [true])
+    }
+
+    let file = Step(kind: .point, target: "File", text: "Click File", doneWhen: "the File menu is open")
+
+    @Test func aLessonIsTheUsersAcrossItsSteps() {
+        var watch = TaskWatch()
+        _ = pass([.state(.routing), .plan(Plan(steps: [file])), .step(index: 0, file), .state(.acting)], &watch)
+        #expect(watch.teaching, "locating a point target never acts")
+        _ = pass([.annotation(.zero, label: "Click File"), .state(.waiting)], &watch)
+        #expect(watch.teaching)
+        // The rest of the plan streams in while the user clicks.
+        _ = pass([.plan(Plan(steps: [file, export]))], &watch)
+        #expect(watch.teaching)
+        // The user did it; the Pilot moves on and locates the next point while they keep moving the pointer.
+        _ = pass([.stepFinished(index: 0), .step(index: 1, export), .state(.acting)], &watch)
+        #expect(watch.teaching)
+        _ = pass([.annotation(.zero, label: "Click Export"), .state(.waiting), .stepFinished(index: 1)], &watch)
+        #expect(watch.teaching)
+        // A step that acts ends it before it acts.
+        _ = pass([.plan(Plan(steps: [file, export, send])), .step(index: 2, send)], &watch)
+        #expect(!watch.teaching)
+    }
+
+    @Test func aPlanThatOnlyPointsIsTheUsersWithoutWaitingForThem() {
+        var watch = TaskWatch()
+        let apple = Step(kind: .point, target: "the Apple menu")
+        _ = pass([.state(.routing), .note("Fast path"), .plan(Plan(steps: [apple])), .step(index: 0, apple),
+                  .state(.acting)], &watch)
+        #expect(watch.teaching, "Setup's first task: moving the pointer doesn't pause it")
+        // A plan that also clicks: its point steps are the Pilot's work like any other.
+        _ = pass([.plan(Plan(steps: [apple, send]))], &watch)
+        #expect(!watch.teaching)
+        var mixed = TaskWatch()
+        _ = pass([.plan(Plan(steps: [apple, send])), .step(index: 0, apple)], &mixed)
+        #expect(!mixed.teaching)
+    }
+
+    @Test func aNewRunOrTheEndStartsOver() {
+        var watch = TaskWatch()
+        _ = pass([.plan(Plan(steps: [export])), .step(index: 0, export)], &watch)
+        #expect(watch.teaching)
+        _ = watch.passes(.state(.stopped))
+        #expect(!watch.teaching)
+        _ = pass([.plan(Plan(steps: [export])), .step(index: 0, export)], &watch)
+        _ = watch.passes(.state(.routing))
+        #expect(!watch.teaching)
+    }
+
+    @Test func aContingencyOrScrollInsideAPointStepIsThePilotsWork() {
+        var watch = TaskWatch()
+        _ = pass([.step(index: 0, export), .state(.acting), .note("Unless a cookie banner covers the page")], &watch)
+        #expect(!watch.teaching)
+        _ = pass([.target(.zero, label: "Accept"), .note("Scrolling to look for Export")], &watch)
+        #expect(!watch.teaching)
+        // A loading wait before the annotation is not the user's turn either.
+        _ = pass([.state(.waiting)], &watch)
+        #expect(!watch.teaching)
+        _ = pass([.annotation(.zero, label: "Click Export"), .state(.waiting)], &watch)
+        #expect(watch.teaching)
+        _ = watch.passes(.note("Looking again"))
+        #expect(!watch.teaching)
+    }
+
+    @Test func aDroppedReviewHidesItsConfirmingState() {
+        var watch = TaskWatch()
+        _ = watch.passes(.confirm(send))
+        watch.dropReview()
+        #expect(pass([.state(.confirming), .state(.confirming)], &watch) == [false, true])
+    }
+}
+
+@Suite struct SessionRelayTests {
+    /// What `Pilot.run` emits last: usage, the outcome, then the closing state.
+    func closing(_ outcome: Outcome, _ state: PilotState) -> [PilotEvent] {
+        [.usage(Usage(input: 10, output: 2)), .outcome(outcome), .state(state)]
+    }
+
+    /// Which of `events` reach the HUD.
+    func pass(_ events: [PilotEvent], _ relay: inout SessionRelay) -> [Bool] {
+        events.map { relay.passes($0) }
+    }
+
+    @Test func everythingPassesWithoutACorrection() {
+        var relay = SessionRelay()
+        relay.runStarted()
+        let events: [PilotEvent] = [.state(.routing), .state(.acting), .note("Fast path")] + closing(.done(nil), .done)
+        #expect(pass(events, &relay) == Array(repeating: true, count: events.count))
+    }
+
+    @Test func aReplacedRunsOutcomeAndClosingStateAreHeldBack() {
+        var relay = SessionRelay()
+        relay.runStarted()
+        #expect(pass([.state(.acting)], &relay) == [true])
+        relay.replaceRun()
+        let stopped = pass(closing(.stopped("Stopped. Nothing sent."), .stopped), &relay)
+        #expect(stopped == [true, false, false], "usage still counts towards the task")
+
+        relay.runStarted()
+        #expect(pass([.state(.routing), .state(.planning)] + closing(.done("Sent."), .done), &relay) == [true, true, true, true, true])
+    }
+
+    @Test func aRunThatAlreadyReportedHoldsNothing() {
+        var relay = SessionRelay()
+        relay.runStarted()
+        #expect(pass(closing(.done(nil), .done), &relay) == [true, true, true])
+        relay.replaceRun()
+        relay.runStarted()
+        #expect(pass(closing(.failed("Couldn't find Export."), .failed), &relay) == [true, true, true])
+    }
+
+    @Test func anOutcomeStillQueuedWhenTheCorrectionCameIsHeld() {
+        var relay = SessionRelay()
+        relay.runStarted()
+        // The run finished, but its closing events hadn't been relayed yet when the correction came in.
+        relay.replaceRun()
+        relay.runStarted()
+        #expect(pass(closing(.done(nil), .done), &relay) == [true, false, false])
+        #expect(pass([.state(.routing)] + closing(.done(nil), .done), &relay) == [true, true, true, true])
+    }
+
+    @Test func onlyOneClosingStateIsHeld() {
+        var relay = SessionRelay()
+        relay.runStarted()
+        relay.replaceRun()
+        let events: [PilotEvent] = [.outcome(.stopped("Stopped.")), .note("anything"), .state(.stopped), .state(.stopped)]
+        #expect(pass(events, &relay) == [false, true, false, true])
+    }
+
+    @Test func knowsWhenEventsComeFromAReplacedRun() {
+        var relay = SessionRelay()
+        relay.runStarted()
+        #expect(!relay.fromReplacedRun)
+        #expect(pass([.state(.acting)], &relay) == [true])
+        relay.replaceRun()
+        // Everything run 1 still says, its closing events included, is from a replaced run.
+        var replaced: [Bool] = []
+        for event in [PilotEvent.state(.paused), .confirm(Step(kind: .key, keys: "return"))]
+            + closing(.stopped("Stopped."), .stopped) {
+            replaced.append(relay.fromReplacedRun)
+            _ = relay.passes(event)
+        }
+        #expect(replaced == [true, true, true, true, true])
+        #expect(relay.reviews == 1, "its reviews still pair with the Guard's requests")
+        relay.runStarted()
+        #expect(!relay.fromReplacedRun)
+        #expect(pass([.state(.routing)], &relay) == [true])
+    }
+
+    @Test func remembersTheStepsTheTaskDidAcrossItsRuns() {
+        var relay = SessionRelay()
+        relay.taskStarted()
+        relay.runStarted()
+        let open = Step(kind: .openApp, app: "Notes")
+        let new = Step(kind: .key, keys: "cmd+n")
+        let note = Step(kind: .say, text: "Making a note")
+        let type = Step(kind: .type, text: "buy milk")
+        _ = pass([.step(index: 0, open), .stepFinished(index: 0), .step(index: 1, note), .stepFinished(index: 1),
+                  .step(index: 2, new), .stepFinished(index: 2), .step(index: 3, type)], &relay)
+        // The step under way when the correction came isn't done; said lines aren't actions.
+        #expect(relay.done == ["Open Notes", "Press cmd+n"])
+        relay.replaceRun()
+        _ = pass(closing(.stopped("Stopped."), .stopped), &relay)
+        relay.runStarted()
+        _ = pass([.step(index: 0, type), .stepFinished(index: 0)], &relay)
+        #expect(relay.done == ["Open Notes", "Press cmd+n", "Type \"buy milk\""])
+        relay.taskStarted()
+        #expect(relay.done.isEmpty, "a new task starts over")
+    }
+
+    @Test func countsReviews() {
+        var relay = SessionRelay()
+        relay.runStarted()
+        let step = Step(kind: .key, keys: "return")
+        #expect(pass([.confirm(step), .state(.confirming), .confirm(step)], &relay) == [true, true, true])
+        #expect(relay.reviews == 2)
+    }
+
+    @Test func aCorrectedRunThatStopsDoesntClaimNothingWasSentAfterAnApproval() {
+        var relay = SessionRelay()
+        relay.taskStarted()
+        relay.runStarted()
+        // Run 1: the user approves Send, and the email goes out.
+        relay.approved()
+        relay.replaceRun()
+        _ = pass(closing(.stopped("Stopped."), .stopped), &relay)
+        // Run 2, the correction, is cancelled at its own review: the Pilot only knows its own run.
+        relay.runStarted()
+        let stopped = PilotEvent.outcome(.stopped("Stopped. Nothing sent."))
+        let passed = relay.passes(stopped)
+        #expect(passed)
+        #expect(relay.outgoing(stopped) == .outcome(.stopped("Stopped.")))
+        #expect(relay.outgoing(.outcome(.failed("Couldn't find Send."))) == .outcome(.failed("Couldn't find Send.")))
+    }
+
+    @Test func nothingSentStandsWithoutAnEarlierApproval() {
+        var relay = SessionRelay()
+        relay.taskStarted()
+        relay.runStarted()
+        let stopped = PilotEvent.outcome(.stopped("Stopped. Nothing sent."))
+        #expect(relay.outgoing(stopped) == stopped, "an approval in this run is the Pilot's own to report")
+        relay.approved()
+        #expect(relay.outgoing(stopped) == stopped)
+        // A new task forgets the last one's approvals.
+        relay.runStarted()
+        relay.taskStarted()
+        relay.runStarted()
+        #expect(relay.outgoing(stopped) == stopped)
+    }
+}
+
+@Suite struct ReviewModeTests {
+    @Test func countsDownOnlyWhenThePilotAllowsItAndNothingSaysOtherwise() {
+        let countdown = ConfirmMode.countdown(.seconds(8))
+        #expect(ReviewGate.shownMode(countdown, paused: false, corrected: false) == countdown)
+        #expect(ReviewGate.shownMode(.explicit, paused: false, corrected: false) == .explicit)
+        #expect(ReviewGate.shownMode(countdown, paused: true, corrected: false) == .explicit, "the user is in control")
+        #expect(ReviewGate.shownMode(countdown, paused: false, corrected: true) == .explicit,
+                "a corrected run's plan is a re-plan")
+        #expect(ReviewGate.shownMode(nil, paused: false, corrected: false) == .explicit, "the request never came")
+    }
+}
+
+@Suite struct ReviewPlaceTests {
+    @Test func namesTheWindowAndTheAppOnce() {
+        #expect(ReviewPlace(app: "Mail", window: "Re: Lunch on Friday").line(app: nil) == "Re: Lunch on Friday · Mail")
+        #expect(ReviewPlace(app: "Slack", window: "general (Channel) - Acme - Slack").line(app: nil)
+                == "general (Channel) - Acme - Slack")
+        #expect(ReviewPlace(app: "Messages", window: "Messages").line(app: nil) == "Messages")
+        #expect(ReviewPlace(app: "Notes", window: "  ").line(app: nil) == "Notes")
+        #expect(ReviewPlace(app: nil, window: "Draft").line(app: "Mail") == "Draft · Mail")
+        #expect(ReviewPlace(app: nil, window: nil).line(app: nil) == nil)
+        let long = String(repeating: "x", count: 100)
+        #expect(ReviewPlace(app: "Mail", window: long).line(app: nil)?.count == ReviewPlace.titleLimit + " · Mail".count)
+    }
+
+    @Test func theCardSaysWhereAStepActsWhenThePlanNamesNoRecipient() {
+        let reply = Step(kind: .click, target: "Reply")
+        let body = Step(kind: .type, target: "the reply body", text: "I'm running late")
+        let send = Step(kind: .click, target: "the Send button in the reply window", risky: true)
+        let plan = Plan(steps: [reply, body, send])
+        let place = ReviewPlace(app: "Mail", window: "Re: Lunch on Friday")
+        let card = ReviewSummary.make(step: send, plan: plan, index: 2, app: nil, place: place)
+        #expect(card.approve == "Send email", "the app on screen picks the verb")
+        #expect(card.rows.first == ReviewSummary.Row(label: "In", value: "Re: Lunch on Friday · Mail"))
+        #expect(card.rows.contains { $0.label == "Message" })
+        // A typed recipient is the destination; no "In" row then.
+        let to = Step(kind: .type, target: "the To field", text: "Anna Kask")
+        let withRecipient = ReviewSummary.make(step: send, plan: Plan(steps: [to, body, send]), index: 2, app: nil,
+                                               place: place)
+        #expect(withRecipient.rows.first == ReviewSummary.Row(label: "To", value: "Anna Kask"))
+        #expect(!withRecipient.rows.contains { $0.label == "In" })
+    }
+}
+
+@Suite struct CorrectionTests {
+    @Test func keepsTheOriginalAsContext() {
+        let text = Correction.request(original: "Email Anna that I'm running late",
+                                      corrections: ["say 20 minutes", "sign it Siim"])
+        #expect(text == """
+        Task: Email Anna that I'm running late
+        Correction (follow this where it differs from the task): say 20 minutes
+        Correction (follow this where it differs from the task): sign it Siim
+        """)
+    }
+
+    @Test func tellsTheCorrectedRunWhatIsAlreadyDone() {
+        let text = Correction.request(original: "Open Notes, make a new note and write buy milk",
+                                      corrections: ["write buy oat milk"], done: ["Open Notes", "Press cmd+n"])
+        #expect(text == """
+        Task: Open Notes, make a new note and write buy milk
+        Already done (don't do these again unless a correction asks): Open Notes; Press cmd+n
+        Correction (follow this where it differs from the task): write buy oat milk
+        """)
+        let many = (1...40).map { "Step \($0)" }
+        let long = Correction.request(original: "x", corrections: ["y"], done: many)
+        #expect(long.contains("Step 40") && long.contains("Step 26") && !long.contains("Step 25;"),
+                "only the newest steps are listed")
+        // No corrections: the request is the task itself, whatever was done (Try again starts over).
+        #expect(Correction.request(original: "open Notes", corrections: [], done: ["Open Notes"]) == "open Notes")
+    }
+
+    @Test func withoutCorrectionsItIsTheRequestItself() {
+        #expect(Correction.request(original: "open Notes", corrections: []) == "open Notes")
+    }
+
+    @Test func neverBecomesACommandThatTypesTheCorrection() {
+        for original in ["type hello there", "type: see you at five", "write \"hi\"", "press return", "open Safari"] {
+            let text = Correction.request(original: original, corrections: ["no, make it bold"])
+            #expect(Grammar.parse(text, apps: ["Safari"]) == nil, "\(original)")
+            let withDone = Correction.request(original: original, corrections: ["no, make it bold"],
+                                              done: ["Type \"hello\"", "Press return"])
+            #expect(Grammar.parse(withDone, apps: ["Safari"]) == nil, "\(original)")
+        }
+    }
+}
+
+@Suite struct LaunchOptionsTests {
+    @Test func runAndBrain() {
+        let options = LaunchOptions(arguments: ["Superdive", "--run", "  open Calculator  ", "--brain", "codex", "--capturable"])
+        #expect(options.run == "open Calculator")
+        #expect(options.brain == .harness(.codex))
+        #expect(options.capturable)
+        #expect(!options.demo)
+    }
+
+    @Test func brainNoneAndUnknownBrains() {
+        #expect(LaunchOptions(arguments: ["x", "--brain", "none"]).brain == .off)
+        #expect(LaunchOptions(arguments: ["x", "--brain", "claude-code"]).brain == .harness(.claudeCode))
+        #expect(LaunchOptions(arguments: ["x", "--brain", "gpt"]).brain == nil)
+        #expect(LaunchOptions(arguments: ["x", "--brain"]).brain == nil)
+    }
+
+    @Test func missingOrEmptyValuesAreIgnored() {
+        #expect(LaunchOptions(arguments: ["x", "--run"]).run == nil)
+        #expect(LaunchOptions(arguments: ["x", "--run", "   "]).run == nil)
+        #expect(LaunchOptions(arguments: ["x", "--show"]).show == nil)
+    }
+
+    @Test func aDemoSceneImpliesTheDemo() {
+        let options = LaunchOptions(arguments: ["x", "--demo-scene", "review", "--expand-plan", "--show", "settings"])
+        #expect(options.demo)
+        #expect(options.demoScene == "review")
+        #expect(options.expandPlan)
+        #expect(options.show == "settings")
+        #expect(LaunchOptions(arguments: ["x", "--demo"]).demo)
+    }
+
+    @Test func traceIsOffUnlessAsked() {
+        #expect(LaunchOptions(arguments: ["x", "--trace", "--run", "open Calculator"]).trace)
+        #expect(!LaunchOptions(arguments: ["x", "--run", "open Calculator"]).trace)
+    }
+}
+
+@Suite struct EventTraceTests {
+    @Test func typedTextShowsAsItsLengthOnly() {
+        let step = Step(kind: .type, target: "the search field", text: "my secret note")
+        let line = EventTrace.line(.step(index: 1, step))
+        #expect(line == "step 2: Type \"<14 characters>\" into the search field")
+        #expect(!EventTrace.line(.plan(Plan(steps: [step]))).contains("secret"))
+        #expect(!EventTrace.line(.confirm(step)).contains("secret"))
+    }
+
+    @Test func otherEventsReadAsTheCLIShowsThem() {
+        #expect(EventTrace.line(.state(.paused)) == "state paused")
+        #expect(EventTrace.line(.step(index: 0, Step(kind: .openApp, app: "Calculator"))) == "step 1: Open Calculator")
+        #expect(EventTrace.line(.outcome(.failed("Couldn't find Export."))) == "outcome FAILED: Couldn't find Export.")
+        let timing = Timing(observe: .milliseconds(12), reflex: .milliseconds(340), act: .milliseconds(5))
+        #expect(EventTrace.line(.timing(timing)) == "timing observe 12 ms, decide 340 ms, act 5 ms")
+    }
+}
+
+@Suite struct KeyFormatTests {
+    @Test func validatesTheKeyText() {
+        #expect(KeyFormat.validate("  sk-0123456789abcdef \n", name: "Jev") == .success("sk-0123456789abcdef"))
+        #expect(KeyFormat.validate(" \n", name: "Jev") == .failure(.empty))
+        #expect(KeyFormat.validate("sk-0123 456789abcdef", name: "Jev") == .failure(.spaces))
+        #expect(KeyFormat.validate("sk-short", name: "ElevenLabs") == .failure(.tooShort("ElevenLabs")))
+        #expect(KeyFormatError.tooShort("ElevenLabs").description == "That's too short to be your ElevenLabs key. Copy the whole key.")
+    }
+
+    @Test func masksAllButTheLastFour() {
+        #expect(KeyFormat.masked("sk-0123456789abcdef") == "••••••••cdef")
+        #expect(!KeyFormat.masked("sk-0123456789abcdef").contains("0123"))
+    }
+}

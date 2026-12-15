@@ -21,15 +21,17 @@ struct ReviewSummary: Equatable, Sendable {
     static let previewLimit = 140
 
     /// Builds the card for `step`, reading earlier `type` steps of `plan` (before `index`) for the
-    /// recipient, subject and message. `app` is the app the task is working in, when known.
-    static func make(step: Step, plan: Plan?, index: Int?, app: String?) -> ReviewSummary {
+    /// recipient, subject and message. `app` is the app the task is working in, when known. `place` is where the step
+    /// acts as the screen shows it (the front app and its window's title); it names the destination ("In") when the
+    /// plan typed no recipient.
+    static func make(step: Step, plan: Plan?, index: Int?, app: String?, place: ReviewPlace? = nil) -> ReviewSummary {
         let earlier: [Step] = {
             guard let plan else { return [] }
             let end = min(index ?? plan.steps.count, plan.steps.count)
             return Array(plan.steps.prefix(end))
         }()
         let typed = earlier.filter { $0.kind == .type && !($0.text ?? "").isEmpty }
-        let app = app ?? earlier.last(where: { $0.kind == .openApp })?.app
+        let app = place?.app ?? app ?? earlier.last(where: { $0.kind == .openApp })?.app
 
         func typedInto(_ words: [String]) -> String? {
             typed.last { step in
@@ -51,6 +53,9 @@ struct ReviewSummary: Equatable, Sendable {
             rows.append(Row(label: "Total", value: total))
         }
         if rows.isEmpty { rows.append(Row(label: "Action", value: step.summary)) }
+        if recipient == nil, let destination = place?.line(app: app) {
+            rows.insert(Row(label: "In", value: destination), at: 0)
+        }
 
         let title: String
         if let recipient, action.takesRecipient {
@@ -141,5 +146,26 @@ struct ReviewSummary: Equatable, Sendable {
             }
             return Verb(approve: verb, progressive: "Going ahead", takesRecipient: false, isGeneric: true)
         }
+    }
+}
+
+/// Where a reviewed step acts, as the screen shows it when the review is asked: the front app and the title of its
+/// focused window (a conversation, a draft's subject, a document).
+struct ReviewPlace: Equatable, Sendable {
+    var app: String?
+    var window: String?
+
+    static let titleLimit = 60
+
+    /// The card's "In" line: the window's title and the app, without saying the app twice. Nil when nothing is known.
+    func line(app fallback: String?) -> String? {
+        let app = (self.app ?? fallback)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = window?.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces) ?? ""
+        let short = title.count > Self.titleLimit
+            ? String(title.prefix(Self.titleLimit - 1)).trimmingCharacters(in: .whitespaces) + "…" : title
+        guard let app, !app.isEmpty else { return short.isEmpty ? nil : short }
+        if short.isEmpty || title.localizedCaseInsensitiveCompare(app) == .orderedSame { return app }
+        if title.localizedCaseInsensitiveContains(app) { return short }
+        return "\(short) · \(app)"
     }
 }

@@ -71,6 +71,9 @@ struct HUDStrip: View {
 
     @ViewBuilder private var trailing: some View {
         HStack(spacing: 6) {
+            if model.session.computerAudioOn {
+                ComputerAudioBadge()
+            }
             switch model.phase {
             case .teach:
                 EmptyView()
@@ -103,6 +106,17 @@ struct HUDStrip: View {
                 StopButton { model.stop() }
             }
         }
+    }
+}
+
+/// U8: the computer's own audio is being transcribed (Settings › Listen to computer audio).
+struct ComputerAudioBadge: View {
+    var body: some View {
+        Image(systemName: "speaker.wave.2.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(HUDColor.muted)
+            .help("Listening to computer audio")
+            .accessibilityLabel("Computer audio is on")
     }
 }
 
@@ -168,7 +182,10 @@ struct StripLine: View {
                     Text(HUDCopy.pill(.paused)).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
                         .fixedSize()
                     Text("·").foregroundStyle(HUDColor.faint)
-                    Text(model.stripText).foregroundStyle(HUDColor.secondary).lineLimit(1)
+                    // A notice (a correction that went unheard) stands out from the usual line.
+                    Text(model.stripText)
+                        .foregroundStyle(model.session.notice != nil ? HUDColor.warn : HUDColor.secondary)
+                        .lineLimit(1).truncationMode(.tail)
                 }
             case .failed where model.card == .failure:
                 Text("Couldn't finish").font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
@@ -179,7 +196,7 @@ struct StripLine: View {
             }
         }
         .font(.system(size: 13))
-        .help(model.phase == .paused ? HUDCopy.pausedDetail : model.stripText)
+        .help(model.phase == .paused ? (model.session.notice ?? HUDCopy.pausedDetail) : model.stripText)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)
     }
@@ -202,6 +219,9 @@ struct ComposeStrip: View {
                          onSubmit: { model.submitDraft() },
                          onCancel: { model.cancelComposing() })
                 .fixedSize(horizontal: false, vertical: true)
+            if model.session.computerAudioOn {
+                ComputerAudioBadge()
+            }
             HUDIconButton(systemName: "mic", label: "Talk instead") { model.toggleListening() }
             HUDIconButton(systemName: "xmark", label: "Close") { model.cancelComposing() }
         }
@@ -512,23 +532,30 @@ struct FailureCard: View {
     }
 }
 
-/// Hidden unless turned on in Settings: the last Timing and the task's Jev usage.
+/// Hidden unless turned on in Settings: the last decision's times, the last Brain wait and step, and the task's Jev
+/// usage. It changes with every decision the Pilot reports.
 struct DebugStrip: View {
     let model: HUDModel
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(model.timing.map(HUDCopy.timing) ?? "observe – · reflex – · act – ms")
-            Spacer(minLength: 4)
-            Text(HUDCopy.usage(model.usage))
+        let stats = model.stats
+        VStack(alignment: .leading, spacing: 2) {
+            Text(HUDCopy.decision(stats))
+            HStack(spacing: 8) {
+                Text(HUDCopy.waits(stats))
+                Spacer(minLength: 4)
+                Text(HUDCopy.jevUsage(stats.usage))
+            }
         }
         .font(.system(size: 10.5, design: .monospaced))
         .foregroundStyle(HUDColor.muted)
         .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(Color.black.opacity(0.18))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Debug timing")
+        .accessibilityValue("\(HUDCopy.decision(stats)). \(HUDCopy.waits(stats)). \(HUDCopy.jevUsage(stats.usage))")
     }
 }
