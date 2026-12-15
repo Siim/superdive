@@ -480,7 +480,10 @@ final class HUDModel {
             if !session.micLive { session.setMicMuted(false) }
             return
         }
-        if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
+        // Also a task still being prepared, before its first state: it is paused as soon as its run exists.
+        if [.routing, .acting, .waiting, .planning].contains(pilotState) || (session.hasTask && !isTaskActive) {
+            session.pause()
+        }
         session.startListening()
     }
 

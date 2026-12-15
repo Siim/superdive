@@ -44,6 +44,7 @@ private final class FakeHost: SpokenRouterHost {
     var noTask = true
     var taskPaused = false
     var reviewWaiting = false
+    var speakersMayEcho = false
     var lastRequest: String?
     var micStaysOpen = true
     var wordsShowing = ""
@@ -100,6 +101,7 @@ private func until(_ condition: () async -> Bool) async {
         "actually make it about snow": 0.9,
         "And make a new note called groceries.": 0.88,
         "open safari and go to apple.com": 0.9,
+        "go to apple.com": 0.9,
         "we should ship this on friday": 0.2,
     ])
     private let host: FakeHost
@@ -274,5 +276,43 @@ private func until(_ condition: () async -> Bool) async {
         router.carry("reply to Anna")
         router.cutOff()
         #expect(router.sessionEnded() == nil, "so do mute and the screen locking")
+    }
+
+    @Test func aSentenceStillBeingCheckedWhenItsDraftComesBackDoesntRun() async {
+        router.carry("open safari and")
+        await jev.hold()
+        router.heard("go to apple.com", explicit: false, mode: .openMic)
+        await until { await jev.asked.count == 1 }
+        // The session ends on its own (it failed, or closed for silence) before Jev answers.
+        #expect(router.sessionEnded() == "open safari and")
+        await jev.release()
+        await router.settled()
+        #expect(host.runs.isEmpty, "not the words without the draft that went back to the field")
+    }
+
+    @Test func aSentenceSaidWhileAReviewWaitedNeverRunsEvenOnceTheReviewIsDeclined() async {
+        await say("Open Notes.")
+        host.reviewWaiting = true
+        await jev.hold()
+        router.heard("actually make it about snow", explicit: false, mode: .openMic)
+        await until { await jev.asked.count == 2 }
+        // The user declines the review, which ends the task, before Jev answers.
+        host.reviewWaiting = false
+        host.taskDone()
+        router.taskEnded(.stopped("Stopped."), stopping: false)
+        await jev.release()
+        await router.settled()
+        #expect(host.runs == [.newTask("Open Notes.")], "it never becomes a fresh task")
+        #expect(host.calls.contains("notice \(VoiceRouting.reviewWaitingNotice)"))
+    }
+
+    @Test func whileTheSpeakersPlayUnprotectedTheOpenMicTakesNothingOnItsOwn() async {
+        host.speakersMayEcho = true
+        await say("Open Notes.")
+        #expect(host.runs.isEmpty, "a video saying it on the speakers mustn't start a task")
+        #expect(host.calls.contains("notice \(VoiceRouting.speakersNotice)"))
+        #expect(await jev.asked.isEmpty)
+        await say("Open Notes.", explicit: true)
+        #expect(host.runs == [.newTask("Open Notes.")], "what the user sends still runs")
     }
 }

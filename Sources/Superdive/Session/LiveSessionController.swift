@@ -506,7 +506,7 @@ final class LiveSessionController: SessionController {
         request = original
         self.corrections = corrections
         tasksStarted += 1
-        relay.taskStarted()
+        relay.taskStarted(done: done)
         begin(Correction.request(original: original, corrections: corrections, done: done), replacing: previous,
               correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request)
     }
@@ -1299,6 +1299,7 @@ extension LiveSessionController: SpokenRouterHost {
     var noTask: Bool { runner == nil }
     var taskPaused: Bool { watch.paused || pausePending }
     var reviewWaiting: Bool { review.map { gate.isPending(request: $0.number) } ?? false }
+    var speakersMayEcho: Bool { listener.ears.mayHearSpeakers }
     var lastRequest: String? { request }
     var wordsShowing: String { listener.partialTranscript }
 
@@ -1322,6 +1323,8 @@ extension LiveSessionController: SpokenRouterHost {
             if !trimmed.isEmpty { correct(trimmed, staysPaused: run == .correctPaused(words)) }
         case .continueLast(let words):
             guard let original = request else { break }
+            // Marked as a correction, so a trace keeps hiding the texts the task it carries on typed.
+            continuation.yield(.note(TypedTexts.correctionNote(words)))
             startTask(original, corrections: corrections + [words], replacing: nil, done: relay.done)
         }
         if plannedAhead, runner == nil { abandonPlanAhead() }

@@ -140,6 +140,8 @@ private actor FakeSession: SpeechSession {
     var commitAnswer: String?
     /// Holds `connect()` until opened, like a slow network.
     var connectGate: Gate?
+    /// Holds `close()` until opened.
+    var closeGate: Gate?
     private(set) var commitTimes: [ContinuousClock.Instant] = []
 
     init(config: ScribeConfig) {
@@ -162,7 +164,8 @@ private actor FakeSession: SpeechSession {
         if let commitAnswer { continuation.yield(.committed(commitAnswer)) }
     }
 
-    func close() {
+    func close() async {
+        await closeGate?.wait()
         closed = true
         continuation.finish()
     }
@@ -173,6 +176,7 @@ private actor FakeSession: SpeechSession {
     func setCommitAnswer(_ text: String?) { commitAnswer = text }
     func setConnectError(_ error: SuperdiveError?) { connectError = error }
     func setConnectGate(_ gate: Gate?) { connectGate = gate }
+    func setCloseGate(_ gate: Gate?) { closeGate = gate }
 }
 
 /// Hands out sessions and remembers them.
@@ -222,9 +226,9 @@ private final class ManualClock: Sendable {
     func advance(_ duration: Duration) { instant.withLock { $0 += duration } }
 }
 
-/// Polls `condition` for up to two seconds.
-private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
-    for _ in 0..<200 {
+/// Polls `condition` for up to two seconds (`checks` × 10 ms).
+private func eventually(checks: Int = 200, _ condition: @Sendable () async -> Bool) async -> Bool {
+    for _ in 0..<checks {
         if await condition() { return true }
         try? await Task.sleep(for: .milliseconds(10))
     }
@@ -444,14 +448,16 @@ extension Array where Element: Sendable {
         let stream = try await ears2.listen()
         let collector = collect(stream)
         await offline.feed(loud)
-        #expect(await eventually { failing.sessions.count == 1 })
-        try await Task.sleep(for: .milliseconds(30))
+        // Done with once the failure is reported and the back-off set: only then does the clock move.
+        #expect(await eventually { await ears2.chunksHandled == 1 })
         await offline.feed(loud)
-        try await Task.sleep(for: .milliseconds(30))
+        #expect(await eventually { await ears2.chunksHandled == 2 })
         #expect(failing.sessions.count == 1, "backing off: no new socket for every chunk")
         clock.advance(.seconds(2))
         await offline.feed(loud)
         #expect(await eventually { failing.sessions.count == 2 })
+        // The socket is counted before it connects: stopping waits until its failure too is reported.
+        #expect(await eventually { await ears2.chunksHandled == 3 })
         #expect(await offline.isOpen)
         await ears2.stopListening(flush: false)
         let errors = await collector.value
@@ -640,6 +646,26 @@ extension Array where Element: Sendable {
         await ears.stopListening(flush: false)
         withExtendedLifetime(events) {}
         #expect(await !mic.isOpen)
+    }
+
+    @Test func aStopWhileListenClosesTheSessionItReplacesCancelsThatListen() async throws {
+        let mic = FakeAudioSource()
+        let gate = Gate()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic)
+        let first = try await ears.listen()
+        let old = try #require(factory.sessions.first)
+        await old.setCloseGate(gate)
+        // Talk again replaces the session; mute (or the screen locking) comes while its socket is still closing.
+        let second = Task { try await ears.listen() }
+        #expect(await eventually { await gate.isWaiting })
+        await ears.stopListening(flush: false)
+        await gate.open()
+        await #expect(throws: CancellationError.self) { _ = try await second.value }
+        #expect(await !mic.isOpen, "the stopped listen leaves the microphone closed")
+        #expect(await !ears.isListening)
+        #expect(factory.sessions.count == 1, "and makes no socket")
+        withExtendedLifetime(first) {}
     }
 
     @Test func aConnectThatFinishesAfterAStopIsClosed() async throws {
@@ -899,12 +925,14 @@ extension Array where Element: Sendable {
         await mic.signal(.gateOpened)
         await mic.signal(.speechStarted(at: .now))
         await mic.feed(loud)
-        #expect(await eventually { await ears.stats.connects == 0 && factory.sessions.count == 1 })
-        try await Task.sleep(for: .milliseconds(30))
+        // The chunk is done with once the failure is reported and the back-off set: only then does the clock move.
+        #expect(await eventually { await ears.chunksHandled == 1 })
+        #expect(await eventually { recorder.all.first == .error(.connection, "\(ScribeErrorKind.connection.userError())") })
+        #expect(await ears.stats.connects == 0 && factory.sessions.count == 1)
         clock.advance(.milliseconds(1100)) // past the back-off
         await mic.feed(loud)
         await mic.feed(loud)
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(await eventually { await ears.chunksHandled == 3 })
         #expect(factory.sessions.count == 1, "the rest of the utterance doesn't open a socket of its own")
         // The next utterance starts while still backing off: its first chunk is lost, so all of it is.
         clock.advance(.milliseconds(-1000))
@@ -913,17 +941,17 @@ extension Array where Element: Sendable {
         await mic.signal(.gateOpened)
         await mic.signal(.speechStarted(at: .now))
         await mic.feed(loud)
-        try await Task.sleep(for: .milliseconds(30))
+        #expect(await eventually { await ears.chunksHandled == 4 })
         clock.advance(.milliseconds(1000))
         await mic.feed(loud)
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(await eventually { await ears.chunksHandled == 5 })
         #expect(factory.sessions.count == 1, "an utterance begun while backing off doesn't connect halfway through")
         await mic.signal(.speechStopped(at: .now))
         await mic.signal(.gateClosed)
         await mic.signal(.gateOpened)
         await mic.signal(.speechStarted(at: .now))
         await mic.feed(loud)
-        #expect(await eventually { factory.sessions.count == 2 })
+        try #require(await eventually { factory.sessions.count == 2 })
         let second = factory.sessions[1]
         #expect(await eventually { await second.sent.count == 1 }, "the next utterance goes out whole")
         #expect(await eventually { recorder.starts == 1 })
@@ -1104,20 +1132,47 @@ extension Array where Element: Sendable {
 
     @Test func anIdleCloseCommitsWordsStillShowingFirst() async throws {
         let mic = FakeAudioSource()
+        let clock = ManualClock()
         let factory = SessionFactory()
-        let ears = Ears(microphone: mic, computer: FakeAudioSource(), makeSession: factory.make) // the real clock
+        let ears = makeEars(factory, mic: mic, clock: clock)
         await ears.setIdleSocketTimeout(.milliseconds(100))
         let events = try await ears.listen()
         await mic.feed(loud)
         let session = try #require(factory.sessions.first)
         #expect(await eventually { await session.connected })
         await session.emit(.partial("open the"))
+        // The socket idles out only once the words are showing.
+        #expect(await eventually { await ears.hasPendingSpeech })
+        clock.advance(.milliseconds(200))
         #expect(await eventually { await session.commits == 1 }, "the words showing are committed before the close")
         #expect(await !session.closed)
         await session.emit(.committed("Open the."))
-        #expect(await eventually { await session.closed })
+        // The next look comes 1.5 s after the commit.
+        #expect(await eventually(checks: 400) { await session.closed })
         await ears.stopListening(flush: false)
         withExtendedLifetime(events) {}
+    }
+
+    @Test func anIdleCommitScribeNeverAnswersTakesTheWordsShowingWithTheSocket() async throws {
+        let mic = FakeAudioSource()
+        let clock = ManualClock()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic, clock: clock)
+        await ears.setIdleSocketTimeout(.milliseconds(100))
+        let events = try await ears.listen()
+        let collector = collect(events)
+        await mic.feed(loud)
+        let session = try #require(factory.sessions.first)
+        #expect(await eventually { await session.connected })
+        await session.emit(.partial("open the"))
+        #expect(await eventually { await ears.hasPendingSpeech })
+        clock.advance(.milliseconds(200))
+        #expect(await eventually { await session.commits == 1 })
+        // No answer: the socket closes, and the words showing go with it (push to talk's silence check waits for them).
+        #expect(await eventually(checks: 400) { await session.closed })
+        #expect(await !ears.hasPendingSpeech)
+        await ears.stopListening(flush: false)
+        #expect(await collector.value == [.started, .partial("open the"), .partial("")])
     }
 
     @Test func aFailingConnectWaitsLongerEachTime() async throws {
@@ -1129,13 +1184,16 @@ extension Array where Element: Sendable {
         var errors = events.makeAsyncIterator()
         await mic.feed(loud)
         _ = await errors.next() // the first try failed
+        // The clock moves only once the back-off is set: the chunk is done with after that.
+        #expect(await eventually { await ears.chunksHandled == 1 })
         clock.advance(.milliseconds(1100))
         await mic.feed(loud)
         _ = await errors.next()
         #expect(factory.sessions.count == 2, "tried again 1 s after the first failure")
+        #expect(await eventually { await ears.chunksHandled == 2 })
         clock.advance(.milliseconds(1100))
         await mic.feed(loud)
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(await eventually { await ears.chunksHandled == 3 })
         #expect(factory.sessions.count == 2, "the second failure waits 2 s")
         clock.advance(.milliseconds(1000))
         await mic.feed(loud)

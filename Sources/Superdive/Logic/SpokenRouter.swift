@@ -29,6 +29,8 @@ protocol SpokenRouterHost: AnyObject {
     var taskPaused: Bool { get }
     /// An explicit review card waits for its answer.
     var reviewWaiting: Bool { get }
+    /// The speakers played lately with nothing cancelling them on the mic: what the open mic heard may be theirs.
+    var speakersMayEcho: Bool { get }
     /// The last task's request, kept after it ended (for Try again, and to carry it on).
     var lastRequest: String? { get }
     /// The open mic is live.
@@ -67,7 +69,9 @@ protocol SpokenRouterHost: AnyObject {
 ///   sentences keep their order; a sentence sent with Talk again runs without the check, but still after the sentences
 ///   being checked before it.
 /// - A sentence that runs becomes a new task, a correction (paused or not), or the last task carried on
-///   (`VoiceRouting.spokenRequest`); a sentence while a review card waits is dropped with a notice.
+///   (`VoiceRouting.spokenRequest`); a sentence said while a review card waits is dropped with a notice, also when the
+///   card is answered before Jev is. While the speakers play with nothing cancelling them on the mic
+///   (`speakersMayEcho`), the open mic takes nothing on its own: only what the user sends runs.
 /// - A steady partial is planned ahead: at once (push to talk, the wake phrase), or only once Jev says it was said to
 ///   Superdive (the open mic), so side talk never starts screen capture or a Brain call.
 /// - Stop drops sentences still being checked, and a sentence committed just after it (said before it). With a task to
@@ -118,6 +122,11 @@ final class SpokenRouter {
             // into a correction of this one's task).
             if spoken.checking { runInTurn(text) } else { run(text) }
         case .check(let text):
+            // It may have been the speakers: only what the user sends (or says while they don't play) runs.
+            if host.speakersMayEcho {
+                host.dropUnusedPlanAhead()
+                return host.showNotice(VoiceRouting.speakersNotice)
+            }
             check(text)
         case .ignore:
             host.dropUnusedPlanAhead()
@@ -166,6 +175,8 @@ final class SpokenRouter {
     private func check(_ text: String) {
         guard let host else { return }
         let context = context(for: text)
+        // Said while a review card waited: never a request, also once the card has been answered meanwhile.
+        let duringReview = host.reviewWaiting
         let ahead = addressAhead.flatMap { VoiceRouting.sameWords($0.words, text) ? $0.answer : nil }
         addressAhead = nil
         let previous = chain
@@ -177,7 +188,11 @@ final class SpokenRouter {
             if let ahead { probability = await ahead.value }
             if probability == nil, let addressee, !Task.isCancelled { probability = await addressee(context) }
             guard let self, self.spoken.checkFinished(generation) else { return }
-            if VoiceRouting.runsChecked(probability: probability, hasJev: addressee != nil, context: context) {
+            let runs = VoiceRouting.runsChecked(probability: probability, hasJev: addressee != nil, context: context)
+            if runs, duringReview {
+                self.host?.dropUnusedPlanAhead()
+                self.host?.showNotice(VoiceRouting.reviewWaitingNotice)
+            } else if runs {
                 self.run(text, wasCorrection: context.activeTask != nil, heardOnItsOwn: true)
             } else {
                 if probability == nil { self.host?.showNotice(VoiceRouting.uncheckedNotice) }
@@ -280,7 +295,10 @@ final class SpokenRouter {
     /// locking dropped it).
     func sessionEnded() -> String? {
         let draft = spoken.takeDraft()
-        return draft.isEmpty ? nil : draft
+        guard !draft.isEmpty else { return nil }
+        // A sentence of this session still being checked would run without it, or take a later session's.
+        cancelChecks()
+        return draft
     }
 
     /// The task ended with `outcome` (nil: it never ran). `stopping`: Stop ended it.
