@@ -340,12 +340,14 @@ struct StripLine: View {
                     }
                 }
             case .listening:
-                // "Listening…" plus the live transcript, its end kept in view.
-                let transcript = model.session.partialTranscript
+                // "Listening…" plus the live transcript, its end kept in view; a notice stands out until words come.
+                let line = model.listeningLine
+                let transcript = line.words
                 HStack(spacing: 6) {
-                    Text(model.isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening)
-                        .foregroundStyle(HUDColor.muted)
-                        .fixedSize()
+                    Text(line.lead)
+                        .foregroundStyle(line.isNotice ? HUDColor.warn : HUDColor.muted)
+                        .lineLimit(1).truncationMode(.tail)
+                        .fixedSize(horizontal: !transcript.isEmpty, vertical: false)
                     if !transcript.isEmpty {
                         Text(transcript)
                             .foregroundStyle(HUDColor.foreground)

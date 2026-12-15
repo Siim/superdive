@@ -67,6 +67,31 @@ enum OrbState: Equatable, Sendable {
 
 enum OrbMotion: Equatable, Sendable { case still, pulse, spin }
 
+/// When the session panel follows the pointer to the display the user is on (the HUD controller asks at each change):
+/// as a new request is taken (`HUDModel.takesNewRequest`) or its words or the text field come (`givesNewRequest`), and
+/// as a task starts for a request neither saw, a sentence that came whole (committed with no words seen before it). A
+/// correction starts no task, so it stays where the task's panel is.
+@MainActor
+struct PointerFollow {
+    private var took = false
+    private var gave = false
+    /// The words or the text field of a request were followed since the last task started.
+    private var followed = false
+    private var tasksStarted = 0
+
+    mutating func follows(_ model: HUDModel) -> Bool {
+        let takes = model.takesNewRequest
+        let gives = model.givesNewRequest
+        let started = model.session.tasksStarted
+        let follow = takes && !took || gives && !gave || started != tasksStarted && !followed
+        took = takes
+        gave = gives
+        followed = gives || followed && started == tasksStarted
+        tasksStarted = started
+        return follow
+    }
+}
+
 /// What the orb's right-click menu and its VoiceOver actions offer.
 enum OrbAction: Equatable, Hashable, Sendable {
     case open, resume, stop, close
@@ -335,6 +360,15 @@ final class HUDModel {
         case .failed: outcomeText
         case .stopped: outcomeText.isEmpty ? "Stopped." : outcomeText
         }
+    }
+
+    /// What the listening strip shows: its lead (the correction prompt during a task, otherwise "Listening…", or the open
+    /// mic's notice until words come, as on `stripText`) and the words being said. `isNotice`: the lead is a notice.
+    var listeningLine: (lead: String, words: String, isNotice: Bool) {
+        let words = session.partialTranscript
+        if isTaskActive { return (HUDCopy.correctionPrompt, words, false) }
+        let notice = words.isEmpty && session.notice != nil
+        return (notice ? stripText : HUDCopy.listening, words, notice)
     }
 
     var progressText: String? {
