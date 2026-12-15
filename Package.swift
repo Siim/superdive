@@ -19,7 +19,7 @@ let package = Package(
         .executableTarget(
             name: "Superdive", dependencies: ["SuperdiveCore", "SuperdiveMac"],
             // The icon source is rendered into AppIcon.icns by scripts/bundle.sh, not loaded at runtime.
-            exclude: ["Info.plist", "Resources/AppIcon.svg"],
+            exclude: ["Info.plist", "Superdive.entitlements", "Resources/AppIcon.svg"],
             swiftSettings: strict,
             linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
                                            "-Xlinker", "Sources/Superdive/Info.plist"])]

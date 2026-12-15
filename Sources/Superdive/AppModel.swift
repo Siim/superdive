@@ -33,6 +33,7 @@ final class AppModel {
 
     private init() {
         let settings = self.settings
+        permissions.asksSystem = !options.demo
         if options.demo {
             session = DemoSessionController(hold: options.scene,
                                             approvalMode: { settings.pilot.approval },
@@ -171,8 +172,8 @@ final class AppModel {
         permissions.refresh()
         permissions.startPolling()
         present(setupWindow)
-        // Live only: macOS's own dialogs put Superdive in each privacy list. The demo never asks for anything.
-        if !options.demo { permissions.askMissing() }
+        // macOS's own dialogs put Superdive in each privacy list (never in the demo: `asksSystem`).
+        permissions.askMissing()
     }
 
     func showSettings() {

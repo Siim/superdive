@@ -32,7 +32,7 @@ public enum Permission: String, Sendable, CaseIterable, Equatable {
         switch self {
         case .screenRecording: "To see the screen while a task runs, so it can find what to click."
         case .accessibility: "To click and type for you, and read control names to aim precisely."
-        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over."
+        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over. Comes with Accessibility."
         case .postEvents: "To move the pointer, click and type for you."
         case .microphone: "To hear you when you press Talk. Only needed for voice."
         }
@@ -61,7 +61,9 @@ public enum Permissions {
         switch permission {
         case .screenRecording: CGPreflightScreenCaptureAccess() ? .granted : .denied
         case .accessibility: AXIsProcessTrusted() ? .granted : .denied
-        case .inputMonitoring: CGPreflightListenEventAccess() ? .granted : .denied
+        // Accessibility covers listening to keys: macOS then grants the takeover tap without an Input Monitoring entry
+        // (and shows no dialog for one). Checking both also covers a listen check that lags behind a fresh grant.
+        case .inputMonitoring: CGPreflightListenEventAccess() || AXIsProcessTrusted() ? .granted : .denied
         case .postEvents: CGPreflightPostEventAccess() ? .granted : .denied
         case .microphone:
             switch AVCaptureDevice.authorizationStatus(for: .audio) {

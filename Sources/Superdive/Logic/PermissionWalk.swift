@@ -7,8 +7,9 @@ import SuperdiveMac
 /// Setup's row opens the right pane). The next one is asked when the last is granted, or when the user comes back to
 /// Superdive after leaving it for that dialog or System Settings, so a refusal never blocks the rest.
 struct PermissionWalk: Equatable {
-    /// The order the dialogs appear in: the screen first, as nothing works without it.
-    static let order: [Permission] = [.screenRecording, .accessibility, .inputMonitoring]
+    /// The order the dialogs appear in: the screen first, as nothing works without it. Input Monitoring comes with
+    /// Accessibility (`Permissions.status`), so it has no dialog of its own; Setup's row covers the rare Mac where it doesn't.
+    static let order: [Permission] = [.screenRecording, .accessibility]
 
     private(set) var asked: [Permission] = []
     /// Superdive lost focus since the last ask: the user went to the dialog or System Settings.
@@ -16,11 +17,12 @@ struct PermissionWalk: Equatable {
 
     private(set) var started = false
 
-    /// The first permission to ask for, or nil when every one is granted or the walk already ran.
+    /// The first permission to ask for, or nil when the walk already ran or every one is granted (it then stays unstarted,
+    /// so one revoked later is still asked for).
     mutating func start(_ statuses: [Permission: PermissionStatus]) -> Permission? {
-        guard !started else { return nil }
+        guard !started, let permission = next(statuses) else { return nil }
         started = true
-        return next(statuses)
+        return permission
     }
 
     /// Superdive resigned active.
@@ -36,9 +38,12 @@ struct PermissionWalk: Equatable {
         return next(statuses)
     }
 
-    /// Setup's button asked for `permission` already: the walk doesn't ask again.
-    mutating func markAsked(_ permission: Permission) {
-        if !asked.contains(permission) { asked.append(permission) }
+    /// Setup's button asks for `permission`: the walk won't ask again. False when it was asked already this launch.
+    @discardableResult
+    mutating func markAsked(_ permission: Permission) -> Bool {
+        guard !asked.contains(permission) else { return false }
+        asked.append(permission)
+        return true
     }
 
     private mutating func next(_ statuses: [Permission: PermissionStatus]) -> Permission? {

@@ -6,7 +6,8 @@ extension Permission {
     /// Setup's rows. Posting events is granted with Accessibility in System Settings, so it has no row of its own.
     static let setupRows: [Permission] = [.screenRecording, .accessibility, .inputMonitoring, .microphone]
 
-    /// Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts; the mic only for voice.
+    /// Screen Recording, Accessibility and Input Monitoring (which comes with Accessibility) are needed before Superdive
+    /// acts; the mic only for voice.
     var isRequired: Bool { self != .microphone }
 
     var symbol: String {
@@ -26,11 +27,14 @@ extension Permission {
 final class PermissionCenter {
     private(set) var statuses: [Permission: PermissionStatus] = [:]
 
-    /// Asked for since launch, by the startup walk or a Setup button. Screen Recording here shows Setup's Reopen.
-    private(set) var askedThisLaunch: Set<Permission> = []
+    /// False in the demo: Setup then only opens System Settings, and never asks macOS or offers Reopen.
+    @ObservationIgnored var asksSystem = true
 
     @ObservationIgnored private var poll: Task<Void, Never>?
-    @ObservationIgnored private var walk = PermissionWalk()
+    private var walk = PermissionWalk()
+
+    /// Asked for since launch, by the startup walk or a Setup button. Screen Recording here shows Setup's Reopen.
+    var askedThisLaunch: Set<Permission> { Set(walk.asked) }
 
     init() {
         refresh()
@@ -60,21 +64,25 @@ final class PermissionCenter {
     /// Asks macOS for the first missing required permission, so its own dialog adds Superdive to that list; the others
     /// follow one at a time (`PermissionWalk`). Runs once per launch.
     func askMissing() {
+        guard asksSystem else { return }
         refresh()
         if let permission = walk.start(statuses) { ask(permission) }
     }
 
     private func ask(_ permission: Permission) {
-        askedThisLaunch.insert(permission)
         Task {
             await Permissions.request(permission)
             refresh()
         }
     }
 
-    /// Asks the system first where that adds Superdive to the list, then opens the right Settings pane. An unasked
-    /// microphone gets the system prompt instead.
+    /// Asks the system first where that adds Superdive to the list (once per launch: a second Accessibility dialog would
+    /// cover the pane), then opens the right Settings pane. An unasked microphone gets the system prompt instead.
     func openSettings(for permission: Permission) {
+        guard asksSystem else {
+            Permissions.openSettings(for: permission)
+            return
+        }
         if permission == .microphone, status(.microphone) == .notDetermined {
             Task {
                 await Permissions.request(.microphone)
@@ -82,10 +90,9 @@ final class PermissionCenter {
             }
             return
         }
-        walk.markAsked(permission)
-        askedThisLaunch.insert(permission)
+        let firstAsk = walk.markAsked(permission)
         Task {
-            if status(permission) != .granted { await Permissions.request(permission) }
+            if firstAsk, status(permission) != .granted { await Permissions.request(permission) }
             Permissions.openSettings(for: permission)
         }
     }
