@@ -172,7 +172,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// first point goes at the user's speed; cut off there, nothing is pressed. The stroke itself is paced on its own
     /// (`CursorPath.stroke`, 120 Hz), never by the speed setting: an instant one would be a single jump. Once the
     /// button is down it always comes up, where the stroke got to, whatever cuts it off: a takeover (part of it landed,
-    /// `ActionInterrupted(partial: true)`), Stop or an error.
+    /// `ActionInterrupted(partial: true)`), Stop or an error. Holding still before it moves and at its end, it lets go
+    /// at once for either (`holdStill`).
     private func drag(_ points: [CGPoint], stroke: Stroke) async throws {
         guard let first = points.first, points.count >= 2 else {
             throw SuperdiveError.invalidOutput("a drag needs at least two points")
@@ -187,7 +188,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         stroke.landed = true
         var last = first
         do {
-            try? await Task.sleep(for: dragHold)
+            await holdStill(for: dragHold)
+            try checkpoint(stroke)
             let interval = Duration.seconds(1 / CursorPath.rate)
             let clock = ContinuousClock()
             var deadline = clock.now
@@ -199,12 +201,24 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 try post(mouse: .leftMouseDragged, at: sample, button: .left, from: last)
                 last = sample
             }
-            try? await Task.sleep(for: dragDwell)
+            await holdStill(for: dragDwell)
+            // Taken over while it held still at the end: the user's hand may have moved it on, so it was cut off.
+            if brake?.isEngaged == true { throw ActionInterrupted(partial: true) }
         } catch {
             try? post(mouse: .leftMouseUp, at: last, button: .left)
             throw error
         }
         try post(mouse: .leftMouseUp, at: last, button: .left)
+    }
+
+    /// Waits `duration` with the button down, cut short as soon as a takeover engages the brake or Stop cancels the
+    /// task (polled every 5 ms): the button then goes up well within the takeover's 50 ms.
+    private func holdStill(for duration: Duration) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now + duration
+        while clock.now < deadline, brake?.isEngaged != true, !Task.isCancelled {
+            try? await clock.sleep(until: min(deadline, clock.now + .milliseconds(5)), tolerance: .milliseconds(1))
+        }
     }
 
     private func validate(_ point: CGPoint) throws {

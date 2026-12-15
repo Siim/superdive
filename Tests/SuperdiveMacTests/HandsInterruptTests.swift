@@ -380,6 +380,25 @@ private final class TaskSlot: Sendable {
         #expect(poster.events.last?.type == up)
     }
 
+    @Test func aTakeoverWhileADragHoldsStillLetsGoAtOnce() async {
+        let start = CGPoint(x: 100, y: 100), end = CGPoint(x: 400, y: 100)
+        // The user grabs the mouse right as the button goes down (before the stroke moves), then right as the stroke
+        // reaches its end (as it holds still before letting go).
+        for (type, at) in [(CGEventType.leftMouseDown, start), (.leftMouseDragged, end)] {
+            let poster = RecordingPoster(pointer: start)
+            let brake = ActionBrake()
+            poster.onPost.withLock { [poster] in
+                $0 = { _ in if let last = poster.events.last, last.type == type.rawValue, last.location == at { brake.engage() } }
+            }
+            await #expect(throws: ActionInterrupted(partial: true)) {
+                try await hands(poster, brake: brake).perform(.drag([start, end]))
+            }
+            #expect(poster.events.last?.type == up)
+            #expect(brake.overruns.count == 1 && brake.overruns.allSatisfy { $0 < .milliseconds(50) },
+                    "\(type.rawValue): \(brake.overruns)")
+        }
+    }
+
     @Test func aDragBrakedDuringTheGlidePressesNothing() async {
         let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
         let brake = ActionBrake()

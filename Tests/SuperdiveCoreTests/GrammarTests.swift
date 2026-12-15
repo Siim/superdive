@@ -92,6 +92,13 @@ import Testing
         #expect(Grounding.rect(fractions: [0.1, 0.2, 0.3], in: frame) == nil)
     }
 
+    @Test func aFractionOfOneStaysOnTheDisplay() {
+        // The display's far edge is the first point of the one beside it; a box still reaches it.
+        let corner = Grounding.point(fraction: [1, 1], in: frame)
+        #expect(corner.map { frame.displayFrame.contains($0) } == true)
+        #expect(Grounding.rect(fractions: [0.5, 0.5, 1, 1], in: frame)?.maxX == frame.displayFrame.maxX)
+    }
+
     @Test func clampsOutOfRangeEdges() {
         let rect = Grounding.rect(of: JevBox(top: -0.1, bottom: 0.1, left: 0.9, right: 1.2), in: frame)
         #expect(rect.minY == 0)
