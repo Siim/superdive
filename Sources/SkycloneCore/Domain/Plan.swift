@@ -36,9 +36,11 @@ public struct Step: Codable, Sendable, Equatable {
     public var doneWhen: String?
     /// Sends, deletes, buys or posts. Goes through the Guard.
     public var risky: Bool
+    /// Up to 2 Brain-written branches for predictable blockers, picked by Jev at run time.
+    public var unless: [Contingency]
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
-                direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false) {
+                direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = []) {
         self.kind = kind
         self.target = target
         self.text = text
@@ -47,9 +49,10 @@ public struct Step: Codable, Sendable, Equatable {
         self.direction = direction
         self.doneWhen = doneWhen
         self.risky = risky
+        self.unless = unless
     }
 
-    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky }
+    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -61,6 +64,20 @@ public struct Step: Codable, Sendable, Equatable {
         direction = try container.decodeIfPresent(ScrollDirection.self, forKey: .direction)
         doneWhen = try container.decodeIfPresent(String.self, forKey: .doneWhen)
         risky = try container.decodeIfPresent(Bool.self, forKey: .risky) ?? false
+        unless = try container.decodeIfPresent([Contingency].self, forKey: .unless) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind, forKey: .kind)
+        try container.encodeIfPresent(target, forKey: .target)
+        try container.encodeIfPresent(text, forKey: .text)
+        try container.encodeIfPresent(keys, forKey: .keys)
+        try container.encodeIfPresent(app, forKey: .app)
+        try container.encodeIfPresent(direction, forKey: .direction)
+        try container.encodeIfPresent(doneWhen, forKey: .doneWhen)
+        try container.encode(risky, forKey: .risky)
+        if !unless.isEmpty { try container.encode(unless, forKey: .unless) }
     }
 
     /// A short human description used in the HUD, the Guard card and Jev's risk question.
@@ -84,18 +101,22 @@ public struct Plan: Codable, Sendable, Equatable {
     /// Short text shown on screen, e.g. an answer to a question.
     public var reply: String?
     public var steps: [Step]
+    /// The Brain wants a fresh look after these steps (a continuation turn) before the task is done.
+    public var more: Bool
 
-    public init(reply: String? = nil, steps: [Step]) {
+    public init(reply: String? = nil, steps: [Step], more: Bool = false) {
         self.reply = reply
         self.steps = steps
+        self.more = more
     }
 
-    enum CodingKeys: String, CodingKey { case reply, steps }
+    enum CodingKeys: String, CodingKey { case reply, steps, more }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         reply = try container.decodeIfPresent(String.self, forKey: .reply)
         steps = try container.decodeIfPresent([Step].self, forKey: .steps) ?? []
+        more = try container.decodeIfPresent(Bool.self, forKey: .more) ?? false
     }
 }
 
@@ -113,7 +134,7 @@ extension Plan {
             guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
             return trimmed
         }
-        var result = Plan(reply: clean(reply), steps: [])
+        var result = Plan(reply: clean(reply), steps: [], more: more)
         for (index, original) in steps.enumerated() {
             var step = original
             step.target = clean(step.target)

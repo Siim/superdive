@@ -33,6 +33,8 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Fresh-frame grounding retries before re-planning.
     public var maxRetries: Int = 3
     public var maxReplans: Int = 2
+    /// Brain turns per task, counting the first plan, re-plans and continuations.
+    public var maxTurns: Int = 6
     /// How long the screen may keep loading before the step re-plans.
     public var loadingCap: Duration = .seconds(8)
     /// Upper bound on waiting for the screen to settle after an action.

@@ -76,6 +76,13 @@ public struct BrainRequest: Sendable, Equatable {
 /// The frontier model behind a harness (Claude Code, Codex, Antigravity).
 public protocol Brain: Sendable {
     func plan(_ request: BrainRequest) async throws -> Plan
+    /// A session for one task. Harnesses that stream (Claude Code) return steps as they are written and keep
+    /// context across turns; the default wraps `plan` in one burst per turn.
+    func open() async -> any BrainSession
+}
+
+extension Brain {
+    public func open() async -> any BrainSession { OneShotSession(brain: self) }
 }
 
 /// Synthetic input.
