@@ -12,52 +12,139 @@ enum Signal {
 
     /// Reproducible white noise at `dbfs` RMS.
     static func noise(_ seconds: Double, dbfs: Double, seed: UInt64 = 0x9E37_79B9_7F4A_7C15) -> [Float] {
+        let count = samples(seconds)
+        guard count > 0 else { return [] }
         var state = seed
         let amplitude = Float(pow(10, dbfs / 20) * 3.0.squareRoot()) // uniform's RMS is amplitude / √3
-        return (0..<samples(seconds)).map { _ in
-            state ^= state >> 12; state ^= state << 25; state ^= state >> 27
-            let unit = Float((state &* 2_685_821_657_736_338_717) >> 11) / Float(1 << 53)
-            return (unit * 2 - 1) * amplitude
+        let scale = Float(2.0 / Double(1 << 53)) * amplitude
+        return Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+            var i = 0
+            while i < count {
+                state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+                buffer[i] = Float((state &* 2_685_821_657_736_338_717) >> 11) * scale - amplitude
+                i += 1
+            }
+            initializedCount = count
         }
     }
 
+    private static let humPeriod: [Float] = {
+        let period = Int(rate) / 80 // 80 Hz and 160 Hz repeat every 600 samples at 48 kHz
+        return (0..<period).map { index in
+            let t = Double(index) / rate
+            return Float(sin(2 * .pi * 80 * t) + 0.5 * sin(2 * .pi * 160 * t)) / 1.12
+        }
+    }()
+
     /// Fan or HVAC hum: 80 and 160 Hz.
     static func hum(_ seconds: Double, dbfs: Double) -> [Float] {
+        let count = samples(seconds)
+        guard count > 0 else { return [] }
         let amplitude = Float(pow(10, dbfs / 20))
-        return (0..<samples(seconds)).map { index in
-            let t = Double(index) / rate
-            return amplitude * Float(sin(2 * .pi * 80 * t) + 0.5 * sin(2 * .pi * 160 * t)) / 1.12
+        let period = humPeriod.count
+        return humPeriod.withUnsafeBufferPointer { src in
+            Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                var i = 0
+                while i < count {
+                    buffer[i] = amplitude * src[i % period]
+                    i += 1
+                }
+                initializedCount = count
+            }
         }
     }
 
     /// Mechanical keyboard: 14 ms decaying clicks every 220 ms.
     static func clicks(_ seconds: Double, dbfs: Double) -> [Float] {
+        let count = samples(seconds)
+        guard count > 0 else { return [] }
         let amplitude = Float(pow(10, dbfs / 20))
         let period = samples(0.22), length = samples(0.014)
         let burst = noise(0.014, dbfs: 0, seed: 7)
-        return (0..<samples(seconds)).map { index in
-            let phase = index % period
-            guard phase < length else { return 0 }
-            return amplitude * burst[phase] * Float(exp(-Double(phase) / Double(length) * 3))
+        let hit: [Float] = (0..<length).map { phase in
+            amplitude * burst[phase] * Float(exp(-Double(phase) / Double(length) * 3))
         }
+        var out = [Float](repeating: 0, count: count)
+        hit.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else { return }
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                var start = 0
+                while start < count {
+                    let n = min(length, count - start)
+                    dstBase.advanced(by: start).update(from: srcBase, count: n)
+                    start += period
+                }
+            }
+        }
+        return out
     }
+
+    /// One 7-cycle period of the 140 Hz 25-harmonic vowel wave (`48_000 / gcd(48_000, 140) = 2400`).
+    private static let vowelWave: [Float] = {
+        let harmonics = Array(1...25)
+        return (0..<2400).map { index in
+            let t = Double(index) / rate
+            let wave = harmonics.reduce(0.0) { $0 + sin(2 * .pi * 140 * Double($1) * t) / Double($1) }
+            return Float(wave / 1.6)
+        }
+    }()
+
+    /// One 180 ms syllable half-sine envelope (`samples(0.18) = 8640`).
+    private static let syllableEnvelope: [Float] = {
+        let active = samples(0.18)
+        return (0..<active).map { index in
+            Float(sin(.pi * Double(index) / Double(active)))
+        }
+    }()
 
     /// A voiced vowel train: a 140 Hz harmonic series up to 3.5 kHz, in syllables of 180 ms with 60 ms gaps.
     static func speech(_ seconds: Double, dbfs: Double) -> [Float] {
+        let count = samples(seconds)
+        guard count > 0 else { return [] }
         let amplitude = Float(pow(10, dbfs / 20))
-        let harmonics = Array(1...25)
-        return (0..<samples(seconds)).map { index in
-            let t = Double(index) / rate
-            let syllable = t.truncatingRemainder(dividingBy: 0.24)
-            guard syllable < 0.18 else { return 0 }
-            let envelope = sin(.pi * syllable / 0.18)
-            let wave = harmonics.reduce(0.0) { $0 + sin(2 * .pi * 140 * Double($1) * t) / Double($1) }
-            return amplitude * Float(envelope * wave / 1.6)
+        let period = samples(0.24)
+        let active = syllableEnvelope.count
+        let wavePeriod = vowelWave.count
+        return vowelWave.withUnsafeBufferPointer { waveBuf in
+            syllableEnvelope.withUnsafeBufferPointer { envBuf in
+                Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                    var i = 0
+                    while i < count {
+                        let phase = i % period
+                        buffer[i] = phase < active ? amplitude * envBuf[phase] * waveBuf[i % wavePeriod] : 0
+                        i += 1
+                    }
+                    initializedCount = count
+                }
+            }
         }
     }
 
     static func mix(_ a: [Float], _ b: [Float]) -> [Float] {
-        (0..<max(a.count, b.count)).map { (a.indices.contains($0) ? a[$0] : 0) + (b.indices.contains($0) ? b[$0] : 0) }
+        let count = max(a.count, b.count)
+        guard count > 0 else { return [] }
+        let shared = min(a.count, b.count)
+        return a.withUnsafeBufferPointer { aBuf in
+            b.withUnsafeBufferPointer { bBuf in
+                Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                    var i = 0
+                    while i < shared {
+                        buffer[i] = aBuf[i] + bBuf[i]
+                        i += 1
+                    }
+                    while i < a.count {
+                        buffer[i] = aBuf[i]
+                        i += 1
+                    }
+                    while i < b.count {
+                        buffer[i] = bBuf[i]
+                        i += 1
+                    }
+                    initializedCount = count
+                }
+            }
+        }
     }
 }
 
@@ -85,14 +172,17 @@ struct GateRun: Sendable {
         gate = SpeechGate<Int>(config: config)
         let size = Signal.samples(buffer)
         var offset = 0, index = 0
-        while offset < signal.count {
-            let piece = Array(signal[offset..<min(offset + size, signal.count)])
-            offset += piece.count
-            let end = start + .seconds(Double(offset) / Signal.rate)
-            let output = piece.withUnsafeBufferPointer { gate.feed($0, sampleRate: Signal.rate, payload: index, end: end) }
-            passed += output.pass
-            for event in output.activity { activity.append((end - start, event)) }
-            index += 1
+        signal.withUnsafeBufferPointer { buf in
+            while offset < signal.count {
+                let next = min(offset + size, signal.count)
+                let slice = UnsafeBufferPointer(rebasing: buf[offset..<next])
+                offset = next
+                let end = start + .seconds(Double(offset) / Signal.rate)
+                let output = gate.feed(slice, sampleRate: Signal.rate, payload: index, end: end)
+                passed += output.pass
+                for event in output.activity { activity.append((end - start, event)) }
+                index += 1
+            }
         }
     }
 
@@ -503,7 +593,36 @@ enum Noise: String, CaseIterable, Sendable {
 
 @Suite(.serialized) struct SpeechGateGuardTests {
     static func tone(_ seconds: Double, hz: Double, amplitude: Float) -> [Float] {
-        (0..<Signal.samples(seconds)).map { amplitude * Float(sin(2 * .pi * hz * Double($0) / Signal.rate)) }
+        let count = Signal.samples(seconds)
+        guard count > 0 else { return [] }
+        let intHz = Int(hz)
+        if Double(intHz) == hz, intHz > 0, Int(Signal.rate) % intHz == 0 {
+            let period = Int(Signal.rate) / intHz
+            let oneCycle: [Float] = (0..<period).map {
+                amplitude * Float(sin(2 * .pi * hz * Double($0) / Signal.rate))
+            }
+            return oneCycle.withUnsafeBufferPointer { src in
+                Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+                    if let base = buffer.baseAddress, let srcBase = src.baseAddress {
+                        var i = 0
+                        while i < count {
+                            let n = min(period, count - i)
+                            base.advanced(by: i).initialize(from: srcBase, count: n)
+                            i += n
+                        }
+                    }
+                    initializedCount = count
+                }
+            }
+        }
+        return Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+            var i = 0
+            while i < count {
+                buffer[i] = amplitude * Float(sin(2 * .pi * hz * Double(i) / Signal.rate))
+                i += 1
+            }
+            initializedCount = count
+        }
     }
 
     /// Each guard on its own: a signal that only it keeps out.
