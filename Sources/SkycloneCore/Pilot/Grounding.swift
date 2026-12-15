@@ -14,10 +14,11 @@ public enum Grounding {
     }
 
     /// An Accessibility element is the target when it contains the box centre and isn't much bigger than the box.
-    /// A floor keeps small boxes (Jev edges come in 0.01 steps) from rejecting ordinary buttons.
-    public static func accepts(_ element: UIElement, for box: CGRect) -> Bool {
+    /// Floors keep coarse boxes (Jev edges come in 0.01 steps) from rejecting ordinary buttons and wide text fields;
+    /// panels and windows stay far above them.
+    public static func accepts(_ element: UIElement, for box: CGRect, display: CGRect = .zero) -> Bool {
         guard element.frame.width > 0, element.frame.height > 0, element.frame.contains(box.center) else { return false }
-        let limit = max(4 * box.width * box.height, 48 * 48)
+        let limit = max(4 * box.width * box.height, 48 * 48, 0.015 * display.width * display.height)
         return element.frame.width * element.frame.height <= limit
     }
 
@@ -35,10 +36,11 @@ public enum Grounding {
         return region
     }
 
-    /// Whether a refined centre agrees with the first box, allowing one quantisation step of slack.
+    /// Whether a refined centre agrees with the first box. Small first boxes are often one or two 0.01 steps off,
+    /// so the slack is one box size (at least 1.5 % of the display) on every side.
     public static func agrees(refined: CGPoint, with box: CGRect, frame: Frame) -> Bool {
-        let slackX = frame.displayFrame.width * 0.01, slackY = frame.displayFrame.height * 0.01
-        return box.insetBy(dx: -slackX, dy: -slackY).contains(refined)
+        let slack = max(box.width, box.height, max(frame.displayFrame.width, frame.displayFrame.height) * 0.015)
+        return box.insetBy(dx: -slack, dy: -slack).contains(refined)
     }
 
     /// Words for where a rect sits on the display, so lookalike controls can be told apart in text.

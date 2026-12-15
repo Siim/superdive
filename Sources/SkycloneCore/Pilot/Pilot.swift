@@ -446,14 +446,16 @@ public actor Pilot {
             let boxRect = Grounding.rect(of: box, in: observation.frame)
             var point = boxRect.center
             var element: UIElement?
-            if let found = await ports.accessibility.actionableElement(at: point), Grounding.accepts(found, for: boxRect) {
+            if let found = await ports.accessibility.actionableElement(at: point),
+               Grounding.accepts(found, for: boxRect, display: observation.frame.displayFrame) {
                 element = found
                 point = found.frame.center
             } else if Grounding.needsRefine(box, below: settings.refineBelow),
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
                 if let found = await ports.accessibility.actionableElement(at: refined), found.frame.contains(refined),
-                   Grounding.accepts(found, for: CGRect(origin: refined, size: .zero).insetBy(dx: -12, dy: -12)) {
+                   Grounding.accepts(found, for: CGRect(origin: refined, size: .zero).insetBy(dx: -12, dy: -12),
+                                     display: observation.frame.displayFrame) {
                     element = found
                     point = found.frame.center
                 }

@@ -25,7 +25,7 @@ public actor CodexBrain: HarnessBrain {
     static let installHint = "Install Codex (developers.openai.com/codex), then run codex login in Terminal."
     static let signInHint = "Open Terminal and run codex login."
 
-    public init(model: String = "gpt-6.2-sol", effort: String = "low", runner: any ProcessRunner = FoundationProcessRunner(),
+    public init(model: String = "gpt-6-luna", effort: String = "low", runner: any ProcessRunner = FoundationProcessRunner(),
                 executable: URL? = nil, timeout: Duration = .seconds(120), maxSteps: Int = PlanSchema.maxSteps,
                 home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.model = model

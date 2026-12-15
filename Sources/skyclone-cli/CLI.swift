@@ -104,7 +104,9 @@ enum PointCommand {
         let target = options.text
         guard !target.isEmpty else { CLI.usage() }
         let runs = max(1, options.int("repeat", default: 1))
-        let services = Services(jevKey: DevKeys.jev)
+        var service = ServiceSettings()
+        service.lookPixels = options.int("look", default: service.lookPixels)
+        let services = Services(service: service, jevKey: DevKeys.jev)
         try await services.eyes.start()
         _ = await services.jev.prewarm()
         var totals: [Double] = []
@@ -123,7 +125,7 @@ enum PointCommand {
             var point = rect.center
             var element = await services.accessibility.actionableElement(at: point)
             var refined = false
-            if let candidate = element, Grounding.accepts(candidate, for: rect) {
+            if let candidate = element, Grounding.accepts(candidate, for: rect, display: observation.frame.displayFrame) {
                 point = candidate.frame.center
             } else {
                 element = nil
@@ -149,7 +151,7 @@ enum PointCommand {
             if let element {
                 print("    snaps to \(element.role) \"\(element.label ?? "")\" \(describe(element.frame))\(element.inWebArea ? " in web content" : "")")
             } else {
-                print("    no matching control\(refined ? "; refined on a crop" : ""); would click the box centre")
+                print("    no matching control; would click \(refined ? "the refined crop centre" : "the box centre")")
             }
             print("    point (\(f(point.x)), \(f(point.y)))  frame \(Int(observation.frame.pixelSize.width))×\(Int(observation.frame.pixelSize.height)) \(observation.frame.image.count / 1024) KB")
             print("    observe \(f(ms(start.duration(to: observed)), 1)) ms · jev \(f(ms(observed.duration(to: answered)))) ms · snap \(f(ms(answered.duration(to: snapped)), 1)) ms · total \(f(total)) ms")
@@ -225,7 +227,10 @@ enum RunCommand {
         let request = options.text
         guard !request.isEmpty else { CLI.usage() }
         var service = ServiceSettings()
-        if let brain = options.flags["brain"].flatMap(HarnessKind.init(rawValue:)) { service.brain = brain }
+        if let brain = options.flags["brain"].flatMap(HarnessKind.init(rawValue:)) {
+            service.brain = brain
+            service.brainModel = BrainFactory.defaultModel(for: brain)
+        }
         if let model = options.flags["model"] { service.brainModel = model }
         if let effort = options.flags["effort"] { service.brainEffort = effort }
         let cursor = options.flags["cursor"].flatMap(CursorSpeed.init(rawValue:)) ?? .instant
