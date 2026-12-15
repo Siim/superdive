@@ -202,5 +202,7 @@ import Testing
         #expect(BrainFactory.suggestedModels(for: .antigravity) == ["flash", "pro"])
         #expect(BrainFactory.defaultModel(for: .claudeCode) == ServiceSettings().brainModel)
         #expect(HarnessKind.allCases.allSatisfy { BrainFactory.suggestedModels[$0] != nil })
+        #expect(BrainFactory.efforts[.codex] == ["low", "medium", "high", "xhigh", "max"])
+        #expect(BrainFactory.efforts[.claudeCode] == ["low", "medium", "high", "xhigh", "max"])
     }
 }

@@ -12,7 +12,8 @@ public enum BrainFactory {
     /// Effort levels each harness accepts. Antigravity has none.
     public static let efforts: [HarnessKind: [String]] = [
         .claudeCode: ["low", "medium", "high", "xhigh", "max"],
-        .codex: ["minimal", "low", "medium", "high", "xhigh"],
+        // From `codex app-server` model/list on 0.164.0: every listed model takes these; some also take "ultra".
+        .codex: ["low", "medium", "high", "xhigh", "max"],
         .antigravity: [],
     ]
 
