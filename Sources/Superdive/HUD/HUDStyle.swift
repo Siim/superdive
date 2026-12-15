@@ -190,16 +190,18 @@ struct StatusDot: View {
     }
 }
 
-/// Five bars following the microphone level.
+/// Five bars following the microphone level. Dimmed while the open mic only listens locally (nothing is sent), full
+/// while speech streams to ElevenLabs.
 struct MicMeter: View {
     let level: Double
+    var streaming = true
     @State private var history: [Double] = Array(repeating: 0.1, count: 5)
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(history.indices, id: \.self) { index in
                 Capsule()
-                    .fill(HUDColor.ok)
+                    .fill(streaming ? HUDColor.ok : HUDColor.muted)
                     .frame(width: 3, height: 4 + 10 * history[index])
             }
         }

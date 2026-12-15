@@ -115,6 +115,16 @@ struct SettingsView: View {
 
     private var listeningSection: some View {
         Section {
+            Picker("Voice", selection: $settings.app.voiceMode) {
+                ForEach(VoiceMode.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .help(voiceModeHelp)
+            Picker("Language", selection: $settings.app.voiceLanguage) {
+                Text("Same as the Mac (\(VoiceRouting.languageCode(setting: "") ?? "auto"))").tag("")
+                Text("Detect automatically").tag(VoiceRouting.autoLanguage)
+                ForEach(VoiceRouting.languages, id: \.code) { Text($0.name).tag($0.code) }
+            }
+            .help("Telling ElevenLabs the language makes the first words come out right and commits sooner.")
             Toggle("Listen to computer audio", isOn: $settings.app.listenToComputerAudio)
         } header: {
             Text("Listening")
@@ -123,8 +133,20 @@ struct SettingsView: View {
                 if let problem = computerAudioProblem(), !settings.app.listenToComputerAudio {
                     Text(problem).foregroundStyle(.red)
                 }
+                Text(voiceModeHelp)
                 Text("Lets you say “reply to what she just said”. What the computer says is transcribed by ElevenLabs and kept in memory for 5 minutes only. Turning this off forgets it.")
             }
+        }
+    }
+
+    private var voiceModeHelp: String {
+        switch settings.app.voiceMode {
+        case .openMic:
+            "The mic stays open while you work. Only speech leaves the Mac, Superdive ignores what isn't said to it, and the mic closes after a minute of silence or when the screen locks."
+        case .wakePhrase:
+            "The mic stays open, but only sentences that start with “Superdive” are acted on. Good for calls."
+        case .pushToTalk:
+            "Talk opens the mic for one request: press it again to send, or hold it while you speak and let go. Good for noisy rooms."
         }
     }
 
@@ -138,7 +160,9 @@ struct SettingsView: View {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
                                  problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
             }
-            Text("Talk starts listening; during a task it pauses it for a correction. Pressed again, it sends what you said. Type opens the text field, or closes it; during a task it pauses it for a correction. Neither stops anything: press Escape twice, or Stop.")
+            Text(settings.app.voiceMode.staysOpen
+                 ? "Talk opens the mic, and mutes or unmutes it. Type opens the text field, or closes it; during a task it pauses it for a correction. ⌘D switches between voice and typing, keeping what you said or typed. Neither stops anything: press Escape twice, or Stop."
+                 : "Talk starts listening; during a task it pauses it for a correction. It sends when you press it again or let go after holding it. Type opens the text field, or closes it; during a task it pauses it for a correction. ⌘D switches between voice and typing. Neither stops anything: press Escape twice, or Stop.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

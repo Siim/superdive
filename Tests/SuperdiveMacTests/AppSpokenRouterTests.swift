@@ -1,0 +1,278 @@
+import Foundation
+import Synchronization
+import Testing
+import SuperdiveCore
+
+// What committed sentences do to the task (G7, G16), end to end through `SpokenRouter` with a scripted Jev and a host
+// that plays the session. Compiled in through AppUISharedSpokenRouter.swift.
+
+/// Jev's addressee check, answering from a table. `hold` keeps every answer back until `release`.
+private actor FakeJev {
+    private let scores: [String: Double]
+    private(set) var asked: [String] = []
+    private var holding = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(_ scores: [String: Double]) { self.scores = scores }
+
+    func hold() { holding = true }
+
+    func release() {
+        holding = false
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+
+    /// The score for the utterance; nil (Jev couldn't answer) for one the table doesn't have.
+    func answer(_ context: AddressContext) async -> Double? {
+        asked.append(context.utterance)
+        if holding { await withCheckedContinuation { waiters.append($0) } }
+        return scores[context.utterance]
+    }
+}
+
+private final class TestClock: Sendable {
+    private let instant = Mutex(ContinuousClock.now)
+    var now: ContinuousClock.Instant { instant.withLock { $0 } }
+    func advance(_ duration: Duration) { instant.withLock { $0 += duration } }
+}
+
+/// Plays the session: a request starts a task, and the test ends it.
+@MainActor
+private final class FakeHost: SpokenRouterHost {
+    var taskRunning = false
+    var noTask = true
+    var taskPaused = false
+    var reviewWaiting = false
+    var lastRequest: String?
+    var micStaysOpen = true
+    var wordsShowing = ""
+    var addressee: (@Sendable (AddressContext) async -> Double?)?
+    var runs: [SpokenRun] = []
+    var calls: [String] = []
+
+    init(jev: FakeJev?) {
+        if let jev { addressee = { context in await jev.answer(context) } }
+    }
+
+    func addressContext(_ text: String) -> AddressContext { AddressContext(utterance: text) }
+
+    func stopTask() { calls.append("stopTask") }
+    func pauseTask() { calls.append("pauseTask") }
+    func heardAddressed() { calls.append("addressed") }
+    func discardSpeech() { calls.append("discardSpeech") }
+    func closeMic() { calls.append("closeMic") }
+    func prepareAhead(_ words: String) { calls.append("prepare \(words)") }
+    func dropUnusedPlanAhead() { calls.append("dropPlan") }
+    func showNotice(_ message: String) { calls.append("notice \(message)") }
+
+    func runSpoken(_ run: SpokenRun) {
+        runs.append(run)
+        if case .newTask(let words) = run {
+            taskRunning = true
+            noTask = false
+            lastRequest = words
+        }
+    }
+
+    /// The task finished by itself.
+    func taskDone() {
+        taskRunning = false
+        noTask = true
+    }
+}
+
+@MainActor
+private func until(_ condition: () async -> Bool) async {
+    for _ in 0..<200 {
+        if await condition() { return }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+@MainActor
+@Suite struct SpokenRouterTests {
+    private let clock = TestClock()
+    private let jev = FakeJev([
+        "Open Notes.": 0.92,
+        "What time is dinner?": 0.12,
+        "Press command W.": 0.3,
+        "actually make it about snow": 0.9,
+        "And make a new note called groceries.": 0.88,
+        "open safari and go to apple.com": 0.9,
+        "we should ship this on friday": 0.2,
+    ])
+    private let host: FakeHost
+    private let router: SpokenRouter
+
+    init() {
+        host = FakeHost(jev: jev)
+        router = SpokenRouter(now: { [clock] in clock.now })
+        router.host = host
+    }
+
+    private func say(_ sentence: String, explicit: Bool = false, mode: VoiceMode = .openMic) async {
+        router.heard(sentence, explicit: explicit, mode: mode)
+        await router.settled()
+    }
+
+    @Test func speechToSomeoneElseNeverRuns() async {
+        await say("What time is dinner?")
+        await say("Press command W.")
+        #expect(host.runs.isEmpty, "side talk and a video are ignored")
+        #expect(await jev.asked == ["What time is dinner?", "Press command W."])
+        await say("Open Notes.")
+        #expect(host.runs == [.newTask("Open Notes.")])
+    }
+
+    @Test func aSentenceJevCouldntAnswerForIsDroppedWithANotice() async {
+        await say("Something Jev never heard of.")
+        #expect(host.runs.isEmpty)
+        #expect(host.calls.contains("notice \(VoiceRouting.uncheckedNotice)"))
+        // Without a Jev key there is nothing to ask: it runs, and the task says the key is missing.
+        host.addressee = nil
+        await say("Something Jev never heard of.")
+        #expect(host.runs == [.newTask("Something Jev never heard of.")])
+    }
+
+    @Test func aFollowUpDuringATaskCorrectsItAndKeepsTheRequest() async {
+        await say("Open Notes.")
+        #expect(host.runs == [.newTask("Open Notes.")])
+        await say("actually make it about snow")
+        #expect(host.runs.last == .correct("actually make it about snow"), "a correction, not a fresh task")
+        host.taskPaused = true
+        await say("actually make it about snow")
+        #expect(host.runs.last == .correctPaused("actually make it about snow"), "thinking aloud doesn't resume it")
+        host.taskPaused = false
+        host.reviewWaiting = true
+        await say("actually make it about snow")
+        #expect(host.runs.count == 3, "a sentence never answers or declines a review card")
+        #expect(host.calls.contains("notice \(VoiceRouting.reviewWaitingNotice)"))
+    }
+
+    @Test func openNotesThenAPauseThenAndMakeANoteIsOneTask() async {
+        // The live G7 phrase, split in two by the commit: the second half carries the first task on.
+        await say("Open Notes.")
+        host.taskDone()
+        router.taskEnded(.done("Done."), stopping: false)
+        clock.advance(.seconds(2))
+        await say("And make a new note called groceries.")
+        #expect(host.runs == [.newTask("Open Notes."), .continueLast("And make a new note called groceries.")])
+
+        // Said while the first half still runs, it is a correction of it.
+        let other = FakeHost(jev: jev)
+        router.host = other
+        await say("Open Notes.")
+        await say("And make a new note called groceries.")
+        #expect(other.runs == [.newTask("Open Notes."), .correct("And make a new note called groceries.")])
+    }
+
+    @Test func nothingCarriesOnATaskThatWasStopped() async {
+        await say("Open Notes.")
+        host.taskDone()
+        router.taskEnded(.done("Done."), stopping: true)
+        clock.advance(.seconds(2))
+        await say("And make a new note called groceries.")
+        #expect(host.runs.last == .newTask("And make a new note called groceries."))
+    }
+
+    @Test func stopKeepsTheOpenMicWhenThereIsATaskToStop() {
+        host.taskRunning = true
+        router.stopPressed()
+        #expect(host.calls == ["discardSpeech"], "Stop is for the task; the open mic listens on")
+        host.calls = []
+        host.taskRunning = false
+        router.stopPressed()
+        #expect(host.calls == ["closeMic"], "with nothing to stop, Stop closes the mic")
+        host.calls = []
+        host.taskRunning = true
+        host.micStaysOpen = false
+        router.stopPressed()
+        #expect(host.calls == ["closeMic"], "push to talk")
+    }
+
+    @Test func aSentenceCommittedJustAfterStopWasSaidBeforeIt() async {
+        router.stopPressed()
+        clock.advance(.milliseconds(200))
+        await say("Open Notes.", explicit: true)
+        #expect(host.runs.isEmpty)
+        clock.advance(.milliseconds(500))
+        await say("Open Notes.", explicit: true)
+        #expect(host.runs == [.newTask("Open Notes.")])
+    }
+
+    @Test func stopDropsSentencesStillBeingChecked() async {
+        await jev.hold()
+        router.heard("Open Notes.", explicit: false, mode: .openMic)
+        await until { await jev.asked.count == 1 }
+        router.stopPressed()
+        await jev.release()
+        await router.settled()
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(host.runs.isEmpty, "nothing said before Stop acts after it")
+    }
+
+    @Test func aSentenceSentWithTalkAgainWaitsForTheOnesBeforeIt() async {
+        await jev.hold()
+        router.heard("Open Notes.", explicit: false, mode: .openMic)
+        await until { await jev.asked.count == 1 }
+        router.heard("and make a list called groceries", explicit: true, mode: .openMic)
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(host.runs.isEmpty, "it doesn't overtake the sentence being checked")
+        await jev.release()
+        await router.settled()
+        #expect(host.runs == [.newTask("Open Notes."), .correct("and make a list called groceries")])
+        #expect(await jev.asked == ["Open Notes."], "what the user sent isn't checked")
+    }
+
+    @Test func theModeOfTheSessionDecides() async {
+        await say("we should ship this on friday", mode: .pushToTalk)
+        #expect(host.runs == [.newTask("we should ship this on friday")], "push to talk runs what was said")
+        #expect(await jev.asked.isEmpty)
+        let other = FakeHost(jev: jev)
+        router.host = other
+        await say("we should ship this on friday", mode: .openMic)
+        #expect(other.runs.isEmpty, "the open mic checks it first")
+    }
+
+    @Test func theOpenMicPlansAheadOnlyForWordsSaidToSuperdive() async {
+        host.wordsShowing = "we should ship this on friday"
+        router.steady("we should ship this on friday", mode: .openMic)
+        await until { await jev.asked.count == 1 }
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(!host.calls.contains { $0.hasPrefix("prepare") }, "side talk never starts capture or the Brain")
+
+        await jev.hold()
+        host.wordsShowing = "open safari and go to apple.com"
+        router.steady("open safari and go to apple.com", mode: .openMic)
+        await until { await jev.asked.count == 2 }
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(!host.calls.contains { $0.hasPrefix("prepare") }, "not before Jev has answered")
+        await jev.release()
+        await until { host.calls.contains("prepare open safari and go to apple.com") }
+        #expect(host.calls.contains("prepare open safari and go to apple.com"))
+
+        // Push to talk plans at once.
+        router.steady("open notes and make a note", mode: .pushToTalk)
+        #expect(host.calls.last == "prepare open notes and make a note")
+    }
+
+    @Test func aDraftCarriedIntoVoiceGoesInFrontOrComesBackUnused() async {
+        router.carry("reply to Anna")
+        #expect(router.draft == "reply to Anna")
+        await say("that I'll be ten minutes late", explicit: true)
+        #expect(host.runs == [.newTask("reply to Anna that I'll be ten minutes late")])
+        #expect(router.sessionEnded() == nil, "used up")
+
+        router.carry("reply to Anna")
+        #expect(router.sessionEnded() == "reply to Anna", "the mic failed or closed for silence: back to the field")
+        #expect(router.sessionEnded() == nil)
+
+        router.carry("reply to Anna")
+        router.stopPressed()
+        #expect(router.sessionEnded() == nil, "Stop drops it")
+        router.carry("reply to Anna")
+        router.cutOff()
+        #expect(router.sessionEnded() == nil, "so do mute and the screen locking")
+    }
+}

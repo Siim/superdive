@@ -2,38 +2,95 @@
 import Foundation
 import SuperdiveCore
 
-/// Plays an audio file into Ears as if it were the microphone: 16 kHz mono PCM16 in 40 ms chunks at real-time pace.
-/// For demos and end-to-end checks without speakers or a mic.
+/// Plays an audio file into Ears as if it were the microphone: the file at its own rate, in tap-sized buffers at
+/// real-time pace, through the same speech gate the microphone uses (so a `say` recording measures the open mic without
+/// speakers). For demos and end-to-end checks without speakers or a mic.
 public actor FileAudioSource: AudioCaptureSource {
     private let url: URL
+    private let gate: SpeechGateConfig?
+    private let leadIn: Duration
+    private let trailing: Duration
+    private let buffer: Duration
+    private let pace: Double
     private var feeder: Task<Void, Never>?
+    private var pipeline: AudioPipeline?
 
-    public init(url: URL) { self.url = url }
-
-    public func start() async throws -> AudioCapture {
-        let pcm = try Self.pcm16(from: url)
-        let (chunks, chunkSink) = AsyncStream.makeStream(of: Data.self)
-        let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
-        feeder = Task {
-            var chunker = PCMChunker()
-            // A short lead-in of silence, the speech, then 2 s of trailing silence, past Talk's 1.5 s threshold, so
-            // voice-activity detection can commit as it does with a live mic.
-            let silence = Data(count: 16_000 * 2 / 2)
-            for piece in chunker.append(silence) + chunker.append(pcm) + chunker.append(Data(count: 16_000 * 2 * 2)) {
-                if Task.isCancelled { break }
-                chunkSink.yield(piece)
-                levelSink.yield(AudioLevel.rms(piece))
-                try? await Task.sleep(for: .milliseconds(40))
-            }
-            chunkSink.finish()
-            levelSink.finish()
-        }
-        return AudioCapture(chunks: chunks, levels: levels)
+    /// `leadIn` and `trailing` silence go around the file; the trailing part must outlast the gate's 2 s hang so
+    /// Scribe sees the silence it commits on. `gate` nil sends every chunk, as the microphone did before the open mic.
+    /// `pace` above 1 plays faster than real time (for tests); the gate still sees the audio's own times.
+    public init(url: URL, gate: SpeechGateConfig? = SpeechGateConfig(), leadIn: Duration = .milliseconds(500),
+                trailing: Duration = .seconds(3), buffer: Duration = .milliseconds(100), pace: Double = 1) {
+        self.url = url
+        self.pace = max(0.01, pace)
+        self.gate = gate
+        self.leadIn = leadIn
+        self.trailing = trailing
+        self.buffer = buffer
     }
 
-    public func stop() async {
+    public func start() async throws -> AudioCapture {
+        stop()
+        let audio = try Self.read(url)
+        let (pipeline, capture) = AudioPipeline.make(gate: gate)
+        self.pipeline = pipeline
+        let pieces = Self.pieces(audio, leadIn: leadIn, trailing: trailing, every: buffer)
+        let step = buffer, pace = pace
+        feeder = Task {
+            let start = ContinuousClock.now
+            for (index, piece) in pieces.enumerated() {
+                let end = start + step * (index + 1)
+                try? await Task.sleep(until: start + step * (index + 1) / pace, clock: .continuous)
+                if Task.isCancelled { break }
+                pipeline.process(piece, end: end)
+            }
+            pipeline.finish()
+        }
+        return capture
+    }
+
+    public func stop() {
         feeder?.cancel()
         feeder = nil
+        pipeline?.finish()
+        pipeline = nil
+    }
+
+    /// The whole file as Float32 at its own rate and channel count.
+    static func read(_ url: URL) throws -> AVAudioPCMBuffer {
+        let file = try AVAudioFile(forReading: url)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
+        else { throw SuperdiveError.scribe("Couldn't read the audio file.") }
+        try file.read(into: buffer)
+        return buffer
+    }
+
+    /// `audio` with silence around it, cut into buffers of `every`.
+    static func pieces(_ audio: AVAudioPCMBuffer, leadIn: Duration, trailing: Duration, every: Duration) -> [AVAudioPCMBuffer] {
+        let format = audio.format
+        let rate = format.sampleRate
+        func frames(_ duration: Duration) -> Int {
+            Int((Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18) * rate)
+        }
+        let lead = frames(leadIn), tail = frames(trailing), size = max(1, frames(every))
+        let total = lead + Int(audio.frameLength) + tail
+        let channels = Int(format.channelCount)
+        var pieces: [AVAudioPCMBuffer] = []
+        var offset = 0
+        while offset < total {
+            let count = min(size, total - offset)
+            guard let piece = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+                  let target = piece.floatChannelData, let source = audio.floatChannelData else { break }
+            piece.frameLength = AVAudioFrameCount(count)
+            for channel in 0..<channels {
+                for index in 0..<count {
+                    let at = offset + index - lead
+                    target[channel][index] = at >= 0 && at < Int(audio.frameLength) ? source[channel][at] : 0
+                }
+            }
+            pieces.append(piece)
+            offset += count
+        }
+        return pieces
     }
 
     /// Decodes and resamples any AVAudioFile-readable file to 16 kHz mono little-endian Int16.

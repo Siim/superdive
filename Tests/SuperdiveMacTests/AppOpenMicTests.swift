@@ -1,0 +1,650 @@
+import AppKit
+import Foundation
+import Testing
+import SuperdiveCore
+
+// The open mic's app logic (G7, G16), compiled in through the AppUIShared*.swift symlinks.
+
+@Suite struct OpenMicListenStateTests {
+    func openMic() -> ListenState {
+        var state = ListenState()
+        _ = state.open(staysOpen: true)
+        _ = state.opened(1)
+        return state
+    }
+
+    @Test func everySentenceRunsAndTheMicStaysOpen() {
+        var state = openMic()
+        _ = state.receive(.partial("open notes"), from: 1)
+        let first = state.receive(.committed("Open Notes."), from: 1)
+        #expect(first == "Open Notes.")
+        #expect(state.micLive, "the open mic doesn't close with a sentence")
+        #expect(state.partial.isEmpty)
+        let second = state.receive(.committed("and make a new note called groceries"), from: 1)
+        #expect(second == "and make a new note called groceries", "a follow-up is not dropped")
+        #expect(state.phase == .live)
+    }
+
+    @Test func stopListeningAndSendStillEndsAfterTheLastSentence() {
+        var state = openMic()
+        _ = state.receive(.partial("open safari"), from: 1)
+        _ = state.finish()
+        let sentence = state.receive(.committed("Open Safari."), from: 1)
+        #expect(sentence == "Open Safari.")
+        #expect(!state.micLive)
+    }
+
+    @Test func aDroppedSocketIsNotTheEndButARejectedKeyIs() {
+        var state = openMic()
+        _ = state.receive(.partial("open the"), from: 1)
+        _ = state.receive(.error(.connection, ""), from: 1)
+        #expect(state.partial.isEmpty, "the lost words' partial goes")
+        #expect(state.micLive)
+        _ = state.receive(.error(.transcriber, "hiccup"), from: 1)
+        let quiet = state.ended(1)
+        #expect(quiet == .nothingHeard, "an open mic that carried on through a hiccup doesn't end in failure")
+
+        var rejected = openMic()
+        _ = rejected.receive(.error(.auth, "bad key"), from: 1)
+        let ending = rejected.ended(1)
+        #expect(ending == .failed(.rejectedKey))
+    }
+
+    @Test func whatTalkAgainCommitsIsExplicit() {
+        var state = openMic()
+        _ = state.receive(.partial("what time is dinner"), from: 1)
+        let said = state.take(.committed("What time is dinner?"), from: 1)
+        #expect(said == .sentence("What time is dinner?", explicit: false), "the open mic heard it on its own")
+        _ = state.receive(.partial("what time is dinner"), from: 1)
+        _ = state.finish() // "Stop listening and send"
+        let sent = state.take(.committed("What time is dinner?"), from: 1)
+        #expect(sent == .sentence("What time is dinner?", explicit: true))
+
+        var idle = openMic()
+        _ = idle.receive(.partial("and in other news"), from: 1)
+        _ = idle.idle(1)
+        #expect(!idle.finishAsked, "closing for silence is not the user sending")
+        var next = openMic()
+        _ = next.finish()
+        _ = next.ended(1)
+        _ = next.open(staysOpen: true)
+        #expect(!next.finishAsked, "a new session starts unasked")
+    }
+
+    @Test func theOpenMicsWordsLostWithoutACommitAreSaid() {
+        var state = openMic()
+        _ = state.receive(.partial("click the settings icon in the toolbar"), from: 1)
+        #expect(state.take(.partial(""), from: 1) == .wordsLost, "an echo dropped, or a socket lost")
+        _ = state.receive(.partial("open the"), from: 1)
+        #expect(state.take(.error(.connection, ""), from: 1) == .wordsLost, "an error took the socket")
+        #expect(state.take(.partial(""), from: 1) == .nothing, "nothing was showing")
+        _ = state.receive(.partial("open"), from: 1)
+        #expect(state.take(.partial("open Safari"), from: 1) == .nothing)
+        #expect(state.take(.committed(""), from: 1) == .nothing, "an empty commit keeps the words")
+        #expect(state.take(.committed("Open Safari."), from: 1) == .sentence("Open Safari.", explicit: false))
+        var pushToTalk = ListenState()
+        _ = pushToTalk.open()
+        _ = pushToTalk.opened(1)
+        _ = pushToTalk.receive(.partial("open the"), from: 1)
+        #expect(pushToTalk.take(.partial(""), from: 1) == .nothing, "push to talk's session ending says so")
+    }
+
+    @Test func pushToTalkIsUnchanged() {
+        var state = ListenState()
+        _ = state.open()
+        _ = state.opened(1)
+        let sentence = state.receive(.committed("open Safari"), from: 1)
+        #expect(sentence == "open Safari")
+        #expect(!state.micLive)
+        #expect(!state.staysOpen)
+    }
+
+    @Test func idleEndsAnOpenMicEvenWhileSomeoneTalksOn() {
+        var state = openMic()
+        _ = state.receive(.partial("and in other news tonight"), from: 1)
+        let whileTalking = state.idle(1)
+        #expect(whileTalking, "a TV talking on doesn't hold the open mic past its minute")
+        #expect(state.partial.isEmpty, "its words go")
+        #expect(state.phase == .finishing)
+        var quiet = openMic()
+        let idle = quiet.idle(1)
+        #expect(idle)
+        #expect(VoiceRouting.openMicIdle == .seconds(60))
+
+        var pushToTalk = ListenState()
+        _ = pushToTalk.open()
+        _ = pushToTalk.opened(1)
+        _ = pushToTalk.receive(.partial("open saf"), from: 1)
+        let mid = pushToTalk.idle(1)
+        #expect(!mid, "push to talk's words showing are Scribe's to commit")
+    }
+}
+
+@Suite struct VoiceRoutingTests {
+    @Test func talkMutesTheOpenMicAndNeverStopsATask() {
+        #expect(VoiceRouting.talk(mode: .openMic, micLive: true, taskActive: true) == .mute)
+        #expect(VoiceRouting.talk(mode: .openMic, micLive: false, taskActive: true) == .unmute)
+        #expect(VoiceRouting.talk(mode: .wakePhrase, micLive: true, taskActive: false) == .mute)
+        #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: false, taskActive: true) == .correct,
+                "push to talk during a task listens for a correction; only Escape twice and Stop stop a task")
+        #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: true, taskActive: true) == .finish)
+        #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: false, taskActive: false) == .listen)
+        #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: false, taskActive: true, composing: true) == .switchToVoice,
+                "Talk while typing a correction switches to voice instead of stopping the task")
+        #expect(VoiceRouting.talk(mode: .openMic, micLive: false, taskActive: false, composing: true) == .switchToVoice)
+    }
+
+    @Test func onlyAPushToTalkPressThatOpenedTheMicHoldsToTalk() {
+        #expect(VoiceRouting.holdsToTalk(.listen, mode: .pushToTalk))
+        #expect(VoiceRouting.holdsToTalk(.correct, mode: .pushToTalk))
+        #expect(VoiceRouting.holdsToTalk(.switchToVoice, mode: .pushToTalk))
+        #expect(!VoiceRouting.holdsToTalk(.finish, mode: .pushToTalk), "the press that sent has nothing left to send")
+        #expect(!VoiceRouting.holdsToTalk(.unmute, mode: .openMic), "the open mic's Talk only mutes and unmutes")
+        #expect(!VoiceRouting.holdsToTalk(.switchToVoice, mode: .openMic))
+        #expect(!VoiceRouting.holdsToTalk(.unmute, mode: .wakePhrase))
+    }
+
+    @Test func aPressHeldPastTheThresholdSendsOnReleaseAndATapDoesnt() {
+        let start = ContinuousClock.now
+        var hold = TalkHold()
+        hold.pressed(at: start, holds: true)
+        let tap = hold.released(at: start + .milliseconds(150))
+        #expect(!tap, "a quick tap leaves the mic open for the second press")
+        hold.pressed(at: start + .seconds(1), holds: true)
+        let held = hold.released(at: start + .milliseconds(1_600))
+        #expect(held, "held while speaking: letting go sends")
+        let again = hold.released(at: start + .milliseconds(1_700))
+        #expect(!again, "one release sends once")
+        hold.pressed(at: start + .seconds(2), holds: true)
+        let atThreshold = hold.released(at: start + .seconds(2) + TalkHold.threshold)
+        #expect(!atThreshold, "only longer than the threshold")
+        #expect(TalkHold.threshold == .milliseconds(400))
+    }
+
+    @Test func aPressThatDidntOpenTheMicNeverSendsOnRelease() {
+        let start = ContinuousClock.now
+        var hold = TalkHold()
+        hold.pressed(at: start, holds: false)
+        let release = hold.released(at: start + .seconds(2))
+        #expect(!release)
+        let unpaired = hold.released(at: start + .seconds(3))
+        #expect(!unpaired, "a release with no press")
+    }
+
+    @Test func aReleaseThatNeverCameDoesntHoldUpTheNextPress() {
+        let start = ContinuousClock.now
+        var hold = TalkHold()
+        hold.pressed(at: start, holds: true) // its release was lost (the shortcut was being re-recorded)
+        hold.pressed(at: start + .seconds(5), holds: false) // Talk again: it sends by itself
+        let afterSend = hold.released(at: start + .seconds(6))
+        #expect(!afterSend)
+        hold.pressed(at: start + .seconds(10), holds: true)
+        let tap = hold.released(at: start + .seconds(10) + .milliseconds(100))
+        #expect(!tap, "a fresh tap, timed from its own press")
+    }
+
+    @Test func theOpenMicChecksEverySentenceExceptStopAndWait() {
+        #expect(VoiceRouting.route("Open Notes.", mode: .openMic, busy: false) == .check("Open Notes."))
+        #expect(VoiceRouting.route("actually make it about snow", mode: .openMic, busy: true)
+            == .check("actually make it about snow"), "a correction while the task runs")
+        #expect(VoiceRouting.route("Stop!", mode: .openMic, busy: true) == .control(.stop))
+        #expect(VoiceRouting.route("hold on", mode: .openMic, busy: true) == .control(.pause))
+        #expect(VoiceRouting.route("Stop.", mode: .openMic, busy: false) == .ignore, "nothing to stop")
+        #expect(VoiceRouting.route("  ", mode: .openMic, busy: false) == .ignore)
+    }
+
+    @Test func theWakePhraseIsRequiredAndStripped() {
+        #expect(VoiceRouting.route("Superdive, open Notes", mode: .wakePhrase, busy: false) == .run("open Notes"))
+        #expect(VoiceRouting.route("what time is dinner?", mode: .wakePhrase, busy: false) == .ignore)
+        #expect(VoiceRouting.route("Superdive stop", mode: .wakePhrase, busy: true) == .control(.stop))
+        #expect(VoiceRouting.route("stop", mode: .wakePhrase, busy: true) == .control(.stop), "stopping never needs it")
+    }
+
+    @Test func stopOrWaitWithNoTaskOnlyHoldsBackTheChecksAndKeepsTheMic() {
+        // A sentence is still being checked and no task runs: "stop" (to someone, or from a video) cancels the checks,
+        // it never closes the open mic.
+        #expect(VoiceRouting.heard("stop", mode: .openMic, taskRunning: false, checking: true) == .cancelChecks)
+        #expect(VoiceRouting.heard("wait", mode: .openMic, taskRunning: false, checking: true) == .cancelChecks)
+        #expect(VoiceRouting.heard("stop", mode: .openMic, taskRunning: false, checking: false) == .ignore)
+        #expect(VoiceRouting.heard("stop", mode: .openMic, taskRunning: true, checking: false) == .stopTask)
+        #expect(VoiceRouting.heard("hold on", mode: .openMic, taskRunning: true, checking: true) == .pauseTask)
+        #expect(VoiceRouting.heard("cancel", mode: .pushToTalk, taskRunning: true, checking: false) == .stopTask)
+        #expect(VoiceRouting.heard("open Notes", mode: .openMic, taskRunning: false, checking: true) == .check("open Notes"))
+    }
+
+    @Test func whatTheUserSentRunsWithoutTheCheck() {
+        // "Stop listening and send": the words were meant for Superdive.
+        #expect(VoiceRouting.heard("what time is dinner", mode: .openMic, taskRunning: false, checking: false,
+                                   explicit: true) == .run("what time is dinner"))
+        #expect(VoiceRouting.heard("open Notes", mode: .wakePhrase, taskRunning: false, checking: false, explicit: true)
+            == .run("open Notes"), "no name needed")
+        #expect(VoiceRouting.heard("Superdive, open Notes", mode: .wakePhrase, taskRunning: false, checking: false,
+                                   explicit: true) == .run("open Notes"))
+        #expect(VoiceRouting.heard("stop", mode: .openMic, taskRunning: true, checking: false, explicit: true) == .stopTask)
+        #expect(VoiceRouting.heard("stop", mode: .openMic, taskRunning: false, checking: false, explicit: true) == .ignore)
+    }
+
+    @Test func theOpenMicNeverAnswersAReviewOrResumesAPausedTask() {
+        func request(running: Bool = true, paused: Bool = false, review: Bool = false, continues: Bool = false,
+                     onItsOwn: Bool = true) -> VoiceRouting.SpokenRequest {
+            VoiceRouting.spokenRequest(taskRunning: running, paused: paused, reviewWaiting: review, continues: continues,
+                                       heardOnItsOwn: onItsOwn)
+        }
+        #expect(request() == .correct, "a running task is corrected without pausing")
+        #expect(request(review: true) == .holdForReview, "\"okay, send it\" neither approves nor declines the card")
+        #expect(request(paused: true, review: true) == .holdForReview)
+        #expect(request(paused: true) == .correctPaused, "thinking aloud while in control doesn't resume the task")
+        #expect(request(paused: true, onItsOwn: false) == .correct, "push to talk, the wake phrase, Talk again: as before")
+        #expect(request(review: true, onItsOwn: false) == .correct)
+        #expect(request(running: false) == .newTask)
+        #expect(request(running: false, continues: true) == .continueLast)
+        #expect(request(running: false, review: true) == .newTask)
+    }
+
+    @Test func onlyATaskThatEndedByItselfIsCarriedOn() {
+        #expect(VoiceRouting.endedOnItsOwn(.done("Done."), stopping: false))
+        #expect(VoiceRouting.endedOnItsOwn(.failed("No such app."), stopping: false))
+        #expect(!VoiceRouting.endedOnItsOwn(.stopped("Stopped. Nothing sent."), stopping: false),
+                "a declined review stops the run: the user ended it")
+        #expect(!VoiceRouting.endedOnItsOwn(.done("Done."), stopping: true), "Stop")
+        #expect(!VoiceRouting.endedOnItsOwn(nil, stopping: true))
+        var spoken = SpokenInput()
+        let start = ContinuousClock.now
+        spoken.taskEnded(at: start, stopped: !VoiceRouting.endedOnItsOwn(.stopped("Stopped."), stopping: false))
+        #expect(!spoken.continues("and then we'll go over the numbers", wasCorrection: false, at: start + .seconds(2)),
+                "a declined send doesn't run again")
+    }
+
+    @Test func pushToTalkRunsWhatWasSaid() {
+        #expect(VoiceRouting.route("open Notes", mode: .pushToTalk, busy: false) == .run("open Notes"))
+        #expect(VoiceRouting.route("cancel", mode: .pushToTalk, busy: true) == .control(.stop))
+    }
+
+    @Test func lockAndSleepStopTheMicButUnlockNeverOpensIt() {
+        #expect(VoiceRouting.stopsMic(.screenLocked))
+        #expect(VoiceRouting.stopsMic(.willSleep))
+        #expect(VoiceRouting.stopsMic(.screensDidSleep))
+        #expect(!VoiceRouting.stopsMic(.screenUnlocked))
+        #expect(!VoiceRouting.stopsMic(.didWake))
+    }
+
+    @Test func theLanguageIsExplicit() {
+        #expect(VoiceRouting.languageCode(setting: "", preferred: ["et-EE", "en-US"]) == "et")
+        #expect(VoiceRouting.languageCode(setting: "", preferred: ["en-GB"]) == "en")
+        #expect(VoiceRouting.languageCode(setting: "auto", preferred: ["en-US"]) == nil)
+        #expect(VoiceRouting.languageCode(setting: "DE", preferred: ["en-US"]) == "de")
+        #expect(VoiceRouting.languageCode(setting: "", preferred: []) == nil)
+    }
+
+    @Test func draftsAndSpokenWordsJoin() {
+        #expect(VoiceRouting.join("open Safari and", " go to apple.com ") == "open Safari and go to apple.com")
+        #expect(VoiceRouting.join("", "open Notes") == "open Notes")
+        #expect(VoiceRouting.join("draft", "") == "draft")
+        #expect(VoiceRouting.sameWords("open safari", "Open Safari."))
+        #expect(!VoiceRouting.sameWords("open safari", "Open Safari and"))
+        #expect(!VoiceRouting.sameWords("", ""))
+    }
+
+    @Test func commandDIsOnlyCommandD() {
+        #expect(VoiceKeys.isCommandD(keyCode: 2, command: true, shift: false, option: false, control: false))
+        #expect(!VoiceKeys.isCommandD(keyCode: 2, command: true, shift: true, option: false, control: false))
+        #expect(!VoiceKeys.isCommandD(keyCode: 2, command: false, shift: false, option: false, control: false))
+        #expect(!VoiceKeys.isCommandD(keyCode: 3, command: true, shift: false, option: false, control: false))
+        #expect(VoiceKeys.switchShortcut.display == "⌘D")
+        #expect(VoiceKeys.wantsGlobalSwitch(micLive: true, taskRunning: false))
+        #expect(!VoiceKeys.wantsGlobalSwitch(micLive: false, taskRunning: false), "Finder's Duplicate works whenever the mic is off")
+        #expect(!VoiceKeys.wantsGlobalSwitch(micLive: true, taskRunning: true),
+                "a Command-D the Pilot presses reaches its app, not Superdive")
+    }
+}
+
+@Suite struct VoicePreferencesTests {
+    @Test func theOpenMicIsTheDefault() throws {
+        #expect(AppPreferences().voiceMode == .openMic)
+        #expect(AppPreferences().voiceLanguage == "")
+        let older = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"showDebugStrip": true}"#.utf8))
+        #expect(older.voiceMode == .openMic, "preferences saved before the open mic")
+        #expect(older.showDebugStrip)
+        let unknown = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"voiceMode": "telepathy", "showDebugStrip": true}"#.utf8))
+        #expect(unknown.voiceMode == .openMic)
+        #expect(unknown.showDebugStrip, "an unknown mode doesn't lose the other preferences")
+        var saved = AppPreferences()
+        saved.voiceMode = .pushToTalk
+        saved.voiceLanguage = "et"
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(saved))
+        #expect(decoded.voiceMode == .pushToTalk)
+        #expect(decoded.voiceLanguage == "et")
+    }
+}
+
+@MainActor
+private func until(_ condition: () -> Bool) async {
+    for _ in 0..<200 {
+        if condition() { return }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+@MainActor
+@Suite struct OpenMicHUDTests {
+    let session = HUDTestSession()
+    let hud: HUDModel
+    let store: SettingsStore
+
+    init() {
+        store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.openmic.\(UUID().uuidString)")!)
+        store.app.voiceMode = .openMic
+        hud = HUDModel(session: session, settings: store)
+        hud.endTyping = { [session] restore in session.calls.append("endTyping \(restore)") }
+        session.micStaysOpen = true
+    }
+
+    @Test func theTasksStateShowsOverTheOpenMic() {
+        session.micLive = true
+        #expect(hud.phase == .listening, "nothing else to show: the HUD says it is listening")
+        hud.apply(.state(.routing))
+        hud.apply(.state(.acting))
+        #expect(hud.phase == .acting, "the mic stays live under a running task")
+        session.partialTranscript = "actually make it"
+        #expect(hud.phase == .listening, "words being said show over the task")
+        #expect(hud.stripText == "actually make it")
+        let send = Step(kind: .key, keys: "return", risky: true)
+        hud.apply(.confirm(send))
+        hud.apply(.state(.confirming))
+        #expect(hud.phase == .needsYou, "never over a review card")
+    }
+
+    @Test func pushToTalksListeningStillCoversEverything() {
+        session.micStaysOpen = false
+        session.micLive = true
+        hud.apply(.state(.routing))
+        hud.apply(.state(.acting))
+        #expect(hud.phase == .listening)
+    }
+
+    @Test func talkMutesAndUnmutesWithoutPausing() {
+        hud.apply(.state(.routing))
+        hud.apply(.state(.acting))
+        session.micLive = true
+        hud.toggleListening()
+        #expect(session.calls == ["mute"])
+        #expect(!session.micLive)
+        hud.toggleListening()
+        hud.correctByVoice()
+        #expect(session.calls == ["mute", "unmute"], "unmuting never pauses the task, and a live mic needs nothing")
+    }
+
+    @Test func voiceToTypingKeepsWhatWasSaid() {
+        session.micLive = true
+        session.partialTranscript = "open Safari and"
+        hud.toggleVoiceAndTyping()
+        #expect(hud.isComposing)
+        #expect(hud.draft == "open Safari and")
+        #expect(session.calls.first == "takeSpokenDraft")
+        #expect(!session.micLive)
+    }
+
+    @Test func typingToVoiceKeepsTheDraftAndOpensTheMic() async {
+        hud.beginComposing()
+        hud.draft = "open Safari and"
+        hud.toggleVoiceAndTyping()
+        #expect(!hud.isComposing)
+        #expect(hud.draft.isEmpty)
+        await until { session.calls.contains("endTyping true") }
+        #expect(session.calls == ["carry open Safari and", "startListening", "endTyping true"])
+        #expect(session.micLive)
+        // And back: the carried draft returns to the field with what was said since.
+        session.micLive = true
+        session.partialTranscript = "go to apple.com"
+        hud.toggleVoiceAndTyping()
+        #expect(hud.draft == "open Safari and go to apple.com")
+    }
+
+    @Test func theTalkButtonInTheFieldSwitchesInsteadOfStopping() {
+        hud.beginComposing()
+        hud.draft = "make a note"
+        hud.toggleListening()
+        #expect(!session.calls.contains("stop"))
+        #expect(session.calls.contains("carry make a note"))
+    }
+
+    @Test func pushToTalksTalkButtonInTheFieldKeepsTheDraftToo() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        hud.beginComposing()
+        hud.draft = "open Safari and"
+        hud.toggleListening()
+        #expect(session.calls == ["carry open Safari and", "startListening"])
+    }
+
+    @Test func aDraftThatCantGoIntoVoiceStaysTheFields() {
+        session.startFails = true // no ElevenLabs key
+        hud.beginComposing()
+        hud.draft = "open Safari and"
+        hud.toggleVoiceAndTyping()
+        #expect(!session.micLive)
+        #expect(hud.draft == "open Safari and", "the next Type shows it again")
+    }
+
+    @Test func talkUnmutesTheOpenMicDuringATaskInsteadOfStoppingIt() {
+        hud.apply(.state(.routing))
+        hud.apply(.state(.acting))
+        session.micLive = false // muted
+        hud.talk()
+        #expect(session.calls == ["unmute"], "the open mic's Talk never stops the task")
+        hud.talk()
+        #expect(session.calls == ["unmute", "mute"])
+        // Push to talk with the mic closed: Talk pauses the task and listens for a correction. It never stops it.
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        session.micLive = false
+        hud.talk()
+        #expect(session.calls == ["unmute", "mute", "pause", "startListening"])
+        hud.talk()
+        #expect(session.calls.last == "stopListening", "Talk again sends the correction")
+        #expect(!session.calls.contains("stop"))
+    }
+
+    @Test func pushToTalkSendsWhenTalkIsLetGoAfterAHold() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        #expect(session.calls == ["startListening"])
+        hud.talkReleased(at: start + .milliseconds(900))
+        #expect(session.calls == ["startListening", "stopListening"], "held while speaking: letting go sends")
+    }
+
+    @Test func pushToTalksQuickTapStillToggles() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        hud.talkReleased(at: start + .milliseconds(120))
+        #expect(session.calls == ["startListening"], "a tap leaves the mic open")
+        hud.talkPressed(at: start + .seconds(3))
+        #expect(session.calls == ["startListening", "stopListening"], "the second press sends at once")
+        hud.talkReleased(at: start + .seconds(4))
+        #expect(session.calls == ["startListening", "stopListening"], "and its release does nothing more")
+    }
+
+    @Test func aHoldDuringATaskSendsTheCorrectionWithoutStoppingIt() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        hud.apply(.state(.routing))
+        hud.apply(.state(.acting))
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        hud.talkReleased(at: start + .seconds(2))
+        #expect(session.calls == ["pause", "startListening", "stopListening"])
+    }
+
+    @Test func aReleaseAfterTheMicClosedDoesNothing() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        session.micLive = false // Scribe committed the sentence while Talk was held (or Escape twice dropped it)
+        hud.talkReleased(at: start + .seconds(2))
+        #expect(session.calls == ["startListening"])
+    }
+
+    @Test func theOpenMicsReleaseNeverSendsOrMutes() {
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        #expect(session.calls == ["unmute"])
+        hud.talkReleased(at: start + .seconds(2))
+        #expect(session.calls == ["unmute"], "a long press still only unmutes")
+    }
+
+    @Test func talkFromTheFieldSwitchesToVoice() {
+        hud.beginComposing()
+        hud.draft = "open Safari and"
+        hud.talk()
+        #expect(session.calls == ["carry open Safari and", "startListening"])
+    }
+
+    @Test func aDraftTheVoiceSessionDidntUseComesBackToTheField() {
+        hud.beginComposing()
+        hud.draft = "reply to Anna that I'll be 10 minutes late"
+        hud.toggleVoiceAndTyping()
+        #expect(session.micLive, "voice started")
+        #expect(hud.draft.isEmpty)
+        // Then it fails (no microphone, permission denied): the session hands the draft back.
+        session.micLive = false
+        let handBack = session.onDraftReturned
+        #expect(handBack != nil, "the HUD takes drafts handed back")
+        handBack?("reply to Anna that I'll be 10 minutes late")
+        hud.beginComposing()
+        #expect(hud.draft == "reply to Anna that I'll be 10 minutes late", "nothing the user typed is lost")
+    }
+
+    @Test func commandDDoesNothingWhenNeitherTypingNorListening() {
+        hud.toggleVoiceAndTyping()
+        #expect(session.calls.isEmpty)
+        #expect(!hud.isComposing)
+    }
+
+    @Test func theOpenMicsNoticeShowsWhileListening() {
+        session.micLive = true
+        #expect(hud.stripText == HUDCopy.listening)
+        session.notice = "Can't reach ElevenLabs. Check your internet connection."
+        #expect(hud.stripText == "Can't reach ElevenLabs. Check your internet connection.")
+        session.partialTranscript = "open"
+        #expect(hud.stripText == "open")
+    }
+
+    @Test func theMeterStopsListeningAndSends() {
+        session.micLive = true
+        hud.stopListeningAndSend()
+        #expect(session.calls == ["stopListening"])
+    }
+
+    @Test func theModeComesFromSettingsWhileTheMicIsOff() {
+        session.micStaysOpen = false
+        #expect(hud.openMic, "off: the setting says open mic")
+        store.app.voiceMode = .pushToTalk
+        #expect(!hud.openMic)
+        session.micLive = true
+        session.micStaysOpen = true
+        #expect(hud.openMic, "live: the running session decides")
+    }
+}
+
+@Suite struct OpenMicDecisionTests {
+    let start = ContinuousClock.now
+
+    @Test func planningAheadNeedsTheWakePhraseAndLeavesItOut() {
+        #expect(VoiceRouting.planAhead("we should ship this on Friday", mode: .wakePhrase) == .none,
+                "side talk on a call never starts capture or the Brain")
+        #expect(VoiceRouting.planAhead("Superdive, open Safari and go", mode: .wakePhrase) == .plan("open Safari and go"),
+                "planned as `run` gets it, without the name")
+        #expect(VoiceRouting.planAhead("open Safari and go", mode: .openMic) == .afterCheck("open Safari and go"))
+        #expect(VoiceRouting.planAhead("open Safari and go", mode: .pushToTalk) == .plan("open Safari and go"))
+    }
+
+    @Test func aSentenceJevCouldntAnswerForRunsOnlyWithoutAKey() {
+        let context = AddressContext(utterance: "Press command W")
+        #expect(!VoiceRouting.runsChecked(probability: nil, hasJev: true, context: context),
+                "a Jev blip doesn't let a video act")
+        #expect(VoiceRouting.runsChecked(probability: nil, hasJev: false, context: context),
+                "with no key the task says what is missing")
+        #expect(VoiceRouting.runsChecked(probability: 0.9, hasJev: true, context: context))
+        #expect(!VoiceRouting.runsChecked(probability: 0.4, hasJev: true, context: context))
+    }
+
+    @Test func aCancelledCheckRunsNothing() {
+        var spoken = SpokenInput()
+        let first = spoken.checkStarted()
+        #expect(spoken.checking)
+        spoken.cancelChecks() // Stop, mute, the screen locking, typing
+        #expect(!spoken.checking, "\"stop\" no longer has a check to cancel")
+        let resolved = spoken.checkFinished(first)
+        #expect(!resolved, "the sentence said before doesn't start a task after")
+        let second = spoken.checkStarted()
+        let fresh = spoken.checkFinished(second)
+        #expect(fresh)
+        #expect(!spoken.checking)
+    }
+
+    @Test func stopDropsWhatWasCommittedOnItsWayAndTheDraft() {
+        var spoken = SpokenInput()
+        spoken.carry("reply to Anna that the contract is cancelled")
+        let check = spoken.checkStarted()
+        spoken.stopped(at: start)
+        #expect(spoken.draft.isEmpty, "the typed draft doesn't wait for a later request")
+        let resolved = spoken.checkFinished(check)
+        #expect(!resolved)
+        #expect(spoken.saidBeforeStop(committedAt: start + .milliseconds(200)))
+        #expect(!spoken.saidBeforeStop(committedAt: start + .milliseconds(600)), "new speech commits later than this")
+        #expect(spoken.request(saying: "open Safari") == "open Safari")
+    }
+
+    @Test func aCarriedDraftGoesInFrontOnceAndIsHandedBack() {
+        var spoken = SpokenInput()
+        spoken.carry(" open Safari and ")
+        #expect(spoken.request(saying: "go to apple.com") == "open Safari and go to apple.com")
+        #expect(spoken.request(saying: "scroll down") == "scroll down", "used up")
+        spoken.carry("make a note")
+        #expect(spoken.takeDraft() == "make a note")
+        #expect(spoken.draft.isEmpty)
+        spoken.carry("make a note")
+        spoken.dropDraft() // the session ended without a sentence
+        #expect(spoken.request(saying: "open Notes") == "open Notes")
+    }
+
+    @Test func aFollowUpJustAfterATaskCarriesItOn() {
+        var spoken = SpokenInput()
+        #expect(!spoken.continues("And make a new note called groceries.", wasCorrection: false, at: start),
+                "no task yet")
+        spoken.taskEnded(at: start, stopped: false)
+        let soon = start + .seconds(4)
+        #expect(spoken.continues("And make a new note called groceries.", wasCorrection: false, at: soon))
+        #expect(spoken.continues("then search for weather", wasCorrection: false, at: soon))
+        #expect(spoken.continues("After that, open Mail", wasCorrection: false, at: soon))
+        #expect(!spoken.continues("Open Safari.", wasCorrection: false, at: soon), "a new request")
+        #expect(!spoken.continues("Android is fine", wasCorrection: false, at: soon), "a word, not the joining and")
+        #expect(spoken.continues("actually make it about snow", wasCorrection: true, at: soon),
+                "a correction checked while the task ran")
+        #expect(!spoken.continues("and make a note", wasCorrection: false, at: start + .seconds(11)), "too late")
+        spoken.taskEnded(at: start, stopped: true)
+        #expect(!spoken.continues("and make a note", wasCorrection: true, at: soon), "after Stop it's a new task")
+    }
+}
+
+@MainActor
+@Suite struct OpenMicFieldTests {
+    @Test func wordsCarriedIntoTheFieldAreNotSelected() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 40), styleMask: .borderless,
+                              backing: .buffered, defer: true) // never shown
+        let field = GrowingTextField()
+        field.stringValue = "Open Safari and"
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        GrowingTextField.placeCaretAtEnd(of: field)
+        let editor = try #require(field.currentEditor())
+        #expect(editor.selectedRange == NSRange(location: 15, length: 0),
+                "typing goes after the spoken words instead of replacing them")
+    }
+}

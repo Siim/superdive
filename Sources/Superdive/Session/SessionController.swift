@@ -21,6 +21,10 @@ protocol SessionController: AnyObject {
     var partialTranscript: String { get }
     /// Privacy indicators (U8): each is true only while that sensor is actually running.
     var micLive: Bool { get }
+    /// The open mic: the mic stays live across requests and tasks, and Talk mutes or unmutes it.
+    var micStaysOpen: Bool { get }
+    /// Speech is being streamed to ElevenLabs now (the open mic sends nothing while nobody speaks).
+    var micStreaming: Bool { get }
     var screenObserved: Bool { get }
     var computerAudioOn: Bool { get }
 
@@ -40,6 +44,16 @@ protocol SessionController: AnyObject {
     /// Closes the mic once the words still in flight are committed, and submits that sentence. Partial text is never
     /// submitted.
     func stopListening()
+    /// The open mic's mute: closes the microphone (dropping words in flight) or opens it again. A running task carries on.
+    func setMicMuted(_ muted: Bool)
+    /// Voice to typing: closes the mic and hands over what was said but not committed (with any draft carried into
+    /// voice before), so the text field can go on from it.
+    func takeSpokenDraft() -> String
+    /// Typing to voice: `draft` goes in front of the next spoken sentence, and shows with the live transcript.
+    func carryDraftIntoVoice(_ draft: String)
+    /// A draft carried into voice that the voice session didn't use, as it ended on its own (it failed, or closed for
+    /// silence), comes back here for the text field. Set by the HUD.
+    var onDraftReturned: ((String) -> Void)? { get set }
     /// Freezes the running task while the user corrects it. Never resumes by itself.
     func pause()
     /// Stops the task (or listening) now.
@@ -75,6 +89,24 @@ extension SessionController {
     var tasksStarted: Int { 0 }
 
     var reviewPlace: ReviewPlace? { nil }
+    var micStaysOpen: Bool { false }
+    var micStreaming: Bool { false }
+
+    func setMicMuted(_ muted: Bool) {
+        if muted { stop() } else { startListening() }
+    }
+
+    func takeSpokenDraft() -> String {
+        let spoken = partialTranscript
+        if micLive { stop() }
+        return spoken
+    }
+
+    func carryDraftIntoVoice(_ draft: String) {}
+    var onDraftReturned: ((String) -> Void)? {
+        get { nil }
+        set {}
+    }
     var frontApp: String? { nil }
     var notice: String? { nil }
 

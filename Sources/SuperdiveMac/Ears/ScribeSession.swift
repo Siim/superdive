@@ -109,15 +109,12 @@ public actor ScribeSession: SpeechSession {
             task.cancel()
             throw SuperdiveError.timeout("Connecting to ElevenLabs")
         }
-        switch Self.decode(first) {
-        case .error(let kind, let message):
+        let events = Self.decode(first)
+        if case .error(let kind, let message)? = events.first {
             task.cancel()
             throw kind.userError(detail: message)
-        case let event?:
-            continuation.yield(event)
-        case nil:
-            break
         }
+        events.forEach { continuation.yield($0) }
     }
 
     private func receiveLoop() async {
@@ -125,9 +122,10 @@ public actor ScribeSession: SpeechSession {
             do {
                 let message = try await task.receive()
                 guard phase == .open, task === self.task else { return }
-                guard let event = Self.decode(message) else { continue }
-                if case .error(let kind, _) = event { serverError = kind }
-                continuation.yield(event)
+                for event in Self.decode(message) {
+                    if case .error(let kind, _) = event { serverError = kind }
+                    continuation.yield(event)
+                }
             } catch {
                 guard phase == .open, task === self.task else { return }
                 await recover(task: task, error: error)
@@ -158,11 +156,12 @@ public actor ScribeSession: SpeechSession {
 
     // MARK: Helpers
 
-    private static func decode(_ message: URLSessionWebSocketTask.Message) -> TranscriptEvent? {
+    /// Every event in one message: a partial with its turn probability is two.
+    private static func decode(_ message: URLSessionWebSocketTask.Message) -> [TranscriptEvent] {
         switch message {
-        case .string(let text): ScribeCodec.decode(text)
-        case .data(let data): ScribeCodec.decode(data)
-        @unknown default: nil
+        case .string(let text): ScribeCodec.decodeAll(text)
+        case .data(let data): ScribeCodec.decodeAll(data)
+        @unknown default: []
         }
     }
 

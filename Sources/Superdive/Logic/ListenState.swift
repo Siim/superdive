@@ -9,7 +9,9 @@ import enum SuperdiveCore.TranscriptEvent
 /// - The mic is live from Talk until a sentence is committed, Stop, the session ends, or nothing has been heard for
 ///   `idleTimeout` (`idle`, which ends it as Talk again would). Talk again keeps it live while the words still in
 ///   flight are committed (Ears waits for them for at most its flush timeout).
-/// - Only a committed sentence becomes a request, one per session: the mic closes with it. Partials are shown, never run.
+/// - Only a committed sentence becomes a request. Push to talk: one per session, and the mic closes with it. The open mic
+///   (`staysOpen`): every sentence, and the mic stays live until it is muted, the screen locks, or nothing was said to
+///   Superdive for a minute. Partials are shown, never run.
 /// - Every session has a number. Events from an older one (stopped, or replaced by a newer Talk) are ignored.
 struct ListenState: Equatable {
     enum Phase: Equatable {
@@ -36,6 +38,17 @@ struct ListenState: Equatable {
         case failed(VoiceProblem)
     }
 
+    /// What one transcript event means (`take`).
+    enum Heard: Equatable {
+        case nothing
+        /// A committed sentence to run. `explicit`: Talk again (or the meter's "Stop listening and send") committed it,
+        /// so it was said to Superdive whoever else may have heard it.
+        case sentence(String, explicit: Bool)
+        /// The open mic's words showing went without a commit: dropped as the computer's own audio, or lost with their
+        /// socket. Nothing will become of them (a plan made ahead for them can go).
+        case wordsLost
+    }
+
     private(set) var phase = Phase.off
     /// What Scribe has heard since the last commit. Shown, never acted on.
     private(set) var partial = ""
@@ -43,6 +56,10 @@ struct ListenState: Equatable {
     private(set) var session = 0
     /// The last error Scribe reported in this session, kept until the session ends.
     private var failure: VoiceProblem?
+    /// The open mic: a sentence doesn't end the session.
+    private(set) var staysOpen = false
+    /// Talk again was pressed in this session: what it commits was meant for Superdive. Not set by `idle`.
+    private(set) var finishAsked = false
 
     /// How long the mic stays open with no words before it closes by itself, so a Talk pressed by accident doesn't keep
     /// streaming the room to ElevenLabs.
@@ -51,13 +68,15 @@ struct ListenState: Equatable {
     /// The mic indicator. On while the session is open, including while its last words are being committed.
     var micLive: Bool { phase != .off }
 
-    /// Talk: opens a session and returns its number. Nil while one is open.
-    mutating func open() -> Int? {
+    /// Talk: opens a session and returns its number. Nil while one is open. `staysOpen`: the open mic.
+    mutating func open(staysOpen: Bool = false) -> Int? {
         guard phase == .off else { return nil }
         session += 1
         phase = .opening
         partial = ""
         failure = nil
+        self.staysOpen = staysOpen
+        finishAsked = false
         return session
     }
 
@@ -79,21 +98,26 @@ struct ListenState: Equatable {
         switch phase {
         case .live:
             phase = .finishing
+            finishAsked = true
             return true
         case .opening:
             phase = .finishing
+            finishAsked = true
             return false
         case .off, .finishing:
             return false
         }
     }
 
-    /// Nothing has been heard in session `id` for `idleTimeout`. Returns whether to end it now, flushing as Talk again
-    /// does (with no words, it ends quietly). Only while live with no words showing: words being said are Scribe's to
-    /// commit, and a session still connecting or finishing ends by itself.
+    /// Nothing has been heard in session `id` for `idleTimeout` (push to talk), or nothing said to Superdive for
+    /// `VoiceRouting.openMicIdle` (the open mic). Returns whether to end it now, flushing as Talk again does (with no
+    /// words, it ends quietly). Push to talk only with no words showing: words being said are Scribe's to commit. The open
+    /// mic also while words show, which go: speech on and on (a TV) would otherwise hold it open for good. A session still
+    /// connecting or finishing ends by itself.
     mutating func idle(_ id: Int) -> Bool {
-        guard id == session, phase == .live, partial.isEmpty else { return false }
+        guard id == session, phase == .live, staysOpen || partial.isEmpty else { return false }
         phase = .finishing
+        partial = ""
         return true
     }
 
@@ -102,6 +126,16 @@ struct ListenState: Equatable {
         guard phase != .off else { return false }
         close()
         return true
+    }
+
+    /// One transcript event from session `id`: a sentence to run (once, when Scribe commits one), the open mic's words
+    /// lost, or nothing.
+    mutating func take(_ event: TranscriptEvent, from id: Int) -> Heard {
+        let showing = !partial.isEmpty
+        let explicit = finishAsked
+        if let sentence = receive(event, from: id) { return .sentence(sentence, explicit: explicit) }
+        guard id == session, staysOpen, phase != .off, showing, partial.isEmpty else { return .nothing }
+        return .wordsLost
     }
 
     /// One transcript event from session `id`. Returns the sentence to run, once, when Scribe commits one.
@@ -114,14 +148,25 @@ struct ListenState: Equatable {
             let sentence = text.trimmingCharacters(in: .whitespacesAndNewlines)
             // An empty commit is silence: keep listening for the sentence.
             guard !sentence.isEmpty else { return nil }
+            if staysOpen, phase == .live {
+                partial = ""
+                return sentence
+            }
             close()
             return sentence
         case .error(.insufficientAudioActivity, _):
             // Nothing was said: not a failure to show.
             break
         case .error(let kind, let detail):
-            failure = VoiceProblem(kind, detail: detail)
-        case .started, .committedWords, .warning:
+            if staysOpen {
+                // The open mic's socket went with it: the words it showed are lost. It carries on through anything but
+                // a key or quota problem, which ends it and is what it ends with.
+                partial = ""
+                if kind.needsUser { failure = VoiceProblem(kind, detail: detail) }
+            } else {
+                failure = VoiceProblem(kind, detail: detail)
+            }
+        case .started, .committedWords, .warning, .turn:
             break
         }
         return nil

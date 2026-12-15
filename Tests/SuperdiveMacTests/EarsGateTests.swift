@@ -1,0 +1,349 @@
+@preconcurrency import AVFAudio
+import Foundation
+import Synchronization
+import Testing
+import SuperdiveCore
+@testable import SuperdiveMac
+
+/// Native-rate test buffers, like the default input's tap delivers (about 100 ms of 48 kHz Float32).
+enum TapAudio {
+    static let rate = 48_000.0
+
+    static func buffer(_ channels: [[Float]], rate: Double = rate) -> AVAudioPCMBuffer {
+        let count = AVAudioChannelCount(channels.count)
+        // More than two channels need a layout, as a 5-channel built-in mic array has.
+        let format = count <= 2
+            ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: count, interleaved: false)!
+            : AVAudioFormat(standardFormatWithSampleRate: rate,
+                            channelLayout: AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | count)!)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(channels[0].count))!
+        buffer.frameLength = AVAudioFrameCount(channels[0].count)
+        for (index, samples) in channels.enumerated() {
+            samples.withUnsafeBufferPointer { buffer.floatChannelData![index].update(from: $0.baseAddress!, count: samples.count) }
+        }
+        return buffer
+    }
+
+    /// Seeded white noise at `dbfs` RMS.
+    static func noise(_ count: Int, dbfs: Double, seed: UInt64 = 0x1234_5678) -> [Float] {
+        var state = seed
+        let amplitude = Float(pow(10, dbfs / 20) * 3.0.squareRoot())
+        return (0..<count).map { _ in
+            state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+            return (Float((state &* 2_685_821_657_736_338_717) >> 11) / Float(1 << 53) * 2 - 1) * amplitude
+        }
+    }
+
+    /// A 140 Hz harmonic series in 180 ms syllables with 60 ms gaps.
+    static func speech(_ count: Int, dbfs: Double) -> [Float] {
+        let amplitude = Float(pow(10, dbfs / 20))
+        return (0..<count).map { index in
+            let t = Double(index) / rate
+            let syllable = t.truncatingRemainder(dividingBy: 0.24)
+            guard syllable < 0.18 else { return 0 }
+            let wave = (1...25).reduce(0.0) { $0 + sin(2 * .pi * 140 * Double($1) * t) / Double($1) }
+            return amplitude * Float(sin(.pi * syllable / 0.18) * wave / 1.6)
+        }
+    }
+}
+
+/// Runs `pieces` through a pipeline at the audio's own times and collects what comes out.
+private func drive(_ pipeline: AudioPipeline, _ capture: AudioCapture, _ pieces: [AVAudioPCMBuffer])
+    async -> (chunks: [Data], voice: [VoiceActivity], levels: Int) {
+    let start = ContinuousClock.now
+    var elapsed = 0.0
+    for piece in pieces {
+        elapsed += Double(piece.frameLength) / piece.format.sampleRate
+        pipeline.process(piece, end: start + .seconds(elapsed))
+    }
+    pipeline.finish()
+    var chunks: [Data] = []
+    for await chunk in capture.chunks { chunks.append(chunk) }
+    var voice: [VoiceActivity] = []
+    for await event in capture.voice { voice.append(event) }
+    var levels = 0
+    for await _ in capture.levels { levels += 1 }
+    return (chunks, voice, levels)
+}
+
+/// A spoken phrase from `say`, written to a file and never played.
+func sayFile(_ phrase: String, name: String) throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appending(path: "superdive-\(name)-\(UUID().uuidString).aiff")
+    let say = Process()
+    say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+    say.arguments = ["-o", url.path, phrase]
+    try say.run()
+    say.waitUntilExit()
+    try #require(say.terminationStatus == 0)
+    return url
+}
+
+@Suite struct AudioPipelineGateTests {
+    @Test func onlySpeechWithItsPreRollAndHangIsResampledAndSent() async {
+        // 2 s of room noise, 1 s of speech, 3 s of room noise, in 100 ms stereo tap buffers.
+        let size = 4800
+        let noise = TapAudio.noise(size * 60, dbfs: -50)
+        let speech = TapAudio.speech(size * 10, dbfs: -24)
+        var left = noise
+        for index in speech.indices { left[size * 20 + index] += speech[index] }
+        let pieces = (0..<60).map { index in
+            let slice = Array(left[index * size..<(index + 1) * size])
+            return TapAudio.buffer([slice, slice])
+        }
+        let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
+        let out = await drive(pipeline, capture, pieces)
+        // 400 ms of pre-roll, the onset's buffer, the speech, and the 2 s hang: about 3.4-3.6 s of 40 ms chunks.
+        #expect((80...92).contains(out.chunks.count), "\(out.chunks.count) chunks")
+        #expect(out.chunks.allSatisfy { $0.count == PCMChunker.bytesPerChunk })
+        #expect(out.voice.first.map { if case .speechStarted = $0 { true } else { false } } == true)
+        #expect(out.voice.contains(.gateOpened) && out.voice.contains(.gateClosed))
+        #expect(out.levels > 0, "the meter moves while nothing is sent")
+        // The first chunk is pre-roll (room noise), well under the speech's level.
+        #expect(AudioLevel.rms(out.chunks[0]) < 0.01)
+        #expect(out.chunks.map(AudioLevel.rms).max()! > 0.03)
+    }
+
+    @Test func theMarksPlaceEachUtteranceAmongTheChunks() async {
+        // Two utterances 4 s apart: each gate opening and onset is noted at the number of the first chunk it passes,
+        // so a reader behind on the chunks can still tell which utterance a chunk belongs to.
+        let size = 4800
+        var signal = TapAudio.noise(size * 90, dbfs: -50)
+        let speech = TapAudio.speech(size * 10, dbfs: -24)
+        for start in [20, 60] {
+            for index in speech.indices { signal[size * start + index] += speech[index] }
+        }
+        let pieces = (0..<90).map { TapAudio.buffer([Array(signal[$0 * size..<($0 + 1) * size])]) }
+        let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
+        let out = await drive(pipeline, capture, pieces)
+        let marks = capture.marks
+        #expect(marks.yielded == out.chunks.count, "the reader's count is the marks' count")
+        #expect(out.voice.filter { $0 == .gateOpened }.count == 2)
+        #expect(marks.openings(through: 0) == 1, "the first chunk, the pre-roll, belongs to the first opening")
+        #expect(marks.onsets(through: 0) == 1)
+        let last = out.chunks.count - 1
+        #expect(marks.openings(through: last) == 2)
+        // The second utterance's first chunk is the first one counted under the second opening.
+        let second = (0...last).first { marks.openings(through: $0) == 2 }!
+        #expect(AudioLevel.rms(out.chunks[second]) < 0.01, "its pre-roll, room noise, comes first")
+        #expect(marks.openings(through: second - 1) == 1)
+        let ungated = AudioPipeline.make()
+        let plain = await drive(ungated.0, ungated.1, Array(pieces.prefix(10)))
+        #expect(ungated.1.marks.yielded == plain.chunks.count)
+        #expect(ungated.1.marks.onsetCount == 0 && ungated.1.marks.openings(through: 5) == 0, "no gate, no marks")
+    }
+
+    @Test func roomNoiseSendsNothing() async {
+        let pieces = (0..<50).map { index in TapAudio.buffer([TapAudio.noise(4800, dbfs: -45, seed: UInt64(index + 1))]) }
+        let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
+        let out = await drive(pipeline, capture, pieces)
+        #expect(out.chunks.isEmpty)
+        #expect(out.voice.isEmpty)
+    }
+
+    @Test func withoutAGateEverythingIsSent() async {
+        let pieces = (0..<10).map { _ in TapAudio.buffer([TapAudio.noise(4800, dbfs: -45)]) }
+        let (pipeline, capture) = AudioPipeline.make()
+        let out = await drive(pipeline, capture, pieces)
+        #expect((23...25).contains(out.chunks.count), "1 s of audio: \(out.chunks.count) chunks")
+        #expect(out.voice.isEmpty)
+    }
+
+    @Test func voiceProcessingUsesTheFirstChannelOnly() {
+        let speech = TapAudio.speech(4800, dbfs: -20)
+        let silent = [Float](repeating: 0, count: 4800)
+        let buffer = TapAudio.buffer([speech, silent, silent])
+        let averaged = AudioPipeline.mono(buffer)!
+        let first = AudioPipeline.mono(buffer, firstChannelOnly: true)!
+        #expect(first.samples == speech)
+        #expect(abs(AudioLevel.rms(averaged.samples) * 3 - AudioLevel.rms(speech)) < 0.001,
+                "averaging the zero reference channels would cut the level by two thirds")
+    }
+
+    /// The gate on a real `say` recording over room noise: how long after the speech starts it opens, and that the
+    /// pre-roll reaches back before the first word. Offline, at the audio's own times; nothing is played.
+    @Test func theGateOnSpokenWords() async throws {
+        let url = try sayFile("Safari", name: "gate")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let audio = try FileAudioSource.read(url)
+        let pieces = FileAudioSource.pieces(audio, leadIn: .seconds(1), trailing: .seconds(3), every: .milliseconds(100))
+        // Room noise under it, at -50 dBFS.
+        for (index, piece) in pieces.enumerated() {
+            let noise = TapAudio.noise(Int(piece.frameLength), dbfs: -50, seed: UInt64(index + 7))
+            for sample in 0..<Int(piece.frameLength) { piece.floatChannelData![0][sample] += noise[sample] }
+        }
+        let rate = audio.format.sampleRate
+        let samples = Array(UnsafeBufferPointer(start: audio.floatChannelData![0], count: Int(audio.frameLength)))
+        let firstSound = Double(samples.firstIndex { abs($0) > 0.01 } ?? 0) / rate
+        let lastSound = Double(samples.lastIndex { abs($0) > 0.01 } ?? 0) / rate
+
+        let start = ContinuousClock.now
+        var gate = SpeechGate<Int>()
+        var opened: Duration?, onset: Duration?, closed: Duration?
+        var passed: [Int] = []
+        var elapsed = 0.0
+        for (index, piece) in pieces.enumerated() {
+            elapsed += Double(piece.frameLength) / rate
+            let mono = AudioPipeline.mono(piece)!
+            let output = mono.samples.withUnsafeBufferPointer {
+                gate.feed($0, sampleRate: rate, payload: index, end: start + .seconds(elapsed))
+            }
+            passed += output.pass
+            for event in output.activity {
+                switch event {
+                case .gateOpened: opened = .seconds(elapsed)
+                case .speechStarted(let at): onset = at - start
+                case .gateClosed: closed = .seconds(elapsed)
+                default: break
+                }
+            }
+        }
+        let speechAt = 1 + firstSound
+        let onsetAt = try #require(onset).seconds
+        let openAt = try #require(opened).seconds
+        let firstPassed = Double(try #require(passed.first)) * 0.1
+        print(String(format: "── gate on say \"Safari\" (%.0f Hz): speech %.3f s, onset frame %+.0f ms, gate open when its buffer arrives %+.0f ms, pre-roll from %+.0f ms, closed %.0f ms after the last sound",
+                     rate, speechAt, (onsetAt - speechAt) * 1000, (openAt - speechAt) * 1000, (firstPassed - speechAt) * 1000,
+                     (try #require(closed).seconds - 1 - lastSound) * 1000))
+        #expect(onsetAt - speechAt < 0.12, "the onset is found within the first 120 ms of speech")
+        #expect(firstPassed <= speechAt - 0.3, "the pre-roll reaches at least 300 ms before the first word")
+    }
+
+    @Test func aFileStandsInForTheMicrophoneThroughTheGate() async throws {
+        let url = try sayFile("open Notes", name: "file")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = FileAudioSource(url: url, leadIn: .seconds(1), trailing: .seconds(3), pace: 25)
+        let capture = try await source.start()
+        var voice: [VoiceActivity] = []
+        let reader = Task { var count = 0; for await _ in capture.chunks { count += 1 }; return count }
+        for await event in capture.voice { voice.append(event) }
+        let chunks = await reader.value
+        #expect(voice.contains(.gateOpened) && voice.contains(.gateClosed))
+        // The speech (about 0.7 s), 0.4 s of pre-roll and the 2 s hang; not the leading second of silence.
+        #expect((60...100).contains(chunks), "\(chunks) chunks")
+        await source.stop()
+    }
+}
+
+@Suite struct EngineRestarterTests {
+    private final class Counter: Sendable {
+        let rebuilds = Mutex(0)
+        let gaveUp = Mutex(0)
+        let succeedOn: Int
+        init(succeedOn: Int) { self.succeedOn = succeedOn }
+        func rebuild() -> Bool { rebuilds.withLock { $0 += 1; return $0 >= succeedOn } }
+    }
+
+    private let fast = EngineRestarter(debounce: .milliseconds(40),
+                                       retries: [.milliseconds(10), .milliseconds(20), .milliseconds(30)])
+
+    @Test func aBurstOfChangesRebuildsOnce() async throws {
+        // A debounce long against the burst's gaps, so a loaded machine's late wake-ups can't split the burst.
+        let restarter = EngineRestarter(debounce: .milliseconds(400), retries: [.milliseconds(10)])
+        let counter = Counter(succeedOn: 1)
+        let start = ContinuousClock.now
+        var lastChange = start
+        for _ in 0..<4 {
+            await restarter.changed(rebuild: { counter.rebuild() }, gaveUp: { counter.gaveUp.withLock { $0 += 1 } })
+            lastChange = .now
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        if ContinuousClock.now - start < .milliseconds(350) {
+            #expect(counter.rebuilds.withLock { $0 } == 0, "still settling")
+        }
+        for _ in 0..<200 where counter.rebuilds.withLock({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(ContinuousClock.now - lastChange >= .milliseconds(400), "the debounce runs from the last change")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(counter.rebuilds.withLock { $0 } == 1, "once for the whole burst")
+        #expect(counter.gaveUp.withLock { $0 } == 0)
+    }
+
+    @Test func aDeviceThatIsntReadyIsTriedThreeMoreTimes() async throws {
+        let late = Counter(succeedOn: 3)
+        await fast.changed(rebuild: { late.rebuild() }, gaveUp: { late.gaveUp.withLock { $0 += 1 } })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(late.rebuilds.withLock { $0 } == 3)
+        #expect(late.gaveUp.withLock { $0 } == 0)
+
+        let gone = Counter(succeedOn: .max)
+        await fast.changed(rebuild: { gone.rebuild() }, gaveUp: { gone.gaveUp.withLock { $0 += 1 } })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(gone.rebuilds.withLock { $0 } == 4, "once after the debounce and after each of 3 retries")
+        #expect(gone.gaveUp.withLock { $0 } == 1)
+    }
+
+    @Test func stoppingCancelsAPendingRebuild() async throws {
+        let counter = Counter(succeedOn: 1)
+        await fast.changed(rebuild: { counter.rebuild() }, gaveUp: {})
+        await fast.cancel()
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(counter.rebuilds.withLock { $0 } == 0)
+    }
+
+    @Test func theDefaultsAreTheMeasuredOnes() async {
+        let restarter = EngineRestarter()
+        #expect(restarter.debounce == .milliseconds(250))
+        #expect(restarter.retries == [.milliseconds(250), .milliseconds(500), .seconds(1)])
+    }
+}
+
+@Suite struct OutputRouteTests {
+    @Test func routesFromTransportAndDataSource() {
+        let builtIn = UInt32(kAudioDeviceTransportTypeBuiltIn)
+        #expect(OutputRouteReader.route(transport: builtIn, dataSource: OutputRouteReader.fourCC("ispk")) == .builtInSpeakers)
+        #expect(OutputRouteReader.route(transport: builtIn, dataSource: nil) == .builtInSpeakers)
+        #expect(OutputRouteReader.route(transport: builtIn, dataSource: OutputRouteReader.fourCC("hdpn")) == .headphones)
+        #expect(OutputRouteReader.route(transport: UInt32(kAudioDeviceTransportTypeBluetooth), dataSource: nil) == .bluetooth)
+        for speakers in [kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeAirPlay] {
+            #expect(OutputRouteReader.route(transport: UInt32(speakers), dataSource: nil) == .externalSpeakers,
+                    "a display's or AirPlay speakers are in the room")
+        }
+        #expect(OutputRouteReader.route(transport: UInt32(kAudioDeviceTransportTypeUSB), dataSource: nil) == .external,
+                "USB is taken as a headset")
+        #expect(OutputRouteReader.fourCC("ispk") == 0x6973_706B)
+    }
+
+    /// Reads this Mac's route (CoreAudio properties only; nothing is played).
+    @Test func readsThisMacsRoute() {
+        let route = OutputRouteReader.current()
+        let playing = OutputRouteReader.otherProcessPlaying()
+        print("── output route: \(route.rawValue), another app playing: \(playing)")
+        #expect(route != .unknown || ProcessInfo.processInfo.environment["CI"] != nil)
+    }
+
+    /// Reads which other apps record from a microphone now (CoreAudio properties only; nothing is recorded).
+    @Test func readsTheAppsHoldingTheMicrophone() {
+        let holders = OutputRouteReader.micHolders()
+        print("── apps recording: \(holders.count), a call on: \(AddressPolicy.inCall(micHolders: holders))")
+        #expect(holders.allSatisfy { !$0.isEmpty })
+        #expect(!holders.contains(Bundle.main.bundleIdentifier ?? "-"), "this process is left out")
+    }
+}
+
+private extension Duration {
+    var seconds: Double { Double(components.seconds) + Double(components.attoseconds) / 1e18 }
+}
+
+@Suite struct GateCostTests {
+    /// What the closed gate costs on the audio thread: one minute of 48 kHz room noise in 100 ms tap buffers, folded to
+    /// mono and judged, with nothing resampled or sent. Printed as a share of one core (debug builds are slower).
+    @Test func aMinuteOfRoomNoiseCostsAFractionOfACore() async {
+        let buffers = (0..<600).map { index in TapAudio.buffer([TapAudio.noise(4800, dbfs: -50, seed: UInt64(index + 1))]) }
+        let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
+        let drain = Task { var count = 0; for await _ in capture.chunks { count += 1 }; return count }
+        let clock = ContinuousClock()
+        let start = ContinuousClock.now
+        let elapsed = clock.measure {
+            for (index, buffer) in buffers.enumerated() {
+                pipeline.process(buffer, end: start + .milliseconds(100 * (index + 1)))
+            }
+        }
+        pipeline.finish()
+        let sent = await drain.value
+        let share = Double(elapsed.components.attoseconds) / 1e18 + Double(elapsed.components.seconds)
+        print(String(format: "── closed gate: %.1f ms of CPU for 60 s of audio = %.3f%% of a core, %d chunks sent", share * 1000,
+                     share / 60 * 100, sent))
+        #expect(sent == 0)
+        #expect(share / 60 < 0.02, "under 2% of a core even in a debug build")
+    }
+}
