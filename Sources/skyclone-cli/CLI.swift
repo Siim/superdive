@@ -1,0 +1,333 @@
+import CoreGraphics
+import Foundation
+import SkycloneCore
+import SkycloneMac
+
+@main
+struct CLI {
+    static func main() async {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        guard let command = arguments.first else { usage() }
+        let rest = Array(arguments.dropFirst())
+        do {
+            switch command {
+            case "point": try await PointCommand.run(Options(rest))
+            case "run": exit(try await RunCommand.run(Options(rest)))
+            case "bench": try await BenchCommand.run(Options(rest))
+            case "-h", "--help", "help": usage(status: 0)
+            default: usage()
+            }
+        } catch {
+            fputs("superdive: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func usage(status: Int32 = 2) -> Never {
+        print("""
+        usage: superdive <command> [options]
+
+          point "<thing>" [--repeat N]       Find a target on the live screen and show the control it snaps to
+          run "<request>" [--brain claude-code|codex|antigravity|none] [--model M] [--effort E] [--cursor instant|fast|slow]
+                                             Do a task end to end; asks y/N before risky steps
+          bench                              Capture fps, encode, Jev and Accessibility timings
+
+        Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
+        """)
+        exit(status)
+    }
+}
+
+/// `--flag value` options plus the remaining words.
+struct Options {
+    var flags: [String: String] = [:]
+    var words: [String] = []
+
+    init(_ arguments: [String]) {
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            if argument.hasPrefix("--"), index + 1 < arguments.count {
+                flags[String(argument.dropFirst(2))] = arguments[index + 1]
+                index += 2
+            } else {
+                words.append(argument)
+                index += 1
+            }
+        }
+    }
+
+    var text: String { words.joined(separator: " ") }
+    func int(_ name: String, default value: Int) -> Int { flags[name].flatMap(Int.init) ?? value }
+}
+
+/// Keys from the environment or the private dev file. Never printed.
+enum DevKeys {
+    static var jev: String? { value(["JEV_API_KEY", "TYPESAFE_API_KEY"]) }
+    static var elevenLabs: String? { value(["ELEVENLABS_API_KEY"]) }
+
+    static func value(_ names: [String]) -> String? {
+        let environment = ProcessInfo.processInfo.environment
+        for name in names { if let value = environment[name], !value.isEmpty { return value } }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        for path in [".config/superdive/dev.env", ".config/skyclone/dev.env"] {
+            guard let text = try? String(contentsOf: home.appendingPathComponent(path), encoding: .utf8) else { continue }
+            for line in text.split(separator: "\n") {
+                let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                if parts.count == 2, names.contains(parts[0]), !parts[1].isEmpty { return parts[1] }
+            }
+        }
+        return nil
+    }
+}
+
+func ms(_ duration: Duration) -> Double {
+    Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+}
+
+func percentile(_ values: [Double], _ p: Double) -> Double {
+    guard !values.isEmpty else { return 0 }
+    let sorted = values.sorted()
+    return sorted[min(sorted.count - 1, Int((Double(sorted.count - 1) * p).rounded()))]
+}
+
+func f(_ value: Double, _ digits: Int = 0) -> String { String(format: "%.\(digits)f", value) }
+
+func describe(_ rect: CGRect) -> String {
+    "(\(f(rect.minX)), \(f(rect.minY)) \(f(rect.width))×\(f(rect.height)))"
+}
+
+// MARK: - point
+
+enum PointCommand {
+    static func run(_ options: Options) async throws {
+        let target = options.text
+        guard !target.isEmpty else { CLI.usage() }
+        let runs = max(1, options.int("repeat", default: 1))
+        let services = Services(jevKey: DevKeys.jev)
+        try await services.eyes.start()
+        _ = await services.jev.prewarm()
+        var totals: [Double] = []
+        var found = false
+        for run in 1...runs {
+            let start = ContinuousClock.now
+            let observation = try await services.eyes.observe(after: nil, detail: .look)
+            let observed = ContinuousClock.now
+            let verdict = try await services.reflexes.verdict(ReflexAsk(target: target, screen: true, count: true), in: observation)
+            let answered = ContinuousClock.now
+            guard let box = verdict.target, (verdict.targetVisible ?? 0) >= 0.6 else {
+                print("[\(run)] not visible: \(target) (visible \(f(verdict.targetVisible ?? 0, 2)), jev \(f(ms(observed.duration(to: answered)))) ms)")
+                continue
+            }
+            let rect = Grounding.rect(of: box, in: observation.frame)
+            var point = rect.center
+            var element = await services.accessibility.actionableElement(at: point)
+            var refined = false
+            if let candidate = element, Grounding.accepts(candidate, for: rect) {
+                point = candidate.frame.center
+            } else {
+                element = nil
+                if Grounding.needsRefine(box, below: 0.03),
+                   let crop = try? await services.eyes.crop(Grounding.refineRegion(around: rect, display: observation.frame.displayFrame)) {
+                    let second = try await services.reflexes.verdict(ReflexAsk(target: target, screen: false),
+                                                                     in: Observation(frame: crop, app: observation.app))
+                    if let refinedBox = second.target {
+                        let center = Grounding.rect(of: refinedBox, in: crop).center
+                        if Grounding.agrees(refined: center, with: rect, frame: observation.frame) {
+                            point = center
+                            refined = true
+                        }
+                    }
+                }
+            }
+            let snapped = ContinuousClock.now
+            let total = ms(start.duration(to: snapped))
+            totals.append(total)
+            found = true
+            print("[\(run)] \(target)")
+            print("    box \(describe(rect)) confidence \(f(verdict.targetConfidence ?? 0, 2)) visible \(f(verdict.targetVisible ?? 0, 2)) count \(verdict.targetCount?.rawValue ?? "-") screen \(verdict.screen?.rawValue ?? "-")")
+            if let element {
+                print("    snaps to \(element.role) \"\(element.label ?? "")\" \(describe(element.frame))\(element.inWebArea ? " in web content" : "")")
+            } else {
+                print("    no matching control\(refined ? "; refined on a crop" : ""); would click the box centre")
+            }
+            print("    point (\(f(point.x)), \(f(point.y)))  frame \(Int(observation.frame.pixelSize.width))×\(Int(observation.frame.pixelSize.height)) \(observation.frame.image.count / 1024) KB")
+            print("    observe \(f(ms(start.duration(to: observed)), 1)) ms · jev \(f(ms(observed.duration(to: answered)))) ms · snap \(f(ms(answered.duration(to: snapped)), 1)) ms · total \(f(total)) ms")
+        }
+        await services.eyes.stop()
+        if runs > 1, !totals.isEmpty {
+            print("settled frame → snapped point: p50 \(f(percentile(totals, 0.5))) ms, p95 \(f(percentile(totals, 0.95))) ms over \(totals.count) runs")
+        }
+        if !found { exit(3) }
+    }
+}
+
+// MARK: - run
+
+/// Lines typed in the terminal: answers for the Guard, or Enter to resume after a takeover.
+actor TerminalLines {
+    private var pending: CheckedContinuation<String, Never>?
+    private var onIdle: (@Sendable (String) async -> Void)?
+
+    func start(onIdle: @escaping @Sendable (String) async -> Void) {
+        self.onIdle = onIdle
+        let thread = Thread { [self] in
+            while let line = readLine() {
+                Task { await self.deliver(line) }
+            }
+        }
+        thread.start()
+    }
+
+    func next() async -> String {
+        await withCheckedContinuation { pending = $0 }
+    }
+
+    private func deliver(_ line: String) async {
+        if let pending {
+            self.pending = nil
+            pending.resume(returning: line)
+        } else {
+            await onIdle?(line)
+        }
+    }
+}
+
+/// Asks y/N in the terminal. Takeover is disarmed while the user answers, since answering means typing.
+final class TerminalGuard: ActionGuard, @unchecked Sendable {
+    let lines: TerminalLines
+    let monitor: TakeoverMonitor
+
+    init(lines: TerminalLines, monitor: TakeoverMonitor) {
+        self.lines = lines
+        self.monitor = monitor
+    }
+
+    func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
+        let armed = monitor.isArmed
+        if armed { monitor.stop() }
+        defer { if armed { try? monitor.start() } }
+        switch mode {
+        case .explicit:
+            print("\n  ⚠︎ Needs you: \(step.summary)\n    Allow? [y/N] ", terminator: "")
+        case .countdown(let duration):
+            print("\n  ⚠︎ Going ahead in \(f(ms(duration) / 1000)) s: \(step.summary)\n    Allow? [Y/n] ", terminator: "")
+        }
+        fflush(stdout)
+        let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
+        if case .countdown = mode { return answer != "n" && answer != "no" }
+        return answer == "y" || answer == "yes"
+    }
+}
+
+enum RunCommand {
+    static func run(_ options: Options) async throws -> Int32 {
+        let request = options.text
+        guard !request.isEmpty else { CLI.usage() }
+        var service = ServiceSettings()
+        if let brain = options.flags["brain"].flatMap(HarnessKind.init(rawValue:)) { service.brain = brain }
+        if let model = options.flags["model"] { service.brainModel = model }
+        if let effort = options.flags["effort"] { service.brainEffort = effort }
+        let cursor = options.flags["cursor"].flatMap(CursorSpeed.init(rawValue:)) ?? .instant
+        let services = Services(service: service, jevKey: DevKeys.jev, cursor: cursor)
+        let brain = BrainChoice.make(options.flags["brain"] == "none" ? nil : service)
+
+        let lines = TerminalLines()
+        let monitor = TakeoverMonitor()
+        let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor))
+
+        let start = ContinuousClock.now
+        let printer = Task {
+            for await event in pilot.events {
+                if let text = EventText.line(event) {
+                    print("+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)")
+                }
+            }
+        }
+        await lines.start { _ in
+            if await pilot.isPaused { await pilot.resume() }
+        }
+        monitor.onTakeover = { Task { await pilot.pause() } }
+        monitor.onDoubleEscape = { Task { await pilot.stop() } }
+        signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        interrupt.setEventHandler { Task { await pilot.stop() } }
+        interrupt.resume()
+
+        try await services.eyes.start()
+        _ = await services.jev.prewarm()
+        do { try monitor.start() } catch { print("note: takeover is off (\(error))") }
+
+        let outcome = await pilot.run(request)
+        monitor.stop()
+        await services.eyes.stop()
+        interrupt.cancel()
+        try? await Task.sleep(for: .milliseconds(50))
+        printer.cancel()
+        print("took \(f(ms(start.duration(to: .now)) / 1000, 2)) s")
+        switch outcome {
+        case .done: return 0
+        case .failed: return 1
+        case .stopped: return 130
+        }
+    }
+}
+
+/// One line per Pilot event for the terminal.
+enum EventText {
+    static func line(_ event: PilotEvent) -> String? {
+        switch event {
+        case .state(let state): return state == .paused ? "paused: you're in control. Press Enter to resume, Esc×2 or Ctrl-C to stop" : "· \(state.rawValue)"
+        case .route(let route): return "route \(route.intent.rawValue) p=\(f(route.probability, 2))\(route.app.map { " app=\($0)" } ?? "")"
+        case .plan(let plan): return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.summary)" }.joined(separator: "  ")
+        case .step(let index, let step): return "step \(index + 1): \(step.summary)"
+        case .stepFinished(let index): return "  ✓ step \(index + 1)"
+        case .target(let rect, let label): return "  target \(label ?? "") \(describe(rect))"
+        case .annotation(let rect, let label): return "  ◎ \(label) \(describe(rect))"
+        case .reply(let text): return "» \(text)"
+        case .confirm: return nil
+        case .timing(let timing): return "  observe \(f(ms(timing.observe), 1)) ms · jev \(f(ms(timing.reflex))) ms · act \(f(ms(timing.act), 1)) ms"
+        case .usage(let usage): return "jev usage: \(usage.input) in / \(usage.output) out tokens"
+        case .note(let note): return "  (\(note))"
+        case .outcome(let outcome):
+            switch outcome {
+            case .done(let reply): return "DONE" + (reply.map { ": \($0)" } ?? "")
+            case .failed(let message): return "FAILED: \(message)"
+            case .stopped(let message): return "STOPPED: \(message)"
+            }
+        }
+    }
+}
+
+// MARK: - bench
+
+enum BenchCommand {
+    static func run(_ options: Options) async throws {
+        let services = Services(jevKey: DevKeys.jev)
+        try await services.eyes.start()
+        _ = await services.jev.prewarm()
+        try await Task.sleep(for: .seconds(3))
+        let stats = services.eyes.stats()
+        print("capture  \(f(stats.fps, 1)) fps, dropped \(stats.framesDropped), encode p50 \(f(stats.encodeMsP50, 2)) ms p95 \(f(stats.encodeMsP95, 2)) ms")
+        for detail in [FrameDetail.glance, .look] {
+            var observe: [Double] = [], jev: [Double] = []
+            for _ in 0..<8 {
+                let start = ContinuousClock.now
+                let observation = try await services.eyes.observe(after: nil, detail: detail)
+                let observed = ContinuousClock.now
+                _ = try await services.reflexes.verdict(ReflexAsk(doneWhen: "a menu bar is visible at the top of `screen`", screen: true), in: observation)
+                observe.append(ms(start.duration(to: observed)))
+                jev.append(ms(observed.duration(to: .now)))
+            }
+            print("\(detail == .look ? "look  " : "glance") observe p50 \(f(percentile(observe, 0.5), 1)) ms · jev p50 \(f(percentile(jev, 0.5))) ms p95 \(f(percentile(jev, 0.95))) ms")
+        }
+        var hits: [Double] = []
+        for index in 0..<20 {
+            let start = ContinuousClock.now
+            _ = await services.accessibility.actionableElement(at: CGPoint(x: 400 + index * 10, y: 12))
+            hits.append(ms(start.duration(to: .now)))
+        }
+        print("hit-test p50 \(f(percentile(hits, 0.5), 2)) ms p95 \(f(percentile(hits, 0.95), 2)) ms")
+        await services.eyes.stop()
+    }
+}

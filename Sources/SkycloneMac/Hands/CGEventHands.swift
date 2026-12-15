@@ -138,7 +138,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         if await accessibility.focusIsSecure() {
             throw SkycloneError.refused("Skyclone doesn't type into password fields.")
         }
-        for piece in TextChunker.pieces(text) {
+        // Some apps (Calculator, games, terminals) read one character per key event, so short text goes one
+        // grapheme per event. Long text goes in 20-unit chunks for speed.
+        let pieces = text.count <= 48 ? text.flatMap { TextChunker.pieces(String($0)) } : TextChunker.pieces(text)
+        for piece in pieces {
             switch piece {
             case .returnKey:
                 try await tap(key: KeyCodes.returnKey, flags: [])
