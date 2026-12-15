@@ -1,17 +1,60 @@
 import Foundation
 
-/// Plans through Codex (`codex exec`), one process per plan. The prompt goes on stdin.
+/// How Codex is reached.
+public enum CodexTransport: Sendable, Equatable {
+    /// `codex app-server` when the CLI has it (`app-server --help` lists `--listen` and `--config`), else `codex exec`.
+    case automatic
+    case appServer
+    case exec
+}
+
+/// Plans through Codex.
+///
+/// `open()` returns a `CodexSession`: one ephemeral thread per task on one `codex app-server` process shared for the
+/// app run (`CodexAppServer`), whose turns stream NDJSON steps (see `BrainPrompt.streamingSystem`). `plan(_:)` is one
+/// turn on a fresh session, collected into a `Plan`. A CLI without app-server falls back to `codex exec`, one process
+/// per plan with the prompt on stdin, and `open()` then wraps `plan` in one burst per turn.
+///
+/// Warm spare: `thread/start` answers at once, but Codex then sets the thread up in the background (it connects to the
+/// model's websocket and sends a warm-up request, about 1.3 s on 0.164.0), and the thread's first turn waits for that
+/// before it reaches the model. The Brain keeps one thread already started (`prewarm()`, then after every `open()`),
+/// hands it to the next session and starts a replacement `refillDelay` later, once the new session's first turn is
+/// under way. A spare is used while its server is up, it is younger than `spareLifetime` and it was started today (the
+/// environment context carries the date); otherwise it is let go and the session starts cold.
 public actor CodexBrain: HarnessBrain {
     public nonisolated let kind = HarnessKind.codex
     public nonisolated let model: String
     public nonisolated let effort: String
+    /// Whether the most recent plan or session ran on the warm spare thread.
+    public private(set) var lastPlanUsedWarmSpare = false
 
     private let runner: any ProcessRunner
     private let executableOverride: URL?
     private let home: URL
     private let timeout: Duration
     private let maxSteps: Int
+    private let transport: CodexTransport
+    private let serverOverride: CodexAppServer?
+    private let keepsWarmSpare: Bool
+    private let spareLifetime: Duration
+    private let refillDelay: Duration
     private var executable: URL?
+    private var server: CodexAppServer?
+    /// The capability check's answer for `executable`.
+    private var hasAppServer: Bool?
+    /// The capability check in flight.
+    private var checking: Task<Bool?, Never>?
+    private var spare: Spare?
+    /// The spare being started, or waiting out `refillDelay`.
+    private var refilling: Task<Void, Never>?
+    /// Bumped by `shutdown()`, so a spare that finishes starting afterwards is let go.
+    private var spareGeneration = 0
+
+    struct Spare {
+        let session: CodexSession
+        let startedAt: ContinuousClock.Instant
+        let startedOn: Date
+    }
 
     static let knownPaths = [
         "/opt/homebrew/bin/codex", "/usr/local/bin/codex", "~/.local/bin/codex", "~/.npm-global/bin/codex",
@@ -22,12 +65,24 @@ public actor CodexBrain: HarnessBrain {
         "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--sandbox", "--cd",
         "--model", "--config", "--output-schema", "--output-last-message", "--image",
     ]
+    /// Flags `codex app-server --help` lists on a CLI whose app-server Skyclone can drive (0.164.0 has both).
+    static let appServerFlags = ["--listen", "--config"]
     static let installHint = "Install Codex (developers.openai.com/codex), then run codex login in Terminal."
     static let signInHint = "Open Terminal and run codex login."
 
-    public init(model: String = "gpt-6-luna", effort: String = "low", runner: any ProcessRunner = FoundationProcessRunner(),
+    public init(model: String = "gpt-6-sol", effort: String = "low", runner: any ProcessRunner = FoundationProcessRunner(),
                 executable: URL? = nil, timeout: Duration = .seconds(120), maxSteps: Int = PlanSchema.maxSteps,
-                home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+                home: URL = FileManager.default.homeDirectoryForCurrentUser, transport: CodexTransport = .automatic,
+                keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60)) {
+        self.init(model: model, effort: effort, runner: runner, executable: executable, timeout: timeout,
+                  maxSteps: maxSteps, home: home, transport: transport, server: nil, keepsWarmSpare: keepsWarmSpare,
+                  spareLifetime: spareLifetime)
+    }
+
+    /// `server` replaces the shared app-server process.
+    init(model: String, effort: String, runner: any ProcessRunner, executable: URL?, timeout: Duration, maxSteps: Int,
+         home: URL, transport: CodexTransport, server: CodexAppServer?, keepsWarmSpare: Bool = true,
+         spareLifetime: Duration = .seconds(30 * 60), refillDelay: Duration = .seconds(2)) {
         self.model = model
         self.effort = effort
         self.runner = runner
@@ -35,6 +90,15 @@ public actor CodexBrain: HarnessBrain {
         self.timeout = timeout
         self.maxSteps = maxSteps
         self.home = home
+        self.transport = transport
+        self.serverOverride = server
+        self.keepsWarmSpare = keepsWarmSpare
+        self.spareLifetime = spareLifetime
+        self.refillDelay = refillDelay
+    }
+
+    isolated deinit {
+        refilling?.cancel()
     }
 
     /// The exact argument list (after the executable). `--image` takes one or more files, so it goes before the
@@ -53,41 +117,209 @@ public actor CodexBrain: HarnessBrain {
         return arguments
     }
 
+    /// One turn on a fresh session, collected; the session closes when the plan returns. `codex exec` when the CLI
+    /// has no app-server.
     public func plan(_ request: BrainRequest) async throws -> Plan {
         do {
             try ClaudeCodeBrain.checkModel(model)
-            let executable = try await resolveExecutable()
-            let environment = await runner.environment()
-            let workspace = try HarnessWorkspace.make()
-            // Removing the workspace deletes the screenshot as soon as the call returns. This is the only place a
-            // frame touches disk: Codex reads images only from files. The folder is 0700 and the file 0600.
-            defer { workspace.remove() }
-            let schemaFile = try workspace.write(Data(PlanSchema.json.utf8), named: "plan-schema.json")
-            var imageFile: URL?
-            if let frame = request.observation?.frame {
-                imageFile = try workspace.write(frame.image, named: "screen." + frame.format.rawValue)
+            guard try await usesAppServer() else { return try await planWithExec(request) }
+            let session = try await openSession()
+            do {
+                let plan = try await ClaudeCodeBrain.collect(session.turn(request), missingEnd: CodexSession.missingEndLine)
+                await session.close()
+                return plan
+            } catch {
+                await session.close()
+                throw error
             }
-            let lastMessageFile = workspace.io.appendingPathComponent("last-message.json")
-            let prompt = BrainPrompt.user(for: request, screenshotAttached: imageFile != nil)
-            let processRequest = ProcessRequest(
-                executable: executable,
-                arguments: Self.arguments(model: model, effort: effort, cwd: workspace.cwd, schemaFile: schemaFile,
-                                          lastMessageFile: lastMessageFile, imageFile: imageFile),
-                environment: environment, workingDirectory: workspace.cwd, stdin: Data(prompt.utf8), timeout: timeout)
-            let result: ProcessResult
-            do { result = try await runner.run(processRequest) } catch ProcessFailure.timedOut(let stdout, let stderr) {
-                throw Self.timeoutError(stdout: stdout, stderr: stderr, model: model)
-            } catch ProcessFailure.notFound(let path) {
-                self.executable = nil // moved or uninstalled: look again next time
-                throw ProcessFailure.notFound(path)
-            }
-            try Task.checkCancellation()
-            return try Self.parse(result, lastMessage: Self.readSmallFile(lastMessageFile), model: model, maxSteps: maxSteps)
         } catch {
             throw HarnessErrors.map(error, kind: kind)
         }
     }
 
+    /// A session on the warm spare thread (or a new thread) of the shared app-server, or the burst wrapper over
+    /// `codex exec` when the CLI has no app-server. When Codex can't start, every turn fails with why.
+    public func open() async -> any BrainSession {
+        do {
+            try ClaudeCodeBrain.checkModel(model)
+            guard try await usesAppServer() else { return OneShotSession(brain: self) }
+            return try await openSession()
+        } catch {
+            let mapped = HarnessErrors.map(error, kind: kind)
+            return FailedBrainSession(error: mapped as? SkycloneError ?? .brain("\(kind.label) couldn't be started."))
+        }
+    }
+
+    /// A session on the warm spare thread, or on a new thread, starting the app-server first when it isn't running (or
+    /// died). Either way a replacement spare starts `refillDelay` later.
+    public func openSession() async throws -> CodexSession {
+        try ClaudeCodeBrain.checkModel(model)
+        if let warm = await takeSpare() {
+            lastPlanUsedWarmSpare = true
+            refillSoon()
+            return warm
+        }
+        lastPlanUsedWarmSpare = false
+        let session = try await startSession()
+        refillSoon()
+        return session
+    }
+
+    private func startSession() async throws -> CodexSession {
+        let server = try await appServer()
+        do {
+            return try await CodexSession.open(on: server, model: model, effort: effort, timeout: timeout, maxSteps: maxSteps)
+        } catch {
+            if case ProcessFailure.notFound = error { // moved or uninstalled: look again next time
+                executable = nil
+                hasAppServer = nil
+                self.server = nil
+            }
+            throw CodexSession.map(error, model: model)
+        }
+    }
+
+    /// Starts the app-server and the warm spare thread, so the first task's first turn goes straight to the model.
+    public func prewarm() async {
+        guard (try? await usesAppServer()) == true, let server = try? await appServer() else { return }
+        try? await server.ready()
+        await refillSoon(after: .zero)?.value
+    }
+
+    /// Lets the spare thread go and ends the app-server process (shared with any other Codex Brain on the same
+    /// runner). Its sessions end; the next `open()` starts a new process.
+    public func shutdown() async {
+        spareGeneration += 1
+        refilling?.cancel()
+        if let spare {
+            self.spare = nil
+            await spare.session.close()
+        }
+        await server?.shutdown()
+    }
+
+    /// Whether a spare thread is ready for the next session. For diagnostics and tests.
+    var hasWarmSpare: Bool { spare != nil }
+
+    /// The spare when its server is up, it is younger than `spareLifetime` and it was started today; else nil, and a
+    /// spare that can't be used is let go. The process is checked too: a session learns that it ended a moment later.
+    private func takeSpare() async -> CodexSession? {
+        guard let spare else { return nil }
+        self.spare = nil
+        if await spare.session.isOpen, await server?.isRunning == true,
+           ContinuousClock.now - spare.startedAt < spareLifetime, Calendar.current.isDate(spare.startedOn, inSameDayAs: Date()) {
+            return spare.session
+        }
+        await spare.session.close()
+        return nil
+    }
+
+    /// Starts a spare thread after `delay` unless one is ready or on its way. Returns the start in flight.
+    @discardableResult
+    private func refillSoon(after delay: Duration? = nil) -> Task<Void, Never>? {
+        guard keepsWarmSpare, spare == nil else { return nil }
+        if let refilling { return refilling }
+        let delay = delay ?? refillDelay
+        let task = Task { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            await self?.refill()
+        }
+        refilling = task
+        return task
+    }
+
+    /// A failed start leaves no spare: the next session starts cold and reports why.
+    private func refill() async {
+        defer { refilling = nil }
+        let generation = spareGeneration
+        guard !Task.isCancelled, spare == nil, let session = try? await startSession() else { return }
+        guard spare == nil, generation == spareGeneration, !Task.isCancelled else { return await session.close() }
+        spare = Spare(session: session, startedAt: .now, startedOn: Date())
+    }
+
+    /// Whether plans go through app-server: the transport, or for `.automatic` the capability check, answered once per
+    /// executable. Concurrent callers share one check, which a caller's cancellation doesn't stop. A check that
+    /// couldn't tell (it timed out or didn't start) isn't kept: that call uses `codex exec` and the next one asks again.
+    func usesAppServer() async throws -> Bool {
+        switch transport {
+        case .appServer: return true
+        case .exec: return false
+        case .automatic: break
+        }
+        if let hasAppServer { return hasAppServer }
+        let executable = try await resolveExecutable()
+        if let hasAppServer { return hasAppServer }
+        let check: Task<Bool?, Never>
+        if let checking { check = checking } else {
+            let runner = runner
+            check = Task {
+                let environment = await runner.environment()
+                guard let help = try? await runner.run(ProcessRequest(
+                    executable: executable, arguments: ["app-server", "--help"], environment: environment,
+                    workingDirectory: URL(fileURLWithPath: NSTemporaryDirectory()), timeout: .seconds(10),
+                    maxOutputBytes: 1 << 20)) else { return nil }
+                return Self.supportsAppServer(help)
+            }
+            checking = check
+        }
+        let found = await check.value
+        if checking == check {
+            checking = nil
+            if let found { hasAppServer = found }
+        }
+        try Task.checkCancellation()
+        return found ?? false
+    }
+
+    /// `codex app-server --help` exits 0 and lists every flag in `appServerFlags`.
+    static func supportsAppServer(_ help: ProcessResult) -> Bool {
+        let flags = HarnessLocator.flags(in: help.stdoutText + "\n" + help.stderrText)
+        return help.exitCode == 0 && appServerFlags.allSatisfy(flags.contains)
+    }
+
+    private func appServer() async throws -> CodexAppServer {
+        if let server { return server }
+        let made: CodexAppServer
+        if let serverOverride { made = serverOverride } else {
+            made = CodexAppServer.shared(executable: try await resolveExecutable(), runner: runner)
+        }
+        server = made
+        return made
+    }
+
+    /// One `codex exec` process: the prompt on stdin, the screenshot as a private file removed when the call returns.
+    private func planWithExec(_ request: BrainRequest) async throws -> Plan {
+        let executable = try await resolveExecutable()
+        let environment = await runner.environment()
+        let workspace = try HarnessWorkspace.make()
+        // Removing the workspace deletes the screenshot as soon as the call returns. `codex exec` reads images only
+        // from files. The folder is 0700 and the file 0600.
+        defer { workspace.remove() }
+        let schemaFile = try workspace.write(Data(PlanSchema.json.utf8), named: "plan-schema.json")
+        var imageFile: URL?
+        if let frame = request.observation?.frame {
+            imageFile = try workspace.write(frame.image, named: "screen." + frame.format.rawValue)
+        }
+        let lastMessageFile = workspace.io.appendingPathComponent("last-message.json")
+        let prompt = BrainPrompt.user(for: request, screenshotAttached: imageFile != nil)
+        let processRequest = ProcessRequest(
+            executable: executable,
+            arguments: Self.arguments(model: model, effort: effort, cwd: workspace.cwd, schemaFile: schemaFile,
+                                      lastMessageFile: lastMessageFile, imageFile: imageFile),
+            environment: environment, workingDirectory: workspace.cwd, stdin: Data(prompt.utf8), timeout: timeout)
+        let result: ProcessResult
+        do { result = try await runner.run(processRequest) } catch ProcessFailure.timedOut(let stdout, let stderr) {
+            throw Self.timeoutError(stdout: stdout, stderr: stderr, model: model)
+        } catch ProcessFailure.notFound(let path) {
+            self.executable = nil // moved or uninstalled: look again next time
+            hasAppServer = nil
+            throw ProcessFailure.notFound(path)
+        }
+        try Task.checkCancellation()
+        return try Self.parse(result, lastMessage: Self.readSmallFile(lastMessageFile), model: model, maxSteps: maxSteps)
+    }
+
+    /// Version, then app-server (or, without it, the `codex exec` flags), then the sign-in state.
     public func status() async -> HarnessStatus {
         let environment = await runner.environment()
         guard let executable = locate(environment) else { return .missing(hint: Self.installHint) }
@@ -101,13 +333,20 @@ public actor CodexBrain: HarnessBrain {
               let version = HarnessLocator.version(in: versionResult.stdoutText) else {
             return .unavailable(reason: "Codex didn't report its version. Reinstall it and try again.")
         }
-        guard let help = await probe(["exec", "--help"]) else {
-            return .unavailable(reason: "Codex didn't start. Run codex in Terminal to check it.")
+        var appServer = false
+        if transport != .exec, let help = await probe(["app-server", "--help"]) { appServer = Self.supportsAppServer(help) }
+        if transport == .appServer, !appServer {
+            return .unavailable(reason: "Codex \(version) has no app-server Skyclone can use. Update it.")
         }
-        let flags = HarnessLocator.flags(in: help.stdoutText + "\n" + help.stderrText)
-        let missing = Self.requiredFlags.filter { !flags.contains($0) }
-        if !missing.isEmpty {
-            return .unavailable(reason: "Codex \(version) is too old (no \(missing.joined(separator: ", "))). Update it.")
+        if !appServer {
+            guard let help = await probe(["exec", "--help"]) else {
+                return .unavailable(reason: "Codex didn't start. Run codex in Terminal to check it.")
+            }
+            let flags = HarnessLocator.flags(in: help.stdoutText + "\n" + help.stderrText)
+            let missing = Self.requiredFlags.filter { !flags.contains($0) }
+            if !missing.isEmpty {
+                return .unavailable(reason: "Codex \(version) is too old (no \(missing.joined(separator: ", "))). Update it.")
+            }
         }
         guard let login = await probe(["login", "status"]) else {
             return .unavailable(reason: "Codex didn't report its sign-in state.")
@@ -170,14 +409,16 @@ public actor CodexBrain: HarnessBrain {
         return try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps)
     }
 
-    /// Codex error messages often embed the API error as JSON: `{"type":"error","status":400,"error":{…}}`.
-    static func classify(_ message: String, model: String) -> SkycloneError {
+    /// Codex error messages often embed the API error as JSON: `{"type":"error","status":400,"error":{…}}`. `details`
+    /// (app-server's `additionalDetails`) is searched too; `status` wins over the embedded one.
+    static func classify(_ message: String, details: String? = nil, status: Int? = nil, model: String) -> SkycloneError {
         let embedded = HarnessJSON.object(message)
-        let status = HarnessJSON.int(embedded?["status"])
         let inner = (embedded?["error"] as? [String: Any]).map { [$0["message"] as? String, $0["code"] as? String] }?
             .compactMap { $0 }.joined(separator: " ")
-        return HarnessErrors.classify(inner.map { $0 + " " + message } ?? message, status: status, kind: .codex, model: model,
-                                      markers: .codex)
+        var text = inner.map { $0 + " " + message } ?? message
+        if let details, !details.isEmpty { text += "\n" + details }
+        return HarnessErrors.classify(text, status: status ?? HarnessJSON.int(embedded?["status"]), kind: .codex,
+                                      model: model, markers: .codex)
     }
 
     /// A timeout still reports the cause when Codex said why it kept retrying (signed out, network down).
