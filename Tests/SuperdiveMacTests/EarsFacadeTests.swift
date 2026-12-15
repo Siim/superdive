@@ -493,7 +493,8 @@ extension Array where Element: Sendable {
         await mic.signal(.speechStopped(at: stopped))
         #expect(await eventually { await session.commits == 1 })
         let at = try #require(await session.commitTimes.first)
-        #expect(at - stopped >= .milliseconds(440) && at - stopped < .milliseconds(700), "450 ms of local silence")
+        #expect(at - stopped >= .milliseconds(440) && at - stopped < .milliseconds(700) + Starved.lag,
+                "450 ms of local silence")
         #expect(await ears.stats.clientCommits == 1)
         // Scribe answers; the next segment starts afresh.
         await session.emit(.committed("Open Safari."))

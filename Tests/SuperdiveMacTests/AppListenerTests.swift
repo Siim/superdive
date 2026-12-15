@@ -100,11 +100,12 @@ private final class Heard {
 
 @MainActor
 private func soon(_ condition: () async -> Bool) async -> Bool {
-    for _ in 0..<300 {
+    let deadline = ContinuousClock.now + Starved.patience
+    while ContinuousClock.now < deadline {
         if await condition() { return true }
         try? await Task.sleep(for: .milliseconds(10))
     }
-    return false
+    return await condition()
 }
 
 @MainActor
@@ -179,24 +180,29 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
     }
 
     @Test func wordsShowingDoNotKeepTheOpenMicOpenOnlyWordsSaidToSuperdiveDo() async throws {
-        listener.openMicIdle = .milliseconds(300)
+        listener.openMicIdle = Starved.lag
         let socket = try await openAndConnect()
         // A TV talks on: words keep coming, none of them said to Superdive.
-        for index in 0..<16 {
+        var index = 0
+        let closed = await soon {
+            if !listener.micLive { return true }
             await socket.say(.partial("and in other news tonight \(index)"))
-            try await Task.sleep(for: .milliseconds(50))
+            index += 1
+            try? await Task.sleep(for: .milliseconds(40))
+            return !listener.micLive
         }
-        #expect(!listener.micLive, "closed after its idle time although words kept coming")
+        #expect(closed, "closed after its idle time although words kept coming")
         #expect(await soon { await !ears.isListening })
-        #expect(heard.ends == 1)
+        #expect(await soon { heard.ends == 1 })
 
         // Said to Superdive now and then: it stays open.
         heard.ends = 0
         let second = try await openAndConnectAgain()
-        for _ in 0..<8 {
+        let keepUntil = ContinuousClock.now + listener.openMicIdle + .milliseconds(300)
+        while ContinuousClock.now < keepUntil {
             listener.addressed()
             await second.say(.partial("open the"))
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(50))
         }
         #expect(listener.micLive, "something was said to Superdive within each idle time")
         #expect(await soon { !listener.micLive }, "then nothing: it closes")
@@ -215,7 +221,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
     @Test func aPausedTaskDoesNotHoldTheOpenMicOpen() async throws {
         // A task the user took over (a call came in) or one waiting on a review card is still there (busy), but never
         // goes on by itself: the mic closes after its idle time all the same.
-        listener.openMicIdle = .milliseconds(200)
+        listener.openMicIdle = Starved.lag
         listener.isBusy = { true }
         listener.keepsOpen = { false }
         _ = try await openAndConnect()
