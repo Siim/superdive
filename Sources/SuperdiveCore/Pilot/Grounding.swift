@@ -309,7 +309,8 @@ public enum SendApps {
 
     /// `matches` by a whole word only, for a title that may name a document instead of a site: "general - Acme - Slack"
     /// in a browser not known by name, but not "email-parser.swift — Xcode". A document's file name never counts, even
-    /// one that is such a word ("Messages.swift — Xcode", `isFileName`).
+    /// one that is such a word ("Messages.swift — Xcode", `isFileName`); a site's address does, whatever it ends in
+    /// ("mail.mycompany.rs", "https://mail.example.com/index.html").
     static func names(_ title: String?) -> Bool {
         guard let title = title?.lowercased() else { return false }
         return title.split(whereSeparator: \.isWhitespace).filter { !isFileName($0) }
@@ -328,10 +329,19 @@ public enum SendApps {
     ]
 
     /// Whether a word of a window's title is a file's name: a name, a dot and a known extension ("messages.swift",
-    /// "chat_view.py", `fileExtensions`), but not a site's address ("app.slack.com", "mail.ru") or a version ("4.2").
+    /// "mail.service.ts", `fileExtensions`), or a path to one ("~/code/app/mail/handler.py"), but not a site's address
+    /// ("app.slack.com", "mail.ru") or a version ("4.2"). An address with a scheme or a port, or a path after a host
+    /// ("https://mail.example.com/index.html", "mail.example.com/inbox.html"), is a site's, and so is a name of two or
+    /// more dots ending in a country's code that is also an extension ("mail.mycompany.rs", `hostEndings`).
     static func isFileName(_ word: Substring) -> Bool {
-        let name = word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
-        return fileExtensions.contains(String(name[name.index(after: dot)...]))
+        let path = word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        let parts = path.split(separator: "/")
+        guard !path.contains(":"), let name = parts.last, parts.count == 1 || !parts[0].contains("."),
+              let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
+        let ending = String(name[name.index(after: dot)...])
+        return fileExtensions.contains(ending) && (name.firstIndex(of: ".") == dot || !hostEndings.contains(ending))
     }
+
+    /// Of `fileExtensions`, the countries' codes a site's address may end in (Moldova, Paraguay, Serbia, St Helena).
+    static let hostEndings: Set<String> = ["md", "py", "rs", "sh"]
 }
