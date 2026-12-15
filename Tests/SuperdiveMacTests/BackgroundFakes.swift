@@ -23,6 +23,8 @@ final class FakeAXTree: AXReader, @unchecked Sendable {
     var focusedApplication: pid_t?
     /// Whether `windowID(of:)` answers (the private function exists) or returns nil (frame matching must do).
     var privateWindowIDs = true
+    /// Windows whose ID answers this many more reads, then fails (a transient error); the rest always answer.
+    var windowIDReadsLeft: [AXUIElement: Int] = [:]
     /// How long each attribute read takes, like a busy web page's.
     var readDelay: TimeInterval = 0
     let app: AXUIElement
@@ -154,7 +156,13 @@ final class FakeAXTree: AXReader, @unchecked Sendable {
 
     func windowID(of window: AXUIElement) -> UInt32? {
         log("windowID")
-        return lock.withLock { privateWindowIDs ? nodes[window]?.windowID : nil }
+        return lock.withLock {
+            if let left = windowIDReadsLeft[window] {
+                guard left > 0 else { return nil }
+                windowIDReadsLeft[window] = left - 1
+            }
+            return privateWindowIDs ? nodes[window]?.windowID : nil
+        }
     }
 
     func focusedApplicationPID() -> pid_t? {

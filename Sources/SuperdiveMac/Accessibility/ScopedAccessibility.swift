@@ -490,15 +490,21 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
             self.cachedWindow = nil
         }
         let windows = (reader.attribute(appElement(), AX.windows) as? [AnyObject] ?? []).compactMap { AX.element($0) }
-        if let byID = windows.first(where: { reader.windowID(of: $0) == target.windowID }) {
-            cachedWindow = byID
-            return byID
+        // Each window's ID is read once: one that showed another ID stays another window should a second read fail.
+        var unread: [AXUIElement] = []
+        for window in windows {
+            let id = reader.windowID(of: window)
+            if id == target.windowID {
+                cachedWindow = window
+                return window
+            }
+            if id == nil { unread.append(window) }
         }
         guard let record = server.window(target.windowID) else { return nil }
         // Only windows whose ID can't be read: one with another ID is another window, however alike (a tab of the
         // same window group has its frame).
-        let byFrame = windows.filter { window in
-            guard reader.windowID(of: window) == nil, let frame = info(window).frame else { return false }
+        let byFrame = unread.filter { window in
+            guard let frame = info(window).frame else { return false }
             return TargetFinder.sameFrame(frame, record.bounds)
         }
         guard byFrame.count == 1 else { return nil }

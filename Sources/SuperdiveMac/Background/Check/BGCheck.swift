@@ -75,9 +75,11 @@ public final class BGCheck {
     var tappedFront: (pid: Int32, name: String?)?
     /// The current row posted events to its target.
     var postedInRow = false
-    /// Apps NSWorkspace said became active during the run (delivered whenever the main run loop is pumped): an app
-    /// bgcheck started that the user took up is never quit.
+    /// Apps NSWorkspace said became active during the run (delivered on the main queue, which runs whenever bgcheck
+    /// awaits): an app bgcheck started that the user took up is never quit.
     var activatedPIDs: Set<Int32> = []
+    /// How many activations NSWorkspace delivered during the run: one during a row means the front app changed.
+    var activationCount = 0
     private var activationObserver: (any NSObjectProtocol)?
 
     init(options: Options) {
@@ -137,7 +139,10 @@ public final class BGCheck {
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
-            MainActor.assumeIsolated { if let pid { self?.activatedPIDs.insert(pid) } }
+            MainActor.assumeIsolated {
+                self?.activationCount += 1
+                if let pid { self?.activatedPIDs.insert(pid) }
+            }
         }
         defer {
             if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
@@ -194,7 +199,7 @@ public final class BGCheck {
             add(spec, skipped: "you're in \(target.app.name)")
             return
         }
-        let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let activationsBefore = activationCount
         taps.reset()
         postedInRow = false
         let started = ContinuousClock.now
@@ -209,11 +214,12 @@ public final class BGCheck {
         var effects = UserImpact.changes(from: before, to: after, input: .within(seconds), agent: agent)
         let counts = taps.counts
         effects += UserImpact.taggedEvents(session: counts.session, front: counts.front, frontName: tappedFront?.name)
-        // The user may have switched apps since the front-app tap started: it doesn't watch the one in front then.
-        let fronts = [frontBefore, NSWorkspace.shared.frontmostApplication?.processIdentifier].compactMap { $0 }
-            .filter { $0 != getpid() }
+        // The user may have switched apps since the front-app tap started, or during the row: it doesn't watch the one
+        // in front then. The fronts are the snapshots' own; an app that became active in between counts too.
+        let fronts = [before.frontPID, after.frontPID].compactMap { $0 }.filter { $0 != getpid() }
         let tapsOff = Self.missingTaps(session: tapsLive.session, front: tapsLive.front, frontExists: !fronts.isEmpty,
-                                       frontMoved: fronts.contains { $0 != tappedFront?.pid })
+                                       frontMoved: activationCount > activationsBefore
+                                           || fronts.contains { $0 != tappedFront?.pid })
         if postedInRow, !tapsOff.isEmpty {
             effects.append("events were posted, but the \(tapsOff.joined(separator: " and ")) tap is off or watches "
                            + "another app: whether they reached you can't be told")
@@ -289,19 +295,29 @@ public final class BGCheck {
         let finder = self.finder
         let pid = target.app.pid
         return ProcessEvents(pid: pid, windowID: target.windowID) { [weak self] in
-            guard await MainActor.run(body: { self?.activatedPIDs.contains(pid) == false }),
-                  !(await finder.userPIDs().contains(pid)) else { return false }
-            await MainActor.run { self?.postedInRow = true }
-            return true
+            guard !(await finder.userPIDs().contains(pid)) else { return false }
+            // The latch last, as in `mayAct`.
+            return await MainActor.run {
+                guard let self, !self.activatedPIDs.contains(pid) else { return false }
+                self.postedInRow = true
+                return true
+            }
         }
     }
 
     /// Whether bgcheck may still change `scoped`'s app: the user isn't in it, and NSWorkspace didn't see it become
     /// active during the run (they took it up, even if they left again). Asked before every action, restoring ones too.
+    /// The latch is read after the lookup: NSWorkspace's activations wait on the main queue until bgcheck awaits.
     func mayAct(in scoped: ScopedAccessibility) async -> Bool {
         let pid = scoped.target.app.pid
-        guard !activatedPIDs.contains(pid) else { return false }
-        return await !scoped.userPIDs().contains(pid)
+        guard await !scoped.userPIDs().contains(pid) else { return false }
+        return !activatedPIDs.contains(pid)
+    }
+
+    /// Runs `body` on `scoped`'s target window while `mayAct` says yes; nil when it says no or the window is gone.
+    func change<T: Sendable>(windowOf scoped: ScopedAccessibility, _ body: @escaping @Sendable (AXUIElement) -> T) async -> T? {
+        guard await mayAct(in: scoped) else { return nil }
+        return await scoped.withTargetWindow(body)
     }
 
     /// AXPress on an element handed out by `scoped`; the AX error code, nil when the element is gone or `mayAct` says no.
