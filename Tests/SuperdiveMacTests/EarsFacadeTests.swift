@@ -517,11 +517,18 @@ extension Array where Element: Sendable {
         await session.emit(.turn(0.6))
         try await Task.sleep(for: .milliseconds(600))
         #expect(await session.commits == 0, "an unfinished clause stays below 0.8")
+        // Give the runner `Starved.lag` of headroom before the commit deadline so `.speechStarted` beats it under load,
+        // then wait past that deadline to prove speech-start (not the extended deadline) prevented the commit.
+        #expect(await eventually { await ears.chunksHandled == 1 })
+        let later = ContinuousClock.now + Starved.lag
+        await mic.signal(.speechStopped(at: later))
+        await mic.signal(.gateOpened)
+        #expect(await eventually { await ears.micActivity == .streaming })
         await session.emit(.partial("Open Notes and make an"))
         await session.emit(.turn(0.81))
         try await Task.sleep(for: .milliseconds(100))
         await mic.signal(.speechStarted(at: .now))
-        try await Task.sleep(for: .milliseconds(600))
+        try await Task.sleep(until: later + .milliseconds(600), clock: .continuous)
         #expect(await session.commits == 0, "the user carried on: no cut mid-sentence")
         await ears.stopListening(flush: false)
         withExtendedLifetime(events) {}
