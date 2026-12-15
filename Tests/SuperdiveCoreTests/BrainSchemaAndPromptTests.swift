@@ -264,11 +264,44 @@ import Testing
         #expect(!streaming.contains(#""reply":"12 × 7 = 84""#))
     }
 
-    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 1.9–2.2k (≈4 characters a token).
+    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 2.2–2.8k (≈4 characters a token).
     @Test func streamingSystemPromptStaysInTheCacheableRange() {
-        #expect((8_000...9_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
+        #expect((10_000...11_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
         // The JSON prompt too: above 1024 tokens.
-        #expect((7_200...8_200).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+        #expect((9_300...10_300).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+    }
+
+    /// Live: asked to draw a dog in Sketch, the Brain wrote SVG in Terminal and pasted it, since no step could drag.
+    /// Both prompts keep it in the app's own tools, teach the drag step and say how to draw with it.
+    @Test func promptsCarryOwnToolsLocatingAndDrawingRules() throws {
+        for system in [BrainPrompt.system, BrainPrompt.streamingSystem] {
+            for phrase in [
+                "Do the task in the app the user names, with that app's own tools",
+                "writing code, a script, SVG or HTML in Terminal or another app and pasting or importing the result, "
+                    + "unless the user asks for that",
+                "LOCATING.", "- drag: press at the first point of path",
+                "path = 2 to 32 [x,y] points in screenshot pixels", "Make every drag at least 10 px long",
+                #"{"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}"#,
+                "DRAWING. To draw a picture in a drawing or design app:", "pick the tool again for every part",
+                "Never zoom, scroll or resize panels while drawing",
+                "and for a drag that moves or deletes files, mail or messages. Otherwise false.",
+            ] {
+                #expect(system.contains(phrase), "\(phrase)")
+            }
+            // The own-tools rule leads PLANNING; DRAWING sits between PLANNING and SAFETY.
+            let planning = try #require(system.range(of: "PLANNING\n- Do the task in the app the user names"))
+            let drawing = try #require(system.range(of: "DRAWING."))
+            let safety = try #require(system.range(of: "SAFETY\n"))
+            #expect(planning.upperBound < drawing.lowerBound && drawing.upperBound < safety.lowerBound)
+            // The drag kind comes right before say.
+            #expect(system.contains("[[420,300],[560,380]]}\n- say: "))
+        }
+        #expect(BrainPrompt.system.contains("all eleven fields"))
+        // The example drag is a valid step once its pixels are fractions of the screenshot it was planned on.
+        let example = #"{"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}"#
+        let step = try PlanLine.parse(example, index: 0, maxSteps: 25, imageSize: CGSize(width: 1000, height: 1000))
+        #expect(step == .step(Step(kind: .drag, target: "the white canvas in the middle of the Sketch window",
+                                   path: [[0.42, 0.3], [0.56, 0.38]])))
     }
 
     /// A target Jev can't find, several things matching it or the opposite control found go back to the Brain on a

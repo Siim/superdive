@@ -128,4 +128,9 @@ private func until(_ condition: () -> Bool) async {
         #expect(TaskHands.point(of: .keys(KeyChord(key: "return")), pointer: pointer) == nil)
         #expect(TaskHands.point(of: .openApp("Notes"), pointer: pointer) == nil)
     }
+
+    @Test func aDragPutsThePointerDownAtItsFirstPoint() {
+        let first = CGPoint(x: 200, y: 300), last = CGPoint(x: 600, y: 700)
+        #expect(TaskHands.point(of: .drag([first, last]), pointer: .zero) == first)
+    }
 }

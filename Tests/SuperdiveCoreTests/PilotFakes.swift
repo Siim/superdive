@@ -186,6 +186,9 @@ final class RecordingHands: Hands, @unchecked Sendable {
     let holds = Locked(0)
     /// Every action held back, in order.
     let held = Locked<[Action]>([])
+    /// The next actions are cut off with these after they are recorded, as `CGEventHands` does when the user takes over
+    /// mid-action.
+    let cuts = Locked<[ActionInterrupted]>([])
 
     func perform(_ action: Action) async throws {
         if holds.mutate({ count -> Bool in
@@ -198,6 +201,7 @@ final class RecordingHands: Hands, @unchecked Sendable {
         }
         actions.mutate { $0.append(action) }
         onPerform.get()(action)
+        if let cut = cuts.mutate({ list -> ActionInterrupted? in list.isEmpty ? nil : list.removeFirst() }) { throw cut }
     }
 }
 

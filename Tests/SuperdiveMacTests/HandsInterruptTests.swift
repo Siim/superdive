@@ -16,6 +16,9 @@ private final class RecordingPoster: EventPoster {
         var text: String
         var scrollDelta: Int64
         var scrollPhase: Int64
+        var tag: Int64 = 0
+        var clickState: Int64 = 0
+        var delta = CGPoint.zero
     }
 
     let posted = Mutex<[Posted]>([])
@@ -34,7 +37,11 @@ private final class RecordingPoster: EventPoster {
                             keyCode: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags.rawValue,
                             text: String(utf16CodeUnits: units, count: length),
                             scrollDelta: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
-                            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase))
+                            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
+                            tag: event.getIntegerValueField(.eventSourceUserData),
+                            clickState: event.getIntegerValueField(.mouseEventClickState),
+                            delta: CGPoint(x: Double(event.getIntegerValueField(.mouseEventDeltaX)),
+                                           y: Double(event.getIntegerValueField(.mouseEventDeltaY))))
         let count = posted.withLock { list -> Int in
             list.append(record)
             return list.count
@@ -319,6 +326,69 @@ private final class TaskSlot: Sendable {
         try await hands.perform(.keys(KeyChord(key: "a")))
         brake.stopped()
         #expect(brake.stopOverrun == .zero, "nothing posted after this Stop")
+    }
+
+    // MARK: Drag
+
+    private let down = CGEventType.leftMouseDown.rawValue, dragged = CGEventType.leftMouseDragged.rawValue,
+                up = CGEventType.leftMouseUp.rawValue
+
+    @Test func aDragPostsDownDraggedUpInOrder() async throws {
+        let start = CGPoint(x: 100, y: 100), corner = CGPoint(x: 160, y: 100), end = CGPoint(x: 160, y: 160)
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        try await hands(poster, brake: ActionBrake(), speed: .instant).perform(.drag([start, corner, end]))
+        // The instant glide to the start is one move; the stroke is paced on its own.
+        #expect(poster.events.first?.type == CGEventType.mouseMoved.rawValue && poster.events.first?.location == start)
+        let pressed = Array(poster.events.drop { $0.type == CGEventType.mouseMoved.rawValue })
+        #expect(pressed.first?.type == down && pressed.first?.location == start)
+        let strokes = pressed.dropFirst().dropLast()
+        #expect(strokes.count >= 6 && strokes.allSatisfy { $0.type == dragged && $0.clickState == 1 })
+        #expect(strokes.contains { $0.location == corner }, "through every vertex")
+        #expect(strokes.last?.location == end)
+        #expect(strokes.first?.delta == CGPoint(x: 6, y: 0), "each says how far it moved")
+        #expect(pressed.last?.type == up && pressed.last?.location == end)
+        #expect(poster.events.allSatisfy { $0.tag == SuperdiveEventTag }, "every event is ours to the takeover monitor")
+    }
+
+    @Test func aDragCutPartWayStillLetsTheButtonUp() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 100, y: 100))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        // The user grabs the mouse as the third dragged event goes out.
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in if poster.events.last?.type == CGEventType.leftMouseDragged.rawValue,
+                           poster.count(of: .leftMouseDragged) == 3 { brake.engage() } }
+        }
+        await #expect(throws: ActionInterrupted(partial: true)) {
+            try await hands.perform(.drag([CGPoint(x: 100, y: 100), CGPoint(x: 400, y: 100)]))
+        }
+        #expect(poster.count(of: .leftMouseDragged) == 3, "nothing after the next event boundary")
+        let lastDragged = poster.events.last { $0.type == dragged }?.location
+        #expect(poster.events.last?.type == up && poster.events.last?.location == lastDragged, "the button comes up there")
+    }
+
+    @Test func aStopMidDragLetsTheButtonUp() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 100, y: 100))
+        let hands = hands(poster, brake: ActionBrake())
+        let task = TaskSlot()
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in if poster.count(of: .leftMouseDragged) == 2 { task.cancel() } }
+        }
+        let drag = task.start { try await hands.perform(.drag([CGPoint(x: 100, y: 100), CGPoint(x: 400, y: 100)])) }
+        await #expect(throws: CancellationError.self) { try await drag.value }
+        #expect(poster.count(of: .leftMouseDragged) == 2)
+        #expect(poster.events.last?.type == up)
+    }
+
+    @Test func aDragBrakedDuringTheGlidePressesNothing() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        poster.onPost.withLock { $0 = { count in if count == 3 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: false)) {
+            try await hands.perform(.drag([CGPoint(x: 800, y: 600), CGPoint(x: 900, y: 600)]))
+        }
+        #expect(poster.events.allSatisfy { $0.type == CGEventType.mouseMoved.rawValue }, "the button never goes down")
     }
 
     @Test func modifierKeysAreKnown() {

@@ -789,10 +789,11 @@ public actor Pilot {
         }
 
         // A target below the fold: scroll down and look again, up to twice. Scrolling a window's content can't reveal
-        // a menu-bar item, nor anything in a status bar (the menu bar's status items, or a window's bottom bar).
+        // a menu-bar item, nor anything in a status bar (the menu bar's status items, or a window's bottom bar). Nor is
+        // a drag's area scrolled for: its path is placed on the turn's screenshot, which a scroll would leave behind.
         var scrolls = 0
         let place = LabelMatch(step.target ?? "")
-        let scrolling = !place.mentionsMenuBar && !place.mentionsStatusBar
+        let scrolling = !place.mentionsMenuBar && !place.mentionsStatusBar && step.kind != .drag
         while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
@@ -940,8 +941,7 @@ public actor Pilot {
         case .click, .doubleClick, .rightClick, .point:
             return try await targetStep(step, explicitOnly: explicitOnly)
         case .drag:
-            // The Brain can write one, but nothing performs it yet: nothing acts.
-            return .replan("Drag isn't available yet.")
+            return try await dragStep(step, explicitOnly: explicitOnly)
         }
     }
 
@@ -1132,6 +1132,136 @@ public actor Pilot {
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
             return try await verifyDone(step, refire: refire)
         }
+    }
+
+    /// A drag through the step's path, placed on the screenshot its turn was planned on (`turnLook`): the path is
+    /// never grounded again, so the parts of a drawing planned on one look stay aligned. Its target is the area the
+    /// whole path must stay inside, found on a fresh look like any target (or where the Brain pointed, `at`). Nothing
+    /// is dragged when the display or the focused window changed since the turn's look, or when the path leaves the
+    /// target.
+    ///
+    /// A drag that may move items (`DragRisk`), or starts or ends on a risky control or over a sensitive app, needs an
+    /// OK bound to the control under its start, the window's title, the apps at both ends and the app in front (the
+    /// path is the plan's, the same on every look); one found elsewhere asks again, as a click does. It never re-fires:
+    /// a drawing adds up, so a second drag would draw it twice, and one cut off part-way re-plans (`PartlyDone`).
+    private func dragStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
+        let unplaced = StepResult.replan("The drag wasn't planned on a screenshot.", look: true)
+        guard let target = step.target, let path = step.path, let look = turnLook else { return unplaced }
+        let points = path.compactMap { Grounding.point(fraction: $0, in: look.frame) }
+        guard points.count >= 2, points.count == path.count else { return unplaced }
+        let start = points[0], end = points[points.count - 1]
+        let xs = points.map(\.x), ys = points.map(\.y)
+        let bounds = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+        /// What the Guard's last OK for this drag covers.
+        var approved: (role: String?, label: String?, window: String?, owners: [String?], app: AppInfo?)?
+        var stale = 0
+        while true {
+            let located: Located
+            // A drawing adds up: a done condition that already holds never skips a drag (as for typing).
+            switch try await locate(step, target: target, askDone: false, askRisk: true) {
+            case .result(let result): return result
+            case .found(let found): located = found
+            }
+            func timed(act: Duration = .zero) {
+                report(.drag, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime,
+                       act: act)
+            }
+            let display = located.observation.frame.displayFrame
+            guard display == look.frame.displayFrame else {
+                timed()
+                return .replan("The drag was planned on another display, so nothing was dragged.", look: true)
+            }
+            if let then = look.window, let now = await ports.accessibility.focusedWindowFrame(),
+               Self.windowMoved(then, now) {
+                timed()
+                return .replan("The window moved since the plan, so nothing was dragged.", look: true)
+            }
+            // The area found, with the control there, and a little slack for a box that cuts an edge.
+            let slack = display.width * 0.02
+            let area = located.element.map { located.box.union($0.frame) } ?? located.box
+            let fence = area.insetBy(dx: -slack, dy: -slack)
+            func inside(_ point: CGPoint, _ rect: CGRect) -> Bool {
+                (rect.minX...rect.maxX).contains(point.x) && (rect.minY...rect.maxY).contains(point.y)
+            }
+            guard points.allSatisfy({ inside($0, fence) && inside($0, display) }) else {
+                timed()
+                return .replan("The path leaves \(target), so nothing was dragged.", look: true)
+            }
+
+            let app = located.observation.app
+            let ends = await dragEnds(start, end)
+            let label = ends.start?.label
+            let owners = await owners(of: located) + ends.owners
+            let risky = step.risky || RiskWords.isRisky(label) || RiskWords.isRisky(ends.end?.label)
+                || (located.verdict.risk ?? 0) >= settings.riskThreshold
+                || DragRisk.movesItems(app: app, owners: owners)
+            // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do.
+            let apps = [app?.bundleID] + owners
+            if SafetyRules.isSystemPrompt(apps) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+            if let refusal = SafetyRules.refusal(control: label, target: target, apps: apps) {
+                throw SuperdiveError.refused(refusal)
+            }
+            /// Where the OK was given, read as right before the drag (`dragEnds`).
+            var given: (window: String?, owners: [String?])?
+            if risky || isSensitive(app, owners: owners) {
+                let found = (role: ends.start?.role, label: label, window: ends.window, owners: owners, app: app)
+                if approved.map({ $0 != found }) ?? true {
+                    guard try await approve(Self.asFound(step, label: label, owners: owners, app: app), risky: risky,
+                                            app: app, owners: owners, explicitOnly: explicitOnly) else {
+                        return .declined
+                    }
+                    approved = found
+                }
+                given = (ends.window, ends.owners)
+            }
+
+            // FIRE only while the pixels under the path (never the whole canvas: drawing changes it), the app in front
+            // and both ends are as they were found.
+            let regionChanged = await ports.eyes.changed(bounds.insetBy(dx: -8, dy: -8),
+                                                         since: located.observation.frame.sequence)
+            let appChanged = await frontmostChanged(from: app)
+            var elsewhere = false
+            if let given {
+                let now = await dragEnds(start, end)
+                elsewhere = now.window != given.window || now.owners != given.owners
+            }
+            if regionChanged || appChanged || elsewhere {
+                timed()
+                stale += 1
+                if stale > settings.maxRetries { return .replan("\(target) kept moving.") }
+                continue
+            }
+            emit(.target(bounds, label: target))
+            riskyInFlight = risky
+            do {
+                try await fire(.drag(points), pauseMark: located.pauseMark)
+            } catch is Interrupted {
+                // Paused or held before the button went down: found again, then dragged.
+                continue
+            }
+            if risky { firedRisky = true }
+            timed(act: lastActDuration)
+            return try await verifyDone(step, refire: nil)
+        }
+    }
+
+    /// Where a drag from `start` to `end` acts, read right before it does: the focused window's title
+    /// (`Focus.steadyTitle`), the controls a hit-test finds at both ends, and the apps owning those and the windows on
+    /// top there.
+    private func dragEnds(_ start: CGPoint, _ end: CGPoint)
+        async -> (window: String?, start: UIElement?, end: UIElement?, owners: [String?]) {
+        let accessibility = ports.accessibility
+        let first = await accessibility.actionableElement(at: start)
+        let last = await accessibility.actionableElement(at: end)
+        let owners = [first?.ownerBundleID, await accessibility.windowOwner(at: start),
+                      last?.ownerBundleID, await accessibility.windowOwner(at: end)]
+        return (Focus.steadyTitle(await accessibility.focusedWindowTitle()), first, last, owners)
+    }
+
+    /// Whether a window moved or changed size by more than 2 pt.
+    static func windowMoved(_ then: CGRect, _ now: CGRect) -> Bool {
+        abs(then.minX - now.minX) > 2 || abs(then.minY - now.minY) > 2 || abs(then.width - now.width) > 2
+            || abs(then.height - now.height) > 2
     }
 
     /// A scroll step that names where to scroll ("the sidebar", "the message list"): the place is found like a click's
@@ -2517,8 +2647,8 @@ public actor Pilot {
 
     static func timingKind(_ step: Step) -> Timing.Kind {
         switch step.kind {
-        // A drag isn't performed yet (`perform`), so nothing reports one.
-        case .click, .doubleClick, .rightClick, .drag: .click
+        case .click, .doubleClick, .rightClick: .click
+        case .drag: .drag
         case .point: step.doneWhen == nil ? .point : .teach
         case .type: .type
         case .key: .key

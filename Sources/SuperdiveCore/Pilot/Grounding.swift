@@ -268,6 +268,21 @@ public enum RiskWords {
     }
 }
 
+/// Apps where a drag moves or deletes what it carries: files (Finder), the Dock's items, and mail. Such a drag goes
+/// through the Guard whatever the plan says.
+public enum DragRisk {
+    static let movers: Set<String> = [SafetyRules.finder, "com.apple.dock"]
+
+    /// Whether a drag with `app` in front, over what `owners` own (bundle IDs), may move items: Finder or the Dock
+    /// among them, or a mail app by its name or its bundle ID's last part ("com.apple.mail", "com.microsoft.Outlook").
+    public static func movesItems(app: AppInfo?, owners: [String?]) -> Bool {
+        let bundleIDs = ([app?.bundleID] + owners).compactMap { $0 }
+        if bundleIDs.contains(where: movers.contains) { return true }
+        func mail(_ name: String) -> Bool { SendApps.mail.contains(where: name.lowercased().contains) }
+        return mail(app?.name ?? "") || bundleIDs.contains { mail(String($0.split(separator: ".").last ?? "")) }
+    }
+}
+
 /// Chat and mail apps, where Return (or a typed line break) sends. Matched within an app's name, or a window's title for
 /// one in a browser ("general - Acme - Slack", "Inbox - Gmail", "Messaging | LinkedIn"; by a whole word in an app not
 /// known as one, `names`). "chat" covers WeChat, Google Chat and the like.

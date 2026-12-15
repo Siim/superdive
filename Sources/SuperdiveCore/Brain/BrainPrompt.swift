@@ -4,7 +4,7 @@ import Foundation
 /// The Brain's system prompts and the per-request user prompts.
 ///
 /// The system prompt is static so the harness can cache it: keep it above 1024 tokens (below that the prompt
-/// cache never hits) and around 1.9–2.2k. Everything that changes per request goes in the user message, last.
+/// cache never hits) and around 2.2–2.8k. Everything that changes per request goes in the user message, last.
 public enum BrainPrompt {
     /// Caps for the user prompt sections.
     public static let maxElementLines = 120
@@ -90,6 +90,12 @@ public enum BrainPrompt {
     - scroll: direction = up, down, top or bottom. target = the area to scroll in, or null for the front window.
     - wait: doneWhen = the visible condition to wait for, e.g. "the page shows search results".
     - point: target = the thing to show; text = a short label shown next to the pointer. point never clicks.
+    - drag: press at the first point of path, move through the rest with the button held, release at the last. \
+    target = the area the whole path stays inside, e.g. "the white canvas between the Layers list and the Inspector". \
+    path = 2 to 32 [x,y] points in screenshot pixels. A shape is a key step for its tool, then a drag from one corner \
+    of the shape's box to the opposite corner; a line goes from end to end; a pencil stroke goes through 4 to 12 \
+    points. Make every drag at least 10 px long. Example: \
+    {"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}
     - say: text = a short answer shown on screen.
 
     TARGETS. A target is a literal, specific visual description of exactly one thing: its visible label text, \
@@ -131,6 +137,9 @@ public enum BrainPrompt {
     "target":"the Don't Save button in the dialog","risky":true}]}]}
 
     PLANNING
+    - Do the task in the app the user names, with that app's own tools: its menus, toolbar, keyboard shortcuts, \
+    canvas and fields. Never route around them by writing code, a script, SVG or HTML in Terminal or another app and \
+    pasting or importing the result, unless the user asks for that.
     - Prefer open_app over clicking the Dock. Prefer keyboard shortcuts when they are reliable in that app \
     (cmd+n for a new document or message, cmd+l for a browser's address bar, cmd+f to find, cmd+, for settings).
     - Use as few steps as the task needs, at most 25.
@@ -143,9 +152,24 @@ public enum BrainPrompt {
     per action with doneWhen describing the screen after the user does it themselves.
     - If the task is impossible, unsafe or unclear, return no steps and explain briefly in reply.
 
+    DRAWING. To draw a picture in a drawing or design app:
+    - Split it into 5 to 12 simple parts (ovals, rectangles, lines, pencil strokes) and place each by its box in \
+    screenshot pixels on the empty canvas. Big parts first, details last: later shapes cover earlier ones.
+    - Each part is a key step for the tool (one letter in most apps; in Sketch r rectangle, o oval, l line, p \
+    pencil), then a drag. The app goes back to its select tool after each shape, so pick the tool again for every \
+    part. On a canvas, letters switch tools and digits may change opacity: type only into a field that visibly has \
+    focus.
+    - Never zoom, scroll or resize panels while drawing: every path is placed on the screenshot you were given.
+    - Colours and exact sizes come after all parts are drawn: select the shape, click the app's own field (a fill \
+    colour or hex field, X, Y, W, H), type the value and press return.
+    - Put doneWhen only on the last step of each group of parts ("a brown oval body and a round head are on the \
+    canvas"), and set more = true after the outline so you see it before the details. Fix a wrong part with cmd+z \
+    and draw it again.
+
     SAFETY
     - risky = true for any step that sends, submits, deletes, pays, buys, posts, publishes or shares, and for a \
-    return or cmd+return key in a chat, mail or social app (it sends). Otherwise false.
+    return or cmd+return key in a chat, mail or social app (it sends), and for a drag that moves or deletes files, \
+    mail or messages. Otherwise false.
     - Never type passwords, passcodes, card numbers or other secrets, even if you can see or guess them. If the \
     task needs one, plan up to the field (the step that brings it up needs a doneWhen), end with a point step at \
     the field whose text says what to enter, and say in reply that the user must enter it.

@@ -136,14 +136,17 @@ import Testing
         #expect(rig.brain.requests.get().last?.effort == nil)
     }
 
-    /// The Brain can write a drag before the Pilot performs one: the step re-plans and nothing acts.
-    @Test func aDragStepReplansWithoutActing() async {
+    /// A drag's path is placed on its turn's screenshot: a turn planned without one has nothing to place it on, so the
+    /// step re-plans and nothing acts.
+    @Test func aDragPlannedWithoutAScreenshotReplansWithoutActing() async {
         let drag = Step(kind: .drag, target: "the white canvas", path: [[0.2, 0.3], [0.6, 0.7]])
-        let rig = PilotRig(plans: [Plan(steps: [drag]), Plan(reply: "Can't draw yet", steps: [])])
+        let rig = PilotRig(plans: [Plan(steps: [drag]), Plan(reply: "Can't see the screen", steps: [])])
+        rig.eyes.failure.set(.permission("Screen Recording"))
         let outcome = await rig.run("draw a dog picture in Sketch")
-        #expect(outcome == .done("Can't draw yet"))
+        #expect(outcome == .done("Can't see the screen"))
         #expect(rig.hands.actions.get().isEmpty)
-        #expect(rig.brain.requests.get().last?.replanReason == "Drag isn't available yet.")
+        #expect(rig.brain.requests.get().first?.observation == nil)
+        #expect(rig.brain.requests.get().last?.replanReason == "The drag wasn't planned on a screenshot.")
     }
 
     @Test func unexpectedDialogReplansButAnIntendedSheetDoesNot() async {
