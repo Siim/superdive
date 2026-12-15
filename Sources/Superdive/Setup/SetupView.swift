@@ -13,7 +13,7 @@ struct SetupView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
-                SetupSection(title: "Permissions", footnote: "Screen Recording and Accessibility are needed before Superdive acts, and Accessibility includes Input Monitoring. Superdive asks for each when it starts; status updates when you come back from System Settings.") {
+                SetupSection(title: "Permissions", footnote: "Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts; allowing Accessibility usually covers Input Monitoring. Superdive asks for each when it starts, and status updates when you come back from System Settings.") {
                     let rows = Permission.setupRows.filter(\.isRequired)
                     ForEach(rows, id: \.self) { permission in
                         PermissionRow(permission: permission, status: permissions.status(permission),

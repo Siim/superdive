@@ -6,7 +6,7 @@ extension Permission {
     /// Setup's rows. Posting events is granted with Accessibility in System Settings, so it has no row of its own.
     static let setupRows: [Permission] = [.screenRecording, .accessibility, .inputMonitoring, .microphone]
 
-    /// Screen Recording, Accessibility and Input Monitoring (which comes with Accessibility) are needed before Superdive
+    /// Screen Recording, Accessibility and Input Monitoring (which usually comes with Accessibility) are needed before Superdive
     /// acts; the mic only for voice.
     var isRequired: Bool { self != .microphone }
 

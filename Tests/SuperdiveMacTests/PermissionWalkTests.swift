@@ -7,11 +7,14 @@ import Testing
         Dictionary(uniqueKeysWithValues: Permission.allCases.map { ($0, granted.contains($0) ? .granted : .denied) })
     }
 
-    /// Input Monitoring comes with Accessibility, so the walk never shows a dialog for it.
-    @Test func neverAsksForInputMonitoring() {
+    /// Input Monitoring granted along with Accessibility is skipped; still missing after it, it's asked last.
+    @Test func asksForInputMonitoringOnlyWhenAccessibilityDidNotBringIt() {
         var walk = PermissionWalk()
-        #expect(walk.start(statuses(granted: [.screenRecording, .accessibility])) == nil)
-        #expect(!PermissionWalk.order.contains(.inputMonitoring))
+        #expect(walk.start(statuses(granted: [.screenRecording])) == .accessibility)
+        #expect(walk.advance(statuses(granted: [.screenRecording, .accessibility, .inputMonitoring]), returned: false) == nil)
+        var other = PermissionWalk()
+        #expect(other.start(statuses(granted: [.screenRecording])) == .accessibility)
+        #expect(other.advance(statuses(granted: [.screenRecording, .accessibility]), returned: false) == .inputMonitoring)
     }
 
     @Test func asksTheFirstMissingInOrderAndOnlyOnce() {
@@ -23,9 +26,9 @@ import Testing
     /// With nothing to ask the walk stays unstarted, so a permission revoked later is still asked for.
     @Test func asksNothingWhenAllAreGrantedButStaysReady() {
         var walk = PermissionWalk()
-        #expect(walk.start(statuses(granted: [.screenRecording, .accessibility])) == nil)
+        #expect(walk.start(statuses(granted: [.screenRecording, .accessibility, .inputMonitoring])) == nil)
         #expect(walk.advance(statuses(), returned: true) == nil)
-        #expect(walk.start(statuses(granted: [.screenRecording])) == .accessibility)
+        #expect(walk.start(statuses(granted: [.screenRecording, .inputMonitoring])) == .accessibility)
     }
 
     @Test func movesOnOnceTheAskedOneIsGranted() {
@@ -33,6 +36,7 @@ import Testing
         #expect(walk.start(statuses()) == .screenRecording)
         #expect(walk.advance(statuses(), returned: false) == nil)
         #expect(walk.advance(statuses(granted: [.screenRecording]), returned: false) == .accessibility)
+        #expect(walk.advance(statuses(granted: [.screenRecording, .accessibility]), returned: false) == .inputMonitoring)
         #expect(walk.advance(statuses(granted: [.screenRecording, .accessibility]), returned: false) == nil)
     }
 
@@ -46,6 +50,8 @@ import Testing
         #expect(walk.advance(statuses(), returned: false) == nil)
         #expect(walk.advance(statuses(), returned: true) == .accessibility)
         #expect(walk.advance(statuses(), returned: true) == nil)
+        walk.left()
+        #expect(walk.advance(statuses(), returned: true) == .inputMonitoring)
         walk.left()
         #expect(walk.advance(statuses(), returned: true) == nil)
     }

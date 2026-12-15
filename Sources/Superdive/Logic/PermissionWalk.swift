@@ -7,9 +7,9 @@ import SuperdiveMac
 /// Setup's row opens the right pane). The next one is asked when the last is granted, or when the user comes back to
 /// Superdive after leaving it for that dialog or System Settings, so a refusal never blocks the rest.
 struct PermissionWalk: Equatable {
-    /// The order the dialogs appear in: the screen first, as nothing works without it. Input Monitoring comes with
-    /// Accessibility (`Permissions.status`), so it has no dialog of its own; Setup's row covers the rare Mac where it doesn't.
-    static let order: [Permission] = [.screenRecording, .accessibility]
+    /// The order the dialogs appear in: the screen first, as nothing works without it. Input Monitoring usually comes
+    /// with Accessibility (`Permissions.status`) and is then skipped; it's asked only where it's still missing after that.
+    static let order: [Permission] = [.screenRecording, .accessibility, .inputMonitoring]
 
     private(set) var asked: [Permission] = []
     /// Superdive lost focus since the last ask: the user went to the dialog or System Settings.
