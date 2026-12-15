@@ -894,6 +894,9 @@ public actor Pilot {
             if risky || isSensitive(app, owners: owners) {
                 let here = await destination(of: located)
                 let window = here.window
+                // The OK goes by the apps of that one reading (`owners(of:)` as `destination(of:)` reads them), never
+                // those read before it: another app's control that came on top in between would take this one's OK.
+                let owners = [located.owner] + here.owners
                 let found = (role: located.element?.role, label: label, point: located.point, window: window,
                              owners: owners, app: app)
                 if approved.map({ $0 != found }) ?? true {
@@ -1282,6 +1285,8 @@ public actor Pilot {
             var byLabel = false
             /// A neighbour whose label fits taken instead of the hit (`labelCorrection`): it may lie outside the box.
             var snapped = false
+            /// Placed by a sharper look (`refine`): the point, or the control there, may lie outside the box.
+            var byRefine = false
             /// Jev says several things match and isn't sure which one it boxed. The control found by label nearest
             /// that box would be no better a guess (a neighbouring row's identical button), so none stands in for what
             /// the box found, and nothing found under it re-plans as before.
@@ -1329,6 +1334,7 @@ public actor Pilot {
             } else if element == nil, Grounding.needsRefine(box, below: settings.refineBelow),
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
+                byRefine = true
                 let refinedHit = await ports.accessibility.actionableElement(at: refined)
                 if let refinedHit { pointHit = refinedHit }
                 if let found = refinedHit, found.frame.contains(refined),
@@ -1405,9 +1411,11 @@ public actor Pilot {
                 return .result(.replan("Several things match \(target). Describe it more specifically."))
             }
 
-            // A control found by label, or a neighbour snapped to by its label, may lie outside the box: the region
-            // checked for changes before firing and before a re-fire covers it too. Other paths watch the box, as before.
-            let watched = byLabel || snapped ? element.map { boxRect.union($0.frame) } ?? boxRect : boxRect
+            // A control found by label, a neighbour snapped to by its label, or a point placed by a refine (or the control
+            // there) may lie outside the box: the region checked for changes before firing and before a re-fire covers
+            // it too, even where Accessibility finds nothing to tell. Other paths watch the box, as before.
+            let watched = byLabel || snapped || byRefine
+                ? element.map { boxRect.union($0.frame) } ?? boxRect.union(CGRect(origin: point, size: .zero)) : boxRect
             return located(watched, point: point, element: element, pointHit: pointHit)
         }
     }

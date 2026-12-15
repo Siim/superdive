@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import Synchronization
 import SuperdiveCore
 import SuperdiveMac
 
@@ -208,13 +207,13 @@ actor TerminalLines {
 /// still stops the task. A task stopped meanwhile (Esc×2, Ctrl-C) ends the question, declined.
 ///
 /// The question names the step as it is only on a terminal (`interactive`), where the user reading it decides. Stdout
-/// sent to a file or a pipe, which may be kept, gets it as the plan and step lines show it: the texts the task types
-/// as their length only (`line`).
+/// sent to a file or a pipe, which may be kept, gets only the kind of step, with each of its texts as its length only
+/// (`Step.redacted`): any may quote a text the task types (a PIN), and which do is known only once the printer has
+/// followed the plan, which may be after the question.
 final class TerminalGuard: ActionGuard, @unchecked Sendable {
     let lines: TerminalLines
     let monitor: TakeoverMonitor
     let interactive: Bool
-    private let typed = Mutex(TypedTexts())
 
     init(lines: TerminalLines, monitor: TakeoverMonitor, interactive: Bool = isatty(STDOUT_FILENO) == 1) {
         self.lines = lines
@@ -222,18 +221,19 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         self.interactive = interactive
     }
 
-    /// The event's line (`EventText.line`), following the texts the task types for the question too.
-    func line(_ event: PilotEvent) -> String? {
-        typed.withLock { EventText.line(event, typed: &$0) }
-    }
-
     /// The question about `step`, which names it as the type's doc says.
     func question(_ step: Step, mode: ConfirmMode) -> String {
-        let shown = interactive ? step.summary : step.redactedSummary(typed: typed.withLock { $0.texts })
+        var shown = step
+        if !interactive {
+            shown.target = step.target.map(Step.redacted)
+            shown.text = step.text.map(Step.redacted)
+            shown.app = step.app.map(Step.redacted)
+            shown.doneWhen = step.doneWhen.map(Step.redacted)
+        }
         switch mode {
-        case .explicit: return "\n  ⚠︎ Needs you: \(shown)\n    Allow? [y/N] "
+        case .explicit: return "\n  ⚠︎ Needs you: \(shown.summary)\n    Allow? [y/N] "
         case .countdown(let duration):
-            return "\n  ⚠︎ Going ahead in \(f(ms(duration) / 1000)) s: \(shown)\n    Allow? [Y/n] "
+            return "\n  ⚠︎ Going ahead in \(f(ms(duration) / 1000)) s: \(shown.summary)\n    Allow? [Y/n] "
         }
     }
 
@@ -266,13 +266,13 @@ enum RunCommand {
 
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
-        let guardian = TerminalGuard(lines: lines, monitor: monitor)
-        let pilot = services.pilot(brain: brain, guardian: guardian)
+        let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor))
 
         let start = ContinuousClock.now
         let printer = Task {
+            var typed = TypedTexts()
             for await event in pilot.events {
-                if let text = guardian.line(event) {
+                if let text = EventText.line(event, typed: &typed) {
                     print("+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)")
                 }
             }

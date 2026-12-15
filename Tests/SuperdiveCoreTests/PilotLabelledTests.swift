@@ -486,6 +486,31 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(rig.hands.actions.get().isEmpty)
     }
 
+    @Test func anOKOnARelocateGoesByTheReadingCheckedRightBeforeTheClick() async {
+        // The user OK'd TestApp's Send; the region changed while the Guard asked, so it is found again. Slack's window,
+        // its Send looking the same, came on top at the button after the re-locate's first read of the point: the OK
+        // and the check right before the click go by one later read, so the Guard is asked again, naming Slack.
+        let rig = PilotRig(reflexes: centredReflexes())
+        rig.ax.elements.set([UIElement(id: 1, role: "AXButton", label: "Send", frame: CGRect(x: 470, y: 480, width: 80, height: 40),
+                                       actions: ["AXPress"], ownerBundleID: testApp.bundleID)])
+        rig.eyes.changedAnswers.set([true])
+        let slack = "com.tinyspeck.slackmacgap"
+        // Reads of the window on top since the change: the check that found it, then the re-locate's first.
+        let reads = Locked<Int?>(nil)
+        rig.eyes.onChanged.set { reads.set(0) }
+        rig.ax.windowOwnerAnswer.set { _ in
+            reads.mutate { count -> Int? in count = count.map { $0 + 1 }; return count }.map { $0 > 2 } == true
+                ? slack : testApp.bundleID
+        }
+        let guardian = rig.guardian, asked = Locked(0)
+        rig.guardian.onConfirm.set { _ in
+            if asked.mutate({ count -> Int in count += 1; return count }) > 1 { guardian.answer.set(false) }
+        }
+        #expect(await rig.run("click the Send button") == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.steps.get().map(\.target) == ["Send", "Send in \(slack)"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
     @Test func anOKOnARefinedPointWithNothingThereStillActs() async {
         // A tiny box at (500, 500) is refined to (510, 500). Under the box centre is a TestApp control too large to take;
         // a hit-test at the refined point finds nothing. Nothing changes while the Guard asks: one OK, then it acts there.
@@ -1242,6 +1267,22 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
                                 UIElement(id: 2, role: "AXTextField", label: "Quarterly report", frame: CGRect(x: 340, y: 492, width: 260, height: 16))])
         _ = await finder.run("click the Quarterly report file")
         #expect(finder.hands.actions.get() == [clicked(500, 500)])
+    }
+
+    @Test func theRegionWatchedBeforeAClickCoversARefinedPointPastTheBox() async {
+        // A tiny box (495–505) is refined to (516, 500), past the box and the 8 pt around it, where a hit-test finds only
+        // TestApp's group, too large to take: Accessibility would tell no change there. The region checked for changes
+        // right before the click covers the point clicked.
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            if obs.frame.displayFrame != testDisplay { return .found(obs, x: 0.6, y: 0.5, size: 0.1) }
+            return ask.target != nil ? .found(obs, x: 0.5, y: 0.5, size: 0.01) : .done(obs)
+        })
+        rig.ax.elements.set([UIElement(id: 1, role: "AXGroup", frame: CGRect(x: 300, y: 300, width: 300, height: 400),
+                                       ownerBundleID: testApp.bundleID)])
+        _ = await rig.run("click the Save button")
+        #expect(rig.hands.actions.get() == [clicked(516, 500)])
+        let watched = rig.eyes.changedRegions.get().first ?? nil
+        #expect(watched?.contains(CGPoint(x: 516, y: 500)) == true, "\(String(describing: watched))")
     }
 
     @Test func noControlUnderTheBoxIsFoundByALabelLookup() async {

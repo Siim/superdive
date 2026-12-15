@@ -154,14 +154,13 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
     }
 
     /// The question names the step as it is on a terminal, where the user reading it decides. Stdout sent to a file or
-    /// a pipe gets the texts the task types as their length only, as the plan and step lines show them, in either
-    /// question.
+    /// a pipe gets only the kind of step and each of its texts as its length, in either question, even one asked before
+    /// the printer has followed the plan that types "4921" (none is followed here).
     @Test func aQuestionShowsTheTextTypedOnlyOnATerminal() {
         let type = Step(kind: .type, target: "the PIN field", text: "4921", risky: true)
         let click = Step(kind: .click, target: "the row reading 4921", risky: true)
         let terminal = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: true)
         let redirected = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: false)
-        for guardian in [terminal, redirected] { _ = guardian.line(.plan(Plan(steps: [type, click]))) }
         func questions(_ guardian: TerminalGuard) -> [String] {
             [type, click].flatMap { step in
                 [ConfirmMode.explicit, .countdown(.seconds(3))].map { guardian.question(step, mode: $0) }
@@ -170,10 +169,10 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
         #expect(questions(terminal).allSatisfy { $0.contains("4921") }, "\(questions(terminal))")
         #expect(!questions(redirected).contains { $0.contains("4921") }, "\(questions(redirected))")
         #expect(questions(redirected) == [
-            "\n  ⚠︎ Needs you: Type \"<4 characters>\" into the PIN field\n    Allow? [y/N] ",
-            "\n  ⚠︎ Going ahead in 3 s: Type \"<4 characters>\" into the PIN field\n    Allow? [Y/n] ",
-            "\n  ⚠︎ Needs you: Click the row reading <4 characters>\n    Allow? [y/N] ",
-            "\n  ⚠︎ Going ahead in 3 s: Click the row reading <4 characters>\n    Allow? [Y/n] ",
+            "\n  ⚠︎ Needs you: Type \"<4 characters>\" into <13 characters>\n    Allow? [y/N] ",
+            "\n  ⚠︎ Going ahead in 3 s: Type \"<4 characters>\" into <13 characters>\n    Allow? [Y/n] ",
+            "\n  ⚠︎ Needs you: Click <20 characters>\n    Allow? [y/N] ",
+            "\n  ⚠︎ Going ahead in 3 s: Click <20 characters>\n    Allow? [Y/n] ",
         ])
     }
 
