@@ -10,7 +10,8 @@ import Synchronization
 ///   returns `.failed`, even for steps that already arrived: unexecuted steps of a dead turn never run.
 /// - Anything after `.end` is ignored, so a turn that finished cleanly can't be killed afterwards.
 /// - While not `live` (speculation) it emits nothing; once live it emits the plan so far each time a step arrives, and
-///   the turn's timing (`Timing.Kind.brain`) when its first step and its trailer arrive.
+///   the turn's timing (`Timing.Kind.brain`) when its first step and its trailer arrive. The turn's reply is never
+///   emitted on its own: the Pilot shows it with the outcome, once the steps verified.
 /// - After `cancel()` it emits nothing and stops consuming the stream (which cancels the Brain's turn).
 /// - The reader may give up on a turn that went quiet (`abandon`): it then fails like any other dead turn. A turn that
 ///   already ended cleanly can't be given up.
@@ -105,7 +106,6 @@ final class TurnFeed: Sendable {
             state.steps = plan.steps
             state.trailer = Trailer(reply: plan.reply, more: plan.more)
             emit(.plan(state.planSoFar))
-            if let reply = plan.reply { emit(.reply(reply)) }
         }
         return feed
     }
@@ -164,7 +164,6 @@ final class TurnFeed: Sendable {
             guard !state.live, !state.cancelled else { return }
             state.live = true
             if !state.steps.isEmpty || state.trailer != nil { emit(.plan(state.planSoFar)) }
-            if let reply = state.trailer?.reply { emit(.reply(reply)) }
             if state.firstStepAt != nil || state.endedAt != nil { emit(.timing(state.timing)) }
         }
     }
@@ -224,7 +223,6 @@ final class TurnFeed: Sendable {
                 state.endedAt = .now
                 if state.live {
                     emit(.plan(state.planSoFar))
-                    if let reply = state.trailer?.reply { emit(.reply(reply)) }
                     emit(.timing(state.timing))
                 }
                 return (false, state.changed())

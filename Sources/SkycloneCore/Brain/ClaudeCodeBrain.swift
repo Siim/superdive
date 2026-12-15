@@ -134,8 +134,9 @@ public actor ClaudeCodeBrain: HarnessBrain {
         return session
     }
 
-    /// Steps until the end line, as a Plan.
-    static func collect(_ events: AsyncThrowingStream<PlanEvent, any Error>) async throws -> Plan {
+    /// Steps until the end line, as a Plan. A stream that ends without it throws `missingEnd`.
+    static func collect(_ events: AsyncThrowingStream<PlanEvent, any Error>,
+                        missingEnd: SkycloneError = ClaudeSession.missingEndLine) async throws -> Plan {
         var steps: [Step] = []
         for try await event in events {
             switch event {
@@ -144,7 +145,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
             }
         }
         try Task.checkCancellation()
-        throw ClaudeSession.missingEndLine
+        throw missingEnd
     }
 
     public func prewarm() async {

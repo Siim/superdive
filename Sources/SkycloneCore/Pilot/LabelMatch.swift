@@ -33,13 +33,78 @@ public struct LabelMatch: Sendable, Equatable {
         mentionsStatusBar = Self.places(all, in: "status")
     }
 
+    /// Whether the description may name a menu-bar item without placing it in the menu bar ("the Apple menu", "the
+    /// Wi‑Fi icon at the top right of the screen"): its head names a menu, icon, logo, symbol, indicator or extra and
+    /// no window control ("the Edit button", "the Format menu button"), and it places the control nowhere, or only at
+    /// the top of the screen ("in the toolbar", "in the Dock", "of the Contacts window" mean somewhere else). Only then
+    /// may a menu-bar item found by label stand in for a target Jev can't box, and only one of the kind it names
+    /// (`mayName(_:front:)`): menu titles are named like window buttons ("Edit", "View", "Run"), and every app has one
+    /// named after itself.
+    public var mayNameMenuBarItem: Bool {
+        guard !mentionsMenuBar, !mentionsStatusBar, !keys.isDisjoint(with: Self.menuBarKinds),
+              keys.isDisjoint(with: Self.windowControlKinds) else { return false }
+        let place = Self.keys(String(target.dropFirst(Grounding.head(of: target).count)))
+        return place.isEmpty
+            || (place.contains { $0.hasPrefix("top") || $0 == "upper" } && Set(place).isSubset(of: Self.topOfScreen))
+    }
+
+    /// Whether `item`, a menu-bar item found by label, may be what a description that doesn't place it in the bar
+    /// names (`mayNameMenuBarItem`). A menu ("the Apple menu", "the Wi‑Fi menu") may be any menu title or status item.
+    /// An icon, logo or symbol is a status item, which belongs to an app other than `front` (the bundle ID of the app
+    /// in front), or the Apple menu's logo: never a menu title of the app in front, named after that app and after
+    /// window buttons ("the Finder icon" is in the Dock or on the desktop, "the Help icon" in a toolbar). With either
+    /// owner unknown, only the Apple menu.
+    public func mayName(_ item: UIElement, front: String?) -> Bool {
+        guard item.role == "AXMenuBarItem" else { return false }
+        if keys.contains("menu") || Self.keys(item.label ?? "") == ["apple"] { return true }
+        guard let owner = item.ownerBundleID, let front else { return false }
+        return owner != front
+    }
+
+    /// Whether the description puts the control in a menu or panel opened from the menu bar, beyond the bar itself:
+    /// "the About Safari item in the Safari menu in the menu bar", "the Wi‑Fi button in the Control Center panel".
+    public var placesInMenuOrPanel: Bool {
+        let place = Self.keys(String(target.dropFirst(Grounding.head(of: target).count)))
+        for (index, word) in place.enumerated() {
+            let next = index + 1 < place.count ? place[index + 1] : nil
+            if Self.openedFromTheBar.contains(word) || (word == "menu" && next != "bar")
+                || (word == "control" && next == "center") { return true }
+        }
+        return false
+    }
+
+    /// Words naming a menu or panel that opens from the menu bar (besides "menu" and "Control Center").
+    static let openedFromTheBar: Set<String> = ["menus", "submenu", "panel", "popover", "popup", "dropdown"]
+
+    /// Words naming what a menu-bar item looks like: a menu title or a status item.
+    static let menuBarKinds: Set<String> = ["menu", "icon", "logo", "extra", "symbol", "glyph", "indicator"]
+    /// Words naming a control, or a place, that is never in the menu bar, and never a menu's title ("the Window menu",
+    /// "the Table menu" are).
+    static let windowControlKinds: Set<String> = [
+        "button", "field", "checkbox", "box", "link", "row", "cell", "slider", "switch", "toggle", "key", "toolbar",
+        "sidebar", "dock", "app",
+    ]
+    /// Words of a place that is only the top of the screen: "at the top-left of the screen", "in the upper right corner",
+    /// "in the top bar", ", menu bar, top right" (a menu bar `places` doesn't count as placing it there).
+    static let topOfScreen: Set<String> = [
+        "in", "on", "at", "of", "near", "to", "toward", "towards", "the", "my", "your", "this", "mac", "macs", "s", "top",
+        "topleft", "topright", "upper", "left", "right", "center", "middle", "corner", "edge", "side", "far", "very",
+        "screen", "display", "bar", "menu", "menubar",
+    ]
+
     /// Whether the description puts the control in the `kind` bar ("menu" or "status"): "in the menu bar", "on my
-    /// Mac's menubar", "a menu bar icon", "the menu bar Wi‑Fi icon". A control that only has the words in its name
-    /// ("the Show Menu Bar checkbox", "the Status Bar setting") isn't placed in the bar.
+    /// Mac's menubar", "on the right side of the menu bar", "a menu bar icon", "the menu bar Wi‑Fi icon". A control
+    /// that only has the words in its name ("the Show Menu Bar checkbox", "the Status Bar setting") isn't placed in
+    /// the bar, nor one named after something of the bar ("the colour of the menu bar setting").
     static func places(_ words: [String], in kind: String) -> Bool {
         let joined = kind + "bar"
         let placing: Set<String> = ["in", "on", "from", "at", "inside", "within", "into", "up"]
         let between: Set<String> = ["the", "my", "your", "this", "mac", "macs", "s", "top", "system", "macos"]
+        /// Words for a place along the bar: "the right end of", "the top left of", "the far right of".
+        let along: Set<String> = [
+            "side", "sides", "end", "edge", "part", "half", "area", "corner", "left", "right", "lefthand", "righthand",
+            "top", "topleft", "topright", "upper", "far", "middle", "center",
+        ]
         let nouns: Set<String> = ["icon", "icons", "item", "items", "extra", "extras", "status", "s"]
         let articles: Set<String> = ["the", "a", "an", "my", "your"]
         var index = 0
@@ -52,6 +117,8 @@ public struct LabelMatch: Sendable, Equatable {
             var before = index - 1
             while before >= 0, between.contains(words[before]) { before -= 1 }
             if before >= 0, placing.contains(words[before]) { return true }
+            // "on the right side of the menu bar", "at the top left of the menu bar": a place along it.
+            if before >= 1, words[before] == "of", along.contains(words[before - 1]) { return true }
             let after = index + length
             // "a menu bar icon", "the menu bar's clock".
             if after < words.count, nouns.contains(words[after]) { return true }

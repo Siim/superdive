@@ -14,10 +14,13 @@ public struct ProcessRequest: Sendable, Equatable {
     public var timeout: Duration
     /// Cap for stdout and for stderr, each. Past it a `run` fails and a started process is terminated.
     public var maxOutputBytes: Int
+    /// When set, stderr keeps only its latest this-many bytes instead of stopping at `maxOutputBytes`: for a
+    /// long-lived process, whose recent stderr is what explains its end.
+    public var stderrTailBytes: Int?
 
     public init(executable: URL, arguments: [String], environment: [String: String] = [:],
                 workingDirectory: URL, stdin: Data = Data(), timeout: Duration,
-                maxOutputBytes: Int = 16 * 1024 * 1024) {
+                maxOutputBytes: Int = 16 * 1024 * 1024, stderrTailBytes: Int? = nil) {
         self.executable = executable
         self.arguments = arguments
         self.environment = environment
@@ -25,6 +28,7 @@ public struct ProcessRequest: Sendable, Equatable {
         self.stdin = stdin
         self.timeout = timeout
         self.maxOutputBytes = maxOutputBytes
+        self.stderrTailBytes = stderrTailBytes
     }
 }
 
@@ -66,10 +70,16 @@ public protocol RunningProcess: AnyObject, Sendable {
     func closeStdin()
     /// SIGTERM to the whole process group, then SIGKILL after a grace period.
     func terminate()
-    /// What the process wrote to stderr so far (capped).
+    /// What the process wrote to stderr so far (capped, or its tail with `ProcessRequest.stderrTailBytes`).
     func stderr() -> Data
+    /// How many bytes the process wrote to stderr so far, including those `stderr()` no longer keeps.
+    var stderrCount: Int { get }
     /// Waits for exit and returns the exit code (128 + signal when killed).
     func waitForExit() async -> Int32
+}
+
+extension RunningProcess {
+    public var stderrCount: Int { stderr().count }
 }
 
 /// Runs CLIs. `FoundationProcessRunner` in the app, scripted fakes in tests.
@@ -143,6 +153,7 @@ final class PosixProcess: RunningProcess {
     private struct State {
         var rawStdout = Data()
         var stderr = Data()
+        var stderrCount = 0
         var exitCode: Int32?
         var stdinClosed = false
         var timedOut = false
@@ -159,6 +170,7 @@ final class PosixProcess: RunningProcess {
     private let stderrFD: Int32
     private let keepsRawStdout: Bool
     private let maxOutputBytes: Int
+    private let stderrTailBytes: Int?
     private let deadline: ContinuousClock.Instant
     private let state = Mutex(State())
     private let writes = DispatchQueue(label: "skyclone.process.stdin")
@@ -168,7 +180,8 @@ final class PosixProcess: RunningProcess {
         let environment = request.environment.map { "\($0.key)=\($0.value)" }
         guard !arguments.contains(where: { $0.contains("\0") }), !environment.contains(where: { $0.contains("\0") }),
               !request.environment.keys.contains(where: { $0.isEmpty || $0.contains("=") }),
-              !request.workingDirectory.path.contains("\0"), request.timeout > .zero, request.maxOutputBytes > 0 else {
+              !request.workingDirectory.path.contains("\0"), request.timeout > .zero, request.maxOutputBytes > 0,
+              (request.stderrTailBytes ?? 1) > 0 else {
             throw ProcessFailure.invalidRequest
         }
         var fds: [Int32] = []
@@ -246,6 +259,7 @@ final class PosixProcess: RunningProcess {
         stderrFD = errors.read
         self.keepsRawStdout = keepsRawStdout
         maxOutputBytes = request.maxOutputBytes
+        stderrTailBytes = request.stderrTailBytes
         deadline = .now + request.timeout
         (lines, continuation) = AsyncStream.makeStream(of: String.self, bufferingPolicy: .unbounded)
         let thread = Thread { [self] in pump() }
@@ -316,6 +330,8 @@ final class PosixProcess: RunningProcess {
 
     func stderr() -> Data { state.withLock { $0.stderr } }
 
+    var stderrCount: Int { state.withLock { $0.stderrCount } }
+
     func waitForExit() async -> Int32 {
         await withCheckedContinuation { continuation in
             let code = state.withLock { state -> Int32? in
@@ -382,8 +398,14 @@ final class PosixProcess: RunningProcess {
                         }
                     } else {
                         state.withLock { state in
-                            let room = max(0, maxOutputBytes - state.stderr.count)
-                            state.stderr.append(chunk.prefix(room))
+                            state.stderrCount += count
+                            if let tail = stderrTailBytes {
+                                state.stderr.append(chunk)
+                                if state.stderr.count > tail { state.stderr = Data(state.stderr.suffix(tail)) }
+                            } else {
+                                let room = max(0, maxOutputBytes - state.stderr.count)
+                                state.stderr.append(chunk.prefix(room))
+                            }
                         }
                     }
                 } else if count == 0 || (errno != EAGAIN && errno != EINTR) {

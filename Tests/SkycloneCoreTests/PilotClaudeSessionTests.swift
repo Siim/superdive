@@ -152,7 +152,7 @@ final class ClaudeProcessBrain: Brain, @unchecked Sendable {
         }
         let rig = PilotRig(reflexes: reflexes, brain: brain)
         events.set(rig.events)
-        #expect(await run(rig) == .done("ok"))
+        #expect(await run(rig) == .done(nil))
         #expect(rig.plans.contains { $0.steps.count == 3 })
 
         // Turn 1's buffered cmd+b and its late cmd+z never ran.

@@ -152,14 +152,54 @@ import Testing
         #expect(BrainPrompt.system(for: .lines) == streaming)
         #expect(BrainPrompt.system(for: .json) == BrainPrompt.system)
         // Every example line in the prompt is a valid line.
-        for line in streaming.split(separator: "\n") where line.hasPrefix("{\"kind\"") || line.hasPrefix("{\"end\":true,\"reply\":\"12") {
+        let examples = streaming.split(separator: "\n").filter {
+            $0.hasPrefix("{\"kind\"") || $0.hasPrefix("{\"end\":true,\"reply\":\"Computing")
+        }
+        #expect(examples.count == 4)
+        for line in examples {
             #expect((try? PlanLine.parse(String(line), index: 0, maxSteps: 25)) != nil, "\(line)")
         }
     }
 
+    /// Live: the example taught a reply claiming "12 × 7 = 84" before anything ran, and no check of the display.
+    @Test func bothSystemPromptsAskForAVisibleEndStateAndAReplyThatClaimsNothingUnseen() {
+        for system in [BrainPrompt.system, BrainPrompt.streamingSystem] {
+            for phrase in [
+                "doneWhen is REQUIRED on the last step of every task whose result shows on screen",
+                "on every step whose effect must show before the next step can work",
+                "The pilot checks every doneWhen and re-plans when the screen doesn't show it",
+                "\"the Calculator display shows 84\"", "you do the maths and write what it will read",
+                "REPLY. You write reply before any step runs", "only if the last step's doneWhen was seen",
+                "Never state a result the steps have yet to produce",
+                // A say step is held to the end like the reply, so one placed before the steps meant to produce what
+                // it says can't claim it either.
+                "The same goes for every say step, wherever it stands: its text is held to the end and shown in place of reply, by the same rule",
+                // A point step with doneWhen (teach mode) waits for the screen to show it, so it counts; opening an
+                // app without one checks only which app is in front.
+                "say steps, and point and open_app steps without doneWhen, don't count",
+                "After a step without one the reply is dropped, so a reply that tells the user what to do next needs a doneWhen there too",
+                // After a failed done check, a turn that only answers can't report the result it failed to show.
+                "After a re-plan because a doneWhen didn't show, the task stays unfinished until a step acts again",
+                "a plan that only answers or points ends it as not finished, and its reply isn't shown",
+                // A secret is the user's to enter: the instruction must reach them, not be dropped.
+                "plan up to the field (the step that brings it up needs a doneWhen), end with a point step at the field whose text says what to enter, and say in reply that the user must enter it",
+            ] {
+                #expect(system.contains(phrase), "\(phrase)")
+            }
+            #expect(!system.contains("Use null for type and key steps"))
+        }
+        // The example's typing carries the end state, and its reply says what will be done, not the result.
+        let streaming = BrainPrompt.streamingSystem
+        #expect(streaming.contains(#"{"kind":"type","text":"12*7=","doneWhen":"the Calculator display shows 84"}"#))
+        #expect(streaming.contains(#"{"end":true,"reply":"Computing 12 × 7 in Calculator.","more":false}"#))
+        #expect(!streaming.contains(#""reply":"12 × 7 = 84""#))
+    }
+
     /// The prompt cache needs a static prefix above 1024 tokens; aim for about 1.4–1.8k (≈4 characters a token).
     @Test func streamingSystemPromptStaysInTheCacheableRange() {
-        #expect((5_000...8_000).contains(BrainPrompt.streamingSystem.count))
+        #expect((5_000...8_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
+        // The JSON prompt too: above 1024 tokens.
+        #expect((4_500...8_000).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
     }
 
     @Test func includesEverySection() {

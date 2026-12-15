@@ -18,7 +18,8 @@ public protocol HarnessBrain: Brain {
     var kind: HarnessKind { get }
     /// Probes the install and sign-in state. Runs a few short CLI calls; never plans.
     func status() async -> HarnessStatus
-    /// Gets ready for a fast first plan (Claude Code pre-spawns its warm spare). A no-op elsewhere.
+    /// Gets ready for a fast first plan (Claude Code pre-spawns its warm spare process, Codex starts its app-server
+    /// and a warm spare thread). A no-op elsewhere.
     func prewarm() async
     /// Ends anything kept running. Call before discarding the Brain.
     func shutdown() async
@@ -197,9 +198,11 @@ enum HarnessJSON {
         return object(trimmed[open...close])
     }
 
+    /// A JSON number as an Int. JSON booleans aren't numbers; 0 and 1 are (an NSNumber of 0 or 1 also casts to Bool,
+    /// so the check is on the CoreFoundation type).
     static func int(_ value: Any?) -> Int? {
-        if let number = value as? NSNumber, !(value is Bool) { return number.intValue }
-        return nil
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number.intValue
     }
 }
 

@@ -95,6 +95,20 @@ import Testing
         #expect(String(decoding: process.stderr(), as: UTF8.self) == "oops\n")
     }
 
+    /// A long-lived process can keep only its latest stderr, however much it writes, and still counts all of it.
+    @Test func aLongLivedProcessCanKeepOnlyTheTailOfItsStderr() async throws {
+        var request = Self.request("/bin/sh", ["-c", "printf aaaaaaaaaa >&2; printf bbbbbbbbbb >&2; echo ready; sleep 30"],
+                                   timeout: .seconds(30))
+        request.stderrTailBytes = 8
+        let process = try await Self.runner.start(request)
+        var iterator = process.lines.makeAsyncIterator()
+        #expect(await iterator.next() == "ready")
+        #expect(await brainEventually { process.stderrCount == 20 })
+        #expect(String(decoding: process.stderr(), as: UTF8.self) == "bbbbbbbb")
+        process.terminate()
+        _ = await process.waitForExit()
+    }
+
     @Test func longLivedProcessDiesAtItsLifetime() async throws {
         let process = try await Self.runner.start(Self.request("/bin/sleep", ["30"], timeout: .milliseconds(200)))
         let started = ContinuousClock.now

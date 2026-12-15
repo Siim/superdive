@@ -62,6 +62,14 @@ import Testing
         PlacementCase(text: "the clock up in the top menu bar", menuBar: true, statusBar: false),
         PlacementCase(text: "a menu bar icon for Dropbox", menuBar: true, statusBar: false),
         PlacementCase(text: "the menu bar Wi-Fi icon", menuBar: true, statusBar: false),
+        // A place along the bar, as the prompt asks the Brain to name regions.
+        PlacementCase(text: "the Wi-Fi icon on the right side of the menu bar", menuBar: true, statusBar: false),
+        PlacementCase(text: "the Wi-Fi icon at the right end of the menu bar", menuBar: true, statusBar: false),
+        PlacementCase(text: "the Apple logo at the top left of the menu bar", menuBar: true, statusBar: false),
+        PlacementCase(text: "the clock at the far right of the menu bar", menuBar: true, statusBar: false),
+        PlacementCase(text: "the Apple logo at the top-left of the menubar", menuBar: true, statusBar: false),
+        PlacementCase(text: "the line number at the right end of the status bar", menuBar: false, statusBar: true),
+        PlacementCase(text: "the colour of the menu bar setting", menuBar: false, statusBar: false),
         PlacementCase(text: "the Show Menu Bar checkbox", menuBar: false, statusBar: false),
         PlacementCase(text: "the menu bar checkbox", menuBar: false, statusBar: false),
         PlacementCase(text: "the Automatically hide and show the menu bar option", menuBar: false, statusBar: false),
@@ -147,6 +155,68 @@ import Testing
         for (target, label) in pairs {
             #expect(Grounding.label(label, fits: target))
             #expect(LabelMatch(target).score(label: label) > 0, "\(target) ← \(label)")
+        }
+    }
+
+    @Test func onlyAMenuOrIconPlacedNowhereElseMayNameAMenuBarItem() {
+        for target in ["the Apple menu", "the Apple logo", "the Wi-Fi icon", "Apple menu", "the Window menu",
+                       "the Apple logo at the top-left of the screen", "the Wi-Fi icon, top right",
+                       "the Apple menu in the upper left corner", "the Dropbox menu extra",
+                       // Look-words that never name a window button.
+                       "the Wi-Fi symbol at the top right of the screen", "the Bluetooth glyph", "the battery indicator",
+                       // The bar at the top, named without placing it there (`places`).
+                       "the Wi-Fi icon in the top bar", "the Wi-Fi icon, menu bar, top right"] {
+            #expect(LabelMatch(target).mayNameMenuBarItem, "\(target)")
+        }
+        for target in [
+            // Window controls, named like menu titles.
+            "the Edit button", "the Run button", "the Format menu button", "the Show Menu Bar checkbox", "the 7 key",
+            // Nothing that names a menu or icon.
+            "the Apple", "Edit", "the clock",
+            // Somewhere else.
+            "the Run button in the toolbar", "the Safari icon in the Dock", "the Edit menu in the Contacts window",
+            "the Safari icon at the bottom of the screen", "the Wi-Fi icon next to the battery icon",
+            "the Safari app icon", "the progress indicator in the toolbar",
+            "the Share icon in the top bar of the Safari window", "the Share icon in the top menu of the Mail window",
+            // Placed in a bar: the menu bar's own lookup, or a window's status bar.
+            "the Wi-Fi icon in the menu bar", "the Run icon in the status bar",
+        ] {
+            #expect(!LabelMatch(target).mayNameMenuBarItem, "\(target)")
+        }
+    }
+
+    @Test func aMenuMayBeAnyMenuBarItemAnIconOnlyAStatusItemOrTheAppleLogo() {
+        let finder = "com.apple.finder"
+        func item(_ label: String, owner: String?, role: String = "AXMenuBarItem") -> UIElement {
+            UIElement(id: 1, role: role, label: label, frame: CGRect(x: 10, y: 0, width: 30, height: 24), ownerBundleID: owner)
+        }
+        // A menu: the app's own titles too.
+        #expect(LabelMatch("the Finder menu").mayName(item("Finder", owner: finder), front: finder))
+        #expect(LabelMatch("the Wi-Fi menu").mayName(item("Wi-Fi", owner: "com.apple.controlcenter"), front: finder))
+        // An icon, logo or symbol: a status item of another app, or the Apple menu's logo.
+        #expect(LabelMatch("the Wi-Fi icon").mayName(item("Wi-Fi", owner: "com.apple.controlcenter"), front: finder))
+        #expect(LabelMatch("the Apple logo").mayName(item("Apple", owner: finder), front: finder))
+        #expect(LabelMatch("the Apple icon").mayName(item("Apple", owner: nil), front: nil))
+        #expect(!LabelMatch("the Finder icon").mayName(item("Finder", owner: finder), front: finder))
+        #expect(!LabelMatch("the Help icon").mayName(item("Help", owner: finder), front: finder))
+        #expect(!LabelMatch("the History symbol").mayName(item("History", owner: finder), front: finder))
+        // Owner unknown: no telling a status item from a title.
+        #expect(!LabelMatch("the Wi-Fi icon").mayName(item("Wi-Fi", owner: nil), front: finder))
+        #expect(!LabelMatch("the Wi-Fi icon").mayName(item("Wi-Fi", owner: "com.apple.controlcenter"), front: nil))
+        // Never anything but a menu-bar item.
+        #expect(!LabelMatch("the Apple menu").mayName(item("Apple", owner: finder, role: "AXButton"), front: finder))
+    }
+
+    @Test func aDescriptionMayPutTheControlInAMenuOrPanelOpenedFromTheBar() {
+        for target in ["the About Safari item in the Safari menu in the menu bar",
+                       "the Wi-Fi button in the Control Center panel in the menu bar",
+                       "the Home network in the Wi-Fi menu in the menu bar", "the Wi-Fi tile in the Control Centre",
+                       "the Quit button in the Dropbox popover", "the Export item in the File submenu"] {
+            #expect(LabelMatch(target).placesInMenuOrPanel, "\(target)")
+        }
+        for target in ["the Wi-Fi icon in the menu bar", "the Wi-Fi menu in the menu bar", "the Control Center icon",
+                       "the menu bar Wi-Fi icon", "the Wi-Fi icon on my Mac's menubar", "the Edit menu"] {
+            #expect(!LabelMatch(target).placesInMenuOrPanel, "\(target)")
         }
     }
 

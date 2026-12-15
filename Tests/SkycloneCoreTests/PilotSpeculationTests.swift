@@ -28,11 +28,18 @@ import Testing
     }
 
     @Test func aMatchingRunAdoptsTheBufferedTurn() async {
-        let brain = StreamingBrain([[.step(keyStep("cmd+a")), .step(Self.send), .end(reply: "Sent.")]])
+        var send = Self.send
+        send.doneWhen = "the message shows as sent"
+        let brain = StreamingBrain([[.step(keyStep("cmd+a")), .step(send), .end(reply: "Sent.")]])
         let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
         await speculate(rig, brain)
         let outcome = await rig.run("Select all of it and then send it.")
         #expect(outcome == .done("Sent."))
+        // The buffered reply isn't shown when the turn is adopted: once, after the send step was seen to work.
+        let events = rig.events.get()
+        #expect(events.filter { if case .reply = $0 { true } else { false } } == [.reply("Sent.")])
+        let shown = events.firstIndex(of: .reply("Sent.")), sent = events.firstIndex(of: .stepFinished(index: 1))
+        #expect(shown != nil && sent != nil && shown! > sent!)
         #expect(brain.requests.get().count == 1)
         #expect(brain.opened == 1)
         #expect(brain.closed == 1)

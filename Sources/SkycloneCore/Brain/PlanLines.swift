@@ -10,23 +10,23 @@ enum PlanLine: Equatable {
     case skip
 
     /// Parses and validates one line. `index` is the step's position in the turn, for messages and the step cap.
-    /// Every failure is `SkycloneError.invalidOutput`.
-    static func parse(_ raw: String, index: Int, maxSteps: Int) throws -> PlanLine {
+    /// `kind` names the harness in messages. Every failure is `SkycloneError.invalidOutput`.
+    static func parse(_ raw: String, index: Int, maxSteps: Int, kind: HarnessKind = .claudeCode) throws -> PlanLine {
         let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard line.hasPrefix("{") else { return .skip }
         guard var object = HarnessJSON.object(line) else {
-            throw SkycloneError.invalidOutput("Claude Code wrote a line that isn't a step.")
+            throw SkycloneError.invalidOutput("\(kind.label) wrote a line that isn't a step.")
         }
         if object["end"] as? Bool == true {
             let reply = (object["reply"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             guard object["more"] == nil || object["more"] is NSNull || object["more"] as? Bool != nil,
                   object["reply"] == nil || object["reply"] is NSNull || object["reply"] is String else {
-                throw SkycloneError.invalidOutput("Claude Code wrote an end line Skyclone can't read.")
+                throw SkycloneError.invalidOutput("\(kind.label) wrote an end line Skyclone can't read.")
             }
             return .end(reply: reply?.isEmpty == false ? reply : nil, more: object["more"] as? Bool ?? false)
         }
         if object["kind"] == nil, object["steps"] is [Any] {
-            return .plan(try PlanDecoding.plan(from: object, kind: .claudeCode, maxSteps: maxSteps))
+            return .plan(try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps))
         }
         guard index < maxSteps else { throw SkycloneError.invalidOutput(PlanDecoding.describe(.tooManySteps(index + 1))) }
         // A common slip: "key" for "keys".

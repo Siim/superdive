@@ -91,7 +91,8 @@ private let request = "select everything and then bold it"
     @Test func runningExactlyMaxStepsStillFinishes() async {
         let brain = StreamingBrain([[.step(keyStep("cmd+a")), .step(keyStep("cmd+b")), .end(reply: "ok")]])
         let rig = PilotRig(brain: brain) { $0.maxSteps = 2 }
-        #expect(await rig.run(request) == .done("ok"))
+        // Done, without the reply: no step checked anything on screen.
+        #expect(await rig.run(request) == .done(nil))
     }
 
     @Test func aTurnDyingDuringScrollRevealReplans() async {
@@ -213,7 +214,7 @@ private let request = "select everything and then bold it"
     // MARK: Turns
 
     @Test func continuationTurnsCarryAFreshScreenAndTheWholeHistory() async {
-        let post = Step(kind: .click, target: "the Post button", risky: true)
+        let post = Step(kind: .click, target: "the Post button", doneWhen: "the post shows in the feed", risky: true)
         let brain = StreamingBrain([
             [.step(keyStep("cmd+a")), .end(more: true)],
             [.step(keyStep("cmd+b")), .end(more: true)],

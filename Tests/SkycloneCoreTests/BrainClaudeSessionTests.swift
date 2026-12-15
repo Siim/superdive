@@ -665,7 +665,7 @@ import Testing
     }
 
     @Test func oneShotBrainsUseTheBurstWrapper() async throws {
-        let codex = CodexBrain(runner: FakeRunner())
+        let codex = CodexBrain(runner: FakeRunner(), executable: URL(fileURLWithPath: "/opt/fake/bin/codex"), transport: .exec)
         #expect(await codex.open() is OneShotSession)
         #expect(await AntigravityBrain(runner: FakeRunner()).open() is OneShotSession)
     }

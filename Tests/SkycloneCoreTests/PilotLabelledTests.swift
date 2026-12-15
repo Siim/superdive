@@ -386,6 +386,161 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Wi-Fi icon in the menu bar.")
     }
 
+    // MARK: Menu-bar items named without placing them in the menu bar
+
+    /// Live, for Setup's first task: the lookup finds the frontmost app's AXMenuBarItem "Apple" at (10,0) 34×33, and
+    /// the hit-test at its centre lands on it.
+    private static let appleMenu = UIElement(id: 1, role: "AXMenuBarItem", label: "Apple",
+                                             frame: CGRect(x: 10, y: 0, width: 34, height: 33), actions: ["AXPress"])
+
+    @Test func theAppleMenuJevCannotBoxIsFoundByItsLabelWithoutScrolling() async {
+        // "Show me the Apple menu": a point step. Jev can't box the tiny logo, and the description doesn't say "menu
+        // bar"; scrolling the window can't reveal it and the point-only task failed.
+        let shown = PilotRig(reflexes: unsureReflexes())
+        shown.ax.find([Self.appleMenu])
+        #expect(await shown.run("Show me the Apple menu") == .done(nil))
+        #expect(shown.hands.actions.get().isEmpty)
+        #expect(shown.events.get().contains(.annotation(Self.appleMenu.frame, label: "the Apple menu")))
+        #expect(shown.events.get().contains(.note("Found Apple by its label")))
+        // One lookup, made on Jev's first miss.
+        #expect(shown.ax.labelledCalls.get() == [.init(target: "the Apple menu", near: nil)])
+        #expect(shown.reflexes.asks.get().filter { $0.target != nil }.count == 1)
+        #expect(shown.brain.requests.get().isEmpty)
+
+        let clicked = PilotRig(reflexes: unsureReflexes())
+        clicked.ax.find([Self.appleMenu])
+        #expect(await clicked.run("click the Apple menu") == .done(nil))
+        #expect(clicked.hands.actions.get() == [.click(at: CGPoint(x: 27, y: 16.5), button: .left, count: 1)])
+    }
+
+    @Test func aMenuBarItemNamedWithoutTheMenuBarIsTakenOnlyAsTheOneFullFit() async {
+        // A menu title naming only part of the description, or two that name all of it, aren't taken: the target is
+        // scrolled for and re-planned as before.
+        let partial = PilotRig(reflexes: unsureReflexes(),
+                               plans: [Plan(steps: [Step(kind: .click, target: "the Clipboard History icon")])])
+        partial.ax.find([menuItem(1, "History", x: 210)])
+        _ = await partial.run("show my clipboard history, then stop")
+        #expect(partial.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+
+        let twins = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .click, target: "the Dropbox icon")])])
+        twins.ax.find([menuItem(1, "Dropbox", x: 600), menuItem(2, "Dropbox", x: 700)])
+        _ = await twins.run("open my Dropbox menu, then stop")
+        #expect(twins.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+        #expect(twins.brain.requests.get().last?.replanReason == "Couldn't find the Dropbox icon.")
+    }
+
+    @Test func aMenuTitleNamedLikeAWindowControlOrPlacedElsewhereIsNeverTaken() async {
+        // Menu titles go by the names of window buttons, and every app has one named after itself. The window's
+        // control may be missing from the lookup (its walk is cut short at 60 ms) or not drawn yet: the menu title,
+        // the one full fit, is not it. Each is scrolled for and re-planned as before, with no lookup.
+        let cases: [(target: String, title: String)] = [
+            ("the Run button in the toolbar", "Run"),
+            ("the Edit button", "Edit"),
+            ("the Edit button in the photo toolbar", "Edit"),
+            ("the Edit button at the top-right of the Contacts window", "Edit"),
+            ("the Format menu button", "Format"),
+            ("the Safari icon in the Dock", "Safari"),
+            ("the Safari icon at the bottom of the screen", "Safari"),
+        ]
+        for (target, title) in cases {
+            let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .click, target: target)])])
+            rig.ax.find([menuItem(1, title, x: 300)])
+            _ = await rig.run("do it, then stop")
+            #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)], "\(target)")
+            #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).", "\(target)")
+            #expect(rig.ax.labelledCalls.get().isEmpty, "\(target)")
+        }
+    }
+
+    @Test func aMenuBarItemPlacedAtTheTopOfTheScreenIsFoundByItsLabel() async {
+        // Targets name a region of the screen: the top of it is where the menu bar is.
+        for target in ["the Apple logo at the top-left of the screen", "the Apple menu in the upper left corner"] {
+            let rig = PilotRig(reflexes: unsureReflexes())
+            rig.ax.find([Self.appleMenu])
+            #expect(await rig.run("click \(target)") == .done(nil), "\(target)")
+            #expect(rig.hands.actions.get() == [clicked(27, 16.5)], "\(target)")
+        }
+    }
+
+    @Test func aCoveredMenuBarItemNamedWithoutTheMenuBarIsNeitherClickedNorScrolledFor() async {
+        // The lookup finds the Apple menu, but a hit-test at its centre lands on another control (a full-screen app):
+        // nothing is clicked, and scrolling a window can't uncover the menu bar, so it re-plans at once.
+        let target = "the Apple menu"
+        let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .click, target: target)])])
+        rig.ax.labelledAnswer.set { _, _ in [Self.appleMenu] }
+        rig.ax.onScreen.set([button(9, "Delete", CGRect(x: 20, y: 8, width: 16, height: 16))])
+        _ = await rig.run("open the apple menu for me, then stop")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.guardian.modes.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).")
+        #expect(rig.ax.labelledCalls.get() == [.init(target: target, near: nil)])
+        // Re-planned on a sharp frame, as every "Couldn't find" is.
+        let replan = rig.brain.requests.get().last
+        #expect(replan?.observation.flatMap { rig.eyes.details.get()[$0.frame.sequence] } == .look)
+    }
+
+    @Test func anIconIsAStatusItemNeverAMenuTitleOfTheAppInFront() async {
+        // Every app has a menu title named after itself, and titles go by the names of toolbar icons ("Help",
+        // "History"). When Jev can't box "the Finder icon" (the Dock is hidden) or the window walk misses the toolbar
+        // button, that title is the one full fit: it is not taken, and the step is scrolled for and re-planned.
+        let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 3)
+        for (target, title) in [("the Finder icon", "Finder"), ("the Help icon", "Help"), ("the History symbol", "History")] {
+            let rig = Self.rig(front: finder, plans: [Plan(steps: [Step(kind: .click, target: target)])])
+            rig.ax.find([menuItem(1, title, x: 44, owner: finder.bundleID)])
+            _ = await rig.run("do it, then stop")
+            #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)], "\(target)")
+            #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).", "\(target)")
+            // Looked up once per look, on the first miss: the title was found, and turned down.
+            #expect(rig.ax.labelledCalls.get() == Array(repeating: .init(target: target, near: nil), count: 3), "\(target)")
+        }
+
+        // A status item belongs to its own app: it is taken, however its look is named.
+        for target in ["the Wi-Fi icon", "the Wi-Fi symbol at the top right of the screen", "the battery indicator"] {
+            let rig = Self.rig(front: finder)
+            let label = target.contains("battery") ? "Battery, 80 percent" : "Wi\u{2011}Fi, connected, 3 bars"
+            let item = menuItem(1, label, x: 880, owner: "com.apple.controlcenter")
+            rig.ax.find([item])
+            #expect(await rig.run("click \(target)") == .done(nil), "\(target)")
+            #expect(rig.hands.actions.get() == [clicked(892, 12)], "\(target)")
+        }
+
+        // A menu may be any menu title, the app's own included; the Apple logo is the Apple menu's.
+        for (target, title) in [("the Finder menu", "Finder"), ("the Apple logo", "Apple")] {
+            let rig = Self.rig(front: finder)
+            rig.ax.find([menuItem(1, title, x: 44, owner: finder.bundleID)])
+            #expect(await rig.run("click \(target)") == .done(nil), "\(target)")
+            #expect(rig.hands.actions.get() == [clicked(56, 12)], "\(target)")
+        }
+
+        // With the owner unknown, an icon is not taken.
+        let unknown = Self.rig(front: finder, plans: [Plan(steps: [Step(kind: .click, target: "the Wi-Fi icon")])])
+        unknown.ax.find([menuItem(1, "Wi-Fi", x: 880)])
+        _ = await unknown.run("do it, then stop")
+        #expect(unknown.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+    }
+
+    @Test func aWindowControlNamedLikeTheMenuBarItemLeavesNoClearWinner() async {
+        // Deliberate: a window lookalike ("Apple" among Safari's favourites) makes two full fits, and the menu-bar
+        // item is taken only as the one clear winner. Picking among menu-bar items alone would let a description of
+        // a window control take a menu title. So it is scrolled for and re-planned, as before.
+        let favourite = button(9, "Apple", CGRect(x: 120, y: 90, width: 50, height: 22))
+        let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .point, target: "the Apple menu")])])
+        rig.ax.find([Self.appleMenu, favourite])
+        _ = await rig.run("where is the apple menu, then stop")
+        #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+        #expect(!rig.events.get().contains { if case .annotation = $0 { true } else { false } })
+        #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Apple menu.")
+    }
+
+    @Test func aMenuBarItemJevBoxesIsNeverLookedUpByLabel() async {
+        // The lookup runs only when Jev gives no usable box: a box on the Apple menu costs no AX walk.
+        let rig = boxing(Self.appleMenu.frame)
+        rig.ax.find([Self.appleMenu])
+        #expect(await rig.run("Show me the Apple menu") == .done(nil))
+        #expect(rig.events.get().contains(.annotation(Self.appleMenu.frame, label: "the Apple menu")))
+        #expect(rig.ax.labelledCalls.get().isEmpty)
+    }
+
     // MARK: Jev's screen verdicts stay in charge
 
     @Test func aMenuBarStepJevSeesAsDoneIsSkipped() async {
@@ -525,6 +680,219 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         let regions = rig.eyes.changedRegions.get()
         #expect(regions.count == 2)
         #expect(regions.allSatisfy { $0?.contains(item.frame) == true })
+    }
+
+    // MARK: Menu-bar targets boxed outside the menu bar
+
+    private static let wifi = "the Wi-Fi icon in the menu bar"
+    /// Live: AXMenuBarItem "Wi‑Fi, connected, 3 bars" at (1529,5.5) 22×22 on a 1728×1117 display, here on 1000×1000.
+    private static let wifiItem = UIElement(id: 1, role: "AXMenuBarItem", label: "Wi\u{2011}Fi, connected, 3 bars",
+                                            frame: CGRect(x: 885, y: 5, width: 22, height: 22), actions: ["AXPress"])
+
+    /// Live: Jev boxed (1486,45) 69×56 while the menu bar ends at y 33, here 860–900 × 40–90 (centre y 65), over a
+    /// window control.
+    private func belowTheBarRig(plans: [Plan] = []) -> PilotRig {
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            guard ask.target != nil else { return .done(obs) }
+            var verdict = Verdict.found(obs, x: 0.5, y: 0.5)
+            verdict.target = JevBox(top: 0.04, bottom: 0.09, left: 0.86, right: 0.9)
+            return verdict
+        }, plans: plans)
+        rig.ax.elements.set([button(5, "Bookmarks", CGRect(x: 855, y: 40, width: 50, height: 50))])
+        return rig
+    }
+
+    @Test func aBoxBelowTheMenuBarGivesWayToTheMenuBarItemFoundByLabel() async {
+        let rig = belowTheBarRig()
+        rig.ax.find([Self.wifiItem])
+        _ = await rig.run("click \(Self.wifi)")
+        #expect(rig.hands.actions.get() == [clicked(896, 16)])
+        #expect(rig.events.get().contains(.note("Found Wi\u{2011}Fi, connected, 3 bars by its label")))
+        #expect(rig.ax.labelledCalls.get() == [.init(target: Self.wifi, near: nil)])
+    }
+
+    @Test func aBoxBelowTheMenuBarWithSeveralMenuBarItemsFittingReplans() async {
+        let rig = belowTheBarRig(plans: [Plan(steps: [Step(kind: .click, target: Self.wifi)])])
+        rig.ax.find([menuItem(1, "Wi-Fi", x: 700), menuItem(2, "Wi-Fi", x: 885)])
+        _ = await rig.run("turn my wifi off from the menu bar, then stop")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "Several things match \(Self.wifi). Describe it more specifically.")
+    }
+
+    @Test func aBoxBelowTheMenuBarIsNotClickedWhenNothingThereFits() async {
+        // Nothing found by label, and the window control under the box isn't the Wi‑Fi icon: no click, and no scroll
+        // for a menu-bar target. A row of a menu opened from the menu bar, whose label fits, is still clicked
+        // (`aHitWhoseLabelFitsBeatsAMenuBarItemFoundByLabel`).
+        let rig = belowTheBarRig(plans: [Plan(steps: [Step(kind: .click, target: Self.wifi)])])
+        _ = await rig.run("turn my wifi off from the menu bar, then stop")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(Self.wifi).")
+    }
+
+    @Test func aWindowControlNamedLikeTheTargetUnderABoxBelowTheBarGivesWayToTheMenuBarItem() async {
+        // Under the box is System Settings' Wi‑Fi switch, named like the target: clicking it would turn Wi‑Fi off.
+        // The target is in the menu bar, so the box isn't credible: the status item found by label is clicked.
+        let wifiSwitch = UIElement(id: 5, role: "AXCheckBox", label: "Wi\u{2011}Fi",
+                                   frame: CGRect(x: 855, y: 40, width: 50, height: 50), actions: ["AXPress"])
+        let rig = belowTheBarRig()
+        rig.ax.elements.set([wifiSwitch])
+        rig.ax.find([Self.wifiItem])
+        _ = await rig.run("click \(Self.wifi)")
+        #expect(rig.hands.actions.get() == [clicked(896, 16)])
+        #expect(rig.events.get().contains(.note("Found Wi\u{2011}Fi, connected, 3 bars by its label")))
+
+        // With nothing found by label it isn't clicked either, nor a window button naming part of the target (Safari's
+        // History button for a clipboard app's icon): the step re-plans.
+        let history = button(5, "History", CGRect(x: 855, y: 40, width: 50, height: 50))
+        for (target, under) in [(Self.wifi, wifiSwitch), ("the Clipboard History icon in the menu bar", history)] {
+            let missing = belowTheBarRig(plans: [Plan(steps: [Step(kind: .click, target: target)])])
+            missing.ax.elements.set([under])
+            _ = await missing.run("do it from the menu bar, then stop")
+            #expect(missing.hands.actions.get().isEmpty, "\(target)")
+            #expect(missing.brain.requests.get().last?.replanReason == "Couldn't find \(target).", "\(target)")
+        }
+    }
+
+    /// Jev boxes `rect` (on the 1000×1000 test display) for every target.
+    private func boxing(_ rect: CGRect, plans: [Plan] = []) -> PilotRig {
+        PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            guard ask.target != nil else { return .done(obs) }
+            var verdict = Verdict.found(obs, x: 0.5, y: 0.5)
+            verdict.target = JevBox(top: rect.minY / 1000, bottom: rect.maxY / 1000, left: rect.minX / 1000,
+                                    right: rect.maxX / 1000)
+            return verdict
+        }, plans: plans)
+    }
+
+    @Test func aPanelControlUnderABoxBelowTheBarNamedLikeTheTargetIsKept() async {
+        // Control Center is open and Jev boxes its Wi‑Fi tile: the Wi‑Fi status item, found by label, is not meant
+        // (clicking it would close the panel and open the Wi‑Fi menu).
+        let target = "the Wi-Fi button in the Control Center panel in the menu bar"
+        let tile = UIElement(id: 2, role: "AXCheckBox", label: "Wi\u{2011}Fi", frame: CGRect(x: 760, y: 80, width: 160, height: 60),
+                             actions: ["AXPress"])
+        let rig = boxing(CGRect(x: 770, y: 85, width: 140, height: 50))
+        rig.ax.find([Self.wifiItem])
+        rig.ax.onScreen.mutate { $0.append(tile) }
+        _ = await rig.run("click \(target)")
+        #expect(rig.hands.actions.get() == [clicked(840, 110)])
+        #expect(!rig.events.get().contains { if case .note(let text) = $0 { text.hasPrefix("Found") } else { false } })
+    }
+
+    @Test func aMenuRowWithStateWordsUnderABoxBelowTheBarIsPressed() async {
+        // The Wi‑Fi menu is open; its row says its state after the name, as status items do. The lookup finds nothing.
+        let target = "the Home network in the Wi-Fi menu in the menu bar"
+        let row = UIElement(id: 2, role: "AXMenuItem", label: "Home, secured, 3 bars",
+                            frame: CGRect(x: 800, y: 50, width: 200, height: 22), actions: ["AXPress"])
+        let rig = boxing(CGRect(x: 820, y: 50, width: 160, height: 20))
+        rig.ax.onScreen.set([row])
+        _ = await rig.run("click \(target)")
+        #expect(rig.hands.actions.get() == [.press(row)])
+    }
+
+    @Test func anUnlabelledStatusItemABoxJustBelowTheBarReachesIsClicked() async {
+        // A third-party extra with no label, missing from a cold lookup; the box (centre y 41) reaches into it.
+        let target = "the Clipboard icon in the menu bar"
+        let item = UIElement(id: 2, role: "AXMenuBarItem", label: nil, frame: CGRect(x: 600, y: 0, width: 24, height: 37),
+                             actions: ["AXPress"])
+        let rig = boxing(CGRect(x: 600, y: 20, width: 24, height: 42))
+        rig.ax.onScreen.set([item])
+        _ = await rig.run("click \(target)")
+        #expect(rig.hands.actions.get() == [clicked(612, 18.5)])
+
+        // So is one whose label names the whole target; not one naming only part of it (Safari's History menu).
+        for (label, taken) in [("Clipboard", true), ("History", false)] {
+            let named = label == "Clipboard" ? target : "the Clipboard History icon in the menu bar"
+            let reached = boxing(CGRect(x: 600, y: 20, width: 24, height: 42),
+                                 plans: [Plan(steps: [Step(kind: .click, target: named)])])
+            var labelled = item
+            labelled.label = label
+            reached.ax.onScreen.set([labelled])
+            _ = await reached.run("open it from the menu bar, then stop")
+            #expect(reached.hands.actions.get() == (taken ? [clicked(612, 18.5)] : []), "\(label)")
+        }
+    }
+
+    @Test func aMenuRowUnderABoxBelowTheBarIsPressedThoughTheTargetNamesNoMenu() async {
+        // The Wi‑Fi menu is open and Jev boxes its row; the description names no menu, only the menu bar. A row of an
+        // open menu is no window control: it is pressed, not passed over for the status item found by label.
+        let target = "the Turn Wi-Fi Off item in the menu bar"
+        let row = UIElement(id: 2, role: "AXMenuItem", label: "Turn Wi\u{2011}Fi Off",
+                            frame: CGRect(x: 800, y: 50, width: 200, height: 22), actions: ["AXPress"])
+        let rig = boxing(CGRect(x: 820, y: 50, width: 160, height: 20))
+        rig.ax.find([Self.wifiItem])
+        rig.ax.onScreen.mutate { $0.append(row) }
+        _ = await rig.run("click \(target)")
+        #expect(rig.hands.actions.get() == [.press(row)])
+    }
+
+    @Test func aMenuRowNotNamingTheTargetUnderABoxBelowTheBarIsNeverPressed() async {
+        // The Wi‑Fi menu is open and Jev boxes below the bar, on a row that doesn't name the Wi‑Fi icon: pressing it
+        // would turn Wi‑Fi off. The status item found by label is clicked; with none found, the step re-plans.
+        for label in ["Turn Wi\u{2011}Fi Off", "Network Settings…"] {
+            let row = UIElement(id: 2, role: "AXMenuItem", label: label, frame: CGRect(x: 800, y: 50, width: 200, height: 22),
+                                actions: ["AXPress"])
+            let found = belowTheBarRig()
+            found.ax.elements.set([row])
+            found.ax.find([Self.wifiItem])
+            _ = await found.run("click \(Self.wifi)")
+            #expect(found.hands.actions.get() == [clicked(896, 16)], "\(label)")
+
+            let missing = belowTheBarRig(plans: [Plan(steps: [Step(kind: .click, target: Self.wifi)])])
+            missing.ax.elements.set([row])
+            _ = await missing.run("turn my wifi off from the menu bar, then stop")
+            #expect(missing.hands.actions.get().isEmpty, "\(label)")
+            #expect(missing.brain.requests.get().last?.replanReason == "Couldn't find \(Self.wifi).", "\(label)")
+        }
+    }
+
+    @Test func aStatusItemFoundByLabelOutOfReachIsNeverTradedForWhatABoxBelowTheBarReaches() async {
+        // The Wi‑Fi item is found by label, but a click at its centre wouldn't land on it (behind the notch). The box,
+        // just below the bar, reaches an unlabelled third-party item beside it: not the one described. Nothing is
+        // clicked and the step re-plans, as it does without a box.
+        let neighbour = UIElement(id: 2, role: "AXMenuBarItem", label: nil, frame: CGRect(x: 860, y: 0, width: 24, height: 37),
+                                  actions: ["AXPress"])
+        let rig = boxing(CGRect(x: 860, y: 20, width: 24, height: 42), plans: [Plan(steps: [Step(kind: .click, target: Self.wifi)])])
+        rig.ax.labelledAnswer.set { _, _ in [Self.wifiItem] }
+        rig.ax.onScreen.set([neighbour])
+        _ = await rig.run("click the wifi icon in the menu bar, then stop")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(Self.wifi).")
+    }
+
+    @Test func aTargetPlacedAlongTheMenuBarIsAMenuBarTarget() async {
+        // "of the menu bar" places it there as "in the menu bar" does: a box below the bar gives way to the status item
+        // found by label, not the window control under it.
+        for target in ["the Wi-Fi icon on the right side of the menu bar", "the Wi-Fi icon at the right end of the menu bar"] {
+            let boxed = belowTheBarRig()
+            boxed.ax.find([Self.wifiItem])
+            _ = await boxed.run("click \(target)")
+            #expect(boxed.hands.actions.get() == [clicked(896, 16)], "\(target)")
+
+            // Without a box: found by label, never scrolled for.
+            let unboxed = PilotRig(reflexes: unsureReflexes())
+            unboxed.ax.find([Self.wifiItem])
+            _ = await unboxed.run("click \(target)")
+            #expect(unboxed.hands.actions.get() == [clicked(896, 16)], "\(target)")
+        }
+        let apple = PilotRig(reflexes: unsureReflexes())
+        apple.ax.find([menuItem(1, "Apple", x: 10)])
+        _ = await apple.run("click the Apple logo at the top left of the menu bar")
+        #expect(apple.hands.actions.get() == [clicked(22, 12)])
+    }
+
+    @Test func aMenuBarItemNamingPartOfTheTargetIsNeverTakenForABoxBelowTheBar() async {
+        // Safari's History menu names only part of the description: with a window control under the box, and with
+        // nothing there, nothing is clicked and the step re-plans.
+        let target = "the Clipboard History icon in the menu bar"
+        for under in [[button(5, "Bookmarks", CGRect(x: 855, y: 40, width: 50, height: 50))], []] {
+            let rig = boxing(CGRect(x: 860, y: 40, width: 40, height: 50),
+                             plans: [Plan(steps: [Step(kind: .click, target: target)])])
+            rig.ax.elements.set(under)
+            rig.ax.find([menuItem(1, "History", x: 870)])
+            _ = await rig.run("show my clipboard history, then stop")
+            #expect(rig.hands.actions.get().isEmpty)
+            #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).")
+        }
     }
 
     // MARK: Any target: the box's control doesn't fit
@@ -718,6 +1086,21 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(rig.ax.labelledCalls.get().isEmpty)
     }
 
+    @Test func aWindowControlJevCannotSeeIsNotTakenFromALabelLookup() async {
+        // "the Export icon" may name a status item, so a miss looks it up: the one full fit is the window's Export
+        // button, and window content stays Jev's to find. So is a toolbar button wholly in the top 40 pt (a window at
+        // the top of a display without a menu bar): only a menu title or status item stands in.
+        for frame in [CGRect(x: 100, y: 100, width: 80, height: 30), CGRect(x: 8, y: 6, width: 14, height: 16)] {
+            let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
+                               plans: [Plan(steps: [Step(kind: .click, target: "the Export icon")])])
+            rig.ax.find([button(1, "Export", frame)])
+            _ = await rig.run("export it, then close it")
+            #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+            #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export icon.")
+            #expect(rig.ax.labelledCalls.get() == Array(repeating: .init(target: "the Export icon", near: nil), count: 3))
+        }
+    }
+
     @Test func aHitWhoseLabelFitsNeverLooksUpLabels() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.15, y: 0.12) : .done(obs) })
         rig.ax.elements.set([button(1, "Compose", CGRect(x: 120, y: 100, width: 80, height: 40))])
@@ -798,6 +1181,23 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         // A box a step off a menu-bar item still is in the menu bar.
         let stepOff = CGRect(x: 335, y: 14, width: 16, height: 16)
         #expect(Grounding.nearest([format], to: stepOff, frame: frame, target: "the Format menu in the menu bar") == format)
+    }
+
+    @Test func aTargetPlacedInTheMenuBarKeepsMenuBarItemsWhereverTheBoxIs() {
+        let frame = Frame(sequence: 1, capturedAt: .now, image: Data(), format: .jpeg,
+                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: testDisplay)
+        let format = menuItem(1, "Format", x: 330)
+        let below = CGRect(x: 312.5, y: 46.875, width: 62.5, height: 62.5)
+        #expect(Grounding.nearest([format], to: below, frame: frame, target: "the Format menu in the menu bar") == format)
+        // Still within the box's slack only.
+        let far = CGRect(x: 312.5, y: 400, width: 62.5, height: 62.5)
+        #expect(Grounding.nearest([format], to: far, frame: frame, target: "the Format menu in the menu bar") == nil)
+        // And only as a full fit: such a box is no evidence for one naming part of the description.
+        #expect(Grounding.nearest([format], to: below, frame: frame, target: "the Format Painter icon in the menu bar") == nil)
+        let inBar = CGRect(x: 312.5, y: 0, width: 62.5, height: 30)
+        #expect(Grounding.nearest([format], to: inBar, frame: frame, target: "the Format Painter icon in the menu bar") == format)
+        // A description that doesn't place it there means the window for that box, as before.
+        #expect(Grounding.nearest([format], to: below, frame: frame, target: "the Format button") == nil)
     }
 
     @Test func aLabelOverlapsATargetWhenItNamesOneOfItsWords() {

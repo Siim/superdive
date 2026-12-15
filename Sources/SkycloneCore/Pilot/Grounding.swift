@@ -67,12 +67,18 @@ public enum Grounding {
     /// count as equal ("Wi‑Fi" and "Wi‑Fi, connected"). The slack's floor is 2.5 % of the display instead of 1.5 %: a
     /// menu-bar item is about 22 pt, less than the one or two 0.01 steps a box for it lands off on a wide display.
     /// Menu titles and status items count only for a box in the menu bar: one just below it (a toolbar, an open
-    /// menu's rows) means something in the window or the menu, never the menu bar.
+    /// menu's rows) means something in the window or the menu, never the menu bar. For a target the description places
+    /// in the menu bar they count wherever the box landed (Jev's box for a tiny status item can land well below the
+    /// bar), but only as a full fit: such a box is no evidence for one naming part of the description ("History" for
+    /// "the Clipboard History icon in the menu bar"). `Pilot.locate` doesn't get here with such a box today: it
+    /// chooses by label first (`choose(byLabel:)`, the same full fits), so this only keeps the two rules alike.
     public static func nearest(_ candidates: [UIElement], to box: CGRect, frame: Frame, target: String) -> UIElement? {
         let display = frame.displayFrame
-        let reachable = inMenuBar(box, display: display)
-            ? candidates : candidates.filter { !isMenuBarItem($0, display: display) }
         let match = LabelMatch(target)
+        let inBar = inMenuBar(box, display: display)
+        let reachable = candidates.filter {
+            inBar || !isMenuBarItem($0, display: display) || (match.mentionsMenuBar && fit($0, match) >= fullFit - tolerance)
+        }
         let scored = reachable.map { (element: $0, fit: fit($0, match)) }
         guard let best = scored.map(\.fit).max() else { return nil }
         let slack = slack(around: box, display: display, floor: 0.025)

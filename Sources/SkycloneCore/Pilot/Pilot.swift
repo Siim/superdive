@@ -75,6 +75,17 @@ public actor Pilot {
     private var taskEffort: String?
     /// Steps run so far, including contingency steps. Capped by `maxSteps`.
     private var executed = 0
+    /// Set when a done condition was checked and the screen didn't show it (`verifyDone`, `waitUntil`): the step
+    /// re-plans with that reason. Cleared before each step.
+    private var doneCheckFailed = false
+    /// Whether this look of `locate` handed its target to the step (which reports the timing once it acted). An actor
+    /// property, not a local, so the async helpers inside `locate` can set it.
+    private var locateHandedOver = false
+    /// The done condition that check was about, so the plan's end can ask once more whether the screen shows it now.
+    private var failedCondition: String?
+    /// The say text of a contingency branch that ran for the step in progress. Held like the plan's own say steps and
+    /// reported only once the retried step was seen to work (`finished`).
+    private var branchSaid: String?
     /// What happened so far, oldest first. Every turn gets all of it (`BrainRequest.history`); a session that keeps
     /// context sends only the lines it hasn't sent yet.
     private var history: [String] = []
@@ -488,6 +499,15 @@ public actor Pilot {
         var index = 0, replans = 0
         var reply: String?
         var turnSaid: String?
+        /// Whether the last step that acted was seen to work on screen (`confirms`). Each turn starts from a screen
+        /// the Brain has seen, so verified unless a done condition is `unmet`. The reply and the say steps' text, all
+        /// written before any step ran, are held until the plan ends and shown only then (`finished`).
+        var verified = true
+        /// The re-plan reason for a done condition the screen didn't show, until a step acts again or sees its own
+        /// doneWhen: till then the task isn't done, whatever a turn that only answers says (`finished`).
+        var unmet: String?
+        /// The done condition behind `unmet`: asked once more on a fresh screen when the plan ends.
+        var unmetCondition: String?
 
         while true {
             try checkTime()
@@ -496,7 +516,11 @@ public actor Pilot {
             switch try await waitOn(turn, { try await turn.item(at: index, until: $0) }) {
             case .end(let turnReply, let more):
                 if let said = turnSaid { reply = said } else if let turnReply { reply = turnReply }
-                guard more else { return .done(reply) }
+                guard more else {
+                    return try await finished(reply, verified: verified, unmet: unmet, condition: unmetCondition)
+                }
+                // A claim nothing saw on screen isn't carried into the next turn, which starts verified.
+                if !verified { reply = nil }
                 // The Brain asked for another look once these steps verified: a continuation turn on the new screen.
                 turnSaid = nil
                 emit(.note("Looking again"))
@@ -504,6 +528,7 @@ public actor Pilot {
                 plans += 1
                 userDirected = false
                 index = 0
+                verified = unmet == nil
                 continue
             case .failed(let reason):
                 // The turn died: nothing it sent that hasn't run yet will run.
@@ -513,17 +538,32 @@ public actor Pilot {
                 try checkLimits()
                 emit(.step(index: index, step))
                 emit(.state(.acting))
+                doneCheckFailed = false
+                failedCondition = nil
                 switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
                 case .done:
                     emit(.stepFinished(index: index))
                     history.append("Done: \(step.summary)")
+                    // Held like the reply: the steps after it may be the ones meant to produce what it says.
                     if step.kind == .say { turnSaid = step.text }
+                    if let said = branchSaid { turnSaid = said }
+                    branchSaid = nil
+                    let confirmed = Self.confirms(step)
+                    verified = confirmed ?? verified
+                    // A step that acted, or saw its own doneWhen: the condition the screen didn't show is behind it.
+                    if confirmed == true || ![.say, .point, .wait].contains(step.kind) {
+                        unmet = nil
+                        unmetCondition = nil
+                    }
                     index += 1
                     executed += 1
                     continue
                 case .skipped:
                     emit(.stepFinished(index: index))
                     history.append("Already true, skipped: \(step.summary)")
+                    verified = true
+                    unmet = nil
+                    unmetCondition = nil
                     index += 1
                     continue
                 case .declined:
@@ -531,6 +571,10 @@ public actor Pilot {
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     history.append("Problem at \"\(step.summary)\": \(reason)")
                     replan = (reason, look)
+                    if doneCheckFailed {
+                        unmet = reason
+                        unmetCondition = failedCondition
+                    }
                 }
             }
 
@@ -554,6 +598,55 @@ public actor Pilot {
             userDirected = false
             index = 0
             turnSaid = nil
+            verified = unmet == nil
+        }
+    }
+
+    /// The outcome of a plan that ran to its end. The Brain writes its reply before any step runs, so it is reported
+    /// (and shown) only once the last step was seen to work on screen: otherwise it may claim what never happened
+    /// (live: "12 × 7 = 84" while Calculator, in RPN mode, showed 127). The last say step's text stands in for the
+    /// reply, under the same rule: a say placed before the steps meant to produce what it says is never shown early.
+    /// After a done condition the screen didn't show (`unmet`), a turn that only answered leaves the task unfinished,
+    /// unless the screen shows that `condition` now (a result that came late, or that Jev missed the first time): its
+    /// reply, written after that re-plan, may still claim the result.
+    private func finished(_ reply: String?, verified: Bool, unmet: String?, condition: String?) async throws -> Outcome {
+        var verified = verified
+        if let unmet {
+            guard let condition, try await holdsNow(condition) else {
+                if reply != nil { emit(.note("The reply isn't reported: the screen never showed the result")) }
+                return .failed("Couldn't finish: \(unmet)")
+            }
+            emit(.note("The screen shows it now: \(condition)"))
+            verified = true
+        }
+        guard let reply else { return .done(nil) }
+        guard verified else {
+            emit(.note("The reply isn't reported: the last step wasn't checked on screen"))
+            return .done(nil)
+        }
+        emit(.reply(reply))
+        return .done(reply)
+    }
+
+    /// One look on a fresh screen at whether `condition` holds: no waiting, no re-fire.
+    private func holdsNow(_ condition: String) async throws -> Bool {
+        try await waitIfPaused()
+        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
+        usage = usage + verdict.usage
+        return (verdict.done ?? 0) >= settings.doneThreshold
+    }
+
+    /// Whether a finished step was seen to work on screen: its doneWhen held (every step that acts checks it). Nil
+    /// for a say step, and for a point or open_app step without doneWhen, which change nothing there or check only
+    /// which app is in front: whatever ran before them is still the last check. A point step with one (teach mode)
+    /// waited for it.
+    static func confirms(_ step: Step) -> Bool? {
+        switch step.kind {
+        case .say: nil
+        case .point, .openApp: step.doneWhen != nil ? true : nil
+        default: step.doneWhen != nil
         }
     }
 
@@ -570,12 +663,17 @@ public actor Pilot {
     /// Runs one step, then tries what can unblock it without the Brain: a matching Brain-written contingency (then the
     /// step once more), and for a missing target, scrolling down up to twice.
     private func runStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        branchSaid = nil
         var result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         guard case .blocked = result else { return result }
 
         if !step.unless.isEmpty, let branch = try await matchingContingency(step.unless) {
             emit(.note("Unless \(branch.when)"))
             history.append("Blocked at \"\(step.summary)\"; \(branch.when)")
+            /// The branch's say text. With steps that act, it is held for the plan's end like the plan's own
+            /// (`branchSaid`, `finished`): what it says may come from the step retried after the branch, so it counts
+            /// only if that step is seen to work, and a re-plan drops it.
+            var said: String?
             for branchStep in branch.steps {
                 try checkLimits()
                 // Screen content chose this branch, so its risky steps always need an explicit OK.
@@ -583,6 +681,7 @@ public actor Pilot {
                 case .done:
                     history.append("Done: \(branchStep.summary)")
                     executed += 1
+                    if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
                     history.append("Already true, skipped: \(branchStep.summary)")
                 case .declined:
@@ -590,6 +689,12 @@ public actor Pilot {
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     return .replan(reason, look: look)
                 }
+            }
+            if branch.steps.allSatisfy({ $0.kind == .say }) {
+                // Only words about the blocker Jev just saw (its `when`): nothing they claim waits on a step.
+                if let said { emit(.reply(said)) }
+            } else {
+                branchSaid = said
             }
             // Retry the step once.
             result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
@@ -656,7 +761,7 @@ public actor Pilot {
     private func perform(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         switch step.kind {
         case .say:
-            emit(.reply(step.text ?? ""))
+            // Shown once its plan or contingency ends, and only when the last step that acted was seen to work.
             return .done
         case .wait:
             return try await waitUntil(step.doneWhen, timeout: settings.waitTimeout,
@@ -669,8 +774,8 @@ public actor Pilot {
                                                    app: front, focusMatters: false) {
                 return problem
             }
-            try await settleAfterAction()
-            return .done
+            // Its doneWhen is checked like any acting step's (without one, this only settles).
+            return try await verifyDone(step, refire: nil)
         case .openApp:
             if let problem = try await readyUnaimed(focusMatters: false) { return problem }
             let mark = checkMark
@@ -828,12 +933,20 @@ public actor Pilot {
                ground: located?.groundTime ?? .zero, act: lastActDuration)
         if risky { firedRisky = true }
         try await settleAfterAction()
-        // Typing is checked against the field's real value, never by reading pixels, and never re-typed.
-        if !breaksLine, let value = await ports.accessibility.focusedValue() {
-            if Self.squash(value).contains(Self.squash(text)) { return .done }
-            if step.doneWhen == nil { return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).") }
+        // Typing is never re-typed. A doneWhen is checked by Jev, as for a click: the field holding the text says
+        // nothing of what it did (Calculator in RPN mode shows 127 for "12*7="). Without one, the field's real value
+        // is checked, never pixels.
+        guard let doneWhen = step.doneWhen else {
+            if !breaksLine, let value = await ports.accessibility.focusedValue(),
+               !Self.squash(value).contains(Self.squash(text)) {
+                return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).")
+            }
+            return .done
         }
-        if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+        if case .replan = try await verifyDone(step, refire: nil) {
+            // The condition first: the reason is cut at 500 characters, and the typed text is in the history line.
+            return .replan("Typed into \(step.target ?? "the field"), but \"\(doneWhen)\" didn't show (outcome unknown).")
+        }
         return .done
     }
 
@@ -879,7 +992,11 @@ public actor Pilot {
     private func locate(_ step: Step, target: String, askDone: Bool, askRisk: Bool) async throws -> Locating {
         var misses = 0
         var loadingSince: ContinuousClock.Instant?
-        let menuBar = LabelMatch(target).mentionsMenuBar
+        let place = LabelMatch(target)
+        let menuBar = place.mentionsMenuBar
+        /// For a target not placed in the menu bar: whether the lookup by label made on a miss has run (once per
+        /// locate), and whether it found the menu-bar item meant where a click wouldn't land on it.
+        var lookedUp = false, coveredInMenuBar = false
         let accessibility = ports.accessibility
         while true {
             try await waitIfPaused()
@@ -903,20 +1020,43 @@ public actor Pilot {
             judged(verdict, mark: mark)
             /// A target handed over is reported by the step once it has done something with it; every other verdict
             /// (skipped, loading, blocked, missed, ambiguous) is reported here, as it is decided.
-            var handedOver = false
+            locateHandedOver = false
             defer {
-                if !handedOver {
+                if !locateHandedOver {
                     report(Self.timingKind(step), observe: start.duration(to: observed),
                            reflex: observed.duration(to: answered), ground: answered.duration(to: .now))
                 }
             }
             if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
             func located(_ box: CGRect, point: CGPoint, element: UIElement?, pointOwner: String? = nil) -> Locating {
-                handedOver = true
+                locateHandedOver = true
                 return .found(Located(observation: observation, verdict: verdict, box: box, point: point, element: element,
                                       pointOwner: element == nil ? pointOwner : nil, pauseMark: mark,
                                       observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered),
                                       groundTime: answered.duration(to: .now)))
+            }
+            /// `item`, found by label, when a click at its centre lands on it.
+            func foundByLabel(_ item: UIElement) async -> Locating? {
+                guard let control = await landing(on: item, target: target) else { return nil }
+                emit(.note("Found \(item.label ?? target) by its label"))
+                return located(control.frame, point: item.frame.center, element: control)
+            }
+            /// Without a credible box: the control found by label that alone names everything the description names
+            /// (`choice`), picked when a click at its centre lands on it. Several such re-plan.
+            func chooseByLabel(_ candidates: [UIElement]) async -> (choice: Grounding.LabelChoice, pick: Locating?) {
+                let choice = Grounding.choose(byLabel: Grounding.actionable(candidates, display: display), target: target)
+                switch choice {
+                case .one(let item): return (choice, await foundByLabel(item))
+                case .several: return (choice, .result(.replan("Several things match \(target). Describe it more specifically.")))
+                case .none: return (choice, nil)
+                }
+            }
+            /// Counts a miss, and gives up after `maxRetries`. Scrolling a window can't uncover a menu-bar item.
+            func missed() -> Locating? {
+                misses += 1
+                guard misses >= settings.maxRetries else { return nil }
+                return .result(coveredInMenuBar ? .replan("Couldn't find \(target).", look: true)
+                                                : .blocked("Couldn't find \(target).", missing: true))
             }
 
             let visible = verdict.targetVisible ?? 0
@@ -943,24 +1083,29 @@ public actor Pilot {
                   (verdict.targetConfidence ?? 1) >= settings.boxConfidence else {
                 // No usable box: a menu-bar item found by label is used when it alone names everything the
                 // description names and a click at its centre lands on it.
-                if menuBar {
-                    switch Grounding.choose(byLabel: Grounding.actionable(await labelled, display: display), target: target) {
-                    case .one(let item):
-                        guard let control = await landing(on: item, target: target) else { break }
-                        emit(.note("Found \(item.label ?? target) by its label"))
-                        return located(control.frame, point: item.frame.center, element: control)
-                    case .several:
-                        return .result(.replan("Several things match \(target). Describe it more specifically."))
-                    case .none:
-                        break
+                if menuBar, let pick = await chooseByLabel(await labelled).pick { return pick }
+                // A menu-bar item named without placing it there ("the Apple menu"): looked up once, only now, and
+                // taken only when it is a menu title or status item (always visible) of the kind the description
+                // names (`LabelMatch.mayName`) and alone names everything it names. Not for a description of a window
+                // control or of somewhere else ("the Edit button", "the Safari icon in the Dock"): window content stays
+                // Jev's to find. A window control with the same label makes it `.several`: scrolled for, as before.
+                if place.mayNameMenuBarItem, !lookedUp {
+                    lookedUp = true
+                    let candidates = Grounding.actionable(await accessibility.labelled(target, near: nil), display: display)
+                    if case .one(let item) = Grounding.choose(byLabel: candidates, target: target),
+                       place.mayName(item, front: observation.app?.bundleID) {
+                        if let pick = await foundByLabel(item) { return pick }
+                        coveredInMenuBar = true
                     }
                 }
-                misses += 1
-                if misses >= settings.maxRetries { return .result(.blocked("Couldn't find \(target).", missing: true)) }
+                if let gaveUp = missed() { return gaveUp }
                 continue
             }
 
             let boxRect = Grounding.rect(of: box, in: observation.frame)
+            /// A box outside the menu bar for a target placed in it (live: Wi‑Fi boxed under the bar, past the item's
+            /// slack, over a window control).
+            let offBar = menuBar && !Grounding.inMenuBar(boxRect, display: display)
             var point = boxRect.center
             var element: UIElement?
             /// Found by label (`Accessibility.labelled`) instead of under the box: picked among every control that
@@ -981,14 +1126,35 @@ public actor Pilot {
                 // The centre fell between controls: hit-test inside the box, preferring a label that fits.
                 element = probed
                 point = probed.frame.center
-            } else if menuBar, !ambiguous,
-                      let found = await nearestByLabel(await labelled, box: boxRect, in: observation.frame, target: target) {
+            }
+            // Such a box is credible only through what lies under it. A row or tile of a menu or panel opened from the
+            // menu bar ("Home, secured, 3 bars"; a menu row, or a target the description puts in a menu or panel) is
+            // used when its label names the target. Anything else, even a window control named like the target
+            // (System Settings' Wi‑Fi switch), gives way to the target chosen by label as without a box. With nothing
+            // found by label, only a status item the box reaches (unlabelled, or a full fit missing from a cold lookup)
+            // is used; one found where a click wouldn't land on it (behind the notch) is never traded for whatever the
+            // box reaches instead. A miss re-plans.
+            if offBar, !(element.map {
+                place.score(label: $0.label) > 0 && ($0.role == "AXMenuItem" || place.placesInMenuOrPanel)
+            } ?? false) {
+                let found = await chooseByLabel(await labelled)
+                if let pick = found.pick { return pick }
+                if found.choice != .none || !(element.map {
+                    $0.role == "AXMenuBarItem"
+                        && (($0.label ?? "").isEmpty || place.score(label: $0.label) >= Grounding.fullFit - Grounding.tolerance)
+                } ?? false) {
+                    if let gaveUp = missed() { return gaveUp }
+                    continue
+                }
+            }
+            if element == nil, menuBar, !ambiguous,
+               let found = await nearestByLabel(await labelled, box: boxRect, in: observation.frame, target: target) {
                 // Nothing under the box: the menu-bar item already found by label beats a second, sharper Jev look.
                 emit(.note("Found \(found.item.label ?? target) by its label"))
                 element = found.control
                 point = found.item.frame.center
                 byLabel = true
-            } else if Grounding.needsRefine(box, below: settings.refineBelow),
+            } else if element == nil, Grounding.needsRefine(box, below: settings.refineBelow),
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
                 let refinedHit = await ports.accessibility.actionableElement(at: refined)
@@ -1172,6 +1338,8 @@ public actor Pilot {
                 deadline = ContinuousClock.now + settings.verifyTimeout
                 continue
             }
+            doneCheckFailed = true
+            failedCondition = doneWhen
             return .replan("Did \"\(step.summary)\", but \"\(doneWhen)\" didn't happen (outcome unknown).")
         }
     }
@@ -1201,6 +1369,8 @@ public actor Pilot {
             }
             try await ports.eyes.settle(after: observation.frame.capturedAt, timeout: .milliseconds(400))
         }
+        doneCheckFailed = true
+        failedCondition = condition
         return .replan(failure)
     }
 
