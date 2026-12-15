@@ -1074,6 +1074,27 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
     }
 
+    @Test func slowTypingStopsWhenTheFocusMovesIntoAnEditorsTerminalWithNoOwner() async {
+        // Focus moves into VS Code's terminal whose element omits ownerBundleID: the frontmost app identifies the
+        // editor, so the rest isn't typed there.
+        let code = AppInfo(name: "Code", bundleID: "com.microsoft.VSCode", pid: 5)
+        let editor = UIElement(id: 1, role: "AXTextArea", label: "Editor content",
+                               frame: CGRect(x: 0, y: 0, width: 900, height: 600), ownerBundleID: "com.microsoft.VSCode")
+        let terminal = UIElement(id: 2, role: "AXTextArea", label: "Terminal 1, zsh",
+                                 frame: CGRect(x: 0, y: 600, width: 900, height: 200), ownerBundleID: nil)
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abcd")]), Plan(steps: [])]) {
+            $0.slowTypingApps = [code.bundleID!]
+        }
+        rig.ax.front.set(code)
+        rig.ax.focused.set(editor)
+        rig.hands.onPerform.set { [focused = rig.ax.focused] action in
+            if action == .type("b", into: nil) { focused.set(terminal) }
+        }
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get() == [.type("a", into: nil), .type("b", into: nil)])
+        #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
+    }
+
     @Test func theSlowListMatchesAnAppAndItsHelpers() {
         #expect(TypingPace.isSlow("com.example.slow", list: ["com.example.slow"]))
         #expect(TypingPace.isSlow("com.example.slow.helper", list: ["com.example.slow"]))

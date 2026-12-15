@@ -1286,7 +1286,7 @@ public actor Pilot {
                 let owner = if let owner = focus?.ownerBundleID { owner } else {
                     await ports.accessibility.frontmostApp()?.bundleID
                 }
-                let otherTerminal = SafetyRules.isEditorTerminal(focus)
+                let otherTerminal = SafetyRules.isEditorTerminal(focus, owner: owner)
                     && (focus?.label != cleared.terminal?.label || owner != cleared.terminal?.ownerBundleID)
                 let otherApp = owner.map { isSensitive(nil, owners: [$0]) && !cleared.apps.contains($0) } ?? false
                 if focus?.isSecure == true || SafetyRules.isSystemPrompt([owner]) || otherTerminal || otherApp {
