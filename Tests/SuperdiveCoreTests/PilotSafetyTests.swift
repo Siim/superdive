@@ -1069,6 +1069,59 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(form.hands.actions.get().count == 4)
     }
 
+    @Test func slowTypingClearedForOneSensitiveAppStopsWhenTheFocusMovesToAnother() async {
+        // Terminal on the slow list, typing there with its explicit OK. After two characters the focus moves on its own
+        // into 1Password's search field, or into VS Code's terminal: the OK was for Terminal, so the rest isn't typed.
+        let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 6)
+        let shell = UIElement(id: 1, role: "AXTextArea", label: "shell",
+                              frame: CGRect(x: 0, y: 0, width: 900, height: 600), ownerBundleID: "com.apple.Terminal")
+        let vault = UIElement(id: 2, role: "AXTextField", label: "Search",
+                              frame: CGRect(x: 0, y: 0, width: 300, height: 22), ownerBundleID: "com.1password.1password")
+        let editorTerminal = UIElement(id: 3, role: "AXTextArea", label: "Terminal 1, zsh",
+                                       frame: CGRect(x: 0, y: 600, width: 900, height: 200),
+                                       ownerBundleID: "com.microsoft.VSCode")
+        let otherShell = UIElement(id: 4, role: "AXTextArea", label: "shell",
+                                   frame: CGRect(x: 40, y: 40, width: 900, height: 600), ownerBundleID: "com.apple.Terminal")
+        for moved in [vault, editorTerminal, otherShell] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abcd")]), Plan(steps: [])]) {
+                $0.slowTypingApps = [terminal.bundleID!]
+            }
+            rig.ax.front.set(terminal)
+            rig.ax.focused.set(shell)
+            rig.ax.value.set("abcd")
+            rig.hands.onPerform.set { [focused = rig.ax.focused] action in
+                if action == .type("b", into: nil) { focused.set(moved) }
+            }
+            _ = await rig.run(request)
+            #expect(rig.guardian.modes.get() == [.explicit], "\(moved.label ?? "")")
+            if moved == otherShell {
+                // Still in Terminal, which the OK was for: the rest goes in.
+                #expect(rig.hands.actions.get().count == 4)
+                continue
+            }
+            #expect(rig.hands.actions.get() == [.type("a", into: nil), .type("b", into: nil)], "\(moved.label ?? "")")
+            #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
+        }
+    }
+
+    @Test func slowTypingStopsWhenTheFocusCantBeReadAndAPromptIsInFront() async {
+        // The live port hides a focused password field (nil): a macOS prompt that came up part-way is found by the app
+        // in front, and the rest isn't typed into it.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abcd")]), Plan(steps: [])]) {
+            $0.slowTypingApps = [testApp.bundleID!]
+        }
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Name",
+                                     frame: CGRect(x: 0, y: 0, width: 200, height: 22), ownerBundleID: testApp.bundleID))
+        rig.hands.onPerform.set { [focused = rig.ax.focused, front = rig.ax.front] action in
+            guard action == .type("b", into: nil) else { return }
+            focused.set(nil)
+            front.set(AppInfo(name: "SecurityAgent", bundleID: "com.apple.SecurityAgent", pid: 7))
+        }
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get() == [.type("a", into: nil), .type("b", into: nil)])
+        #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
+    }
+
     @Test func theSlowListMatchesAnAppAndItsHelpers() {
         #expect(TypingPace.isSlow("com.example.slow", list: ["com.example.slow"]))
         #expect(TypingPace.isSlow("com.example.slow.helper", list: ["com.example.slow"]))
