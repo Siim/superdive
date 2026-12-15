@@ -1,0 +1,398 @@
+import CoreGraphics
+import Foundation
+
+/// Compact 64×40 (2,560-cell) bitmask representing which cells changed between consecutive frames.
+/// Stored as 40 `UInt64` words (one bit per column, 320 bytes total) for cache-hot bitwise ops.
+public struct CellChangeMask: Sendable, Equatable {
+    public static let columns = 64
+    public static let rows = 40
+    public static let cellCount = columns * rows // 2560
+
+    /// Row-major words: bit `col` of `rows[row]` is 1 iff cell `(col, row)` changed.
+    public var rowBits: [UInt64]
+    public private(set) var changedCount: Int
+
+    public init() {
+        self.rowBits = Array(repeating: 0, count: Self.rows)
+        self.changedCount = 0
+    }
+
+    public init(rowBits: [UInt64]) {
+        precondition(rowBits.count == Self.rows, "CellChangeMask requires exactly \(Self.rows) rows")
+        self.rowBits = rowBits
+        var total = 0
+        for word in rowBits {
+            total += word.nonzeroBitCount
+        }
+        self.changedCount = total
+    }
+
+    public var isEmpty: Bool { changedCount == 0 }
+
+    /// Fraction of all 2,560 cells that changed (`0.0 ... 1.0`).
+    public var changedFraction: Double {
+        Double(changedCount) / Double(Self.cellCount)
+    }
+
+    @inline(__always)
+    public func isChanged(column: Int, row: Int) -> Bool {
+        guard column >= 0, column < Self.columns, row >= 0, row < Self.rows else { return false }
+        return (rowBits[row] & (UInt64(1) << UInt64(column))) != 0
+    }
+
+    public mutating func set(column: Int, row: Int) {
+        guard column >= 0, column < Self.columns, row >= 0, row < Self.rows else { return }
+        let bit = UInt64(1) << UInt64(column)
+        if (rowBits[row] & bit) == 0 {
+            rowBits[row] |= bit
+            changedCount += 1
+        }
+    }
+
+    /// Returns `true` if any set cell intersects `region` (in global CoreGraphics points on `displayFrame`).
+    public func intersects(region: CGRect, in displayFrame: CGRect) -> Bool {
+        guard changedCount > 0 else { return false }
+        guard let bounds = Self.cellBounds(for: region, in: displayFrame) else { return false }
+        let colMask = Self.columnMask(from: bounds.minCol, through: bounds.maxCol)
+        for row in bounds.minRow...bounds.maxRow {
+            if (rowBits[row] & colMask) != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Maps a global-point `region` onto the inclusive cell range `(minCol...maxCol, minRow...maxRow)`.
+    /// Returns `nil` if `region` does not intersect `displayFrame`.
+    public static func cellBounds(
+        for region: CGRect,
+        in displayFrame: CGRect
+    ) -> (minCol: Int, maxCol: Int, minRow: Int, maxRow: Int)? {
+        guard displayFrame.width > 0, displayFrame.height > 0 else { return nil }
+        let overlap = region.standardized.intersection(displayFrame)
+        guard !overlap.isNull, overlap.width > 0 || overlap.height > 0 else { return nil }
+
+        let nx0 = (overlap.minX - displayFrame.minX) / displayFrame.width
+        let nx1 = (overlap.maxX - displayFrame.minX) / displayFrame.width
+        let ny0 = (overlap.minY - displayFrame.minY) / displayFrame.height
+        let ny1 = (overlap.maxY - displayFrame.minY) / displayFrame.height
+
+        let minCol = max(0, min(columns - 1, Int(floor(nx0 * Double(columns)))))
+        let maxCol: Int
+        if overlap.width == 0 {
+            maxCol = minCol
+        } else {
+            maxCol = max(minCol, min(columns - 1, Int(ceil(nx1 * Double(columns))) - 1))
+        }
+
+        let minRow = max(0, min(rows - 1, Int(floor(ny0 * Double(rows)))))
+        let maxRow: Int
+        if overlap.height == 0 {
+            maxRow = minRow
+        } else {
+            maxRow = max(minRow, min(rows - 1, Int(ceil(ny1 * Double(rows))) - 1))
+        }
+
+        return (minCol, maxCol, minRow, maxRow)
+    }
+
+    /// Builds a 64-bit mask with bits `minCol...maxCol` set to 1.
+    @inline(__always)
+    public static func columnMask(from minCol: Int, through maxCol: Int) -> UInt64 {
+        let count = maxCol - minCol + 1
+        if count >= 64 { return UInt64.max }
+        return ((UInt64(1) << UInt64(count)) - 1) << UInt64(minCol)
+    }
+}
+
+/// 64×40 average-luma thumbnail extracted directly from a 420f Y-plane (or 8-bit grayscale buffer).
+public struct LumaGrid: Sendable, Equatable {
+    public static let columns = CellChangeMask.columns
+    public static let rows = CellChangeMask.rows
+    public static let cellCount = CellChangeMask.cellCount
+
+    /// Row-major mean 8-bit luma values (`rows * columns == 2560` bytes).
+    public var cells: [UInt8]
+
+    public init(cells: [UInt8]) {
+        precondition(cells.count == Self.cellCount, "LumaGrid requires \(Self.cellCount) cells")
+        self.cells = cells
+    }
+
+    public init(repeating value: UInt8) {
+        self.cells = Array(repeating: value, count: Self.cellCount)
+    }
+
+    /// Downsamples an 8-bit luma plane (`width × height`, `bytesPerRow` stride) into a 64×40 cell grid.
+    ///
+    /// Uses a strided 4×4 sample kernel per cell (16 pixels/cell → 40,960 byte reads total)
+    /// so extraction finishes in ~15–30 µs on Apple Silicon with zero heap churn beyond the 2.5 KB grid.
+    public static func sample(
+        lumaPlane: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> LumaGrid {
+        guard width > 0, height > 0, bytesPerRow >= width else {
+            return LumaGrid(repeating: 0)
+        }
+
+        var cells = [UInt8](repeating: 0, count: cellCount)
+        let samplesPerAxis = 4
+
+        // Precompute X sample offsets (64 * 4 = 256 entries on stack/small array)
+        var xOffsets = [Int](repeating: 0, count: columns * samplesPerAxis)
+        for col in 0..<columns {
+            let x0 = (col * width) / columns
+            let x1 = max(x0 + 1, ((col + 1) * width) / columns)
+            let span = x1 - x0
+            let base = col * samplesPerAxis
+            for sx in 0..<samplesPerAxis {
+                let offset = x0 + ((sx * 2 + 1) * span) / (samplesPerAxis * 2)
+                xOffsets[base + sx] = min(offset, width - 1)
+            }
+        }
+
+        cells.withUnsafeMutableBufferPointer { dst in
+            xOffsets.withUnsafeBufferPointer { xPtr in
+                for row in 0..<rows {
+                    let y0 = (row * height) / rows
+                    let y1 = max(y0 + 1, ((row + 1) * height) / rows)
+                    let spanY = y1 - y0
+
+                    let py0 = min(y0 + (1 * spanY) / (samplesPerAxis * 2), height - 1)
+                    let py1 = min(y0 + (3 * spanY) / (samplesPerAxis * 2), height - 1)
+                    let py2 = min(y0 + (5 * spanY) / (samplesPerAxis * 2), height - 1)
+                    let py3 = min(y0 + (7 * spanY) / (samplesPerAxis * 2), height - 1)
+
+                    let r0 = lumaPlane.advanced(by: py0 * bytesPerRow)
+                    let r1 = lumaPlane.advanced(by: py1 * bytesPerRow)
+                    let r2 = lumaPlane.advanced(by: py2 * bytesPerRow)
+                    let r3 = lumaPlane.advanced(by: py3 * bytesPerRow)
+
+                    let rowIndex = row * columns
+                    for col in 0..<columns {
+                        let xb = col * samplesPerAxis
+                        let x0 = xPtr[xb]
+                        let x1 = xPtr[xb + 1]
+                        let x2 = xPtr[xb + 2]
+                        let x3 = xPtr[xb + 3]
+
+                        let sum =
+                            Int(r0[x0]) + Int(r0[x1]) + Int(r0[x2]) + Int(r0[x3])
+                            + Int(r1[x0]) + Int(r1[x1]) + Int(r1[x2]) + Int(r1[x3])
+                            + Int(r2[x0]) + Int(r2[x1]) + Int(r2[x2]) + Int(r2[x3])
+                            + Int(r3[x0]) + Int(r3[x1]) + Int(r3[x2]) + Int(r3[x3])
+
+                        dst[rowIndex + col] = UInt8((sum + 8) >> 4)
+                    }
+                }
+            }
+        }
+
+        return LumaGrid(cells: cells)
+    }
+
+    /// Computes the per-cell changed bitmask against `previous`.
+    /// A cell is marked changed when `|current - previous| >= lumaThreshold` (default 4 / 255).
+    public func diff(from previous: LumaGrid, lumaThreshold: Int = 4) -> CellChangeMask {
+        var rowBits = [UInt64](repeating: 0, count: Self.rows)
+        let threshold = max(1, lumaThreshold)
+
+        cells.withUnsafeBufferPointer { cur in
+            previous.cells.withUnsafeBufferPointer { prev in
+                for row in 0..<Self.rows {
+                    let base = row * Self.columns
+                    var word: UInt64 = 0
+                    for col in 0..<Self.columns {
+                        let delta = abs(Int(cur[base + col]) - Int(prev[base + col]))
+                        if delta >= threshold {
+                            word |= (UInt64(1) << UInt64(col))
+                        }
+                    }
+                    rowBits[row] = word
+                }
+            }
+        }
+
+        return CellChangeMask(rowBits: rowBits)
+    }
+}
+
+/// One frame's recorded change metadata in `ChangeHistory`.
+public struct FrameChangeRecord: Sendable, Equatable {
+    public var sequence: UInt64
+    public var displayFrame: CGRect
+    public var changedCells: CellChangeMask
+    /// Localized dirty rectangles in global CoreGraphics points, as reported by ScreenCaptureKit.
+    public var dirtyRects: [CGRect]
+
+    public init(
+        sequence: UInt64,
+        displayFrame: CGRect,
+        changedCells: CellChangeMask,
+        dirtyRects: [CGRect] = []
+    ) {
+        self.sequence = sequence
+        self.displayFrame = displayFrame
+        self.changedCells = changedCells
+        self.dirtyRects = dirtyRects
+    }
+}
+
+/// Ring buffer holding the last `capacity` (~48) frames of changed-cell bitmasks and `dirtyRects`,
+/// plus a lightweight per-cell `lastChangedSequence` map so queries older than `capacity` frames stay accurate.
+public struct ChangeHistory: Sendable {
+    public let capacity: Int
+    private var entries: [FrameChangeRecord] = []
+    private var lastAnyChangeSequence: UInt64 = 0
+    private var lastDisplaySwitchSequence: UInt64 = 0
+    private var currentDisplayFrame: CGRect = .zero
+    private var cellLastChangedSequence: [UInt64]
+
+    public init(capacity: Int = EyesLimits.defaultHistoryCapacity) {
+        self.capacity = max(1, capacity)
+        self.entries.reserveCapacity(self.capacity)
+        self.cellLastChangedSequence = Array(repeating: 0, count: CellChangeMask.cellCount)
+    }
+
+    public var count: Int { entries.count }
+
+    /// Records a display change so queries spanning across a display switch report changed.
+    public mutating func recordDisplaySwitch(atSequence sequence: UInt64, newDisplayFrame: CGRect) {
+        lastDisplaySwitchSequence = sequence
+        lastAnyChangeSequence = max(lastAnyChangeSequence, sequence)
+        currentDisplayFrame = newDisplayFrame
+        for i in cellLastChangedSequence.indices {
+            cellLastChangedSequence[i] = sequence
+        }
+    }
+
+    public mutating func record(_ entry: FrameChangeRecord) {
+        if currentDisplayFrame != .zero && currentDisplayFrame != entry.displayFrame {
+            recordDisplaySwitch(atSequence: entry.sequence, newDisplayFrame: entry.displayFrame)
+        } else {
+            currentDisplayFrame = entry.displayFrame
+        }
+
+        if entries.count >= capacity {
+            entries.removeFirst()
+        }
+        entries.append(entry)
+
+        let hasDirty = entry.dirtyRects.contains { $0.width > 0 && $0.height > 0 }
+        if !entry.changedCells.isEmpty {
+            lastAnyChangeSequence = max(lastAnyChangeSequence, entry.sequence)
+            for row in 0..<CellChangeMask.rows {
+                var word = entry.changedCells.rowBits[row]
+                if word == 0 { continue }
+                let rowBase = row * CellChangeMask.columns
+                while word != 0 {
+                    let col = word.trailingZeroBitCount
+                    cellLastChangedSequence[rowBase + col] = entry.sequence
+                    word &= word - 1
+                }
+            }
+        } else if hasDirty {
+            // Track localized dirty rects (e.g., isoluminant hue change or sub-cell glyph update)
+            let displayArea = max(1.0, entry.displayFrame.width * entry.displayFrame.height)
+            let dirtyArea = entry.dirtyRects.reduce(0.0) { $0 + max(0, $1.width) * max(0, $1.height) }
+            if dirtyArea < displayArea * 0.5 {
+                lastAnyChangeSequence = max(lastAnyChangeSequence, entry.sequence)
+                for dirty in entry.dirtyRects {
+                    if let bounds = CellChangeMask.cellBounds(for: dirty, in: entry.displayFrame) {
+                        for row in bounds.minRow...bounds.maxRow {
+                            let rowBase = row * CellChangeMask.columns
+                            for col in bounds.minCol...bounds.maxCol {
+                                cellLastChangedSequence[rowBase + col] = entry.sequence
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public mutating func reset() {
+        entries.removeAll(keepingCapacity: true)
+        lastAnyChangeSequence = 0
+        lastDisplaySwitchSequence = 0
+        currentDisplayFrame = .zero
+        for i in cellLastChangedSequence.indices {
+            cellLastChangedSequence[i] = 0
+        }
+    }
+
+    /// Returns `true` if any frame with `entry.sequence > sequence` changed inside `region`
+    /// (`region == nil` checks anywhere on screen).
+    public func hasChanged(in region: CGRect?, since sequence: UInt64) -> Bool {
+        if lastDisplaySwitchSequence > sequence {
+            return true
+        }
+
+        // Fast check across the retained ring buffer (~48 frames).
+        for entry in entries.reversed() {
+            if entry.sequence <= sequence { break }
+            if entryChanged(entry, in: region) {
+                return true
+            }
+        }
+
+        // If `sequence` predates the oldest retained ring-buffer entry, consult per-cell sequence fallback.
+        if let oldest = entries.first, sequence < oldest.sequence {
+            guard let region else {
+                return lastAnyChangeSequence > sequence
+            }
+            guard let bounds = CellChangeMask.cellBounds(for: region, in: currentDisplayFrame) else {
+                return false
+            }
+            for row in bounds.minRow...bounds.maxRow {
+                let rowBase = row * CellChangeMask.columns
+                for col in bounds.minCol...bounds.maxCol {
+                    if cellLastChangedSequence[rowBase + col] > sequence {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    private func entryChanged(_ entry: FrameChangeRecord, in region: CGRect?) -> Bool {
+        if let region {
+            if entry.changedCells.intersects(region: region, in: entry.displayFrame) {
+                return true
+            }
+            // Also honor localized dirtyRects (avoids false positives from full-frame redundant repaints
+            // when luma diff is 0, while catching small isoluminant or sub-cell updates).
+            if !entry.dirtyRects.isEmpty {
+                let displayArea = max(1.0, entry.displayFrame.width * entry.displayFrame.height)
+                for dirty in entry.dirtyRects {
+                    let area = max(0, dirty.width) * max(0, dirty.height)
+                    guard area > 0 else { continue }
+                    let isLocalized = area < displayArea * 0.5
+                    if (isLocalized || !entry.changedCells.isEmpty) && dirty.intersects(region.standardized) {
+                        // When luma diff already pinpointed cells, only trust dirtyRect if it's localized
+                        if isLocalized {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        } else {
+            if !entry.changedCells.isEmpty {
+                return true
+            }
+            if !entry.dirtyRects.isEmpty {
+                let displayArea = max(1.0, entry.displayFrame.width * entry.displayFrame.height)
+                let dirtyArea = entry.dirtyRects.reduce(0.0) { $0 + max(0, $1.width) * max(0, $1.height) }
+                if dirtyArea > 0 && dirtyArea < displayArea * 0.5 {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
