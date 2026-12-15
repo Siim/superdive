@@ -1,0 +1,75 @@
+import CoreGraphics
+import Foundation
+import SuperdiveCore
+import Synchronization
+
+/// Hands as the app's tasks use them, over the real ones:
+///
+/// - Counts the actions in flight, so the HUD can wait for the Pilot's typing to finish before it takes the keyboard
+///   (`idle`). Pausing the Pilot freezes it before its next action, never during one.
+/// - Asks `beforeAction` first, so the HUD can move off a point the Pilot is about to click or scroll at. The HUD is left
+///   out of screen capture, so the Pilot can't see it in the way. It may also hold the action back (false), when the
+///   user was busy at the screen after the Pilot last looked: the action then throws `ActionHeld` instead of happening,
+///   and the Pilot looks again before it tries again.
+/// - Can refuse every action (`refusal`), for a task that must only point: the action throws instead of happening.
+public final class TaskHands: Hands, Sendable {
+    private struct State {
+        var inFlight = 0
+        var refusal: SuperdiveError?
+    }
+
+    private let hands: any Hands
+    private let beforeAction: (@Sendable (Action) async -> Bool)?
+    private let state = Mutex(State())
+
+    /// `beforeAction` returns whether the action may go ahead.
+    public init(_ hands: any Hands, beforeAction: (@Sendable (Action) async -> Bool)? = nil) {
+        self.hands = hands
+        self.beforeAction = beforeAction
+    }
+
+    /// While set, every action throws it instead of acting.
+    public var refusal: SuperdiveError? {
+        get { state.withLock { $0.refusal } }
+        set { state.withLock { $0.refusal = newValue } }
+    }
+
+    /// True while an action is being performed.
+    public var isActing: Bool { state.withLock { $0.inFlight > 0 } }
+
+    public func perform(_ action: Action) async throws {
+        let refusal = state.withLock { state -> SuperdiveError? in
+            state.inFlight += 1
+            return state.refusal
+        }
+        defer { state.withLock { $0.inFlight -= 1 } }
+        if let refusal { throw refusal }
+        if let beforeAction, await !beforeAction(action) { throw ActionHeld() }
+        // Stopped while the way was being cleared: the action doesn't happen.
+        try Task.checkCancellation()
+        try await hands.perform(action)
+    }
+
+    /// Returns once no action is in flight, or after `timeout`. Returns whether it is idle.
+    @discardableResult
+    public func idle(timeout: Duration = .seconds(3)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while isActing {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return true
+    }
+
+    /// Where `action` puts the pointer down (global points, y down), when it does. A scroll without a point goes where
+    /// the pointer is; an AX press may fall back to a click at the control's centre.
+    public static func point(of action: Action, pointer: @autoclosure () -> CGPoint?) -> CGPoint? {
+        switch action {
+        case .click(let point, _, _): point
+        case .type(_, let into): into
+        case .scroll(_, let at): at ?? pointer()
+        case .press(let element, _): CGPoint(x: element.frame.midX, y: element.frame.midY)
+        case .keys, .openApp: nil
+        }
+    }
+}

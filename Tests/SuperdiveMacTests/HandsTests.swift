@@ -1,0 +1,181 @@
+import CoreGraphics
+import Foundation
+import SuperdiveCore
+import Testing
+@testable import SuperdiveMac
+
+@Suite struct KeyCodeTests {
+    @Test func everyKnownKeyHasACode() {
+        for key in KeyChord.knownKeys {
+            #expect(KeyCodes.code(for: key) != nil, "no key code for \(key)")
+        }
+    }
+
+    @Test func codesAreUnique() {
+        let codes = Array(KeyCodes.table.values)
+        #expect(Set(codes).count == codes.count)
+    }
+
+    @Test(arguments: [
+        ("a", 0x00), ("z", 0x06), ("q", 0x0C), ("m", 0x2E), ("0", 0x1D), ("1", 0x12), ("9", 0x19),
+        ("return", 0x24), ("tab", 0x30), ("space", 0x31), ("delete", 0x33), ("escape", 0x35),
+        ("forwarddelete", 0x75), ("left", 0x7B), ("right", 0x7C), ("down", 0x7D), ("up", 0x7E),
+        ("home", 0x73), ("end", 0x77), ("pageup", 0x74), ("pagedown", 0x79),
+        ("f1", 0x7A), ("f5", 0x60), ("f12", 0x6F), ("-", 0x1B), ("/", 0x2C), ("`", 0x32), ("\\", 0x2A),
+    ] as [(String, Int)])
+    func ansiCodes(key: String, code: Int) {
+        #expect(KeyCodes.code(for: key) == CGKeyCode(code))
+    }
+
+    @Test func chordFlags() throws {
+        let chord = try #require(KeyChord(parsing: "cmd+shift+n"))
+        let (code, flags) = try #require(KeyCodes.resolve(chord))
+        #expect(code == 0x2D)
+        #expect(flags == [.maskCommand, .maskShift])
+        #expect(KeyCodes.flags(for: [.control, .option, .function]) == [.maskControl, .maskAlternate, .maskSecondaryFn])
+    }
+
+    @Test func arrowsCarryKeypadAndFn() throws {
+        let (_, flags) = try #require(KeyCodes.resolve(KeyChord(modifiers: [.command], key: "up")))
+        #expect(flags == [.maskCommand, .maskNumericPad, .maskSecondaryFn])
+        #expect(KeyCodes.intrinsicFlags(for: "f3") == .maskSecondaryFn)
+        #expect(KeyCodes.intrinsicFlags(for: "f") == [])
+        #expect(KeyCodes.intrinsicFlags(for: "return") == [])
+    }
+
+    @Test func unknownKeyIsNil() {
+        #expect(KeyCodes.resolve(KeyChord(key: "f13")) == nil)
+    }
+
+    @Test func everyModifierHasAKey() {
+        for modifier in KeyModifier.allCases { #expect(KeyCodes.modifierKeys[modifier] != nil) }
+    }
+}
+
+@Suite struct TextChunkTests {
+    private func strings(_ pieces: [TypingPiece]) -> [String] {
+        pieces.map { $0.string ?? "⏎" }
+    }
+
+    @Test func shortTextIsOneChunk() {
+        #expect(TextChunker.pieces("hello") == [.text(Array("hello".utf16))])
+        #expect(TextChunker.pieces("").isEmpty)
+    }
+
+    @Test func longTextSplitsAt20Units() {
+        let text = String(repeating: "abcdefghij", count: 5)
+        let pieces = TextChunker.pieces(text)
+        #expect(strings(pieces) == ["abcdefghijabcdefghij", "abcdefghijabcdefghij", "abcdefghij"])
+    }
+
+    @Test func newlinesBecomeReturnPresses() {
+        #expect(strings(TextChunker.pieces("one\ntwo\r\nthree\r")) == ["one", "⏎", "two", "⏎", "three", "⏎"])
+        #expect(TextChunker.pieces("\n\n") == [.returnKey, .returnKey])
+    }
+
+    @Test func emojiAreNeverSplit() {
+        // 19 ASCII units, then a 2-unit emoji: the emoji must move whole to the next chunk.
+        let text = String(repeating: "x", count: 19) + "😀" + "y"
+        let pieces = TextChunker.pieces(text)
+        #expect(strings(pieces) == [String(repeating: "x", count: 19), "😀y"])
+        for piece in pieces {
+            guard case .text(let units) = piece else { continue }
+            #expect(units.count <= 20)
+            #expect(!UTF16.isLeadSurrogate(units.last!), "chunk ends inside a surrogate pair")
+            #expect(String(validating: units, as: UTF16.self) != nil)
+        }
+    }
+
+    @Test func manyEmojiRoundTrip() {
+        let text = String(repeating: "👍🏽🇪🇪é", count: 12)
+        let pieces = TextChunker.pieces(text)
+        #expect(pieces.compactMap(\.string).joined() == text)
+        for piece in pieces {
+            guard case .text(let units) = piece else { continue }
+            #expect(units.count <= 20)
+            #expect(String(validating: units, as: UTF16.self) != nil)
+        }
+    }
+
+    @Test func graphemeLongerThanAChunkSplitsOnScalars() {
+        // A five-person ZWJ sequence with skin tones is one grapheme of 24 UTF-16 units: split on scalars,
+        // never inside a surrogate pair.
+        let family = "👩🏽\u{200D}👩🏽\u{200D}👧🏽\u{200D}👦🏽\u{200D}👦🏽"
+        #expect(family.count == 1)
+        #expect(family.utf16.count == 24)
+        let pieces = TextChunker.pieces(family)
+        #expect(pieces.count == 2)
+        #expect(pieces.compactMap(\.string).joined() == family)
+        for piece in pieces {
+            guard case .text(let units) = piece else { continue }
+            #expect(units.count <= 20)
+            #expect(String(validating: units, as: UTF16.self) != nil)
+        }
+    }
+}
+
+@Suite struct CursorPathTests {
+    @Test func easeOutShape() {
+        #expect(CursorPath.easeOut(0) == 0)
+        #expect(CursorPath.easeOut(1) == 1)
+        #expect(CursorPath.easeOut(-1) == 0)
+        #expect(CursorPath.easeOut(2) == 1)
+        #expect(CursorPath.easeOut(0.5) > 0.5, "ease-out covers more than half the way by half time")
+        var last = 0.0
+        for step in 1...100 {
+            let value = CursorPath.easeOut(Double(step) / 100)
+            #expect(value >= last)
+            last = value
+        }
+    }
+
+    @Test func instantIsOnePoint() {
+        let end = CGPoint(x: 400, y: 300)
+        #expect(CursorPath.points(from: .zero, to: end, duration: .zero) == [end])
+        #expect(CursorSpeed.instant.duration(forDistance: 2000) == .zero)
+    }
+
+    @Test func animatedPathAt120Hz() throws {
+        let start = CGPoint(x: 100, y: 100)
+        let end = CGPoint(x: 1100, y: 600)
+        let path = CursorPath.points(from: start, to: end, duration: .milliseconds(100))
+        #expect(path.count == 12)
+        #expect(path.last == end)
+        // Steps shrink: ease-out decelerates.
+        let first = hypot(path[0].x - start.x, path[0].y - start.y)
+        let lastStep = hypot(path[11].x - path[10].x, path[11].y - path[10].y)
+        #expect(first > lastStep * 5)
+        // On the straight line between the ends.
+        for point in path {
+            #expect(abs((point.y - start.y) * 1000 - (point.x - start.x) * 500) < 0.01)
+        }
+    }
+
+    @Test func speedDurations() {
+        #expect(CursorSpeed.fast.duration(forDistance: 0.5) == .zero)
+        #expect(CursorSpeed.fast.duration(forDistance: 100) <= .milliseconds(100))
+        #expect(CursorSpeed.fast.duration(forDistance: 5000) == .milliseconds(100))
+        #expect(CursorSpeed.slow.duration(forDistance: 1500) == .milliseconds(600))
+        #expect(CursorSpeed.slow.duration(forDistance: 200) >= .milliseconds(450))
+    }
+
+    @Test func eventTagIsStable() {
+        #expect(SuperdiveEventTag == 0x5C1D_C10E)
+    }
+}
+
+@Suite struct PressTests {
+    private struct NoApps: AppCatalog { func appNames() async -> [String] { [] } }
+
+    @Test func aPressThatMayNotClickDoesNothingWhereAccessibilityCannotPress() async throws {
+        // An element Accessibility no longer knows (evicted from the registry). Its frame is empty, so the click an
+        // ordinary press falls back to refuses instead of posting anything: that shows the fallback is reached. A
+        // re-fire's press (`clickIfFails: false`) never gets there.
+        let gone = UIElement(id: 1, snapshot: .max, role: "AXButton", label: "Next", frame: .zero, actions: ["AXPress"])
+        let hands = CGEventHands(accessibility: AXAccessibility(), apps: NoApps())
+        await #expect(throws: SuperdiveError.refused("That control is gone from the screen.")) {
+            try await hands.perform(.press(gone))
+        }
+        try await hands.perform(.press(gone, clickIfFails: false))
+    }
+}

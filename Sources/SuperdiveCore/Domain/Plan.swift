@@ -1,0 +1,259 @@
+import Foundation
+import Synchronization
+
+public enum StepKind: String, Codable, Sendable, CaseIterable {
+    case openApp = "open_app"
+    case click
+    case doubleClick = "double_click"
+    case rightClick = "right_click"
+    case type
+    case key
+    case scroll
+    case wait
+    case point
+    case say
+
+    /// Steps that need an on-screen target found by a Jev box.
+    public var needsTarget: Bool { [.click, .doubleClick, .rightClick, .point].contains(self) }
+}
+
+public enum ScrollDirection: String, Codable, Sendable, CaseIterable {
+    case up, down, top, bottom
+}
+
+/// One literal instruction. Jev reads instructions literally, so `target` and `doneWhen` describe what is visible.
+public struct Step: Codable, Sendable, Equatable {
+    public var kind: StepKind
+    /// Visual description of the control, e.g. "the blue Send button in the Mail toolbar".
+    public var target: String?
+    /// Text to type (type), to show (say), or the label next to a pointer (point).
+    public var text: String?
+    /// Key chord for `key`, e.g. "cmd+n" or "return".
+    public var keys: String?
+    /// App name for `open_app`.
+    public var app: String?
+    public var direction: ScrollDirection?
+    /// A literal condition checkable on screen, e.g. "a new empty note is open".
+    public var doneWhen: String?
+    /// Sends, deletes, buys or posts. Goes through the Guard.
+    public var risky: Bool
+    /// Up to 2 Brain-written branches for predictable blockers, picked by Jev at run time.
+    public var unless: [Contingency]
+
+    public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
+                direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = []) {
+        self.kind = kind
+        self.target = target
+        self.text = text
+        self.keys = keys
+        self.app = app
+        self.direction = direction
+        self.doneWhen = doneWhen
+        self.risky = risky
+        self.unless = unless
+    }
+
+    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try container.decode(StepKind.self, forKey: .kind)
+        target = try container.decodeIfPresent(String.self, forKey: .target)
+        text = try container.decodeIfPresent(String.self, forKey: .text)
+        keys = try container.decodeIfPresent(String.self, forKey: .keys)
+        app = try container.decodeIfPresent(String.self, forKey: .app)
+        direction = try container.decodeIfPresent(ScrollDirection.self, forKey: .direction)
+        doneWhen = try container.decodeIfPresent(String.self, forKey: .doneWhen)
+        risky = try container.decodeIfPresent(Bool.self, forKey: .risky) ?? false
+        unless = try container.decodeIfPresent([Contingency].self, forKey: .unless) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind, forKey: .kind)
+        try container.encodeIfPresent(target, forKey: .target)
+        try container.encodeIfPresent(text, forKey: .text)
+        try container.encodeIfPresent(keys, forKey: .keys)
+        try container.encodeIfPresent(app, forKey: .app)
+        try container.encodeIfPresent(direction, forKey: .direction)
+        try container.encodeIfPresent(doneWhen, forKey: .doneWhen)
+        try container.encode(risky, forKey: .risky)
+        if !unless.isEmpty { try container.encode(unless, forKey: .unless) }
+    }
+
+    /// A short human description used in the HUD, the Guard card and Jev's risk question.
+    public var summary: String {
+        switch kind {
+        case .openApp: "Open \(app ?? "app")"
+        case .click: "Click \(target ?? "")"
+        case .doubleClick: "Double-click \(target ?? "")"
+        case .rightClick: "Right-click \(target ?? "")"
+        case .type: target.map { "Type \"\(text ?? "")\" into \($0)" } ?? "Type \"\(text ?? "")\""
+        case .key: "Press \(keys ?? "")"
+        case .scroll: "Scroll \(direction?.rawValue ?? "down")"
+        case .wait: "Wait until \(doneWhen ?? "the screen settles")"
+        case .point: "Point at \(target ?? "")"
+        case .say: text ?? ""
+        }
+    }
+
+    /// `summary` for traces and logs: the text a typing step types shows as its length only (`redacted`).
+    public var redactedSummary: String {
+        guard kind == .type else { return summary }
+        var redacted = self
+        redacted.text = Self.redacted(text ?? "")
+        return redacted.summary
+    }
+
+    /// `redactedSummary` for a step of a task that types `typed` (`Plan.typedTexts`): each of those that the step's own
+    /// words quote (a done condition, a target, a said line) shows as its length only too (`redacting`).
+    public func redactedSummary(typed: some Collection<String>) -> String {
+        var redacted = self
+        redacted.target = target.map { Self.redacting(typed, in: $0) }
+        redacted.app = app.map { Self.redacting(typed, in: $0) }
+        redacted.doneWhen = doneWhen.map { Self.redacting(typed, in: $0) }
+        if kind != .type { redacted.text = text.map { Self.redacting(typed, in: $0) } }
+        return redacted.redactedSummary
+    }
+
+    /// Text to type (or a request or correction, which may hold some) as traces and logs show it: its length only.
+    public static func redacted(_ text: String) -> String { "<\(text.count) characters>" }
+
+    /// `message` (a failure reason, a note) as traces and logs show it: each of `typed`, texts the task types, that it
+    /// holds as a whole word or phrase in any case (a done condition may quote one), as its length only (`redacted`).
+    /// So is each line and clause of one, without the punctuation that ends it: "Meet me at Kalamaja 12" of "Meet me at
+    /// Kalamaja 12.", "my PIN is 4921" of "Hi Anna, my PIN is 4921".
+    public static func redacting(_ typed: some Sequence<String>, in message: String) -> String {
+        let phrases = typed.flatMap { text in
+            ([Substring(text)] + text.split(separator: /\R|[,;:.!?]+(?=\s|$)/)).map { (words: String($0), text: text) }
+        }
+        return phrases.sorted { $0.words.count > $1.words.count }.reduce(message) { message, phrase in
+            let words = phrase.words.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !words.isEmpty, let regex = wholeWords(words) else { return message }
+            return regex.stringByReplacingMatches(in: message, range: NSRange(message.startIndex..., in: message),
+                                                  withTemplate: NSRegularExpression.escapedTemplate(for: redacted(phrase.text)))
+        }
+    }
+
+    /// `words` as a whole word or phrase in any case, compiled once: a trace redacts every field of every step on every
+    /// event, and compiling each phrase each time cost seconds per event on a long typed text.
+    private static func wholeWords(_ words: String) -> NSRegularExpression? {
+        compiled.withLock { cache in
+            if let regex = cache[words] { return regex }
+            let pattern = #"(?<![\p{L}\p{N}])"# + NSRegularExpression.escapedPattern(for: words) + #"(?![\p{L}\p{N}])"#
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+            if cache.count >= 1024 { cache.removeAll() }
+            cache[words] = regex
+            return regex
+        }
+    }
+
+    private static let compiled = Mutex<[String: NSRegularExpression]>([:])
+}
+
+public struct Plan: Codable, Sendable, Equatable {
+    /// Short text shown on screen, e.g. an answer to a question.
+    public var reply: String?
+    public var steps: [Step]
+    /// The Brain wants a fresh look after these steps (a continuation turn) before the task is done.
+    public var more: Bool
+
+    public init(reply: String? = nil, steps: [Step], more: Bool = false) {
+        self.reply = reply
+        self.steps = steps
+        self.more = more
+    }
+
+    enum CodingKeys: String, CodingKey { case reply, steps, more }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        reply = try container.decodeIfPresent(String.self, forKey: .reply)
+        steps = try container.decodeIfPresent([Step].self, forKey: .steps) ?? []
+        more = try container.decodeIfPresent(Bool.self, forKey: .more) ?? false
+    }
+}
+
+public enum PlanError: Error, Equatable, Sendable {
+    case tooManySteps(Int)
+    case missingField(step: Int, field: String)
+    case badKeys(step: Int, keys: String)
+}
+
+extension Plan {
+    /// The texts the plan types, its contingencies' included: what traces and logs show as their length only.
+    public var typedTexts: [String] {
+        (steps + steps.flatMap { $0.unless.flatMap(\.steps) }).compactMap { $0.kind == .type ? $0.text : nil }
+    }
+
+    /// Trims fields and checks every step carries what its kind needs.
+    public func validated(maxSteps: Int) throws -> Plan {
+        guard steps.count <= maxSteps else { throw PlanError.tooManySteps(steps.count) }
+        func clean(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+            return trimmed
+        }
+        var result = Plan(reply: clean(reply), steps: [], more: more)
+        for (index, original) in steps.enumerated() {
+            var step = original
+            step.target = clean(step.target)
+            step.keys = clean(step.keys)
+            step.app = clean(step.app)
+            step.doneWhen = clean(step.doneWhen)
+            if step.kind != .type { step.text = clean(step.text) }
+            if step.kind.needsTarget, step.target == nil { throw PlanError.missingField(step: index, field: "target") }
+            switch step.kind {
+            case .type where (step.text ?? "").isEmpty: throw PlanError.missingField(step: index, field: "text")
+            case .say where step.text == nil: throw PlanError.missingField(step: index, field: "text")
+            case .openApp where step.app == nil: throw PlanError.missingField(step: index, field: "app")
+            case .scroll where step.direction == nil: step.direction = .down
+            case .key:
+                guard let keys = step.keys else { throw PlanError.missingField(step: index, field: "keys") }
+                guard KeyChord(parsing: keys) != nil else { throw PlanError.badKeys(step: index, keys: keys) }
+            default: break
+            }
+            result.steps.append(step)
+        }
+        return result
+    }
+}
+
+/// The texts the task under way types, as a trace or log follows the Pilot's events: what `Step.redacting` and
+/// `Step.redactedSummary(typed:)` show as their length only. Each plan adds the texts it types (`Plan.typedTexts`), and
+/// they stay for the whole task, its re-plans and corrections included (a run a correction replaces never reports its
+/// outcome to the app). A new task, the first `.routing` after an outcome, starts with none, so a text an earlier task
+/// typed (a PIN) never hides a later task's words. A correction's run is never a new task, whatever came before its
+/// `.routing` (`correctionNote`).
+public struct TypedTexts {
+    public private(set) var texts: Set<String> = []
+    /// An outcome came: the task is over, and the next `.routing` starts another.
+    private var ended = false
+
+    public init() {}
+
+    static let correctionPrefix = "Correction: "
+
+    /// The note a session shows as the user corrects the task under way, the correction as its length only: the run
+    /// it starts goes on with that task. An outcome may come before its `.routing` (the run it replaces had just ended,
+    /// or an older run's came late), and the task's own `.routing` may never have shown (it started paused).
+    public static func correctionNote(_ correction: String) -> String {
+        correctionPrefix + Step.redacted(correction)
+    }
+
+    /// Call with each event before showing it.
+    public mutating func follow(_ event: PilotEvent) {
+        switch event {
+        case .state(.routing) where ended:
+            texts = []
+            ended = false
+        case .note(let note) where note.hasPrefix(Self.correctionPrefix):
+            ended = false
+        case .plan(let plan):
+            texts.formUnion(plan.typedTexts)
+        case .outcome:
+            ended = true
+        default:
+            break
+        }
+    }
+}

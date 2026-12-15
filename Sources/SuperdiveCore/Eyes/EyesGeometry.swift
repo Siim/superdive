@@ -1,0 +1,385 @@
+import CoreGraphics
+import Foundation
+
+/// Sizing and encoding bounds shared by Eyes and the Jev vision API.
+public enum EyesLimits {
+    /// Minimum pixel length on either side accepted by the Jev vision API.
+    public static let minImageSide: Int = 280
+    /// Maximum pixel length on either side accepted by the Jev vision API and SCStream capture.
+    public static let maxImageSide: Int = 1568
+    /// Default hardware JPEG compression quality (~0.68 balances sharp UI text with tiny payloads).
+    public static let defaultQuality: Float = 0.68
+    /// Default ScreenCaptureKit queue depth.
+    public static let defaultQueueDepth: Int = 4
+    /// Default settle quiet interval (~2 frames at 24 fps).
+    public static let defaultQuietDuration: Duration = .milliseconds(85)
+    /// Default fraction of 64×40 cells that must change to count as a settle-resetting change (0.5%).
+    public static let defaultSettleChangeFraction: Double = 0.005
+    /// Default number of frames retained in the change history ring buffer.
+    public static let defaultHistoryCapacity: Int = 48
+}
+
+/// Integer pixel dimensions guaranteed to be even and positive.
+public struct PixelSize: Sendable, Equatable, Hashable {
+    public var width: Int
+    public var height: Int
+
+    public init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+
+    public var cgSize: CGSize {
+        CGSize(width: width, height: height)
+    }
+}
+
+/// Geometry plan for cutting a region from the in-RAM capture buffer and encoding it for Jev.
+public struct CropPlan: Sendable, Equatable {
+    /// Even-aligned pixel rectangle inside `[0, bufferSize.width] × [0, bufferSize.height]`.
+    public var sourcePixelRect: CGRect
+    /// Final JPEG dimensions in pixels (even, each side in `[280, 1568]`).
+    public var encodedPixelSize: PixelSize
+    /// Exact region in global CoreGraphics points (origin top-left of main display, y down) covered by `sourcePixelRect`.
+    public var coveredDisplayFrame: CGRect
+
+    public init(sourcePixelRect: CGRect, encodedPixelSize: PixelSize, coveredDisplayFrame: CGRect) {
+        self.sourcePixelRect = sourcePixelRect
+        self.encodedPixelSize = encodedPixelSize
+        self.coveredDisplayFrame = coveredDisplayFrame
+    }
+}
+
+/// Pure display/window descriptors used to choose which display holds the frontmost window.
+public struct DisplayDescriptor: Sendable, Equatable {
+    public var id: UInt32
+    /// Global CoreGraphics points (origin top-left of main display, y down).
+    public var frame: CGRect
+    public var isMain: Bool
+
+    public init(id: UInt32, frame: CGRect, isMain: Bool) {
+        self.id = id
+        self.frame = frame
+        self.isMain = isMain
+    }
+}
+
+public struct WindowDescriptor: Sendable, Equatable {
+    public var ownerPID: Int32
+    public var layer: Int
+    /// Global CoreGraphics points (origin top-left of main display, y down).
+    public var frame: CGRect
+    public var isOnScreen: Bool
+
+    public init(ownerPID: Int32, layer: Int, frame: CGRect, isOnScreen: Bool = true) {
+        self.ownerPID = ownerPID
+        self.layer = layer
+        self.frame = frame
+        self.isOnScreen = isOnScreen
+    }
+}
+
+/// Pure sizing, crop, coordinate-mapping, and display-selection math for Eyes.
+public enum EyesGeometry {
+    /// Rounds `value` to the nearest even integer within `[minEven, maxEven]`.
+    public static func roundToEven(_ value: Double, min minEven: Int, max maxEven: Int) -> Int {
+        let lower = minEven & ~1
+        let upper = maxEven & ~1
+        guard lower <= upper else { return lower }
+        let rounded = Int((value / 2.0).rounded()) * 2
+        return Swift.min(Swift.max(rounded, lower), upper)
+    }
+
+    /// Rounds `value` up to the next even integer (minimum 2).
+    public static func ceilToEven(_ value: Double) -> Int {
+        let ceiled = Int(ceil(value))
+        let even = ceiled % 2 == 0 ? ceiled : ceiled + 1
+        return Swift.max(2, even)
+    }
+
+    /// Rounds `value` down to the nearest even integer (minimum 0).
+    public static func floorToEven(_ value: Double) -> Int {
+        let floored = Int(floor(value))
+        return Swift.max(0, floored & ~1)
+    }
+
+    /// Computes the even-sized `SCStream` capture buffer dimensions for a display's physical pixel size.
+    /// Never exceeds `maxLongSide` (default 1568) and never upscales past `displayPixelSize` unless needed
+    /// to keep both sides at least `EyesLimits.minImageSide` (280).
+    public static func captureSize(
+        displayPixelSize: CGSize,
+        maxLongSide: Int = EyesLimits.maxImageSide
+    ) -> PixelSize {
+        let srcW = max(2.0, Double(displayPixelSize.width))
+        let srcH = max(2.0, Double(displayPixelSize.height))
+        let cappedMax = roundToEven(
+            Double(maxLongSide),
+            min: EyesLimits.minImageSide,
+            max: EyesLimits.maxImageSide
+        )
+        let longSource = max(srcW, srcH)
+        let targetLong = min(longSource, Double(cappedMax))
+        return boundedEvenSize(
+            aspectWidth: srcW,
+            aspectHeight: srcH,
+            targetLongSide: targetLong,
+            minSide: EyesLimits.minImageSide,
+            maxSide: cappedMax
+        )
+    }
+
+    /// Computes the encoded JPEG pixel size for a `FrameDetail` target long side (768 for `.glance`, 1024 for `.look`).
+    /// Guarantees even width & height and both sides within `[280, 1568]` for Jev compatibility.
+    public static func encodeSize(
+        sourcePixelSize: CGSize,
+        targetLongSide: Int
+    ) -> PixelSize {
+        let srcW = max(2.0, Double(sourcePixelSize.width))
+        let srcH = max(2.0, Double(sourcePixelSize.height))
+        let clampedTarget = roundToEven(
+            Double(targetLongSide),
+            min: EyesLimits.minImageSide,
+            max: EyesLimits.maxImageSide
+        )
+        return boundedEvenSize(
+            aspectWidth: srcW,
+            aspectHeight: srcH,
+            targetLongSide: Double(clampedTarget),
+            minSide: EyesLimits.minImageSide,
+            maxSide: EyesLimits.maxImageSide
+        )
+    }
+
+    /// Convenience overload taking `FrameDetail` and `ServiceSettings`.
+    public static func encodeSize(
+        sourcePixelSize: CGSize,
+        detail: FrameDetail,
+        settings: ServiceSettings
+    ) -> PixelSize {
+        let target = detail == .glance ? settings.glancePixels : settings.lookPixels
+        return encodeSize(sourcePixelSize: sourcePixelSize, targetLongSide: target)
+    }
+
+    /// Computes an even `(width, height)` preserving `aspectWidth / aspectHeight` as closely as possible
+    /// while placing the long side near `targetLongSide` and keeping both sides inside `[minSide, maxSide]`.
+    private static func boundedEvenSize(
+        aspectWidth: Double,
+        aspectHeight: Double,
+        targetLongSide: Double,
+        minSide: Int,
+        maxSide: Int
+    ) -> PixelSize {
+        let landscape = aspectWidth >= aspectHeight
+        let longSrc = landscape ? aspectWidth : aspectHeight
+        let shortSrc = landscape ? aspectHeight : aspectWidth
+        let aspect = longSrc / shortSrc // >= 1.0
+
+        var longDim = min(max(targetLongSide, Double(minSide)), Double(maxSide))
+        var shortDim = longDim / aspect
+
+        if shortDim < Double(minSide) {
+            // Bump proportionally so short side reaches `minSide` (e.g. 32:9 ultrawide at .glance)
+            shortDim = Double(minSide)
+            longDim = min(shortDim * aspect, Double(maxSide))
+        }
+
+        let longEven = roundToEven(longDim, min: minSide, max: maxSide)
+        let shortEven = roundToEven(shortDim, min: minSide, max: maxSide)
+        return landscape
+            ? PixelSize(width: longEven, height: shortEven)
+            : PixelSize(width: shortEven, height: longEven)
+    }
+
+    // MARK: - Point <-> Pixel mapping
+
+    /// Maps a point in global CoreGraphics coordinates (origin top-left of main display, y down)
+    /// into continuous pixel coordinates `[0, pixelSize.width] × [0, pixelSize.height]`.
+    public static func pointToPixel(
+        _ point: CGPoint,
+        displayFrame: CGRect,
+        pixelSize: CGSize
+    ) -> CGPoint {
+        guard displayFrame.width > 0, displayFrame.height > 0 else { return .zero }
+        let nx = (point.x - displayFrame.minX) / displayFrame.width
+        let ny = (point.y - displayFrame.minY) / displayFrame.height
+        return CGPoint(x: nx * pixelSize.width, y: ny * pixelSize.height)
+    }
+
+    /// Maps a continuous pixel coordinate `[0, pixelSize.width] × [0, pixelSize.height]`
+    /// back into global CoreGraphics points on `displayFrame`.
+    public static func pixelToPoint(
+        _ pixel: CGPoint,
+        displayFrame: CGRect,
+        pixelSize: CGSize
+    ) -> CGPoint {
+        guard pixelSize.width > 0, pixelSize.height > 0 else { return displayFrame.origin }
+        let nx = pixel.x / pixelSize.width
+        let ny = pixel.y / pixelSize.height
+        return CGPoint(
+            x: displayFrame.minX + nx * displayFrame.width,
+            y: displayFrame.minY + ny * displayFrame.height
+        )
+    }
+
+    /// Maps a rectangle in global CoreGraphics points into continuous buffer pixel coordinates.
+    public static func rectToPixels(
+        _ rect: CGRect,
+        displayFrame: CGRect,
+        pixelSize: CGSize
+    ) -> CGRect {
+        let std = rect.standardized
+        guard displayFrame.width > 0, displayFrame.height > 0 else { return .zero }
+        let sx = pixelSize.width / displayFrame.width
+        let sy = pixelSize.height / displayFrame.height
+        return CGRect(
+            x: (std.minX - displayFrame.minX) * sx,
+            y: (std.minY - displayFrame.minY) * sy,
+            width: std.width * sx,
+            height: std.height * sy
+        )
+    }
+
+    /// Maps a rectangle in buffer pixel coordinates back into global CoreGraphics points.
+    public static func pixelsToRect(
+        _ pixelRect: CGRect,
+        displayFrame: CGRect,
+        pixelSize: CGSize
+    ) -> CGRect {
+        let std = pixelRect.standardized
+        guard pixelSize.width > 0, pixelSize.height > 0 else { return displayFrame }
+        let sx = displayFrame.width / pixelSize.width
+        let sy = displayFrame.height / pixelSize.height
+        return CGRect(
+            x: displayFrame.minX + std.minX * sx,
+            y: displayFrame.minY + std.minY * sy,
+            width: std.width * sx,
+            height: std.height * sy
+        )
+    }
+
+    // MARK: - Crop Planning
+
+    /// Plans an even-aligned crop from the in-RAM buffer covering `region` (global CG points).
+    ///
+    /// - Expands around the region's centre when either side would be below `280` pixels.
+    /// - Clamps smoothly inside `[0, bufferSize]` so edge regions keep their full minimum extent.
+    /// - Produces `coveredDisplayFrame` matching `sourcePixelRect` linearly, and `encodedPixelSize`
+    ///   with even dimensions guaranteed in `[280, 1568]` on both axes.
+    public static func planCrop(
+        region: CGRect,
+        displayFrame: CGRect,
+        bufferSize: CGSize
+    ) -> CropPlan {
+        let bufW = max(2, floorToEven(Double(bufferSize.width)))
+        let bufH = max(2, floorToEven(Double(bufferSize.height)))
+        let evenBufferSize = CGSize(width: bufW, height: bufH)
+        let bufferBounds = CGRect(origin: .zero, size: evenBufferSize)
+
+        let rawPixels = rectToPixels(region.standardized, displayFrame: displayFrame, pixelSize: evenBufferSize)
+        let intersection = rawPixels.intersection(bufferBounds)
+
+        let targetCenter: CGPoint
+        let baseWidth: Double
+        let baseHeight: Double
+
+        if !intersection.isNull && (intersection.width > 0 || intersection.height > 0) {
+            targetCenter = CGPoint(x: intersection.midX, y: intersection.midY)
+            baseWidth = Double(intersection.width)
+            baseHeight = Double(intersection.height)
+        } else {
+            // Region is zero-sized or outside the display: clamp its centre into the display.
+            let clampedX = min(max(Double(rawPixels.midX), 0), Double(bufW))
+            let clampedY = min(max(Double(rawPixels.midY), 0), Double(bufH))
+            targetCenter = CGPoint(x: clampedX, y: clampedY)
+            baseWidth = min(Double(rawPixels.width), Double(bufW))
+            baseHeight = min(Double(rawPixels.height), Double(bufH))
+        }
+
+        let minCutW = min(EyesLimits.minImageSide, bufW)
+        let minCutH = min(EyesLimits.minImageSide, bufH)
+
+        let cutW = min(bufW, max(minCutW, ceilToEven(baseWidth)))
+        let cutH = min(bufH, max(minCutH, ceilToEven(baseHeight)))
+
+        let maxX = bufW - cutW
+        let maxY = bufH - cutH
+
+        let cutX = roundToEven(Double(targetCenter.x) - Double(cutW) / 2.0, min: 0, max: maxX)
+        let cutY = roundToEven(Double(targetCenter.y) - Double(cutH) / 2.0, min: 0, max: maxY)
+
+        let sourceRect = CGRect(x: cutX, y: cutY, width: cutW, height: cutH)
+        let covered = pixelsToRect(sourceRect, displayFrame: displayFrame, pixelSize: evenBufferSize)
+
+        let encoded: PixelSize
+        if cutW >= EyesLimits.minImageSide && cutW <= EyesLimits.maxImageSide
+            && cutH >= EyesLimits.minImageSide && cutH <= EyesLimits.maxImageSide {
+            // Fast 1:1 path: no rescaling needed.
+            encoded = PixelSize(width: cutW, height: cutH)
+        } else {
+            let targetLong = min(max(max(cutW, cutH), EyesLimits.minImageSide), EyesLimits.maxImageSide)
+            encoded = boundedEvenSize(
+                aspectWidth: Double(cutW),
+                aspectHeight: Double(cutH),
+                targetLongSide: Double(targetLong),
+                minSide: EyesLimits.minImageSide,
+                maxSide: EyesLimits.maxImageSide
+            )
+        }
+
+        return CropPlan(
+            sourcePixelRect: sourceRect,
+            encodedPixelSize: encoded,
+            coveredDisplayFrame: covered
+        )
+    }
+
+    // MARK: - Display Selection
+
+    /// Picks the display that holds the topmost normal-layer window of `frontmostPID`,
+    /// ignoring Superdive's own windows (`ownPID`) and falling back to the main display.
+    public static func selectDisplay(
+        frontmostPID: Int32?,
+        ownPID: Int32,
+        windows: [WindowDescriptor],
+        displays: [DisplayDescriptor]
+    ) -> DisplayDescriptor? {
+        guard !displays.isEmpty else { return nil }
+        let mainDisplay = displays.first(where: \.isMain) ?? displays[0]
+
+        guard let pid = frontmostPID, pid != ownPID else {
+            return mainDisplay
+        }
+
+        guard let frontWindow = windows.first(where: {
+            $0.isOnScreen && $0.ownerPID == pid && $0.layer == 0
+                && $0.frame.width >= 1 && $0.frame.height >= 1
+        }) else {
+            return mainDisplay
+        }
+
+        let windowRect = frontWindow.frame.standardized
+        let windowCenter = CGPoint(x: windowRect.midX, y: windowRect.midY)
+
+        var bestDisplay: DisplayDescriptor?
+        var bestArea: CGFloat = 0
+
+        for display in displays {
+            let overlap = display.frame.intersection(windowRect)
+            guard !overlap.isNull else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea {
+                bestArea = area
+                bestDisplay = display
+            } else if area == bestArea, area > 0, display.frame.contains(windowCenter) {
+                bestDisplay = display
+            }
+        }
+
+        if let bestDisplay {
+            return bestDisplay
+        }
+
+        // If window is off-screen or only touches a display edge, fall back to display containing centre or main.
+        return displays.first(where: { $0.frame.contains(windowCenter) }) ?? mainDisplay
+    }
+}

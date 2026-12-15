@@ -1,0 +1,236 @@
+import Foundation
+import Testing
+@testable import SuperdiveCore
+
+@Suite struct JevReflexesTests {
+    private func observation(app: String? = "Safari") -> Observation {
+        Observation(frame: makeFrame(sequence: 42), app: app.map { AppInfo(name: $0) })
+    }
+
+    // MARK: Verdict
+
+    @Test func verdictRequestHasExactQuestionsInOrder() async throws {
+        let transport = FakeTransport(body: #"{"answers":{},"usage":{}}"#)
+        let ask = ReflexAsk(doneWhen: "a new empty note is open", target: "the New Note button", screen: true,
+                            risk: "Click the Send button", count: true)
+        _ = try? await JevReflexes(client: makeClient(transport)).verdict(ask, in: observation())
+        let request = try #require(transport.requests.first)
+        #expect(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images") == "true")
+        let json = try #require(requestJSON(request))
+        let ref = try #require(try assetRef(json))
+        #expect(json == """
+            {"model":"jev-1.14.0","state":{"screen":"\(ref)","app":"Safari"},"questions":{\
+            "done":{"type":"noul","instructions":"Is this true in `screen`: a new empty note is open"},\
+            "target":{"type":"box","instructions":"the New Note button in `screen`"},\
+            "target_visible":{"type":"noul","instructions":"Is the New Note button visible in `screen`?"},\
+            "target_count":{"type":"choice","instructions":"How many things in `screen` match this description: the New Note button?",\
+            "criteria":{"several":"Two or more things match the description","none":"Nothing matches the description",\
+            "one":"Exactly one thing matches the description"}},\
+            "screen":{"type":"choice","instructions":"Which of these best describes the app in `screen` right now?","criteria":{\
+            "loading":"A spinner, progress bar, blank or half-drawn page, or content that is still loading",\
+            "dialog":"An alert, sheet, popover, permission prompt or modal window covers the app's content",\
+            "error":"An error message, crash report or 'something went wrong' page is shown",\
+            "ready":"The app shows its normal content and could take a click or typing now"}},\
+            "risk":{"type":"noul","instructions":"Would doing this send a message or email, delete or overwrite data, \
+            spend money, or post something publicly: Click the Send button?"}},\
+            "assets":{"\(ref)":{"type":"image","part":"screen"}}}
+            """)
+    }
+
+    @Test func verdictAsksOnlyForSetFields() {
+        #expect(JevReflexes.verdictQuestions(ReflexAsk()).map(\.name) == ["screen"])
+        #expect(JevReflexes.verdictQuestions(ReflexAsk(doneWhen: "x", screen: false)).map(\.name) == ["done"])
+        #expect(JevReflexes.verdictQuestions(ReflexAsk(target: "t", screen: false)).map(\.name) == ["target", "target_visible"])
+        // count needs a target
+        #expect(JevReflexes.verdictQuestions(ReflexAsk(screen: false, count: true)).isEmpty)
+        #expect(JevReflexes.verdictQuestions(ReflexAsk(doneWhen: "  ", target: "", screen: false, risk: " ")).isEmpty)
+    }
+
+    @Test func verdictWithNothingToAskSkipsTheNetwork() async throws {
+        let transport = FakeTransport([])
+        let verdict = try await JevReflexes(client: makeClient(transport)).verdict(ReflexAsk(screen: false), in: observation())
+        #expect(verdict == Verdict(frameSequence: 42))
+        #expect(transport.requests.isEmpty)
+    }
+
+    @Test func unknownAppIsSaidSo() async throws {
+        let transport = FakeTransport(body: #"{"answers":{}}"#)
+        _ = try? await JevReflexes(client: makeClient(transport)).verdict(ReflexAsk(), in: observation(app: nil))
+        let request = try #require(transport.requests.first)
+        let json = try #require(requestJSON(request))
+        #expect(json.contains(#""app":"unknown""#))
+    }
+
+    @Test func mapsVerdictAnswers() async throws {
+        let body = """
+        {"model":"jev-1.14.0","answers":{
+          "done":{"type":"noul","noul":0.12},
+          "target":{"type":"box","box":{"top":0.1,"bottom":0.2,"left":0.3,"right":0.4},"confidence":0.88},
+          "target_visible":{"type":"noul","noul":0.97},
+          "target_count":{"type":"choice","choice":"one","confidence":0.9,"probabilities":{"several":0.05,"none":0.05,"one":0.9}},
+          "screen":{"type":"choice","choice":"ready","confidence":0.8,"probabilities":{"loading":0.1,"dialog":0.05,"error":0.05,"ready":0.8}},
+          "risk":{"type":"noul","noul":0.02}
+        },"usage":{"input_tokens":1500,"output_tokens":120}}
+        """
+        let transport = FakeTransport(body: body)
+        let ask = ReflexAsk(doneWhen: "d", target: "t", screen: true, risk: "r", count: true)
+        let verdict = try await JevReflexes(client: makeClient(transport)).verdict(ask, in: observation())
+        #expect(verdict.frameSequence == 42)
+        #expect(verdict.done == 0.12)
+        #expect(verdict.target == JevBox(top: 0.1, bottom: 0.2, left: 0.3, right: 0.4))
+        #expect(verdict.targetConfidence == 0.88)
+        #expect(verdict.targetVisible == 0.97)
+        #expect(verdict.targetCount == .one)
+        #expect(verdict.screen == .ready)
+        #expect(verdict.screenConfidence == 0.8)
+        #expect(verdict.screenProbabilities == [.loading: 0.1, .dialog: 0.05, .error: 0.05, .ready: 0.8])
+        #expect(verdict.risk == 0.02)
+        #expect(verdict.usage == Usage(input: 1500, output: 120))
+    }
+
+    @Test func missingAnswerIsInvalidOutput() async {
+        let transport = FakeTransport(body: #"{"answers":{"done":{"type":"noul","noul":0.9}}}"#)
+        await #expect(throws: SuperdiveError.invalidOutput("Jev did not answer screen")) {
+            try await JevReflexes(client: makeClient(transport)).verdict(ReflexAsk(doneWhen: "d"), in: observation())
+        }
+    }
+
+    // MARK: Pick
+
+    @Test func pickRequestAndMapping() async throws {
+        let body = #"{"answers":{"candidate":{"type":"choice","choice":"c2","confidence":0.7,"probabilities":{"c0":0.1,"c1":0.15,"c2":0.75}}}}"#
+        let transport = FakeTransport(body: body)
+        let result = try await JevReflexes(client: makeClient(transport)).pick(["Reply", " ", "Reply All"], for: "the Reply All button")
+        #expect(result.index == 2)
+        #expect(result.probability == 0.75)
+        let request = try #require(transport.requests.first)
+        #expect(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images") == nil)
+        #expect(requestJSON(request) == """
+            {"model":"jev-1.14.0","state":{"target":"the Reply All button","candidates":{"c0":"Reply","c1":"(no label)","c2":"Reply All"}},\
+            "questions":{"candidate":{"type":"choice","instructions":"Which candidate is the one described in `target`?",\
+            "criteria":{"c0":"Reply","c1":"(no label)","c2":"Reply All"}}}}
+            """)
+    }
+
+    @Test func pickEdgeCases() async throws {
+        let transport = FakeTransport(body: #"{"answers":{"candidate":{"type":"choice","choice":"c9","confidence":1.0,"probabilities":{}}}}"#)
+        let reflexes = JevReflexes(client: makeClient(transport))
+        let single = try await reflexes.pick(["Only"], for: "x")
+        #expect(single.index == 0 && single.probability == 1)
+        #expect(transport.requests.isEmpty)
+        await #expect(throws: SuperdiveError.self) { try await reflexes.pick([], for: "x") }
+        await #expect(throws: SuperdiveError.invalidOutput("Jev picked no known candidate")) { try await reflexes.pick(["a", "b"], for: "x") }
+    }
+
+    // MARK: Route
+
+    @Test func routeRequestHasExactQuestions() async throws {
+        let transport = FakeTransport(body: #"{"answers":{}}"#)
+        _ = try? await JevReflexes(client: makeClient(transport)).route("open safari", apps: ["Safari", "Google Chrome", "safari", " ", "none"])
+        let request = try #require(transport.requests.first)
+        #expect(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images") == nil)
+        let keys = JevReflexes.keyOptions.map { #""\#($0.label)":"\#($0.description)""# }.joined(separator: ",")
+        #expect(requestJSON(request) == """
+            {"model":"jev-1.14.0","state":{"request":"open safari"},"questions":{\
+            "intent":{"type":"choice","instructions":"What does `request` ask the computer to do?","criteria":{\
+            "task":"Needs more than one action, needs new text to be written, or is anything not covered by the other options",\
+            "answer":"Asks a question or asks for information, without asking to change anything",\
+            "open_app":"Asks only to open, launch, start or switch to one app",\
+            "click":"Asks only to click, press or tap one thing on screen",\
+            "type_text":"Asks only to type exact words that are given in the request",\
+            "press_keys":"Asks only to press one key or keyboard shortcut",\
+            "scroll":"Asks only to scroll the current view",\
+            "point":"Asks where something is on screen or how to find it, without asking to click it"}},\
+            "single":{"type":"noul","instructions":"Does `request` ask for exactly one action, with nothing else to do after it?"},\
+            "app":{"type":"choice","instructions":"Which app does `request` name?","criteria":{\
+            "Safari":"Safari","Google Chrome":"Google Chrome","none":"The request does not name an app"}},\
+            "app_reversed":{"type":"choice","instructions":"Which app does `request` name?","criteria":{\
+            "none":"The request does not name an app","Google Chrome":"Google Chrome","Safari":"Safari"}},\
+            "direction":{"type":"choice","instructions":"Which way does `request` ask to scroll?","criteria":{\
+            "up":"Scroll up a little or a page","down":"Scroll down a little or a page",\
+            "top":"Scroll all the way to the top or beginning","bottom":"Scroll all the way to the bottom or end",\
+            "none":"The request does not ask to scroll"}},\
+            "keys":{"type":"choice","instructions":"Which key or keyboard shortcut does `request` ask to press?","criteria":{\(keys)}}}}
+            """)
+    }
+
+    @Test func routeWithoutAppsSkipsAppQuestions() {
+        #expect(JevReflexes.routeQuestions(apps: []).map(\.name) == ["intent", "single", "direction", "keys"])
+        #expect(JevReflexes.routeQuestions(apps: ["Mail"]).map(\.name) == ["intent", "single", "app", "app_reversed", "direction", "keys"])
+    }
+
+    @Test func appOptionsCapAt254PlusNone() {
+        let apps = (0..<400).map { "App \($0)" }
+        let questions = JevReflexes.routeQuestions(apps: apps)
+        guard case .choice(_, let options)? = questions.first(where: { $0.name == "app" })?.question else {
+            Issue.record("no app question"); return
+        }
+        #expect(options.count == 255)
+        #expect(options.first?.label == "App 0")
+        #expect(options.last?.label == "none")
+    }
+
+    @Test func everyKeyOptionParses() {
+        let labels = JevReflexes.keyOptions.map(\.label).filter { $0 != "none" }
+        #expect(labels.count == 30)
+        for label in labels { #expect(KeyChord(parsing: label) != nil, "\(label)") }
+        #expect(Set(JevReflexes.keyOptions.map(\.label)).count == JevReflexes.keyOptions.count)
+    }
+
+    @Test func intentsCoverTheEnum() {
+        #expect(Set(JevReflexes.intentOptions.map(\.label)) == Set(Intent.allCases.map(\.rawValue)))
+        #expect(JevReflexes.intentOptions.first?.label == "task")
+    }
+
+    private func routeReply(intent: String = "open_app", app: String = "Safari", reversed: String = "Safari",
+                            direction: String = "none", keys: String = "none") -> String {
+        """
+        {"model":"jev-1.14.0","answers":{
+          "intent":{"type":"choice","choice":"\(intent)","confidence":0.93,"probabilities":{"task":0.03,"\(intent)":0.95}},
+          "single":{"type":"noul","noul":0.91},
+          "app":{"type":"choice","choice":"\(app)","confidence":0.99,"probabilities":{"\(app)":0.97,"none":0.03}},
+          "app_reversed":{"type":"choice","choice":"\(reversed)","confidence":0.9,"probabilities":{"\(reversed)":0.92,"none":0.08}},
+          "direction":{"type":"choice","choice":"\(direction)","confidence":1.0,"probabilities":{"\(direction)":0.99}},
+          "keys":{"type":"choice","choice":"\(keys)","confidence":1.0,"probabilities":{"\(keys)":0.98}}
+        },"usage":{"input_tokens":900,"output_tokens":80}}
+        """
+    }
+
+    @Test func mapsRouteWhenBothAppOrdersAgree() async throws {
+        let transport = FakeTransport(body: routeReply())
+        let route = try await JevReflexes(client: makeClient(transport)).route("open safari", apps: ["Safari", "Mail"])
+        #expect(route.intent == .openApp)
+        #expect(route.probability == 0.95)
+        #expect(route.confidence == 0.93)
+        #expect(route.single == 0.91)
+        #expect(route.app == "Safari")
+        #expect(route.appProbability == 0.92)
+        #expect(route.direction == nil)
+        #expect(route.keys == nil && route.keysProbability == nil)
+        #expect(route.usage == Usage(input: 900, output: 80))
+    }
+
+    @Test(arguments: [("Safari", "Mail"), ("none", "none"), ("Safari", "none")])
+    func dropsAppWhenOrdersDisagreeOrNone(forward: String, backward: String) async throws {
+        let transport = FakeTransport(body: routeReply(app: forward, reversed: backward))
+        let route = try await JevReflexes(client: makeClient(transport)).route("open it", apps: ["Safari", "Mail"])
+        #expect(route.app == nil && route.appProbability == nil)
+    }
+
+    @Test func mapsScrollAndKeys() async throws {
+        let transport = FakeTransport([.init(status: 200, body: routeReply(intent: "scroll", direction: "down")),
+                                       .init(status: 200, body: routeReply(intent: "press_keys", keys: "cmd+n"))])
+        let reflexes = JevReflexes(client: makeClient(transport))
+        let scroll = try await reflexes.route("scroll down", apps: ["Safari"])
+        #expect(scroll.intent == .scroll && scroll.direction == .down)
+        let keys = try await reflexes.route("press command n", apps: ["Safari"])
+        #expect(keys.intent == .pressKeys && keys.keys == "cmd+n" && keys.keysProbability == 0.98)
+    }
+
+    @Test func unknownIntentIsInvalidOutput() async {
+        let transport = FakeTransport(body: routeReply(intent: "dance"))
+        await #expect(throws: SuperdiveError.invalidOutput("Jev returned no known intent")) {
+            try await JevReflexes(client: makeClient(transport)).route("dance", apps: ["Safari"])
+        }
+    }
+}

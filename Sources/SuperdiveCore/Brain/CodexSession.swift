@@ -1,0 +1,601 @@
+import Foundation
+import Synchronization
+
+/// One ephemeral Codex thread for one task, on the shared `codex app-server` (`CodexBrain.open()`).
+///
+/// The thread carries the Brain's streaming system prompt as its base instructions. Every turn is a `turn/start` on
+/// the same thread, so Codex keeps the earlier turns and the prompt cache stays warm. The first turn carries the whole
+/// request; later ones only what changed: the re-plan reason (or "Continue"), the new screen, the history lines added
+/// since (`BrainRequest.history` is the full history every turn), and the heard transcript when it changed. The
+/// screenshot goes inline as a `data:` URL, a JPEG at most 768 px on its long side: nothing touches disk. Text deltas
+/// are assembled into lines, and each step is validated and yielded as soon as its line is complete. The end line
+/// yields `.end`; `turn/completed` without it, a bad line, a failed turn or a timeout fails the turn with a
+/// `SuperdiveError`. A turn's stream keeps the session alive until it finishes, and turns start in the order
+/// `turn(_:)` was called.
+///
+/// Stopping a turn early keeps the session open. When a turn's consumer drops its stream before the end line, the
+/// turn is interrupted (`turn/interrupt`) and its remaining notifications are absorbed until its `turn/completed`.
+/// A `turn/start` while the thread still runs a turn would steer that turn instead of starting a new one (observed
+/// on 0.164.0: the response carries the running turn's id), so a newer turn first waits for the older one's
+/// `turn/completed`: an older turn that didn't answer is interrupted, and one that answered gets `settleTimeout` to
+/// finish on its own before it is interrupted too. Each turn gets at most one interrupt, always before the next
+/// `turn/start`. An interrupted turn must complete within `interruptTimeout`, or the session closes and the server,
+/// which is stuck, is let go. A dropped turn that wasn't started yet is never started. `close()` interrupts a running
+/// turn and unsubscribes from the thread without waiting on the server's pipe; Codex then unloads the thread once it is
+/// idle (it can't archive or delete an ephemeral thread). A session released without `close()` does the same.
+///
+/// Effort is fixed for the session. A turn that asks for more is noted in `ignoredEffort` and still runs at the
+/// starting effort: raised effort forces long thinking on re-plans.
+public actor CodexSession: BrainSession {
+    public nonisolated let model: String
+    public nonisolated let effort: String
+    public nonisolated let threadID: String
+    /// The instruction files Codex loaded into the thread besides its base instructions, as `thread/start` reported
+    /// them: the user's global `AGENTS.md` when they have one. No override keeps it out; the base instructions tell the
+    /// model to ignore it (`CodexProtocol.baseInstructions`). For diagnostics.
+    public nonisolated let instructionSources: [String]
+    /// `turn/start` requests sent so far.
+    public private(set) var turnsSent = 0
+    /// Interrupts sent so far: turns dropped, superseded or closed before their `turn/completed`.
+    public private(set) var interruptsSent = 0
+    /// The highest effort a turn asked for above `effort`, which this session did not apply.
+    public private(set) var ignoredEffort: String?
+    /// Token usage of the latest model request on this thread. An interrupted turn's report is skipped: Codex sends one
+    /// with the previous request's numbers when a turn is interrupted.
+    public private(set) var lastUsage: CodexUsage?
+    /// The final status of each interrupted turn, oldest first: "interrupted", or "completed" when the interrupt came
+    /// too late. For diagnostics and tests.
+    private(set) var interruptedStatuses: [String] = []
+    /// The turn of each usage report, oldest first, interrupted turns' skipped. Codex reports once per model request,
+    /// so a turn listed twice made a second request (it called a tool). For diagnostics and tests.
+    private(set) var usageReports: [String] = []
+
+    private let server: CodexAppServer
+    private let events: AsyncStream<CodexEvent>
+    private let timeout: Duration
+    /// How long an interrupted turn may take to complete before the server counts as stuck.
+    nonisolated let interruptTimeout: Duration
+    private let settleTimeout: Duration
+    private let maxSteps: Int
+    private let imageMaxSide: Int
+    private var reader: Task<Void, Never>?
+    /// The turn the thread runs: `turn/start` sent and `turn/completed` not seen. It stays here after it ended for
+    /// its consumer (end line, failure, superseded, dropped) to absorb the rest of its notifications.
+    private var current: Turn?
+    /// Notifications that came before the current turn's `turn/start` answer said its id.
+    private var early: [CodexEvent] = []
+    private var closed = false
+    /// Set when the server process ended under the session, or an interrupted turn never completed.
+    private var failure: SuperdiveError?
+    /// The server process ended, and the thread with it.
+    private var serverGone = false
+    private var sentTask: String?
+    private var sentHistoryCount = 0
+    private var sentHeard: String?
+    private var turnNumbers = 0
+    /// Codex's ids of the turns that were sent an interrupt.
+    private var interruptedTurns: Set<String> = []
+    /// `begin` waiting for the current turn to complete.
+    private var waiter: (token: Int, continuation: CheckedContinuation<Void, Never>)?
+    private var waiterTokens = 0
+    /// New turns and dropped streams in the order they happened, handled one at a time.
+    private nonisolated let commands: AsyncStream<Command>
+    private nonisolated let commandSink: AsyncStream<Command>.Continuation
+    private nonisolated let pumpStarted = Mutex(false)
+
+    static let label = HarnessKind.codex.label
+    static let missingEndLine = SuperdiveError.invalidOutput("Codex's answer ended without its end line.")
+    static let effortLevels = ["low", "medium", "high", "xhigh", "max"]
+
+    enum Command: Sendable {
+        case begin(PendingTurn)
+        case abandon(TurnHandle)
+    }
+
+    struct PendingTurn: Sendable {
+        let request: BrainRequest
+        let continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation
+        let handle: TurnHandle
+    }
+
+    /// Identifies one `turn(_:)` call to its stream's termination handler.
+    final class TurnHandle: Sendable {
+        private let flag = Atomic(false)
+
+        var dropped: Bool { flag.load(ordering: .acquiring) }
+        func drop() { flag.store(true, ordering: .releasing) }
+    }
+
+    final class Turn {
+        let number: Int
+        let handle: TurnHandle
+        /// Codex's turn id, once `turn/start` answered.
+        var id: String?
+        var continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation?
+        var assembler = PlanLineAssembler()
+        var item: String?
+        var steps = 0
+        var sawText = false
+        /// Whether the end line was read.
+        var ended = false
+        var completed = false
+        /// Whether its interrupt was sent. One per turn.
+        var interrupted = false
+        /// The last error Codex retried after, which explains a turn that then times out.
+        var retryError: CodexTurnError?
+        /// The turn's deadline while its consumer reads it.
+        var timer: Task<Void, Never>?
+        /// Once interrupted, the deadline for its `turn/completed`.
+        var interruptTimer: Task<Void, Never>?
+
+        init(number: Int, handle: TurnHandle, continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation) {
+            self.number = number
+            self.handle = handle
+            self.continuation = continuation
+        }
+
+        func stopTimers() {
+            timer?.cancel()
+            timer = nil
+            interruptTimer?.cancel()
+            interruptTimer = nil
+        }
+    }
+
+    /// What a turn sends, and what it counts as sent once Codex accepted it.
+    struct Outgoing {
+        let params: Data
+        let task: String
+        let historyCount: Int
+        let heard: String?
+    }
+
+    init(server: CodexAppServer, threadID: String, events: AsyncStream<CodexEvent>, instructionSources: [String],
+         model: String, effort: String, timeout: Duration, interruptTimeout: Duration, settleTimeout: Duration,
+         maxSteps: Int, imageMaxSide: Int) {
+        self.server = server
+        self.threadID = threadID
+        self.events = events
+        self.instructionSources = instructionSources
+        self.model = model
+        self.effort = effort
+        self.timeout = timeout
+        self.interruptTimeout = interruptTimeout
+        self.settleTimeout = settleTimeout
+        self.maxSteps = maxSteps
+        self.imageMaxSide = imageMaxSide
+        (commands, commandSink) = AsyncStream.makeStream(of: Command.self)
+    }
+
+    /// Starts the server if needed and a thread on it. `interruptTimeout` defaults to the smaller of `timeout` and 15 s:
+    /// Codex completes an interrupted turn within milliseconds.
+    static func open(on server: CodexAppServer, model: String, effort: String, timeout: Duration,
+                     interruptTimeout: Duration? = nil, settleTimeout: Duration = .seconds(2), maxSteps: Int,
+                     imageMaxSide: Int = BrainImage.replanMaxSide) async throws -> CodexSession {
+        let (thread, events, sources) = try await server.startThread(model: model)
+        let session = CodexSession(server: server, threadID: thread, events: events, instructionSources: sources,
+                                   model: model, effort: effort, timeout: timeout,
+                                   interruptTimeout: interruptTimeout ?? min(timeout, .seconds(15)),
+                                   settleTimeout: settleTimeout, maxSteps: maxSteps, imageMaxSide: imageMaxSide)
+        await session.startReading()
+        return session
+    }
+
+    /// Lets the thread go when the session is released without `close()`: nothing that absorbs a turn holds it.
+    isolated deinit {
+        commandSink.finish()
+        reader?.cancel()
+        let turn = current
+        if let turn {
+            turn.stopTimers()
+            turn.continuation?.finish(throwing: CancellationError())
+        }
+        guard !closed, !serverGone else { return }
+        let server = server, thread = threadID
+        let interrupting = turn.flatMap { $0.completed || $0.interrupted ? nil : $0.id }
+        Task { await server.release(thread: thread, interrupting: interrupting) }
+    }
+
+    /// Whether the session can take another turn.
+    public var isOpen: Bool { !closed && failure == nil }
+
+    /// Whether the thread is running a turn, including a dropped one being absorbed.
+    var isTurnRunning: Bool { current != nil }
+
+    /// Whether a new turn waits for the previous one's `turn/completed`.
+    var isWaitingForCompletion: Bool { waiter != nil }
+
+    /// Starts a turn. Turns are meant to run one after another; a turn started while another is still streaming
+    /// supersedes it (the older stream ends with `CancellationError` and the older turn is interrupted). Dropping
+    /// the stream before its end interrupts the turn and leaves the session open for the next one.
+    public nonisolated func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: PlanEvent.self, throwing: (any Error).self)
+        let handle = TurnHandle()
+        // Holds the session strongly until the turn finishes, which releases this handler.
+        continuation.onTermination = { termination in
+            guard case .cancelled = termination else { return }
+            handle.drop()
+            self.commandSink.yield(.abandon(handle))
+        }
+        startPump()
+        commandSink.yield(.begin(PendingTurn(request: request, continuation: continuation, handle: handle)))
+        return stream
+    }
+
+    private nonisolated func startPump() {
+        guard pumpStarted.withLock({ started in
+            defer { started = true }
+            return !started
+        }) else { return }
+        let commands = commands
+        Task { [weak self] in
+            for await command in commands {
+                guard let self else {
+                    if case .begin(let pending) = command { pending.continuation.finish(throwing: CancellationError()) }
+                    continue
+                }
+                switch command {
+                case .begin(let pending): await self.begin(pending)
+                case .abandon(let handle): await self.abandon(handle)
+                }
+            }
+        }
+    }
+
+    /// Interrupts the running turn, unsubscribes from the thread and ends the session. Open turns end with
+    /// `CancellationError`.
+    public func close() async {
+        guard !closed else { return }
+        closed = true
+        let turn = current
+        current = nil
+        early = []
+        var interrupting: String?
+        if let turn {
+            turn.stopTimers()
+            finish(turn, throwing: failure ?? CancellationError())
+            if let id = turn.id, !turn.completed, !turn.interrupted {
+                noteInterrupt(turn, id: id)
+                interrupting = id
+            }
+        }
+        wake()
+        reader?.cancel()
+        guard !serverGone else { return }
+        await server.release(thread: threadID, interrupting: interrupting)
+    }
+
+    // MARK: Starting turns
+
+    private func begin(_ pending: PendingTurn) async {
+        // Dropped before it started: nothing to send, and its `.abandon` finds nothing to interrupt.
+        if pending.handle.dropped { return }
+        let continuation = pending.continuation
+        if let refusal = refusal() { return continuation.finish(throwing: refusal) }
+        noteEffort(pending.request.effort)
+        if let older = current {
+            finish(older, throwing: CancellationError())
+            await settle(older)
+            if let refusal = refusal() { return continuation.finish(throwing: refusal) }
+            if pending.handle.dropped { return }
+        }
+        let outgoing = outgoing(for: pending.request)
+        turnNumbers += 1
+        let turn = Turn(number: turnNumbers, handle: pending.handle, continuation: continuation)
+        current = turn
+        early = []
+        let number = turn.number, timeout = timeout
+        turn.timer = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            await self?.timedOut(number)
+        }
+        turnsSent += 1
+        do {
+            let result = try await server.call("turn/start", params: outgoing.params, timeout: timeout)
+            guard current === turn else {
+                // Closed or timed out while Codex started it: stop it rather than let it run to its end.
+                if closed, !serverGone, !turn.interrupted, let id = CodexProtocol.turnID(inTurnStart: result) {
+                    noteInterrupt(turn, id: id)
+                    await server.send("turn/interrupt", params: CodexProtocol.interrupt(thread: threadID, turn: id))
+                }
+                return
+            }
+            guard let id = CodexProtocol.turnID(inTurnStart: result) else {
+                throw SuperdiveError.invalidOutput("Codex started a turn without an id.")
+            }
+            turn.id = id
+            commit(outgoing)
+            let held = early
+            early = []
+            for event in held { receive(event) }
+        } catch {
+            guard current === turn else { return }
+            current = nil
+            early = []
+            finish(turn, throwing: Self.map(error, model: model))
+        }
+    }
+
+    /// Waits until Codex finished `older`: a `turn/start` before that would steer it. A turn that didn't answer is
+    /// interrupted now; one that answered gets `settleTimeout` to complete on its own. The interrupt's deadline ends
+    /// the wait when it never completes.
+    private func settle(_ older: Turn) async {
+        if !older.ended {
+            await interrupt(older)
+        } else if !(await completion(of: older, within: settleTimeout)) {
+            await interrupt(older)
+        }
+        while !older.completed, refusal() == nil { await completion(of: older, within: nil) }
+    }
+
+    /// Waits for `turn/completed` of `turn`, up to `limit`. Also returns when the session closes or fails.
+    @discardableResult
+    private func completion(of turn: Turn, within limit: Duration?) async -> Bool {
+        guard !turn.completed, refusal() == nil else { return turn.completed }
+        waiterTokens += 1
+        let token = waiterTokens
+        var timer: Task<Void, Never>?
+        if let limit {
+            timer = Task { [weak self] in
+                do { try await Task.sleep(for: limit) } catch { return }
+                await self?.wake(token)
+            }
+        }
+        await withCheckedContinuation { continuation in waiter = (token, continuation) }
+        timer?.cancel()
+        return turn.completed
+    }
+
+    private func wake(_ token: Int? = nil) {
+        guard let waiter, token == nil || waiter.token == token else { return }
+        self.waiter = nil
+        waiter.continuation.resume()
+    }
+
+    /// A turn's consumer dropped its stream before the end. A turn that isn't current either never started (`begin`
+    /// skipped it) or already completed: nothing to do. The current one stops streaming and, unless it answered, is
+    /// interrupted; it stays current to absorb the rest of its notifications.
+    private func abandon(_ handle: TurnHandle) async {
+        guard let turn = current, turn.handle === handle else { return }
+        finish(turn, throwing: CancellationError())
+        guard !turn.ended else { return }
+        await interrupt(turn)
+    }
+
+    /// Sends the turn's one interrupt and starts the deadline for its `turn/completed`.
+    private func interrupt(_ turn: Turn) async {
+        guard !turn.interrupted, !turn.completed, let id = turn.id else { return }
+        noteInterrupt(turn, id: id)
+        let number = turn.number, deadline = interruptTimeout
+        turn.interruptTimer = Task { [weak self] in
+            do { try await Task.sleep(for: deadline) } catch { return }
+            await self?.interruptTimedOut(number)
+        }
+        await server.send("turn/interrupt", params: CodexProtocol.interrupt(thread: threadID, turn: id))
+    }
+
+    private func noteInterrupt(_ turn: Turn, id: String) {
+        turn.interrupted = true
+        interruptsSent += 1
+        interruptedTurns.insert(id)
+    }
+
+    /// The first turn carries the whole request; later ones only what changed since the last turn Codex accepted.
+    private func outgoing(for request: BrainRequest) -> Outgoing {
+        let first = sentTask == nil
+        let history = request.history
+        let newHistory = history.count >= sentHistoryCount ? Array(history.dropFirst(sentHistoryCount)) : history
+        let heard = request.heard?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let heardChanged = heard?.isEmpty == false && heard != sentHeard
+        let taskChanged = sentTask != nil && sentTask != request.task
+        let image = request.observation.map { BrainImage.fitted($0.frame, maxSide: imageMaxSide) }
+        let prompt = first
+            ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines)
+            : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
+                                   taskChanged: taskChanged, screenshotAttached: image != nil)
+        let url = image.map { "data:\($0.format.mimeType);base64,\($0.data.base64EncodedString())" }
+        return Outgoing(params: CodexProtocol.turnStart(thread: threadID, text: prompt, imageURL: url, effort: effort),
+                        task: request.task, historyCount: history.count, heard: heardChanged ? heard : nil)
+    }
+
+    private func commit(_ outgoing: Outgoing) {
+        sentTask = outgoing.task
+        sentHistoryCount = outgoing.historyCount
+        if let heard = outgoing.heard { sentHeard = heard }
+    }
+
+    private func noteEffort(_ requested: String?) {
+        let levels = Self.effortLevels
+        guard let requested, let asked = levels.firstIndex(of: requested), let current = levels.firstIndex(of: effort),
+              asked > current else { return }
+        if let noted = ignoredEffort.flatMap(levels.firstIndex(of:)), noted >= asked { return }
+        ignoredEffort = requested
+    }
+
+    private func refusal() -> (any Error)? {
+        if let failure { return failure }
+        return closed ? CancellationError() : nil
+    }
+
+    // MARK: Reading
+
+    func startReading() {
+        guard reader == nil else { return }
+        let events = events
+        reader = Task { [weak self] in
+            for await event in events {
+                guard let self else { return }
+                await self.receive(event)
+            }
+        }
+    }
+
+    private func receive(_ event: CodexEvent) {
+        switch event {
+        case .delta(let id, let item, let text):
+            guard let turn = route(event, turn: id) else { return }
+            delta(text, item: item, in: turn)
+        case .error(let id, let error, let willRetry):
+            guard let turn = route(event, turn: id) else { return }
+            if willRetry { turn.retryError = error } else { finish(turn, throwing: Self.classify(error, model: model)) }
+        case .completed(let id, let status, let error, let text):
+            guard let turn = route(event, turn: id) else { return }
+            complete(turn, status: status, error: error, text: text)
+        case .usage(let id, let usage):
+            guard !interruptedTurns.contains(id) else { return }
+            lastUsage = usage
+            usageReports.append(id)
+        case .serverEnded(let end):
+            serverEnded(end)
+        }
+    }
+
+    /// The current turn when the event is its, else nil. Events for a turn whose id isn't known yet are held.
+    private func route(_ event: CodexEvent, turn id: String) -> Turn? {
+        guard let turn = current else { return nil }
+        guard let known = turn.id else {
+            early.append(event)
+            return nil
+        }
+        return known == id ? turn : nil
+    }
+
+    private func delta(_ text: String, item: String, in turn: Turn) {
+        guard turn.continuation != nil else { return }
+        // A new agent message starts a new line.
+        if let previous = turn.item, previous != item, let line = turn.assembler.flush() { handle(line, in: turn) }
+        turn.item = item
+        turn.sawText = true
+        for line in turn.assembler.append(text) { handle(line, in: turn) }
+    }
+
+    private func handle(_ line: String, in turn: Turn) {
+        guard let continuation = turn.continuation else { return }
+        do {
+            switch try PlanLine.parse(line, index: turn.steps, maxSteps: maxSteps, kind: .codex) {
+            case .skip: break
+            case .step(let step):
+                turn.steps += 1
+                continuation.yield(.step(step))
+            case .end(let reply, let more):
+                end(turn, reply: reply, more: more)
+            case .plan(let plan):
+                guard turn.steps == 0 else {
+                    return finish(turn, throwing: SuperdiveError.invalidOutput("Codex mixed two plan formats."))
+                }
+                for step in plan.steps { continuation.yield(.step(step)) }
+                end(turn, reply: plan.reply, more: plan.more)
+            }
+        } catch {
+            finish(turn, throwing: error)
+        }
+    }
+
+    /// Detaches the turn before yielding `.end`, so a consumer that stops right at `.end` doesn't interrupt a turn
+    /// that already answered.
+    private func end(_ turn: Turn, reply: String?, more: Bool) {
+        turn.ended = true
+        turn.timer?.cancel()
+        turn.timer = nil
+        guard let continuation = turn.continuation else { return }
+        turn.continuation = nil
+        continuation.onTermination = nil
+        continuation.yield(.end(reply: reply, more: more))
+        continuation.finish()
+    }
+
+    private func complete(_ turn: Turn, status: String, error: CodexTurnError?, text: String?) {
+        turn.completed = true
+        turn.interruptTimer?.cancel()
+        turn.interruptTimer = nil
+        if current === turn { current = nil }
+        if turn.interrupted { interruptedStatuses.append(status) }
+        wake()
+        guard turn.continuation != nil else { return } // already ended, failed, superseded or dropped
+        if status == "failed" {
+            return finish(turn, throwing: Self.classify(error ?? CodexTurnError(message: ""), model: model))
+        }
+        if let line = turn.assembler.flush() { handle(line, in: turn) }
+        if turn.continuation != nil, !turn.sawText, let text {
+            // No deltas arrived: read the final answer instead.
+            for line in text.split(whereSeparator: PlanLineAssembler.isLineBreak) { handle(String(line), in: turn) }
+        }
+        guard turn.continuation != nil else { return }
+        finish(turn, throwing: Self.missingEndLine)
+    }
+
+    private func serverEnded(_ end: CodexAppServer.End) {
+        serverGone = true
+        switch end {
+        case .shutdown: closed = true
+        case .died(let stderr):
+            failure = failure ?? HarnessErrors.classify(stderr, kind: .codex, model: model, markers: .codex)
+        case .unresponsive: failure = failure ?? .timeout(Self.label)
+        }
+        if let turn = current {
+            turn.stopTimers()
+            finish(turn, throwing: refusal() ?? CancellationError())
+        }
+        current = nil
+        early = []
+        wake()
+    }
+
+    private func timedOut(_ number: Int) async {
+        guard let turn = current, turn.number == number, turn.continuation != nil else { return }
+        finish(turn, throwing: Self.timeoutError(turn.retryError, model: model))
+        await close()
+    }
+
+    /// An interrupted turn never completed: the thread may still be running it, and a `turn/start` would steer it.
+    /// Codex completes an interrupted turn within milliseconds, so the server is stuck: it goes too.
+    private func interruptTimedOut(_ number: Int) async {
+        guard let turn = current, turn.number == number, !turn.completed else { return }
+        failure = failure ?? .timeout(Self.label)
+        await server.unresponsive(thread: threadID)
+        await close()
+    }
+
+    private func finish(_ turn: Turn, throwing error: (any Error)?) {
+        turn.timer?.cancel()
+        turn.timer = nil
+        guard let continuation = turn.continuation else { return }
+        turn.continuation = nil
+        if let error { continuation.finish(throwing: error) } else { continuation.finish() }
+    }
+
+    // MARK: Errors
+
+    /// A failed turn's error: `codexErrorInfo` gives the status when it has one, and the message (which often embeds
+    /// the API error as JSON) and its details give the rest.
+    static func classify(_ error: CodexTurnError, model: String) -> SuperdiveError {
+        var status = error.httpStatus
+        switch error.info {
+        case "usageLimitExceeded", "rateLimitExceeded": status = 429
+        case "unauthorized": status = 401
+        case "serverOverloaded": status = 529
+        default: break
+        }
+        return CodexBrain.classify(error.message, details: error.details, status: status, model: model)
+    }
+
+    /// A timeout still reports the cause when Codex was retrying because it is signed out, offline or out of quota.
+    static func timeoutError(_ retry: CodexTurnError?, model: String) -> SuperdiveError {
+        guard let retry else { return .timeout(label) }
+        let error = classify(retry, model: model)
+        if case .harnessSignedOut = error { return error }
+        if case .brain(let message) = error, message.contains("network") || message.contains("usage limit") { return error }
+        return .timeout(label)
+    }
+
+    /// Server and transport failures as user-facing errors.
+    static func map(_ error: any Error, model: String) -> any Error {
+        switch error {
+        case CodexRPCError.ended(let stderr): HarnessErrors.classify(stderr, kind: .codex, model: model, markers: .codex)
+        case CodexRPCError.response(_, let message): CodexBrain.classify(message, model: model)
+        case CodexRPCError.timedOut: SuperdiveError.timeout(label)
+        case CodexRPCError.unavailable: SuperdiveError.brain("Codex isn't running.")
+        default: HarnessErrors.map(error, kind: .codex)
+        }
+    }
+}

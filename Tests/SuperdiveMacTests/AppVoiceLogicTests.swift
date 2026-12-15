@@ -1,0 +1,325 @@
+import Foundation
+import SuperdiveCore
+import Testing
+
+// The Talk shortcut's pure pieces, compiled in through the AppUIShared*.swift symlinks (Sources/Superdive/Logic).
+
+@Suite struct ListenStateTests {
+    /// A state with session 1 open and listening.
+    func listening() -> ListenState {
+        var state = ListenState()
+        _ = state.open()
+        _ = state.opened(1)
+        return state
+    }
+
+    @Test func talkOpensOneSessionAtATime() {
+        var state = ListenState()
+        #expect(!state.micLive)
+        let first = state.open()
+        #expect(first == 1)
+        #expect(state.micLive, "the mic opens before Scribe connects, so the indicator is on at once")
+        let second = state.open()
+        #expect(second == nil)
+        let opened = state.opened(1)
+        #expect(opened == .listen)
+        #expect(state.phase == .live)
+    }
+
+    @Test func partialsAreShownButNeverRun() {
+        var state = listening()
+        let early = state.receive(.partial("open the"), from: 1)
+        let later = state.receive(.partial(" open the calculator "), from: 1)
+        #expect(early == nil && later == nil)
+        #expect(state.partial == "open the calculator")
+        #expect(state.micLive)
+    }
+
+    @Test func theFirstSentenceRunsAndClosesTheMic() {
+        var state = listening()
+        _ = state.receive(.partial("open calculator"), from: 1)
+        let sentence = state.receive(.committed(" Open Calculator. "), from: 1)
+        #expect(sentence == "Open Calculator.")
+        #expect(!state.micLive)
+        #expect(state.partial.isEmpty)
+        let more = state.receive(.committed("and compute 12 times 7"), from: 1)
+        #expect(more == nil, "one request per session")
+        let ending = state.ended(1)
+        #expect(ending == nil, "a session that gave its sentence ends quietly")
+    }
+
+    @Test func silenceEndsTheSessionAsTalkAgainWould() {
+        var state = listening()
+        let ends = state.idle(1)
+        #expect(ends)
+        #expect(state.phase == .finishing)
+        #expect(state.micLive, "on until Ears has ended the session")
+        let ending = state.ended(1)
+        #expect(ending == .nothingHeard, "nothing heard is not a failure")
+        #expect(!state.micLive)
+        #expect(ListenState.idleTimeout == .seconds(10))
+    }
+
+    @Test func silenceLeavesWordsAndOtherSessionsAlone() {
+        var state = listening()
+        _ = state.receive(.partial("open the"), from: 1)
+        let whileTalking = state.idle(1)
+        #expect(!whileTalking, "words being said are Scribe's to commit")
+        #expect(state.phase == .live)
+        let unknown = state.idle(2)
+        #expect(!unknown, "an older or unknown session")
+        var connecting = ListenState()
+        _ = connecting.open()
+        let whileConnecting = connecting.idle(1)
+        #expect(!whileConnecting, "not while Scribe is connecting")
+        var finishing = listening()
+        _ = finishing.finish()
+        let whileFinishing = finishing.idle(1)
+        #expect(!whileFinishing, "Talk again is already ending it")
+        _ = state.drop()
+        let afterStop = state.idle(1)
+        #expect(!afterStop)
+    }
+
+    @Test func anEmptyCommitKeepsListening() {
+        var state = listening()
+        let silence = state.receive(.committed("  "), from: 1)
+        #expect(silence == nil)
+        #expect(state.micLive)
+        let sentence = state.receive(.committed("scroll down"), from: 1)
+        #expect(sentence == "scroll down")
+    }
+
+    @Test func stopDropsWhatWasSaid() {
+        var state = listening()
+        _ = state.receive(.partial("delete all my"), from: 1)
+        let dropped = state.drop()
+        #expect(dropped)
+        #expect(!state.micLive)
+        #expect(state.partial.isEmpty)
+        let late = state.receive(.committed("delete all my files"), from: 1)
+        #expect(late == nil, "a commit still in flight never runs")
+        let ending = state.ended(1)
+        #expect(ending == nil)
+        let again = state.drop()
+        #expect(!again)
+    }
+
+    @Test func anOlderSessionsEventsAreIgnored() {
+        var state = ListenState()
+        _ = state.open()
+        _ = state.drop()
+        let newer = state.open()
+        #expect(newer == 2)
+        let staleOpen = state.opened(1)
+        let staleSentence = state.receive(.committed("open Safari"), from: 1)
+        let staleEnding = state.ended(1, error: SuperdiveError.scribe("Can't reach ElevenLabs."))
+        #expect(staleOpen == .close)
+        #expect(staleSentence == nil)
+        #expect(staleEnding == nil)
+        #expect(state.micLive, "the newer session is untouched")
+        let opened = state.opened(2)
+        let sentence = state.receive(.committed("open Mail"), from: 2)
+        #expect(opened == .listen)
+        #expect(sentence == "open Mail")
+    }
+
+    @Test func talkAgainCommitsWhatIsInFlight() {
+        var state = listening()
+        _ = state.receive(.partial("open calc"), from: 1)
+        let flushNow = state.finish()
+        #expect(flushNow)
+        #expect(state.phase == .finishing)
+        #expect(state.micLive, "on until the last words are in")
+        let again = state.finish()
+        #expect(!again, "a second press changes nothing")
+        let sentence = state.receive(.committed("open Calculator"), from: 1)
+        #expect(sentence == "open Calculator")
+    }
+
+    @Test func talkAgainWithNothingCommittedEndsQuietly() {
+        var state = listening()
+        _ = state.finish()
+        let ending = state.ended(1)
+        #expect(ending == .nothingHeard)
+        #expect(!state.micLive)
+    }
+
+    @Test func talkAgainWhileConnectingFlushesOnceOpen() {
+        var state = ListenState()
+        _ = state.open()
+        let flushNow = state.finish()
+        #expect(!flushNow, "nothing to flush before Ears listens")
+        let opened = state.opened(1)
+        #expect(opened == .finish)
+        let sentence = state.receive(.committed("open Notes"), from: 1)
+        #expect(sentence == "open Notes", "words buffered while connecting still run")
+    }
+
+    @Test func stopWhileConnectingClosesWhatOpens() {
+        var state = ListenState()
+        _ = state.open()
+        _ = state.drop()
+        let opened = state.opened(1)
+        let ending = state.ended(1, error: CancellationError())
+        #expect(opened == .close)
+        #expect(ending == nil)
+    }
+
+    @Test func failuresSayWhyAndWhereToFixThem() {
+        var state = ListenState()
+        _ = state.open()
+        let noMic = state.ended(1, error: SuperdiveError.permission("Microphone"))
+        #expect(noMic == .failed(VoiceProblem(message: "Superdive needs the Microphone to hear you. Allow it in Setup.",
+                                               needsSetup: true)))
+
+        _ = state.open()
+        _ = state.opened(2)
+        _ = state.receive(.error(.auth, "invalid api key"), from: 2)
+        let rejected = state.ended(2)
+        #expect(rejected == .failed(.rejectedKey))
+
+        _ = state.open()
+        _ = state.opened(3)
+        _ = state.receive(.error(.quotaExceeded, ""), from: 3)
+        _ = state.receive(.warning("keyterms rejected"), from: 3)
+        let quota = state.ended(3)
+        #expect(quota == .failed(VoiceProblem(message: "Your ElevenLabs quota is used up.", needsSetup: false)))
+    }
+
+    @Test func silenceIsNotAFailure() {
+        var state = listening()
+        _ = state.receive(.error(.insufficientAudioActivity, ""), from: 1)
+        let quiet = state.ended(1)
+        #expect(quiet == .nothingHeard)
+
+        _ = state.open()
+        let cancelled = state.ended(2, error: CancellationError())
+        #expect(cancelled == .nothingHeard)
+    }
+
+    @Test func aSentenceAfterAnErrorStillRuns() {
+        var state = listening()
+        _ = state.receive(.error(.transcriber, "hiccup"), from: 1)
+        let sentence = state.receive(.committed("open Music"), from: 1)
+        let ending = state.ended(1)
+        #expect(sentence == "open Music")
+        #expect(ending == nil)
+    }
+
+    @Test func voiceProblemsFromWhatEarsThrows() {
+        #expect(VoiceProblem(SuperdiveError.missingKey("ElevenLabs")) == .missingKey)
+        #expect(VoiceProblem.missingKey.needsSetup)
+        #expect(VoiceProblem(SuperdiveError.permission("Screen Recording"))
+            == VoiceProblem(message: "Superdive needs Screen Recording to hear the computer. Allow it in Setup.", needsSetup: true))
+        #expect(VoiceProblem(ScribeErrorKind.auth.userError()) == .rejectedKey)
+        #expect(VoiceProblem(SuperdiveError.scribe("Can't reach ElevenLabs. Check your internet connection."))
+            == VoiceProblem(message: "Can't reach ElevenLabs. Check your internet connection.", needsSetup: false))
+        #expect(VoiceProblem(SuperdiveError.refused("No microphone is connected.")).message == "No microphone is connected.")
+    }
+}
+
+@Suite struct SpeculationTimerTests {
+    let start = ContinuousClock.now
+    func at(_ milliseconds: Int) -> ContinuousClock.Instant { start + .milliseconds(milliseconds) }
+
+    @Test func aPartialThatHoldsStillFor250msIsPlannedAhead() {
+        var timer = SpeculationTimer()
+        timer.heard("email Anna that I'm late", at: at(0))
+        #expect(timer.deadline == at(250))
+        let early = timer.fire(at: at(249), busy: false)
+        let due = timer.fire(at: at(250), busy: false)
+        #expect(early == nil)
+        #expect(due == "email Anna that I'm late")
+        #expect(timer.deadline == nil)
+        let again = timer.fire(at: at(600), busy: false)
+        #expect(again == nil, "handed out once")
+    }
+
+    @Test func theSameWordsAgainKeepTheirDeadline() {
+        var timer = SpeculationTimer()
+        timer.heard("email Anna that", at: at(0))
+        timer.heard(" email Anna that ", at: at(200))
+        #expect(timer.deadline == at(250))
+        let due = timer.fire(at: at(250), busy: false)
+        #expect(due == "email Anna that")
+    }
+
+    @Test func newWordsRestartTheWait() {
+        var timer = SpeculationTimer()
+        timer.heard("email Anna that", at: at(0))
+        timer.heard("email Anna that I'm", at: at(200))
+        let early = timer.fire(at: at(250), busy: false)
+        let due = timer.fire(at: at(450), busy: false)
+        #expect(early == nil)
+        #expect(due == "email Anna that I'm")
+    }
+
+    @Test func fewerThanThreeWordsAreNotPlanned() {
+        var timer = SpeculationTimer()
+        timer.heard("open Mail", at: at(0))
+        #expect(timer.deadline == nil)
+        timer.heard("open the Mail", at: at(100))
+        timer.heard("", at: at(200))
+        #expect(timer.deadline == nil, "an emptied partial drops the pending one")
+        let due = timer.fire(at: at(1000), busy: false)
+        #expect(due == nil)
+    }
+
+    @Test func nothingIsPlannedWhileATaskRuns() {
+        var timer = SpeculationTimer()
+        timer.heard("make it say twenty minutes", at: at(0))
+        let busy = timer.fire(at: at(300), busy: true)
+        #expect(busy == nil)
+        #expect(timer.pending == nil)
+        timer.heard("make it say twenty minutes", at: at(400))
+        let due = timer.fire(at: at(650), busy: false)
+        #expect(due == "make it say twenty minutes", "words skipped while busy don't count as prepared")
+    }
+
+    @Test func commitStopAndTalkAgainCancelThePendingOne() {
+        var timer = SpeculationTimer()
+        timer.heard("open the downloads folder", at: at(0))
+        timer.cancel()
+        #expect(timer.deadline == nil)
+        let due = timer.fire(at: at(300), busy: false)
+        #expect(due == nil)
+    }
+
+    @Test func wordsAlreadyPreparedAreNotPreparedAgain() {
+        var timer = SpeculationTimer()
+        timer.heard("open the downloads folder", at: at(0))
+        let first = timer.fire(at: at(250), busy: false)
+        #expect(first == "open the downloads folder")
+        timer.heard("open the downloads folder", at: at(300))
+        #expect(timer.deadline == nil)
+
+        // Different words replace the Pilot's plan, so going back to the first words plans them again.
+        timer.heard("open the documents folder", at: at(400))
+        let second = timer.fire(at: at(650), busy: false)
+        timer.heard("open the downloads folder", at: at(700))
+        let third = timer.fire(at: at(950), busy: false)
+        #expect(second == "open the documents folder")
+        #expect(third == "open the downloads folder")
+    }
+
+    @Test func aNewSessionForgetsWhatWasPrepared() {
+        var timer = SpeculationTimer()
+        timer.heard("open the downloads folder", at: at(0))
+        _ = timer.fire(at: at(250), busy: false)
+        timer.reset()
+        timer.heard("open the downloads folder", at: at(5000))
+        let due = timer.fire(at: at(5250), busy: false)
+        #expect(due == "open the downloads folder")
+    }
+}
+
+@Suite struct AudioFileOptionTests {
+    @Test func audioFileIsAPath() {
+        #expect(LaunchOptions(arguments: ["x", "--audio-file", "/tmp/cmd.aiff"]).audioFile == URL(fileURLWithPath: "/tmp/cmd.aiff"))
+        #expect(LaunchOptions(arguments: ["x", "--audio-file", "~/cmd.aiff"]).audioFile?.path
+            == FileManager.default.homeDirectoryForCurrentUser.appending(path: "cmd.aiff").path)
+        #expect(LaunchOptions(arguments: ["x", "--audio-file"]).audioFile == nil)
+        #expect(LaunchOptions(arguments: ["x"]).audioFile == nil)
+    }
+}

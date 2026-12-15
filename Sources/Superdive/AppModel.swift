@@ -1,0 +1,215 @@
+import AppKit
+import Observation
+import SwiftUI
+// Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
+import struct SuperdiveCore.TypedTexts
+
+extension LaunchOptions {
+    init() { self.init(arguments: CommandLine.arguments) }
+
+    /// The `--demo-scene` to hold, when it names one.
+    var scene: DemoSessionController.Scene? { demoScene.flatMap(DemoSessionController.Scene.init(rawValue:)) }
+}
+
+/// Wires the session, HUD, overlay, shortcuts and windows together.
+@MainActor
+@Observable
+final class AppModel {
+    static let shared = AppModel()
+
+    let options = LaunchOptions()
+    let settings = SettingsStore()
+    let permissions = PermissionCenter()
+    let keys = KeyCenter()
+    let session: any SessionController
+    let hud: HUDModel
+    let overlay = OverlayModel()
+
+    @ObservationIgnored private(set) var hudController: HUDController?
+    @ObservationIgnored private var overlayController: OverlayController?
+    @ObservationIgnored private var eventsTask: Task<Void, Never>?
+    @ObservationIgnored private var setupWindow: NSWindow?
+    @ObservationIgnored private var settingsWindow: NSWindow?
+
+    private init() {
+        let settings = self.settings
+        if options.demo {
+            session = DemoSessionController(hold: options.scene,
+                                            approvalMode: { settings.pilot.approval },
+                                            listensToComputer: { settings.app.listenToComputerAudio })
+        } else {
+            session = LiveSessionController(settings: settings, brain: options.brain, audioFile: options.audioFile)
+        }
+        hud = HUDModel(session: session, settings: settings)
+        hud.expandsPlanByDefault = options.expandPlan
+        hud.autoHides = options.scene == nil
+    }
+
+    func start() {
+        let hudController = HUDController(model: hud, capturable: options.capturable)
+        self.hudController = hudController
+        overlayController = OverlayController(model: overlay, capturable: options.capturable)
+        hud.onReset = { [weak self] in self?.overlay.clear() }
+        overlay.onTarget = { [weak hudController] rect in hudController?.avoid(target: rect) }
+        if let live = session as? LiveSessionController {
+            live.onNeedsSetup = { [weak self] in self?.showSetup() }
+            // The Pilot's clicks never land on the HUD: it moves off the point first.
+            live.moveHUDAside = { [weak hudController] point in hudController?.moveAside(from: point) }
+            // The Takeover tap reads the HUD's frame on its own thread, so clicks on Stop or Resume never pause.
+            live.start(hudFrame: hudController.frameBox)
+        }
+
+        let events = session.events
+        let trace = options.trace
+        if trace { startTrace() }
+        eventsTask = Task { [weak self] in
+            var typed = TypedTexts()
+            for await event in events {
+                guard let self else { return }
+                if trace { EventTrace.write(EventTrace.line(event, typed: &typed)) }
+                self.hud.apply(event)
+                self.overlay.apply(event)
+            }
+        }
+        registerShortcuts()
+        observeChanges { [weak self] in
+            guard let self else { return }
+            _ = (self.settings.app.talkShortcut, self.settings.app.typeShortcut)
+            self.registerShortcuts()
+        }
+
+        switch options.show {
+        case "setup": showSetup()
+        case "settings": showSettings()
+        default: break
+        }
+        if let demo = session as? DemoSessionController {
+            demo.start()
+        } else if options.show == nil, options.run == nil, !permissions.requiredGranted || !keys.hasRequiredKeys {
+            showSetup()
+        }
+        if let request = options.run { session.submit(request) }
+    }
+
+    /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes (`EventTrace.sensors`).
+    private func startTrace() {
+        let session = session, hud = hud
+        var last = ""
+        observeChanges {
+            let line = EventTrace.sensors(hud: hud, session: session)
+            guard line != last else { return }
+            last = line
+            EventTrace.write(line)
+        }
+    }
+
+    // MARK: Shortcuts and menu actions
+
+    /// Talk: toggles listening, or stops a running task (also one still being prepared, before its first status).
+    func talk() {
+        if hud.isTaskActive || session.hasTask, !session.micLive {
+            hud.stop()
+        } else {
+            session.prewarm()
+            hud.toggleListening()
+        }
+    }
+
+    /// Type: opens the HUD text field (a correction while a task runs).
+    func type() {
+        session.prewarm()
+        if hud.isComposing {
+            hud.cancelComposing()
+        } else {
+            if hud.isTaskActive { hud.planExpanded = true }
+            hud.beginComposing()
+        }
+    }
+
+    private func registerShortcuts() {
+        let center = HotKeyCenter.shared
+        center.register(.talk, shortcut: settings.app.talkShortcut) { [weak self] in self?.talk() }
+        center.register(.type, shortcut: settings.app.typeShortcut) { [weak self] in self?.type() }
+    }
+
+    /// Why `shortcut` can't be used for `slot`, or nil when it can.
+    func shortcutProblem(_ shortcut: Shortcut, for slot: HotKeyCenter.Slot) -> String? {
+        let other = slot == .talk ? settings.app.typeShortcut : settings.app.talkShortcut
+        if shortcut == other { return "\(shortcut.display) is already the \(slot == .talk ? "Type" : "Talk") shortcut." }
+        return HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot) ? nil : "\(shortcut.display) is taken by another app."
+    }
+
+    func recordingShortcut(_ recording: Bool) {
+        if recording {
+            HotKeyCenter.shared.suspend()
+        } else {
+            HotKeyCenter.shared.resume(with: [.talk: settings.app.talkShortcut, .type: settings.app.typeShortcut])
+        }
+    }
+
+    /// Setup's Try it: a fresh point-only task, only from idle. During a task it would be a correction of that task.
+    func tryFirstTask() {
+        guard FirstTask.blocker(ready: true, taskRunning: session.hasTask) == nil else { return }
+        session.submit(FirstTask.request)
+    }
+
+    // MARK: Windows
+
+    func showSetup() {
+        if setupWindow == nil {
+            let view = SetupView(permissions: permissions, keys: keys,
+                                 taskRunning: { [weak self] in self?.session.hasTask ?? false }) { [weak self] in
+                self?.tryFirstTask()
+            }
+            setupWindow = makeWindow(title: "Set up Superdive", content: view, size: CGSize(width: 480, height: 700),
+                                     autosave: "SuperdiveSetup")
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: setupWindow,
+                                                   queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.permissions.stopPolling() }
+            }
+        }
+        permissions.refresh()
+        permissions.startPolling()
+        present(setupWindow)
+    }
+
+    func showSettings() {
+        if settingsWindow == nil {
+            let view = SettingsView(settings: settings,
+                                    shortcutProblem: { [weak self] in self?.shortcutProblem($0, for: $1) },
+                                    recordingShortcut: { [weak self] in self?.recordingShortcut($0) },
+                                    computerAudioProblem: { [weak self] in
+                                        (self?.session as? LiveSessionController)?.computerAudioProblem
+                                    })
+            settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
+                                        autosave: "SuperdiveSettings")
+            // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: settingsWindow,
+                                                   queue: .main) { _ in
+                NotificationCenter.default.post(name: .superdiveEndShortcutRecording, object: nil)
+            }
+        }
+        present(settingsWindow)
+    }
+
+    private func makeWindow<Content: View>(title: String, content: Content, size: CGSize, autosave: String) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: content)
+        host.sizingOptions = []
+        window.contentView = host
+        window.title = title
+        window.isReleasedWhenClosed = false
+        window.contentMinSize = NSSize(width: size.width, height: 420)
+        window.contentMaxSize = NSSize(width: size.width, height: 2000)
+        window.center()
+        window.setFrameAutosaveName(autosave)
+        return window
+    }
+
+    private func present(_ window: NSWindow?) {
+        guard let window else { return }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+}

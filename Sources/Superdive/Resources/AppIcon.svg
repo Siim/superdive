@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Superdive app icon: a bold cursor arrow diving down-right through a sky-to-deep-blue squircle, with a
+     short motion trail. Same geometry as Support/BrandMark.swift (a 24-unit grid on a 696 px art box).
+     1024 x 1024 on the macOS icon grid (824 px squircle). Source for the bundle script's .icns. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sky" x1="0.2" y1="0" x2="0.55" y2="1">
+      <stop offset="0" stop-color="#A4DCFF"/>
+      <stop offset="0.45" stop-color="#2F7BFA"/>
+      <stop offset="1" stop-color="#0D2170"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.28" cy="0.16" r="0.75">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="16" stdDeviation="20" flood-color="#06103A" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#sky)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#glow)"/>
+  <rect x="101" y="101" width="822" height="822" rx="184" ry="184" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>
+  <g stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="46.4" stroke-linecap="round">
+    <line x1="210.4" y1="285.8" x2="349.6" y2="384.4"/>
+    <line x1="314.8" y1="204.6" x2="500.4" y2="335.1"/>
+    <line x1="198.8" y1="419.2" x2="280.0" y2="477.2"/>
+  </g>
+  <path d="M758.5 773.0 L574.2 453.8 L534.6 575.5 L402.4 484.3 L361.0 541.2 L488.9 629.4 L377.7 693.6 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="22" stroke-linejoin="round" filter="url(#shadow)"/>
+</svg>

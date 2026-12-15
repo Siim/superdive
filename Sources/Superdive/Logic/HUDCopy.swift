@@ -1,0 +1,100 @@
+import Foundation
+import SuperdiveCore
+
+/// Every status string the HUD shows or announces, from the accepted UX review (astra-ux.md).
+enum HUDCopy {
+    /// The short label of the status pill.
+    static func pill(_ state: PilotState) -> String {
+        switch state {
+        case .idle: ""
+        case .routing, .planning: "Planning"
+        case .acting: "Acting"
+        case .waiting: "Waiting"
+        case .confirming: "Needs you"
+        case .paused: "Paused"
+        case .done: "Done"
+        case .failed: "Failed"
+        case .stopped: "Stopped"
+        }
+    }
+
+    static let listening = "Listening…"
+    static let planning = "Planning your request…"
+    static let paused = "You're in control."
+    static let pausedDetail = "Superdive will look at the screen again before it continues."
+    static let correctionPrompt = "What should change?"
+    static let correctionPlaceholder = "Type a correction…"
+    static let requestPlaceholder = "What should Superdive do?"
+    static let yourTurn = "Your turn"
+    static let planUpdated = "Plan updated"
+
+    static func waiting(app: String?) -> String {
+        guard let app, !app.isEmpty else { return "Waiting for the screen to load…" }
+        return "Waiting for \(app) to load…"
+    }
+
+    /// "3 of 4" for the zero-based `index`.
+    static func progress(index: Int, count: Int) -> String {
+        "\(min(index + 1, max(count, 1))) of \(max(count, 1))"
+    }
+
+    /// The line for a finished task. Stopped copy comes from the Pilot, which only says "Nothing sent." when it verified that.
+    static func outcome(_ outcome: Outcome) -> String {
+        switch outcome {
+        case .done(let summary): nonEmpty(summary) ?? "Done."
+        case .failed(let reason): nonEmpty(reason) ?? "Couldn't finish."
+        case .stopped(let message): nonEmpty(message) ?? "Stopped."
+        }
+    }
+
+    /// "Your turn · Click Mask"
+    static func teach(_ label: String) -> String { "\(yourTurn) · \(label)" }
+
+    /// "1,204 in · 36 out"
+    static func usage(_ usage: Usage) -> String {
+        "\(usage.input.formatted()) in · \(usage.output.formatted()) out"
+    }
+
+    /// One decision's stages that took any time: "obs 42 jev 286 hit 3 act 18 ms" (capture and encode, Jev's answer,
+    /// finding the control: hit-tests, label lookups, a sharper look; the action). A Brain turn's time to its first step
+    /// and to its end: "first 2900 end 5200 ms". Short, so the strip's row keeps the act time on one line in the task
+    /// HUD even with four-digit stages.
+    static func timing(_ timing: Timing) -> String {
+        if timing.kind == .brain {
+            func shown(_ duration: Duration?) -> String { duration.map { String(milliseconds($0)) } ?? "–" }
+            return "first \(shown(timing.firstStep)) end \(shown(timing.turn)) ms"
+        }
+        let stages = [("obs", timing.observe), ("jev", timing.reflex), ("hit", timing.ground),
+                      ("act", timing.act)].filter { $0.1 > .zero }
+        guard !stages.isEmpty else { return "0 ms" }
+        return stages.map { "\($0.0) \(milliseconds($0.1))" }.joined(separator: " ") + " ms"
+    }
+
+    /// The debug strip's first row: the last decision, numbered, and what it was for.
+    /// "#3 click · obs 42 jev 286 act 18 ms"
+    static func decision(_ stats: TaskStats) -> String {
+        guard let last = stats.decision else { return "obs – jev – act – ms" }
+        return "#\(stats.decisions) \(last.kind.rawValue) · \(timing(last))"
+    }
+
+    /// The second row: the last Brain wait and the last step. "brain 3140 · step 812 ms"
+    static func waits(_ stats: TaskStats) -> String {
+        func shown(_ duration: Duration?) -> String { duration.map { String(milliseconds($0)) } ?? "–" }
+        return "brain \(shown(stats.brain)) · step \(shown(stats.step)) ms"
+    }
+
+    /// "jev 1,204 in · 36 out", or "jev –" until the Pilot reports a decision's usage.
+    static func jevUsage(_ spent: Usage?) -> String {
+        spent.map { "jev \(usage($0))" } ?? "jev –"
+    }
+
+    static func milliseconds(_ duration: Duration) -> Int {
+        let parts = duration.components
+        return Int(parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000)
+    }
+
+    private static func nonEmpty(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+}

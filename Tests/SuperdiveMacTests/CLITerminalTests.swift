@@ -1,0 +1,155 @@
+import Foundation
+import Synchronization
+import Testing
+import SuperdiveCore
+import SuperdiveMac
+@testable import superdive_cli
+
+// The CLI's terminal pieces (`superdive run` and `listen`), and the app's `--trace` lines next to them.
+
+/// Polls `condition` for up to two seconds.
+private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
+    for _ in 0..<200 {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return false
+}
+
+@Suite struct CLITerminalTests {
+    /// Text to type shows as its length only, as `EventTrace` shows a typing step: in the app's `--trace` line, whose
+    /// request may hold it, and in the CLI's plan and step lines.
+    @MainActor
+    @Test func traceAndCLILinesShowTextToTypeAsItsLengthOnly() {
+        let session = HUDTestSession()
+        session.request = "type my secret note in Notes"
+        let sensors = EventTrace.sensors(hud: HUDModel(session: session, settings: SettingsStore()), session: session)
+        #expect(sensors.contains(" | request <28 characters> | "))
+        #expect(!sensors.contains("secret"))
+
+        let step = Step(kind: .type, target: "the search field", text: "my secret note")
+        var typed = TypedTexts()
+        #expect(EventText.line(.step(index: 1, step), typed: &typed) == "step 2: Type \"<14 characters>\" into the search field")
+        #expect(EventText.line(.plan(Plan(steps: [Step(kind: .openApp, app: "Notes"), step])), typed: &typed)
+                == "plan: 1. Open Notes  2. Type \"<14 characters>\" into the search field")
+    }
+
+    /// A done condition may quote the text typed: the failure reason and notes that carry it show that text as its length
+    /// only, in the app's `--trace` line and the CLI's, once a plan typing it went by (its contingencies' typing too).
+    @Test func failureReasonsAndNotesShowTypedTextAsItsLengthOnly() {
+        let pin = Contingency(when: "a PIN prompt is open", steps: [Step(kind: .type, text: "4921")])
+        let plan = Plan(steps: [Step(kind: .type, target: "the field", text: "Secret\n", doneWhen: "the field contains secret",
+                                     unless: [pin])])
+        let failed = PilotEvent.outcome(.failed(
+            "Couldn't finish: Typed into the field, but \"the field contains secret\" didn't show (outcome unknown)."))
+        let note = PilotEvent.note("The screen shows it now: the PIN field shows 4921")
+        var traced = TypedTexts(), printed = TypedTexts()
+        let trace = [PilotEvent.plan(plan), failed, note].map { EventTrace.line($0, typed: &traced) }
+        let cli = [PilotEvent.plan(plan), failed, note].compactMap { EventText.line($0, typed: &printed) }
+        #expect(trace[1] == "outcome FAILED: Couldn't finish: Typed into the field, but \"the field contains <7 characters>\" "
+                + "didn't show (outcome unknown).")
+        #expect(cli[1] == "FAILED: Couldn't finish: Typed into the field, but \"the field contains <7 characters>\" "
+                + "didn't show (outcome unknown).")
+        #expect(trace[2] == "note: The screen shows it now: the PIN field shows <4 characters>")
+        #expect(cli[2] == "  (The screen shows it now: the PIN field shows <4 characters>)")
+    }
+
+    /// However a line quotes the text typed (without its closing period, one clause of it, its lines run together), and
+    /// whichever line it is (a failure, a note, the reply, the label of a target found), it shows as its length only.
+    @Test func typedTextShowsAsItsLengthOnlyHoweverALineQuotesIt() {
+        let plan = Plan(steps: [
+            Step(kind: .type, target: "the message field", text: "Meet me at Kalamaja 12.\n"),
+            Step(kind: .type, text: "Hi Anna, my PIN is 4921"),
+            Step(kind: .type, text: "line one\nsecret two"),
+        ])
+        let events: [PilotEvent] = [
+            .plan(plan),
+            .outcome(.failed("Couldn't finish: Did \"Click Send\", but \"the chat shows Meet me at Kalamaja 12\" didn't happen.")),
+            .note("The screen shows it now: the message ending in \"my PIN is 4921\" was sent"),
+            .note("The screen shows it now: the note reads line one secret two"),
+            .reply("Told Anna: meet me at Kalamaja 12."),
+            .outcome(.done("Sent \"my PIN is 4921\".")),
+            .target(CGRect(x: 10, y: 20, width: 300, height: 40), label: "Hi Anna"),
+        ]
+        var traced = TypedTexts(), printed = TypedTexts()
+        let lines = events.map { EventTrace.line($0, typed: &traced) } + events.compactMap { EventText.line($0, typed: &printed) }
+        for secret in ["Kalamaja", "4921", "line one", "secret two", "Hi Anna"] {
+            #expect(!lines.contains { $0.localizedCaseInsensitiveContains(secret) }, "\(secret) in \(lines)")
+        }
+        #expect(lines.contains("note: The screen shows it now: the note reads <19 characters> <19 characters>"), "\(lines)")
+    }
+
+    /// A step may quote the text typed too (a wait's condition, a click's target, a said line), and so may a point's
+    /// label: the plan, step and review lines and the annotation show it as its length only.
+    @Test func stepsAndLabelsThatQuoteTheTextTypedShowItAsItsLengthOnly() {
+        let wait = Step(kind: .wait, doneWhen: "the PIN field shows 4921")
+        let click = Step(kind: .click, target: "the row reading 4921", risky: true)
+        let events: [PilotEvent] = [
+            .plan(Plan(steps: [Step(kind: .type, text: "4921"), wait, click, Step(kind: .say, text: "Your PIN 4921 is in")])),
+            .step(index: 1, wait),
+            .confirm(click),
+            .annotation(CGRect(x: 10, y: 20, width: 300, height: 40), label: "Your PIN 4921 is in"),
+        ]
+        var traced = TypedTexts(), printed = TypedTexts()
+        let lines = events.map { EventTrace.line($0, typed: &traced) } + events.compactMap { EventText.line($0, typed: &printed) }
+        #expect(!lines.contains { $0.contains("4921") }, "\(lines)")
+        #expect(lines.filter { $0 == "step 2: Wait until the PIN field shows <4 characters>" }.count == 2, "\(lines)")
+    }
+
+    /// The texts typed are the task's own: they last through its re-plans and a correction's run, and a later task's
+    /// words show as they are, though an earlier task typed them (its PIN is a later order's number).
+    @Test func aNewTaskStartsWithNoTypedText() {
+        let events: [PilotEvent] = [
+            .state(.routing), .plan(Plan(steps: [Step(kind: .type, text: "4921")])), .state(.acting),
+            // A correction: the replaced run's outcome never reaches the log, and the corrected run plans again.
+            .note("Correction: <9 characters>"), .state(.planning), .state(.routing), .state(.planning),
+            .outcome(.failed("Couldn't finish: Waited too long for the PIN field shows 4921")), .state(.failed),
+            // The next task.
+            .state(.routing), .state(.planning), .outcome(.done("Order 4921 has shipped.")), .state(.done),
+        ]
+        var traced = TypedTexts(), printed = TypedTexts()
+        let trace = events.map { EventTrace.line($0, typed: &traced) }
+        let cli = events.compactMap { EventText.line($0, typed: &printed) }
+        #expect(trace.contains("outcome FAILED: Couldn't finish: Waited too long for the PIN field shows <4 characters>"))
+        #expect(cli.contains("FAILED: Couldn't finish: Waited too long for the PIN field shows <4 characters>"))
+        #expect(trace.contains("outcome DONE: Order 4921 has shipped."), "\(trace)")
+        #expect(cli.contains("DONE: Order 4921 has shipped."), "\(cli)")
+    }
+
+    /// A correction goes on with the task it corrects, however the events before it went: in the app, a task that starts
+    /// paused never shows its `.routing` (`TaskWatch` holds it back), and the corrected run's comes after the last task's
+    /// outcome. The text the task typed stays hidden.
+    @Test func aCorrectionsRunIsNeverANewTask() {
+        let wait = Step(kind: .wait, doneWhen: "the address field shows Kalamaja 12")
+        let events: [PilotEvent] = [
+            .state(.routing), .plan(Plan(steps: [Step(kind: .type, text: "4921")])), .outcome(.done(nil)), .state(.done),
+            // The next task, paused as it starts: no `.routing`.
+            .state(.paused), .plan(Plan(steps: [Step(kind: .type, text: "Kalamaja 12")])),
+            // Corrected while paused.
+            .note(TypedTexts.correctionNote("the other address")), .state(.planning), .state(.routing),
+            .plan(Plan(steps: [wait])), .step(index: 0, wait),
+            .outcome(.failed("Couldn't finish: the address field shows Kalamaja 12 didn't show")), .state(.failed),
+        ]
+        var traced = TypedTexts(), printed = TypedTexts()
+        let lines = events.map { EventTrace.line($0, typed: &traced) } + events.compactMap { EventText.line($0, typed: &printed) }
+        #expect(!lines.contains { $0.contains("Kalamaja") }, "\(lines)")
+    }
+
+    /// While the terminal asks, typing the answer is no takeover but Esc×2 still stops the task; a task stopped meanwhile
+    /// (Esc×2 or Ctrl-C) ends the question at once, declined even where silence would allow.
+    @Test func aQuestionKeepsEscTwiceArmedAndEndsWhenItsTaskStops() async throws {
+        let monitor = TakeoverMonitor()
+        let guardian = TerminalGuard(lines: TerminalLines(), monitor: monitor)
+        let asking = Task { await guardian.confirm(Step(kind: .click, target: "Delete"), mode: .countdown(.seconds(3))) }
+        #expect(await eventually { monitor.passive }, "only Esc×2 counts while the answer is typed")
+        asking.cancel()
+        let ended = Mutex(false)
+        Task {
+            _ = await asking.value
+            ended.withLock { $0 = true }
+        }
+        try #require(await eventually { ended.withLock { $0 } }, "the question waited for a line")
+        #expect(await asking.value == false)
+        #expect(!monitor.passive)
+    }
+}

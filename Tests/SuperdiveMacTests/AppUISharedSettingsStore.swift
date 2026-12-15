@@ -1,0 +1,1 @@
+../../Sources/Superdive/Settings/SettingsStore.swift
