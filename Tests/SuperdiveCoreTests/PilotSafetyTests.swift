@@ -124,6 +124,14 @@ private final class StoppedWhileBrakedHands: Hands, @unchecked Sendable {
     }
 }
 
+extension Pilot {
+    /// Stop, then a takeover's pause, in one turn of the actor: the pause lands before a step Stop woke runs again.
+    func stopThenPause() {
+        stop()
+        pause()
+    }
+}
+
 /// A request the Grammar and the Router can't take: it goes to the Brain.
 private let request = "tidy this up and then finish"
 private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 7)
@@ -236,6 +244,30 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(ended.get(), "the stopped run ended")
         guard ended.get() else { return await pilot.stop() }
         #expect(hands.actions.get() == [pressed("cmd+b")], "nothing after Stop")
+    }
+
+    @Test func aPauseLandingAsStopWakesAPausedStepNeverHoldsTheStoppedTask() async {
+        // The user took over before the key went down, so the step waits out the pause. Stop wakes it, and a late
+        // takeover's pause lands before it runs again: the stopped task still ends.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+b")])])
+        rig.hands.cuts.set([ActionInterrupted(partial: false)])
+        let pilot = rig.pilot
+        let run = Task { await pilot.run(request) }
+        for _ in 0..<400 {
+            if await pilot.isPaused { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        await pilot.stopThenPause()
+        let ended = Locked(false)
+        Task {
+            _ = await run.value
+            ended.set(true)
+        }
+        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(ended.get(), "the stopped run ended")
+        guard ended.get() else { return await pilot.stop() }
+        #expect(rig.hands.actions.get() == [pressed("cmd+b")], "nothing after Stop")
     }
 
     @Test func aRiskyStepCutOffPartWayThenStoppedSaysNothingOfNothingSent() async {
@@ -404,6 +436,18 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(!SafetyRules.isRisky(KeyChord(parsing: "cmd+s")!, app: "com.apple.finder"))
     }
 
+    @Test func aChordIsJudgedInTheAppWithTheKeyboardFocusToo() async {
+        // Mail's panel has the keyboard while another app stays in front: ⇧⌘D sends there.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+shift+d")])])
+        rig.ax.front.set(AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 9))
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", frame: CGRect(x: 0, y: 0, width: 600, height: 400),
+                                     ownerBundleID: "com.apple.mail"))
+        rig.guardian.answer.set(false)
+        #expect(await rig.run(request) == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.steps.get().map(\.keys) == ["cmd+shift+d"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
     @Test func aDeleteAfterSelectAllIsReviewedUnlessItOnlyClearsAField() async {
         let plan = Plan(steps: [Step(kind: .key, keys: "cmd+a"), Step(kind: .key, keys: "delete")])
         let files = SafetyRig(plans: [plan])
@@ -522,6 +566,35 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         _ = await rig.run(request)
         #expect(rig.guardian.modes.get() == [.explicit])
         #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func moveToTrashOnSeveralFilesAsksExplicitlyWhenNothingElseCallsItRisky() async {
+        // The plan doesn't mark it risky, Jev sees little risk and the menu item has no label to read: the planned
+        // target and the selection alone make it explicit.
+        let trash = Step(kind: .click, target: "the Move to Trash item", doneWhen: "the files are in the Trash")
+        let rig = SafetyRig(plans: [Plan(steps: [trash])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([UIElement(id: 1, role: "AXMenuItem", frame: CGRect(x: 450, y: 490, width: 100, height: 20),
+                                       actions: ["AXPress"])])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty, "nothing trashed without an OK")
+    }
+
+    @Test func draggingSeveralItemsToTheTrashAsksExplicitlyWhenNothingElseCallsItRisky() async {
+        // The plan doesn't mark the drag risky, Jev sees little risk, neither end has a label to read and the app in
+        // front doesn't move items by rule: the planned target and the selection alone make it explicit, as for a click.
+        let drag = Step(kind: .drag, target: "the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty, "nothing dragged to the Trash without an OK")
     }
 
     @Test func aSecondLookThatFindsSeveralFilesSelectedAsksAgainExplicitly() async {
@@ -733,6 +806,23 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(editor.guardian.steps.get().isEmpty, "the editor itself isn't a terminal")
     }
 
+    @Test func typingIntoAnEditorsTerminalTooLargeToGroundStillNeedsAnExplicitOK() async {
+        // The terminal pane is far larger than Jev's box, so grounding doesn't take it; the click lands on it all the
+        // same.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, target: "the terminal", text: "make deploy")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        rig.ax.front.set(AppInfo(name: "Code", bundleID: "com.microsoft.VSCode", pid: 5))
+        rig.eyes.app.set(AppInfo(name: "Code", bundleID: "com.microsoft.VSCode", pid: 5))
+        rig.ax.elements.set([UIElement(id: 1, role: "AXTextArea", label: "Terminal 1, zsh",
+                                       frame: CGRect(x: 0, y: 300, width: 1000, height: 400),
+                                       ownerBundleID: "com.microsoft.VSCode")])
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty, "nothing typed into the terminal without an OK")
+    }
+
     @Test func diskUtilityAndMoreTerminalsAreSensitiveApps() {
         let sensitive = PilotSettings().sensitiveApps
         for app in ["com.apple.DiskUtility", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm"] {
@@ -822,100 +912,17 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
 // MARK: - Adaptive typing pace (G29)
 
 @Suite struct PilotTypingPaceTests {
-    /// Hands whose field drops characters at full speed (`dropped` is what arrives) and keeps every one typed slowly.
-    private func slowField(_ rig: SafetyRig, dropped: String) {
+    @Test func charactersAFieldDroppedAreNeverSelectedAndTypedOverByItself() async {
+        // The field shows "Ana Ksk" of "Anna Kask": nothing proves it is still the field typed into (another
+        // conversation's box keeps the role, app and place), so nothing is selected there and typed over. It re-plans.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Anna Kask")]), Plan(steps: [])])
         rig.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Name", frame: CGRect(x: 0, y: 0, width: 200, height: 22)))
         rig.hands.onPerform.set { [value = rig.ax.value] action in
-            switch action {
-            case .type(let text, _) where text.count > 1: value.set(dropped)
-            case .type(let text, _): value.set((value.get() ?? "") + text)
-            case .keys: value.set("")  // select-all, then typing replaces it
-            default: break
-            }
-        }
-    }
-
-    @Test func droppedCharactersAreTypedOverOnceSlowlyBeforeARePlan() async {
-        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Anna Kask")])])
-        slowField(rig, dropped: "Ana Ksk")
-        #expect(await rig.run(request) == .done(nil))
-        let actions = rig.hands.actions.get()
-        #expect(actions.first == .type("Anna Kask", into: nil))
-        #expect(actions.dropFirst().first == pressed("cmd+a"))
-        #expect(Array(actions.dropFirst(2)) == "Anna Kask".map { .type(String($0), into: nil) })
-        #expect(rig.brain.requests.get().count == 1, "no re-plan")
-        #expect(rig.notes.contains("Some characters didn't arrive: typing it again, slowly"))
-    }
-
-    @Test func droppedCharactersAreTypedOverInAStepWithADoneConditionToo() async {
-        // The last type step of a form carries a doneWhen (the prompt asks for it): a field that dropped characters is
-        // typed over once, slowly, and the condition checked again, before any re-plan.
-        let name = Step(kind: .type, text: "Anna Kask", doneWhen: "the Name field shows Anna Kask")
-        let rig = SafetyRig(plans: [Plan(steps: [name])])
-        slowField(rig, dropped: "Ana Ksk")
-        rig.reflexes.verdictHandler.set { [value = rig.ax.value] ask, obs, _ in
-            guard ask.doneWhen != nil else { return .done(obs) }
-            return value.get() == "Anna Kask" ? .done(obs) : .screen(obs, .ready, done: 0.05)
-        }
-        #expect(await rig.run(request) == .done(nil))
-        let actions = rig.hands.actions.get()
-        #expect(actions.first == .type("Anna Kask", into: nil))
-        #expect(actions.dropFirst().first == pressed("cmd+a"))
-        #expect(Array(actions.dropFirst(2)) == "Anna Kask".map { .type(String($0), into: nil) })
-        #expect(rig.brain.requests.get().count == 1, "no re-plan")
-
-        // Still not shown after typing it over: it re-plans as before, having typed it over once only.
-        let stuck = SafetyRig(plans: [Plan(steps: [name]), Plan(steps: [])])
-        slowField(stuck, dropped: "Ana Ksk")
-        stuck.reflexes.verdictHandler.set { ask, obs, _ in
-            ask.doneWhen != nil ? .screen(obs, .ready, done: 0.05) : .done(obs)
-        }
-        _ = await stuck.run(request)
-        #expect(stuck.hands.actions.get().filter { $0 == pressed("cmd+a") }.count == 1)
-        #expect(stuck.brain.requests.get().last?.replanReason?.contains("didn't show") == true)
-    }
-
-    @Test func aFieldThatHeldOtherTextIsNotTypedOver() async {
-        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Anna Kask")])])
-        slowField(rig, dropped: "Dear Ana Ksk")
-        _ = await rig.run(request)
-        #expect(rig.hands.actions.get() == [.type("Anna Kask", into: nil)])
-        #expect(rig.brain.requests.get().count == 2, "re-plans as before")
-    }
-
-    @Test func aFormThatMovedTheFocusOnIsNotTypedOverInTheNextField() async {
-        // The card number box takes 4 digits, then moves the focus to Expiry, which gets the rest: "5678" is what
-        // arrived of "12345678" as far as the focus shows, but it is in the wrong field.
-        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "12345678")]), Plan(steps: [])])
-        let card = UIElement(id: 1, role: "AXTextField", label: "Card number", frame: CGRect(x: 0, y: 0, width: 200, height: 22))
-        let expiry = UIElement(id: 2, role: "AXTextField", label: "Expiry", frame: CGRect(x: 0, y: 40, width: 80, height: 22))
-        rig.ax.focused.set(card)
-        rig.hands.onPerform.set { [focused = rig.ax.focused, value = rig.ax.value] action in
-            guard case .type = action else { return }
-            focused.set(expiry)
-            value.set("5678")
+            if case .type = action { value.set("Ana Ksk") }
         }
         _ = await rig.run(request)
-        #expect(rig.hands.actions.get() == [.type("12345678", into: nil)], "no select-all and retype in Expiry")
-        #expect(rig.brain.requests.get().count == 2, "re-plans as before")
-    }
-
-    @Test func theSameFieldIsWhereItWasWhateverItsSize() {
-        let notes = UIElement(id: 1, role: "AXTextArea", frame: CGRect(x: 100, y: 100, width: 400, height: 40),
-                              ownerBundleID: "com.example.test")
-        var grown = notes
-        grown.id = 7
-        grown.frame.size.height = 120
-        #expect(TypingPace.isSameField(grown, as: notes), "a text area that grew as the text went in")
-        var next = notes
-        next.frame.origin.y = 160
-        #expect(!TypingPace.isSameField(next, as: notes), "the next field down")
-        var other = notes
-        other.role = "AXTextField"
-        #expect(!TypingPace.isSameField(other, as: notes))
-        var elsewhere = notes
-        elsewhere.ownerBundleID = "com.example.other"
-        #expect(!TypingPace.isSameField(elsewhere, as: notes))
+        #expect(rig.hands.actions.get() == [.type("Anna Kask", into: nil)], "no select-all, no typing it again")
+        #expect(rig.brain.requests.get().last?.replanReason?.contains("doesn't show the text") == true)
     }
 
     @Test func anAppOnTheSlowListGetsOneCharacterAtATime() async {
@@ -944,13 +951,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(rig.brain.requests.get().last?.replanReason?.hasPrefix("You took over in the middle of") == true)
     }
 
-    @Test func droppedMeansMissingCharactersAndNothingElse() {
-        #expect(TypingPace.dropped(typed: "hello world", field: "helo wrld"))
-        #expect(TypingPace.dropped(typed: "hello", field: "h"))
-        #expect(!TypingPace.dropped(typed: "hello", field: ""), "nothing arrived: maybe the wrong place")
-        #expect(!TypingPace.dropped(typed: "hello", field: "hello"))
-        #expect(!TypingPace.dropped(typed: "hello", field: "Hello"), "autocorrected, not dropped")
-        #expect(!TypingPace.dropped(typed: "hello", field: "say helo"))
+    @Test func theSlowListMatchesAnAppAndItsHelpers() {
         #expect(TypingPace.isSlow("com.example.slow", list: ["com.example.slow"]))
         #expect(TypingPace.isSlow("com.example.slow.helper", list: ["com.example.slow"]))
         #expect(!TypingPace.isSlow("com.example.slower", list: ["com.example.slow"]))
