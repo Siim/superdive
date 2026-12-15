@@ -209,8 +209,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 last = sample
             }
             await holdStill(for: dragDwell)
-            // Taken over while it held still at the end: the user's hand may have moved it on, so it was cut off.
-            if brake?.isEngaged == true { throw ActionInterrupted(partial: true) }
+            // Taken over (the user's hand may have moved it on) or stopped while it held still at the end: it was cut
+            // off, and a Stop says part of it landed (`perform`).
+            try checkpoint(stroke)
         } catch {
             try? post(mouse: .leftMouseUp, at: last, button: .left)
             throw error

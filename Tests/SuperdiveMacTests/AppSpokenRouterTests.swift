@@ -315,4 +315,22 @@ private func until(_ condition: () async -> Bool) async {
         await say("Open Notes.", explicit: true)
         #expect(host.runs == [.newTask("Open Notes.")], "what the user sends still runs")
     }
+
+    @Test func whileTheSpeakersPlayUnprotectedNothingIsPlannedAhead() async {
+        host.speakersMayEcho = true
+        host.wordsShowing = "open safari and go to apple.com"
+        router.steady("open safari and go to apple.com", mode: .openMic)
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(await jev.asked.isEmpty, "words that won't run on their own aren't checked ahead")
+
+        // The speakers start while Jev answers: the screen isn't captured for them either.
+        host.speakersMayEcho = false
+        await jev.hold()
+        router.steady("open safari and go to apple.com", mode: .openMic)
+        await until { await jev.asked.count == 1 }
+        host.speakersMayEcho = true
+        await jev.release()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(!host.calls.contains { $0.hasPrefix("prepare") }, "a video never starts capture or the Brain")
+    }
 }

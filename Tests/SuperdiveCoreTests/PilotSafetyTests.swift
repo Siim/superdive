@@ -624,6 +624,84 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(grew.guardian.modes.get() == [.explicit, .explicit])
     }
 
+    @Test func theCardSaysItDeletesAndHowManyWhateverTheControlIsCalled() async {
+        // A British Finder calls Move to Trash "Move to Bin": no delete word in the label the card is about.
+        let trash = Step(kind: .click, target: "the Move to Trash item", doneWhen: "the files are in the Trash")
+        let rig = SafetyRig(plans: [Plan(steps: [trash])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([UIElement(id: 1, role: "AXMenuItem", label: "Move to Bin",
+                                       frame: CGRect(x: 450, y: 490, width: 100, height: 20), actions: ["AXPress"])])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.steps.get().map(\.summary) == ["Click Move to Bin (delete 12 items)"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aDragsCardSaysItDeletesAndHowManyWhenTheTrashHasNoLabel() async {
+        // The file under the press is labelled; nothing labelled is read under the drop, the Trash the plan names.
+        let drag = Step(kind: .drag, target: "report.pdf to the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([button(1, "report.pdf", CGRect(x: 190, y: 290, width: 20, height: 20))])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.steps.get().map(\.summary) == ["Drag in report.pdf (delete 12 items) (2 points)"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aDragToTheTrashIsJudgedAgainOnTheSelectionLeftWhenItsOKComes() async {
+        // Approved explicitly for 12 files; the user selects 30 while the card waits, without taking over.
+        let drag = Step(kind: .drag, target: "report.pdf to the Trash", path: [[0.2, 0.3], [0.6, 0.7]])
+        let rig = SafetyRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, size: 0.8) },
+                            plans: [Plan(steps: [drag])])
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([button(1, "report.pdf", CGRect(x: 190, y: 290, width: 20, height: 20))])
+        rig.access.selected.set(12)
+        rig.guardian.onConfirm.set { [selected = rig.access.selected, answer = rig.guardian.answer] _ in
+            answer.set(selected.get() == 12)  // the OK for 12 given, the card for 30 declined
+            selected.set(30)
+        }
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit, .explicit], "asked again, explicitly")
+        #expect(rig.guardian.steps.get().map(\.summary)
+            == ["Drag in report.pdf (delete 12 items) (2 points)", "Drag in report.pdf (delete 30 items) (2 points)"])
+        #expect(rig.hands.actions.get().isEmpty, "the OK for 12 never drags 30")
+    }
+
+    @Test func aDeleteIsJudgedAgainOnTheSelectionLeftWhenItsOKComes() async {
+        // Approved on a countdown for one file; the user selects 30 while it counts down, without taking over.
+        let key = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        key.ax.front.set(finder)
+        key.access.selected.set(1)
+        key.guardian.onConfirm.set { [selected = key.access.selected] _ in selected.set(30) }
+        #expect(await key.run(request) == .done(nil))
+        #expect(key.guardian.modes.get() == [.countdown(.seconds(5)), .explicit], "asked again, explicitly")
+        #expect(key.notes.contains("Deletes 30 items"))
+        #expect(key.hands.actions.get() == [pressed("cmd+delete")])
+
+        // Clicking Move to Trash the same way.
+        let trash = Step(kind: .click, target: "the Move to Trash item", doneWhen: "the files are in the Trash")
+        let click = SafetyRig(plans: [Plan(steps: [trash])]) { $0.approval = .countdown(seconds: 5) }
+        click.ax.front.set(finder)
+        click.eyes.app.set(finder)
+        click.ax.elements.set([UIElement(id: 1, role: "AXMenuItem", label: "Move to Trash",
+                                         frame: CGRect(x: 450, y: 490, width: 100, height: 20), actions: ["AXPress"])])
+        click.access.selected.set(1)
+        click.guardian.onConfirm.set { [selected = click.access.selected] _ in selected.set(30) }
+        _ = await click.run(request)
+        #expect(click.guardian.modes.get() == [.countdown(.seconds(5)), .explicit], "asked again, explicitly")
+        #expect(click.notes.contains("Deletes 30 items"))
+        #expect(click.hands.actions.get().count == 1)
+    }
+
     @Test(arguments: [
         "sudo rm -rf /", "rm -rf ~/Documents", "cd ~ && rm -r Projects", "/bin/rm -Rf build", "rm *.jpg",
         "diskutil eraseDisk APFS Blank disk4", "diskutil apfs deleteContainer disk3", "shred -u secrets.txt",
@@ -949,6 +1027,99 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         _ = await rig.run(request)
         #expect(rig.hands.actions.get().count == 2, "the rest isn't typed")
         #expect(rig.brain.requests.get().last?.replanReason?.hasPrefix("You took over in the middle of") == true)
+    }
+
+    @Test func slowTypingStopsWhenTheFocusMovesSomewhereSensitiveButGoesOnIntoTheNextField() async {
+        // VS Code on the slow list, typing in its editor (no OK needed). After two characters the focus moves on its own
+        // into its terminal, or to a macOS password prompt: the rest isn't typed there.
+        let code = AppInfo(name: "Code", bundleID: "com.microsoft.VSCode", pid: 5)
+        let editor = UIElement(id: 1, role: "AXTextArea", label: "Editor content",
+                               frame: CGRect(x: 0, y: 0, width: 900, height: 600), ownerBundleID: "com.microsoft.VSCode")
+        let terminal = UIElement(id: 2, role: "AXTextArea", label: "Terminal 1, zsh",
+                                 frame: CGRect(x: 0, y: 600, width: 900, height: 200), ownerBundleID: "com.microsoft.VSCode")
+        let prompt = UIElement(id: 3, role: "AXTextField", label: "User Name",
+                               frame: CGRect(x: 400, y: 400, width: 200, height: 22), ownerBundleID: "com.apple.SecurityAgent")
+        for moved in [terminal, prompt] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abcd")]), Plan(steps: [])]) {
+                $0.slowTypingApps = [code.bundleID!]
+            }
+            rig.ax.front.set(code)
+            rig.ax.focused.set(editor)
+            rig.hands.onPerform.set { [focused = rig.ax.focused] action in
+                if action == .type("b", into: nil) { focused.set(moved) }
+            }
+            _ = await rig.run(request)
+            #expect(rig.hands.actions.get() == [.type("a", into: nil), .type("b", into: nil)], "\(moved.label ?? "")")
+            #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
+        }
+
+        // A code form that moves on to its next box by itself takes the rest.
+        let form = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "1234")])]) {
+            $0.slowTypingApps = [testApp.bundleID!]
+        }
+        form.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Digit 1",
+                                      frame: CGRect(x: 0, y: 0, width: 30, height: 30), ownerBundleID: testApp.bundleID))
+        form.hands.onPerform.set { [focused = form.ax.focused] action in
+            if action == .type("1", into: nil) {
+                focused.set(UIElement(id: 2, role: "AXTextField", label: "Digit 2",
+                                      frame: CGRect(x: 40, y: 0, width: 30, height: 30), ownerBundleID: testApp.bundleID))
+            }
+        }
+        #expect(await form.run(request) == .done(nil))
+        #expect(form.hands.actions.get().count == 4)
+    }
+
+    @Test func slowTypingClearedForOneSensitiveAppStopsWhenTheFocusMovesToAnother() async {
+        // Terminal on the slow list, typing there with its explicit OK. After two characters the focus moves on its own
+        // into 1Password's search field, or into VS Code's terminal: the OK was for Terminal, so the rest isn't typed.
+        let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 6)
+        let shell = UIElement(id: 1, role: "AXTextArea", label: "shell",
+                              frame: CGRect(x: 0, y: 0, width: 900, height: 600), ownerBundleID: "com.apple.Terminal")
+        let vault = UIElement(id: 2, role: "AXTextField", label: "Search",
+                              frame: CGRect(x: 0, y: 0, width: 300, height: 22), ownerBundleID: "com.1password.1password")
+        let editorTerminal = UIElement(id: 3, role: "AXTextArea", label: "Terminal 1, zsh",
+                                       frame: CGRect(x: 0, y: 600, width: 900, height: 200),
+                                       ownerBundleID: "com.microsoft.VSCode")
+        let otherShell = UIElement(id: 4, role: "AXTextArea", label: "shell",
+                                   frame: CGRect(x: 40, y: 40, width: 900, height: 600), ownerBundleID: "com.apple.Terminal")
+        for moved in [vault, editorTerminal, otherShell] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abcd")]), Plan(steps: [])]) {
+                $0.slowTypingApps = [terminal.bundleID!]
+            }
+            rig.ax.front.set(terminal)
+            rig.ax.focused.set(shell)
+            rig.ax.value.set("abcd")
+            rig.hands.onPerform.set { [focused = rig.ax.focused] action in
+                if action == .type("b", into: nil) { focused.set(moved) }
+            }
+            _ = await rig.run(request)
+            #expect(rig.guardian.modes.get() == [.explicit], "\(moved.label ?? "")")
+            if moved == otherShell {
+                // Still in Terminal, which the OK was for: the rest goes in.
+                #expect(rig.hands.actions.get().count == 4)
+                continue
+            }
+            #expect(rig.hands.actions.get() == [.type("a", into: nil), .type("b", into: nil)], "\(moved.label ?? "")")
+            #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
+        }
+    }
+
+    @Test func slowTypingStopsWhenTheFocusCantBeReadAndAPromptIsInFront() async {
+        // The live port hides a focused password field (nil): a macOS prompt that came up part-way is found by the app
+        // in front, and the rest isn't typed into it.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abcd")]), Plan(steps: [])]) {
+            $0.slowTypingApps = [testApp.bundleID!]
+        }
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Name",
+                                     frame: CGRect(x: 0, y: 0, width: 200, height: 22), ownerBundleID: testApp.bundleID))
+        rig.hands.onPerform.set { [focused = rig.ax.focused, front = rig.ax.front] action in
+            guard action == .type("b", into: nil) else { return }
+            focused.set(nil)
+            front.set(AppInfo(name: "SecurityAgent", bundleID: "com.apple.SecurityAgent", pid: 7))
+        }
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get() == [.type("a", into: nil), .type("b", into: nil)])
+        #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
     }
 
     @Test func theSlowListMatchesAnAppAndItsHelpers() {
