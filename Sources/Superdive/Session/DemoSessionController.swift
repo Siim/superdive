@@ -9,6 +9,7 @@ import struct SuperdiveCore.Step
 import enum SuperdiveCore.StepKind
 import struct SuperdiveCore.Usage
 import struct SuperdiveCore.Timing
+import struct SuperdiveCore.TypedTexts
 import enum SuperdiveCore.Outcome
 
 /// Plays a scripted session through every HUD state, so the UI can be seen and checked without the engine.
@@ -349,7 +350,7 @@ final class DemoSessionController: SessionController {
     }
 
     private func correction(_ text: String) async {
-        emit(.note("Correction: \(Step.redacted(text))"))
+        emit(.note(TypedTexts.correctionNote(text)))
         emit(.state(.planning))
         try? await Task.sleep(for: .milliseconds(900))
         emit(.state(.done))

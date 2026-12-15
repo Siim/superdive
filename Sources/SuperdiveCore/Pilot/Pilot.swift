@@ -143,6 +143,8 @@ public actor Pilot {
         /// The app in front when its look was taken, and its focused window's title (the conversation or document).
         var app: AppInfo?
         var window: String?
+        /// The focus at its look: where its keys, and typing at the focus, were planned to go (`plannedOn`).
+        var focus: Focus
         var startedAt: ContinuousClock.Instant
         var session: any BrainSession
         var feed: TurnFeed
@@ -254,7 +256,8 @@ public actor Pilot {
     /// events, never asks the Guard and never acts. One speculation at a time: a partial with different text cancels
     /// the previous one. `run` adopts it only when the committed text normalizes to the same string, the frontmost
     /// app's pid and its focused window's title (`Focus.steadyTitle`) are unchanged and it is under 10 s old; otherwise
-    /// it is cancelled and planning starts fresh.
+    /// it is cancelled and planning starts fresh. Its keys, and typing at the focus, go only where the focus was at its
+    /// look (`decidedFocus`).
     public func prepare(_ partial: String) async {
         let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         guard current == nil, trimmed.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
@@ -272,6 +275,7 @@ public actor Pilot {
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
         guard let observation = await brainObservation(after: nil, detail: .look) else { return }
+        let place = await readFocus()
         let heard = await ports.overhearing?.recentTranscript()
         guard !superseded() else { return }
         let opened = await ports.brain.open()
@@ -284,8 +288,8 @@ public actor Pilot {
                                    effort: deep ? settings.deepEffort : nil)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: request.effort != nil, emit: emitter)
-        speculation = Speculation(text: text, pid: front?.pid, app: observation.app, window: window, startedAt: began,
-                                  session: opened, feed: buffered)
+        speculation = Speculation(text: text, pid: front?.pid, app: observation.app, window: window, focus: place,
+                                  startedAt: began, session: opened, feed: buffered)
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
@@ -327,8 +331,10 @@ public actor Pilot {
         session = candidate.session
         turns = 1
         feed = candidate.feed
-        // Its look is the task's first; the task's pause mark from its start goes with it (`drive`).
+        // Its look is the task's first; the task's pause mark from its start goes with it (`drive`). Its steps are
+        // planned for the focus then, not as the task began (`plannedOn`): a field the app focused since never gets them.
         if let app = candidate.app { taskApp = app }
+        if checkMark == pauseCount, !paused { focus = candidate.focus }
         emit(.state(.planning))
         emit(.note("Planned while you spoke"))
         candidate.feed.adopt()
@@ -823,11 +829,9 @@ public actor Pilot {
             let mark = checkMark
             let front = await ports.accessibility.frontmostApp()
             // Keys go to the keyboard focus, as typing does, which may be in another app's menu or panel (its status
-            // item's) while `front` stays in front. They go in the conversation the step was decided in (`focus`'s
-            // window): another one since, while the Brain planned, re-plans (`drifted`). The focus itself may have
-            // moved within it (an app focusing its own field once open).
-            var place = await readFocus()
-            if let window = focus?.window { place.window = window }
+            // item's) while `front` stays in front. They go where the step was decided (`decidedFocus`): another field,
+            // conversation or app since, while the Brain planned, re-plans (`drifted`).
+            let place = await decidedFocus()
             // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is.
             let sends = chord.key == "return"
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
@@ -879,10 +883,12 @@ public actor Pilot {
             let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
             let app = located.observation.app
-            /// Where this control's OK was given: the conversation and the apps at the point (`destination(of:)`).
+            /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
+            /// click (`destination(of:)`), so only a change while the Guard asks tells them apart.
             var given: (window: String?, owners: [String?])?
             if risky || isSensitive(app, owners: owners) {
-                let window = Focus.steadyTitle(await ports.accessibility.focusedWindowTitle())
+                let here = await destination(of: located)
+                let window = here.window
                 let found = (role: located.element?.role, label: label, point: located.point, window: window,
                              owners: owners, app: app)
                 if approved.map({ $0 != found }) ?? true {
@@ -892,7 +898,7 @@ public actor Pilot {
                     }
                     approved = found
                 }
-                given = (window, owners)
+                given = here
             }
 
             // FIRE only on a verdict that still matches the screen, and with an OK only where it was given: the same
@@ -935,8 +941,9 @@ public actor Pilot {
         var field: UIElement?
         /// The apps that own what is typed into, when known (`owners(of:)`).
         var owners: [String?] = []
-        /// For typing into a target: the window's title it was found in (`destination(of:)`).
-        var window: String?
+        /// For typing into a target: the window's title it was found in and the apps at the point, read as right before
+        /// typing (`destination(of:)`).
+        var given: (window: String?, owners: [String?]) = (nil, [])
         let pauseMark: Int
         var located: Located?
         /// For typing at the focus: where the text was going to go when the step was decided.
@@ -947,20 +954,19 @@ public actor Pilot {
             case .result(let result): return result
             case .found(let found):
                 // Typing clicks the target first to focus it: a control found there that isn't a field (a misgrounded
-                // Send or Delete) would be pressed, so it isn't clicked. Nor is one a hit-test at the point finds that
-                // grounding didn't take (a Send bar too large for the box): the click lands on it all the same.
-                let hit = await ports.accessibility.actionableElement(at: found.point)
-                if let control = [found.element, hit].compactMap({ $0 }).first(where: { !Self.editableRoles.contains($0.role) }) {
+                // Send or Delete) would be pressed, so it isn't clicked (`notAField`).
+                if let control = await notAField(found.element, at: found.point) {
                     report(.type, observe: found.observeTime, reflex: found.reflexTime, ground: found.groundTime)
                     return .replan("\(control.label ?? target) isn't a text field, so nothing was typed.")
                 }
                 located = found
                 into = found.point
                 field = found.element
-                (window, owners) = await destination(of: found)
+                given = await destination(of: found)
+                owners = await self.owners(of: found)
                 // The field keeps its pixels in another conversation: one other than the step was decided in (`focus`'s
                 // window), since the Brain planned, re-plans.
-                if let decided = focus?.window, Focus.steadyTitle(decided) != window {
+                if let decided = focus?.window, Focus.steadyTitle(decided) != given.window {
                     report(.type, observe: found.observeTime, reflex: found.reflexTime, ground: found.groundTime)
                     return .replan(Self.driftedReason, look: true)
                 }
@@ -970,14 +976,13 @@ public actor Pilot {
             }
         } else {
             // Typing at the focus: what the focus is, and the app it is in, are read where the text will go, once a
-            // check after any pause found the focus where it was (`readyUnaimed`). It goes in the conversation the step
-            // was decided in (`focus`'s window): another one since, while the Brain planned, re-plans (`drifted`).
+            // check after any pause found the focus where it was (`readyUnaimed`). It goes where the step was decided
+            // (`decidedFocus`): another field, conversation or app since, while the Brain planned, re-plans (`drifted`).
             if let problem = try await readyUnaimed(focusMatters: true) { return problem }
             pauseMark = checkMark
             app = await ports.accessibility.frontmostApp()
             field = await ports.accessibility.focusedElement()
-            place = Focus(element: field, window: await ports.accessibility.focusedWindowTitle())
-            if let window = focus?.window { place?.window = window }
+            place = await decidedFocus()
             owners = [field?.ownerBundleID]
         }
         if field?.isSecure == true { throw SuperdiveError.refused("Superdive doesn't type into password fields.") }
@@ -997,11 +1002,17 @@ public actor Pilot {
             let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
                                                          since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: app)
-            let elsewhere = await destination(of: located) != (window, owners)
+            let elsewhere = await destination(of: located) != given
             if regionChanged || appChanged || elsewhere {
                 report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
                 guard moved < settings.maxRetries else { return .replan("\(step.target ?? "The field") kept moving.") }
                 return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly, moved: moved + 1)
+            }
+            // The field may have given way to another control while the Guard asked, keeping its pixels and its app (a
+            // Send button where the editor was): what a click at the point lands on is checked again, as before the OK.
+            if let control = await notAField(nil, at: located.point) {
+                report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
+                return .replan("\(control.label ?? step.target ?? "The target") isn't a text field, so nothing was typed.")
             }
         } else if let place, await drifted(from: app, focus: place) {
             return .replan(Self.driftedReason, look: true)
@@ -1068,11 +1079,14 @@ public actor Pilot {
         [located.owner, await ports.accessibility.windowOwner(at: located.point)]
     }
 
-    /// Where a step aimed at `located` acts beyond the control: the focused window's title (the conversation or
-    /// document, `Focus.steadyTitle`) and the apps owning what it lands on (`owners(of:)`). Read again right before it
-    /// acts: a chat's Send button or message field keeps its pixels in another conversation.
+    /// Where a step aimed at `located` acts beyond the control, read again right before it acts: the focused window's
+    /// title (the conversation or document, `Focus.steadyTitle`) and the apps owning what it lands on now, as
+    /// `owners(of:)` but with the control's owner from a fresh hit-test at the point, never the look's. A chat's Send
+    /// button or message field keeps its pixels in another conversation, or as another app's control.
     private func destination(of located: Located) async -> (window: String?, owners: [String?]) {
-        (Focus.steadyTitle(await ports.accessibility.focusedWindowTitle()), await owners(of: located))
+        let hit = await ports.accessibility.actionableElement(at: located.point)
+        return (Focus.steadyTitle(await ports.accessibility.focusedWindowTitle()),
+                [hit?.ownerBundleID, await ports.accessibility.windowOwner(at: located.point)])
     }
 
     /// `step` as the Guard is asked about it: aimed at the control found, by its real label (the plan's words may name
@@ -1091,6 +1105,14 @@ public actor Pilot {
     /// search fields. A click on anything else may press it. (A password field is a field, refused as one.)
     static let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXTokenField",
                                              "AXSecureTextField"]
+
+    /// What typing at `point` would press instead of focusing a field: `element` (the control found there) or what a
+    /// hit-test at the point finds now, when either isn't a field (`editableRoles`). The hit counts however grounding
+    /// went, even one it didn't take (a Send bar too large for the box): the click lands on it all the same.
+    private func notAField(_ element: UIElement?, at point: CGPoint) async -> UIElement? {
+        let hit = await ports.accessibility.actionableElement(at: point)
+        return [element, hit].compactMap { $0 }.first { !Self.editableRoles.contains($0.role) }
+    }
 
     private enum Locating {
         case found(Located)
@@ -1295,8 +1317,15 @@ public actor Pilot {
             if !byLabel, let hit = element, let hitLabel = hit.label, !hitLabel.isEmpty, !Grounding.label(hitLabel, fits: target) {
                 let nearby = await ports.accessibility.summary(limit: 250)
                 if let corrected = Grounding.labelCorrection(for: hit, target: target, box: boxRect, nearby: nearby) {
+                    // Taken only when a click at its centre lands on it (`landing`), as anything found by label: a
+                    // smaller control there (Don't Save over Save) would be clicked instead. Nor is the hit clicked: a
+                    // neighbour fits the description, so the box is off.
+                    guard let control = await landing(on: corrected, target: target) else {
+                        return .result(.replan("A click on \(corrected.label ?? target) would land on something else.",
+                                               look: true))
+                    }
                     emit(.note("Snapped to \(corrected.label ?? corrected.role) instead of \(hit.label ?? hit.role)"))
-                    element = corrected
+                    element = control
                     point = corrected.frame.center
                 } else if !ambiguous, !Grounding.label(hitLabel, overlaps: target),
                           let found = await nearestByLabel(menuBar ? await labelled
@@ -1774,11 +1803,26 @@ public actor Pilot {
     }
 
     private func readFocus() async -> Focus {
-        Focus(element: await ports.accessibility.focusedElement(), window: await ports.accessibility.focusedWindowTitle())
+        Focus(element: await ports.accessibility.focusedElement(), window: await ports.accessibility.focusedWindowTitle(),
+              pid: await ports.accessibility.frontmostApp()?.pid)
     }
 
-    /// Where keys and typing go: the focused element (never its value) and its window's title. Two drafts, or two
-    /// conversations, differ in one of them.
+    /// Where keys, or typing at the focus, go: where the step was decided (`focus`: at the Brain's look, or once the
+    /// last action settled), its field and the app in front then as well as the window, so a field or an app that took
+    /// the keyboard since, while the Brain wrote the step, never gets them (`drifted`). What wasn't read then is taken
+    /// as it is now: an app may focus a field on its own once open (Notes' note body), so with nothing focused then, the
+    /// field focused now in that app is where they go. With no focus known since the last action, the focus now.
+    private func decidedFocus() async -> Focus {
+        let now = await readFocus()
+        guard let known = focus else { return now }
+        var place = known.role == nil ? now : known
+        place.window = known.window ?? now.window
+        place.pid = known.pid ?? now.pid
+        return place
+    }
+
+    /// Where keys and typing go: the focused element (never its value), its window's title and the app in front. Two
+    /// drafts, or two conversations, differ in one of them.
     struct Focus: Equatable {
         var role: String?
         var subrole: String?
@@ -1786,14 +1830,17 @@ public actor Pilot {
         var frame: CGRect?
         var owner: String?
         var window: String?
+        /// The pid of the app in front, read with the focus: keys go to it, or to another app's panel on top (`owner`).
+        var pid: Int32?
 
-        init(element: UIElement?, window: String?) {
+        init(element: UIElement?, window: String?, pid: Int32? = nil) {
             role = element?.role
             subrole = element?.subrole
             label = element?.label
             frame = element?.frame
             owner = element?.ownerBundleID
             self.window = window
+            self.pid = pid
         }
 
         /// How far the focused element may move, or change size, and still be the same one (points): a reflow by a
@@ -1801,11 +1848,12 @@ public actor Pilot {
         static let frameSlack: CGFloat = 4
 
         /// Whether keys and typing go where they went at `other`: the same element (role, subrole, label, owner) at
-        /// about the same place (`frameSlack`), in a window of the same title once counts and marks that change on
-        /// their own are dropped (`steadyTitle`): "(5) Inbox - Gmail" is still "(4) Inbox - Gmail".
+        /// about the same place (`frameSlack`) with the same app in front, in a window of the same title once counts
+        /// and marks that change on their own are dropped (`steadyTitle`): "(5) Inbox - Gmail" is still "(4) Inbox -
+        /// Gmail".
         func isSamePlace(as other: Focus) -> Bool {
             guard role == other.role, subrole == other.subrole, label == other.label, owner == other.owner,
-                  Self.steadyTitle(window) == Self.steadyTitle(other.window) else { return false }
+                  pid == other.pid, Self.steadyTitle(window) == Self.steadyTitle(other.window) else { return false }
             switch (frame, other.frame) {
             case (nil, nil): return true
             case let (now?, was?):
@@ -1830,7 +1878,7 @@ public actor Pilot {
     static let driftedReason = "The app in front or the focus changed before the step acted, so it didn't."
 
     /// Whether keys, or typing at the focus, would go somewhere other than where the step was decided: another app is
-    /// in front than `app`, or the focus isn't where `focus` found it (`Focus.isSamePlace`).
+    /// in front than `app`, or the focus isn't `focus` (`Focus.isSamePlace`, `decidedFocus`).
     private func drifted(from app: AppInfo?, focus: Focus) async -> Bool {
         if await frontmostChanged(from: app) { return true }
         return !(await readFocus()).isSamePlace(as: focus)

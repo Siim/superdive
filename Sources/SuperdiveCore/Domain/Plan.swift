@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public enum StepKind: String, Codable, Sendable, CaseIterable {
     case openApp = "open_app"
@@ -104,6 +105,17 @@ public struct Step: Codable, Sendable, Equatable {
         return redacted.summary
     }
 
+    /// `redactedSummary` for a step of a task that types `typed` (`Plan.typedTexts`): each of those that the step's own
+    /// words quote (a done condition, a target, a said line) shows as its length only too (`redacting`).
+    public func redactedSummary(typed: some Collection<String>) -> String {
+        var redacted = self
+        redacted.target = target.map { Self.redacting(typed, in: $0) }
+        redacted.app = app.map { Self.redacting(typed, in: $0) }
+        redacted.doneWhen = doneWhen.map { Self.redacting(typed, in: $0) }
+        if kind != .type { redacted.text = text.map { Self.redacting(typed, in: $0) } }
+        return redacted.redactedSummary
+    }
+
     /// Text to type (or a request or correction, which may hold some) as traces and logs show it: its length only.
     public static func redacted(_ text: String) -> String { "<\(text.count) characters>" }
 
@@ -117,13 +129,26 @@ public struct Step: Codable, Sendable, Equatable {
         }
         return phrases.sorted { $0.words.count > $1.words.count }.reduce(message) { message, phrase in
             let words = phrase.words.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !words.isEmpty else { return message }
-            let pattern = #"(?<![\p{L}\p{N}])"# + NSRegularExpression.escapedPattern(for: words) + #"(?![\p{L}\p{N}])"#
-            return message.replacingOccurrences(of: pattern,
-                                                with: NSRegularExpression.escapedTemplate(for: redacted(phrase.text)),
-                                                options: [.regularExpression, .caseInsensitive])
+            guard !words.isEmpty, let regex = wholeWords(words) else { return message }
+            return regex.stringByReplacingMatches(in: message, range: NSRange(message.startIndex..., in: message),
+                                                  withTemplate: NSRegularExpression.escapedTemplate(for: redacted(phrase.text)))
         }
     }
+
+    /// `words` as a whole word or phrase in any case, compiled once: a trace redacts every field of every step on every
+    /// event, and compiling each phrase each time cost seconds per event on a long typed text.
+    private static func wholeWords(_ words: String) -> NSRegularExpression? {
+        compiled.withLock { cache in
+            if let regex = cache[words] { return regex }
+            let pattern = #"(?<![\p{L}\p{N}])"# + NSRegularExpression.escapedPattern(for: words) + #"(?![\p{L}\p{N}])"#
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+            if cache.count >= 1024 { cache.removeAll() }
+            cache[words] = regex
+            return regex
+        }
+    }
+
+    private static let compiled = Mutex<[String: NSRegularExpression]>([:])
 }
 
 public struct Plan: Codable, Sendable, Equatable {
@@ -190,5 +215,45 @@ extension Plan {
             result.steps.append(step)
         }
         return result
+    }
+}
+
+/// The texts the task under way types, as a trace or log follows the Pilot's events: what `Step.redacting` and
+/// `Step.redactedSummary(typed:)` show as their length only. Each plan adds the texts it types (`Plan.typedTexts`), and
+/// they stay for the whole task, its re-plans and corrections included (a run a correction replaces never reports its
+/// outcome to the app). A new task, the first `.routing` after an outcome, starts with none, so a text an earlier task
+/// typed (a PIN) never hides a later task's words. A correction's run is never a new task, whatever came before its
+/// `.routing` (`correctionNote`).
+public struct TypedTexts {
+    public private(set) var texts: Set<String> = []
+    /// An outcome came: the task is over, and the next `.routing` starts another.
+    private var ended = false
+
+    public init() {}
+
+    static let correctionPrefix = "Correction: "
+
+    /// The note a session shows as the user corrects the task under way, the correction as its length only: the run
+    /// it starts goes on with that task. An outcome may come before its `.routing` (the run it replaces had just ended,
+    /// or an older run's came late), and the task's own `.routing` may never have shown (it started paused).
+    public static func correctionNote(_ correction: String) -> String {
+        correctionPrefix + Step.redacted(correction)
+    }
+
+    /// Call with each event before showing it.
+    public mutating func follow(_ event: PilotEvent) {
+        switch event {
+        case .state(.routing) where ended:
+            texts = []
+            ended = false
+        case .note(let note) where note.hasPrefix(Self.correctionPrefix):
+            ended = false
+        case .plan(let plan):
+            texts.formUnion(plan.typedTexts)
+        case .outcome:
+            ended = true
+        default:
+            break
+        }
     }
 }

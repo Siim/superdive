@@ -31,7 +31,7 @@ enum ListenCommand {
 
         let start = ContinuousClock.now
         let printer = Task {
-            var typed: Set<String> = []
+            var typed = TypedTexts()
             for await event in pilot.events {
                 if let text = EventText.line(event, typed: &typed) { print("\r+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)") }
             }

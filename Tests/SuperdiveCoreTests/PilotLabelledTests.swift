@@ -261,8 +261,8 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(await blank.run("click the Copy Password button") == .done(nil))
         #expect(blank.guardian.modes.get() == [.explicit])
         #expect(blank.hands.actions.get() == [clicked(500, 500)])
-        // Asked at the point clicked: for the OK, and again right before the click.
-        #expect(blank.ax.windowOwnerCalls.get() == [CGPoint(x: 500, y: 500), CGPoint(x: 500, y: 500)])
+        // Asked at the point clicked: for the OK, where it was given, and again right before the click.
+        #expect(blank.ax.windowOwnerCalls.get() == Array(repeating: CGPoint(x: 500, y: 500), count: 3))
 
         // Accessibility found Safari's button, under 1Password's panel: the click lands on the panel. The owner asked
         // is the one at the point clicked, the button's centre.
@@ -440,6 +440,48 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(otherApp.hands.actions.get().isEmpty)
     }
 
+    @Test func anOKIsCheckedAgainstTheAppThatOwnsTheControlAtThePointRightBeforeTheClick() async {
+        // The user OK'd TestApp's Send. While the Guard asked, a Send button of Slack's took its place, the same pixels;
+        // the window server can't say whose window is on top there. A hit-test at the point says whose control the
+        // click lands on: the OK wasn't for Slack's, so the Guard is asked again, and its No clicks nothing.
+        let rig = PilotRig(reflexes: centredReflexes())
+        let frame = CGRect(x: 470, y: 480, width: 80, height: 40)
+        rig.ax.elements.set([UIElement(id: 1, role: "AXButton", label: "Send", frame: frame, actions: ["AXPress"],
+                                       ownerBundleID: testApp.bundleID)])
+        let ax = rig.ax, guardian = rig.guardian, asked = Locked(0)
+        rig.guardian.onConfirm.set { _ in
+            if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                ax.elements.set([UIElement(id: 2, role: "AXButton", label: "Send", frame: frame, actions: ["AXPress"],
+                                           ownerBundleID: "com.tinyspeck.slackmacgap")])
+            } else {
+                guardian.answer.set(false)
+            }
+        }
+        #expect(await rig.run("click the Send button") == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit, .explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func anOKOnARefinedPointWithNothingThereStillActs() async {
+        // A tiny box at (500, 500) is refined to (510, 500). Under the box centre is a TestApp control too large to take;
+        // a hit-test at the refined point finds nothing. Nothing changes while the Guard asks: one OK, then it acts there.
+        for step in [Step(kind: .click, target: "the Send arrow", risky: true),
+                     Step(kind: .type, target: "the message field", text: "on my way", risky: true)] {
+            let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+                if obs.frame.displayFrame != testDisplay { return .found(obs, x: 0.5625, y: 0.5, size: 0.1) }
+                return ask.target != nil ? .found(obs, x: 0.5, y: 0.5, size: 0.01) : .done(obs)
+            }, plans: [Plan(steps: [step])])
+            let role = step.kind == .type ? "AXTextArea" : "AXButton"
+            rig.ax.elements.set([UIElement(id: 1, role: role, frame: CGRect(x: 300, y: 300, width: 205, height: 400),
+                                           ownerBundleID: testApp.bundleID)])
+            rig.ax.windowOwnerAnswer.set { _ in testApp.bundleID }
+            _ = await rig.run("send it")
+            let fired: Action = step.kind == .type ? .type("on my way", into: CGPoint(x: 510, y: 500)) : clicked(510, 500)
+            #expect(rig.guardian.steps.get().count == 1, "\(step.kind)")
+            #expect(rig.hands.actions.get() == [fired], "\(step.kind)")
+        }
+    }
+
     @Test func anOKStillCoversItsConversationWhenOnlyAnUnreadCountChanged() async {
         // The user OK'd Send in Gmail. While the Guard asked, a mail came in ("(4)" became "(5)") and the region changed:
         // the re-locate finds the same Send in the same conversation, which the OK covers.
@@ -493,6 +535,21 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         _ = await rig.run("tell Anna I'm on my way")
         #expect(rig.hands.actions.get().isEmpty)
         #expect(rig.guardian.steps.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "Send isn't a text field, so nothing was typed.")
+    }
+
+    @Test func typingChecksRightBeforeItClicksThatTheFieldIsStillAField() async {
+        // The message field was found and OK'd. While the Guard asked, a Send button took its place: the same pixels, the
+        // same app. A click at the point would press Send: nothing is typed, and the step re-plans.
+        let rig = PilotRig(reflexes: centredReflexes(), plans: [
+            Plan(steps: [Step(kind: .type, target: "the message field", text: "on my way", risky: true)]),
+        ])
+        let frame = CGRect(x: 400, y: 480, width: 200, height: 40)
+        rig.ax.elements.set([UIElement(id: 1, role: "AXTextArea", label: "Message", frame: frame)])
+        rig.guardian.onConfirm.set { [elements = rig.ax.elements] _ in elements.set([button(2, "Send", frame)]) }
+        _ = await rig.run("tell Anna I'm on my way")
+        #expect(rig.guardian.steps.get().count == 1)
+        #expect(rig.hands.actions.get().isEmpty)
         #expect(rig.brain.requests.get().last?.replanReason == "Send isn't a text field, so nothing was typed.")
     }
 
@@ -1300,6 +1357,19 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         _ = await twins.run("keep my changes and close it")
         #expect(twins.hands.actions.get().isEmpty)
         #expect(twins.brain.requests.get().last?.replanReason == "Found Don't Save, not the Save button.")
+    }
+
+    @Test func aNeighbourWhoseLabelFitsIsTakenOnlyWhereAClickLandsOnIt() async {
+        // Jev boxed Cancel for "the Save button", and its neighbour Save fits. A smaller Don't Save lies over Save's
+        // centre, so a click there would land on Don't Save. Nothing is clicked (Cancel isn't the Save button either):
+        // the step re-plans on a sharper look.
+        let rig = PilotRig(reflexes: centredReflexes(), plans: [Plan(steps: [Step(kind: .click, target: "the Save button")])])
+        rig.ax.elements.set([button(1, "Cancel", CGRect(x: 470, y: 480, width: 80, height: 40)),
+                             button(2, "Save", CGRect(x: 570, y: 480, width: 80, height: 40)),
+                             button(3, "Don't Save", CGRect(x: 590, y: 485, width: 40, height: 30))])
+        _ = await rig.run("keep my changes and close it")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "A click on Save would land on something else.")
     }
 
     @Test func aControlWhoseStateSaysNotIsStillTheOneMeant() async {

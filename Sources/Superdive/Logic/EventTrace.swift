@@ -12,23 +12,25 @@ enum EventTrace {
         FileHandle.standardError.write(Data((String(format: "[trace %7.0f ms] ", ms) + line + "\n").utf8))
     }
 
-    /// `typed` keeps the texts the plans so far type (`Plan.typedTexts`), which free text (a failure reason, a note, the
-    /// reply, a target's label) shows as their length only: a done condition may quote one.
-    static func line(_ event: PilotEvent, typed: inout Set<String>) -> String {
+    /// `tracker` follows the texts the task so far types (`TypedTexts`), which every line shows as their length only,
+    /// wherever it quotes one: a step's done condition or target, a failure reason, a note, the reply, a label.
+    static func line(_ event: PilotEvent, typed tracker: inout TypedTexts) -> String {
+        tracker.follow(event)
+        let typed = tracker.texts
         switch event {
         case .state(let state): return "state \(state.rawValue)"
         case .route(let route): return "route \(route.intent.rawValue)\(route.app.map { " app=\($0)" } ?? "")"
         case .plan(let plan):
-            typed.formUnion(plan.typedTexts)
-            return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary)" }
-                .joined(separator: "  ") + (plan.more ? " (more)" : "")
-        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary)"
+            let steps = plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary(typed: typed))" }
+            return "plan: " + steps.joined(separator: "  ") + (plan.more ? " (more)" : "")
+        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: typed))"
         case .stepFinished(let index): return "step \(index + 1) finished"
         case .target(let rect, let label):
             return "target \(label.map { Step.redacting(typed, in: $0) } ?? "-") \(describe(rect))"
-        case .annotation(let rect, let label): return "annotation \"\(label)\" \(describe(rect))"
+        case .annotation(let rect, let label):
+            return "annotation \"\(Step.redacting(typed, in: label))\" \(describe(rect))"
         case .reply(let text): return "reply: \(Step.redacting(typed, in: text))"
-        case .confirm(let step): return "confirm: \(step.redactedSummary)"
+        case .confirm(let step): return "confirm: \(step.redactedSummary(typed: typed))"
         case .timing(let timing):
             if timing.kind == .brain {
                 func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }

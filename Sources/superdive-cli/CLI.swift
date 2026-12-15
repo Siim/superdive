@@ -252,7 +252,7 @@ enum RunCommand {
 
         let start = ContinuousClock.now
         let printer = Task {
-            var typed: Set<String> = []
+            var typed = TypedTexts()
             for await event in pilot.events {
                 if let text = EventText.line(event, typed: &typed) {
                     print("+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)")
@@ -292,21 +292,23 @@ enum RunCommand {
     }
 }
 
-/// One line per Pilot event for the terminal. `typed` keeps the texts the plans so far type (`Plan.typedTexts`), which
-/// free text (a failure reason, a note, the reply, a target's label) shows as their length only, as `--trace` does: a
-/// done condition may quote one.
+/// One line per Pilot event for the terminal. `tracker` follows the texts the task so far types (`TypedTexts`), which
+/// every line shows as their length only, as `--trace` does, wherever it quotes one: a step's done condition or target,
+/// a failure reason, a note, the reply, a label.
 enum EventText {
-    static func line(_ event: PilotEvent, typed: inout Set<String>) -> String? {
+    static func line(_ event: PilotEvent, typed tracker: inout TypedTexts) -> String? {
+        tracker.follow(event)
+        let typed = tracker.texts
         switch event {
         case .state(let state): return state == .paused ? "paused: you're in control. Press Enter to resume, Esc×2 or Ctrl-C to stop" : "· \(state.rawValue)"
         case .route(let route): return "route \(route.intent.rawValue) p=\(f(route.probability, 2))\(route.app.map { " app=\($0)" } ?? "")"
         case .plan(let plan):
-            typed.formUnion(plan.typedTexts)
-            return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary)" }.joined(separator: "  ")
-        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary)"
+            return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary(typed: typed))" }
+                .joined(separator: "  ")
+        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: typed))"
         case .stepFinished(let index): return "  ✓ step \(index + 1)"
         case .target(let rect, let label): return "  target \(Step.redacting(typed, in: label ?? "")) \(describe(rect))"
-        case .annotation(let rect, let label): return "  ◎ \(label) \(describe(rect))"
+        case .annotation(let rect, let label): return "  ◎ \(Step.redacting(typed, in: label)) \(describe(rect))"
         case .reply(let text): return "» \(Step.redacting(typed, in: text))"
         case .confirm: return nil
         case .timing(let timing):

@@ -17,6 +17,7 @@ import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
+import struct SuperdiveCore.TypedTexts
 
 /// Runs real tasks: bridges the HUD to the Pilot over the real adapters (`Services`), as the CLI's `run` does.
 ///
@@ -188,7 +189,7 @@ final class LiveSessionController: SessionController {
             updateMonitor()
             // The HUD moves on to the corrected run now (its card, Paused and Resume go), as the replaced run's last
             // events no longer reach it.
-            continuation.yield(.note("Correction: \(Step.redacted(text))"))
+            continuation.yield(.note(TypedTexts.correctionNote(text)))
             continuation.yield(.state(.planning))
             begin(Correction.request(original: original, corrections: corrections, done: relay.done), replacing: previous,
                   correcting: true, pointOnly: false)

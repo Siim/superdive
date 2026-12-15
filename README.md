@@ -31,7 +31,7 @@ swift build && swift test
 scripts/bundle.sh          # dist/Superdive.app and dist/superdive (the CLI)
 ```
 
-Keys are never stored in this repository. Paste them in Superdive's Setup window (saved in the Keychain, where the CLI reads them too), or set `JEV_API_KEY` and `ELEVENLABS_API_KEY`, or put them in `~/.config/superdive/dev.env`. Keys saved under the old Superdive names still work. The first time the CLI reads a key the app saved, macOS asks whether it may; choose Always Allow. An ad-hoc signed build asks again after each rebuild.
+Keys are never stored in this repository. Paste them in Superdive's Setup window (saved in the Keychain, where the CLI reads them too), or set `JEV_API_KEY` and `ELEVENLABS_API_KEY`, or put them in `~/.config/superdive/dev.env`. Keys saved under the old Skyclone names (com.haugas.skyclone, ~/.config/skyclone/dev.env) still work. The first time the CLI reads a key the app saved, macOS asks whether it may; choose Always Allow. An ad-hoc signed build asks again after each rebuild.
 
 To see where time goes, turn on Settings › Show the debug strip in the HUD: it shows the last decision's observe, Jev and act times, how long the Brain took to send its first step, and the task's Jev tokens.
 

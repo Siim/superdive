@@ -78,6 +78,24 @@ import Testing
         #expect(rig.hands.actions.get() == [pressed("cmd+z")])
     }
 
+    @Test func anAdoptedTurnTypesOnlyWhereTheFocusWasWhenItWasPlanned() async {
+        // Planned while the user spoke, with the message field in Anna's conversation focused. The app then moved the
+        // focus to its search field, in the same window: neither the note nor a paste goes there, and the step re-plans.
+        let message = UIElement(id: 1, role: "AXTextArea", label: "Message", frame: CGRect(x: 400, y: 480, width: 200, height: 40))
+        let search = UIElement(id: 2, role: "AXSearchField", label: "Search", frame: CGRect(x: 100, y: 40, width: 300, height: 24))
+        for step in [Step(kind: .type, text: "running late, sorry"), keyStep("cmd+v")] {
+            let brain = StreamingBrain([[.step(step), .end()]])
+            let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+            rig.ax.windowTitle.set("Anna Kask")
+            rig.ax.focused.set(message)
+            await speculate(rig, brain, "tell Anna I'm running late")
+            rig.ax.focused.set(search)
+            _ = await rig.run("tell Anna I'm running late")
+            #expect(rig.hands.actions.get().isEmpty, "\(step.kind)")
+            #expect(brain.requests.get().last?.replanReason == Pilot.driftedReason, "\(step.kind)")
+        }
+    }
+
     @Test func aNewPartialReplacesTheOldSpeculation() async {
         let brain = StreamingBrain([[.end()], [.end()]])
         let rig = PilotRig(brain: brain)

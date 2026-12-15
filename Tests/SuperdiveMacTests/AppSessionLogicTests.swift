@@ -588,7 +588,7 @@ private func until(_ condition: () -> Bool) async {
 
 @Suite struct EventTraceTests {
     @Test func typedTextShowsAsItsLengthOnly() {
-        var typed: Set<String> = []
+        var typed = TypedTexts()
         let step = Step(kind: .type, target: "the search field", text: "my secret note")
         let line = EventTrace.line(.step(index: 1, step), typed: &typed)
         #expect(line == "step 2: Type \"<14 characters>\" into the search field")
@@ -597,7 +597,7 @@ private func until(_ condition: () -> Bool) async {
     }
 
     @Test func otherEventsReadAsTheCLIShowsThem() {
-        var typed: Set<String> = []
+        var typed = TypedTexts()
         #expect(EventTrace.line(.state(.paused), typed: &typed) == "state paused")
         #expect(EventTrace.line(.step(index: 0, Step(kind: .openApp, app: "Calculator")), typed: &typed) == "step 1: Open Calculator")
         #expect(EventTrace.line(.outcome(.failed("Couldn't find Export.")), typed: &typed) == "outcome FAILED: Couldn't find Export.")

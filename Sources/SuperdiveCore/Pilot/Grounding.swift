@@ -273,9 +273,30 @@ public enum SendApps {
     }
 
     /// `matches` by a whole word only, for a title that may name a document instead of a site: "general - Acme - Slack"
-    /// in a browser not known by name, but not "email-parser.swift — Xcode".
+    /// in a browser not known by name, but not "email-parser.swift — Xcode". A document's file name never counts, even
+    /// one that is such a word ("Messages.swift — Xcode", `isFileName`).
     static func names(_ title: String?) -> Bool {
         guard let title = title?.lowercased() else { return false }
-        return title.split(whereSeparator: { !$0.isLetter }).contains { (messaging + mail).contains(String($0)) }
+        return title.split(whereSeparator: \.isWhitespace).filter { !isFileName($0) }
+            .flatMap { $0.split(whereSeparator: { !$0.isLetter }) }
+            .contains { (messaging + mail).contains(String($0)) }
+    }
+
+    /// Extensions of documents and source files that open in an editor named in the window's title. Only these make a
+    /// dotted word a file's name: any other ending may be a site's ("mail.ru", "discord.gg", "mail.yahoo.co.jp"), and a
+    /// site's name asks.
+    static let fileExtensions: Set<String> = [
+        "swift", "m", "h", "c", "cpp", "hpp", "java", "kt", "py", "rb", "go", "rs", "sh", "js", "jsx", "mjs", "ts", "tsx",
+        "vue", "svelte", "php", "cs", "dart", "lua", "sql", "html", "htm", "css", "scss", "json", "yaml", "yml", "toml",
+        "xml", "plist", "md", "txt", "rtf", "csv", "log", "ipynb", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "pages", "numbers", "png", "jpg", "jpeg", "gif", "svg", "heic",
+    ]
+
+    /// Whether a word of a window's title is a file's name: a name, a dot and a known extension ("messages.swift",
+    /// "chat_view.py", `fileExtensions`), but not a site's address ("app.slack.com", "mail.ru") or a version ("4.2").
+    static func isFileName(_ word: Substring) -> Bool {
+        let name = word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
+        return fileExtensions.contains(String(name[name.index(after: dot)...]))
     }
 }

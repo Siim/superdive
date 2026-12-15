@@ -341,6 +341,39 @@ import Testing
         }
     }
 
+    @Test func keysAndTypingAtTheFocusGoOnlyToTheFieldAndAppTheStepWasPlannedFor() async {
+        let message = UIElement(id: 1, role: "AXTextArea", label: "Message", frame: CGRect(x: 400, y: 480, width: 200, height: 40))
+        let search = UIElement(id: 2, role: "AXSearchField", label: "Search", frame: CGRect(x: 100, y: 40, width: 300, height: 24))
+        let notes = AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 7)
+        let noteBody = UIElement(id: 3, role: "AXTextArea", label: "Note body", frame: CGRect(x: 300, y: 100, width: 600, height: 700))
+        // No window has a title. While the Brain wrote the step, the app moved the focus from the message field it looked
+        // at to its search field; or, with nothing focused when it looked, Notes came to the front with its note body
+        // focused. The note is never typed, nor pasted, there: the step re-plans.
+        let changes: [(String, UIElement?, @Sendable (PilotRig) -> Void)] = [
+            ("search field", message, { $0.ax.focused.set(search) }),
+            ("another app", nil, { rig in
+                rig.eyes.app.set(notes)
+                rig.ax.front.set(notes)
+                rig.ax.focused.set(noteBody)
+            }),
+        ]
+        for (change, focused, apply) in changes {
+            for step in [Step(kind: .type, text: "running late, sorry"), keyStep("cmd+v")] {
+                let planned = Gate(), written = Gate()
+                let brain = StreamingBrain([[.mark(planned), .hold(written), .step(step), .end()]])
+                let rig = PilotRig(brain: brain)
+                rig.ax.focused.set(focused)
+                let run = Task { await rig.run("tell Anna I'm running late") }
+                await planned.wait()
+                apply(rig)
+                written.open()
+                _ = await run.value
+                #expect(rig.hands.actions.get().isEmpty, "\(change) \(step.kind)")
+                #expect(brain.requests.get().last?.replanReason == Pilot.driftedReason, "\(change) \(step.kind)")
+            }
+        }
+    }
+
     @Test func looksAfterAnActionAreCutOffAtItsLastInputNotItsStart() async {
         // The pointer glides to the target before the click: a frame from the glide shows the screen before the click.
         // The check of its doneWhen only takes a frame from after the click.
@@ -539,6 +572,50 @@ import Testing
         #expect(await rig.run("press return") == .done(nil))
         #expect(rig.guardian.modes.get().isEmpty)
         #expect(rig.hands.actions.get() == [pressed("return")])
+    }
+
+    @Test func aDocumentNamedAfterAChatAppIsNoChatSite() async {
+        let xcode = AppInfo(name: "Xcode", bundleID: "com.apple.dt.Xcode", pid: 9)
+        let libreWolf = AppInfo(name: "LibreWolf", bundleID: "org.example.librewolf", pid: 9)
+        func pressReturn(in app: AppInfo, titled title: String) async -> PilotRig {
+            let rig = PilotRig()
+            rig.eyes.app.set(app)
+            rig.ax.front.set(app)
+            rig.ax.windowTitle.set(title)
+            rig.guardian.answer.set(false)
+            _ = await rig.run("press return")
+            return rig
+        }
+        // Xcode with Messages.swift or Chat.swift open: the file's name is a whole word of a chat app's, yet it says
+        // nothing of where Return goes.
+        for title in ["Messages.swift — Xcode", "Chat.swift — Xcode"] {
+            let rig = await pressReturn(in: xcode, titled: title)
+            #expect(rig.guardian.modes.get().isEmpty, "\(title)")
+            #expect(rig.hands.actions.get() == [pressed("return")], "\(title)")
+        }
+        // A browser not known by name still asks: a mail about Chat.swift in Gmail, or a chat site shown by its address.
+        for title in ["Re: Chat.swift - Inbox - anna@gmail.com - Gmail — LibreWolf", "app.slack.com"] {
+            let rig = await pressReturn(in: libreWolf, titled: title)
+            #expect(rig.guardian.modes.get() == [.explicit], "\(title)")
+            #expect(rig.hands.actions.get().isEmpty, "\(title)")
+        }
+    }
+
+    @Test func aChatOrMailSiteNamedByAnAddressOfAnyEndingIsNoFile() async {
+        // Only a known file extension makes a dotted word a document's name: any other ending may be a site's, whatever
+        // the country or company it belongs to. Return asks for an OK there.
+        let libreWolf = AppInfo(name: "LibreWolf", bundleID: "org.example.librewolf", pid: 9)
+        for title in ["Входящие - Почта Mail.ru — LibreWolf", "discord.gg", "teams.microsoft.us", "mail.yahoo.co.jp",
+                      "mail.de", "chat.mycompany.dev"] {
+            let rig = PilotRig()
+            rig.eyes.app.set(libreWolf)
+            rig.ax.front.set(libreWolf)
+            rig.ax.windowTitle.set(title)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."), "\(title)")
+            #expect(rig.guardian.modes.get() == [.explicit], "\(title)")
+            #expect(rig.hands.actions.get().isEmpty, "\(title)")
+        }
     }
 
     @Test func aReturnTheUserNamedNeedsAnOKWhereAnyAppsWindowNamesAChatOrMailSite() async {

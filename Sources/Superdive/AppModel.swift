@@ -1,6 +1,8 @@
 import AppKit
 import Observation
 import SwiftUI
+// Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
+import struct SuperdiveCore.TypedTexts
 
 extension LaunchOptions {
     init() { self.init(arguments: CommandLine.arguments) }
@@ -61,7 +63,7 @@ final class AppModel {
         let trace = options.trace
         if trace { startTrace() }
         eventsTask = Task { [weak self] in
-            var typed: Set<String> = []
+            var typed = TypedTexts()
             for await event in events {
                 guard let self else { return }
                 if trace { EventTrace.write(EventTrace.line(event, typed: &typed)) }
