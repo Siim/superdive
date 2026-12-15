@@ -8,6 +8,7 @@ import enum SuperdiveCore.StepKind
 import enum SuperdiveCore.Outcome
 import struct SuperdiveCore.Usage
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.VoiceMode
 
 /// What the HUD is showing.
 enum HUDPhase: Equatable, Sendable {
@@ -96,6 +97,8 @@ final class HUDModel {
     @ObservationIgnored private var planUpdatedTask: Task<Void, Never>?
     @ObservationIgnored private var lastAnnounced: HUDPhase = .hidden
     @ObservationIgnored private var lastRequest: String?
+    /// Hold to talk (`talkPressed`, `talkReleased`).
+    @ObservationIgnored private var talkHold = TalkHold()
     /// The session's `tasksStarted` when this HUD last saw a new task's first state. While the session is ahead of it,
     /// a request is on its way to the Pilot and the HUD shows Planning.
     private var tasksSeen = 0
@@ -419,21 +422,37 @@ final class HUDModel {
         Announcer.announce("Copied")
     }
 
-    /// The Talk shortcut. The open mic (and the wake phrase): mutes or unmutes it, never stopping a task. Push to talk:
-    /// toggles listening, or stops a running task (also one still being prepared, before its first status). From the
-    /// text field: voice, keeping the draft (G16).
-    func talk() {
-        switch VoiceRouting.talk(mode: openMic ? .openMic : .pushToTalk, micLive: session.micLive,
-                                 taskActive: isTaskActive || session.hasTask, composing: isComposing) {
-        case .stopTask:
-            stop()
+    /// The Talk shortcut. The open mic (and the wake phrase): mutes or unmutes it. Push to talk: toggles listening; during
+    /// a task (also one still being prepared, before its first status) it pauses the task and listens for a correction.
+    /// Never stops a task, in any mode. From the text field: voice, keeping the draft (G16).
+    @discardableResult
+    func talk() -> VoiceRouting.TalkAction {
+        let action = VoiceRouting.talk(mode: openMic ? .openMic : .pushToTalk, micLive: session.micLive,
+                                       taskActive: isTaskActive || session.hasTask, composing: isComposing)
+        session.prewarm()
+        switch action {
+        case .correct:
+            correctByVoice()
         case .switchToVoice:
-            session.prewarm()
             switchToVoice()
         case .mute, .unmute, .listen, .finish:
-            session.prewarm()
             toggleListening()
         }
+        return action
+    }
+
+    /// The Talk shortcut went down at `now`: Talk, and push to talk's hold starts (`TalkHold`).
+    func talkPressed(at now: ContinuousClock.Instant = .now) {
+        let mode: VoiceMode = openMic ? .openMic : .pushToTalk
+        let action = talk()
+        talkHold.pressed(at: now, holds: VoiceRouting.holdsToTalk(action, mode: mode))
+    }
+
+    /// The Talk shortcut came up at `now`: after a hold, push to talk sends what was said, as Talk again does. Nothing
+    /// once the mic has closed (the sentence was already sent, or Stop dropped it).
+    func talkReleased(at now: ContinuousClock.Instant = .now) {
+        guard talkHold.released(at: now), session.micLive, !session.micStaysOpen else { return }
+        stopListeningAndSend()
     }
 
     func toggleListening() {

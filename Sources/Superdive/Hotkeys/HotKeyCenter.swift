@@ -1,7 +1,8 @@
 import Carbon.HIToolbox
 import Foundation
 
-/// Global shortcuts through Carbon's RegisterEventHotKey, which needs no permission and swallows the key.
+/// Global shortcuts through Carbon's RegisterEventHotKey, which needs no permission and swallows the key. A shortcut
+/// can also act when it is released (Talk's hold to talk).
 @MainActor
 final class HotKeyCenter {
     static let shared = HotKeyCenter()
@@ -15,6 +16,7 @@ final class HotKeyCenter {
 
     private var refs: [Slot: EventHotKeyRef] = [:]
     private var actions: [Slot: @MainActor () -> Void] = [:]
+    private var releaseActions: [Slot: @MainActor () -> Void] = [:]
     private var handler: EventHandlerRef?
     /// Paused while a shortcut recorder is listening, so the old shortcut doesn't fire.
     private(set) var suspended = false
@@ -23,12 +25,15 @@ final class HotKeyCenter {
 
     private init() {}
 
-    /// Registers `shortcut` for `slot`, replacing what was there. Returns false when another app holds it.
+    /// Registers `shortcut` for `slot`, replacing what was there: `action` when it is pressed, `onRelease` when it is
+    /// released. Returns false when another app holds it.
     @discardableResult
-    func register(_ slot: Slot, shortcut: Shortcut, action: @escaping @MainActor () -> Void) -> Bool {
+    func register(_ slot: Slot, shortcut: Shortcut, action: @escaping @MainActor () -> Void,
+                  onRelease: (@MainActor () -> Void)? = nil) -> Bool {
         installHandler()
         unregister(slot)
         actions[slot] = action
+        releaseActions[slot] = onRelease
         guard !suspended else { return true }
         return add(slot, shortcut: shortcut)
     }
@@ -65,22 +70,24 @@ final class HotKeyCenter {
         return true
     }
 
-    fileprivate func fire(_ id: UInt32) {
+    fileprivate func fire(_ id: UInt32, released: Bool) {
         guard !suspended, let slot = Slot(rawValue: id) else { return }
-        actions[slot]?()
+        if released { releaseActions[slot]?() } else { actions[slot]?() }
     }
 
     private func installHandler() {
         guard handler == nil else { return }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
         InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
             var id = EventHotKeyID()
             let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                            nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
             guard status == noErr, id.signature == 0x5344_6976 else { return OSStatus(eventNotHandledErr) }
+            let released = GetEventKind(event) == UInt32(kEventHotKeyReleased)
             // Carbon delivers hot keys on the main thread's event loop.
-            MainActor.assumeIsolated { HotKeyCenter.shared.fire(id.id) }
+            MainActor.assumeIsolated { HotKeyCenter.shared.fire(id.id, released: released) }
             return noErr
-        }, 1, &spec, nil, &handler)
+        }, specs.count, &specs, nil, &handler)
     }
 }

@@ -21,8 +21,9 @@ enum VoiceRouting {
         case listen
         /// Push to talk: commit what is being said, then close.
         case finish
-        /// Push to talk, during a task with the mic closed: stop the task.
-        case stopTask
+        /// Push to talk, during a task with the mic closed: pause the task and listen for a correction, as the mic
+        /// button does. Talk never stops a task in any mode: Escape twice and the HUD's Stop do.
+        case correct
         /// The text field is open: switch to voice, keeping the draft (G16).
         case switchToVoice
     }
@@ -31,8 +32,14 @@ enum VoiceRouting {
     static func talk(mode: VoiceMode, micLive: Bool, taskActive: Bool, composing: Bool = false) -> TalkAction {
         if composing { return .switchToVoice }
         if mode.staysOpen { return micLive ? .mute : .unmute }
-        if taskActive, !micLive { return .stopTask }
+        if taskActive, !micLive { return .correct }
         return micLive ? .finish : .listen
+    }
+
+    /// Whether a Talk press that did `action` can send on its release (`TalkHold`): push to talk, when it opened the mic.
+    static func holdsToTalk(_ action: TalkAction, mode: VoiceMode) -> Bool {
+        guard !mode.staysOpen else { return false }
+        return [.listen, .correct, .switchToVoice].contains(action)
     }
 
     enum Utterance: Equatable {
@@ -339,5 +346,28 @@ struct SpokenInput: Equatable {
         a.draft == b.draft && a.generation == b.generation && a.pendingChecks == b.pendingChecks
             && a.stoppedAt == b.stoppedAt && a.lastTask?.ended == b.lastTask?.ended
             && a.lastTask?.stopped == b.lastTask?.stopped
+    }
+}
+
+/// Hold to talk, for push to talk: a Talk press that opened the mic (`VoiceRouting.holdsToTalk`) and is held longer
+/// than `threshold` sends what was said when it is released, as a second press would. A quicker tap leaves the mic open
+/// until Talk is pressed again. A release never stops a task or drops what was said. Every press starts afresh, so a
+/// release that never came (the shortcut was being re-recorded) can't hold the next one up.
+struct TalkHold: Equatable {
+    static let threshold: Duration = .milliseconds(400)
+
+    /// When the latest press went down, if its release may send.
+    private var armedAt: ContinuousClock.Instant?
+
+    /// Talk went down at `now`. `holds`: the press opened push to talk's mic.
+    mutating func pressed(at now: ContinuousClock.Instant, holds: Bool) {
+        armedAt = holds ? now : nil
+    }
+
+    /// Talk came up at `now`: whether to send what was said.
+    mutating func released(at now: ContinuousClock.Instant) -> Bool {
+        defer { armedAt = nil }
+        guard let armedAt else { return false }
+        return now - armedAt > Self.threshold
     }
 }

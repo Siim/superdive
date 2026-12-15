@@ -125,12 +125,62 @@ import SuperdiveCore
         #expect(VoiceRouting.talk(mode: .openMic, micLive: true, taskActive: true) == .mute)
         #expect(VoiceRouting.talk(mode: .openMic, micLive: false, taskActive: true) == .unmute)
         #expect(VoiceRouting.talk(mode: .wakePhrase, micLive: true, taskActive: false) == .mute)
-        #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: false, taskActive: true) == .stopTask)
+        #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: false, taskActive: true) == .correct,
+                "push to talk during a task listens for a correction; only Escape twice and Stop stop a task")
         #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: true, taskActive: true) == .finish)
         #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: false, taskActive: false) == .listen)
         #expect(VoiceRouting.talk(mode: .pushToTalk, micLive: false, taskActive: true, composing: true) == .switchToVoice,
                 "Talk while typing a correction switches to voice instead of stopping the task")
         #expect(VoiceRouting.talk(mode: .openMic, micLive: false, taskActive: false, composing: true) == .switchToVoice)
+    }
+
+    @Test func onlyAPushToTalkPressThatOpenedTheMicHoldsToTalk() {
+        #expect(VoiceRouting.holdsToTalk(.listen, mode: .pushToTalk))
+        #expect(VoiceRouting.holdsToTalk(.correct, mode: .pushToTalk))
+        #expect(VoiceRouting.holdsToTalk(.switchToVoice, mode: .pushToTalk))
+        #expect(!VoiceRouting.holdsToTalk(.finish, mode: .pushToTalk), "the press that sent has nothing left to send")
+        #expect(!VoiceRouting.holdsToTalk(.unmute, mode: .openMic), "the open mic's Talk only mutes and unmutes")
+        #expect(!VoiceRouting.holdsToTalk(.switchToVoice, mode: .openMic))
+        #expect(!VoiceRouting.holdsToTalk(.unmute, mode: .wakePhrase))
+    }
+
+    @Test func aPressHeldPastTheThresholdSendsOnReleaseAndATapDoesnt() {
+        let start = ContinuousClock.now
+        var hold = TalkHold()
+        hold.pressed(at: start, holds: true)
+        let tap = hold.released(at: start + .milliseconds(150))
+        #expect(!tap, "a quick tap leaves the mic open for the second press")
+        hold.pressed(at: start + .seconds(1), holds: true)
+        let held = hold.released(at: start + .milliseconds(1_600))
+        #expect(held, "held while speaking: letting go sends")
+        let again = hold.released(at: start + .milliseconds(1_700))
+        #expect(!again, "one release sends once")
+        hold.pressed(at: start + .seconds(2), holds: true)
+        let atThreshold = hold.released(at: start + .seconds(2) + TalkHold.threshold)
+        #expect(!atThreshold, "only longer than the threshold")
+        #expect(TalkHold.threshold == .milliseconds(400))
+    }
+
+    @Test func aPressThatDidntOpenTheMicNeverSendsOnRelease() {
+        let start = ContinuousClock.now
+        var hold = TalkHold()
+        hold.pressed(at: start, holds: false)
+        let release = hold.released(at: start + .seconds(2))
+        #expect(!release)
+        let unpaired = hold.released(at: start + .seconds(3))
+        #expect(!unpaired, "a release with no press")
+    }
+
+    @Test func aReleaseThatNeverCameDoesntHoldUpTheNextPress() {
+        let start = ContinuousClock.now
+        var hold = TalkHold()
+        hold.pressed(at: start, holds: true) // its release was lost (the shortcut was being re-recorded)
+        hold.pressed(at: start + .seconds(5), holds: false) // Talk again: it sends by itself
+        let afterSend = hold.released(at: start + .seconds(6))
+        #expect(!afterSend)
+        hold.pressed(at: start + .seconds(10), holds: true)
+        let tap = hold.released(at: start + .seconds(10) + .milliseconds(100))
+        #expect(!tap, "a fresh tap, timed from its own press")
     }
 
     @Test func theOpenMicChecksEverySentenceExceptStopAndWait() {
@@ -384,12 +434,67 @@ private func until(_ condition: () -> Bool) async {
         #expect(session.calls == ["unmute"], "the open mic's Talk never stops the task")
         hud.talk()
         #expect(session.calls == ["unmute", "mute"])
-        // Push to talk with the mic closed: Talk stops the task.
+        // Push to talk with the mic closed: Talk pauses the task and listens for a correction. It never stops it.
         store.app.voiceMode = .pushToTalk
         session.micStaysOpen = false
         session.micLive = false
         hud.talk()
-        #expect(session.calls.last == "stop")
+        #expect(session.calls == ["unmute", "mute", "pause", "startListening"])
+        hud.talk()
+        #expect(session.calls.last == "stopListening", "Talk again sends the correction")
+        #expect(!session.calls.contains("stop"))
+    }
+
+    @Test func pushToTalkSendsWhenTalkIsLetGoAfterAHold() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        #expect(session.calls == ["startListening"])
+        hud.talkReleased(at: start + .milliseconds(900))
+        #expect(session.calls == ["startListening", "stopListening"], "held while speaking: letting go sends")
+    }
+
+    @Test func pushToTalksQuickTapStillToggles() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        hud.talkReleased(at: start + .milliseconds(120))
+        #expect(session.calls == ["startListening"], "a tap leaves the mic open")
+        hud.talkPressed(at: start + .seconds(3))
+        #expect(session.calls == ["startListening", "stopListening"], "the second press sends at once")
+        hud.talkReleased(at: start + .seconds(4))
+        #expect(session.calls == ["startListening", "stopListening"], "and its release does nothing more")
+    }
+
+    @Test func aHoldDuringATaskSendsTheCorrectionWithoutStoppingIt() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        hud.apply(.state(.routing))
+        hud.apply(.state(.acting))
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        hud.talkReleased(at: start + .seconds(2))
+        #expect(session.calls == ["pause", "startListening", "stopListening"])
+    }
+
+    @Test func aReleaseAfterTheMicClosedDoesNothing() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        session.micLive = false // Scribe committed the sentence while Talk was held (or Escape twice dropped it)
+        hud.talkReleased(at: start + .seconds(2))
+        #expect(session.calls == ["startListening"])
+    }
+
+    @Test func theOpenMicsReleaseNeverSendsOrMutes() {
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        #expect(session.calls == ["unmute"])
+        hud.talkReleased(at: start + .seconds(2))
+        #expect(session.calls == ["unmute"], "a long press still only unmutes")
     }
 
     @Test func talkFromTheFieldSwitchesToVoice() {

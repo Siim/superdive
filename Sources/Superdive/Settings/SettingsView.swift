@@ -139,7 +139,7 @@ struct SettingsView: View {
         case .wakePhrase:
             "The mic stays open, but only sentences that start with “Superdive” are acted on. Good for calls."
         case .pushToTalk:
-            "Talk opens the mic for one request. Good for noisy rooms."
+            "Talk opens the mic for one request: press it again to send, or hold it while you speak and let go. Good for noisy rooms."
         }
     }
 
@@ -155,7 +155,7 @@ struct SettingsView: View {
             }
             Text(settings.app.voiceMode.staysOpen
                  ? "Talk opens the mic, and mutes or unmutes it. Type opens the text field. ⌘D switches between voice and typing, keeping what you said or typed."
-                 : "Talk starts or stops listening, and stops a running task. Type opens the text field. ⌘D switches between voice and typing.")
+                 : "Talk starts listening, and sends when you press it again or let go after holding it. Type opens the text field. ⌘D switches between voice and typing. Press Escape twice to stop a task.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

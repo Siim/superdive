@@ -111,7 +111,7 @@ final class AppModel {
 
     // MARK: Shortcuts and menu actions
 
-    /// Talk (`HUDModel.talk`).
+    /// Talk from the menu (`HUDModel.talk`). The shortcut also holds to talk (`HUDModel.talkPressed`).
     func talk() {
         hud.talk()
     }
@@ -135,7 +135,8 @@ final class AppModel {
 
     private func registerShortcuts() {
         let center = HotKeyCenter.shared
-        center.register(.talk, shortcut: settings.app.talkShortcut) { [weak self] in self?.talk() }
+        center.register(.talk, shortcut: settings.app.talkShortcut, action: { [weak self] in self?.hud.talkPressed() },
+                        onRelease: { [weak self] in self?.hud.talkReleased() })
         center.register(.type, shortcut: settings.app.typeShortcut) { [weak self] in self?.type() }
     }
 
