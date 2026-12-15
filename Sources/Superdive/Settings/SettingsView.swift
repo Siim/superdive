@@ -194,9 +194,7 @@ struct SettingsView: View {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
                                  problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
             }
-            Text(settings.app.voiceMode.staysOpen
-                 ? "Talk opens the mic, and mutes or unmutes it. Type opens the text field, or closes it; during a task it pauses it for a correction. ⌘D switches between voice and typing, keeping what you said or typed. Neither stops anything: press Escape twice, or Stop."
-                 : "Talk starts listening; during a task it pauses it for a correction. It sends when you press it again or let go after holding it. Type opens the text field, or closes it; during a task it pauses it for a correction. ⌘D switches between voice and typing. Neither stops anything: press Escape twice, or Stop.")
+            Text(SetupCopy.shortcutRoles)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
