@@ -979,8 +979,9 @@ public actor Pilot {
             if let refusal = SafetyRules.refusal(chord: chord, apps: [front?.bundleID, focus]) {
                 throw SuperdiveError.refused(refusal)
             }
-            // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is.
-            let sends = chord.key == "return"
+            // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is; never in
+            // a browser's own address bar (`loadsAddress`).
+            let sends = chord.key == "return" && !Self.loadsAddress(chord, focus: focused, front: front)
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
             // Deletes and sends by key are risky by rule, whatever the plan says, in the app in front or the one with
             // the keyboard focus, and so is a delete after select-all unless it only clears a text field. Deleting
@@ -2177,6 +2178,17 @@ public actor Pilot {
         if SendApps.matches(app?.name) || owners.contains(where: SendApps.matches) { return true }
         let title = await ports.accessibility.focusedWindowTitle()
         return SendApps.isBrowser(app?.name) ? SendApps.matches(title) : SendApps.names(title)
+    }
+
+    /// Whether `chord` is a plain Return in a browser's own address or search field, outside the page (Chrome's "Address
+    /// and search bar"): it loads what was typed and sends nothing, so a plan's "Press return" after typing a URL goes
+    /// ahead without a card. A field of the page itself (a chat's message box), cmd+return, and any other app keep
+    /// `mightSend`.
+    static func loadsAddress(_ chord: KeyChord, focus: UIElement?, front: AppInfo?) -> Bool {
+        guard chord == KeyChord(key: "return"), let focus, !focus.inWebArea, let front,
+              ["AXTextField", "AXComboBox"].contains(focus.role) || focus.subrole == "AXSearchField",
+              focus.ownerBundleID != nil, focus.ownerBundleID == front.bundleID else { return false }
+        return SendApps.isBrowser(front.name)
     }
 
     /// How the Guard asks: a sensitive step, or any risky step from the second plan on, needs an explicit OK.

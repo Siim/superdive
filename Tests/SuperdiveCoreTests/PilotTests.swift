@@ -571,6 +571,32 @@ import Testing
         #expect(rig.guardian.modes.get() == [.countdown(.seconds(3))])
     }
 
+    /// Return in a browser's own address bar loads the URL typed there: no card (live: "Needs you: Press return" after
+    /// typing x.com, explicit from the second plan on). Return in a field of the page still asks.
+    @Test func brainPlannedReturnInTheAddressBarDoesNotAsk() async {
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 7)
+        let addressBar = UIElement(id: 1, role: "AXTextField", label: "Address and search bar",
+                                   frame: CGRect(x: 158, y: 84, width: 995, height: 24), ownerBundleID: "com.google.Chrome")
+        let rig = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
+        rig.eyes.app.set(chrome)
+        rig.ax.front.set(chrome)
+        rig.ax.focused.set(addressBar)
+        _ = await rig.run("go to x.com in my browser")
+        #expect(rig.guardian.modes.get().isEmpty)
+        #expect(rig.hands.actions.get() == [.keys(KeyChord(key: "return"))])
+
+        var composer = addressBar
+        composer.role = "AXTextArea"
+        composer.label = "Post text"
+        composer.inWebArea = true
+        let page = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
+        page.eyes.app.set(chrome)
+        page.ax.front.set(chrome)
+        page.ax.focused.set(composer)
+        _ = await page.run("go to x.com in my browser")
+        #expect(page.guardian.modes.get() == [.countdown(.seconds(3))])
+    }
+
     @Test func riskyStepNewInAReplanAlwaysNeedsExplicitApproval() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target == "the Missing button" ? .found(obs, x: 0.5, y: 0.5, visible: 0.1) : .found(obs, x: 0.5, y: 0.5, done: nil)

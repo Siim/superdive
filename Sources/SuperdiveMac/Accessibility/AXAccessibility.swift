@@ -365,12 +365,12 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// Of `windows` (`CGWindowListCopyWindowInfo` entries, front to back), the owner pid of the first one that
-    /// contains `point` and can take a click there: not fully transparent, and not `excluded`'s (Superdive's own
-    /// overlays, which let clicks through).
+    /// contains `point` and can take a click there: not fully transparent, not `excluded`'s (Superdive's own
+    /// overlays, which let clicks through), and not the Dock's (`isDockOverlay`).
     static func windowOwnerPID(at point: CGPoint, in windows: [[String: Any]], excluding excluded: pid_t) -> pid_t? {
         for window in windows {
             guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber).map({ pid_t($0.int32Value) }),
-                  pid > 0, pid != excluded else { continue }
+                  pid > 0, pid != excluded, !isDockOverlay(window) else { continue }
             if let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
             guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
@@ -378,6 +378,15 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
             return pid
         }
         return nil
+    }
+
+    /// The Dock's window: one window over the whole screen at the Dock's level, with its icons drawn inside it (live,
+    /// macOS 27: the first window at every point). Clicks pass through it everywhere but on an icon, so it never counts
+    /// as on top; else every drag counted as moving the Dock's items and asked first. A click on an icon is still the
+    /// Dock's: the Accessibility hit-test there finds its AXDockItem, which the Dock owns.
+    static func isDockOverlay(_ window: [String: Any]) -> Bool {
+        (window[kCGWindowOwnerName as String] as? String) == "Dock"
+            && (window[kCGWindowLayer as String] as? NSNumber)?.int32Value == CGWindowLevelForKey(.dockWindow)
     }
 
     /// The outermost `.app` folder on `url`'s path (`url` itself for a top-level app), or nil when none is.
