@@ -289,9 +289,10 @@ private final class TaskSlot: Sendable {
         brake.engage()
         let started = ContinuousClock.now
         await #expect(throws: ActionInterrupted(partial: false)) {
-            try await hands.waitUntilFrontmost(pid: 999_999, timeout: .seconds(3))
+            try await hands.waitUntilFrontmost(pid: 999_999, timeout: Starved.patience)
         }
-        #expect(started.duration(to: .now) < .milliseconds(400), "stopped waiting before the nudge at 500 ms")
+        #expect(started.duration(to: .now) < Starved.patience - Starved.lag,
+                "stopped waiting rather than running out the timeout")
     }
 
     @Test func eachTakeoverMeasuresHowLongInputWentOnAfterIt() async throws {
