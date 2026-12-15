@@ -20,7 +20,9 @@ enum PrivateCG {
 /// - Only `postToPid` to the target: never the HID or session tap, never a move or warp of the user's pointer. Posted
 ///   events never reach the session tap or the user's front app (measured).
 /// - Every event comes from a private-state source, carries `SuperdiveEventTag`, and has field 51 set to the target
-///   window, since AppKit routes posted events by it (measured: without it keys go to the main window).
+///   window, since AppKit routes posted mouse events by it (measured). Keys go to the app's key window whatever field
+///   51 says (measured on the fixture), so the hands will post them only at a target that is its app's key and main
+///   window.
 /// - `mayPost` is asked before every gesture (a key's down and up, a click's down and up); when it says no (the target
 ///   became one of the user's apps), posting stops. A down that was posted always gets its up, so no key or button is
 ///   left held in the target (a button left in AppKit's tracking loop, a key a web page thinks is still down).

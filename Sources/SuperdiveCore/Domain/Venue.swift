@@ -139,7 +139,8 @@ public enum Technique: String, Sendable, Equatable, CaseIterable {
     /// Select All, Copy, Cut or Paste done with Accessibility on the task's own clipboard, since the menu commands are
     /// disabled in the background. Never reads into or writes the user's clipboard.
     case axEditCommand
-    /// Key events posted to the app's process with the target window in field 51.
+    /// Key events posted to the app's process with the target window in field 51. They reach the app's key window
+    /// whatever field 51 says (measured), so only a target that is its app's key and main window gets them.
     case postedKeys
     /// A mouse click posted to the app's process with field 51 and the window location set (private). Native views that
     /// accept first mouse only, and only once the launch self-test passed.

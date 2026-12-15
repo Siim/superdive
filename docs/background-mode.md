@@ -12,11 +12,11 @@ Every claim below is tagged:
 Skydive's announcement says it shares the user's mouse and that user input always wins. Superdive works the same way today:
 - `CGEventHands` moves the real pointer and posts at the HID tap.
 - `ScreenCaptureEyes` streams the whole display at 24 fps.
-- `TakeoverMonitor` pauses the task on any input that doesn't carry `SkycloneEventTag`.
+- `TakeoverMonitor` pauses the task on any input that doesn't carry `SuperdiveEventTag`.
 
 Codex Computer Use takes the other route. It works in the background with its own cursor, through Accessibility and private event routing. The probes show that this works on this Mac for native apps, and partly for web pages in Safari:
 
-- **Native controls in a covered, inactive window act normally [measured].** This covers buttons pressed with AXPress, text set or inserted through AX, and keys posted to the app's process. Posted keys go to the app's key (and main) window whatever CGEvent field 51 says, so they reach only a window that is both (BG1's fixture; see "What BG1-BG4 found"). The pointer, the frontmost app and the user's keyboard focus never changed.
+- **Native controls in a covered, inactive window act normally [measured].** This covers buttons pressed with AXPress, text set or inserted through AX, and keys posted to the app's process. Posted keys go to the app's key window whatever CGEvent field 51 says, never to another window it names, so Superdive posts them only at a window that is its app's key and main window (BG1's fixture; see "What BG1-BG4 found"). The pointer, the frontmost app and the user's keyboard focus never changed.
 - **A covered window can still be captured [measured].** Its own pixels come back in about 35-40 ms, even when it is fully covered, hidden or on another Space. The capture uses the same global coordinates as AX, so boxes found in the image map onto AX frames to within 1.5 pt.
 - **The user's input stays separate [measured].** Events posted to a process never reach the session event tap or the user's front app. The user can keep typing in their own app at the same time.
 
@@ -40,7 +40,7 @@ The design adds background mode as a second venue for a task. Per step, the Pilo
 | AXValue set, and AXSelectedTextRange plus AXSelectedText insert, in a background TextEdit document (not even the main window) | yes | 3.9-14.5 ms set; 0.6-26 ms insert | the document is **not** marked edited and gets no undo entry. It becomes dirty only when the window later becomes main, and then may autosave to iCloud as "Untitled N.rtf" |
 | AXPress on a menu-bar item of a background app | **never do this** | menu drawn about 300 ms later | the menu showed over the user's app, and the **system keyboard focus moved into it** for about 705 ms. AXCancel closed it in 50 ms. AXShowMenu fails with -25200 |
 | AXRaise; unhide(); a new window or sheet from a background app | partly | 5.4 ms | no activation, but the window jumps to z1, directly behind the user's front window. Neither move can be undone without acting on the user's apps. AXRaise returned -25205 and still raised the window |
-| Keys via `postToPid`, private event source, field 51 = target window | yes, into the app's key/main window only | 24 µs to post; first character visible after 23.7 ms; "hello" in 83 ms | none. TextEdit's probe typed into its main window. BG1's fixture showed field 51 doesn't pick the window: keys aimed at its second window landed in the key/main one |
+| Keys via `postToPid`, private event source, field 51 = target window | yes, into the app's key window only | 24 µs to post; first character visible after 23.7 ms; "hello" in 83 ms | none. TextEdit's probe typed into its main window, which was also its key window. BG1's fixture showed field 51 doesn't pick the window: keys aimed at its second window landed in the key window |
 | ⌘N posted to an inactive app | **no** | nothing within 2 s | menu key equivalents aren't handled for inactive apps |
 | Mouse click via `postToPid`, public fields 91/92 only | **no** | n/a | AppKit routes posted mouse events only by field 51 |
 | Mouse click via `postToPid`, field 51 plus private `CGEventSetWindowLocation` | yes, on views that accept first mouse | Calculator showed the change 46.6 ms after mouseUp (40 ms hold) | no pointer move, no raise, no activation. Views that refuse first mouse swallow the click silently |
@@ -82,7 +82,7 @@ Non-goals:
 
 ## Port changes
 
-### Core types (new `SkycloneCore/Domain/Venue.swift`)
+### Core types (new `SuperdiveCore/Domain/Venue.swift`)
 
 ```swift
 /// One window of one app that a background task acts in.
@@ -111,7 +111,7 @@ public struct NeedsForeground: Error, Sendable, Equatable { public var reason: S
 /// within 1 s). The step is never fired again. It re-plans with "fired, outcome unknown", as typing does today.
 public struct OutcomeUnknown: Error, Sendable, Equatable { public var technique: Technique }
 
-/// Where tasks run, and the ports for each place. Implemented in SkycloneMac.
+/// Where tasks run, and the ports for each place. Implemented in SuperdiveMac.
 public protocol Stage: Sendable {
     /// A usable window of `app`: its main window if that isn't minimized, else nil.
     func target(in app: AppInfo) async -> TargetWindow?
@@ -145,7 +145,7 @@ func allowForeground(_ step: Step, app: String, reason: String) async -> Bool   
 - `.agentCursor(CGPoint, AgentGesture)`: where the drawn cursor goes before a background action. `AgentGesture` is `.move`, `.press`, `.type` or `.menu`.
 - `.preview(Frame)`: a crop of the target for the review card, because in the background the user may not be able to see what is about to happen.
 
-### Eyes: per-window capture (`SkycloneMac/Eyes/WindowEyes.swift`)
+### Eyes: per-window capture (`SuperdiveMac/Eyes/WindowEyes.swift`)
 
 `WindowEyes` implements `CapturingEyes` for one `TargetWindow`. `TaskEyes` wraps it the same way it wraps `ScreenCaptureEyes`, so pause, resume, end and staleness are unchanged.
 
@@ -153,13 +153,13 @@ func allowForeground(_ step: Step, app: String, reason: String) async -> Bool   
 - **No SCStream [measured]:** a per-window stream makes the target app add a purple badge window, which shows up in the frames and in AXWindows. It also takes 200 ms to start and sends about 113 frames/s while idle.
 - **Geometry [measured]:** `Frame.displayFrame` is the window's current global frame, taken from CGWindowList for the ID (about 1 ms) and not from `filter.contentRect`, which goes stale after a move. Because `Frame` already maps pixels linearly onto `displayFrame`, `Grounding.rect(of:in:)` and `EyesGeometry.planCrop` work unchanged.
 - **Caching [measured]:** the SCWindow and the filter are cached per task, because a filter keeps tracking its window after a move. SCShareableContent with `onScreenWindowsOnly: false` is fetched once (44 ms) and again only when the window ID is missing. A capture costs 35-40 ms warm. The first one in the process costs 100-174 ms, so `beginEarly` warms it.
-- **Minimized windows [measured]:** the capture silently returns the old image. Each look first reads `AXMinimized`, and if it is true the look throws `SkycloneError.refused("<App>'s window is minimized.")`. The Pilot then asks to bring the app forward. `isOnScreen` can't tell minimized from hidden or other-Space windows, because all three are false.
+- **Minimized windows [measured]:** the capture silently returns the old image. Each look first reads `AXMinimized`, and if it is true the look throws `SuperdiveError.refused("<App>'s window is minimized.")`. The Pilot then asks to bring the app forward. `isOnScreen` can't tell minimized from hidden or other-Space windows, because all three are false.
 - **Settle [design]:** with no stream there are no dirty rects, so a settle captures back to back (about 40 ms each) and compares 64×40 luma grids with the existing `SettleConfig` (85 ms quiet, 600 ms cap). The cap is 1000 ms after a menu-item press, which takes effect 150-700 ms later.
 - **`changed(region, since:)` [design]:** takes a fresh capture and compares the grid cells under `region` with the frame at `since`. The last 8 frames' grids are kept for this.
 - **Sheets and popovers [unmeasured]:** nobody has checked whether a desktop-independent window capture includes attached sheets. If it doesn't, the capture switches to `SCContentFilter(display:including:)` with the target plus the pid's child windows above it, which also needs measuring on covered windows.
 - **Privacy [design]:** in the background, frames contain only the target window, never the user's other windows. The menu-bar indicator stays on during tasks, as it does today **[measured]**.
 
-### Accessibility: scoped to the target (`SkycloneMac/Accessibility/ScopedAccessibility.swift`)
+### Accessibility: scoped to the target (`SuperdiveMac/Accessibility/ScopedAccessibility.swift`)
 
 `AXAccessibility` today is entirely frontmost-scoped:
 - `focusedAppElement`, `focusedWindow` and `summary` walk the frontmost app.
@@ -173,7 +173,7 @@ func allowForeground(_ step: Step, app: String, reason: String) async -> Bool   
 | `actionableElement(at:)` | the target app's own hit test (`AXUIElementCopyElementAtPosition` on the app element), walked up to the first actionable element, when it answers inside the target window: the app knows what it draws on top (a sheet over the content, a page's fixed header over what scrolled under it). It found the fixture's Press button at a covered point **[measured, BG1]**. Otherwise the smallest actionable element containing the point, from a capped walk of the target window (≤ 250 nodes, about 60 ms) that reads four attributes a node, keeps to the sheet while the window has one, and gives no answer when two controls that don't hold one another contain the point. Never a system-wide hit-test |
 | `summary`, `lookalikes`, `labelled` | over the target window and the target's AXMenuBar *menu items*, read without pressing (2 ms idle, measured) |
 | `focusedElement`, `focusedValue`, `focusedWindowTitle` | the app element's own `AXFocusedUIElement`, which is not the system's |
-| `windowOwner(at:)` | the target's bundle ID. Posted events go by window number, not by what is on top |
+| `windowOwner(at:)` | the target's bundle ID. Posted clicks go by window number and posted keys to the app's key window, never by what is on top |
 | `isSecureInputActive()` | the target's focused element is an `AXSecureTextField` (see the safety rules) |
 
 New reads, each cheap:
@@ -185,15 +185,15 @@ New reads, each cheap:
 - `windowID(of:)`
 - `visibleRegion(of: windowID) -> [CGRect]`, for the overlay. The target's own attached sheets count as part of it: a step in a sheet acts there
 
-### Hands: AX first, then events posted to the process (`SkycloneMac/Hands/BackgroundHands.swift`)
+### Hands: AX first, then events posted to the process (`SuperdiveMac/Hands/BackgroundHands.swift`)
 
-`BackgroundHands(target:)` implements `Hands`. It never moves the pointer and never posts at the HID or session tap. Every event goes out with `postToPid(target.pid)` from a private-state `CGEventSource` that carries `SkycloneEventTag`.
+`BackgroundHands(target:)` implements `Hands`. It never moves the pointer and never posts at the HID or session tap. Every event goes out with `postToPid(target.pid)` from a private-state `CGEventSource` that carries `SuperdiveEventTag`.
 
 Order of techniques per action (the full table is under "Per step" below):
 
 1. **AXPress** on the element found in the target window, when it has AXPress and doesn't open a menu. Blocked roles: `AXMenuBarItem`, `AXPopUpButton`, `AXMenuButton`, and any element whose action list contains `AXShowMenu`.
 2. **AX menu item by path or by command character**, only when `AXEnabled` is true. Disabled items return success and do nothing **[measured]**. The effect is verified within 1 s and the item is never pressed twice.
-3. **Posted keys with field 51.** First the app-level focused element is checked against the intended element. If it isn't, `AXFocused = true` is set and the check runs again for up to 500 ms (Safari took 405 ms). Text goes one grapheme per key event (24 µs per post, 6 ms gaps), so the app's own input path runs and NSDocument marks the document edited.
+3. **Posted keys with field 51**, only when the target is its app's key and main window: keys go to the key window whatever field 51 says **[measured, BG1]**. First the app-level focused element is checked against the intended element. If it isn't, `AXFocused = true` is set and the check runs again for up to 500 ms (Safari took 405 ms). Text goes one grapheme per key event (24 µs per post, 6 ms gaps), so the app's own input path runs and NSDocument marks the document edited.
 4. **AX text set or insert** (`AXSelectedText` at the caret, or `AXValue`). Only for fields that aren't documents, and only when posted keys produced no value change. Documents don't get an edited flag or an undo entry this way **[measured]**.
 5. **Posted click with field 51 and `CGEventSetWindowLocation`** (private SPI), on native views only, with a 40 ms hold. Off unless the launch self-test (BG6) passed. Views that refuse first mouse swallow the click **[measured]**, so the effect is always verified.
 
@@ -216,7 +216,7 @@ public enum Scope: Sendable, Equatable { case screen; case app(pid: Int32) }
 | pointer move | takeover beyond 3 pt jitter | ignored everywhere. The drawn cursor is separate |
 | mouse-down, scroll | takeover unless on the HUD | takeover only when `windowPID == pid` (any of its windows, sheets included) |
 | key, modifier | takeover | takeover only when `frontPID == pid` |
-| Escape twice | stop | stop only when `frontPID == pid` or the HUD has focus. Otherwise it is the user's Escape in their own app. The Stop button and the shortcut always work |
+| Escape twice | stop | stop only when `frontPID == pid` or the HUD has focus. Otherwise it is the user's Escape in their own app. The HUD's Stop button always works; the Talk and Type shortcuts never stop a task |
 | target app activated (Cmd-Tab, Dock, a click) | n/a | takeover, through `NSWorkspace.didActivateApplicationNotification` |
 | review open (`reviewing`) | input away from the HUD is `.leftReview` | only input on the target counts |
 
@@ -225,7 +225,7 @@ public enum Scope: Sendable, Equatable { case screen; case app(pid: Int32) }
 - `passive`, `pointerFree` and the pointer grace aren't used in the background (teach is foreground only).
 - After a takeover, capture pauses as today (U8). On Resume, a target that is now frontmost runs the rest of the task in front, because the user brought it forward.
 
-### Overlay: the agent cursor (`Skyclone/Overlay/AgentCursor.swift`)
+### Overlay: the agent cursor (`Superdive/Overlay/AgentCursor.swift`)
 
 - **Shape:** `BrandMark.Facet.path` (the pointer with a seam down its spine, which no system pointer has, so it never reads as the user's), about 24 pt tall, with the tip at the action point. Accent fill, a 1.5 pt white outer stroke and a soft shadow.
 - **Placement [design]:** before each background action the Pilot emits `.agentCursor(point, gesture)`. The point is the element centre for a press, the field's leading edge for typing, and the window's title area for a menu command.
@@ -263,10 +263,10 @@ Otherwise the task runs in front, exactly as today. The Brain plans on the targe
 | click in web content without AXPress | none **[measured: posted mouse never reaches WKWebView]** | n/a | ask |
 | click whose target is a menu command ("View > RPN Mode") | axMenuItem by path. Never the AXMenuBarItem. Not for commands that act on windows (the Window menu, found by its ⌘M item in any language; window key equivalents) or open one (New, Open, an ellipsis title), any item in a submenu (Open Recent's files and Share's items open windows or apps, whatever their title says), or the Help menu (the last in the bar, or the one holding the help search field) | mark change or capture change within 1 s. Never re-fired | disabled, window, new-window, submenu or Help command: ask |
 | click on a title-bar button (close, minimize, zoom, full screen, by subrole) | none: it closes, hides, resizes or moves the window | n/a | ask |
-| key without ⌘ (Return, Tab, arrows, Delete, Escape, letters) | postedKeys after verified app-level focus | AX value or focus change; Jev `done` | globe-key chords (🌐F, ⌃🌐F, 🌐⌃ arrows, 🌐E), which are window and system shortcuts: ask |
+| key without ⌘ (Return, Tab, arrows, Delete, Escape, letters) | postedKeys after verified app-level focus, in the app's key and main window only | AX value or focus change; Jev `done` | another window of the app, or globe-key chords (🌐F, ⌃🌐F, 🌐⌃ arrows, 🌐E), which are window and system shortcuts: ask |
 | key with ⌘ | the menu item with that command character, if enabled. Select All, Copy, Cut and Paste have AX substitutes (below); in a document or a web field only Select All and Copy do | as for menu commands | Undo, Save, Close and Print are disabled in the background, and Cut and Paste in a document or web field would set text through AX: ask |
-| type, field target | axFocus → postedKeys → (non-document field) axInsertText | AX value contains the text (today's rule) | ask |
-| type, document body | postedKeys only, so the document is marked edited | AX value; AXEdited true | ask |
+| type, field target | axFocus → postedKeys → (non-document field) axInsertText; in a window that isn't its app's key and main window, axInsertText only, since posted keys would land in the key window | AX value contains the text (today's rule) | ask |
+| type, document body | postedKeys only, so the document is marked edited, and only in the app's key and main window | AX value; AXEdited true | ask |
 | scroll | none until BG1 measures AXScrollToVisible, AX scroll-bar value and posted wheel events with field 51 **[unmeasured]** | n/a | ask |
 | double-click, right-click, drag, hover | none **[unmeasured]**. Context menus are assumed to take focus as menu-bar menus did | n/a | ask |
 | open app | none by itself: the new window lands over the user's (measured) | n/a | ask |
@@ -337,7 +337,7 @@ The AX substitutes for ⌘ commands never touch the user's clipboard **[design]*
 
 | Class | Works in background | Impossible | Unreliable or unmeasured | Default policy |
 |---|---|---|---|---|
-| **AppKit / SwiftUI on AppKit** (Calculator, TextEdit) | AXPress; AX text; posted keys with field 51; posted clicks on first-mouse views; enabled menu items by AX; capture while covered, hidden or on another Space [measured] | ⌘ key equivalents via posted keys; document commands (Undo, Cut, Copy, Paste, Select All, Close, Save) through the menu; opening menu-bar menus; posted clicks on views that refuse first mouse; trusting the capture of a minimized window [measured] | AX text doesn't mark documents edited and has no undo, so it can be lost silently or autosave to iCloud later; new windows and sheets appear at z1; AX error codes don't track outcomes [measured]. Double-click, right-click, drag, scroll, pop-up buttons, sheet capture, other-Space actions [unmeasured] | background |
+| **AppKit / SwiftUI on AppKit** (Calculator, TextEdit) | AXPress; AX text; posted keys into the app's key window; posted clicks on first-mouse views; enabled menu items by AX; capture while covered, hidden or on another Space [measured] | ⌘ key equivalents via posted keys; document commands (Undo, Cut, Copy, Paste, Select All, Close, Save) through the menu; opening menu-bar menus; posted clicks on views that refuse first mouse; trusting the capture of a minimized window [measured] | AX text doesn't mark documents edited and has no undo, so it can be lost silently or autosave to iCloud later; new windows and sheets appear at z1; AX error codes don't track outcomes [measured]. Double-click, right-click, drag, scroll, pop-up buttons, sheet capture, other-Space actions [unmeasured] | background |
 | **Safari / WebKit content** | AXPress on web buttons (trusted click); AX focus + posted keys (trusted keydown) [measured] | any posted mouse event, so no hover, drag, canvas or non-AX click targets; keys without verified focus, which go to the address bar [measured] | links and handler-only elements; pages that check `document.hasFocus()` or `:hover`; WebKit drawing throttled while covered, so captures may be stale [unmeasured] | background for AX-reachable controls and typing; everything else asks |
 | **Catalyst / iOS on Mac** | nothing measured | n/a | AX bridging, posted events and first-mouse behaviour under UIKit [unmeasured] | front until a BG1 row passes for the app; then AX only, posted events off |
 | **Chromium (Chrome, Edge, Brave)** and **Electron** (Slack, Discord, VS Code) | nothing measured. The repo already turns on their AX trees (`AXEnhancedUserInterface`, `AXManualAccessibility`) | n/a | AXPress in web areas (the repo avoids it: "AXPress is unreliable"); posted mouse events (WKWebView rejected them, Chromium untested); Chromium may stop painting covered windows, so captures go stale [unmeasured] | front until a BG1 row passes per bundle ID; the user can opt in per app |
@@ -348,7 +348,7 @@ The AX substitutes for ⌘ commands never touch the user's clipboard **[design]*
 ## Safety rules
 
 1. **Never into the user's focus.** Before every background action, and before every key in a typing burst, the target pid must be neither the NSWorkspace frontmost pid nor the system-wide AXFocusedApplication pid. Frontmost is kept in an atomic, updated by `didActivateApplicationNotification`; the AX read costs about 2 ms per action. If either is the target, the action doesn't happen and the task pauses as a takeover. Posting to any pid other than the target's is a programming error and fails a precondition.
-2. **Only per-process events.** Background mode never posts at the HID or session tap, never moves the pointer and never warps it. Every posted key or mouse event sets field 51 to the target window (mouse events are routed by it). Keys go to the app's key/main window whatever field 51 says **[measured, BG1]**, so they are posted only when the target is both its app's key and main window (`ScopedAccessibility.isKeyWindow()`, `BackgroundPolicy.Request.keyWindow`). Setting AXMain on another window to redirect them raised it past the user's windows **[measured, BG1]**, so it is never done.
+2. **Only per-process events.** Background mode never posts at the HID or session tap, never moves the pointer and never warps it. Every posted key or mouse event sets field 51 to the target window (mouse events are routed by it). Keys go to the app's key window whatever field 51 says **[measured, BG1]**, so they are posted only when the target is both its app's key and main window (`ScopedAccessibility.isKeyWindow()`, `BackgroundPolicy.Request.keyWindow`). Setting AXMain on another window to redirect them raised it past the user's windows **[measured, BG1]**, so it is never done.
 3. **Never open a menu.** No AXPress on `AXMenuBarItem`, `AXPopUpButton` or `AXMenuButton`, and no AXShowMenu, right-click or menu-bar extras.
    - **Focus sentinel:** after each action, and every 50 ms for the 1 s effect window of an asynchronous technique, the system-wide AXFocusedApplication is read. If it becomes the target while the target isn't frontmost, the sentinel sends AXCancel to the target's open AXMenu (it closed in 50 ms in the probe), ends background mode for the task and tells the user.
    - This bounds the measured 705 ms focus theft to one poll interval.
@@ -488,7 +488,7 @@ Acceptance (unit, with fakes):
 
 Live check:
 - Calculator 12×7 in the user's current mode (RPN or basic, read first) gives 84 via AXPress, then the display is restored.
-- Fixture: text typed with field 51 lands only in the key/main window, and the hands refuse (`NeedsForeground`) to post keys at a window that isn't both.
+- Fixture: text typed with field 51 lands only in the key window, and the hands refuse (`NeedsForeground`) to post keys at a window that isn't its app's key and main window.
 - The fixture pops up its own menu on a timer, so its menu takes the system AX focus. The sentinel sees it within 50 ms and cancels it.
 
 ### BG6: Posted native clicks behind a self-test
@@ -586,7 +586,7 @@ Build:
 - Setup: a short line on what background mode can't do.
 - README "Staying in control":
   - in the background, only input in that app pauses Superdive
-  - the Stop shortcut always works
+  - the HUD's Stop button always works
   - Superdive never types into the app you're in
 - Spec: move "acting in the background" out of "Out of scope".
 
@@ -611,7 +611,7 @@ The suite reports p50 latency per technique against the table above.
 
 Measured on BG1's fixture (`superdive bgcheck`), or decided while building BG2-BG4. Where the text above says otherwise, this wins.
 
-- **Posted keys follow the app's key/main window, not field 51 [measured].** "hello" posted with field 51 set to the fixture's second window went into the main window's field, every time. TextEdit's probe never tested this: its document was the main window. On the fixture the key and the main window were the same window, so which of the two routes keys is not known. `ScopedAccessibility.isKeyWindow()` therefore says yes only for a window that is both the app's AXFocusedWindow and its AXMainWindow, and `BackgroundPolicy.Request.keyWindow` lets posted keys, edit commands, menu commands and posted clicks aim only at such a window; elsewhere a field gets Accessibility text only, and documents and web fields ask. The `posted-keys` rows check that `isKeyWindow()` agrees with where the keys landed. A fixture panel that is key without being main would settle key versus main (not built).
+- **Posted keys go to the app's key window, not the window field 51 names [measured].** "hello" posted with field 51 set to the fixture's second window went into the key window's field (the fixture's main window), every time. TextEdit's probe never tested this: its document was the main window. On the fixture the key and the main window were the same window, so which of the two routes keys is not known. `ScopedAccessibility.isKeyWindow()` therefore says yes only for a window that is both the app's AXFocusedWindow and its AXMainWindow, and `BackgroundPolicy.Request.keyWindow` lets posted keys, edit commands, menu commands and posted clicks aim only at such a window; elsewhere a field gets Accessibility text only, and documents and web fields ask. The `posted-keys` rows check that `isKeyWindow()` agrees with where the keys landed. A fixture panel that is key without being main would settle key versus main (not built).
 - **AXMain on another window [measured]:** it made the keys land there without activating the app, but raised the window past 12 of the user's windows. Never used; the bgcheck row `q-keys-ax-main` runs only with `--intrusive`.
 - **New windows need the user's OK [design].** A launched app's window, and a running app's new window, sheet or panel, lands just behind the user's front window (measured). `BackgroundPolicy` never picks `launchInBackground`: an open-app step asks, and so does a menu command that opens a window (New and Open by key equivalent, any title ending in an ellipsis, the English "New …" titles). bgcheck judges a launch the same way, as a side effect.
 - **Menu commands in any language [design].** The Window menu is the top-level menu holding Minimize's ⌘M (or ⌥⌘M), whatever its title; window and app commands are also known by their key equivalents (⌘M, ⌃⌘F, the globe-key 🌐F that Accessibility reports without Command, ⌘\`, ⌘H, ⌘Q). An item whose AXEnabled can't be read counts as disabled.
