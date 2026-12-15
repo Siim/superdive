@@ -991,6 +991,9 @@ public actor Pilot {
                                         explicitOnly: explicitOnly) else { return .declined }
                 clearance.cleared(risky: risky, sensitive: sensitive, many: many,
                                   mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly))
+                // The OK may take long (a countdown): a delete is judged again on the selection as it is right before
+                // its key goes down, and asked again when the user selected more, or others, meanwhile.
+                if deletes, risky || sensitive { continue }
             }
             if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
             riskyInFlight = risky
@@ -1081,8 +1084,8 @@ public actor Pilot {
             }
             // Deleting several selected items needs an explicit OK, on a card that says how many, whatever the plan and
             // Jev made of the control (a Move to Trash with no label to read): it is risky by rule.
-            let many = SafetyRules.deletesSelection(label: label, target: target)
-                ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
+            let deletes = SafetyRules.deletesSelection(label: label, target: target)
+            let many = deletes ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
             let risky = flagged || many != nil
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart.
@@ -1093,8 +1096,10 @@ public actor Pilot {
                 let found = (role: located.element?.role, label: label, point: located.point, window: window,
                              owners: owners, app: app)
                 if (approved.map({ $0 != found }) ?? true) || (many != nil && many != approvedMany) {
-                    guard try await approve(Self.asFound(step, label: label, owners: owners, app: app), risky: risky,
-                                            app: app, owners: owners, explicitly: many != nil,
+                    // The card says it deletes, and how many, whatever the control's label says ("Move to Bin").
+                    var asked = Self.asFound(step, label: label, owners: owners, app: app)
+                    if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
+                    guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: many != nil,
                                             explicitOnly: explicitOnly) else {
                         return .declined
                     }
@@ -1111,6 +1116,11 @@ public actor Pilot {
             let appChanged = await frontmostChanged(from: located.observation.app)
             var elsewhere = false
             if let given { elsewhere = await destination(of: located) != given }
+            // So is a delete whose selection the user changed while the Guard asked (a countdown is long): several
+            // items, or another number of them, than the OK covers asks again.
+            if deletes, let now = await manyItemsSelected(in: app, unreadMayBeMany: true), now != approvedMany {
+                elsewhere = true
+            }
             if regionChanged || appChanged || elsewhere {
                 report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                        ground: located.groundTime)
@@ -1432,7 +1442,9 @@ public actor Pilot {
         let slow = TypingPace.isSlow(app?.bundleID, list: settings.slowTypingApps)
         riskyInFlight = risky
         do {
-            try await type(text, into: into, slow: slow, pauseMark: pauseMark)
+            try await type(text, into: into, slow: slow,
+                           cleared: SafetyRules.isEditorTerminal(field) || isSensitive(app, owners: owners),
+                           pauseMark: pauseMark)
         } catch is Interrupted {
             // Paused or held before typing: a target is found again; typing at the focus checks the screen and the
             // focus again first (`readyUnaimed`), then reads the focus again.
@@ -1463,13 +1475,23 @@ public actor Pilot {
     /// (`slow`) one character at a time, `TypingPace.slowGap` apart. Paused part-way through slow typing, what was typed
     /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in, the
     /// rest is one action under way, as fast typing is one event: a Brain turn that dies meanwhile doesn't cut it off
-    /// (`fire`).
-    private func type(_ text: String, into: CGPoint?, slow: Bool, pauseMark: Int) async throws {
+    /// (`fire`). The focus is read between characters: moved into a password field, a macOS prompt, or an editor's
+    /// terminal or a sensitive app the step's OK didn't cover (`cleared`), the rest isn't typed and the step re-plans.
+    /// Another field of the same kind (a code form moving on to its next box) takes the rest.
+    private func type(_ text: String, into: CGPoint?, slow: Bool, cleared: Bool, pauseMark: Int) async throws {
         guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark) }
         let started = ContinuousClock.now
         var typed = 0
         for character in text {
-            if typed > 0 { try await Task.sleep(for: TypingPace.slowGap) }
+            if typed > 0 {
+                try await Task.sleep(for: TypingPace.slowGap)
+                let focus = await ports.accessibility.focusedElement()
+                let owner = focus?.ownerBundleID
+                if focus?.isSecure == true || SafetyRules.isSystemPrompt([owner])
+                    || (!cleared && (SafetyRules.isEditorTerminal(focus) || isSensitive(nil, owners: [owner]))) {
+                    throw PartlyDone(reason: Self.focusMovedMidTextReason)
+                }
+            }
             do {
                 try await fire(.type(String(character), into: typed == 0 ? into : nil), pauseMark: pauseMark,
                                begun: typed > 0)
@@ -1482,6 +1504,10 @@ public actor Pilot {
         }
         lastActDuration = started.duration(to: .now)
     }
+
+    /// Slow typing stopped part-way: the focus moved somewhere the step wasn't cleared for (`type`).
+    static let focusMovedMidTextReason = "The focus moved part-way through typing, into a password field, a prompt, "
+        + "a terminal or a sensitive app, so the rest wasn't typed."
 
     // MARK: - Locate (OBSERVE + GROUND)
 
@@ -2119,6 +2145,9 @@ public actor Pilot {
     /// Several selected items a delete would take at once: how many, when the view says.
     private struct ManyItems: Equatable {
         var count: Int?
+
+        /// What the Guard's card says of them: "delete 12 items".
+        var deleting: String { "delete \(count.map { "\($0) items" } ?? "the selected items")" }
     }
 
     /// Whether a delete in `app` may delete several items at once: the focused list or view has more than one selected,
