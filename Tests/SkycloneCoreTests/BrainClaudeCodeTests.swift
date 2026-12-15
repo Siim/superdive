@@ -20,13 +20,13 @@ import Testing
     @Test func buildsTheExactArgumentList() {
         #expect(ClaudeCodeBrain.arguments(model: "claude-haiku-5-5", effort: "medium") == [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--json-schema", PlanSchema.json, "--system-prompt", BrainPrompt.system, "--tools", "",
+            "--include-partial-messages", "--system-prompt", BrainPrompt.streamingSystem, "--tools", "",
             "--no-session-persistence", "--safe-mode", "--model", "claude-haiku-5-5", "--effort", "medium",
             "--strict-mcp-config", "--disable-slash-commands",
         ])
     }
 
-    @Test func messageWithImageIsOneUserLineWithLabelImageThenPrompt() throws {
+    @Test func messageWithImageIsOneUserLineWithThePromptThenTheImage() throws {
         let frame = brainTestFrame()
         let data = try ClaudeCodeBrain.message(prompt: "Task: x", image: frame)
         #expect(data.last == 10)
@@ -36,16 +36,14 @@ import Testing
         let message = try #require(object["message"] as? [String: Any])
         #expect(message["role"] as? String == "user")
         let content = try #require(message["content"] as? [[String: Any]])
-        #expect(content.count == 3)
+        #expect(content.count == 2)
         #expect(content[0]["type"] as? String == "text")
-        #expect(content[0]["text"] as? String == "Screenshot of the current screen:")
+        #expect(content[0]["text"] as? String == "Task: x")
         #expect(content[1]["type"] as? String == "image")
         let source = try #require(content[1]["source"] as? [String: Any])
         #expect(source["type"] as? String == "base64")
         #expect(source["media_type"] as? String == "image/jpeg")
         #expect(source["data"] as? String == frame.image.base64EncodedString())
-        #expect(content[2]["type"] as? String == "text")
-        #expect(content[2]["text"] as? String == "Task: x")
         #expect(Set(content[1].keys) == ["type", "source"])
     }
 
@@ -63,6 +61,7 @@ import Testing
         #expect(String(decoding: data, as: UTF8.self).contains("\"media_type\":\"image/png\""))
     }
 
+    /// The captured `--json-schema` run has no text deltas: the result's `structured_output` is the fallback.
     @Test func plansFromTheCapturedStream() async throws {
         let runner = FakeRunner(makeProcess: { _ in FakeProcess(reply: brainFixtureLines(BrainFixtures.claudeStream)) })
         let brain = Self.brain(runner)
@@ -80,6 +79,7 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: request.workingDirectory.path))
         let process = try #require(runner.processes.first)
         #expect(process.writes.count == 1)
+        #expect(String(decoding: process.writes[0], as: UTF8.self).contains("Reply with the step lines and the end line only."))
         #expect(String(decoding: process.writes[0], as: UTF8.self).contains(frame.image.base64EncodedString()))
         #expect(process.stdinClosed)
         #expect(process.terminated)
@@ -226,7 +226,7 @@ import Testing
         })
         guard case .unavailable(let reason) = await Self.brain(old).status() else { Issue.record("expected unavailable"); return }
         #expect(reason.contains("1.0.0"))
-        #expect(reason.contains("--json-schema"))
+        #expect(reason.contains("--include-partial-messages"))
     }
 
     @Test func authStatusParsing() {
