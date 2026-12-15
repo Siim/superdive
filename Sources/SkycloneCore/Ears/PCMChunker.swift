@@ -13,13 +13,19 @@ public struct PCMChunker: Sendable {
     public mutating func append(_ pcm: Data) -> [Data] {
         pending.append(pcm)
         var chunks: [Data] = []
-        while pending.count >= Self.bytesPerChunk {
-            chunks.append(Data(pending.prefix(Self.bytesPerChunk)))
-            pending.removeFirst(Self.bytesPerChunk)
+        var offset = pending.startIndex
+        while pending.endIndex - offset >= Self.bytesPerChunk {
+            chunks.append(Data(pending[offset..<offset + Self.bytesPerChunk]))
+            offset += Self.bytesPerChunk
         }
-        if pending.isEmpty { pending = Data() }
+        // The leftover (under one chunk) goes into fresh storage. `removeFirst` only moves `startIndex`, and a converter
+        // that always leaves a partial chunk never empties the buffer, so it grew by every byte ever streamed.
+        pending = Data(pending[offset...])
         return chunks
     }
+
+    /// Bytes held back for the next chunk, and where they start in their storage (0 once compacted). For tests.
+    var pendingLayout: (count: Int, startIndex: Int) { (pending.count, pending.startIndex) }
 
     /// Returns and drops the partial chunk left over, if any.
     public mutating func flush() -> Data? {

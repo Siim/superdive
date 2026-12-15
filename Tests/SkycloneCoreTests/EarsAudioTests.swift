@@ -25,6 +25,18 @@ import Testing
         #expect(chunker.flush() == nil)
     }
 
+    @Test func chunkerStorageStaysSmallWhenAPartialChunkIsAlwaysLeft() {
+        // A resampler hands over odd-sized buffers, so a partial chunk is always pending and the buffer never empties.
+        var chunker = PCMChunker()
+        var emitted = 0
+        for _ in 0..<2_000 { emitted += chunker.append(pcm(Array(repeating: 7, count: 517))).count }
+        #expect(emitted == 2_000 * 517 / 640)
+        let layout = chunker.pendingLayout
+        #expect(layout.count == (2_000 * 517 % 640) * 2)
+        // Measured live: the old removeFirst kept every streamed byte behind startIndex (+221 MB over two hours).
+        #expect(layout.startIndex == 0)
+    }
+
     @Test func rmsOfKnownSignals() {
         #expect(AudioLevel.rms(Data()) == 0)
         #expect(AudioLevel.rms(pcm(Array(repeating: 0, count: 640))) == 0)
