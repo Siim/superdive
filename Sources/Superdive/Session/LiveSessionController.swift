@@ -100,6 +100,7 @@ final class LiveSessionController: SessionController {
     private(set) var screenObserved = false
     private(set) var hasTask = false
     private(set) var tasksStarted = 0
+    var checkingSentences: Bool { voice.checking }
     var micLevel: Double { listener.micLevel }
     var partialTranscript: String { VoiceRouting.join(voice.draft, listener.partialTranscript) }
     var micLive: Bool { listener.micLive }
