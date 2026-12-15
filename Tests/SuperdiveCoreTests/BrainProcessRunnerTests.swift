@@ -38,14 +38,17 @@ import Testing
     }
 
     @Test func enforcesTheTimeoutOnTheWholeGroup() async throws {
+        // Long enough for a starved runner to start the shell and print before the timeout; the grandchild `sleep 30`
+        // would hold a timeout that missed it for 30 s.
+        let timeout = Starved.lag
         let started = ContinuousClock.now
         do {
-            _ = try await Self.runner.run(Self.request("/bin/sh", ["-c", "printf partial; sleep 30 & wait"], timeout: .milliseconds(300)))
+            _ = try await Self.runner.run(Self.request("/bin/sh", ["-c", "printf partial; sleep 30 & wait"], timeout: timeout))
             Issue.record("expected a timeout")
         } catch ProcessFailure.timedOut(let stdout, _) {
             #expect(String(decoding: stdout, as: UTF8.self) == "partial")
         }
-        #expect(ContinuousClock.now - started < .seconds(5))
+        #expect(ContinuousClock.now - started < timeout + Starved.lag)
     }
 
     @Test func cancellationTerminatesTheProcessGroup() async throws {

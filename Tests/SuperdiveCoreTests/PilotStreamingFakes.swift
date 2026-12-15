@@ -59,6 +59,8 @@ struct BrainBroke: Error, CustomStringConvertible {
 final class StreamingBrain: Brain, @unchecked Sendable {
     let turnScripts: Locked<[[Beat]]>
     let requests = Locked<[BrainRequest]>([])
+    /// When each of `requests` came in: when the Pilot started each turn.
+    let requestedAt = Locked<[ContinuousClock.Instant]>([])
     let sessions = Locked<[GatedSession]>([])
     /// For each `open()`, whether each session opened before it was closed by then.
     let closedAtOpen = Locked<[[Bool]]>([])
@@ -84,6 +86,7 @@ final class StreamingBrain: Brain, @unchecked Sendable {
 
     fileprivate func nextScript(_ request: BrainRequest) -> [Beat] {
         requests.mutate { $0.append(request) }
+        requestedAt.mutate { $0.append(.now) }
         return turnScripts.mutate { list in list.isEmpty ? [.end(reply: "Nothing left to do.")] : list.removeFirst() }
     }
 }
