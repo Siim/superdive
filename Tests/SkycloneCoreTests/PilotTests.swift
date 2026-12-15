@@ -110,6 +110,7 @@ import Testing
         #expect(rig.hands.actions.get().isEmpty)
         let reason = rig.brain.requests.get().last?.replanReason ?? ""
         #expect(reason.contains("kept loading"))
+        // The first re-plan keeps the task's effort (nil here); `replanEffort` applies from the second.
         #expect(rig.brain.requests.get().last?.effort == nil)
     }
 
@@ -129,13 +130,14 @@ import Testing
         #expect(sheet.hands.actions.get().count == 1)
     }
 
-    @Test func missingTargetRetriesThenReplans() async {
+    @Test func missingTargetRetriesScrollsTwiceThenReplans() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
                            plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
         _ = await rig.run("export it, then close it")
-        #expect(rig.reflexes.asks.get().count >= 3)
+        #expect(rig.reflexes.asks.get().count >= 9)
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export button.")
-        #expect(rig.hands.actions.get().isEmpty)
+        // Scrolling to reveal the target is the only thing that happens; the click never fires.
+        #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
     }
 
     // MARK: Fire once

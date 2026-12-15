@@ -27,6 +27,9 @@ public struct PilotPorts: Sendable {
 
 /// The session engine. Per step: OBSERVE → GROUND → (CONFIRM) → FIRE → VERIFY. Only FIRE acts, and it fires once;
 /// a click may re-fire once with the other method when the screen shows it had no effect.
+///
+/// A task keeps one Brain session. Steps are pulled from the current turn as the Brain writes them, so step 1 can act
+/// while step 2 is still being written. Re-plans and continuations (`more`) are further turns on the same session.
 public actor Pilot {
     public nonisolated let events: AsyncStream<PilotEvent>
     private let sink: AsyncStream<PilotEvent>.Continuation
@@ -50,6 +53,34 @@ public actor Pilot {
     private var usage = Usage()
     /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
     private var taskEffort: String?
+    /// Steps run so far, including contingency steps. Capped by `maxSteps`.
+    private var executed = 0
+    /// What happened so far, oldest first. Sessions that keep context get only the lines they haven't seen.
+    private var history: [String] = []
+    private var sentHistory = 0
+
+    // The task's Brain conversation.
+    private var session: (any BrainSession)?
+    /// The turn whose steps are running. FIRE refuses to act once it has died.
+    private var feed: TurnFeed?
+    /// Brain turns this task: first plan, re-plans and continuations.
+    private var turns = 0
+
+    // Speculation (planning on a stable partial transcript).
+    private var speculation: Speculation?
+    private var speculationGeneration = 0
+
+    private struct Speculation {
+        /// `Grammar.normalize` of the partial.
+        var text: String
+        var pid: Int32?
+        var startedAt: ContinuousClock.Instant
+        var session: any BrainSession
+        var feed: TurnFeed
+    }
+
+    /// Speculation older than this is never adopted.
+    static let speculationMaxAge: Duration = .seconds(10)
 
     public init(ports: PilotPorts, settings: PilotSettings = PilotSettings()) {
         (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
@@ -67,6 +98,8 @@ public actor Pilot {
     /// Runs one request to its outcome. A request already running is stopped first.
     @discardableResult
     public func run(_ request: String) async -> Outcome {
+        // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
+        speculationGeneration += 1
         if let previous = current {
             previous.cancel()
             releaseWaiters()
@@ -88,14 +121,17 @@ public actor Pilot {
         return outcome
     }
 
-    /// Stops the running task from any state.
+    /// Stops the running task from any state, and drops any speculation. The task's Brain session is closed.
     public func stop() {
         current?.cancel()
         paused = false
         releaseWaiters()
+        if let dropped = takeSpeculation() {
+            Task { await dropped.session.close() }
+        }
     }
 
-    /// Takeover: freeze before the next action. Never resumes on its own.
+    /// Takeover: freeze before the next action. Never resumes on its own. The Brain turn keeps streaming meanwhile.
     public func pause() {
         guard current != nil, !paused else { return }
         paused = true
@@ -114,6 +150,89 @@ public actor Pilot {
         emit(.state(.acting))
     }
 
+    // MARK: - Speculation
+
+    /// Starts planning `partial` before the user has finished speaking, so a matching `run` can act sooner.
+    ///
+    /// Callers own the stability window: call this only once a partial transcript has been unchanged for 250 ms.
+    /// It does nothing unless the partial has at least 3 words, the Grammar can't read it, and no task is running.
+    /// It observes the screen, opens a Brain session and starts turn 1, buffering what streams back. It emits no
+    /// events, never asks the Guard and never acts. One speculation at a time: a partial with different text cancels
+    /// the previous one. `run` adopts it only when the committed text normalizes to the same string, the frontmost
+    /// app's pid is unchanged and it is under 10 s old; otherwise it is cancelled and planning starts fresh.
+    public func prepare(_ partial: String) async {
+        let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard current == nil, trimmed.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
+        let text = Grammar.normalize(trimmed)
+        if let speculation, speculation.text == text { return }
+        // Claim a generation before the first suspension: a stop, a run or a newer partial bumps it.
+        let dropped = takeSpeculation()
+        let generation = speculationGeneration
+        func superseded() -> Bool { generation != speculationGeneration || current != nil }
+        if let dropped { await dropped.session.close() }
+        let began = ContinuousClock.now
+
+        let apps = await ports.apps.appNames()
+        guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
+        let front = await ports.accessibility.frontmostApp()
+        let observation = await brainObservation(after: nil, detail: .look)
+        let heard = await ports.overhearing?.recentTranscript()
+        guard !superseded() else { return }
+        let opened = await ports.brain.open()
+        guard !superseded() else {
+            await opened.close()
+            return
+        }
+        let (task, deep) = Self.deepRequest(trimmed)
+        let request = BrainRequest(task: task, observation: observation, heard: heard,
+                                   effort: deep ? settings.deepEffort : nil)
+        let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps, emit: emitter)
+        speculation = Speculation(text: text, pid: front?.pid, startedAt: began, session: opened, feed: buffered)
+    }
+
+    /// Whether a speculation is buffered (for tests and the HUD).
+    var isSpeculating: Bool { speculation != nil }
+
+    /// Why the turn being executed died, once the Pilot has seen it die.
+    var turnFailure: String? { feed?.failure }
+
+    private func takeSpeculation() -> Speculation? {
+        speculationGeneration += 1
+        guard let taken = speculation else { return nil }
+        speculation = nil
+        taken.feed.cancel()
+        return taken
+    }
+
+    private func discardSpeculation() async {
+        if let dropped = takeSpeculation() { await dropped.session.close() }
+    }
+
+    /// The speculated turn for `request`, when it may be adopted. Otherwise cancels and closes it.
+    private func adoptSpeculation(for request: String) async -> TurnFeed? {
+        guard let candidate = speculation else { return nil }
+        speculation = nil
+        speculationGeneration += 1
+        let front = await ports.accessibility.frontmostApp()
+        let matches = Grammar.normalize(request) == candidate.text
+            && candidate.startedAt.duration(to: .now) < Self.speculationMaxAge
+            && candidate.pid != nil && front?.pid == candidate.pid
+            && candidate.feed.failure == nil
+        guard matches, !Task.isCancelled else {
+            candidate.feed.cancel()
+            await candidate.session.close()
+            return nil
+        }
+        session = candidate.session
+        turns = 1
+        sentHistory = 0
+        feed = candidate.feed
+        emit(.state(.planning))
+        emit(.note("Planned while you spoke"))
+        candidate.feed.adopt()
+        return candidate.feed
+    }
+
     // MARK: - Task
 
     private func drive(_ request: String) async -> Outcome {
@@ -124,25 +243,42 @@ public actor Pilot {
         usage = Usage()
         pauseCount = 0
         taskEffort = nil
+        executed = 0
+        history = []
+        sentHistory = 0
+        turns = 0
+        let outcome = await plan(request)
+        await endConversation()
+        return outcome
+    }
+
+    private func plan(_ request: String) async -> Outcome {
         do {
             emit(.state(.routing))
             let apps = await ports.apps.appNames()
-            let plan: Plan
+            let (task, deep) = Self.deepRequest(request)
+            let first: TurnFeed
             let userDirected: Bool
             if let command = Grammar.parse(request, apps: apps) {
+                await discardSpeculation()
                 emit(.note("Fast path"))
-                plan = Plan(steps: [command.step])
+                first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
-            } else if let routed = await routed(request, apps: apps) {
-                plan = routed
+            } else if !Grammar.isCompound(Grammar.normalize(request)), let routed = await routed(request, apps: apps) {
+                // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
+                await discardSpeculation()
+                first = TurnFeed.finished(routed, emit: emitter)
                 userDirected = true
             } else {
-                let (task, deep) = Self.deepRequest(request)
                 taskEffort = deep ? settings.deepEffort : nil
-                plan = try await askBrain(task: task, reason: nil, history: [])
+                if let adopted = await adoptSpeculation(for: request) {
+                    first = adopted
+                } else {
+                    first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort)
+                }
                 userDirected = false
             }
-            return try await execute(plan, task: request, userDirected: userDirected)
+            return try await execute(first, task: task, userDirected: userDirected)
         } catch is CancellationError {
             return stopped()
         } catch let limit as LimitReached {
@@ -153,6 +289,16 @@ public actor Pilot {
             return .failed("The plan wasn't usable (\(error)).")
         } catch {
             return Task.isCancelled ? stopped() : .failed("Something went wrong: \(error.localizedDescription)")
+        }
+    }
+
+    /// Cancels the turn being read and closes the task's Brain session.
+    private func endConversation() async {
+        feed?.cancel()
+        feed = nil
+        if let open = session {
+            session = nil
+            await open.close()
         }
     }
 
@@ -181,76 +327,199 @@ public actor Pilot {
         }
     }
 
-    private func askBrain(task: String, reason: String?, history: [String]) async throws -> Plan {
-        emit(.state(.planning))
-        var observation = try? await ports.eyes.observe(after: lastAction, detail: .look)
+    /// The screen as the Brain sees it: a frame after the last action, the frontmost app and a capped AX summary.
+    private func brainObservation(after: ContinuousClock.Instant?, detail: FrameDetail) async -> Observation? {
+        var observation = try? await ports.eyes.observe(after: after, detail: detail)
         if observation != nil {
             observation?.elements = await ports.accessibility.summary(limit: 120)
             if observation?.app == nil { observation?.app = await ports.accessibility.frontmostApp() }
         }
-        let heard = await ports.overhearing?.recentTranscript()
-        let effort = reason == nil ? taskEffort : (taskEffort ?? settings.replanEffort)
-        let plan = try await ports.brain.plan(BrainRequest(task: task, observation: observation, history: history,
-                                                           replanReason: reason, heard: heard, effort: effort))
-        try Task.checkCancellation()
-        return try plan.validated(maxSteps: settings.maxSteps)
+        return observation
     }
 
-    private func execute(_ first: Plan, task: String, userDirected first_userDirected: Bool) async throws -> Outcome {
-        var plan = first
-        var userDirected = first_userDirected
-        var index = 0, executed = 0, replans = 0
-        var history: [String] = []
-        var explicitOnly = Set<Int>()
-        var reply = plan.reply
-        emit(.plan(plan))
-        if let reply { emit(.reply(reply)) }
+    /// Starts the next Brain turn on the task's session (opening it for the first turn) and starts reading it.
+    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?) async throws -> TurnFeed {
+        guard turns < settings.maxTurns else {
+            throw LimitReached(message: "Stopped after \(settings.maxTurns) Brain turns.")
+        }
+        emit(.state(.planning))
+        let observation = await brainObservation(after: lastAction, detail: detail)
+        let heard = await ports.overhearing?.recentTranscript()
+        try Task.checkCancellation()
+        let conversation: any BrainSession
+        if let session {
+            conversation = session
+        } else {
+            conversation = await ports.brain.open()
+            session = conversation
+            try Task.checkCancellation()
+        }
+        // A one-shot session forgets between turns, so it gets the whole history every time.
+        let keepsContext = !(conversation is OneShotSession)
+        let lines = keepsContext ? Array(history[min(sentHistory, history.count)...]) : history
+        sentHistory = history.count
+        turns += 1
+        let request = BrainRequest(task: task, observation: observation, history: lines, replanReason: reason,
+                                   heard: heard, effort: effort)
+        let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps, emit: emitter)
+        feed = next
+        return next
+    }
 
-        while index < plan.steps.count {
-            try checkLimits(executed: executed)
-            let step = plan.steps[index]
-            emit(.step(index: index, step))
-            emit(.state(.acting))
-            switch try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly.contains(index)) {
-            case .done:
-                emit(.stepFinished(index: index))
-                history.append("Done: \(step.summary)")
-                if step.kind == .say { reply = step.text }
-                index += 1
-                executed += 1
-            case .skipped:
-                emit(.stepFinished(index: index))
-                history.append("Already true, skipped: \(step.summary)")
-                index += 1
-            case .declined:
-                return stopped()
-            case .replan(let reason):
-                history.append("Problem at \"\(step.summary)\": \(reason)")
-                guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(reason)") }
-                replans += 1
-                let seenRisky = Set(plan.steps.filter(\.risky).map(\.summary))
-                plan = try await askBrain(task: task, reason: reason, history: history)
+    static let continueReason = "The steps so far are done and you asked for another look. Continue the task from this screen."
+
+    private func execute(_ first: TurnFeed, task: String, userDirected firstUserDirected: Bool) async throws -> Outcome {
+        var current = first
+        feed = first
+        var userDirected = firstUserDirected
+        /// Plans this task (the Grammar or Router plan counts). Risky steps from the second plan on need an explicit OK.
+        var plans = 1
+        var index = 0, replans = 0
+        var reply: String?
+        var turnSaid: String?
+
+        while true {
+            try checkTime()
+            let replan: (reason: String, look: Bool)
+            switch try await current.item(at: index) {
+            case .end(let turnReply, let more):
+                if let said = turnSaid { reply = said } else if let turnReply { reply = turnReply }
+                guard more else { return .done(reply) }
+                // The Brain asked for another look once these steps verified: a continuation turn on the new screen.
+                turnSaid = nil
+                emit(.note("Looking again"))
+                current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort)
+                plans += 1
                 userDirected = false
                 index = 0
-                // A risky step that first appears in a re-plan always needs an explicit OK.
-                explicitOnly = Set(plan.steps.indices.filter { plan.steps[$0].risky && !seenRisky.contains(plan.steps[$0].summary) })
-                emit(.note("Plan updated"))
-                emit(.plan(plan))
-                if let newReply = plan.reply {
-                    reply = newReply
-                    emit(.reply(newReply))
+                continue
+            case .failed(let reason):
+                // The turn died: nothing it sent that hasn't run yet will run.
+                history.append("The plan broke off: \(reason)")
+                replan = (reason, false)
+            case .step(let step):
+                try checkLimits()
+                emit(.step(index: index, step))
+                emit(.state(.acting))
+                switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
+                case .done:
+                    emit(.stepFinished(index: index))
+                    history.append("Done: \(step.summary)")
+                    if step.kind == .say { turnSaid = step.text }
+                    index += 1
+                    executed += 1
+                    continue
+                case .skipped:
+                    emit(.stepFinished(index: index))
+                    history.append("Already true, skipped: \(step.summary)")
+                    index += 1
+                    continue
+                case .declined:
+                    return stopped()
+                case .replan(let reason, let look), .blocked(let reason, let look):
+                    history.append("Problem at \"\(step.summary)\": \(reason)")
+                    replan = (reason, look)
                 }
             }
+
+            guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
+            replans += 1
+            // Stop reading the old turn first: its unexecuted steps never fire.
+            current.cancel()
+            // The first re-plan keeps the task's effort; later ones may think harder.
+            let effort = replans >= 2 ? (taskEffort ?? settings.replanEffort) : taskEffort
+            emit(.note("Plan updated"))
+            current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
+                                          effort: effort)
+            plans += 1
+            userDirected = false
+            index = 0
+            turnSaid = nil
         }
-        return .done(reply)
     }
 
     // MARK: - Steps
 
     private enum StepResult: Equatable {
         case done, skipped, declined
-        case replan(String)
+        /// Ask the Brain again. `look` re-plans on a sharper screenshot (the target couldn't be found).
+        case replan(String, look: Bool = false)
+        /// Something in the way: a dialog, an error, or the target missing (`missing`). Contingencies may clear it.
+        case blocked(String, missing: Bool)
     }
+
+    /// Runs one step, then tries what can unblock it without the Brain: a matching Brain-written contingency (then the
+    /// step once more), and for a missing target, scrolling down up to twice.
+    private func runStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        var result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        guard case .blocked = result else { return result }
+
+        if !step.unless.isEmpty, let branch = try await matchingContingency(step.unless) {
+            emit(.note("Unless \(branch.when)"))
+            history.append("Blocked at \"\(step.summary)\"; \(branch.when)")
+            for branchStep in branch.steps {
+                try checkLimits()
+                // Screen content chose this branch, so its risky steps always need an explicit OK.
+                switch try await attempt(branchStep, userDirected: false, explicitOnly: true) {
+                case .done:
+                    history.append("Done: \(branchStep.summary)")
+                    executed += 1
+                case .skipped:
+                    history.append("Already true, skipped: \(branchStep.summary)")
+                case .declined:
+                    return .declined
+                case .replan(let reason, let look), .blocked(let reason, let look):
+                    return .replan(reason, look: look)
+                }
+            }
+            // Retry the step once.
+            result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        }
+
+        // A target below the fold: scroll down and look again, up to twice.
+        var scrolls = 0
+        while case .blocked(_, missing: true) = result, scrolls < 2 {
+            scrolls += 1
+            emit(.note("Scrolling to look for \(step.target ?? "the target")"))
+            do {
+                try await fire(.scroll(.down, at: nil))
+            } catch let died as TurnDied {
+                return .replan(died.reason)
+            }
+            try await settleAfterAction()
+            result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        }
+        if case .blocked(let reason, let missing) = result { return .replan(reason, look: missing) }
+        return result
+    }
+
+    /// One pass through the per-step machine. A Brain turn that died before this step fired turns into a re-plan.
+    private func attempt(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        do {
+            return try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        } catch let died as TurnDied {
+            return .replan(died.reason)
+        }
+    }
+
+    /// The first of `contingencies` whose condition Jev sees as true, checked together on one fresh frame.
+    private func matchingContingency(_ contingencies: [Contingency]) async throws -> Contingency? {
+        try await waitIfPaused()
+        try checkTime()
+        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
+        usage = usage + checked.usage
+        let best = checked.probabilities.indices.max { checked.probabilities[$0] < checked.probabilities[$1] }
+        guard let best, contingencies.indices.contains(best),
+              checked.probabilities[best] >= Self.contingencyThreshold else { return nil }
+        return contingencies[best]
+    }
+
+    static let waitingForPlanNote = "Waiting for the whole plan before asking"
+
+    /// A contingency runs only when Jev is at least this sure its condition holds.
+    static let contingencyThreshold = 0.8
 
     private func perform(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         switch step.kind {
@@ -291,11 +560,14 @@ public actor Pilot {
 
     private func targetStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
         guard let target = step.target else { return .replan("The step had no target.") }
-        var approved = false
+        /// Whether this step has been through the Guard, and whether it has been cleared at all. A re-locate that
+        /// raises the stakes (a risky label, a sensitive app) asks again.
+        var guarded = false
+        var cleared = false
         var stale = 0
         while true {
             let located: Located
-            switch try await locate(step, target: target, askDone: step.kind != .point, askRisk: step.kind != .point && !approved) {
+            switch try await locate(step, target: target, askDone: step.kind != .point, askRisk: step.kind != .point && !guarded) {
             case .result(let result): return result
             case .found(let found): located = found
             }
@@ -311,11 +583,13 @@ public actor Pilot {
 
             let label = located.element?.label
             let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
-            if !approved {
+            let needsGuard = risky || isSensitive(located.observation.app)
+            if !cleared || (needsGuard && !guarded) {
                 guard try await approve(step, risky: risky, app: located.observation.app, explicitOnly: explicitOnly) else {
                     return .declined
                 }
-                approved = true
+                cleared = true
+                guarded = guarded || needsGuard
             }
 
             // FIRE only on a verdict that still matches the screen.
@@ -362,7 +636,9 @@ public actor Pilot {
         }
         if field?.isSecure == true { throw SkycloneError.refused("Superdive doesn't type into password fields.") }
         // A typed newline sends in chat apps: risky unless the user dictated exactly this text.
-        let risky = step.risky || (text.contains("\n") && !userDirected)
+        // Any line break (\n, \r, \r\n, U+2028 …) becomes a Return press.
+        let breaksLine = text.contains(where: \.isNewline)
+        let risky = step.risky || (breaksLine && !userDirected)
         guard try await approve(step, risky: risky, app: app, explicitOnly: explicitOnly) else { return .declined }
         do {
             try await fire(.type(text, into: into), pauseMark: pauseMark)
@@ -372,7 +648,7 @@ public actor Pilot {
         if risky { firedRisky = true }
         try await settleAfterAction()
         // Typing is checked against the field's real value, never by reading pixels, and never re-typed.
-        if !text.contains("\n"), let value = await ports.accessibility.focusedValue() {
+        if !breaksLine, let value = await ports.accessibility.focusedValue() {
             if Self.squash(value).contains(Self.squash(text)) { return .done }
             if step.doneWhen == nil { return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).") }
         }
@@ -428,9 +704,9 @@ public actor Pilot {
                 try await Task.sleep(for: .milliseconds(80))
                 continue
             case .dialog where visible < settings.visibleThreshold:
-                return .result(.replan("An unexpected dialog appeared."))
+                return .result(.blocked("An unexpected dialog appeared.", missing: false))
             case .error where visible < settings.visibleThreshold:
-                return .result(.replan("The app is showing an error."))
+                return .result(.blocked("The app is showing an error.", missing: false))
             default:
                 if loadingSince != nil { emit(.state(.acting)) }
                 loadingSince = nil
@@ -439,7 +715,7 @@ public actor Pilot {
             guard visible >= settings.visibleThreshold, let box = verdict.target,
                   (verdict.targetConfidence ?? 1) >= settings.boxConfidence else {
                 misses += 1
-                if misses >= settings.maxRetries { return .result(.replan("Couldn't find \(target).")) }
+                if misses >= settings.maxRetries { return .result(.blocked("Couldn't find \(target).", missing: true)) }
                 continue
             }
 
@@ -589,8 +865,13 @@ public actor Pilot {
     // MARK: - CONFIRM
 
     private func approve(_ step: Step, risky: Bool, app: AppInfo?, explicitOnly: Bool) async throws -> Bool {
-        let sensitive = app?.bundleID.map { settings.sensitiveApps.contains($0) } ?? false
+        let sensitive = isSensitive(app)
         guard risky || sensitive else { return true }
+        // The Guard sees a step only once its whole turn has arrived: a turn cut off mid-plan re-plans instead.
+        if let feed {
+            if !feed.hasEnded { emit(.note(Self.waitingForPlanNote)) }
+            if let failure = try await feed.awaitEnd() { throw TurnDied(reason: failure) }
+        }
         let mode: ConfirmMode
         if explicitOnly || sensitive {
             mode = .explicit
@@ -610,9 +891,16 @@ public actor Pilot {
         return approved
     }
 
+    private func isSensitive(_ app: AppInfo?) -> Bool {
+        app?.bundleID.map { settings.sensitiveApps.contains($0) } ?? false
+    }
+
     // MARK: - FIRE
 
     private struct Interrupted: Error {}
+
+    /// The step's Brain turn died (cut off, bad line, process gone) before the step fired.
+    private struct TurnDied: Error { let reason: String }
 
     /// Posts one action. With a `pauseMark`, a pause since that mark means the verdict is stale: throws `Interrupted`.
     private func fire(_ action: Action, pauseMark: Int? = nil) async throws {
@@ -622,6 +910,7 @@ public actor Pilot {
         }
         try await waitIfPaused()
         if let pauseMark, pauseMark != pauseCount { throw Interrupted() }
+        if let failure = feed?.failure { throw TurnDied(reason: failure) }
         let started = ContinuousClock.now
         lastAction = started
         try await ports.hands.perform(action)
@@ -636,7 +925,7 @@ public actor Pilot {
 
     private struct LimitReached: Error { let message: String }
 
-    private func checkLimits(executed: Int) throws {
+    private func checkLimits() throws {
         if executed >= settings.maxSteps { throw LimitReached(message: "Stopped after \(settings.maxSteps) steps.") }
         try checkTime()
     }
@@ -675,6 +964,11 @@ public actor Pilot {
     }
 
     private func emit(_ event: PilotEvent) { sink.yield(event) }
+
+    /// `emit` for code running off the actor (a turn's reader).
+    private nonisolated var emitter: @Sendable (PilotEvent) -> Void {
+        { [sink] event in sink.yield(event) }
+    }
 
     static func clickAction(_ kind: StepKind, point: CGPoint, element: UIElement?, preferPress: Bool) -> Action {
         switch kind {

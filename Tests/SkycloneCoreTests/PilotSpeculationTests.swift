@@ -1,0 +1,97 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import SkycloneCore
+
+@Suite struct PilotSpeculationTests {
+    private static let partial = "select all of it and then send it"
+    private static let send = Step(kind: .click, target: "the Send button", risky: true)
+
+    /// Speculates on `partial` and waits until its turn has fully streamed into the buffer.
+    private func speculate(_ rig: PilotRig, _ brain: StreamingBrain, _ partial: String = partial) async {
+        await rig.pilot.prepare(partial)
+        await brain.sessions.get().last?.turnFinished.wait()
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+
+    @Test func prepareNeverActsAsksOrEmits() async {
+        let brain = StreamingBrain([[.step(keyStep("cmd+a")), .step(Self.send), .end(reply: "Sent.")]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        await speculate(rig, brain)
+        #expect(await rig.pilot.isSpeculating)
+        #expect(brain.requests.get().count == 1)
+        #expect(brain.requests.get().first?.observation != nil)
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.guardian.modes.get().isEmpty)
+        #expect(rig.events.get().isEmpty)
+        #expect(rig.reflexes.asks.get().isEmpty)
+    }
+
+    @Test func aMatchingRunAdoptsTheBufferedTurn() async {
+        let brain = StreamingBrain([[.step(keyStep("cmd+a")), .step(Self.send), .end(reply: "Sent.")]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        await speculate(rig, brain)
+        let outcome = await rig.run("Select all of it and then send it.")
+        #expect(outcome == .done("Sent."))
+        #expect(brain.requests.get().count == 1)
+        #expect(brain.opened == 1)
+        #expect(brain.closed == 1)
+        #expect(rig.hands.actions.get().count == 2)
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.plans.last?.steps.count == 2)
+        #expect(await !rig.pilot.isSpeculating)
+    }
+
+    @Test func aDifferentCommitDiscardsTheSpeculation() async {
+        let brain = StreamingBrain([
+            [.step(keyStep("cmd+a")), .step(Self.send), .end()],
+            [.step(keyStep("cmd+z")), .end()],
+        ])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        await speculate(rig, brain)
+        _ = await rig.run("select all of it and then delete it")
+        #expect(brain.opened == 2)
+        #expect(brain.sessions.get().first?.isClosed == true)
+        #expect(brain.requests.get().count == 2)
+        #expect(rig.hands.actions.get() == [pressed("cmd+z")])
+        #expect(rig.guardian.modes.get().isEmpty)
+    }
+
+    @Test func aChangedFrontmostAppDiscardsTheSpeculation() async {
+        let brain = StreamingBrain([
+            [.step(keyStep("cmd+a")), .step(Self.send), .end()],
+            [.step(keyStep("cmd+z")), .end()],
+        ])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        await speculate(rig, brain)
+        rig.ax.front.set(AppInfo(name: "Other", bundleID: "com.example.other", pid: 99))
+        _ = await rig.run(Self.partial)
+        #expect(brain.opened == 2)
+        #expect(brain.sessions.get().first?.isClosed == true)
+        #expect(rig.hands.actions.get() == [pressed("cmd+z")])
+    }
+
+    @Test func aNewPartialReplacesTheOldSpeculation() async {
+        let brain = StreamingBrain([[.end()], [.end()]])
+        let rig = PilotRig(brain: brain)
+        await speculate(rig, brain)
+        await speculate(rig, brain, Self.partial + " now")
+        #expect(brain.opened == 2)
+        #expect(brain.sessions.get().first?.isClosed == true)
+        #expect(brain.sessions.get().last?.isClosed == false)
+        // The same text again keeps the running speculation.
+        await rig.pilot.prepare(Self.partial + " now.")
+        #expect(brain.opened == 2)
+        await rig.pilot.stop()
+        #expect(await !rig.pilot.isSpeculating)
+    }
+
+    @Test func shortPartialsAndGrammarCommandsAreNotSpeculated() async {
+        let brain = StreamingBrain([])
+        let rig = PilotRig(brain: brain)
+        await rig.pilot.prepare("open Notes")
+        await rig.pilot.prepare("click the Compose button")
+        #expect(brain.opened == 0)
+        #expect(await !rig.pilot.isSpeculating)
+    }
+}
