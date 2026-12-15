@@ -15,7 +15,7 @@ private func dialogReflexes() -> ScriptedReflexes {
 
 /// Runs `request`, stopping the Pilot if it hasn't finished within `limit`, so a hang fails the test instead of
 /// hanging it.
-private func run(_ rig: PilotRig, within limit: Duration = .seconds(5)) async -> Outcome {
+private func run(_ rig: PilotRig, within limit: Duration = Starved.patience) async -> Outcome {
     let pilot = rig.pilot
     let watchdog = Task {
         try await Task.sleep(for: limit)
