@@ -1,0 +1,214 @@
+import SwiftUI
+
+/// U7: a 480 pt window. One row per permission and key, each checked on its own, with live status.
+struct SetupView: View {
+    let permissions: PermissionCenter
+    let keys: KeyCenter
+    let tryIt: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                header
+                SetupSection(title: "Permissions", footnote: "Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts. Status updates when you come back from System Settings.") {
+                    ForEach(Permission.allCases) { permission in
+                        PermissionRow(permission: permission, status: permissions.status(permission)) {
+                            permissions.openSettings(for: permission)
+                        }
+                        if permission != Permission.allCases.last { Divider() }
+                    }
+                }
+                SetupSection(title: "Keys", footnote: "Keys are kept in your Keychain, never in files.") {
+                    ForEach(APIKeyKind.allCases) { kind in
+                        KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
+                        if kind != APIKeyKind.allCases.last { Divider() }
+                    }
+                }
+                PrivacyNote()
+                tryRow
+            }
+            .padding(20)
+        }
+        .frame(width: 480)
+        .frame(maxHeight: .infinity)
+        .onAppear { permissions.refresh(); permissions.startPolling(); keys.reload() }
+        .onDisappear { permissions.stopPolling() }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: BrandMark.appIcon(size: 48))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Set up Superdive").font(.title2.weight(.semibold))
+                Text("Talk or type, and watch your Mac do it. You can take over at any moment.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var tryRow: some View {
+        let ready = permissions.requiredGranted && keys.hasRequiredKeys
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Try it").font(.headline)
+                Text(ready ? "A harmless first task: Superdive circles the Apple menu and clicks nothing."
+                     : "Allow the required permissions and add your Jev key first.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("Show me the Apple menu", action: tryIt)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .accessibilityHint("Runs a first task that only points, without clicking")
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.quaternary.opacity(0.5)))
+    }
+}
+
+struct SetupSection<Content: View>: View {
+    let title: String
+    let footnote: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            VStack(alignment: .leading, spacing: 10) { content() }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.quaternary.opacity(0.5)))
+            Text(footnote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct PermissionRow: View {
+    let permission: Permission
+    let status: PermissionStatus
+    let open: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: permission.symbol)
+                .font(.system(size: 15))
+                .frame(width: 22)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(permission.title).font(.body.weight(.medium))
+                    Text(permission.isRequired ? "Required" : "For voice")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(.quaternary))
+                }
+                Text(permission.purpose)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                StatusLabel(granted: status == .granted, text: status.label, warn: status == .denied)
+            }
+            Spacer(minLength: 8)
+            if status != .granted {
+                Button(permission == .microphone && status == .notAsked ? "Allow…" : "Open Settings", action: open)
+                    .accessibilityHint("Opens \(permission.title) in System Settings")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(permission.title), \(status.label)")
+    }
+}
+
+struct StatusLabel: View {
+    let granted: Bool
+    let text: String
+    var warn = false
+
+    var body: some View {
+        Label(text, systemImage: granted ? "checkmark.circle.fill" : warn ? "xmark.circle.fill" : "circle.dashed")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(granted ? Color.green : warn ? Color.red : Color.secondary)
+            .labelStyle(.titleAndIcon)
+    }
+}
+
+struct KeyRow: View {
+    let kind: APIKeyKind
+    let entry: KeyCenter.Entry
+    let keys: KeyCenter
+    @State private var replacing = false
+    @State private var typed = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(kind.title).font(.body.weight(.medium))
+                Text(kind.isRequired ? "Required" : "For voice")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(.quaternary))
+                Spacer()
+                Text(entry.masked ?? "No key")
+                    .font(entry.masked == nil ? .callout : .system(.callout, design: .monospaced))
+                    .foregroundStyle(entry.masked == nil ? .secondary : .primary)
+                    .accessibilityLabel(entry.masked == nil ? "No key saved" : "Key saved, ending in \(entry.masked!.suffix(4))")
+            }
+            Text(kind.purpose).font(.callout).foregroundStyle(.secondary)
+            if replacing {
+                HStack {
+                    SecureField("Paste or type the \(kind.title) key", text: $typed)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(saveTyped)
+                        .accessibilityLabel("New \(kind.title) key")
+                    Button("Save", action: saveTyped).keyboardShortcut(.defaultAction)
+                    Button("Cancel") { replacing = false; typed = "" }
+                }
+            }
+            HStack(spacing: 8) {
+                Button("Paste") { keys.paste(kind) }
+                    .accessibilityHint("Saves the key on the clipboard and tests it")
+                Button("Test") { keys.test(kind) }
+                    .disabled(entry.masked == nil || entry.isTesting)
+                Button(entry.masked == nil ? "Type…" : "Replace…") { replacing = true }
+                Spacer()
+                if entry.isTesting { ProgressView().controlSize(.small) }
+            }
+            if let message = entry.message {
+                Label(message, systemImage: entry.isError ? "exclamationmark.triangle.fill"
+                      : entry.verified ? "checkmark.circle.fill" : "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(entry.isError ? Color.red : entry.verified ? Color.green : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func saveTyped() {
+        keys.save(typed, for: kind)
+        typed = ""
+        replacing = false
+    }
+}
+
+/// U8: who gets what, before first use.
+struct PrivacyNote: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Where your data goes", systemImage: "lock.shield").font(.headline)
+            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. Your request as text, plus a screenshot when it re-plans, goes to the Brain you choose: Claude Code, Codex or Antigravity. Frames and audio stay in memory and are never saved, except one screenshot for a Codex re-plan, deleted as soon as Codex answers. Capture stops when a task pauses or ends.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}

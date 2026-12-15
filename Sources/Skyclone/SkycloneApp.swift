@@ -1,13 +1,89 @@
-import SwiftUI
+import AppKit
 import SkycloneCore
 import SkycloneMac
+import SwiftUI
 
 @main
 struct SkycloneApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
     var body: some Scene {
-        MenuBarExtra("Skyclone", systemImage: "cursorarrow.rays") {
-            Button("Quit Skyclone") { NSApplication.shared.terminate(nil) }
-                .keyboardShortcut("q")
+        MenuBarExtra {
+            MenuContent(app: AppModel.shared)
+        } label: {
+            MenuBarLabel(session: AppModel.shared.session)
         }
+        .menuBarExtraStyle(.menu)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // No Dock icon, also when run as a bare executable outside the .app bundle.
+        NSApp.setActivationPolicy(.accessory)
+        AppModel.shared.start()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+/// The status item: the template mark, with a dot while Superdive is sensing (mic, screen or computer audio).
+struct MenuBarLabel: View {
+    let session: any SessionController
+
+    var body: some View {
+        Image(nsImage: BrandMark.menuBarImage(sensing: session.isSensing))
+            .accessibilityLabel(session.isSensing ? "Superdive, active" : "Superdive")
+    }
+}
+
+struct MenuContent: View {
+    let app: AppModel
+
+    var body: some View {
+        Button("Talk") { app.talk() }
+            .keyboardShortcut(app.settings.app.talkShortcut.keyboardShortcut)
+        Button("Type") { app.type() }
+            .keyboardShortcut(app.settings.app.typeShortcut.keyboardShortcut)
+        if app.session.isSensing {
+            Divider()
+            if app.session.micLive { Text("Microphone is live") }
+            if app.session.screenObserved { Text("Screen is being observed") }
+            if app.session.computerAudioOn { Text("Computer audio is on") }
+        }
+        Divider()
+        Button("Settings…") { app.showSettings() }
+            .keyboardShortcut(",")
+        Button("Setup…") { app.showSetup() }
+        Divider()
+        Button("Quit Superdive") { NSApplication.shared.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+}
+
+extension Shortcut {
+    /// The menu's display of a global shortcut. Only shown; Carbon does the work.
+    var keyboardShortcut: KeyboardShortcut? {
+        let equivalent: KeyEquivalent
+        switch key {
+        case "Space": equivalent = .space
+        case "Return": equivalent = .return
+        case "Tab": equivalent = .tab
+        case "Esc": equivalent = .escape
+        case "Delete": equivalent = .delete
+        case "↑": equivalent = .upArrow
+        case "↓": equivalent = .downArrow
+        case "←": equivalent = .leftArrow
+        case "→": equivalent = .rightArrow
+        default:
+            guard key.count == 1, let character = key.lowercased().first else { return nil }
+            equivalent = KeyEquivalent(character)
+        }
+        var flags: EventModifiers = []
+        if modifiers & Modifier.command != 0 { flags.insert(.command) }
+        if modifiers & Modifier.shift != 0 { flags.insert(.shift) }
+        if modifiers & Modifier.option != 0 { flags.insert(.option) }
+        if modifiers & Modifier.control != 0 { flags.insert(.control) }
+        return KeyboardShortcut(equivalent, modifiers: flags)
     }
 }
