@@ -128,6 +128,24 @@ public enum EyesGeometry {
         )
     }
 
+    /// The pixel size of a single-window screenshot: the window's point size × its backing scale (sharp crops come
+    /// from it), even on both sides, scaled down evenly when the long side would pass `maxLongSide`, at least 2 × 2.
+    /// A default capture configuration instead gives a 1920 × 1080 letterboxed image (measured).
+    public static func windowCaptureSize(pointSize: CGSize, scale: Double, maxLongSide: Int) -> PixelSize {
+        let factor = scale.isFinite && scale > 0 ? scale : 1
+        var width = max(0, Double(pointSize.width)) * factor
+        var height = max(0, Double(pointSize.height)) * factor
+        let longSide = max(width, height)
+        let cap = Double(max(2, maxLongSide))
+        if longSide > cap {
+            width *= cap / longSide
+            height *= cap / longSide
+        }
+        func even(_ value: Double) -> Int { max(2, Int((value / 2).rounded()) * 2) }
+        let evenCap = max(2, Int(cap) & ~1)
+        return PixelSize(width: min(even(width), evenCap), height: min(even(height), evenCap))
+    }
+
     /// Computes the encoded JPEG pixel size for a `FrameDetail` target long side (768 for `.glance`, 1024 for `.look`).
     /// Guarantees even width & height and both sides within `[280, 1568]` for Jev compatibility.
     public static func encodeSize(

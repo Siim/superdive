@@ -47,6 +47,10 @@ enum EventTrace {
             case .failed(let message): return "outcome FAILED: \(Step.redacting(typed, in: message))"
             case .stopped(let message): return "outcome STOPPED: \(message)"
             }
+        case .venue(.foreground): return "venue front"
+        case .venue(.background(let target)): return "venue background \(target.app.name) window \(target.windowID)"
+        case .agentCursor(let point, let gesture): return "agent cursor \(gesture.rawValue) (\(Int(point.x)), \(Int(point.y)))"
+        case .preview(let frame): return "preview \(describe(frame.displayFrame))"
         }
     }
 

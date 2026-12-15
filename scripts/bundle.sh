@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds Superdive.app (and the superdive CLI) into dist/.
+# Builds Superdive.app (and the superdive CLI, and the bgcheck fixture app) into dist/.
 #   scripts/bundle.sh                release build, signed with your Developer ID (else Apple Development, else ad-hoc)
 #   scripts/bundle.sh debug          debug build
 #   scripts/bundle.sh --notarize     release build, notarized and stapled, zipped to dist/Superdive.zip
@@ -20,6 +20,7 @@ ICNS="assets/icons/macos/AppIcon.icns"
 
 swift build -c "$CONFIG" --product Superdive
 swift build -c "$CONFIG" --product superdive-cli
+swift build -c "$CONFIG" --product BackgroundFixture
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 
 rm -rf "$APP"
@@ -59,6 +60,14 @@ else
 fi
 codesign --verify --strict "$APP"
 
+# The test app `superdive bgcheck` launches without activation (LaunchServices launches only bundles).
+FIXTURE="dist/BackgroundFixture.app"
+rm -rf "$FIXTURE"
+mkdir -p "$FIXTURE/Contents/MacOS"
+cp "$BIN/BackgroundFixture" "$FIXTURE/Contents/MacOS/BackgroundFixture"
+cp "Sources/BackgroundFixture/Info.plist" "$FIXTURE/Contents/Info.plist"
+codesign --force --sign - "$FIXTURE" >/dev/null
+
 if [[ "$NOTARIZE" == true ]]; then
     # notarytool's stored credentials: `xcrun notarytool store-credentials <profile>` once per Mac.
     PROFILE="${SUPERDIVE_NOTARY_PROFILE:-superscribe-notarize-2}"
@@ -75,4 +84,4 @@ if [[ "$NOTARIZE" == true ]]; then
     ditto -c -k --keepParent "$APP" "$ZIP"
     echo "Notarized and stapled: $APP, $ZIP"
 fi
-echo "Built $APP and dist/superdive"
+echo "Built $APP, $FIXTURE and dist/superdive"

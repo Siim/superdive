@@ -1,0 +1,196 @@
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+import SuperdiveCore
+
+/// One screenshot of one window, in RAM only.
+struct WindowShot: Sendable {
+    var pixelBuffer: SendablePixelBuffer
+    var bufferSize: PixelSize
+}
+
+/// A window's capture filter and its points-to-pixels scale, found once per window.
+struct WindowFilter: @unchecked Sendable {
+    // @unchecked: `SCContentFilter` isn't Sendable. This one is made once by the lookup and only read afterwards, by
+    // the screenshot call it is handed to. Nil in tests.
+    let filter: SCContentFilter?
+    /// `pointPixelScale` when the filter was made: pixels per point of the window's display then. A shot uses the
+    /// display the window is on now, and this only when it is on none.
+    let scale: Double
+}
+
+/// Where `WindowEyes` gets its screenshots, behind a seam for tests.
+protocol WindowShotSource: Sendable {
+    /// The window's frame now (global points, y down), nil once it is gone. From the window server, about 1 ms, read
+    /// before every shot: a capture filter's contentRect goes stale after a move (measured).
+    func frame(of windowID: UInt32) -> CGRect?
+    /// Whether the window server shows the window on screen now (a minimized one never is); nil once it is gone.
+    func isOnScreen(_ windowID: UInt32) -> Bool?
+    /// Finds the window and builds its capture filter, once until `reset`. Throws without Screen Recording permission,
+    /// or when the window is gone.
+    func prepare(_ windowID: UInt32, appName: String) async throws
+    /// One screenshot of the window, `frame`'s size × the window's backing scale, at most `maxLongSide` pixels long.
+    func shot(of windowID: UInt32, appName: String, frame: CGRect, maxLongSide: Int) async throws -> WindowShot
+    /// Forgets the cached window and filter.
+    func reset() async
+}
+
+/// Single-window screenshots through `SCScreenshotManager` (docs/background-mode.md, BG3).
+///
+/// - Never an `SCStream`: a per-window stream makes the target app put a purple "being shared" badge window over its
+///   traffic lights, which shows up in the frames and in its AXWindows, takes 200 ms to start and sends about 113
+///   frames/s while idle (measured).
+/// - The window and its `SCContentFilter(desktopIndependentWindow:)` are found once and cached: a filter keeps tracking
+///   its window after a move. `SCShareableContent` over all windows (44 ms) is fetched again only after a shot failed
+///   (the window may have closed) or for another window.
+/// - Each shot is the window alone, even fully covered, hidden or on another Space (measured fresh, 35-40 ms warm,
+///   100-174 ms cold). Frames never contain the user's other windows.
+/// - `ignoreShadowsSingleWindow` and an explicit size (the window's points × `pointPixelScale`): a default
+///   configuration gives a 1920 × 1080 letterboxed image. 420f full range, as the display stream, so the hardware
+///   JPEG encoder and the luma grid work on the same buffer. Child windows are asked for, so attached sheets may show
+///   (whether they do is an open question `superdive bgcheck` measures).
+actor ScreenshotWindowSource: WindowShotSource {
+    /// Finds a window and builds its capture filter (the 44 ms lookup).
+    typealias Lookup = @Sendable (_ windowID: UInt32, _ appName: String) async throws -> WindowFilter
+    /// Takes one screenshot through a filter at a pixel size.
+    typealias Capture = @Sendable (_ filter: WindowFilter, _ size: PixelSize, _ appName: String) async throws
+        -> SendablePixelBuffer
+    /// The backing scale of the display holding most of a frame (global points); nil when it is on none.
+    typealias Scale = @Sendable (_ frame: CGRect) -> Double?
+
+    private let server: any WindowServerReads
+    private let lookup: Lookup
+    private let capture: Capture
+    private let scale: Scale
+    private var cached: (id: UInt32, filter: WindowFilter)?
+
+    init(server: any WindowServerReads = LiveWindowServer(), lookup: @escaping Lookup = ScreenshotWindowSource.findWindow,
+         capture: @escaping Capture = ScreenshotWindowSource.screenshot,
+         scale: @escaping Scale = ScreenshotWindowSource.liveBackingScale) {
+        self.server = server
+        self.lookup = lookup
+        self.capture = capture
+        self.scale = scale
+    }
+
+    nonisolated func frame(of windowID: UInt32) -> CGRect? {
+        server.window(windowID)?.bounds
+    }
+
+    nonisolated func isOnScreen(_ windowID: UInt32) -> Bool? {
+        server.window(windowID)?.isOnScreen
+    }
+
+    func prepare(_ windowID: UInt32, appName: String) async throws {
+        _ = try await filter(for: windowID, appName: appName)
+    }
+
+    func shot(of windowID: UInt32, appName: String, frame: CGRect, maxLongSide: Int) async throws -> WindowShot {
+        let filter = try await filter(for: windowID, appName: appName)
+        // The scale of the display the window is on now: the cached filter's is from wherever it was when found, and a
+        // window moved from a 1x to a 2x display would be captured at half its sharpness (or the other way, twice the
+        // pixels for nothing).
+        let size = EyesGeometry.windowCaptureSize(pointSize: frame.size, scale: scale(frame) ?? filter.scale,
+                                                  maxLongSide: maxLongSide)
+        let buffer: SendablePixelBuffer
+        do {
+            buffer = try await capture(filter, size, appName)
+        } catch {
+            // The window may have closed since the filter was made: look it up again next time.
+            cached = nil
+            throw Self.mapError(error, appName: appName)
+        }
+        return WindowShot(pixelBuffer: buffer, bufferSize: PixelSize(width: CVPixelBufferGetWidth(buffer.buffer),
+                                                                     height: CVPixelBufferGetHeight(buffer.buffer)))
+    }
+
+    func reset() {
+        cached = nil
+    }
+
+    private func filter(for windowID: UInt32, appName: String) async throws -> WindowFilter {
+        if let cached, cached.id == windowID { return cached.filter }
+        let filter = try await lookup(windowID, appName)
+        cached = (windowID, filter)
+        return filter
+    }
+
+    /// The live lookup: the window among all of SCShareableContent's, and its desktop-independent filter.
+    static func findWindow(_ windowID: UInt32, appName: String) async throws -> WindowFilter {
+        guard CGPreflightScreenCaptureAccess() else { throw SuperdiveError.permission("Screen Recording") }
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        } catch {
+            throw mapError(error, appName: appName)
+        }
+        guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+            throw SuperdiveError.refused("\(appName)'s window closed.")
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        return WindowFilter(filter: filter, scale: Double(filter.pointPixelScale))
+    }
+
+    /// The backing scale of the display that holds most of `frame`; nil when it is on none (another Space keeps its
+    /// frame on a display; a window entirely off every display falls back to the filter's).
+    static func backingScale(of frame: CGRect, displays: [(bounds: CGRect, scale: Double)]) -> Double? {
+        var best: (area: CGFloat, scale: Double)?
+        for display in displays {
+            let part = frame.intersection(display.bounds)
+            guard !part.isNull, part.width > 0, part.height > 0 else { continue }
+            let area = part.width * part.height
+            if best.map({ area > $0.area }) ?? true { best = (area, display.scale) }
+        }
+        return best?.scale
+    }
+
+    /// `backingScale` over the active displays now: each display mode's pixels per point.
+    static func liveBackingScale(of frame: CGRect) -> Double? {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return nil }
+        let displays = ids.prefix(Int(count)).compactMap { id -> (bounds: CGRect, scale: Double)? in
+            guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.pixelWidth > 0 else { return nil }
+            return (CGDisplayBounds(id), Double(mode.pixelWidth) / Double(mode.width))
+        }
+        return backingScale(of: frame, displays: displays)
+    }
+
+    /// The live screenshot: `SCScreenshotManager` through the filter, never a stream.
+    static func screenshot(_ filter: WindowFilter, size: PixelSize, appName: String) async throws -> SendablePixelBuffer {
+        guard let content = filter.filter else { throw SuperdiveError.refused("Couldn't capture \(appName)'s window.") }
+        let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: content,
+                                                                       configuration: configuration(size: size))
+        guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
+            throw SuperdiveError.refused("Couldn't capture \(appName)'s window.")
+        }
+        return SendablePixelBuffer(buffer: buffer)
+    }
+
+    /// The screenshot settings: the window alone at `size`, no shadow or cursor, 420f full range BT.601 in sRGB.
+    static func configuration(size: PixelSize) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = size.width
+        config.height = size.height
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4
+        config.scalesToFit = true
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.ignoreShadowsSingleWindow = true
+        config.includeChildWindows = true
+        config.captureResolution = .best
+        config.shouldBeOpaque = true
+        return config
+    }
+
+    static func mapError(_ error: any Error, appName: String) -> SuperdiveError {
+        if let superdive = error as? SuperdiveError { return superdive }
+        if !CGPreflightScreenCaptureAccess() { return .permission("Screen Recording") }
+        return .refused("Couldn't capture \(appName)'s window: \((error as NSError).localizedDescription)")
+    }
+}
