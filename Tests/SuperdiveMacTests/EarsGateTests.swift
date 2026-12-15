@@ -261,13 +261,16 @@ func sayFile(_ phrase: String, name: String) throws -> URL {
     @Test func aDeviceThatIsntReadyIsTriedThreeMoreTimes() async throws {
         let late = Counter(succeedOn: 3)
         await fast.changed(rebuild: { late.rebuild() }, gaveUp: { late.gaveUp.withLock { $0 += 1 } })
-        try await Task.sleep(for: .milliseconds(300))
+        // Waits for the retries rather than a fixed time: a loaded machine wakes the restarter's sleeps late.
+        for _ in 0..<200 where late.rebuilds.withLock({ $0 }) < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        try await Task.sleep(for: .milliseconds(100))
         #expect(late.rebuilds.withLock { $0 } == 3)
         #expect(late.gaveUp.withLock { $0 } == 0)
 
         let gone = Counter(succeedOn: .max)
         await fast.changed(rebuild: { gone.rebuild() }, gaveUp: { gone.gaveUp.withLock { $0 += 1 } })
-        try await Task.sleep(for: .milliseconds(300))
+        for _ in 0..<200 where gone.gaveUp.withLock({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        try await Task.sleep(for: .milliseconds(100))
         #expect(gone.rebuilds.withLock { $0 } == 4, "once after the debounce and after each of 3 retries")
         #expect(gone.gaveUp.withLock { $0 } == 1)
     }
