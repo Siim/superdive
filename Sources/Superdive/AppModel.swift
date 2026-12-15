@@ -171,6 +171,8 @@ final class AppModel {
         permissions.refresh()
         permissions.startPolling()
         present(setupWindow)
+        // Live only: macOS's own dialogs put Superdive in each privacy list. The demo never asks for anything.
+        if !options.demo { permissions.askMissing() }
     }
 
     func showSettings() {
