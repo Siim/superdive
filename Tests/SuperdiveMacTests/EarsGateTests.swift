@@ -1,4 +1,5 @@
 @preconcurrency import AVFAudio
+import Darwin
 import Foundation
 import Synchronization
 import Testing
@@ -374,22 +375,23 @@ private extension Duration {
     @Test func aMinuteOfRoomNoiseCostsAFractionOfACore() async {
         let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
         let drain = Task { var count = 0; for await _ in capture.chunks { count += 1 }; return count }
-        let elapsed = await offPool {
+        let cpuNanos = await offPool {
             let buffers = (0..<600).map { index in TapAudio.buffer([TapAudio.noise(4800, dbfs: -50, seed: UInt64(index + 1))]) }
-            let clock = ContinuousClock()
             let start = ContinuousClock.now
-            let elapsed = clock.measure {
-                for (index, buffer) in buffers.enumerated() {
-                    pipeline.process(buffer, end: start + .milliseconds(100 * (index + 1)))
-                }
+            // Thread CPU time, not wall clock: `offPool` runs at background QoS and can be preempted while other tests run.
+            let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            for (index, buffer) in buffers.enumerated() {
+                pipeline.process(buffer, end: start + .milliseconds(100 * (index + 1)))
             }
+            let cpuElapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- cpuStart
             pipeline.finish()
-            return elapsed
+            return cpuElapsed
         }
         let sent = await drain.value
-        let share = Double(elapsed.components.attoseconds) / 1e18 + Double(elapsed.components.seconds)
+        let share = Double(cpuNanos) / 1e9
         print(String(format: "── closed gate: %.1f ms of CPU for 60 s of audio = %.3f%% of a core, %d chunks sent", share * 1000,
                      share / 60 * 100, sent))
+        #expect(cpuNanos > 0)
         #expect(sent == 0)
         // Debug builds under concurrent/E-core load can run well above 2%, while still a small fraction of a core.
         #expect(share / 60 < 0.10, "under 10% of a core even in a debug build under load")
