@@ -27,6 +27,8 @@ let package = Package(
         // Headless runner over the same Pilot: run, point, listen, bench.
         .executableTarget(name: "superdive-cli", dependencies: ["SuperdiveCore", "SuperdiveMac"], swiftSettings: strict),
         .testTarget(name: "SuperdiveCoreTests", dependencies: ["SuperdiveCore"], swiftSettings: strict),
-        .testTarget(name: "SuperdiveMacTests", dependencies: ["SuperdiveMac", "SuperdiveCore"], swiftSettings: strict),
+        // Also the CLI's terminal pieces (`@testable import superdive_cli`).
+        .testTarget(name: "SuperdiveMacTests", dependencies: ["SuperdiveMac", "SuperdiveCore", "superdive-cli"],
+                    swiftSettings: strict),
     ]
 )

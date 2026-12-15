@@ -258,6 +258,50 @@ private let silent = Data(count: 1280)
         #expect(await session.closed)
     }
 
+    /// Talk again right after a short command (or while Scribe was still connecting): no partial has come yet, but
+    /// the audio sent is committed and its text waited for.
+    @Test func stopCommitsAudioSentBeforeAnyPartial() async throws {
+        let mic = FakeAudioSource()
+        let factory = SessionFactory { await $0.setCommitAnswer("open safari") }
+        let ears = makeEars(factory, mic: mic)
+        let events = try await ears.listen()
+        let session = try #require(factory.sessions.first)
+        await mic.feed(loud)
+        await mic.feed(loud)
+        let collector = Task { var all: [TranscriptEvent] = []; for await event in events { all.append(event) }; return all }
+        await ears.stopListening()
+        #expect(await session.sent.count == 2)
+        #expect(await session.commits == 1)
+        #expect(await collector.value == [.started, .committed("open safari")])
+    }
+
+    /// Talk again, then Stop and Talk while the last words are still awaited: the new `listen` ends the old session
+    /// at once, so the stop under way returns and its stream finishes, rather than waiting forever.
+    @Test func aNewListenEndsAStopStillWaitingForTheLastWords() async throws {
+        let mic = FakeAudioSource()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic)
+        await ears.setFlushTimeout(.seconds(30)) // only the new listen can end the wait within the test
+        let first = try await ears.listen()
+        let old = try #require(factory.sessions.first)
+        await old.emit(.partial("open saf"))
+        #expect(await eventually { await ears.hasPendingSpeech })
+        let stopping = Task { await ears.stopListening() }
+        #expect(await eventually { await old.commits == 1 })
+
+        let second = try await ears.listen()
+        try #require(await eventually { await old.closed }, "the stop under way finished")
+        await stopping.value
+        var drained: [TranscriptEvent] = []
+        for await event in first { drained.append(event) }
+        #expect(drained == [.started, .partial("open saf")])
+        #expect(await ears.isListening)
+        #expect(await mic.isOpen)
+        #expect(await !factory.sessions[1].closed)
+        await ears.stopListening(flush: false)
+        withExtendedLifetime(second) {}
+    }
+
     @Test func sessionEndingClosesTheMicrophone() async throws {
         let mic = FakeAudioSource()
         let factory = SessionFactory()

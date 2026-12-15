@@ -17,14 +17,14 @@ enum EventTrace {
         case .state(let state): return "state \(state.rawValue)"
         case .route(let route): return "route \(route.intent.rawValue)\(route.app.map { " app=\($0)" } ?? "")"
         case .plan(let plan):
-            return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \(summary($0.element))" }
+            return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary)" }
                 .joined(separator: "  ") + (plan.more ? " (more)" : "")
-        case .step(let index, let step): return "step \(index + 1): \(summary(step))"
+        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary)"
         case .stepFinished(let index): return "step \(index + 1) finished"
         case .target(let rect, let label): return "target \(label ?? "-") \(describe(rect))"
         case .annotation(let rect, let label): return "annotation \"\(label)\" \(describe(rect))"
         case .reply(let text): return "reply: \(text)"
-        case .confirm(let step): return "confirm: \(summary(step))"
+        case .confirm(let step): return "confirm: \(step.redactedSummary)"
         case .timing(let timing):
             if timing.kind == .brain {
                 func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }
@@ -44,12 +44,16 @@ enum EventTrace {
         }
     }
 
-    /// A step as the CLI shows it, but without the text a typing step types.
-    static func summary(_ step: Step) -> String {
-        guard step.kind == .type else { return step.summary }
-        var redacted = step
-        redacted.text = "<\(step.text?.count ?? 0) characters>"
-        return redacted.summary
+    /// The HUD's phase, the request and each sensor. The request (which may hold text to type) and the live transcript
+    /// show as their lengths.
+    @MainActor
+    static func sensors(hud: HUDModel, session: any SessionController) -> String {
+        "hud \(hud.phase)" + (hud.phase == .paused ? " (\(session.notice ?? "You're in control."))" : "")
+            + " | request \(session.request.map(Step.redacted) ?? "-")"
+            + " | screen \(session.screenObserved ? "observed" : "off")"
+            + " | mic \(session.micLive ? "live" : "off")"
+            + " | computer audio \(session.computerAudioOn ? "on" : "off")"
+            + " | transcript \(session.partialTranscript.count) characters"
     }
 
     private static func ms(_ duration: Duration) -> Int {

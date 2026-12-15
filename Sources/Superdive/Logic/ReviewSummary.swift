@@ -109,8 +109,8 @@ struct ReviewSummary: Equatable, Sendable {
         var takesRecipient: Bool
         var isGeneric: Bool
 
-        static let messagingApps = ["messages", "slack", "whatsapp", "telegram", "discord", "signal", "teams"]
-        static let mailApps = ["mail", "outlook", "spark", "mimestream", "superhuman", "gmail"]
+        static let messagingApps = SendApps.messaging
+        static let mailApps = SendApps.mail
 
         static func classify(step: Step, app: String?) -> Verb {
             // Only the control's description and the keys say what the action does. Typed text doesn't

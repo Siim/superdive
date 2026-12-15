@@ -349,7 +349,7 @@ final class DemoSessionController: SessionController {
     }
 
     private func correction(_ text: String) async {
-        emit(.note("Correction: \(text)"))
+        emit(.note("Correction: \(Step.redacted(text))"))
         emit(.state(.planning))
         try? await Task.sleep(for: .milliseconds(900))
         emit(.state(.done))

@@ -188,7 +188,7 @@ final class LiveSessionController: SessionController {
             updateMonitor()
             // The HUD moves on to the corrected run now (its card, Paused and Resume go), as the replaced run's last
             // events no longer reach it.
-            continuation.yield(.note("Correction: \(text)"))
+            continuation.yield(.note("Correction: \(Step.redacted(text))"))
             continuation.yield(.state(.planning))
             begin(Correction.request(original: original, corrections: corrections, done: relay.done), replacing: previous,
                   correcting: true, pointOnly: false)

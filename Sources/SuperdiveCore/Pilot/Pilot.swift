@@ -66,7 +66,7 @@ public actor Pilot {
     private var startedAt = ContinuousClock.now
     /// Time paused or waiting on a review, which doesn't count against the time limit.
     private var excluded: Duration = .zero
-    /// Capture time of the last action. Observations must come after it (the epoch rule).
+    /// When the last action finished posting its input. Observations must come after it (the epoch rule).
     private var lastAction: ContinuousClock.Instant?
     private var lastActDuration: Duration = .zero
     private var firedRisky = false
@@ -375,7 +375,9 @@ public actor Pilot {
                 // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
                 await discardSpeculation()
                 first = TurnFeed.finished(routed, emit: emitter)
-                userDirected = true
+                // Jev's reading of the request, not the user's words: a Return it read goes through the Guard, as a
+                // Brain's does (`mightSend`).
+                userDirected = false
             } else {
                 taskEffort = deep ? settings.deepEffort : nil
                 if let adopted = await adoptSpeculation(for: request) {
@@ -556,7 +558,6 @@ public actor Pilot {
                         unmetCondition = nil
                     }
                     index += 1
-                    executed += 1
                     continue
                 case .skipped:
                     emit(.stepFinished(index: index))
@@ -680,7 +681,6 @@ public actor Pilot {
                 switch try await attempt(branchStep, userDirected: false, explicitOnly: true) {
                 case .done:
                     history.append("Done: \(branchStep.summary)")
-                    executed += 1
                     if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
                     history.append("Already true, skipped: \(branchStep.summary)")
@@ -696,7 +696,8 @@ public actor Pilot {
             } else {
                 branchSaid = said
             }
-            // Retry the step once.
+            // Retry the step once, within what the branch's steps left of the budget.
+            try checkLimits()
             result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         }
 
@@ -710,8 +711,15 @@ public actor Pilot {
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
             do {
                 // On the look that missed the target. Into the window it looked at: where the pointer is says nothing
-                // about where to look (the user may have moved it after their turn in a lesson).
-                try await fire(.scroll(.down, at: await scrollPoint(preferPointer: false)), pauseMark: checkMark)
+                // about where to look (the user may have moved it after their turn in a lesson). In a sensitive app, or
+                // over one's window, only with the user's OK, as for any action there.
+                let point = await scrollPoint(preferPointer: false)
+                guard try await approve(Step(kind: .scroll, direction: .down), risky: false,
+                                        app: await ports.accessibility.frontmostApp(),
+                                        owners: await scrollOwners(.down, at: point), explicitOnly: explicitOnly) else {
+                    return .declined
+                }
+                try await fire(.scroll(.down, at: point), pauseMark: checkMark)
                 report(.scroll, act: lastActDuration)
                 try await settleAfterAction()
             } catch is Interrupted {
@@ -725,13 +733,19 @@ public actor Pilot {
         return result
     }
 
-    /// One pass through the per-step machine. A Brain turn that died before this step fired turns into a re-plan.
+    /// One pass through the per-step machine. A Brain turn that died before this step fired turns into a re-plan. A pass
+    /// that finished, or that fired whatever came of it (an outcome the screen didn't show), counts once against
+    /// `maxSteps`. A pass blocked before it acted doesn't, so a step retried after one counts once.
     private func attempt(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        let before = lastAction
+        let result: StepResult
         do {
-            return try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            result = try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly)
         } catch let died as TurnDied {
-            return .replan(died.reason)
+            result = .replan(died.reason)
         }
+        if result == .done || lastAction != before { executed += 1 }
+        return result
     }
 
     /// The first of `contingencies` whose condition Jev sees as true, checked together on one fresh frame.
@@ -770,10 +784,18 @@ public actor Pilot {
             if let problem = try await readyUnaimed(focusMatters: false) { return problem }
             let mark = checkMark
             let front = await ports.accessibility.frontmostApp()
-            if let problem = try await fireUnaimed(.scroll(step.direction ?? .down, at: nil), step: step, mark: mark,
+            let direction = step.direction ?? .down
+            // Where it will land (`aimed`), and for the top or bottom the keys it presses: a risky step, or a sensitive
+            // app's window or focus, needs an OK first.
+            let owners = await scrollOwners(direction, at: await scrollPoint(preferPointer: true))
+            guard try await approve(step, risky: step.risky, app: front, owners: owners, explicitOnly: explicitOnly) else {
+                return .declined
+            }
+            if let problem = try await fireUnaimed(.scroll(direction, at: nil), step: step, mark: mark,
                                                    app: front, focusMatters: false) {
                 return problem
             }
+            if step.risky { firedRisky = true }
             // Its doneWhen is checked like any acting step's (without one, this only settles).
             return try await verifyDone(step, refire: nil)
         case .openApp:
@@ -795,14 +817,15 @@ public actor Pilot {
             guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
             if let problem = try await readyUnaimed(focusMatters: true) { return problem }
             let mark = checkMark
-            // Return sends in chat and mail apps: risky unless the user asked for exactly this key.
-            let sends = chord.key == "return" && !userDirected
             let front = await ports.accessibility.frontmostApp()
+            // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`).
+            let sends = chord.key == "return" ? await mightSend(userDirected: userDirected, app: front) : false
             // Keys go to the keyboard focus, as typing does, which may be in another app's menu or panel (its status
             // item's) while `front` stays in front.
-            let focus = isSensitive(front, owners: []) ? nil : await ports.accessibility.focusedElement()?.ownerBundleID
-            guard try await approve(step, risky: step.risky || sends, app: front, owners: [focus],
+            let place = await readFocus()
+            guard try await approve(step, risky: step.risky || sends, app: front, owners: [place.owner],
                                     explicitOnly: explicitOnly) else { return .declined }
+            if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
             if let problem = try await fireUnaimed(.keys(chord), step: step, mark: mark, app: front, focusMatters: true) {
                 return problem
             }
@@ -817,16 +840,17 @@ public actor Pilot {
 
     private func targetStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
         guard let target = step.target else { return .replan("The step had no target.") }
-        /// Whether this step has been through the Guard, whether it has been cleared at all, and whether the Guard's OK
-        /// was explicit. A re-locate that raises the stakes asks again: a risky label when the Guard wasn't asked, a
-        /// sensitive app when the OK wasn't explicit (a countdown for a risky label doesn't cover it).
-        var guarded = false
-        var cleared = false
-        var explicitOK = false
+        /// What the Guard's last OK for this step covers: the control found (role, label and where the click goes), the
+        /// focused window's title (the conversation or document it acts in), the apps owning it and the window the click
+        /// lands in (`owners(of:)`), and the app in front. A re-locate (the screen or the app changed, a pause) that finds
+        /// anything else needing an OK asks again: an OK for one control never stands for another (another row's Delete,
+        /// Send in another conversation), nor a countdown for a sensitive app. Risk is judged on every look, since each
+        /// may find another control.
+        var approved: (role: String?, label: String?, point: CGPoint, window: String?, owners: [String?], app: AppInfo?)?
         var stale = 0
         while true {
             let located: Located
-            switch try await locate(step, target: target, askDone: step.kind != .point, askRisk: step.kind != .point && !guarded) {
+            switch try await locate(step, target: target, askDone: step.kind != .point, askRisk: step.kind != .point) {
             case .result(let result): return result
             case .found(let found): located = found
             }
@@ -845,17 +869,17 @@ public actor Pilot {
             let label = located.element?.label
             let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
-            let sensitive = isSensitive(located.observation.app, owners: owners)
-            let needsGuard = risky || sensitive
-            if !cleared || (needsGuard && !guarded) || (sensitive && !explicitOK) {
-                guard try await approve(step, risky: risky, app: located.observation.app, owners: owners,
-                                        explicitOnly: explicitOnly) else {
-                    return .declined
+            let app = located.observation.app
+            if risky || isSensitive(app, owners: owners) {
+                let found = (role: located.element?.role, label: label, point: located.point,
+                             window: await ports.accessibility.focusedWindowTitle(), owners: owners, app: app)
+                if approved.map({ $0 != found }) ?? true {
+                    guard try await approve(Self.asFound(step, label: label, owners: owners, app: app), risky: risky,
+                                            app: app, owners: owners, explicitOnly: explicitOnly) else {
+                        return .declined
+                    }
+                    approved = found
                 }
-                cleared = true
-                guarded = guarded || needsGuard
-                let mode = confirmMode(sensitive: sensitive, explicitOnly: explicitOnly)
-                explicitOK = explicitOK || (needsGuard && mode == .explicit)
             }
 
             // FIRE only on a verdict that still matches the screen.
@@ -871,6 +895,10 @@ public actor Pilot {
             }
             emit(.target(rect, label: label ?? target))
             let action = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: false)
+            // A click that shows no effect may go once more by the other method (`Refire`), when there is one: the
+            // same actuation twice would be a second click. The focus is read first, to tell whether the click moved it.
+            let other = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: true)
+            let before = !risky && step.doneWhen != nil && other != action ? await readFocus() : nil
             do {
                 try await fire(action, pauseMark: located.pauseMark)
             } catch is Interrupted {
@@ -879,12 +907,13 @@ public actor Pilot {
             if risky { firedRisky = true }
             report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                    ground: located.groundTime, act: lastActDuration)
-            let refire = Refire(step: step, located: located, risky: risky)
+            let refire = before.map { Refire(located: located, action: other, focus: $0) }
             return try await verifyDone(step, refire: refire)
         }
     }
 
-    private func typeStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+    /// `moved` counts the times the target was found again because it changed before typing.
+    private func typeStep(_ step: Step, userDirected: Bool, explicitOnly: Bool, moved: Int = 0) async throws -> StepResult {
         let text = step.text ?? ""
         var into: CGPoint?
         var field: UIElement?
@@ -892,11 +921,19 @@ public actor Pilot {
         var owners: [String?] = []
         let pauseMark: Int
         var located: Located?
+        /// For typing at the focus: where the text was going to go when the step was decided.
+        var place: Focus?
         let app: AppInfo?
         if let target = step.target {
             switch try await locate(step, target: target, askDone: false, askRisk: false) {
             case .result(let result): return result
             case .found(let found):
+                // Typing clicks the target first to focus it: a control found there that isn't a field (a misgrounded
+                // Send or Delete) would be pressed, so it isn't clicked.
+                if let control = found.element, !Self.editableRoles.contains(control.role) {
+                    report(.type, observe: found.observeTime, reflex: found.reflexTime, ground: found.groundTime)
+                    return .replan("\(control.label ?? target) isn't a text field, so nothing was typed.")
+                }
                 located = found
                 into = found.point
                 field = found.element
@@ -912,15 +949,32 @@ public actor Pilot {
             pauseMark = checkMark
             app = await ports.accessibility.frontmostApp()
             field = await ports.accessibility.focusedElement()
+            place = Focus(element: field, window: await ports.accessibility.focusedWindowTitle())
             owners = [field?.ownerBundleID]
         }
         if field?.isSecure == true { throw SuperdiveError.refused("Superdive doesn't type into password fields.") }
-        // A typed newline sends in chat apps: risky unless the user dictated exactly this text.
+        // A typed newline sends in chat apps, as Return does (`mightSend`).
         // Any line break (\n, \r, \r\n, U+2028 …) becomes a Return press.
         let breaksLine = text.contains(where: \.isNewline)
-        let risky = step.risky || (breaksLine && !userDirected)
-        guard try await approve(step, risky: risky, app: app, owners: owners, explicitOnly: explicitOnly) else {
+        let sends = breaksLine ? await mightSend(userDirected: userDirected, app: app) : false
+        let risky = step.risky || sends
+        let asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
+        guard try await approve(asked, risky: risky, app: app, owners: owners, explicitOnly: explicitOnly) else {
             return .declined
+        }
+        // Waiting for the plan and the OK may take long. Another app in front, or the target's region changed since it
+        // was found, finds it again; typing at the focus re-plans when the app or the focus changed (`drifted`).
+        if let located {
+            let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
+                                                         since: located.observation.frame.sequence)
+            let appChanged = await frontmostChanged(from: app)
+            if regionChanged || appChanged {
+                report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
+                guard moved < settings.maxRetries else { return .replan("\(step.target ?? "The field") kept moving.") }
+                return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly, moved: moved + 1)
+            }
+        } else if let place, await drifted(from: app, focus: place) {
+            return .replan(Self.driftedReason, look: true)
         }
         do {
             try await fire(.type(text, into: into), pauseMark: pauseMark)
@@ -983,6 +1037,23 @@ public actor Pilot {
     private func owners(of located: Located) async -> [String?] {
         [located.owner, await ports.accessibility.windowOwner(at: located.point)]
     }
+
+    /// `step` as the Guard is asked about it: aimed at the control found, by its real label (the plan's words may name
+    /// another: "the Archive button" grounded on "Delete"), and at the app that owns it or the window it lands in when
+    /// that isn't `app`, the one in front (a status item's menu, another app's panel on top).
+    static func asFound(_ step: Step, label: String?, owners: [String?], app: AppInfo?) -> Step {
+        var found = step
+        if let label, !label.isEmpty { found.target = label }
+        if let other = owners.compactMap({ $0 }).first(where: { $0 != app?.bundleID }) {
+            found.target = "\(found.target ?? "") in \(other)"
+        }
+        return found
+    }
+
+    /// Roles a click focuses for typing: text fields and areas (web inputs and editable regions among them), combo and
+    /// search fields. A click on anything else may press it. (A password field is a field, refused as one.)
+    static let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXTokenField",
+                                             "AXSecureTextField"]
 
     private enum Locating {
         case found(Located)
@@ -1186,6 +1257,10 @@ public actor Pilot {
                     element = found.control
                     point = found.item.frame.center
                     byLabel = true
+                } else if LabelMatch.names(label: hitLabel, identifier: nil).allSatisfy(place.contradicts) {
+                    // "Save" under the box for "the Don't Save button": the opposite control never stands in. A status
+                    // item whose state says "not" goes by its name too ("Wi‑Fi, not connected" is "the Wi‑Fi icon").
+                    return .result(.replan("Found \(hitLabel), not \(target).", look: true))
                 }
             } else if !byLabel, menuBar, !ambiguous, let hit = element, hit.label?.isEmpty ?? true,
                       let found = await nearestByLabel(await labelled, box: boxRect, in: observation.frame, target: target),
@@ -1281,10 +1356,23 @@ public actor Pilot {
 
     // MARK: - VERIFY
 
+    /// A click that isn't risky, with a doneWhen and another method to go by: what a re-fire needs.
     private struct Refire: Sendable {
-        var step: Step
         var located: Located
-        var risky: Bool
+        /// The other method (`clickAction` with `preferPress`): an AXPress where the click was a click.
+        var action: Action
+        /// The focus right before the click.
+        var focus: Focus
+    }
+
+    /// Whether what a click was fired on still stands for its re-fire: the same app in front, the focus where it was
+    /// before the click, and the same control at the point. Anything else may be the click's doing, or the user's.
+    private func stands(_ refire: Refire) async -> Bool {
+        guard await !frontmostChanged(from: refire.located.observation.app),
+              await readFocus().isSamePlace(as: refire.focus),
+              let element = refire.located.element,
+              let hit = await ports.accessibility.actionableElement(at: refire.located.point) else { return false }
+        return hit.role == element.role && hit.label == element.label && hit.frame == element.frame
     }
 
     private func verifyDone(_ step: Step, refire: Refire?) async throws -> StepResult {
@@ -1321,16 +1409,14 @@ public actor Pilot {
             }
             guard now >= deadline else { continue }
             // One re-fire, only for clicks that visibly did nothing, using the other actuation method. Never after a pause
-            // since the target was found: the user may have changed the screen, so what was found no longer stands.
-            if let refire, !refired, !refire.risky,
-               [.click, .doubleClick, .rightClick].contains(step.kind),
-               refire.located.pauseMark == pauseCount,
-               !(await ports.eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)) {
+            // since the target was found, nor once the app, the focus or the control there changed (`stands`): the user
+            // may have changed the screen, so what was found no longer stands.
+            if let refire, !refired, refire.located.pauseMark == pauseCount,
+               !(await ports.eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)),
+               await stands(refire) {
                 refired = true
-                let action = Self.clickAction(step.kind, point: refire.located.point, element: refire.located.element,
-                                              preferPress: true)
                 do {
-                    try await fire(action, pauseMark: refire.located.pauseMark)
+                    try await fire(refire.action, pauseMark: refire.located.pauseMark)
                     report(Self.timingKind(step), act: lastActDuration)
                 } catch is Interrupted {
                     // Paused just before the re-fire: it doesn't happen.
@@ -1400,6 +1486,15 @@ public actor Pilot {
         return approved
     }
 
+    /// Whether Return, or a typed line break, may send something with `app` in front: always in a plan the Brain or the
+    /// Router made (a model's reading is never the user's say-so), and in a chat or mail app (`SendApps`, by its name or,
+    /// for one in a browser, the window's title) even for the user's own words: "press return" is no OK to send a message.
+    private func mightSend(userDirected: Bool, app: AppInfo?) async -> Bool {
+        guard userDirected else { return true }
+        if SendApps.matches(app?.name) { return true }
+        return SendApps.matches(await ports.accessibility.focusedWindowTitle())
+    }
+
     /// How the Guard asks: a sensitive step, or any risky step from the second plan on, needs an explicit OK.
     private func confirmMode(sensitive: Bool, explicitOnly: Bool) -> ConfirmMode {
         if explicitOnly || sensitive { return .explicit }
@@ -1446,17 +1541,18 @@ public actor Pilot {
         if pauseMark != pauseCount { throw Interrupted() }
         if let failure = feed?.failure { throw TurnDied(reason: failure) }
         let started = ContinuousClock.now
-        let previous = lastAction
-        lastAction = started
         do {
             try await ports.hands.perform(action)
         } catch is ActionHeld {
             // Nothing happened. What the step was decided on is stale, as after a pause: it looks again first.
-            lastAction = previous
             markStale()
             throw Interrupted()
         }
-        lastActDuration = started.duration(to: .now)
+        // The cutoff for looks is once the action's last input was posted, not when it began: a frame from the pointer's
+        // glide to the target shows the screen before the click.
+        let finished = ContinuousClock.now
+        lastAction = finished
+        lastActDuration = started.duration(to: finished)
         // The screen is the action's doing from here: what the Pilot knew of it goes until it is read again
         // (`settleAfterAction`, `judged`).
         inTheWay = nil
@@ -1530,6 +1626,19 @@ public actor Pilot {
             return pointer
         }
         return CGPoint(x: window.midX, y: window.midY)
+    }
+
+    /// The apps a scroll at `point` (nil: under the pointer) acts on, when known: the one whose window is on top there,
+    /// and for a scroll to the top or bottom, which presses Home/End (and maybe cmd+arrow), the one with the keyboard
+    /// focus.
+    private func scrollOwners(_ direction: ScrollDirection, at point: CGPoint?) async -> [String?] {
+        let accessibility = ports.accessibility
+        var owners: [String?] = []
+        var spot = point
+        if spot == nil { spot = await accessibility.pointerLocation() }
+        if let spot { owners.append(await accessibility.windowOwner(at: spot)) }
+        if direction == .top || direction == .bottom { owners.append(await accessibility.focusedElement()?.ownerBundleID) }
+        return owners
     }
 
     /// The pause mark of a look that begins now: the pause count, or for a look taken while paused the count before
@@ -1653,6 +1762,15 @@ public actor Pilot {
     }
 
     static let focusMovedReason = "The focus moved while you were in control."
+    /// Keys or typing at the focus found another app in front, or the focus moved, right before they went (`drifted`).
+    static let driftedReason = "The app in front or the focus changed before the step acted, so it didn't."
+
+    /// Whether keys, or typing at the focus, would go somewhere other than where the step was decided: another app is
+    /// in front than `app`, or the focus isn't where `focus` found it (`Focus.isSamePlace`).
+    private func drifted(from app: AppInfo?, focus: Focus) async -> Bool {
+        if await frontmostChanged(from: app) { return true }
+        return !(await readFocus()).isSamePlace(as: focus)
+    }
     /// A pause came before the Pilot read where its last action left the focus: it can't tell whether the user moved it.
     static let focusUnknownReason = "You took over before the last step's result was seen, so where keys go now is unknown."
 

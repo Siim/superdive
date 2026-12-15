@@ -105,7 +105,8 @@ public actor CodexAppServer {
     var openThreads: Int { threads.count }
 
     /// Starts the process and does the handshake unless it's already up. Concurrent callers share one start. A process
-    /// past its `lifetime` is replaced first when nothing uses it.
+    /// past its `lifetime` is replaced first when nothing uses it. A caller that is cancelled (Stop) stops waiting at
+    /// once with `CancellationError`; the start goes on, for the other callers and the next session.
     func ready() async throws {
         if launching == nil, let process, process.isRunning, threads.isEmpty, calls.isEmpty, let launchedAt,
            ContinuousClock.now - launchedAt >= lifetime {
@@ -114,7 +115,14 @@ public actor CodexAppServer {
         if launching == nil, process?.isRunning != true {
             launching = Task { try await self.launch() }
         }
-        if let launching { try await launching.value }
+        guard let launching else { return }
+        // A stream's iteration ends as soon as its task is cancelled; `launching.value` would wait out the handshake.
+        let (started, start) = AsyncThrowingStream.makeStream(of: Void.self)
+        Task {
+            do { try await launching.value; start.finish() } catch { start.finish(throwing: error) }
+        }
+        for try await _ in started {}
+        try Task.checkCancellation()
     }
 
     /// Ends the process, or the one still starting (it is ended as soon as it is up, and its `ready()` callers fail). Its
@@ -143,6 +151,12 @@ public actor CodexAppServer {
         guard generation == self.generation else { throw CodexRPCError.unavailable }
         guard let id = CodexProtocol.threadID(inThreadStart: result) else {
             throw CodexRPCError.response(code: 0, message: "Codex started a thread without an id.")
+        }
+        // Cancelled while Codex started it: only this thread goes, as `release` lets one go. The process stays for
+        // the other sessions on it.
+        if Task.isCancelled {
+            send("thread/unsubscribe", params: CodexProtocol.thread(id))
+            throw CancellationError()
         }
         let (events, sink) = AsyncStream.makeStream(of: CodexEvent.self)
         threads[id] = sink

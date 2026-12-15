@@ -153,6 +153,93 @@ import Testing
         #expect(rig.brain.requests.get().last?.replanReason?.contains("outcome unknown") == true)
     }
 
+    @Test func aClickIsReFiredOnlyByAnotherMethodOnTheAppFocusAndControlItWasFiredOn() async {
+        let step = Step(kind: .click, target: "the Next button", doneWhen: "page 2 is shown")
+        let frame = CGRect(x: 480, y: 480, width: 60, height: 40)
+        func run(_ step: Step, element: UIElement, after click: @escaping @Sendable (FakeAccessibility) -> Void = { _ in })
+            async -> PilotRig {
+            let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+                ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs, 0.1)
+            }, plans: [Plan(steps: [step])])
+            rig.ax.elements.set([element])
+            rig.hands.onPerform.set { [ax = rig.ax] _ in click(ax) }
+            _ = await rig.run("go to the next page of results, then stop")
+            #expect(rig.brain.requests.get().last?.replanReason?.contains("outcome unknown") == true)
+            return rig
+        }
+        let clicked = Action.click(at: CGPoint(x: 510, y: 500), button: .left, count: 1)
+
+        // No other method: a web control is clicked either way, a double-click is a double-click. Never a second one.
+        #expect(await run(step, element: button(1, "Next", frame, web: true)).hands.actions.get() == [clicked])
+        var double = step
+        double.kind = .doubleClick
+        #expect(await run(double, element: button(1, "Next", frame)).hands.actions.get()
+                == [.click(at: CGPoint(x: 510, y: 500), button: .left, count: 2)])
+
+        // Another app came to the front, the focus moved, or another control is there now: the click may have done that.
+        let other = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 7)
+        let field = UIElement(id: 5, role: "AXTextField", frame: CGRect(x: 100, y: 100, width: 200, height: 24))
+        let changes: [@Sendable (FakeAccessibility) -> Void] = [
+            { ax in ax.front.set(other) },
+            { ax in ax.focused.set(field) },
+            { ax in ax.elements.set([button(2, "Done", frame)]) },
+        ]
+        for change in changes {
+            let rig = await run(step, element: button(1, "Next", frame), after: change)
+            #expect(rig.hands.actions.get() == [clicked])
+        }
+    }
+
+    @Test func keysAndTypingGoOnlyWhereTheStepWasDecided() async {
+        // The wait for the whole plan and the OK can be long. Typing at the focus, after the focus moved, re-plans.
+        let message = UIElement(id: 1, role: "AXTextArea", label: "Message", frame: CGRect(x: 100, y: 800, width: 600, height: 40))
+        let search = UIElement(id: 2, role: "AXTextField", label: "Search", frame: CGRect(x: 100, y: 40, width: 300, height: 24))
+        let typing = PilotRig(plans: [Plan(steps: [Step(kind: .type, text: "on my way", risky: true)])])
+        typing.ax.focused.set(message)
+        typing.guardian.onConfirm.set { [focused = typing.ax.focused] _ in focused.set(search) }
+        _ = await typing.run("tell them I'm on my way")
+        #expect(typing.hands.actions.get().isEmpty)
+        #expect(typing.brain.requests.get().last?.replanReason == Pilot.driftedReason)
+
+        // Keys, after another app came to the front.
+        let keys = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+s", risky: true)])])
+        keys.guardian.onConfirm.set { [front = keys.ax.front] _ in
+            front.set(AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 7))
+        }
+        _ = await keys.run("save it over the old file")
+        #expect(keys.hands.actions.get().isEmpty)
+        #expect(keys.brain.requests.get().last?.replanReason == Pilot.driftedReason)
+
+        // Typing into a target whose region changed meanwhile finds it again, and asks again, before it types.
+        let targeted = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
+        }, plans: [Plan(steps: [Step(kind: .type, target: "the message field", text: "on my way", risky: true)])])
+        targeted.ax.elements.set([UIElement(id: 1, role: "AXTextField", label: "Message",
+                                            frame: CGRect(x: 400, y: 480, width: 200, height: 40))])
+        targeted.eyes.changedAnswers.set([true])
+        _ = await targeted.run("tell them I'm on my way")
+        #expect(targeted.guardian.steps.get().count == 2)
+        #expect(targeted.hands.actions.get() == [.type("on my way", into: CGPoint(x: 500, y: 500))])
+    }
+
+    @Test func looksAfterAnActionAreCutOffAtItsLastInputNotItsStart() async {
+        // The pointer glides to the target before the click: a frame from the glide shows the screen before the click.
+        // The check of its doneWhen only takes a frame from after the click.
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
+        }, plans: [Plan(steps: [Step(kind: .click, target: "the Next button", doneWhen: "page 2 is shown")])])
+        rig.ax.elements.set([button(1, "Next", CGRect(x: 480, y: 480, width: 60, height: 40))])
+        let clickedAt = Locked<ContinuousClock.Instant?>(nil)
+        rig.hands.onPerform.set { _ in
+            Thread.sleep(forTimeInterval: 0.03)  // the glide
+            clickedAt.set(.now)  // the click
+        }
+        #expect(await rig.run("go to the next page of results") == .done(nil))
+        let cutoff = rig.eyes.afters.get().last ?? nil
+        #expect(clickedAt.get() != nil && cutoff != nil)
+        if let clicked = clickedAt.get(), let cutoff { #expect(cutoff >= clicked) }
+    }
+
     @Test func typingIsNeverRepeated() async {
         let rig = PilotRig(plans: [Plan(steps: [Step(kind: .type, text: "hello")])])
         rig.ax.value.set("something else")
@@ -264,6 +351,90 @@ import Testing
         rig.ax.front.set(terminal)
         _ = await rig.run("click the new tab button")
         #expect(rig.guardian.modes.get() == [.explicit])
+    }
+
+    @Test(arguments: [("press return", "Messages", nil), ("press cmd+return", "Mail", nil),
+                      ("type: on my way\nsee you", "Messages", nil), ("press return", "Google Chrome", "general - Acme - Slack")]
+          as [(String, String, String?)])
+    func returnInAChatOrMailAppNeedsAnOKHoweverTheRequestWasRead(request: String, app: String, window: String?) async {
+        // The Grammar read the command, which is no OK to send: in a chat or mail app (by its name, or a browser
+        // window's title), Return or a typed line break asks first.
+        let rig = PilotRig()
+        let front = AppInfo(name: app, bundleID: "com.example.\(app.filter(\.isLetter))", pid: 9)
+        rig.eyes.app.set(front)
+        rig.ax.front.set(front)
+        rig.ax.windowTitle.set(window)
+        rig.guardian.answer.set(false)
+        let outcome = await rig.run(request)
+        #expect(outcome == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func onlyAReturnTheUserNamedOutsideChatAndMailGoesWithoutAnOK() async {
+        // Jev read "submit this with the enter key" as Return: its reading is not the user's say-so, wherever the
+        // Return goes (here a form in an app no list names).
+        let reflexes = ScriptedReflexes()
+        reflexes.routeResult.set(Route(intent: .pressKeys, probability: 0.97, confidence: 0.9, keys: "return",
+                                       keysProbability: 0.95, single: 0.9))
+        let routed = PilotRig(reflexes: reflexes)
+        routed.guardian.answer.set(false)
+        #expect(await routed.run("submit this with the enter key") == .stopped("Stopped. Nothing sent."))
+        #expect(routed.guardian.modes.get() == [.explicit])
+        #expect(routed.hands.actions.get().isEmpty)
+
+        // The user's own "press return" in a chat or mail app the list names by another word.
+        for (request, app, window) in [("press return", "Messenger", nil), ("press return", "WeChat", nil),
+                                       ("press cmd+return", "Thunderbird", nil),
+                                       ("press return", "Google Chrome", "Messaging | LinkedIn")] as [(String, String, String?)] {
+            let rig = PilotRig()
+            let front = AppInfo(name: app, bundleID: "com.example.\(app.filter(\.isLetter))", pid: 9)
+            rig.eyes.app.set(front)
+            rig.ax.front.set(front)
+            rig.ax.windowTitle.set(window)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run(request) == .stopped("Stopped. Nothing sent."), "\(app)")
+            #expect(rig.hands.actions.get().isEmpty, "\(app)")
+        }
+    }
+
+    @Test func scrollsGoThroughTheGuardWhenRiskyOrInASensitiveApp() async {
+        let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5)
+        func rig(front: AppInfo = testApp, plans: [Plan] = [], visible: Double = 0.9) -> PilotRig {
+            let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+                ask.target != nil ? .found(obs, x: 0.5, y: 0.5, visible: visible) : .done(obs)
+            }, plans: plans)
+            rig.eyes.app.set(front)
+            rig.ax.front.set(front)
+            rig.guardian.answer.set(false)
+            return rig
+        }
+
+        // A scroll step in a sensitive app.
+        let sensitive = rig(front: terminal)
+        #expect(await sensitive.run("scroll down") == .stopped("Stopped. Nothing sent."))
+        #expect(sensitive.guardian.modes.get() == [.explicit])
+        #expect(sensitive.hands.actions.get().isEmpty)
+
+        // A scroll step the plan marks risky.
+        let risky = rig(plans: [Plan(steps: [Step(kind: .scroll, direction: .down, risky: true)])])
+        #expect(await risky.run("scroll the feed so the post gets marked as read") == .stopped("Stopped. Nothing sent."))
+        #expect(risky.guardian.modes.get() == [.explicit])
+        #expect(risky.hands.actions.get().isEmpty)
+
+        // To the top presses Home (maybe cmd+up) where the keyboard focus is: here a sensitive app's field.
+        let keys = rig()
+        keys.ax.focused.set(UIElement(id: 0, role: "AXTextField", frame: CGRect(x: 400, y: 300, width: 200, height: 24),
+                                      ownerBundleID: "com.1password.1password"))
+        #expect(await keys.run("scroll to the top") == .stopped("Stopped. Nothing sent."))
+        #expect(keys.guardian.modes.get() == [.explicit])
+        #expect(keys.hands.actions.get().isEmpty)
+
+        // The scroll that looks for a missing target, in a sensitive app.
+        let recovery = rig(front: terminal, visible: 0.1)
+        #expect(await recovery.run("click the Missing button") == .stopped("Stopped. Nothing sent."))
+        #expect(recovery.guardian.steps.get() == [Step(kind: .scroll, direction: .down)])
+        #expect(recovery.hands.actions.get().isEmpty)
     }
 
     @Test func passwordFieldsAreRefused() async {

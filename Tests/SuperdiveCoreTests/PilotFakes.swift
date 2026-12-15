@@ -26,9 +26,12 @@ final class FakeEyes: Eyes, @unchecked Sendable {
 
     /// While set, every look throws it, as capture that isn't running does.
     let failure = Locked<SuperdiveError?>(nil)
+    /// The cutoff (`after`) of every look, in order.
+    let afters = Locked<[ContinuousClock.Instant?]>([])
 
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
         if let failure = failure.get() { throw failure }
+        afters.mutate { $0.append(after) }
         observeCount.mutate { $0 += 1 }
         let next = sequence.mutate { value -> UInt64 in value += 1; return value }
         details.mutate { $0[next] = detail }

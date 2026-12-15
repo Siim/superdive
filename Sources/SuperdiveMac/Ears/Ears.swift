@@ -73,6 +73,8 @@ public actor Ears: Overhearing {
         var tasks: [Task<Void, Never>]
         /// Words heard since the last commit.
         var pendingSpeech = false
+        /// Audio sent since the last commit, which Scribe may not have shown as words yet.
+        var sentSinceCommit = false
         var stopping = false
         var flushWaiter: CheckedContinuation<Void, Never>?
     }
@@ -114,6 +116,7 @@ public actor Ears: Overhearing {
         let sender = Task {
             for await chunk in capture.chunks {
                 await session.send(pcm: chunk)
+                if self.listening?.id == id { self.listening?.sentSinceCommit = true }
             }
         }
         let meter = Task { [levelSink] in
@@ -160,18 +163,25 @@ public actor Ears: Overhearing {
     public var hasPendingSpeech: Bool { listening?.pendingSpeech ?? false }
 
     private func stopListening(id: Int, flush: Bool) async {
-        guard var current = listening, current.id == id, !current.stopping else { return }
+        guard var current = listening, current.id == id else { return }
+        guard !current.stopping else {
+            // A stop that drops the last words (Stop, or a `listen` replacing this session) doesn't wait for them: the
+            // session goes now, so the stop already under way never waits on state a newer session has replaced.
+            if !flush { teardownListening(id: id) }
+            return
+        }
         current.stopping = true
         listening = current
         listenGeneration += 1
 
         await microphone.stop()
         await current.sender.value // every buffered chunk is sent
-        if flush, listening?.pendingSpeech == true {
+        // Audio sent since the last commit is committed too: a short command may not have shown a partial yet.
+        if flush, awaitsText(id) {
             await current.session.commit()
         }
         // The commit may already be answered; otherwise wait for it, at most `flushTimeout`.
-        if flush, listening?.pendingSpeech == true {
+        if flush, awaitsText(id) {
             await withCheckedContinuation { continuation in
                 listening?.flushWaiter = continuation
                 Task { [flushTimeout] in
@@ -184,6 +194,12 @@ public actor Ears: Overhearing {
         teardownListening(id: id)
     }
 
+    /// Session `id` is still current and has words or audio no commit has answered yet.
+    private func awaitsText(_ id: Int) -> Bool {
+        guard let listening, listening.id == id else { return false }
+        return listening.pendingSpeech || listening.sentSinceCommit
+    }
+
     private func heard(_ event: TranscriptEvent, id: Int) {
         guard listening?.id == id else { return }
         switch event {
@@ -191,6 +207,7 @@ public actor Ears: Overhearing {
             listening?.pendingSpeech = !text.trimmingCharacters(in: .whitespaces).isEmpty
         case .committed:
             listening?.pendingSpeech = false
+            listening?.sentSinceCommit = false
         default:
             break
         }

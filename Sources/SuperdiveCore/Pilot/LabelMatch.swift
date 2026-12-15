@@ -130,12 +130,20 @@ public struct LabelMatch: Sendable, Equatable {
         return false
     }
 
+    /// Whether `label` names the opposite control: it shares a word naming the target but disagrees on "not"
+    /// (`Grounding.negated`): "Save" for "the Don't Save button". A label naming something else ("Do Not Disturb", the
+    /// Focus extra's state, for "the Focus icon") doesn't contradict it.
+    public func contradicts(_ label: String?) -> Bool {
+        let words = Self.keys(label ?? "")
+        return Grounding.negated(words) != Grounding.negated(keys) && !content.isDisjoint(with: words)
+    }
+
     /// How well an element with this label (and AX identifier) fits the target: 0 when it doesn't, otherwise in
-    /// 0.5…1, where 1 is a label naming exactly the target's content words.
+    /// 0.5…1, where 1 is a label naming exactly the target's content words. A name that contradicts it never fits.
     public func score(label: String?, identifier: String? = nil) -> Double {
         let whole = label?.trimmingCharacters(in: .whitespacesAndNewlines)
         var best = 0.0
-        for name in Self.names(label: label, identifier: identifier) {
+        for name in Self.names(label: label, identifier: identifier) where !contradicts(name) {
             let nameKeys = Set(Self.keys(name))
             guard !nameKeys.isEmpty else { continue }
             guard nameKeys.isSubset(of: keys) || Grounding.label(name, fits: target) else { continue }

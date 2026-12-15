@@ -88,18 +88,12 @@ final class AppModel {
         if let request = options.run { session.submit(request) }
     }
 
-    /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes. The live transcript shows as its
-    /// length.
+    /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes (`EventTrace.sensors`).
     private func startTrace() {
         let session = session, hud = hud
         var last = ""
         observeChanges {
-            let line = "hud \(hud.phase)" + (hud.phase == .paused ? " (\(session.notice ?? "You're in control."))" : "")
-                + " | request \(session.request.map { "\"\($0)\"" } ?? "-")"
-                + " | screen \(session.screenObserved ? "observed" : "off")"
-                + " | mic \(session.micLive ? "live" : "off")"
-                + " | computer audio \(session.computerAudioOn ? "on" : "off")"
-                + " | transcript \(session.partialTranscript.count) characters"
+            let line = EventTrace.sensors(hud: hud, session: session)
             guard line != last else { return }
             last = line
             EventTrace.write(line)

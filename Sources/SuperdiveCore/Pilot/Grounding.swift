@@ -62,8 +62,9 @@ public enum Grounding {
     }
 
     /// Among the candidates that fit `target` best, the one nearest Jev's box whose centre is within the `agrees`
-    /// slack around it. A partial fit never stands in for a better one, wherever that is: "Send" is never "the Don't
-    /// Send button", so with "Don't Send" outside the slack there is no pick. Fits within `labelMargin` of the best
+    /// slack around it. A partial fit never stands in for a better one, wherever that is: with "Export All" outside the
+    /// slack, "Export" isn't "the Export All button". A label that contradicts the description ("Send" for "the Don't
+    /// Send button", `LabelMatch.contradicts`) never fits. Fits within `labelMargin` of the best
     /// count as equal ("Wi‑Fi" and "Wi‑Fi, connected"). The slack's floor is 2.5 % of the display instead of 1.5 %: a
     /// menu-bar item is about 22 pt, less than the one or two 0.01 steps a box for it lands off on a wide display.
     /// Menu titles and status items count only for a box in the menu bar: one just below it (a toolbar, an open
@@ -79,7 +80,7 @@ public enum Grounding {
         let reachable = candidates.filter {
             inBar || !isMenuBarItem($0, display: display) || (match.mentionsMenuBar && fit($0, match) >= fullFit - tolerance)
         }
-        let scored = reachable.map { (element: $0, fit: fit($0, match)) }
+        let scored = reachable.map { (element: $0, fit: fit($0, match)) }.filter { $0.fit > 0 }
         guard let best = scored.map(\.fit).max() else { return nil }
         let slack = slack(around: box, display: display, floor: 0.025)
         let area = box.insetBy(dx: -slack, dy: -slack)
@@ -148,10 +149,10 @@ public enum Grounding {
     static let tolerance = 1e-9
 
     /// How well a control found by label fits. One whose label alone doesn't fit was matched by something not shown
-    /// here (its identifier), so it counts as a full fit.
+    /// here (its identifier), so it counts as a full fit, unless its label contradicts the description (0).
     static func fit(_ element: UIElement, _ match: LabelMatch) -> Double {
         let score = match.score(label: element.label)
-        return score > 0 ? score : 1
+        return score > 0 || match.contradicts(element.label) ? score : 1
     }
 
     /// Words for where a rect sits on the display, so lookalike controls can be told apart in text.
@@ -194,11 +195,19 @@ public enum Grounding {
         return cut.map { String(target[..<$0]) } ?? target
     }
 
-    /// Whether every word of an element's label appears in the head of the target description.
+    /// Whether every word of an element's label appears in the head of the target description, and the two agree on
+    /// "not" (`negated`): "Send" is never "the Don't Send button".
     public static func label(_ label: String?, fits target: String) -> Bool {
         let labelWords = words(label ?? "")
         guard !labelWords.isEmpty else { return false }
-        return Set(labelWords).isSubset(of: Set(words(head(of: target))))
+        let targetWords = words(head(of: target))
+        return Set(labelWords).isSubset(of: Set(targetWords)) && negated(labelWords) == negated(targetWords)
+    }
+
+    /// Whether words say "not": "Don't Save" ("don", "t"), "Not Now", "Never". A label and a description that differ in
+    /// it name opposite controls.
+    static func negated(_ words: some Sequence<String>) -> Bool {
+        words.contains { ["not", "never", "dont", "t"].contains($0) }
     }
 
     /// Points to hit-test inside a box when its centre lands between controls.
@@ -237,5 +246,19 @@ public enum RiskWords {
         let tokens = label.components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
         let joined = tokens.joined(separator: " ")
         return words.contains { word in word.contains(" ") ? joined.contains(word) : tokens.contains(word) }
+    }
+}
+
+/// Chat and mail apps, where Return (or a typed line break) sends. Matched within an app's name, or a window's title for
+/// one in a browser ("general - Acme - Slack", "Inbox - Gmail", "Messaging | LinkedIn"). "chat" covers WeChat, Google
+/// Chat and the like.
+public enum SendApps {
+    public static let messaging = ["messages", "messenger", "messaging", "chat", "slack", "whatsapp", "telegram", "discord",
+                                   "signal", "teams"]
+    public static let mail = ["mail", "outlook", "spark", "mimestream", "superhuman", "gmail", "thunderbird"]
+
+    public static func matches(_ name: String?) -> Bool {
+        guard let name = name?.lowercased(), !name.isEmpty else { return false }
+        return (messaging + mail).contains(where: name.contains)
     }
 }

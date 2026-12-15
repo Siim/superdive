@@ -342,6 +342,105 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(rig.hands.actions.get() == [clicked(510, 500)])
     }
 
+    @Test func anOKForOneControlNeverCoversAnotherFoundOnARelocate() async {
+        // The user explicitly OK'd Delete. Before the click the region changed, and the re-locate found another control
+        // in that spot: the OK was for Delete, so the Guard is asked again, and its No clicks nothing.
+        func relocated(onto label: String, reflexes: ScriptedReflexes) async -> PilotRig {
+            let rig = PilotRig(reflexes: reflexes)
+            let frame = CGRect(x: 470, y: 480, width: 80, height: 40)
+            rig.ax.elements.set([button(1, "Delete", frame)])
+            rig.eyes.changedAnswers.set([true])
+            let ax = rig.ax, guardian = rig.guardian, asked = Locked(0)
+            rig.guardian.onConfirm.set { _ in
+                if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                    ax.elements.set([button(2, label, frame)])
+                } else {
+                    guardian.answer.set(false)
+                }
+            }
+            #expect(await rig.run("click the Delete button") == .stopped("Stopped. Nothing sent."))
+            return rig
+        }
+
+        // Delete All: risky by its label.
+        let labelled = await relocated(onto: "Delete All", reflexes: centredReflexes())
+        #expect(labelled.guardian.modes.get() == [.explicit, .explicit])
+        #expect(labelled.hands.actions.get().isEmpty)
+
+        // Archive, which only Jev sees as risky here: risk is judged again on the look that found it.
+        let judged = await relocated(onto: "Archive", reflexes: ScriptedReflexes { ask, obs, _ in
+            ask.target != nil ? .found(obs, x: 0.5, y: 0.5, risk: ask.risk == nil ? nil : 0.9) : .done(obs)
+        })
+        #expect(judged.guardian.modes.get() == [.explicit, .explicit])
+        #expect(judged.hands.actions.get().isEmpty)
+    }
+
+    @Test func anOKCoversTheControlWhereItWasAndTheConversationItWasIn() async {
+        // The user OK'd a control in Anna's conversation. During the ask the region changed, and the re-locate found a
+        // control of the same name: another row's Delete, or Send once the window moved to Bob's conversation. The OK
+        // was for neither, so the Guard is asked again, and its No clicks nothing.
+        func relocated(_ label: String, toRow y: Double, window: String) async -> PilotRig {
+            let row = Locked(0.5)
+            let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+                ask.target != nil ? .found(obs, x: 0.5, y: row.get()) : .done(obs)
+            })
+            rig.ax.elements.set([button(1, label, CGRect(x: 470, y: 480, width: 80, height: 40)),
+                                 button(2, label, CGRect(x: 470, y: 280, width: 80, height: 40))])
+            rig.ax.windowTitle.set("Anna Kask")
+            rig.eyes.changedAnswers.set([true])
+            let ax = rig.ax, guardian = rig.guardian, asked = Locked(0)
+            rig.guardian.onConfirm.set { _ in
+                if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                    row.set(y)
+                    ax.windowTitle.set(window)
+                } else {
+                    guardian.answer.set(false)
+                }
+            }
+            #expect(await rig.run("click the \(label) button") == .stopped("Stopped. Nothing sent."))
+            return rig
+        }
+
+        let otherRow = await relocated("Delete", toRow: 0.3, window: "Anna Kask")
+        #expect(otherRow.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherRow.hands.actions.get().isEmpty)
+
+        let otherConversation = await relocated("Send", toRow: 0.5, window: "Bob Tamm")
+        #expect(otherConversation.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherConversation.hands.actions.get().isEmpty)
+    }
+
+    @Test func theGuardIsAskedAboutTheControlFoundNotThePlansWords() async {
+        // The plan says Archive; the control under the box is Delete Forever. The card names that control.
+        let misgrounded = PilotRig(reflexes: centredReflexes())
+        misgrounded.ax.elements.set([button(1, "Delete Forever", CGRect(x: 470, y: 480, width: 80, height: 40))])
+        misgrounded.guardian.answer.set(false)
+        _ = await misgrounded.run("click the Archive button")
+        #expect(misgrounded.guardian.steps.get().map(\.target) == ["Delete Forever"])
+        #expect(misgrounded.hands.actions.get().isEmpty)
+
+        // A control another app owns, Safari in front: the card names that app too.
+        let owned = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        owned.ax.elements.set([UIElement(id: 1, role: "AXMenuItem", label: "Show Vault",
+                                         frame: CGRect(x: 470, y: 480, width: 80, height: 40), actions: ["AXPress"],
+                                         ownerBundleID: Self.onePassword)])
+        owned.guardian.answer.set(false)
+        _ = await owned.run("click the Show Vault menu item")
+        #expect(owned.guardian.steps.get().map(\.target) == ["Show Vault in \(Self.onePassword)"])
+    }
+
+    @Test func typingNeverClicksAControlThatIsNotAField() async {
+        // Typing clicks its target to focus it. Under the box for "the message field" is the Send button: it isn't
+        // clicked (nor typed at), and the step re-plans.
+        let rig = PilotRig(reflexes: centredReflexes(),
+                           plans: [Plan(steps: [Step(kind: .type, target: "the message field", text: "on my way")])])
+        rig.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40))])
+        _ = await rig.run("tell Anna I'm on my way")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.brain.requests.get().count == 2)
+        #expect(rig.brain.requests.get().last?.replanReason == "Send isn't a text field, so nothing was typed.")
+    }
+
     @Test func aWindowControlNamedAfterTheMenuBarStillScrolls() async {
         // "Show Menu Bar" is a checkbox in a settings window, not something in the menu bar: no label lookup, and a
         // missing one is still scrolled for twice before the re-plan, like any window control.
@@ -1076,6 +1175,64 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(far.hands.actions.get() == [clicked(500, 500)])
     }
 
+    @Test func aLabelSayingTheOppositeNeverStandsIn() async {
+        // "Save" names a word of "the Don't Save button", but it is the other button.
+        #expect(!Grounding.label("Save", fits: "the Don't Save button"))
+        #expect(Grounding.label("Don't Save", fits: "the Don't Save button"))
+        #expect(LabelMatch("the Don't Send button").score(label: "Send") == 0)
+        #expect(LabelMatch("the Not Now button").score(label: "Now") == 0)
+
+        // Jev's box is on Save: its sibling Don't Save is clicked.
+        let save = button(1, "Save", CGRect(x: 470, y: 480, width: 60, height: 40))
+        let sibling = PilotRig(reflexes: centredReflexes())
+        sibling.ax.elements.set([save, button(2, "Don't Save", CGRect(x: 380, y: 480, width: 80, height: 40))])
+        _ = await sibling.run("click the Don't Save button")
+        #expect(sibling.hands.actions.get() == [clicked(420, 500)])
+
+        // Nothing under the box, and the lookup by label has only Send: it isn't taken, the box stands.
+        let lookup = PilotRig(reflexes: centredReflexes())
+        lookup.ax.find([button(2, "Send", CGRect(x: 511, y: 480, width: 48, height: 40))])
+        _ = await lookup.run("click the Don't Send button")
+        #expect(lookup.hands.actions.get() == [clicked(500, 500)])
+
+        // Save under the box and no Don't Save on screen: nothing is clicked, the step re-plans.
+        let alone = PilotRig(reflexes: centredReflexes(),
+                             plans: [Plan(steps: [Step(kind: .click, target: "the Don't Save button")])])
+        alone.ax.elements.set([save])
+        _ = await alone.run("close it without saving")
+        #expect(alone.hands.actions.get().isEmpty)
+        #expect(alone.brain.requests.get().last?.replanReason == "Found Save, not the Don't Save button.")
+    }
+
+    @Test func aControlWhoseStateSaysNotIsStillTheOneMeant() async {
+        func boxed(on item: UIElement) -> PilotRig {
+            let (x, y) = (Double(item.frame.midX) / 1000, Double(item.frame.midY) / 1000)
+            let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+                ask.target != nil ? .found(obs, x: x, y: y, size: 0.022) : .done(obs)
+            })
+            rig.ax.find([item])
+            return rig
+        }
+        // Under the box: a status item named before its comma, and a window control likewise.
+        let wifi = UIElement(id: 1, role: "AXMenuBarItem", label: "Wi\u{2011}Fi, not connected",
+                             frame: CGRect(x: 885, y: 5, width: 22, height: 22), actions: ["AXPress"],
+                             ownerBundleID: "com.apple.controlcenter")
+        let battery = button(2, "Battery, 80 percent, not charging", CGRect(x: 470, y: 480, width: 80, height: 40))
+        // The Focus extra, which the lookup finds by its identifier: its label says Focus's state.
+        let focus = menuItem(3, "Do Not Disturb", x: 840, owner: "com.apple.controlcenter")
+        for (target, item) in [("the Wi-Fi icon in the menu bar", wifi), ("the battery button", battery),
+                               ("the Focus icon in the menu bar", focus)] {
+            let rig = boxed(on: item)
+            #expect(await rig.run("click \(target)") == .done(nil), "\(target)")
+            #expect(rig.hands.actions.get() == [clicked(item.frame.midX, item.frame.midY)], "\(target)")
+        }
+        // The Focus extra with no usable box: chosen by label, as the lookup found it.
+        let unboxed = PilotRig(reflexes: unsureReflexes())
+        unboxed.ax.find([focus])
+        #expect(await unboxed.run("click the Focus icon in the menu bar") == .done(nil))
+        #expect(unboxed.hands.actions.get() == [clicked(852, 12)])
+    }
+
     @Test func aTargetJevCannotSeeOutsideTheMenuBarIsNotLookedUp() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
                            plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
@@ -1150,7 +1307,8 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         distant.frame.origin.x = 100
         #expect(Grounding.nearest([send, dontSend], to: box, frame: frame, target: target) == dontSend)
         #expect(Grounding.nearest([send, distant], to: box, frame: frame, target: target) == nil)
-        #expect(Grounding.nearest([send], to: box, frame: frame, target: target) == send)
+        // Alone, "Send" still isn't "the Don't Send button": it says the opposite.
+        #expect(Grounding.nearest([send], to: box, frame: frame, target: target) == nil)
         // Near-equal fits: the nearer wins.
         let wifi = UIElement(id: 3, role: "AXButton", label: "Wi-Fi", frame: CGRect(x: 420, y: 480, width: 24, height: 24))
         let connected = UIElement(id: 4, role: "AXButton", label: "Wi-Fi, connected",

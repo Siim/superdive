@@ -95,6 +95,17 @@ public struct Step: Codable, Sendable, Equatable {
         case .say: text ?? ""
         }
     }
+
+    /// `summary` for traces and logs: the text a typing step types shows as its length only (`redacted`).
+    public var redactedSummary: String {
+        guard kind == .type else { return summary }
+        var redacted = self
+        redacted.text = Self.redacted(text ?? "")
+        return redacted.summary
+    }
+
+    /// Text to type (or a request or correction, which may hold some) as traces and logs show it: its length only.
+    public static func redacted(_ text: String) -> String { "<\(text.count) characters>" }
 }
 
 public struct Plan: Codable, Sendable, Equatable {

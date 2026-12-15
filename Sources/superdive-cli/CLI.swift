@@ -173,13 +173,22 @@ actor TerminalLines {
         thread.start()
     }
 
+    /// The next line, or "" once stdin ends or the caller is cancelled (Ctrl-C or Esc×2 stopping the task).
     func next() async -> String {
         if closed { return "" }
-        return await withCheckedContinuation { pending = $0 }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { pending = $0 }
+        } onCancel: {
+            Task { await self.endPending() }
+        }
     }
 
     private func close() {
         closed = true
+        endPending()
+    }
+
+    private func endPending() {
         pending?.resume(returning: "")
         pending = nil
     }
@@ -194,7 +203,8 @@ actor TerminalLines {
     }
 }
 
-/// Asks y/N in the terminal. Takeover is disarmed while the user answers, since answering means typing.
+/// Asks y/N in the terminal. While the user answers, which means typing, takeover is passive: only Esc×2 counts, and it
+/// still stops the task. A task stopped meanwhile (Esc×2, Ctrl-C) ends the question, declined.
 final class TerminalGuard: ActionGuard, @unchecked Sendable {
     let lines: TerminalLines
     let monitor: TakeoverMonitor
@@ -205,9 +215,8 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
     }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
-        let armed = monitor.isArmed
-        if armed { monitor.stop() }
-        defer { if armed { try? monitor.start() } }
+        monitor.passive = true
+        defer { monitor.passive = false }
         switch mode {
         case .explicit:
             print("\n  ⚠︎ Needs you: \(step.summary)\n    Allow? [y/N] ", terminator: "")
@@ -216,6 +225,7 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         }
         fflush(stdout)
         let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
+        if Task.isCancelled { return false }
         if case .countdown = mode { return answer != "n" && answer != "no" }
         return answer == "y" || answer == "yes"
     }
@@ -287,8 +297,8 @@ enum EventText {
         switch event {
         case .state(let state): return state == .paused ? "paused: you're in control. Press Enter to resume, Esc×2 or Ctrl-C to stop" : "· \(state.rawValue)"
         case .route(let route): return "route \(route.intent.rawValue) p=\(f(route.probability, 2))\(route.app.map { " app=\($0)" } ?? "")"
-        case .plan(let plan): return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.summary)" }.joined(separator: "  ")
-        case .step(let index, let step): return "step \(index + 1): \(step.summary)"
+        case .plan(let plan): return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary)" }.joined(separator: "  ")
+        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary)"
         case .stepFinished(let index): return "  ✓ step \(index + 1)"
         case .target(let rect, let label): return "  target \(label ?? "") \(describe(rect))"
         case .annotation(let rect, let label): return "  ◎ \(label) \(describe(rect))"

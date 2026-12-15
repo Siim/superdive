@@ -58,6 +58,23 @@ import Testing
         #expect(rig.guardian.steps.get().map(\.target) == ["the Discard button"])
     }
 
+    @Test func everyStepThatActedCountsAndTheBudgetHoldsBeforeARetry() async {
+        // The branch's click used the one step allowed: the blocked step isn't retried past the budget.
+        let (branched, _) = dialogRig(branch: Step(kind: .click, target: "the Don't Save button"), conditionHolds: true) {
+            $0.maxSteps = 1
+        }
+        #expect(await branched.run("export this document and then close it") == .failed("Stopped after 1 steps."))
+        #expect(branched.hands.actions.get() == [.click(at: CGPoint(x: 600, y: 600), button: .left, count: 1)])
+
+        // A key pressed whose result the screen never showed still acted: it counts, so the re-plan's step doesn't run.
+        let unknown = PilotRig(plans: [
+            Plan(steps: [Step(kind: .key, keys: "cmd+s", doneWhen: "the document is saved")]),
+            Plan(steps: [Step(kind: .key, keys: "cmd+s")]),
+        ]) { $0.maxSteps = 1 }
+        #expect(await unknown.run("save this document") == .failed("Stopped after 1 steps."))
+        #expect(unknown.hands.actions.get() == [.keys(KeyChord(parsing: "cmd+s")!)])
+    }
+
     @Test func aTargetBelowTheFoldIsFoundAfterScrolling() async {
         let scrolled = Locked(0)
         let footerRig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in

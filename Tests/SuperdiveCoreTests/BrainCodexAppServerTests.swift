@@ -1381,6 +1381,40 @@ import Testing
         for session in sessions { await session.close() }
     }
 
+    /// Stop during a cold start ends the open at once instead of waiting out the handshake, and the start goes on for
+    /// the next session. A thread Codex starts after the Stop is let go by itself, and the shared process stays up.
+    @Test func aCancelledOpenEndsAtOnceAndOnlyItsLateThreadGoes() async throws {
+        let cold = CodexServerProcess(gating: "initialize") // the handshake hangs until the gate opens
+        let coldServer = CodexAppServer(executable: Self.codex, runner: CodexServerRunner(cold))
+        let opening = Task { try await Self.session(on: coldServer) }
+        #expect(await brainEventually { cold.isGated })
+        opening.cancel()
+        let ended = Mutex(false)
+        Task { _ = await opening.result; ended.withLock { $0 = true } }
+        try #require(await brainEventually { ended.withLock { $0 } }, "the open waited for the handshake")
+        await #expect(throws: CancellationError.self) { try await opening.value }
+        cold.openGate()
+        let next = try await Self.session(on: coldServer)
+        #expect(cold.methods.filter { $0 == "initialize" }.count == 1, "the same start served the next session")
+        #expect(!cold.terminated)
+        await next.close()
+
+        let process = CodexServerProcess(gating: "thread/start")
+        let server = CodexAppServer(executable: Self.codex, runner: CodexServerRunner(process))
+        let late = Task { try await Self.session(on: server) }
+        #expect(await brainEventually { process.isGated }) // its thread/start is on its way
+        let kept = Task { try await Self.session(on: server) }
+        late.cancel()
+        process.openGate()
+        await #expect(throws: CancellationError.self) { try await late.value }
+        let session = try await kept.value
+        #expect(await brainEventually { process.params("thread/unsubscribe").map { $0["threadId"] as? String } == ["thread-1"] })
+        #expect(!process.terminated)
+        #expect(await session.isOpen)
+        #expect(await server.openThreads == 1)
+        await session.close()
+    }
+
     /// A CLI that moved (or was reinstalled elsewhere) is looked for again after a start finds it gone.
     @Test func aCLIThatMovedIsFoundAgain() async throws {
         let first = brainTempDirectory(), second = brainTempDirectory(), home = brainTempDirectory()
