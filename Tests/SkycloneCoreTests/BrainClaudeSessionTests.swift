@@ -21,6 +21,12 @@ import Testing
         return (try await brain.openSession(), runner)
     }
 
+    /// A session on `process` whose interrupted turns' results have their own deadline.
+    static func session(_ process: SessionProcess, timeout: Duration, interruptTimeout: Duration) throws -> ClaudeSession {
+        ClaudeSession(process: process, workspace: try HarnessWorkspace.make(), model: "claude-sonnet-5-5", effort: "low",
+                      usedWarmSpare: false, timeout: timeout, interruptTimeout: interruptTimeout, maxSteps: PlanSchema.maxSteps)
+    }
+
     static let calculatorLines = [
         #"{"kind":"open_app","app":"Calculator","doneWhen":"a Calculator window is in front"}"#,
         #"{"kind":"type","text":"12*7="}"#,
@@ -117,7 +123,7 @@ import Testing
         #expect(events == [.step(Step(kind: .key, keys: "escape")), .end(reply: nil, more: true)])
 
         #expect(runner.starts == 1) // one process for both turns
-        #expect(process.writes.count == 2)
+        #expect(process.messages.count == 2)
         #expect(!process.stdinClosed)
         let one = try #require(process.prompt(0))
         #expect(one.hasPrefix("Task: open Calculator and compute 12 times 7"))
@@ -167,10 +173,12 @@ import Testing
         let (session, _) = try await Self.session(process)
         let a = session.turn(BrainRequest(task: "first"))
         let b = session.turn(BrainRequest(task: "first", replanReason: "second"))
-        #expect(await brainEventually { process.writes.count == 2 })
+        #expect(await brainEventually { process.messages.count == 2 })
+        // A is interrupted before B's message goes out.
+        #expect(process.kinds == ["user", "interrupt", "user"])
         #expect(process.prompt(0)?.hasPrefix("Task: first") == true)
         #expect(process.prompt(1)?.hasPrefix("Re-plan reason: second") == true)
-        // Claude answers in order: A's answer is absorbed, B's reaches B.
+        // Claude answers in order: A's answer (the interrupt came too late to stop it) is absorbed, B's reaches B.
         process.emit(ClaudeStream.turn([#"{"kind":"key","keys":"a"}"# + "\n", #"{"end":true,"more":false}"#]))
         process.emit(ClaudeStream.turn([#"{"kind":"key","keys":"b"}"# + "\n", #"{"end":true,"more":false}"#]))
         #expect(await brainCollect(a).error is CancellationError)
@@ -196,10 +204,12 @@ import Testing
             for try await event in session.turn(BrainRequest(task: "x", replanReason: round == 0 ? nil : "again")) {
                 if case .end = event { break }
             }
-            try await Task.sleep(for: .milliseconds(20))
+            #expect(await brainEventually { await session.unansweredTurns == 0 })
             #expect(await session.isOpen)
             #expect(!process.terminated)
         }
+        // A turn that answered isn't interrupted, however soon its consumer stops.
+        #expect(process.kinds == ["user", "user"])
         await session.close()
     }
 
@@ -375,20 +385,258 @@ import Testing
         #expect(await brainCollect(session.turn(BrainRequest(task: "y"))).error is CancellationError)
     }
 
-    @Test func cancellingTheConsumerClosesTheSession() async throws {
-        let process = SessionProcess(turns: [ClaudeStream.preamble + [ClaudeStream.delta(Self.calculatorLines[0] + "\n")]])
-        let (session, _) = try await Self.session(process)
-        let stream = session.turn(BrainRequest(task: "x"))
-        let consumer = Task {
-            var count = 0
-            for try await _ in stream { count += 1 }
-            return count
+    // MARK: Dropped turns
+
+    static let escapeLines = [#"{"kind":"key","keys":"escape"}"# + "\n", #"{"end":true,"reply":null,"more":false}"#]
+    static let escapeEvents: [PlanEvent] = [.step(Step(kind: .key, keys: "escape")), .end(reply: nil, more: false)]
+    /// Turn 1 up to its first step line.
+    static let firstStepOnly = ClaudeStream.preamble + [ClaudeStream.delta(calculatorLines[0] + "\n")]
+    /// The rest of turn 1 once an interrupt cuts it off: output already on its way (a step line and half of the
+    /// next), then the interrupted tail and its error result.
+    static let cutOff = [ClaudeStream.delta(calculatorLines[1] + "\n{\"kind\":\"say\",\"te")]
+        + ClaudeStream.interrupted(calculatorLines[0] + "\n" + calculatorLines[1] + "\n{\"kind\":\"say\",\"te")
+
+    /// Reads a turn in its own task, like TurnFeed, and hands back what it read.
+    struct Consumer {
+        let task: Task<Void, any Error>
+        private var events: AsyncStream<PlanEvent>.Iterator
+
+        init(_ stream: AsyncThrowingStream<PlanEvent, any Error>) {
+            let (events, sink) = AsyncStream.makeStream(of: PlanEvent.self)
+            task = Task {
+                defer { sink.finish() }
+                for try await event in stream { sink.yield(event) }
+            }
+            self.events = events.makeAsyncIterator()
         }
-        #expect(await brainEventually { process.writes.count == 1 })
-        consumer.cancel()
-        _ = await consumer.result
-        #expect(await brainEventually { process.terminated })
+
+        mutating func next() async -> PlanEvent? { await events.next() }
+
+        /// Cancels the reading task, as `TurnFeed.cancel()` does, and waits for it to stop.
+        func cancel() async {
+            task.cancel()
+            _ = await task.result
+        }
+    }
+
+    @Test func droppingAStreamMidTurnInterruptsTheTurnAndKeepsTheSession() async throws {
+        let process = SessionProcess(turns: [
+            Self.firstStepOnly,
+            // Claude Code answers in order: the rest of the interrupted turn and its result, then the next turn.
+            Self.cutOff + ClaudeStream.turn(Self.escapeLines),
+        ])
+        let (session, _) = try await Self.session(process)
+        var consumer = Consumer(session.turn(BrainRequest(task: "x")))
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        await consumer.cancel()
+        // The interrupt goes out when the stream is dropped, before there is a next turn.
+        #expect(await brainEventually { process.interrupts.count == 1 })
+        #expect(!process.terminated)
+        #expect(await session.isOpen)
+
+        let next = await brainCollect(session.turn(BrainRequest(task: "x", replanReason: "r")))
+        #expect(next.error == nil)
+        #expect(next.events == Self.escapeEvents) // nothing from the dropped turn's tail or its error result
+        #expect(process.kinds == ["user", "interrupt", "user"])
+        #expect(await session.interruptsSent == 1)
+        #expect(await brainEventually { await session.unansweredTurns == 0 })
+        #expect(await session.interruptedResults == ["error_during_execution"])
+        #expect(await session.isOpen)
+        #expect(!process.terminated)
+        await session.close()
+    }
+
+    /// Turn 1's message write is held, which keeps the session's command queue busy: the dropped stream and turn 2
+    /// are then handled in the order they happened, the drop first or turn 2 first.
+    @Test(arguments: [true, false])
+    func aTurnStartedWhileAnotherStreamsInterruptsItBeforeItsOwnMessage(dropFirst: Bool) async throws {
+        let process = SessionProcess(turns: [[], Self.cutOff + ClaudeStream.turn(Self.escapeLines)], holdingWrite: 0)
+        let (session, _) = try await Self.session(process)
+        var consumer = Consumer(session.turn(BrainRequest(task: "x")))
+        #expect(await brainEventually { process.isHoldingWrite })
+        process.emit(Self.firstStepOnly)
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        var second: AsyncThrowingStream<PlanEvent, any Error>?
+        if !dropFirst { second = session.turn(BrainRequest(task: "x", replanReason: "r")) }
+        await consumer.cancel()
+        if dropFirst { second = session.turn(BrainRequest(task: "x", replanReason: "r")) }
+        process.releaseWrite()
+
+        let next = await brainCollect(try #require(second))
+        #expect(next.error == nil)
+        #expect(next.events == Self.escapeEvents)
+        #expect(process.kinds == ["user", "interrupt", "user"]) // one interrupt, before turn 2's message
+        #expect(await session.interruptsSent == 1)
+        #expect(await brainEventually { await session.unansweredTurns == 0 })
+        #expect(process.kinds == ["user", "interrupt", "user"])
+        await session.close()
+    }
+
+    @Test func droppingAStreamWhoseResultWasReadWritesNoInterrupt() async throws {
+        let process = SessionProcess(turns: [[], ClaudeStream.turn(Self.escapeLines)], holdingWrite: 0)
+        let (session, _) = try await Self.session(process)
+        var consumer = Consumer(session.turn(BrainRequest(task: "x")))
+        #expect(await brainEventually { process.isHoldingWrite })
+        process.emit(Self.firstStepOnly)
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        await consumer.cancel()
+        // Turn 1's write is still held, so the rest of its answer and its result are read before the drop is handled.
+        process.emit([ClaudeStream.delta(Self.calculatorLines[1] + "\n" + Self.calculatorLines[2])]
+                     + ClaudeStream.closing(Self.calculatorLines.joined(separator: "\n")) + [ClaudeStream.success()])
+        #expect(await brainEventually { await session.unansweredTurns == 0 })
+        process.releaseWrite()
+
+        let next = await brainCollect(session.turn(BrainRequest(task: "x", replanReason: "r")))
+        #expect(next.events == Self.escapeEvents)
+        #expect(process.kinds == ["user", "user"])
+        #expect(await session.interruptsSent == 0)
+        await session.close()
+    }
+
+    @Test func aTurnDroppedBeforeItsMessageIsWrittenIsNeverWritten() async throws {
+        let process = SessionProcess(turns: [
+            ClaudeStream.turn(Self.calculatorLines.map { $0 + "\n" }),
+            ClaudeStream.turn(Self.escapeLines),
+        ], holdingWrite: 0)
+        let (session, _) = try await Self.session(process)
+        let first = session.turn(BrainRequest(task: "x", history: ["one"]))
+        #expect(await brainEventually { process.isHoldingWrite })
+        // Turn 2 waits behind turn 1's write, and its consumer gives up before it is written.
+        await Consumer(session.turn(BrainRequest(task: "x", history: ["one", "two"], replanReason: "second"))).cancel()
+        process.releaseWrite()
+
+        #expect(await brainCollect(first).events == Self.calculatorEvents) // not superseded
+        #expect(await brainEventually { await session.unansweredTurns == 0 })
+        let third = await brainCollect(session.turn(BrainRequest(task: "x", history: ["one", "two", "three"],
+                                                                 replanReason: "third")))
+        #expect(third.events == Self.escapeEvents)
+        #expect(process.kinds == ["user", "user"])
+        #expect(await session.turnsSent == 2)
+        let prompt = try #require(process.prompt(1))
+        #expect(prompt.hasPrefix("Re-plan reason: third"))
+        #expect(prompt.contains("- two\n- three")) // the dropped turn's history goes with the next message
+        await session.close()
+    }
+
+    @Test func aRefusedInterruptStillLetsTheNextTurnWork() async throws {
+        let process = SessionProcess(turns: [Self.firstStepOnly],
+                                     interruptReply: { id, _ in [ClaudeStream.controlResponse(id, success: false)] })
+        let (session, _) = try await Self.session(process)
+        var consumer = Consumer(session.turn(BrainRequest(task: "x")))
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        await consumer.cancel()
+        #expect(await brainEventually { process.interrupts.count == 1 })
+        let second = session.turn(BrainRequest(task: "x", replanReason: "r"))
+        #expect(await brainEventually { process.messages.count == 2 })
+        // The interrupt didn't take: the dropped turn answers in full, then the next turn answers.
+        process.emit([ClaudeStream.delta(Self.calculatorLines[1] + "\n" + Self.calculatorLines[2])]
+                     + ClaudeStream.closing(Self.calculatorLines.joined(separator: "\n")) + [ClaudeStream.success()]
+                     + ClaudeStream.turn(Self.escapeLines))
+
+        let next = await brainCollect(second)
+        #expect(next.error == nil)
+        #expect(next.events == Self.escapeEvents)
+        #expect(await session.isOpen)
+        #expect(process.kinds == ["user", "interrupt", "user"])
+        #expect(await session.interruptedResults == ["success"])
+        await session.close()
+    }
+
+    @Test func closeWhileADroppedTurnIsAbsorbedEndsTheProcess() async throws {
+        let process = SessionProcess(turns: [Self.firstStepOnly])
+        let (session, _) = try await Self.session(process)
+        var consumer = Consumer(session.turn(BrainRequest(task: "x")))
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        await consumer.cancel()
+        #expect(await brainEventually { process.interrupts.count == 1 })
+        #expect(await session.unansweredTurns == 1) // its result hasn't come
+        await session.close()
+        #expect(process.terminated)
+        #expect(process.stdinClosed)
         #expect(await !session.isOpen)
+        #expect(await brainCollect(session.turn(BrainRequest(task: "y"))).error is CancellationError)
+    }
+
+    @Test func aSessionReleasedWhileADroppedTurnIsAbsorbedEndsItsProcess() async throws {
+        let process = SessionProcess(turns: [Self.firstStepOnly])
+        let runner = SessionRunner(runner: FakeRunner(), process: process)
+        let brain = ClaudeCodeBrain(runner: runner, executable: Self.claude, keepsWarmSpare: false)
+        var session: ClaudeSession? = try await brain.openSession()
+        var consumer = Consumer(try #require(session).turn(BrainRequest(task: "x")))
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        await consumer.cancel()
+        #expect(await brainEventually { process.interrupts.count == 1 })
+        #expect(!process.terminated)
+        // Absorbing: the interrupt is out and the turn's result hasn't come.
+        #expect(await session?.unansweredTurns == 1)
+        #expect(await session?.isOpen == true)
+        session = nil // released without close()
+        #expect(await brainEventually { process.terminated })
+    }
+
+    @Test func aSessionReleasedWhenItsOnlyStreamDropsEndsItsProcess() async throws {
+        let process = SessionProcess(turns: [Self.firstStepOnly])
+        let runner = SessionRunner(runner: FakeRunner(), process: process)
+        let brain = ClaudeCodeBrain(runner: runner, executable: Self.claude, keepsWarmSpare: false)
+        var consumer = Consumer(await brain.open().turn(BrainRequest(task: "x"))) // only the stream holds the session
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        #expect(!process.terminated)
+        // Dropping the stream releases the session, which ends the process (no interrupt needed).
+        await consumer.cancel()
+        #expect(await brainEventually { process.terminated })
+    }
+
+    /// Dropping a turn stops its own deadline: only the interrupt's deadline is left, so an interrupted result that
+    /// takes a while doesn't close the session under the turn that re-plans.
+    @Test func aDroppedTurnNoLongerTimesOut() async throws {
+        let process = SessionProcess(turns: [Self.firstStepOnly, ClaudeStream.turn(Self.escapeLines)])
+        let session = try Self.session(process, timeout: .milliseconds(500), interruptTimeout: .seconds(30))
+        var consumer = Consumer(session.turn(BrainRequest(task: "x")))
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        await consumer.cancel()
+        #expect(await brainEventually { process.interrupts.count == 1 })
+        // Well past the turn's own deadline, its result still to come: nothing happens.
+        try await Task.sleep(for: .seconds(1))
+        #expect(await session.isOpen)
+        #expect(!process.terminated)
+        #expect(await session.unansweredTurns == 1)
+
+        process.emit(Self.cutOff)
+        let next = await brainCollect(session.turn(BrainRequest(task: "x", replanReason: "r")))
+        #expect(next.error == nil)
+        #expect(next.events == Self.escapeEvents)
+        #expect(await session.interruptedResults == ["error_during_execution"])
+        #expect(await session.isOpen)
+        await session.close()
+    }
+
+    /// An interrupted turn's result is due within the interrupt's deadline. When it never comes, every later result
+    /// would go to the wrong turn: the turn being read fails with a timeout and the session closes. A result that
+    /// comes in time stops the deadline.
+    @Test(arguments: [false, true])
+    func anInterruptedTurnsResultHasADeadline(resultComes: Bool) async throws {
+        let process = SessionProcess(turns: [Self.firstStepOnly, resultComes ? ClaudeStream.turn(Self.escapeLines) : []])
+        let session = try Self.session(process, timeout: .seconds(30), interruptTimeout: .milliseconds(300))
+        var consumer = Consumer(session.turn(BrainRequest(task: "x")))
+        #expect(await consumer.next() == Self.calculatorEvents[0])
+        await consumer.cancel()
+        #expect(await brainEventually { process.interrupts.count == 1 })
+        if resultComes { process.emit(Self.cutOff) }
+        let second = session.turn(BrainRequest(task: "x", replanReason: "r"))
+        #expect(await brainEventually { process.messages.count == 2 })
+        guard resultComes else {
+            let closed = await brainEventually { process.terminated }
+            #expect(closed)
+            if !closed { await session.close() }
+            #expect(await brainCollect(second).error as? SkycloneError == .timeout("Claude Code"))
+            #expect(await !session.isOpen)
+            return
+        }
+        #expect(await brainCollect(second).events == Self.escapeEvents)
+        try await Task.sleep(for: .milliseconds(600)) // past the interrupt's deadline
+        #expect(await session.isOpen)
+        #expect(!process.terminated)
+        await session.close()
     }
 
     @Test func openUsesTheWarmSpareAndStartsAnother() async throws {

@@ -109,49 +109,118 @@ func brainEventually(_ condition: @Sendable () async -> Bool) async -> Bool {
     return false
 }
 
-/// A started process for multi-turn sessions: the n-th stdin write releases `turns[n]` as stdout lines (stdout stays
-/// open), and the test can push more lines or end stdout itself.
+/// A started process for multi-turn sessions: the n-th user message releases `turns[n]` as stdout lines and the n-th
+/// interrupt control request releases `interruptReply(requestID, n)` (stdout stays open). The test can push more
+/// lines, end stdout, or hold one write until it calls `releaseWrite()`.
 final class SessionProcess: RunningProcess {
+    typealias InterruptReply = @Sendable (_ requestID: String, _ index: Int) -> [String]
+
     let lines: AsyncStream<String>
     private let continuation: AsyncStream<String>.Continuation
     private let turns: [[String]]
+    private let interruptReply: InterruptReply
     private let stderrData: Data
-    private let state = Mutex<(writes: [Data], stdinClosed: Bool, terminated: Bool)>(([], false, false))
+    private let state: Mutex<State>
 
-    init(turns: [[String]] = [], stderr: String = "") {
+    private struct State {
+        var writes: [Data] = []
+        var stdinClosed = false
+        var terminated = false
+        var attempts = 0
+        var holdAt: Int?
+        var held: CheckedContinuation<Void, Never>?
+        var released = false
+    }
+
+    /// `holdingWrite`: the index of the write (messages and interrupts counted together) that waits for
+    /// `releaseWrite()`, which keeps the session's command queue busy meanwhile. By default an interrupt is answered
+    /// with a successful `control_response` only, as when it lands after the turn's answer.
+    init(turns: [[String]] = [], stderr: String = "", holdingWrite: Int? = nil,
+         interruptReply: @escaping InterruptReply = { id, _ in [ClaudeStream.controlResponse(id)] }) {
         self.turns = turns
+        self.interruptReply = interruptReply
         stderrData = Data(stderr.utf8)
+        state = Mutex(State(holdAt: holdingWrite))
         (lines, continuation) = AsyncStream.makeStream(of: String.self)
     }
 
+    /// Every completed stdin write, in order.
     var writes: [Data] { state.withLock { $0.writes } }
+    /// What each write was, in order: "user" for a message, "interrupt" for an interrupt control request.
+    var kinds: [String] { writes.map(Self.kind) }
+    var messages: [Data] { writes.filter { Self.kind($0) == "user" } }
+    /// The request ids of the interrupts written.
+    var interrupts: [String] { writes.compactMap(Self.interruptID) }
     var stdinClosed: Bool { state.withLock { $0.stdinClosed } }
     var terminated: Bool { state.withLock { $0.terminated } }
     var isRunning: Bool { state.withLock { !$0.terminated } }
+    /// Whether the held write is waiting for `releaseWrite()`.
+    var isHoldingWrite: Bool { state.withLock { $0.held != nil } }
+
+    static func kind(_ data: Data) -> String {
+        if interruptID(data) != nil { return "interrupt" }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["type"] as? String ?? "?"
+    }
+
+    static func interruptID(_ data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["type"] as? String == "control_request",
+              (object["request"] as? [String: Any])?["subtype"] as? String == "interrupt" else { return nil }
+        return object["request_id"] as? String
+    }
+
+    /// The content blocks of the n-th message.
+    private func content(_ index: Int) -> [[String: Any]]? {
+        let messages = messages
+        guard index < messages.count,
+              let object = try? JSONSerialization.jsonObject(with: messages[index]) as? [String: Any] else { return nil }
+        return (object["message"] as? [String: Any])?["content"] as? [[String: Any]]
+    }
 
     /// The prompt text of the n-th message.
     func prompt(_ index: Int) -> String? {
-        guard index < writes.count,
-              let object = try? JSONSerialization.jsonObject(with: writes[index]) as? [String: Any],
-              let content = (object["message"] as? [String: Any])?["content"] as? [[String: Any]] else { return nil }
-        return content.first { $0["type"] as? String == "text" }?["text"] as? String
+        content(index)?.first { $0["type"] as? String == "text" }?["text"] as? String
     }
 
     /// The image block of the n-th message.
     func image(_ index: Int) -> [String: Any]? {
-        guard index < writes.count,
-              let object = try? JSONSerialization.jsonObject(with: writes[index]) as? [String: Any],
-              let content = (object["message"] as? [String: Any])?["content"] as? [[String: Any]] else { return nil }
-        return content.first { $0["type"] as? String == "image" }?["source"] as? [String: Any]
+        content(index)?.first { $0["type"] as? String == "image" }?["source"] as? [String: Any]
     }
 
     func write(_ data: Data) async throws {
-        let index = try state.withLock { state -> Int in
+        let hold = state.withLock { state -> Bool in
+            defer { state.attempts += 1 }
+            return state.attempts == state.holdAt
+        }
+        if hold {
+            await withCheckedContinuation { (held: CheckedContinuation<Void, Never>) in
+                let now = state.withLock { state -> Bool in
+                    if state.released { return true }
+                    state.held = held
+                    return false
+                }
+                if now { held.resume() }
+            }
+        }
+        let reply = try state.withLock { state -> [String] in
             guard !state.stdinClosed, !state.terminated else { throw ProcessFailure.stdinClosed }
             state.writes.append(data)
-            return state.writes.count - 1
+            if let id = Self.interruptID(data) {
+                return interruptReply(id, state.writes.filter { Self.interruptID($0) != nil }.count - 1)
+            }
+            let index = state.writes.filter { Self.interruptID($0) == nil }.count - 1
+            return index < turns.count ? turns[index] : []
         }
-        if index < turns.count { for line in turns[index] { continuation.yield(line) } }
+        for line in reply { continuation.yield(line) }
+    }
+
+    func releaseWrite() {
+        let held = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            state.released = true
+            defer { state.held = nil }
+            return state.held
+        }
+        held?.resume()
     }
 
     func emit(_ lines: [String]) { for line in lines { continuation.yield(line) } }
@@ -160,6 +229,7 @@ final class SessionProcess: RunningProcess {
 
     func terminate() {
         state.withLock { $0.terminated = true }
+        releaseWrite()
         continuation.finish()
     }
 
@@ -214,6 +284,35 @@ enum ClaudeStream {
     static func turn(_ chunks: [String]) -> [String] {
         let text = chunks.joined()
         return preamble + chunks.map(delta) + closing(text) + [success(text)]
+    }
+
+    /// Claude Code's answer to a control request (claude 2.1.347).
+    static func controlResponse(_ requestID: String, success: Bool = true) -> String {
+        success
+            ? #"{"type":"control_response","response":{"subtype":"success","request_id":"\#(requestID)","response":{"still_queued":[]}}}"#
+            : #"{"type":"control_response","response":{"subtype":"error","request_id":"\#(requestID)","error":"No query is running"}}"#
+    }
+
+    /// What an interrupt that stopped a turn mid-answer adds, as captured from claude 2.1.347: the partial assistant
+    /// message (`aborted`), the interruption note as a user message, the closing stream events and one
+    /// `error_during_execution` result without a `result` field.
+    static func interrupted(_ partial: String) -> [String] {
+        func json(_ object: [String: Any]) -> String {
+            String(decoding: try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self)
+        }
+        let session = "00000000-0000-0000-0000-000000000000"
+        return [
+            json(["type": "assistant", "aborted": true, "session_id": session, "parent_tool_use_id": NSNull(),
+                  "message": ["role": "assistant", "stop_reason": NSNull(), "content": [["type": "text", "text": partial]]]]),
+            json(["type": "user", "session_id": session, "parent_tool_use_id": NSNull(),
+                  "message": ["role": "user", "content": [["type": "text", "text": "[Request interrupted by user]"]]]]),
+            event(["type": "content_block_stop", "index": 1]),
+            event(["type": "message_delta", "delta": ["stop_reason": NSNull()]]),
+            event(["type": "message_stop"]),
+            #"{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1040,"num_turns":1,"#
+                + #""stop_reason":null,"errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"],"#
+                + #""session_id":"\#(session)"}"#,
+        ]
     }
 }
 

@@ -11,8 +11,20 @@ import Synchronization
 ///
 /// A bad line, an error result, a result without the end line, a timeout or a dead process fails the turn with a
 /// `SkycloneError`. After a bad line or a missing end line the process is still usable for the next turn; a
-/// timeout closes the session. Cancelling a turn's consumer (dropping its stream) closes the session. A turn's
-/// stream keeps the session alive until it finishes, and turns are written in the order `turn(_:)` was called.
+/// timeout closes the session. A turn's stream keeps the session alive until it finishes, and turns are written in
+/// the order `turn(_:)` was called.
+///
+/// Stopping a turn early keeps the session open. When a turn's consumer drops its stream before the end line, or a
+/// newer turn starts while it still streams, the turn is interrupted with one stream-json `interrupt` control
+/// request, always written before any later turn's message: Claude Code acts on a control request as soon as it
+/// reads it while messages queue, so an interrupt written after the next message could stop that one instead.
+/// Claude Code stops generating and still ends the turn with one `result` (an interrupted one, or the full answer
+/// when the interrupt came too late or was refused). The turn keeps its place in the queue to absorb the rest of its
+/// output and that result, so each result still answers the oldest unanswered message and the next turn reads only
+/// its own output. That result is due within the turn timeout of the interrupt: if it doesn't come, every later turn
+/// would read the wrong output, so the turn being read fails with a timeout and the session closes. A dropped turn
+/// whose message wasn't written yet is never written. `close()` ends the process whatever is still being absorbed,
+/// and a session released without `close()` ends it too.
 ///
 /// Effort is fixed when the process starts. A turn that asks for more is noted in `ignoredEffort` and still runs on
 /// this process at the starting effort: restarting would drop the context and the warm cache, and raised effort
@@ -24,17 +36,25 @@ public actor ClaudeSession: BrainSession {
     public nonisolated let usedWarmSpare: Bool
     /// Messages written so far.
     public private(set) var turnsSent = 0
+    /// Interrupts written so far: turns dropped or superseded before their result arrived.
+    public private(set) var interruptsSent = 0
     /// The highest effort a turn asked for above `effort`, which this session did not apply.
     public private(set) var ignoredEffort: String?
+    /// The `subtype` of each result an interrupted turn absorbed, oldest first: `error_during_execution` when the
+    /// interrupt stopped it mid-answer, `success` when it came too late. For diagnostics and tests.
+    private(set) var interruptedResults: [String] = []
 
     private let process: any RunningProcess
     private let workspace: HarnessWorkspace
     private let timeout: Duration
+    /// How long an interrupted turn's result may take, from its interrupt.
+    private let interruptTimeout: Duration
     private let maxSteps: Int
     private let replanImageMaxSide: Int
     private var reader: Task<Void, Never>?
     /// Turns whose message was written and whose result hasn't arrived, oldest first. Stream events belong to the
-    /// head. A turn that already ended (end line, failure, superseded) stays queued to absorb the rest of its output.
+    /// head. A turn that already ended (end line, failure, superseded, dropped) stays queued to absorb the rest of
+    /// its output and its result.
     private var queue: [Turn] = []
     private var closed = false
     /// Set once stdout ends: why the process is gone.
@@ -42,14 +62,33 @@ public actor ClaudeSession: BrainSession {
     private var sentTask: String?
     private var sentHistoryCount = 0
     private var sentHeard: String?
-    /// Requests in call order, drained one at a time so messages reach stdin in that order.
-    private nonisolated let requests: AsyncStream<PendingTurn>
-    private nonisolated let requestSink: AsyncStream<PendingTurn>.Continuation
+    /// New turns and dropped streams in the order they happened, handled one at a time (each command's writes
+    /// finish before the next command starts), so stdin gets messages and interrupts in that order.
+    private nonisolated let commands: AsyncStream<Command>
+    private nonisolated let commandSink: AsyncStream<Command>.Continuation
     private nonisolated let pumpStarted = Mutex(false)
+
+    enum Command: Sendable {
+        /// A `turn(_:)` call: write its message.
+        case begin(PendingTurn)
+        /// A turn's consumer dropped its stream before the end.
+        case abandon(TurnHandle)
+    }
 
     struct PendingTurn: Sendable {
         let request: BrainRequest
         let continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation
+        let handle: TurnHandle
+    }
+
+    /// Identifies one `turn(_:)` call to its stream's termination handler.
+    final class TurnHandle: Sendable {
+        private let flag = Atomic(false)
+
+        /// Set by the termination handler on whatever thread dropped the stream, so a turn still waiting to be
+        /// written is skipped even when its `.abandon` command comes after its `.begin`.
+        var dropped: Bool { flag.load(ordering: .acquiring) }
+        func drop() { flag.store(true, ordering: .releasing) }
     }
 
     static let effortLevels = ["low", "medium", "high", "xhigh", "max"]
@@ -57,35 +96,55 @@ public actor ClaudeSession: BrainSession {
 
     final class Turn {
         let id: Int
+        let handle: TurnHandle
         var continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation?
         var assembler = PlanLineAssembler()
         var steps = 0
         var sawText = false
+        /// The turn's deadline while its consumer reads it.
         var timer: Task<Void, Never>?
+        /// Whether its interrupt was written. One per turn, whether it was dropped, superseded or both.
+        var interrupted = false
+        /// Once interrupted, the deadline for its result.
+        var interruptTimer: Task<Void, Never>?
 
-        init(id: Int, continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation) {
+        init(id: Int, handle: TurnHandle, continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation) {
             self.id = id
+            self.handle = handle
             self.continuation = continuation
+        }
+
+        func stopTimers() {
+            timer?.cancel()
+            timer = nil
+            interruptTimer?.cancel()
+            interruptTimer = nil
         }
     }
 
+    /// `interruptTimeout` defaults to `timeout`: an interrupt that came too late to stop anything still leaves a
+    /// whole answer to wait for.
     init(process: any RunningProcess, workspace: HarnessWorkspace, model: String, effort: String, usedWarmSpare: Bool,
-         timeout: Duration, maxSteps: Int, replanImageMaxSide: Int = BrainImage.replanMaxSide) {
+         timeout: Duration, interruptTimeout: Duration? = nil, maxSteps: Int,
+         replanImageMaxSide: Int = BrainImage.replanMaxSide) {
         self.process = process
         self.workspace = workspace
         self.model = model
         self.effort = effort
         self.usedWarmSpare = usedWarmSpare
         self.timeout = timeout
+        self.interruptTimeout = interruptTimeout ?? timeout
         self.maxSteps = maxSteps
         self.replanImageMaxSide = replanImageMaxSide
-        (requests, requestSink) = AsyncStream.makeStream(of: PendingTurn.self)
+        (commands, commandSink) = AsyncStream.makeStream(of: Command.self)
     }
 
+    /// Ends the process when the session is released without `close()`, e.g. while a dropped turn is still being
+    /// absorbed: nothing that absorbs output holds the session.
     isolated deinit {
-        requestSink.finish()
+        commandSink.finish()
         for turn in queue {
-            turn.timer?.cancel()
+            turn.stopTimers()
             turn.continuation?.finish(throwing: CancellationError())
         }
         reader?.cancel()
@@ -96,17 +155,26 @@ public actor ClaudeSession: BrainSession {
     /// Whether the session can take another turn.
     public var isOpen: Bool { !closed && failure == nil }
 
+    /// Turns whose message was written and whose result hasn't been read, including dropped ones being absorbed.
+    var unansweredTurns: Int { queue.count }
+
+    /// Whether the Claude Code process is still running.
+    nonisolated var isProcessRunning: Bool { process.isRunning }
+
     /// Starts a turn. Turns are meant to run one after another; a turn started while another is still streaming
-    /// supersedes it (the older stream ends with `CancellationError`).
+    /// supersedes it (the older stream ends with `CancellationError` and the older turn is interrupted). Dropping
+    /// the stream before its end interrupts the turn and leaves the session open for the next one.
     public nonisolated func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: PlanEvent.self, throwing: (any Error).self)
+        let handle = TurnHandle()
         // Holds the session strongly until the turn finishes, which releases this handler.
         continuation.onTermination = { termination in
             guard case .cancelled = termination else { return }
-            Task { await self.close() }
+            handle.drop()
+            self.commandSink.yield(.abandon(handle))
         }
         startPump()
-        requestSink.yield(PendingTurn(request: request, continuation: continuation))
+        commandSink.yield(.begin(PendingTurn(request: request, continuation: continuation, handle: handle)))
         return stream
     }
 
@@ -115,23 +183,30 @@ public actor ClaudeSession: BrainSession {
             defer { started = true }
             return !started
         }) else { return }
-        let requests = requests
+        let commands = commands
         Task { [weak self] in
-            for await pending in requests {
+            for await command in commands {
                 guard let self else {
-                    pending.continuation.finish(throwing: CancellationError())
+                    if case .begin(let pending) = command { pending.continuation.finish(throwing: CancellationError()) }
                     continue
                 }
-                await self.begin(pending.request, pending.continuation)
+                switch command {
+                case .begin(let pending): await self.begin(pending)
+                case .abandon(let handle): await self.abandon(handle)
+                }
             }
         }
     }
 
-    /// Ends the process and removes its working folder. Open turns end with `CancellationError`.
+    /// Ends the process and removes its working folder. Open turns end with `CancellationError`; dropped turns
+    /// still being absorbed are let go.
     public func close() async {
         guard !closed else { return }
         closed = true
-        for turn in queue { finish(turn, throwing: CancellationError()) }
+        for turn in queue {
+            turn.stopTimers()
+            finish(turn, throwing: CancellationError())
+        }
         queue = []
         reader?.cancel()
         process.closeStdin()
@@ -141,14 +216,22 @@ public actor ClaudeSession: BrainSession {
 
     // MARK: Writing
 
-    private func begin(_ request: BrainRequest, _ continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation) async {
+    private func begin(_ pending: PendingTurn) async {
+        // Dropped before its message was written: nothing to write, and its `.abandon` finds nothing to interrupt.
+        if pending.handle.dropped { return }
+        let continuation = pending.continuation
         if closed { return continuation.finish(throwing: CancellationError()) }
         if let failure { return continuation.finish(throwing: failure) }
-        noteEffort(request.effort)
+        noteEffort(pending.request.effort)
         let message: Data
-        do { message = try self.message(for: request) } catch { return continuation.finish(throwing: error) }
-        for older in queue { finish(older, throwing: CancellationError()) }
-        let turn = Turn(id: turnsSent, continuation: continuation)
+        do { message = try self.message(for: pending.request) } catch { return continuation.finish(throwing: error) }
+        // Older turns still waiting for their result are superseded and interrupted before this message goes out.
+        var writes: [Data] = []
+        for older in queue {
+            finish(older, throwing: CancellationError())
+            if let interrupt = interruption(for: older) { writes.append(interrupt) }
+        }
+        let turn = Turn(id: turnsSent, handle: pending.handle, continuation: continuation)
         turnsSent += 1
         queue.append(turn)
         let id = turn.id
@@ -158,8 +241,38 @@ public actor ClaudeSession: BrainSession {
             await self?.timedOut(id)
         }
         startReading()
+        writes.append(message)
         // A failed write means the process is gone; the reader reports why once stdout ends.
-        try? await process.write(message)
+        for data in writes { try? await process.write(data) }
+    }
+
+    /// A turn's consumer dropped its stream before the end. A turn that isn't queued either was never written
+    /// (`begin` skipped it) or already had its result read: nothing to do. A queued one stops streaming and is
+    /// interrupted, and stays queued to absorb the rest of its output and its result.
+    private func abandon(_ handle: TurnHandle) async {
+        guard let turn = queue.first(where: { $0.handle === handle }) else { return }
+        finish(turn, throwing: CancellationError()) // the stream is already gone: this detaches it and stops its timer
+        guard let interrupt = interruption(for: turn) else { return } // superseded first: `begin` interrupted it
+        try? await process.write(interrupt)
+    }
+
+    /// The interrupt to write for `turn`, or nil when it already has one. Starts the deadline for its result.
+    private func interruption(for turn: Turn) -> Data? {
+        guard !turn.interrupted else { return nil }
+        turn.interrupted = true
+        interruptsSent += 1
+        let id = turn.id
+        let deadline = interruptTimeout
+        turn.interruptTimer = Task { [weak self] in
+            do { try await Task.sleep(for: deadline) } catch { return }
+            await self?.interruptTimedOut(id)
+        }
+        return Self.interrupt(requestID: "skyclone_interrupt_\(turn.id)")
+    }
+
+    /// A stream-json `interrupt` control request. Claude Code answers with a `control_response`. Ends in LF.
+    static func interrupt(requestID: String) -> Data {
+        Data((#"{"type":"control_request","request_id":"\#(requestID)","request":{"subtype":"interrupt"}}"# + "\n").utf8)
     }
 
     /// The first message carries the whole request; later ones only what changed since the last message.
@@ -207,12 +320,18 @@ public actor ClaudeSession: BrainSession {
         }
     }
 
+    /// Only stream events and results drive turns. `assistant` lines repeat what the stream events said, and after
+    /// an interrupt the partial `assistant` message and Claude Code's interruption note (a `user` line) belong to the
+    /// interrupted turn, which still ends with its own `result`.
     private func receive(_ line: String) {
-        guard line.contains("\"stream_event\"") || line.contains("\"result\""),
+        guard line.contains("\"stream_event\"") || line.contains("\"result\"") || line.contains("\"control_response\""),
               let object = HarnessJSON.objectAllowingLoneSurrogates(line) else { return }
         switch object["type"] as? String {
         case "stream_event": streamEvent(object["event"] as? [String: Any])
         case "result": result(object)
+        // An interrupt's answer. Success stops the turn; an error means it finishes on its own. Either way it still
+        // ends with one result, which its turn absorbs, so there's nothing to do here.
+        case "control_response": break
         default: break
         }
     }
@@ -259,7 +378,8 @@ public actor ClaudeSession: BrainSession {
         end(turn, reply: plan.reply, more: plan.more)
     }
 
-    /// Detaches the turn before yielding `.end`, so a consumer that stops right at `.end` can't close the session.
+    /// Detaches the turn before yielding `.end`, so a consumer that stops right at `.end` doesn't interrupt a turn
+    /// that already answered.
     private func end(_ turn: Turn, reply: String?, more: Bool) {
         turn.timer?.cancel()
         turn.timer = nil
@@ -273,7 +393,10 @@ public actor ClaudeSession: BrainSession {
     private func result(_ object: [String: Any]) {
         guard !queue.isEmpty else { return }
         let turn = queue.removeFirst()
-        guard turn.continuation != nil else { return } // already ended, failed or superseded
+        turn.interruptTimer?.cancel()
+        turn.interruptTimer = nil
+        if turn.interrupted { interruptedResults.append(object["subtype"] as? String ?? "") }
+        guard turn.continuation != nil else { return } // already ended, failed, superseded or dropped
         if let error = ClaudeCodeBrain.resultError(object, stderr: process.stderr(), model: model) {
             return finish(turn, throwing: error)
         }
@@ -301,13 +424,24 @@ public actor ClaudeSession: BrainSession {
         let stderr = String(decoding: process.stderr(), as: UTF8.self)
         let error = HarnessErrors.classify(stderr, kind: .claudeCode, model: model, markers: .claude)
         failure = error
-        for turn in queue { finish(turn, throwing: error) }
+        for turn in queue {
+            turn.stopTimers()
+            finish(turn, throwing: error)
+        }
         queue = []
     }
 
     private func timedOut(_ id: Int) async {
         guard let turn = queue.first(where: { $0.id == id }), turn.continuation != nil else { return }
         finish(turn, throwing: SkycloneError.timeout(HarnessKind.claudeCode.label))
+        await close()
+    }
+
+    /// An interrupted turn's result didn't come in time. Results answer messages in order, so every later turn would
+    /// read the wrong output: the turns still being read fail with a timeout and the session closes.
+    private func interruptTimedOut(_ id: Int) async {
+        guard queue.contains(where: { $0.id == id }) else { return }
+        for turn in queue { finish(turn, throwing: SkycloneError.timeout(HarnessKind.claudeCode.label)) }
         await close()
     }
 
