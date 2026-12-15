@@ -245,6 +245,9 @@ extension VoiceRouting {
 
     /// Said when the addressee check couldn't be answered and the sentence was dropped.
     static let uncheckedNotice = "Didn't catch whether that was for me. Say it again."
+    /// Said when the open mic dropped a sentence because the speakers may have said it.
+    static let speakersNotice =
+        "The speakers are playing, so that may not have been you. Press Stop listening and send, or use headphones."
 
     /// A spoken sentence this soon after the last task ended on its own, starting with a joining word, carries that task on
     /// ("Open Notes." … "And make a new note called groceries.").

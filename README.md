@@ -22,8 +22,8 @@ Simple commands ("open Safari", "click Compose", "scroll down", "press command N
 
 ## Staying in control
 
-- Move your mouse or press a key (one Escape alone only arms the stop): Superdive pauses at once and doesn't resume on its own unless you turn that on in Settings.
-- Press Stop or Escape twice (within 1.0 seconds) to stop, at any moment. Talk never stops a task: with the open mic, the default voice mode, it mutes or unmutes; with push to talk it starts listening or sends.
+- Move your mouse or press a key (one Escape alone only arms the stop): Superdive pauses at once and goes on only when you press Resume (or, if you turn it on in Settings, once you let go for a few seconds).
+- Press Stop or Escape twice (within 1.0 seconds) to stop, at any moment. Talk never stops a task: with the open mic, the default voice mode, it mutes or unmutes; with push to talk it starts listening (during a task it pauses the task for a spoken correction) and, pressed again, sends what you said.
 - Sending, deleting, paying and posting wait for your OK on a review card. If you turn on the countdown (Settings › Staying in control), a card goes ahead when the countdown ends unless you cancel; [Safety](docs/safety.md#review-rules) lists the cards that always wait. In terminals, password managers and System Settings every click, key press and typed text waits for your explicit OK.
 - Superdive never reads or types into password fields, and pauses while one is active.
 - Screen frames and audio stay in memory. The one exception is when Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or when the check for it fails): the screenshot then goes in a private temporary file that is deleted when Codex returns.

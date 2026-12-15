@@ -55,6 +55,9 @@ public struct Measurement: Sendable, Equatable {
     public var milliseconds: Double?
     /// Why the row couldn't run at all (the user is in the target, a permission is off).
     public var skipReason: String?
+    /// What the measurement itself saw happen to the user in passing (a menu that took the keyboard and gave it back
+    /// before the after-snapshot): side effects of the row like the snapshots' own.
+    public var sideEffects: [String] = []
 
     public init(worked: Bool?, _ result: String, milliseconds: Double? = nil) {
         self.worked = worked

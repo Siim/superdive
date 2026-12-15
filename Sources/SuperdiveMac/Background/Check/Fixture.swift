@@ -30,6 +30,10 @@ public enum FixtureBundle {
             guard manager.fileExists(atPath: url.appendingPathComponent("Contents/Info.plist").path) else {
                 throw FixtureError.missing("No app bundle at \(explicit).")
             }
+            // bgcheck launches, drives and force-quits what it finds here: only ever the fixture.
+            guard Bundle(url: url)?.bundleIdentifier == bundleID else {
+                throw FixtureError.missing("\(explicit) isn't \(appName) (bundle ID \(bundleID)).")
+            }
             return url
         }
         let folder = executable.deletingLastPathComponent()

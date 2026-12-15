@@ -22,7 +22,8 @@ public enum OutputRoute: String, Sendable, Equatable {
 /// about 12% of a performance core and 400 mW, against under 1 mW for the plain engine, so never on a headset or while
 /// nothing plays (open-mic-neon.md, Tables 2A and 4A). Not on a display's or AirPlay output either: the Mac can't tell a
 /// display's speakers from headphones in its jack, and AirPlay's two seconds of latency are beyond the echo canceller;
-/// the echo filter on the computer-audio transcript still drops what those speakers say. Where voice processing failed to
+/// while those play, the open mic takes nothing on its own (`MicrophoneSource.speakersUnprotected`), and the echo filter
+/// on the computer-audio transcript, when that is on, drops what they say. Where voice processing failed to
 /// start, it isn't tried again until the route changes or `retryAfterFailure` has passed, so the engine isn't torn down
 /// and rebuilt every second.
 public struct VoiceProcessingPolicy: Sendable, Equatable {

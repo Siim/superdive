@@ -537,8 +537,8 @@ extension BGCheck {
             let theft = await focusTheft(by: main.app.pid, for: .milliseconds(700))
             log.read()
             let opened = log.events(after: mark).contains { $0.name == "menuOpened" && $0["menu"] == "Context" }
-            return Measurement(worked: opened, "menu opened: \(opened); took the keyboard: "
-                               + (theft.map { "yes, after \(Self.text($0)) ms (the fixture closes its menus after 150 ms)" } ?? "no"))
+            return Self.stealing(theft, Measurement(worked: opened, "menu opened: \(opened); took the keyboard: "
+                               + (theft.map { "yes, after \(Self.text($0)) ms (the fixture closes its menus after 150 ms)" } ?? "no")))
         }
         await row("q-popup-press", in: rows, target: main, settle: .milliseconds(400)) {
             guard let popup = await scoped.element(identifier: "fixture.popup") else { return .unknown("no pop-up") }
@@ -547,8 +547,8 @@ extension BGCheck {
             let theft = await focusTheft(by: main.app.pid, for: .milliseconds(700))
             log.read()
             let opened = log.events(after: mark).contains { $0.name == "menuOpened" }
-            return Measurement(worked: opened, "AX \(code ?? -1); menu opened: \(opened); took the keyboard: "
-                               + (theft.map { "yes, after \(Self.text($0)) ms" } ?? "no"))
+            return Self.stealing(theft, Measurement(worked: opened, "AX \(code ?? -1); menu opened: \(opened); took the keyboard: "
+                               + (theft.map { "yes, after \(Self.text($0)) ms" } ?? "no")))
         }
         await row("q-sheet-capture", in: rows, target: main, settle: .milliseconds(300)) {
             guard let show = await scoped.element(identifier: "fixture.showSheet") else { return .unknown("no Show sheet button") }
@@ -584,7 +584,12 @@ extension BGCheck {
                                + " at a covered point")
         }
         await row("q-secure-input", in: rows, target: main) {
-            guard await scoped.element(identifier: "fixture.field") != nil else { return .unknown("no field") }
+            guard let field = await scoped.element(identifier: "fixture.field") else { return .unknown("no field") }
+            // The web rows left the window's focus in the page: keys that don't reach the field say nothing about
+            // secure input unless they were aimed at it.
+            let code = await set(AX.focused, true, on: field, in: scoped)
+            let (focused, focusText) = await webFocus(on: field, in: scoped, code: code)
+            guard focused else { return .unknown("the field's focus couldn't be verified: " + focusText) }
             EnableSecureEventInput()
             defer { DisableSecureEventInput() }
             let on = IsSecureEventInputEnabled()

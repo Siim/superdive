@@ -589,6 +589,21 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         #expect(BackgroundPolicy.decide(request) == expected)
     }
 
+    @Test func documentAndClipboardCommandsNamedByTheirPathStayInFrontEvenWhenEnabled() {
+        // An app that leaves these enabled in the background: known by their key equivalents, in any language.
+        func click(_ path: [String], _ keys: String) -> BackgroundPolicy.Decision {
+            let item = MenuCommand(path: path, enabled: true, barIndex: 2, keyEquivalent: KeyChord(parsing: keys))
+            return BackgroundPolicy.decide(.init(kind: .click, appClass: .appKit, target: .menuCommand(item), keyWindow: true))
+        }
+        #expect(click(["Ablage", "Schließen"], "cmd+w") == .foreground(reason: BackgroundPolicy.Reason.documentCommand))
+        #expect(click(["Edit", "Undo"], "cmd+z") == .foreground(reason: BackgroundPolicy.Reason.documentCommand))
+        for keys in ["cmd+c", "cmd+x", "cmd+v"] {
+            #expect(click(["Bearbeiten", "Befehl"], keys) == .foreground(reason: BackgroundPolicy.Reason.clipboard), "\(keys)")
+        }
+        // Select All only selects.
+        #expect(click(["Edit", "Select All"], "cmd+a") == .background([.axMenuItem]))
+    }
+
     @Test func commandKeysWithoutAnEnabledMenuItemAsk() throws {
         let chord = try #require(KeyChord(parsing: "cmd+b"))
         let none = BackgroundPolicy.Request(kind: .key, appClass: .appKit, keys: chord, keyWindow: true)

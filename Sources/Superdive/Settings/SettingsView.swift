@@ -273,7 +273,7 @@ struct ThresholdsView: View {
                     .onAppear { slowTyping = settings.pilot.slowTypingApps.joined(separator: ", ") }
                     .onChange(of: slowTyping) { _, text in settings.pilot.slowTypingApps = Self.bundleIDs(in: text) }
             }
-            .help("Apps that drop characters typed at full speed get one character every 20 ms. Elsewhere, missing characters are typed again once at that pace.")
+            .help("Apps that drop characters typed at full speed get one character every 20 ms.")
             Button("Reset to defaults") { settings.resetThresholds() }
         }
         .padding(.vertical, 4)

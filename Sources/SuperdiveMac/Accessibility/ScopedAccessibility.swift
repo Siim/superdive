@@ -495,8 +495,10 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
             return byID
         }
         guard let record = server.window(target.windowID) else { return nil }
+        // Only windows whose ID can't be read: one with another ID is another window, however alike (a tab of the
+        // same window group has its frame).
         let byFrame = windows.filter { window in
-            guard let frame = info(window).frame else { return false }
+            guard reader.windowID(of: window) == nil, let frame = info(window).frame else { return false }
             return TargetFinder.sameFrame(frame, record.bounds)
         }
         guard byFrame.count == 1 else { return nil }

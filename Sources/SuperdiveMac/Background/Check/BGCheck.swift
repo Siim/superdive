@@ -69,9 +69,10 @@ public final class BGCheck {
     /// The app the suite acts on once it is known (the fixture, or an app bgcheck launched or reads): its windows
     /// moving in front of the user's, or it taking the front or the keyboard, is a side effect of any row.
     var agentPID: Int32?
-    /// Which agent-event taps are missing ("session", "front app"): a row that posted events can't show they reached
-    /// nothing without them.
-    var tapsOff: [String] = []
+    /// Which agent-event taps started: a row that posted events can't show they reached nothing without them.
+    var tapsLive = (session: false, front: false)
+    /// The app in front when bgcheck started, which the front-app tap watches for the whole run.
+    var tappedFront: (pid: Int32, name: String?)?
     /// The current row posted events to its target.
     var postedInRow = false
     /// Apps NSWorkspace said became active during the run (delivered whenever the main run loop is pumped): an app
@@ -144,7 +145,9 @@ public final class BGCheck {
         let front = NSWorkspace.shared.frontmostApplication
         let frontPID = front.map(\.processIdentifier).flatMap { $0 == getpid() ? nil : $0 }
         let live = taps.start(frontPID: frontPID)
-        tapsOff = Self.missingTaps(session: live.session, front: live.front, frontExists: frontPID != nil)
+        tapsLive = live
+        tappedFront = frontPID.map { ($0, front?.localizedName) }
+        let tapsOff = Self.missingTaps(session: live.session, front: live.front, frontExists: frontPID != nil)
         report.notes.append("Agent-event taps: session \(live.session ? "on" : "off (needs Input Monitoring)"), "
                             + "front app \(front?.localizedName ?? "none") \(live.front ? "on" : "off")"
                             + (tapsOff.isEmpty ? "" : "; rows that post events fail, since their reach can't be counted"))
@@ -191,7 +194,7 @@ public final class BGCheck {
             add(spec, skipped: "you're in \(target.app.name)")
             return
         }
-        let frontName = NSWorkspace.shared.frontmostApplication?.localizedName
+        let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
         taps.reset()
         postedInRow = false
         let started = ContinuousClock.now
@@ -205,10 +208,15 @@ public final class BGCheck {
         let seconds = Self.ms(started.duration(to: .now)) / 1000 + 0.05
         var effects = UserImpact.changes(from: before, to: after, input: .within(seconds), agent: agent)
         let counts = taps.counts
-        effects += UserImpact.taggedEvents(session: counts.session, front: counts.front, frontName: frontName)
+        effects += UserImpact.taggedEvents(session: counts.session, front: counts.front, frontName: tappedFront?.name)
+        // The user may have switched apps since the front-app tap started: it doesn't watch the one in front then.
+        let fronts = [frontBefore, NSWorkspace.shared.frontmostApplication?.processIdentifier].compactMap { $0 }
+            .filter { $0 != getpid() }
+        let tapsOff = Self.missingTaps(session: tapsLive.session, front: tapsLive.front, frontExists: !fronts.isEmpty,
+                                       frontMoved: fronts.contains { $0 != tappedFront?.pid })
         if postedInRow, !tapsOff.isEmpty {
-            effects.append("events were posted, but the \(tapsOff.joined(separator: " and ")) tap is off: "
-                           + "whether they reached you can't be told")
+            effects.append("events were posted, but the \(tapsOff.joined(separator: " and ")) tap is off or watches "
+                           + "another app: whether they reached you can't be told")
         }
         if let fixture, fixture.activations > activations {
             effects.append("the fixture became active")
@@ -222,7 +230,8 @@ public final class BGCheck {
 
     /// The row for a measurement and the side effects seen around it. A row that stopped early is skipped only when
     /// nothing happened to the user; with a side effect it fails, whatever stopped it.
-    static func verdict(_ spec: RowSpec, _ measured: Measurement, sideEffects: [String]) -> CheckRow {
+    static func verdict(_ spec: RowSpec, _ measured: Measurement, sideEffects snapshots: [String]) -> CheckRow {
+        let sideEffects = measured.sideEffects + snapshots
         if let reason = measured.skipReason, sideEffects.isEmpty {
             return .skipped(spec.id, stage: spec.stage, title: spec.title, expect: spec.expect, reason: reason)
         }
@@ -232,9 +241,10 @@ public final class BGCheck {
                         milliseconds: measured.milliseconds, sideEffects: sideEffects)
     }
 
-    /// The agent-event taps that aren't running: the session tap, and the front app's when there is a front app.
-    static func missingTaps(session: Bool, front: Bool, frontExists: Bool) -> [String] {
-        (session ? [] : ["session"]) + (front || !frontExists ? [] : ["front app"])
+    /// The agent-event taps that can't count a row's events: the session tap when it isn't running, and the front app's
+    /// when there is a front app and the tap isn't running or `frontMoved` (it watches an app no longer in front).
+    static func missingTaps(session: Bool, front: Bool, frontExists: Bool, frontMoved: Bool = false) -> [String] {
+        (session ? [] : ["session"]) + ((front && !frontMoved) || !frontExists ? [] : ["front app"])
     }
 
     // MARK: Helpers
@@ -273,25 +283,37 @@ public final class BGCheck {
         LiveWindowServer().window(id)?.bounds.origin
     }
 
-    /// Posted events for `target`, stopping whenever the user is in its app. Marks the row as one that posted.
+    /// Posted events for `target`, stopping once the user is in its app or was during the run. Marks the row as one
+    /// that posted.
     func events(for target: TargetWindow) -> ProcessEvents {
         let finder = self.finder
         let pid = target.app.pid
         return ProcessEvents(pid: pid, windowID: target.windowID) { [weak self] in
-            guard !(await finder.userPIDs().contains(pid)) else { return false }
+            guard await MainActor.run(body: { self?.activatedPIDs.contains(pid) == false }),
+                  !(await finder.userPIDs().contains(pid)) else { return false }
             await MainActor.run { self?.postedInRow = true }
             return true
         }
     }
 
-    /// AXPress on an element handed out by `scoped`; the AX error code, nil when the element is gone.
-    func press(_ element: UIElement, in scoped: ScopedAccessibility, action: String = "AXPress") async -> Int32? {
-        await scoped.withLiveElement(element) { AXUIElementPerformAction($0, action as CFString).rawValue }
+    /// Whether bgcheck may still change `scoped`'s app: the user isn't in it, and NSWorkspace didn't see it become
+    /// active during the run (they took it up, even if they left again). Asked before every action, restoring ones too.
+    func mayAct(in scoped: ScopedAccessibility) async -> Bool {
+        let pid = scoped.target.app.pid
+        guard !activatedPIDs.contains(pid) else { return false }
+        return await !scoped.userPIDs().contains(pid)
     }
 
-    /// Sets a boolean attribute of an element handed out by `scoped`; the AX error code.
+    /// AXPress on an element handed out by `scoped`; the AX error code, nil when the element is gone or `mayAct` says no.
+    func press(_ element: UIElement, in scoped: ScopedAccessibility, action: String = "AXPress") async -> Int32? {
+        guard await mayAct(in: scoped) else { return nil }
+        return await scoped.withLiveElement(element) { AXUIElementPerformAction($0, action as CFString).rawValue }
+    }
+
+    /// Sets a boolean attribute of an element handed out by `scoped`; the AX error code, nil as for `press`.
     func set(_ attribute: String, _ value: Bool, on element: UIElement, in scoped: ScopedAccessibility) async -> Int32? {
-        await scoped.withLiveElement(element) {
+        guard await mayAct(in: scoped) else { return nil }
+        return await scoped.withLiveElement(element) {
             AXUIElementSetAttributeValue($0, attribute as CFString, value ? kCFBooleanTrue : kCFBooleanFalse).rawValue
         }
     }
@@ -338,6 +360,14 @@ public final class BGCheck {
         return "app main window \(ids[0].map(String.init) ?? "none"), focused window \(ids[1].map(String.init) ?? "none")"
     }
 
+    /// `measured`, with the keyboard theft `focusTheft` saw (ms after the action) as a side effect: it may be over
+    /// before the row's after-snapshot.
+    static func stealing(_ theft: Double?, _ measured: Measurement) -> Measurement {
+        var measured = measured
+        if let theft { measured.sideEffects.append("the target took the keyboard for a moment (after \(text(theft)) ms)") }
+        return measured
+    }
+
     /// Samples the system-wide focused app every 20 ms for `duration`: when it first became `pid`, if it did.
     func focusTheft(by pid: Int32, for duration: Duration) async -> Double? {
         let start = ContinuousClock.now
@@ -353,7 +383,9 @@ public final class BGCheck {
 
     /// Waits up to 800 ms, after AX focus was set on a web `input`, for focus Superdive can verify through
     /// Accessibility: the app's own focused element on the input, or AXFocused read back true on the input. Notes the
-    /// page's own signal (`pageFocused`, polled alongside) too, as information. True when an Accessibility signal came.
+    /// page's own signal (`pageFocused`, polled alongside) too, as information. True when an Accessibility signal came
+    /// and the target is its app's key and main window: the input's own AXFocused holds in a window that isn't, and
+    /// posted keys follow the key window (measured).
     func webFocus(on input: UIElement, in scoped: ScopedAccessibility, code: Int32?,
                   pageFocused: () async -> Bool = { false }) async -> (Bool, String) {
         let start = ContinuousClock.now
@@ -377,7 +409,9 @@ public final class BGCheck {
                ?? "not on the input (it was \(appFocus.map { "\($0.role) “\($0.label ?? "")”" } ?? "nothing"))")
             + "; the input's AXFocused " + (ownFocusAfter.map { "true in \(Self.text($0)) ms" } ?? "never true")
             + "; page focus (information only) " + (pageFocusAfter.map { "in \(Self.text($0)) ms" } ?? "not seen")
-        return (appFocusAfter != nil || ownFocusAfter != nil, text)
+        let key = await scoped.isKeyWindow()
+        return ((appFocusAfter != nil || ownFocusAfter != nil) && key == true,
+                text + "; key and main window: \(key.map { "\($0)" } ?? "unknown")")
     }
 
     /// BG4's identifier lookup ≤ 5 ms, judged on first lookups: each identifier once, through a fresh `scoped` once it
@@ -403,7 +437,8 @@ public final class BGCheck {
                            + "\(Self.text(first.max() ?? .infinity)) ms over \(first.count); again from the cache median "
                            + "\(Self.text(median(again))) ms; target ≤ 5 ms for a first lookup"
                            + (missing.isEmpty ? "" : "; not found: \(missing.joined(separator: ", "))"),
-                           milliseconds: firstMedian)
+                           // Nothing found, nothing timed: JSON has no infinity.
+                           milliseconds: first.isEmpty ? nil : firstMedian)
     }
 
     // MARK: Shared capture rows

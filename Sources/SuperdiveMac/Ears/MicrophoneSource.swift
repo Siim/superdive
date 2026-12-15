@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import Foundation
 import SuperdiveCore
+import Synchronization
 
 /// The default input device through AVAudioEngine, as 16 kHz mono Int16 40 ms chunks. The device is open only between
 /// `start()` and `stop()` (macOS shows the orange mic dot for exactly that time). Audio stays in memory.
@@ -22,6 +23,8 @@ public actor MicrophoneSource: AudioCaptureSource {
     private var policy = VoiceProcessingPolicy()
     private var voiceProcessing = false
     private var routeWatch: Task<Void, Never>?
+    /// When the route check last found the speakers playing another app's sound with nothing cancelling it on the mic.
+    private let unprotectedAt = Mutex<ContinuousClock.Instant?>(nil)
     /// Bumped by every start and stop. A start that finds it moved on after the permission prompt was stopped (or
     /// replaced) meanwhile, and leaves the microphone closed.
     private var token = 0
@@ -35,6 +38,13 @@ public actor MicrophoneSource: AudioCaptureSource {
 
     /// Whether voice processing is on in the running engine.
     public var isVoiceProcessing: Bool { voiceProcessing }
+
+    /// Whether, within `window`, the speakers played another app's sound with nothing cancelling it on the mic: a
+    /// display's or AirPlay's, or the built-in ones before voice processing came on or where it failed to start. What the
+    /// mic heard then may be them. Found by the route check, once a second.
+    public nonisolated func speakersUnprotected(within window: Duration) -> Bool {
+        unprotectedAt.withLock { $0.map { .now - $0 < window } ?? false }
+    }
 
     /// Whether only speech is sent (the open mic's gate), not everything the mic hears.
     public nonisolated var isGated: Bool { gate != nil }
@@ -56,7 +66,7 @@ public actor MicrophoneSource: AudioCaptureSource {
             throw error as? SuperdiveError ?? SuperdiveError.permission("Microphone")
         }
         self.pipeline = pipeline
-        if echoCancellation { watchRoute() }
+        watchRoute()
         return capture
     }
 
@@ -145,13 +155,14 @@ public actor MicrophoneSource: AudioCaptureSource {
 
     // MARK: Echo
 
-    private func wantsVoiceProcessing() -> Bool {
+    private func wantsVoiceProcessing(route: OutputRoute = OutputRouteReader.current(),
+                                      playing: Bool = OutputRouteReader.otherProcessPlaying()) -> Bool {
         guard echoCancellation else { return false }
-        return policy.wants(route: OutputRouteReader.current(), otherAudioPlaying: OutputRouteReader.otherProcessPlaying(),
-                            at: .now)
+        return policy.wants(route: route, otherAudioPlaying: playing, at: .now)
     }
 
-    /// Once a second: when voice processing should come on or go off, the engine is rebuilt for it.
+    /// Once a second: when voice processing should come on or go off, the engine is rebuilt for it. Speakers playing
+    /// with voice processing not (yet) running are noted (`speakersUnprotected`).
     private func watchRoute() {
         routeWatch?.cancel()
         routeWatch = Task { [weak self] in
@@ -164,7 +175,10 @@ public actor MicrophoneSource: AudioCaptureSource {
     }
 
     private func checkRoute() async {
-        guard pipeline != nil, wantsVoiceProcessing() != voiceProcessing else { return }
+        guard pipeline != nil else { return }
+        let route = OutputRouteReader.current(), playing = OutputRouteReader.otherProcessPlaying()
+        if route.isOpenAir, playing, !voiceProcessing { unprotectedAt.withLock { $0 = .now } }
+        guard wantsVoiceProcessing(route: route, playing: playing) != voiceProcessing else { return }
         await configurationChanged()
     }
 

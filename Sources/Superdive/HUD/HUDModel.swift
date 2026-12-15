@@ -67,6 +67,31 @@ enum OrbState: Equatable, Sendable {
 
 enum OrbMotion: Equatable, Sendable { case still, pulse, spin }
 
+/// When the session panel follows the pointer to the display the user is on (the HUD controller asks at each change):
+/// as a new request is taken (`HUDModel.takesNewRequest`) or its words or the text field come (`givesNewRequest`), and
+/// as a task starts for a request neither saw, a sentence that came whole (committed with no words seen before it). A
+/// correction starts no task, so it stays where the task's panel is.
+@MainActor
+struct PointerFollow {
+    private var took = false
+    private var gave = false
+    /// The words or the text field of a request were followed since the last task started.
+    private var followed = false
+    private var tasksStarted = 0
+
+    mutating func follows(_ model: HUDModel) -> Bool {
+        let takes = model.takesNewRequest
+        let gives = model.givesNewRequest
+        let started = model.session.tasksStarted
+        let follow = takes && !took || gives && !gave || started != tasksStarted && !followed
+        took = takes
+        gave = gives
+        followed = gives || followed && started == tasksStarted
+        tasksStarted = started
+        return follow
+    }
+}
+
 /// What the orb's right-click menu and its VoiceOver actions offer.
 enum OrbAction: Equatable, Hashable, Sendable {
     case open, resume, stop, close
@@ -236,16 +261,19 @@ final class HUDModel {
 
     /// What the orb shows for the current phase, or nil when the panel must show in full: the user's turn (a review,
     /// a pause that came by itself, a teach step, the text field, a correction by voice), the words of a request being
-    /// spoken, a failure and an answer to read.
+    /// spoken or a notice, a failure and an answer to read.
     var orbState: OrbState? {
         // Telling a running task what to change, in the field or by voice, is the user's turn: Stop, Resume, the plan and
         // what they're saying stay in sight.
         if isComposing { return nil }
+        // At rest: the ring while the open mic listens on through a stop or a plain Done.
+        let rest: OrbState = session.micLive ? .listening : .idle
         switch phase {
-        case .idle, .stopped: return .idle
-        case .done: return reply == nil ? .idle : nil
+        case .idle, .stopped: return rest
+        case .done: return reply == nil ? rest : nil
         case .listening:
-            guard !isTaskActive, !session.hasTask else { return nil }
+            // A notice (a sentence that went unheard) shows the panel, as on a pause.
+            guard !isTaskActive, !session.hasTask, session.notice == nil else { return nil }
             // A request spoken from the orb: the ring until words come, then the panel, so what is heard is in sight
             // before it runs (as a typed request is, in the field).
             return session.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .listening : nil
@@ -277,6 +305,16 @@ final class HUDModel {
     var takesNewRequest: Bool {
         (phase == .listening || phase == .composing) && !isTaskActive && !session.hasTask
     }
+
+    /// A new request's words are coming or the text field is open. The open mic listens all session, so its requests
+    /// begin here, and the panel follows the pointer again.
+    var givesNewRequest: Bool {
+        takesNewRequest && (phase == .composing || !session.partialTranscript.isEmpty)
+    }
+
+    /// No task and no task's result on show, also while the open mic listens: a panel moved aside for a target goes
+    /// back to its anchor.
+    var restsAtAnchor: Bool { taskPhase == .idle && !isTaskActive && !session.hasTask }
 
     /// The panel is minimized to the orb and nothing needs the user.
     var showsOrb: Bool { minimized && orbState != nil }
@@ -322,6 +360,15 @@ final class HUDModel {
         case .failed: outcomeText
         case .stopped: outcomeText.isEmpty ? "Stopped." : outcomeText
         }
+    }
+
+    /// What the listening strip shows: its lead (the correction prompt during a task, otherwise "Listening…", or the open
+    /// mic's notice until words come, as on `stripText`) and the words being said. `isNotice`: the lead is a notice.
+    var listeningLine: (lead: String, words: String, isNotice: Bool) {
+        let words = session.partialTranscript
+        if isTaskActive { return (HUDCopy.correctionPrompt, words, false) }
+        let notice = words.isEmpty && session.notice != nil
+        return (notice ? stripText : HUDCopy.listening, words, notice)
     }
 
     var progressText: String? {
@@ -410,7 +457,7 @@ final class HUDModel {
             shownState = nil
         }
         if terminal.contains(state), isComposing { cancelComposing() }
-        if state == .paused { cancelCountdown(decline: previous == .confirming) }
+        if state == .paused { cancelCountdown() }
         if state != .confirming, review != nil, state != .paused { clearReview() }
         // Idle after a finished task keeps the outcome on screen until dismissed.
         if state == .idle, outcome != nil { return }
@@ -484,10 +531,11 @@ final class HUDModel {
         review = nil
     }
 
-    private func cancelCountdown(decline: Bool) {
+    private func cancelCountdown() {
         guard countdown != nil, review != nil else { return }
-        // Any takeover cancels a countdown: the step does not go ahead.
-        if decline { answer(false) } else { clearReview() }
+        // Any takeover cancels a countdown: the step doesn't go ahead by itself. It isn't declined either, which would
+        // end the task (Talk's own modifier is a takeover): the session holds it for an explicit answer after Resume.
+        clearReview()
     }
 
     // MARK: Buttons
@@ -678,14 +726,17 @@ final class HUDModel {
         return true
     }
 
-    /// The mic button during a task: pause, then listen for the correction. The open mic doesn't pause: a correction
-    /// said while the task runs is applied as it goes.
+    /// The mic button during a task: pause, then listen for the correction. Also a task still being prepared, before
+    /// its first state (`session.hasTask`): it is paused as soon as its run exists. The open mic doesn't pause: a
+    /// correction said while the task runs is applied as it goes.
     func correctByVoice() {
         if openMic {
             if !session.micLive { session.setMicMuted(false) }
             return
         }
-        if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
+        if [.routing, .acting, .waiting, .planning].contains(pilotState) || (session.hasTask && !isTaskActive) {
+            session.pause()
+        }
         session.startListening()
     }
 
@@ -752,8 +803,8 @@ final class HUDModel {
             focusToken += 1
             return
         }
-        // Pausing stops the Pilot's typing at its next character (the brake): the field takes the keyboard only once it
-        // has stopped, so none of it can land here (and a typed Return can't submit it).
+        // Pausing stops the Pilot's typing before its next posted event (the brake): the field takes the keyboard only
+        // once it has stopped, so none of it can land here (and a typed Return can't submit it).
         let generation = composeGeneration
         Task {
             await session.untilActionsFinish()

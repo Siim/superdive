@@ -13,12 +13,13 @@ public enum Grounding {
                       height: abs(bottom - top) * display.height)
     }
 
-    /// An [x, y] fraction of the frame's screenshot (a step's `path` point, or `at`) in global points.
+    /// An [x, y] fraction of the frame's screenshot (a step's `path` point, or `at`) in global points, on the display: 1
+    /// is its last point, never its far edge, which is the first of a display beyond it.
     public static func point(fraction: [Double], in frame: Frame) -> CGPoint? {
         guard fraction.count == 2 else { return nil }
         let display = frame.displayFrame
-        return CGPoint(x: display.minX + clamp(fraction[0]) * display.width,
-                       y: display.minY + clamp(fraction[1]) * display.height)
+        return CGPoint(x: min(display.minX + clamp(fraction[0]) * display.width, display.maxX - 1),
+                       y: min(display.minY + clamp(fraction[1]) * display.height, display.maxY - 1))
     }
 
     /// A step's `at` in global points: a point becomes a `pointSide` square around it, and a box

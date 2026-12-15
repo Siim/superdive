@@ -48,7 +48,7 @@ A step waits for your review when any of these hold:
 
 The review card names the action and, when Superdive knows them, the window and app it happens in, the recipient as the app's own field shows it, the subject, a preview of the message and any amount to pay. The approve button always names the action (**Send email**, **Delete**, **Pay**, **Post**, **Submit**); there is no plain OK. Escape or **Cancel** declines and stops the task. Return never approves.
 
-By default every review waits for your answer. With **Count down, then go ahead** (Settings › Staying in control, 3 to 30 seconds, 8 by default), the card goes ahead at the end of the countdown unless you cancel. Moving the mouse onto the card or pressing a key doesn't approve it, and any takeover cancels the countdown. A countdown is never used:
+By default every review waits for your answer. With **Count down, then go ahead** (Settings › Staying in control, 3 to 30 seconds, 8 by default), the card goes ahead at the end of the countdown unless you cancel. Moving the mouse onto the card or pressing a key doesn't approve it, and any takeover stops the countdown without declining the step: the task pauses, and on Resume the card shows again and waits for your explicit answer. A countdown is never used:
 
 - in a sensitive app or an editor's terminal;
 - for deleting several selected items;
@@ -100,7 +100,7 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 | Waiting for a loading screen before re-planning | 8 s | Not in Settings |
 | A Brain turn that sends nothing | 30 s, then it re-plans (90 s for "think hard") | Not in Settings |
 
-When a step says what should show, the screen is checked for it before the next step. A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Typed text with characters missing is selected and typed over once, slowly, only when the field holds nothing but what arrived and the text has no line break. Nothing else is repeated: if a result can't be seen, the Brain re-plans from the screen.
+When a step says what should show, the screen is checked for it before the next step. A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Nothing else is repeated, typed text included: it is never selected and typed over by itself. If characters went missing, or any other result can't be seen, the Brain re-plans from the screen.
 
 ## What is sent where
 
