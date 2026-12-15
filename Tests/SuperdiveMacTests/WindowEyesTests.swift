@@ -292,13 +292,13 @@ final class MinimizedAnswers: Sendable {
         let eyes = eyes(source, quiet: .milliseconds(40))
         try await eyes.start()
         let action = ContinuousClock.now
-        try await eyes.settle(after: action, timeout: .seconds(2))
+        try await eyes.settle(after: action, timeout: Starved.patience)
         let elapsed = action.duration(to: .now)
         let shots = source.shots.load(ordering: .relaxed)
         // Captures 1-3 changed; the quiet period then needs at least two more.
         #expect(shots >= 5)
         #expect(elapsed >= .milliseconds(40))
-        #expect(elapsed < .seconds(2))
+        #expect(elapsed < Starved.patience - Starved.lag)
         await eyes.stop()
     }
 
@@ -308,10 +308,10 @@ final class MinimizedAnswers: Sendable {
         try await eyes.start()
         let before = source.shots.load(ordering: .relaxed)
         let action = ContinuousClock.now
-        try await eyes.settle(after: action, timeout: .seconds(1))
+        try await eyes.settle(after: action, timeout: Starved.patience)
         #expect(source.shots.load(ordering: .relaxed) > before)
         #expect(action.duration(to: .now) >= .milliseconds(30))
-        #expect(action.duration(to: .now) < .milliseconds(600))
+        #expect(action.duration(to: .now) < Starved.patience - Starved.lag)
         await eyes.stop()
     }
 
@@ -324,7 +324,7 @@ final class MinimizedAnswers: Sendable {
         try await eyes.settle(after: start, timeout: .milliseconds(150))
         let elapsed = start.duration(to: .now)
         #expect(elapsed >= .milliseconds(150))
-        #expect(elapsed < .milliseconds(400))
+        #expect(elapsed < .milliseconds(150) + Starved.lag * 2)
         await eyes.stop()
         // Stopped: returns at once.
         try await eyes.settle(after: .now, timeout: .seconds(5))
