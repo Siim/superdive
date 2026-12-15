@@ -590,13 +590,16 @@ import Testing
     /// takes a while doesn't close the session under the turn that re-plans.
     @Test func aDroppedTurnNoLongerTimesOut() async throws {
         let process = SessionProcess(turns: [Self.firstStepOnly, ClaudeStream.turn(Self.escapeLines)])
-        let session = try Self.session(process, timeout: .milliseconds(500), interruptTimeout: .seconds(30))
+        // Long enough for a starved runner to read the first step and drop the turn before it.
+        let timeout = Starved.lag
+        let session = try Self.session(process, timeout: timeout, interruptTimeout: .seconds(30))
+        let started = ContinuousClock.now
         var consumer = Consumer(session.turn(BrainRequest(task: "x")))
         #expect(await consumer.next() == Self.calculatorEvents[0])
         await consumer.cancel()
         #expect(await brainEventually { process.interrupts.count == 1 })
-        // Well past the turn's own deadline, its result still to come: nothing happens.
-        try await Task.sleep(for: .seconds(1))
+        // Past the turn's own deadline, its result still to come: nothing happens.
+        try await Task.sleep(until: started + timeout + .milliseconds(250))
         #expect(await session.isOpen)
         #expect(!process.terminated)
         #expect(await session.unansweredTurns == 1)
@@ -616,16 +619,19 @@ import Testing
     @Test(arguments: [false, true])
     func anInterruptedTurnsResultHasADeadline(resultComes: Bool) async throws {
         let process = SessionProcess(turns: [Self.firstStepOnly, resultComes ? ClaudeStream.turn(Self.escapeLines) : []])
-        let session = try Self.session(process, timeout: .seconds(30), interruptTimeout: .milliseconds(300))
+        // Long enough for a starved runner to send the next turn, and read a result that comes, before it.
+        let deadline = Starved.lag
+        let session = try Self.session(process, timeout: .seconds(30), interruptTimeout: deadline)
         var consumer = Consumer(session.turn(BrainRequest(task: "x")))
         #expect(await consumer.next() == Self.calculatorEvents[0])
+        let dropped = ContinuousClock.now
         await consumer.cancel()
         #expect(await brainEventually { process.interrupts.count == 1 })
         if resultComes { process.emit(Self.cutOff) }
         let second = session.turn(BrainRequest(task: "x", replanReason: "r"))
         #expect(await brainEventually { process.messages.count == 2 })
         guard resultComes else {
-            let closed = await brainEventually { process.terminated }
+            let closed = await Starved.eventually { process.terminated }
             #expect(closed)
             if !closed { await session.close() }
             #expect(await brainCollect(second).error as? SuperdiveError == .timeout("Claude Code"))
@@ -633,7 +639,7 @@ import Testing
             return
         }
         #expect(await brainCollect(second).events == Self.escapeEvents)
-        try await Task.sleep(for: .milliseconds(600)) // past the interrupt's deadline
+        try await Task.sleep(until: dropped + deadline + .milliseconds(250)) // past the interrupt's deadline
         #expect(await session.isOpen)
         #expect(!process.terminated)
         await session.close()
