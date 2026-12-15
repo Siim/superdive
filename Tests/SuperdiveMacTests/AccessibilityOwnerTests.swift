@@ -45,8 +45,9 @@ import Testing
     }
 
     /// A window-list entry as `CGWindowListCopyWindowInfo` gives it.
-    private static func window(pid: pid_t, _ frame: CGRect, alpha: Double = 1) -> [String: Any] {
+    private static func window(pid: pid_t, _ frame: CGRect, alpha: Double = 1, layer: Int = 0) -> [String: Any] {
         [kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowAlpha as String: NSNumber(value: alpha),
+         kCGWindowLayer as String: NSNumber(value: layer),
          kCGWindowBounds as String: frame.dictionaryRepresentation as NSDictionary]
     }
 
@@ -95,5 +96,64 @@ import Testing
         // An outer folder named like an app that isn't one keeps the process's own bundle ID.
         let fake = URL(fileURLWithPath: "/nonexistent/Fake.app/Contents/Library/LoginItems/Helper.app")
         #expect(AXAccessibility.owningAppBundleID(bundleURL: fake, bundleID: "com.example.helper") == "com.example.helper")
+    }
+
+    @Test func ownProcessElementsAreNeverMessagedThroughAX() async {
+        let own = AXUIElementCreateApplication(AX.ownPID)
+        #expect(AX.isOwnProcess(own))
+        #expect(!AX.isOwnProcess(AXUIElementCreateSystemWide()))
+        #expect(AX.attribute(own, AX.role) == nil)
+        let values = AX.values(own, [AX.role, AX.title])
+        #expect(values.count == 2)
+        #expect(values.allSatisfy { $0 == nil })
+        #expect(AX.actions(own).isEmpty)
+        #expect(AX.children(own, limit: 10).isEmpty)
+        #expect(LiveAXReader().element(in: own, at: CGPoint(x: 10, y: 10)) == nil)
+        let recipient = RecipientField.read(pid: AX.ownPID)
+        #expect(recipient.window == nil && recipient.recipient == nil)
+
+        let ax = AXAccessibility()
+        #expect(await ax.raise(pid: AX.ownPID) == false)
+        var elementValues = [AnyObject?](repeating: nil, count: AX.elementAttributes.count)
+        elementValues[0] = "AXButton" as NSString
+        let info = AXNodeInfo(values: elementValues)
+        let registered = ax.queue.sync {
+            ax.makeElement(own, info: info, snapshot: 1, id: 0, inWebArea: false, actions: [AX.press], label: .some("Own"))
+        }
+        #expect(await ax.press(registered) == .unknownElement)
+
+        defer { AXAccessibility.setOwnKeyboardFocus(false) }
+        AXAccessibility.setOwnKeyboardFocus(true)
+        #expect(AXAccessibility.ownProcessHoldsKeyboardFocus())
+        AXAccessibility.setOwnKeyboardFocus(false)
+        #expect(!AXAccessibility.ownProcessHoldsKeyboardFocus())
+    }
+
+    @Test func hitTestNeverTargetsSystemWideOverOwnWindows() {
+        let me: pid_t = 10
+        let point = CGPoint(x: 500, y: 500)
+        let safari = Self.window(pid: 50, CGRect(x: 0, y: 0, width: 1000, height: 1000))
+        let hud = Self.window(pid: me, CGRect(x: 400, y: 400, width: 300, height: 200), layer: 3)
+
+        let overlayOnly = [
+            Self.window(pid: me, CGRect(x: 0, y: 0, width: 1000, height: 1000), layer: AXAccessibility.overlayWindowLayer),
+            safari,
+        ]
+        #expect(AXAccessibility.hitTestTarget(at: point, in: overlayOnly, ownPID: me) == .systemWide)
+
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [hud, safari], ownPID: me) == .application(50))
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [hud], ownPID: me) == .skip)
+
+        let settings = Self.window(pid: me, CGRect(x: 400, y: 400, width: 300, height: 300), layer: 0)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [settings, safari], ownPID: me) == .skip)
+
+        let popup = Self.window(pid: 40, CGRect(x: 450, y: 450, width: 200, height: 200), layer: 101)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [popup, hud, safari], ownPID: me) == .application(40))
+
+        let distantHUD = Self.window(pid: me, CGRect(x: 0, y: 0, width: 100, height: 100), layer: 3)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [distantHUD, safari], ownPID: me) == .systemWide)
+
+        let transparentHUD = Self.window(pid: me, CGRect(x: 400, y: 400, width: 300, height: 200), alpha: 0, layer: 3)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [transparentHUD, safari], ownPID: me) == .systemWide)
     }
 }

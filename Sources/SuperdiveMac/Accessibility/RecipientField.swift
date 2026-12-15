@@ -151,6 +151,7 @@ public enum RecipientField {
     /// the main thread.
     public static func read(pid: pid_t, timeout: Float = 0.25,
                             budget: Duration = .milliseconds(300)) -> (window: String?, recipient: String?) {
+        guard pid > 0, pid != AX.ownPID else { return (nil, nil) }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, timeout)
         guard let window = AX.element(AX.attribute(application, AX.focusedWindow)) else { return (nil, nil) }

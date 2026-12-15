@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import SuperdiveCore
+import Synchronization
 
 /// Accessibility reads for grounding, on one serial queue with short messaging timeouts.
 ///
@@ -40,6 +41,26 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     private var owners: [pid_t: (bundleID: String?, at: ContinuousClock.Instant)] = [:]
     /// Which apps own menu-bar extras, shared with the background discovery in `AXLabelled.swift`.
     let extrasOwners = ExtrasOwnerCache()
+
+    private static let ownKeyboardFocus = Mutex(false)
+
+    /// Tracks whether Superdive's own panel temporarily holds key-window focus so background AX reads avoid
+    /// `systemWide`'s `AXFocusedUIElement`, which would hit our SwiftUI views off the main thread.
+    public static func setOwnKeyboardFocus(_ active: Bool) {
+        ownKeyboardFocus.withLock { $0 = active }
+    }
+
+    static func ownProcessHoldsKeyboardFocus() -> Bool {
+        ownKeyboardFocus.withLock { $0 }
+    }
+
+    static let overlayWindowLayer = Int(CGWindowLevelForKey(.screenSaverWindow))
+
+    enum HitTestTarget: Equatable {
+        case systemWide
+        case application(pid_t)
+        case skip
+    }
 
     public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(60)) {
         self.messagingTimeout = messagingTimeout
@@ -149,7 +170,8 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// AXPress on a registry element.
     public func press(_ element: UIElement) async -> PressResult {
         await onQueue {
-            guard let live = self.registry.value(snapshot: element.snapshot, id: element.id) else { return .unknownElement }
+            guard let live = self.registry.value(snapshot: element.snapshot, id: element.id),
+                  !AX.isOwnProcess(live) else { return .unknownElement }
             switch AXUIElementPerformAction(live, AX.press as CFString) {
             case .success: return .pressed
             case .cannotComplete: return .timedOut
@@ -177,9 +199,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     public func scrollPane(at point: CGPoint) async -> ScrollPane? {
         guard point.x.isFinite, point.y.isFinite else { return nil }
         return await onQueue {
-            var raw: AXUIElement?
-            guard AXUIElementCopyElementAtPosition(self.systemWide, Float(point.x), Float(point.y), &raw) == .success else { return nil }
-            var current = raw
+            var current = self.elementAtPosition(point)
             for _ in 0..<20 {
                 guard let element = current else { return nil }
                 let values = AX.values(element, [AX.role, AX.parent, AX.verticalScrollBar])
@@ -243,6 +263,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     @discardableResult
     public func raise(pid: pid_t) async -> Bool {
         await onQueue {
+            guard pid > 0, pid != AX.ownPID else { return false }
             let app = self.appElement(pid)
             return AXUIElementSetAttributeValue(app, AX.frontmost as CFString, kCFBooleanTrue) == .success
         }
@@ -270,7 +291,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// Turns on the AX tree of Chromium and Electron apps, once per pid. Returns true the first time.
     @discardableResult
     private func prepare(_ pid: pid_t) -> Bool {
-        guard pid > 0, !preparedPIDs.contains(pid) else { return false }
+        guard pid > 0, pid != AX.ownPID, !preparedPIDs.contains(pid) else { return false }
         preparedPIDs.insert(pid)
         if preparedPIDs.count > 256 { preparedPIDs = [pid] }
         guard let running = NSRunningApplication(processIdentifier: pid) else { return false }
@@ -293,19 +314,29 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     func focusedAppElement() -> AXUIElement? {
         if let app = AX.element(AX.attribute(systemWide, AX.focusedApplication)), let pid = AX.pid(app) {
+            guard pid != AX.ownPID else { return nil }
             prepare(pid)
             AXUIElementSetMessagingTimeout(app, messagingTimeout)
             return app
         }
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != AX.ownPID else { return nil }
         prepare(pid)
         return appElement(pid)
     }
 
     private func focusedAXElement() -> AXUIElement? {
-        if let focused = AX.element(AX.attribute(systemWide, AX.focusedUIElement)) { return focused }
-        guard let app = focusedAppElement() else { return nil }
-        return AX.element(AX.attribute(app, AX.focusedUIElement))
+        if let app = focusedAppElement(),
+           let focused = AX.element(AX.attribute(app, AX.focusedUIElement)),
+           !AX.isOwnProcess(focused) {
+            return focused
+        }
+        guard !Self.ownProcessHoldsKeyboardFocus(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier != AX.ownPID,
+              AX.element(AX.attribute(systemWide, AX.focusedApplication)).flatMap(AX.pid) != AX.ownPID,
+              let focused = AX.element(AX.attribute(systemWide, AX.focusedUIElement)),
+              !AX.isOwnProcess(focused) else { return nil }
+        return focused
     }
 
     private func frontmostAppOnQueue() -> AppInfo? {
@@ -412,17 +443,57 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return false
     }
 
-    private func hitTest(_ point: CGPoint) -> UIElement? {
-        guard point.x.isFinite, point.y.isFinite else { return nil }
-        var raw: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &raw) == .success,
-              var hit = raw else { return nil }
-        // The first contact with a Chromium or Electron app turns its tree on; the hit is then worth repeating.
-        if let pid = AX.pid(hit), prepare(pid) {
-            var again: AXUIElement?
-            if AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &again) == .success, let again {
-                hit = again
+    /// Selects `.systemWide`, a specific window's `.application(pid)`, or `.skip` so `systemWide` hit-testing never
+    /// reaches Superdive's own AppKit/SwiftUI views off the main thread.
+    static func hitTestTarget(at point: CGPoint, in windows: [[String: Any]], ownPID: pid_t) -> HitTestTarget {
+        var candidate: HitTestTarget?
+        var ownsVisibleWindowAtPoint = false
+        for window in windows {
+            guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber).map({ pid_t($0.int32Value) }),
+                  pid > 0 else { continue }
+            if let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
+            guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  frame.contains(point) else { continue }
+            let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if pid == ownPID {
+                // Transparent click-through overlay panels live at `.screenSaver` layer and refuse AX hit-testing.
+                if layer >= overlayWindowLayer { continue }
+                ownsVisibleWindowAtPoint = true
+                if candidate == nil, layer <= 0 { candidate = .skip }
+                continue
             }
+            if candidate == nil { candidate = .application(pid) }
+        }
+        guard ownsVisibleWindowAtPoint else { return .systemWide }
+        return candidate ?? .skip
+    }
+
+    private func elementAtPosition(_ point: CGPoint) -> AXUIElement? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let root: AXUIElement
+        switch Self.hitTestTarget(at: point, in: windows, ownPID: AX.ownPID) {
+        case .systemWide:
+            root = systemWide
+        case .application(let pid):
+            guard pid > 0, pid != AX.ownPID else { return nil }
+            root = appElement(pid)
+        case .skip:
+            return nil
+        }
+        var raw: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &raw) == .success,
+              let hit = raw, !AX.isOwnProcess(hit) else { return nil }
+        return hit
+    }
+
+    private func hitTest(_ point: CGPoint) -> UIElement? {
+        guard var hit = elementAtPosition(point) else { return nil }
+        // The first contact with a Chromium or Electron app turns its tree on; the hit is then worth repeating.
+        if let pid = AX.pid(hit), prepare(pid), let again = elementAtPosition(point) {
+            hit = again
         }
 
         // Ancestor chain from the hit up to the web area or window, reading only role, subrole and parent.
