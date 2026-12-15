@@ -1,0 +1,92 @@
+@preconcurrency import AVFoundation
+import Foundation
+import SkycloneCore
+
+/// The default input device through AVAudioEngine, as 16 kHz mono Int16 40 ms chunks.
+/// The device is open only between `start()` and `stop()`. Audio stays in memory.
+public actor MicrophoneSource: AudioCaptureSource {
+    private var engine: AVAudioEngine?
+    private var pipeline: AudioPipeline?
+    private var configurationObserver: (any NSObjectProtocol)?
+
+    public init() {}
+
+    public func start() async throws -> AudioCapture {
+        stop()
+        try await Self.requireAccess()
+
+        let engine = AVAudioEngine()
+        let (pipeline, capture) = AudioPipeline.make()
+        do {
+            try Self.tap(engine, into: pipeline)
+            engine.prepare()
+            try engine.start()
+        } catch {
+            engine.inputNode.removeTap(onBus: 0)
+            pipeline.finish()
+            throw error as? SkycloneError ?? SkycloneError.permission("Microphone")
+        }
+        self.engine = engine
+        self.pipeline = pipeline
+        // A device change (headphones, a new default input) stops the engine. Tap again with the new format.
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            Task { await self?.restartAfterConfigurationChange() }
+        }
+        return capture
+    }
+
+    public func stop() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        configurationObserver = nil
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        engine = nil
+        pipeline?.finish()
+        pipeline = nil
+    }
+
+    private func restartAfterConfigurationChange() {
+        guard let engine, let pipeline else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        do {
+            try Self.tap(engine, into: pipeline)
+            engine.prepare()
+            try engine.start()
+        } catch {
+            stop()
+        }
+    }
+
+    private static func tap(_ engine: AVAudioEngine, into pipeline: AudioPipeline) throws {
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw SkycloneError.refused("No microphone is connected.")
+        }
+        // Built outside the actor so the audio thread never needs the actor's executor.
+        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: makeTapBlock(pipeline))
+    }
+
+    private nonisolated static func makeTapBlock(_ pipeline: AudioPipeline) -> AVAudioNodeTapBlock {
+        { buffer, _ in pipeline.process(buffer) }
+    }
+
+    /// Asks once; throws `SkycloneError.permission("Microphone")` when access is denied or restricted.
+    public static func requireAccess() async throws {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return
+        case .notDetermined:
+            if await AVCaptureDevice.requestAccess(for: .audio) { return }
+            throw SkycloneError.permission("Microphone")
+        default:
+            throw SkycloneError.permission("Microphone")
+        }
+    }
+}
