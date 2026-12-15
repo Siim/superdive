@@ -193,20 +193,41 @@ private func until(_ condition: () -> Bool) async {
     @Test func aLessonIsTheUsersAcrossItsSteps() {
         var watch = TaskWatch()
         _ = pass([.state(.routing), .plan(Plan(steps: [file])), .step(index: 0, file), .state(.acting)], &watch)
-        #expect(watch.teaching, "locating a point target never acts")
+        #expect(!watch.teaching, "the Pilot is looking for the target, and scrolls when it can't see it")
+        #expect(!watch.pointerFree, "the user's input pauses it as usual")
         _ = pass([.annotation(.zero, label: "Click File"), .state(.waiting)], &watch)
-        #expect(watch.teaching)
+        #expect(watch.teaching, "the circle is up: the user's turn")
         // The rest of the plan streams in while the user clicks.
         _ = pass([.plan(Plan(steps: [file, export]))], &watch)
         #expect(watch.teaching)
-        // The user did it; the Pilot moves on and locates the next point while they keep moving the pointer.
-        _ = pass([.stepFinished(index: 0), .step(index: 1, export), .state(.acting)], &watch)
-        #expect(watch.teaching)
+        _ = watch.passes(.stepFinished(index: 0))
+        #expect(watch.teaching, "the user may go on until the Pilot moves on")
+        // The Pilot locates the next point: the user may keep moving the pointer, but a click, scroll or key pauses.
+        _ = pass([.step(index: 1, export), .state(.acting)], &watch)
+        #expect(!watch.teaching)
+        #expect(watch.pointerFree)
         _ = pass([.annotation(.zero, label: "Click Export"), .state(.waiting), .stepFinished(index: 1)], &watch)
         #expect(watch.teaching)
+        #expect(!watch.pointerFree)
         // A step that acts ends it before it acts.
         _ = pass([.plan(Plan(steps: [file, export, send])), .step(index: 2, send)], &watch)
         #expect(!watch.teaching)
+        #expect(!watch.pointerFree)
+    }
+
+    @Test func aScrollToFindTheNextPointEndsThePointersFreedom() {
+        var watch = TaskWatch()
+        _ = pass([.plan(Plan(steps: [file, export])), .step(index: 0, file), .annotation(.zero, label: "Click File"),
+                  .stepFinished(index: 0), .step(index: 1, export)], &watch)
+        #expect(watch.pointerFree)
+        _ = watch.passes(.note("Scrolling to look for Export…"))
+        #expect(!watch.pointerFree)
+        #expect(!watch.teaching)
+        // A lesson's first step, or one after a step that acted, never starts with it.
+        var fresh = TaskWatch()
+        _ = pass([.plan(Plan(steps: [send, export])), .step(index: 0, send), .target(.zero, label: "Send"),
+                  .stepFinished(index: 0), .step(index: 1, export)], &fresh)
+        #expect(!fresh.pointerFree)
     }
 
     @Test func aPlanThatOnlyPointsIsTheUsersWithoutWaitingForThem() {
@@ -214,23 +235,30 @@ private func until(_ condition: () -> Bool) async {
         let apple = Step(kind: .point, target: "the Apple menu")
         _ = pass([.state(.routing), .note("Fast path"), .plan(Plan(steps: [apple])), .step(index: 0, apple),
                   .state(.acting)], &watch)
-        #expect(watch.teaching, "Setup's first task: moving the pointer doesn't pause it")
+        #expect(!watch.teaching, "\"show me\" while the Pilot looks for it: the user's input still pauses it")
+        _ = watch.passes(.annotation(.zero, label: "the Apple menu"))
+        #expect(watch.teaching, "Setup's first task: once it is circled, moving the pointer doesn't pause it")
         // A plan that also clicks: its point steps are the Pilot's work like any other.
         _ = pass([.plan(Plan(steps: [apple, send]))], &watch)
         #expect(!watch.teaching)
         var mixed = TaskWatch()
-        _ = pass([.plan(Plan(steps: [apple, send])), .step(index: 0, apple)], &mixed)
+        _ = pass([.plan(Plan(steps: [apple, send])), .step(index: 0, apple), .annotation(.zero, label: "x")], &mixed)
         #expect(!mixed.teaching)
     }
 
     @Test func aNewRunOrTheEndStartsOver() {
         var watch = TaskWatch()
-        _ = pass([.plan(Plan(steps: [export])), .step(index: 0, export)], &watch)
+        _ = pass([.plan(Plan(steps: [export])), .step(index: 0, export), .annotation(.zero, label: "Click Export")], &watch)
         #expect(watch.teaching)
         _ = watch.passes(.state(.stopped))
         #expect(!watch.teaching)
-        _ = pass([.plan(Plan(steps: [export])), .step(index: 0, export)], &watch)
+        _ = pass([.plan(Plan(steps: [export])), .step(index: 0, export), .annotation(.zero, label: "Click Export")],
+                 &watch)
         _ = watch.passes(.state(.routing))
+        #expect(!watch.teaching)
+        // A teach step after a step that acted starts with its own annotation, not with the step.
+        _ = pass([.plan(Plan(steps: [send, export])), .step(index: 0, send), .target(.zero, label: "Send"),
+                  .stepFinished(index: 0), .step(index: 1, export)], &watch)
         #expect(!watch.teaching)
     }
 
@@ -431,12 +459,50 @@ private func until(_ condition: () -> Bool) async {
         #expect(card.approve == "Send email", "the app on screen picks the verb")
         #expect(card.rows.first == ReviewSummary.Row(label: "In", value: "Re: Lunch on Friday · Mail"))
         #expect(card.rows.contains { $0.label == "Message" })
-        // A typed recipient is the destination; no "In" row then.
+        // A typed recipient the screen didn't confirm is only what was typed; the place still says where.
         let to = Step(kind: .type, target: "the To field", text: "Anna Kask")
         let withRecipient = ReviewSummary.make(step: send, plan: Plan(steps: [to, body, send]), index: 2, app: nil,
                                                place: place)
-        #expect(withRecipient.rows.first == ReviewSummary.Row(label: "To", value: "Anna Kask"))
-        #expect(!withRecipient.rows.contains { $0.label == "In" })
+        #expect(withRecipient.rows.map(\.label) == ["In", "To (as typed)", "Message"])
+        #expect(withRecipient.rows.contains(ReviewSummary.Row(label: "To (as typed)", value: "Anna Kask")))
+        #expect(withRecipient.title == "Send email?")
+    }
+
+    @Test func aRecipientOnScreenIsShownOnlyForStepsThatSend() {
+        // A To field elsewhere in the window says nothing about where a Delete goes.
+        let delete = Step(kind: .click, target: "the Delete button", risky: true)
+        let place = ReviewPlace(app: "Mail", window: "Inbox", recipient: "Anna Tamm")
+        let card = ReviewSummary.make(step: delete, plan: Plan(steps: [delete]), index: 0, app: nil, place: place)
+        #expect(card.title == "Delete?")
+        #expect(!card.rows.contains { $0.label == "To" })
+        #expect(card.rows.contains(ReviewSummary.Row(label: "In", value: "Inbox · Mail")))
+    }
+
+    @Test func theRecipientFieldAsTheScreenShowsItBeatsWhatThePlanTyped() {
+        let to = Step(kind: .type, target: "the To field", text: "Anna")
+        let body = Step(kind: .type, target: "the message body", text: "Running late")
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        let plan = Plan(steps: [to, body, send])
+        // Mail completed "Anna" to an old address of someone else.
+        let place = ReviewPlace(app: "Mail", window: "New Message", recipient: "Anna Tamm <anna.tamm@old.example>")
+        let card = ReviewSummary.make(step: send, plan: plan, index: 2, app: nil, place: place)
+        #expect(card.title == "Send email to Anna Tamm <anna.tamm@old.example>?")
+        #expect(card.rows == [
+            ReviewSummary.Row(label: "In", value: "New Message · Mail"),
+            ReviewSummary.Row(label: "To", value: "Anna Tamm <anna.tamm@old.example>"),
+            ReviewSummary.Row(label: "Message", value: "“Running late”"),
+        ])
+        // Nothing read back (an empty field, or none found): the typed text is shown as typed, never as where it goes.
+        let empty = ReviewSummary.make(step: send, plan: plan, index: 2, app: nil,
+                                       place: ReviewPlace(app: "Mail", window: "New Message", recipient: " \n"))
+        #expect(empty.title == "Send email?")
+        #expect(empty.rows.map(\.label) == ["In", "To (as typed)", "Message"])
+        #expect(empty.rows.contains(ReviewSummary.Row(label: "To (as typed)", value: "Anna")))
+        // A recipient on screen counts even when the plan typed none (a reply goes to the sender).
+        let reply = ReviewSummary.make(step: send, plan: Plan(steps: [body, send]), index: 1, app: nil,
+                                       place: ReviewPlace(app: "Mail", window: "Re: Lunch", recipient: "Mart Kask"))
+        #expect(reply.title == "Send email to Mart Kask?")
+        #expect(reply.rows.map(\.label) == ["In", "To", "Message"])
     }
 }
 
@@ -533,7 +599,12 @@ private func until(_ condition: () -> Bool) async {
         #expect(EventTrace.line(.step(index: 0, Step(kind: .openApp, app: "Calculator"))) == "step 1: Open Calculator")
         #expect(EventTrace.line(.outcome(.failed("Couldn't find Export."))) == "outcome FAILED: Couldn't find Export.")
         let timing = Timing(observe: .milliseconds(12), reflex: .milliseconds(340), act: .milliseconds(5))
-        #expect(EventTrace.line(.timing(timing)) == "timing observe 12 ms, decide 340 ms, act 5 ms")
+        #expect(EventTrace.line(.timing(timing)) == "timing click observe 12 ms, decide 340 ms, ground 0 ms, act 5 ms")
+        let verify = Timing(.verify, observe: .milliseconds(9), reflex: .milliseconds(210), usage: Usage(input: 900, output: 4))
+        #expect(EventTrace.line(.timing(verify))
+                == "timing verify observe 9 ms, decide 210 ms, ground 0 ms, act 0 ms, jev 900 in / 4 out")
+        #expect(EventTrace.line(.timing(Timing(.brain, firstStep: .milliseconds(2_900))))
+                == "timing brain first step 2900 ms, end -")
     }
 }
 

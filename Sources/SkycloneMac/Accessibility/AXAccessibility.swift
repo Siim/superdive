@@ -83,6 +83,22 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
     }
 
+    public func focusedWindowTitle() async -> String? {
+        await onQueue { self.focusedWindow().flatMap { AX.string(AX.attribute($0, AX.title)) } }
+    }
+
+    public func focusedWindowFrame() async -> CGRect? {
+        await onQueue {
+            guard let frame = self.focusedWindow().flatMap({ AXNodeInfo($0).frame }) else { return nil }
+            let visible = frame.intersection(AX.screensBounds())
+            return visible.isNull || visible.isEmpty ? nil : visible
+        }
+    }
+
+    public func pointerLocation() async -> CGPoint? {
+        CGEvent(source: nil)?.location
+    }
+
     public func summary(limit: Int) async -> [UIElement] {
         guard limit > 0 else { return [] }
         return await onQueue { self.walkFocusedWindow(limit: limit) }

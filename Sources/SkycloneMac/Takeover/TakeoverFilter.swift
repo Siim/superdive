@@ -6,6 +6,8 @@ public struct TakeoverFilter: Sendable {
     public enum Kind: Sendable, Equatable {
         case mouseMoved
         case mouseDown
+        /// The pointer moving with a button held: the user is dragging something, which changes the screen like a click.
+        case mouseDragged
         case scroll
         case keyDown(keyCode: Int64, isRepeat: Bool)
         case flagsChanged
@@ -52,8 +54,18 @@ public struct TakeoverFilter: Sendable {
     public var jitter: CGFloat
     /// Two Escapes within this many seconds stop the task.
     public var escapeWindow: Double
-    /// The user is meant to act (a teach step): only Escape twice counts, as a stop.
+    /// The user is meant to act (a teach step): only Escape twice counts, as a stop. A click, scroll or key that would
+    /// have been a takeover is remembered (`lastPassiveInput`), so an action the Pilot decided on before it can be held
+    /// back.
     public var passive = false
+    /// Between the steps of a lesson, while the Pilot looks for the next thing to show: the user moving the pointer on
+    /// from the step they just did is theirs, but a click, scroll or key is a takeover, since the Pilot may scroll to
+    /// look. Ignored while `passive`.
+    public var pointerFree = false
+    /// When (on `Input.time`'s clock) the user last clicked, scrolled or pressed a key while only `passive` kept that
+    /// from being a takeover. Nil until then. Pointer moves and a modifier key alone don't count: they change nothing on
+    /// screen an action could be blind to, and the user moves the pointer on from every step they do.
+    public private(set) var lastPassiveInput: Double?
     /// An explicit review waits for the user, who moves the pointer to the HUD to answer it. Pointer travel is theirs,
     /// and a modifier key alone is nothing, but a click or scroll outside the HUD, or any key but Escape, is
     /// `.leftReview`. Escape twice still stops. Takes precedence over `passive`.
@@ -90,11 +102,11 @@ public struct TakeoverFilter: Sendable {
 
     public mutating func handle(_ input: Input) -> Decision {
         switch input.kind {
-        case .mouseMoved, .mouseDown, .scroll:
+        case .mouseMoved, .mouseDown, .mouseDragged, .scroll:
             return handleMouse(input)
         case let .keyDown(keyCode, isRepeat):
             guard !input.isSynthetic else { return .ignore }
-            guard keyCode == Int64(KeyCodes.escape) else { return takeover() }
+            guard keyCode == Int64(KeyCodes.escape) else { return takeover(at: input.time, changesScreen: true) }
             if isRepeat { return .ignore }
             if let first = firstEscapeAt, input.time - first <= escapeWindow, input.time >= first {
                 firstEscapeAt = nil
@@ -110,15 +122,20 @@ public struct TakeoverFilter: Sendable {
                 firstEscapeAt = nil
                 return .ignore
             }
-            return takeover()
+            return takeover(at: input.time, changesScreen: false)
         }
     }
 
-    /// A takeover, unless the user is meant to act. Either way a stray key disarms a pending first Escape.
-    private mutating func takeover() -> Decision {
+    /// A takeover, unless the user is meant to act (remembered when it `changesScreen`: a click, scroll or key), or only
+    /// moved the pointer between a lesson's steps. Either way a stray key disarms a pending first Escape.
+    private mutating func takeover(at time: Double, changesScreen: Bool, isMove: Bool = false) -> Decision {
         firstEscapeAt = nil
         if reviewing { return .leftReview }
-        return passive ? .ignore : .takeover
+        if passive {
+            if changesScreen { lastPassiveInput = time }
+            return .ignore
+        }
+        return pointerFree && isMove ? .ignore : .takeover
     }
 
     private mutating func handleMouse(_ input: Input) -> Decision {
@@ -127,7 +144,7 @@ public struct TakeoverFilter: Sendable {
         // the next user move is measured from there.
         let ours = input.isSynthetic || input.isExcluded || excludedRects.contains { $0.contains(input.location) }
         let travel = !ours && input.kind == .mouseMoved && (reviewing || continuesTrip(input))
-        if ours || travel || (passive && !reviewing) {
+        if ours || travel {
             anchor = input.location
             return .ignore
         }
@@ -140,7 +157,8 @@ public struct TakeoverFilter: Sendable {
             guard hypot(input.location.x - previous.x, input.location.y - previous.y) > jitter else { return .ignore }
         }
         anchor = input.location
-        return takeover()
+        let isMove = input.kind == .mouseMoved
+        return takeover(at: input.time, changesScreen: !isMove, isMove: isMove)
     }
 
     /// In the pointer grace, a move that follows the last one within `tripGap` is still the trip back from the HUD.

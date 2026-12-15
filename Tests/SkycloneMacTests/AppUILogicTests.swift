@@ -184,13 +184,20 @@ import Testing
         Step(kind: .click, target: "the blue Send button in the Mail toolbar", risky: true),
     ])
 
-    @Test func sendingMailNamesTheRecipientAndUsesASpecificVerb() {
+    @Test func sendingMailUsesASpecificVerbAndSaysTheRecipientIsOnlyWhatWasTyped() {
         let summary = ReviewSummary.make(step: plan.steps[4], plan: plan, index: 4, app: nil)
-        #expect(summary.title == "Send email to Anna Kask?")
+        // The recipient field wasn't read off the screen: what was typed may have been completed to someone else.
+        #expect(summary.title == "Send email?")
         #expect(summary.approve == "Send email")
         #expect(summary.countdownVerb == "Sending")
-        #expect(summary.rows.map(\.label) == ["To", "Subject", "Message"])
+        #expect(summary.rows.map(\.label) == ["To (as typed)", "Subject", "Message"])
+        #expect(summary.rows[0].value == "Anna Kask")
         #expect(summary.rows[2].value == "“Hi Anna, I'm running late.”")
+        // Read off the screen, it names the recipient.
+        let read = ReviewSummary.make(step: plan.steps[4], plan: plan, index: 4, app: nil,
+                                      place: ReviewPlace(app: "Mail", window: "Running late", recipient: "Anna Kask"))
+        #expect(read.title == "Send email to Anna Kask?")
+        #expect(read.rows.map(\.label) == ["In", "To", "Subject", "Message"])
     }
 
     @Test func neverSaysOK() {
@@ -260,7 +267,15 @@ import Testing
 
     @Test func timingIsInMilliseconds() {
         let timing = Timing(observe: .milliseconds(42), reflex: .milliseconds(286), act: .microseconds(18_400))
-        #expect(HUDCopy.timing(timing) == "observe 42 · reflex 286 · act 18 ms")
+        #expect(HUDCopy.timing(timing) == "obs 42 jev 286 act 18 ms")
+        // Stages that took no time are left out; grounding shows when it took any.
+        #expect(HUDCopy.timing(Timing(.key, act: .milliseconds(4))) == "act 4 ms")
+        #expect(HUDCopy.timing(Timing(.click, observe: .milliseconds(40), reflex: .milliseconds(250),
+                                      ground: .milliseconds(3), act: .milliseconds(12)))
+                == "obs 40 jev 250 hit 3 act 12 ms")
+        #expect(HUDCopy.timing(Timing(.brain, firstStep: .milliseconds(2_900), turn: .milliseconds(5_200)))
+                == "first 2900 end 5200 ms")
+        #expect(HUDCopy.timing(Timing(.brain, firstStep: .milliseconds(2_900))) == "first 2900 end – ms")
     }
 
     @Test func defaultShortcuts() {

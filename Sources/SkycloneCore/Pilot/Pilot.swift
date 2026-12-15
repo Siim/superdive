@@ -28,6 +28,22 @@ public struct PilotPorts: Sendable {
 /// The session engine. Per step: OBSERVE → GROUND → (CONFIRM) → FIRE → VERIFY. Only FIRE acts, and it fires once;
 /// a click may re-fire once with the other method when the screen shows it had no effect.
 ///
+/// A pause (takeover), or an action Hands held back (`ActionHeld`), makes what was seen before it stale. Every action
+/// carries the pause count from the last look it was decided on (its pause mark): after a pause the step looks again
+/// before it fires. A step with a target finds it again (`locate`); one without (keys, a scroll, opening an app, typing
+/// at the focus) checks the screen again (`reobserve`) when anything made what the Pilot knows stale since its last
+/// check, whatever else it looked at meanwhile: the screen must be ready, the task's app still in front, a dialog or an
+/// error in the way only one that was there before, and for keys and typing the focus where it was. What the Pilot never
+/// read counts as changed, not as nothing to compare: a pause that lands before its last action's result was read (the
+/// settle after it, right as the Pilot acts) blocks on a dialog or an error and re-plans a key or typing on a fresh look.
+/// A focus that moved, or couldn't be told, at a check for a step that doesn't care (a scroll) still re-plans the next
+/// key or typing. Such a step also waits out a pause before it reads the app in front or the focus and asks the Guard,
+/// so those are read where it will act. A scroll without a target aims inside the front window (`scrollPoint`), never
+/// wherever the pointer was left.
+///
+/// Every decision is reported as it is made (`.timing`): each Jev verdict and what came of it, each action, the Router
+/// and each Brain turn, with the run's Jev usage so far.
+///
 /// A task keeps one Brain session. Steps are pulled from the current turn as the Brain writes them, so step 1 can act
 /// while step 2 is still being written. Re-plans and continuations (`more`) are further turns on the same session,
 /// except after a turn died or the session broke between turns (`BrainSession.isOpen`): that session is closed and
@@ -62,6 +78,41 @@ public actor Pilot {
     /// What happened so far, oldest first. Every turn gets all of it (`BrainRequest.history`); a session that keeps
     /// context sends only the lines it hasn't sent yet.
     private var history: [String] = []
+    /// The pause mark of the Pilot's last check of the screen for an action (`locate`, `reobserve`), or of the task's
+    /// start. While it is current, what the Pilot knows of the screen (`taskApp`, `inTheWay`, `focus`) follows what it
+    /// sees and does, and a step with no target to find again acts on it. Once a pause or a held action (`markStale`)
+    /// made it stale, such a step checks the screen again first (`readyUnaimed`); looks of other kinds meanwhile (a
+    /// verify poll, a wait, a contingency check, the Brain's) don't count.
+    private var checkMark = 0
+    /// The app the task is in: in front at the Pilot's last look, once its last action settled (a click may open
+    /// another app) or where the Brain planned. `reobserve` checks it is still in front.
+    private var taskApp: AppInfo?
+    /// Whether Jev saw a dialog or an error in the way (true) or neither (false) since the Pilot's last action or the
+    /// user's last turn; nil when it hasn't judged the screen since.
+    private var inTheWay: Bool?
+    /// The keyboard focus once the Pilot's last action settled, at the Brain's look or after the user's turn: where a
+    /// key, or typing at the focus, was meant to go. Nil when not read since the last action (`unsettled`).
+    private var focus: Focus?
+    /// An action was posted and where it left the task (the focus) hasn't been read since (`notePlace`, the Brain's
+    /// look, `reobserve`).
+    private var unsettled = false
+    /// Why the next key, or typing at the focus, re-plans first: a check after a pause, for a step that doesn't care
+    /// where the focus is (a scroll), found it moved or couldn't tell. Cleared by the Brain's look and by any action but
+    /// a scroll (a click or opening an app puts the focus where the plan wants it).
+    private var focusDoubt: String?
+    /// `inTheWay` and `focus` when what the Pilot knew went stale, kept until it checks the screen again: what
+    /// `reobserve` compares the screen with.
+    private var known: Known?
+
+    /// What the Pilot knew of the screen when it went stale.
+    private struct Known {
+        var inTheWay: Bool?
+        var focus: Focus?
+        /// The Pilot's last action hadn't settled: whether it opened a dialog and where it left the focus were never
+        /// read. Unknown, not unchanged: a pause landing then (right as the Pilot acts, when a user most likely reaches
+        /// for the mouse) leaves nothing to compare the screen with.
+        var unsettled = false
+    }
 
     // The task's Brain conversation.
     private var session: (any BrainSession)?
@@ -78,6 +129,8 @@ public actor Pilot {
         /// `Grammar.normalize` of the partial.
         var text: String
         var pid: Int32?
+        /// The app in front when its look was taken.
+        var app: AppInfo?
         var startedAt: ContinuousClock.Instant
         var session: any BrainSession
         var feed: TurnFeed
@@ -154,7 +207,7 @@ public actor Pilot {
     public func pause() {
         guard current != nil, !paused else { return }
         paused = true
-        pauseCount += 1
+        markStale()
         pausedSince = .now
         emit(.state(.paused))
     }
@@ -183,7 +236,9 @@ public actor Pilot {
     ///
     /// Callers own the stability window: call this only once a partial transcript has been unchanged for 250 ms.
     /// It does nothing unless the partial has at least 3 words, the Grammar can't read it, and no task is running.
-    /// It observes the screen, opens a Brain session and starts turn 1, buffering what streams back. It emits no
+    /// It observes the screen, opens a Brain session and starts turn 1, buffering what streams back. Without a look at
+    /// the screen (capture isn't running) it plans nothing: `run` would adopt a plan made blind, where a plan made at
+    /// commit sees the screen. Callers start capture first (`TaskEyes.beginEarly`). It emits no
     /// events, never asks the Guard and never acts. One speculation at a time: a partial with different text cancels
     /// the previous one. `run` adopts it only when the committed text normalizes to the same string, the frontmost
     /// app's pid is unchanged and it is under 10 s old; otherwise it is cancelled and planning starts fresh.
@@ -202,7 +257,7 @@ public actor Pilot {
         let apps = await ports.apps.appNames()
         guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
         let front = await ports.accessibility.frontmostApp()
-        let observation = await brainObservation(after: nil, detail: .look)
+        guard let observation = await brainObservation(after: nil, detail: .look) else { return }
         let heard = await ports.overhearing?.recentTranscript()
         guard !superseded() else { return }
         let opened = await ports.brain.open()
@@ -215,7 +270,8 @@ public actor Pilot {
                                    effort: deep ? settings.deepEffort : nil)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: request.effort != nil, emit: emitter)
-        speculation = Speculation(text: text, pid: front?.pid, startedAt: began, session: opened, feed: buffered)
+        speculation = Speculation(text: text, pid: front?.pid, app: observation.app, startedAt: began, session: opened,
+                                  feed: buffered)
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
@@ -254,6 +310,8 @@ public actor Pilot {
         session = candidate.session
         turns = 1
         feed = candidate.feed
+        // Its look is the task's first; the task's pause mark from its start goes with it (`drive`).
+        if let app = candidate.app { taskApp = app }
         emit(.state(.planning))
         emit(.note("Planned while you spoke"))
         candidate.feed.adopt()
@@ -271,10 +329,20 @@ public actor Pilot {
         firedRisky = false
         usage = Usage()
         pauseCount = 0
+        // No look yet, or one planned ahead (`prepare`) before the task: stale only should the task begin paused.
+        checkMark = markNow
+        taskApp = nil
+        inTheWay = nil
+        focus = nil
+        unsettled = false
+        focusDoubt = nil
+        known = nil
         taskEffort = nil
         executed = 0
         history = []
         turns = 0
+        // Where the user is as they ask: where a command the Grammar or the Router plans goes.
+        await notePlace()
         let outcome = await plan(request)
         await endConversation()
         return outcome
@@ -340,8 +408,10 @@ public actor Pilot {
     }
 
     private func routed(_ request: String, apps: [String]) async -> Plan? {
+        let asked = ContinuousClock.now
         guard let route = try? await ports.reflexes.route(request, apps: apps) else { return nil }
         usage = usage + route.usage
+        report(.route, reflex: asked.duration(to: .now))
         emit(.route(route))
         guard route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold else { return nil }
         switch route.intent {
@@ -378,7 +448,10 @@ public actor Pilot {
             throw LimitReached(message: "Stopped after \(settings.maxTurns) Brain turns.")
         }
         emit(.state(.planning))
+        let mark = markNow
         let observation = await brainObservation(after: lastAction, detail: detail)
+        // The turn's steps are decided on this look.
+        if let observation { await plannedOn(observation, mark: mark) }
         let heard = await ports.overhearing?.recentTranscript()
         try Task.checkCancellation()
         if let open = session, await !open.isOpen {
@@ -531,11 +604,16 @@ public actor Pilot {
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
             do {
-                try await fire(.scroll(.down, at: nil))
+                // On the look that missed the target. Into the window it looked at: where the pointer is says nothing
+                // about where to look (the user may have moved it after their turn in a lesson).
+                try await fire(.scroll(.down, at: await scrollPoint(preferPointer: false)), pauseMark: checkMark)
+                report(.scroll, act: lastActDuration)
+                try await settleAfterAction()
+            } catch is Interrupted {
+                // Paused since the step last looked: it looks again instead of scrolling on what it saw before.
             } catch let died as TurnDied {
                 return .replan(died.reason)
             }
-            try await settleAfterAction()
             result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         }
         if case .blocked(let reason, let missing) = result { return .replan(reason, look: missing) }
@@ -555,10 +633,15 @@ public actor Pilot {
     private func matchingContingency(_ contingencies: [Contingency]) async throws -> Contingency? {
         try await waitIfPaused()
         try checkTime()
+        let mark = pauseCount
+        let start = ContinuousClock.now
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
         let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        saw(observation.app, mark: mark)
+        let observed = ContinuousClock.now
         let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
         usage = usage + checked.usage
+        report(.unless, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
         let best = checked.probabilities.indices.max { checked.probabilities[$0] < checked.probabilities[$1] }
         guard let best, contingencies.indices.contains(best),
               checked.probabilities[best] >= Self.contingencyThreshold else { return nil }
@@ -579,20 +662,34 @@ public actor Pilot {
             return try await waitUntil(step.doneWhen, timeout: settings.waitTimeout,
                                        failure: "Waited too long for \(step.doneWhen ?? "the screen")")
         case .scroll:
-            try await fire(.scroll(step.direction ?? .down, at: nil))
+            if let problem = try await readyUnaimed(focusMatters: false) { return problem }
+            let mark = checkMark
+            let front = await ports.accessibility.frontmostApp()
+            if let problem = try await fireUnaimed(.scroll(step.direction ?? .down, at: nil), step: step, mark: mark,
+                                                   app: front, focusMatters: false) {
+                return problem
+            }
             try await settleAfterAction()
             return .done
         case .openApp:
+            if let problem = try await readyUnaimed(focusMatters: false) { return problem }
+            let mark = checkMark
             let app = step.app ?? ""
             let front = await ports.accessibility.frontmostApp()
             guard try await approve(step, risky: step.risky, app: front, explicitOnly: explicitOnly) else { return .declined }
-            try await fire(.openApp(app))
+            if let problem = try await fireUnaimed(.openApp(app), step: step, mark: mark, app: front,
+                                                   focusMatters: false) {
+                return problem
+            }
             if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+            // The task goes on in the app it opened (`settleAfterAction` notes it).
             try await settleAfterAction()
             if let now = await ports.accessibility.frontmostApp(), Self.sameApp(now.name, app) { return .done }
             return .replan("\(app) didn't come to the front.")
         case .key:
             guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
+            if let problem = try await readyUnaimed(focusMatters: true) { return problem }
+            let mark = checkMark
             // Return sends in chat and mail apps: risky unless the user asked for exactly this key.
             let sends = chord.key == "return" && !userDirected
             let front = await ports.accessibility.frontmostApp()
@@ -601,7 +698,9 @@ public actor Pilot {
             let focus = isSensitive(front, owners: []) ? nil : await ports.accessibility.focusedElement()?.ownerBundleID
             guard try await approve(step, risky: step.risky || sends, app: front, owners: [focus],
                                     explicitOnly: explicitOnly) else { return .declined }
-            try await fire(.keys(chord))
+            if let problem = try await fireUnaimed(.keys(chord), step: step, mark: mark, app: front, focusMatters: true) {
+                return problem
+            }
             if step.risky || sends { firedRisky = true }
             return try await verifyDone(step, refire: nil)
         case .type:
@@ -629,6 +728,8 @@ public actor Pilot {
             let rect = located.element?.frame ?? located.box
 
             if step.kind == .point {
+                report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
+                       ground: located.groundTime)
                 emit(.annotation(rect, label: step.text ?? target))
                 guard let doneWhen = step.doneWhen else { return .done }
                 // Teach mode: the user does it; wait for the screen to show it.
@@ -657,6 +758,8 @@ public actor Pilot {
                                                          since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: located.observation.app)
             if regionChanged || appChanged {
+                report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
+                       ground: located.groundTime)
                 stale += 1
                 if stale > settings.maxRetries { return .replan("\(target) kept moving.") }
                 continue
@@ -669,7 +772,8 @@ public actor Pilot {
                 continue
             }
             if risky { firedRisky = true }
-            emit(.timing(Timing(observe: located.observeTime, reflex: located.reflexTime, act: lastActDuration)))
+            report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
+                   ground: located.groundTime, act: lastActDuration)
             let refire = Refire(step: step, located: located, risky: risky)
             return try await verifyDone(step, refire: refire)
         }
@@ -681,20 +785,27 @@ public actor Pilot {
         var field: UIElement?
         /// The apps that own what is typed into, when known (`owners(of:)`).
         var owners: [String?] = []
-        var pauseMark = pauseCount
-        var app = await ports.accessibility.frontmostApp()
+        let pauseMark: Int
+        var located: Located?
+        let app: AppInfo?
         if let target = step.target {
             switch try await locate(step, target: target, askDone: false, askRisk: false) {
             case .result(let result): return result
-            case .found(let located):
-                into = located.point
-                field = located.element
-                owners = await self.owners(of: located)
-                pauseMark = located.pauseMark
-                app = located.observation.app ?? app
-                emit(.target(located.element?.frame ?? located.box, label: located.element?.label ?? target))
+            case .found(let found):
+                located = found
+                into = found.point
+                field = found.element
+                owners = await self.owners(of: found)
+                pauseMark = found.pauseMark
+                if let seen = found.observation.app { app = seen } else { app = await ports.accessibility.frontmostApp() }
+                emit(.target(found.element?.frame ?? found.box, label: found.element?.label ?? target))
             }
         } else {
+            // Typing at the focus: what the focus is, and the app it is in, are read where the text will go, once a
+            // check after any pause found the focus where it was (`readyUnaimed`).
+            if let problem = try await readyUnaimed(focusMatters: true) { return problem }
+            pauseMark = checkMark
+            app = await ports.accessibility.frontmostApp()
             field = await ports.accessibility.focusedElement()
             owners = [field?.ownerBundleID]
         }
@@ -709,8 +820,12 @@ public actor Pilot {
         do {
             try await fire(.type(text, into: into), pauseMark: pauseMark)
         } catch is Interrupted {
+            // Paused or held before typing: a target is found again; typing at the focus checks the screen and the
+            // focus again first (`readyUnaimed`), then reads the focus again.
             return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
         }
+        report(.type, observe: located?.observeTime ?? .zero, reflex: located?.reflexTime ?? .zero,
+               ground: located?.groundTime ?? .zero, act: lastActDuration)
         if risky { firedRisky = true }
         try await settleAfterAction()
         // Typing is checked against the field's real value, never by reading pixels, and never re-typed.
@@ -738,6 +853,8 @@ public actor Pilot {
         var pauseMark: Int
         var observeTime: Duration
         var reflexTime: Duration
+        /// From Jev's answer to the target found: hit-tests, label lookups, a refine, a pick among lookalikes.
+        var groundTime: Duration
 
         /// The app that owns what the click lands on, when known (`UIElement.ownerBundleID`).
         var owner: String? {
@@ -780,11 +897,26 @@ public actor Pilot {
             let verdict = try await ports.reflexes.verdict(ask, in: observation)
             let answered = ContinuousClock.now
             usage = usage + verdict.usage
+            // A check of the screen: the step goes by what this look found, wherever it was blocked before.
+            checked(mark: mark)
+            saw(observation.app, mark: mark)
+            judged(verdict, mark: mark)
+            /// A target handed over is reported by the step once it has done something with it; every other verdict
+            /// (skipped, loading, blocked, missed, ambiguous) is reported here, as it is decided.
+            var handedOver = false
+            defer {
+                if !handedOver {
+                    report(Self.timingKind(step), observe: start.duration(to: observed),
+                           reflex: observed.duration(to: answered), ground: answered.duration(to: .now))
+                }
+            }
             if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
             func located(_ box: CGRect, point: CGPoint, element: UIElement?, pointOwner: String? = nil) -> Locating {
-                .found(Located(observation: observation, verdict: verdict, box: box, point: point, element: element,
-                               pointOwner: element == nil ? pointOwner : nil, pauseMark: mark,
-                               observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered)))
+                handedOver = true
+                return .found(Located(observation: observation, verdict: verdict, box: box, point: point, element: element,
+                                      pointOwner: element == nil ? pointOwner : nil, pauseMark: mark,
+                                      observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered),
+                                      groundTime: answered.duration(to: .now)))
             }
 
             let visible = verdict.targetVisible ?? 0
@@ -994,30 +1126,49 @@ public actor Pilot {
             try await settleAfterAction()
             return .done
         }
+        // Where the action left the task (its app and the focus), before any pause while it is checked.
+        try await settleAfterAction()
         var refired = false
         var deadline = ContinuousClock.now + settings.verifyTimeout
         let loadingDeadline = ContinuousClock.now + settings.loadingCap
         while true {
             try await waitIfPaused()
             try checkTime()
+            let mark = pauseCount
+            let start = ContinuousClock.now
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
             let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            saw(observation.app, mark: mark)
+            let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
             usage = usage + verdict.usage
-            if (verdict.done ?? 0) >= settings.doneThreshold { return .done }
+            judged(verdict, mark: mark)
+            report(.verify, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
+            if (verdict.done ?? 0) >= settings.doneThreshold {
+                // The screen as the step left it, for the next one: the focus may have moved with what it opened.
+                await notePlace()
+                return .done
+            }
             let now = ContinuousClock.now
             if blocker(verdict) == .loading, now < loadingDeadline {
                 deadline = max(deadline, min(now + .milliseconds(500), loadingDeadline))
             }
             guard now >= deadline else { continue }
-            // One re-fire, only for clicks that visibly did nothing, using the other actuation method.
+            // One re-fire, only for clicks that visibly did nothing, using the other actuation method. Never after a pause
+            // since the target was found: the user may have changed the screen, so what was found no longer stands.
             if let refire, !refired, !refire.risky,
                [.click, .doubleClick, .rightClick].contains(step.kind),
+               refire.located.pauseMark == pauseCount,
                !(await ports.eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)) {
                 refired = true
                 let action = Self.clickAction(step.kind, point: refire.located.point, element: refire.located.element,
                                               preferPress: true)
-                try await fire(action)
+                do {
+                    try await fire(action, pauseMark: refire.located.pauseMark)
+                    report(Self.timingKind(step), act: lastActDuration)
+                } catch is Interrupted {
+                    // Paused just before the re-fire: it doesn't happen.
+                }
                 deadline = ContinuousClock.now + settings.verifyTimeout
                 continue
             }
@@ -1033,10 +1184,21 @@ public actor Pilot {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
             try await waitIfPaused()
+            let mark = pauseCount
+            let start = ContinuousClock.now
             let observation = try await ports.eyes.observe(after: nil, detail: .glance)
+            saw(observation.app, mark: mark)
+            let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
             usage = usage + verdict.usage
-            if (verdict.done ?? 0) >= settings.doneThreshold { return .done }
+            report(.wait, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
+            if (verdict.done ?? 0) >= settings.doneThreshold {
+                // The screen changed as the step waited for (in a teach step, the user did it): what the Pilot knew of
+                // it goes, as after an action of its own, and where the task now is is read again.
+                if isCurrent(mark) { inTheWay = nil }
+                await notePlace()
+                return .done
+            }
             try await ports.eyes.settle(after: observation.frame.capturedAt, timeout: .milliseconds(400))
         }
         return .replan(failure)
@@ -1098,23 +1260,306 @@ public actor Pilot {
     /// The step's Brain turn died (cut off, bad line, process gone) before the step fired.
     private struct TurnDied: Error { let reason: String }
 
-    /// Posts one action. With a `pauseMark`, a pause since that mark means the verdict is stale: throws `Interrupted`.
-    private func fire(_ action: Action, pauseMark: Int? = nil) async throws {
-        if ports.accessibility.isSecureInputActive() {
-            pause()
-            emit(.note("Paused while a password field has secure input."))
-        }
-        try await waitIfPaused()
-        if let pauseMark, pauseMark != pauseCount { throw Interrupted() }
+    /// Posts one action. A pause since `pauseMark` (the pause count of the look it was decided on) means what was seen
+    /// is stale: throws `Interrupted`, and the step looks again. So does an action Hands held back (`ActionHeld`: the
+    /// user gave input during their turn after that look), without pausing the task: the user only did what they were
+    /// shown, and a look costs less than a Resume. Secure input (a password field has the keyboard) pauses it first,
+    /// checked again after every pause: the user may have gone into one meanwhile.
+    private func fire(_ action: Action, pauseMark: Int) async throws {
+        repeat {
+            if ports.accessibility.isSecureInputActive(), !paused {
+                pause()
+                emit(.note("Paused while a password field has secure input."))
+            }
+            try await waitIfPaused()
+        } while ports.accessibility.isSecureInputActive() && current != nil
+        if pauseMark != pauseCount { throw Interrupted() }
         if let failure = feed?.failure { throw TurnDied(reason: failure) }
         let started = ContinuousClock.now
+        let previous = lastAction
         lastAction = started
-        try await ports.hands.perform(action)
+        do {
+            try await ports.hands.perform(action)
+        } catch is ActionHeld {
+            // Nothing happened. What the step was decided on is stale, as after a pause: it looks again first.
+            lastAction = previous
+            markStale()
+            throw Interrupted()
+        }
         lastActDuration = started.duration(to: .now)
+        // The screen is the action's doing from here: what the Pilot knew of it goes until it is read again
+        // (`settleAfterAction`, `judged`).
+        inTheWay = nil
+        focus = nil
+        unsettled = true
+        // A scroll leaves the focus where it was; any other action puts it where the plan wants it.
+        if case .scroll = action {} else { focusDoubt = nil }
     }
 
+    /// Fires an action with no target to find again (keys, a scroll, opening an app). When a pause or a held action made
+    /// what the step was decided on stale since `mark` (its check mark, `readyUnaimed`), it checks the screen again
+    /// (`reobserve`) and fires only when that finds nothing in the way, as often as that happens. Returns why the step
+    /// can't go on, or nil once it fired.
+    private func fireUnaimed(_ action: Action, step: Step, mark: Int, app: AppInfo?,
+                             focusMatters: Bool) async throws -> StepResult? {
+        var mark = mark
+        while true {
+            do {
+                // Aimed as it fires: after a pause, where the pointer is now.
+                try await fire(await aimed(action), pauseMark: mark)
+                report(Self.timingKind(step), act: lastActDuration)
+                return nil
+            } catch is Interrupted {
+                switch try await reobserve(app: app, focusMatters: focusMatters) {
+                case .problem(let result): return result
+                case .ready(let fresh): mark = fresh
+                }
+            }
+        }
+    }
+
+    private enum Reobserved {
+        /// The screen suits the action: fire with this pause mark.
+        case ready(Int)
+        case problem(StepResult)
+    }
+
+    /// Readies a step with no target to find again (keys, a scroll, opening an app, typing at the focus) before it
+    /// reads the app in front or the focus and asks the Guard: it waits out a pause, and when a pause or a held action
+    /// made what the Pilot knew stale since its last check of the screen, it checks again (`reobserve`) against the app
+    /// the task is in. Looks of other kinds since (a verify poll, the Brain's) don't stand in for that check. Returns why
+    /// the step can't go on, or nil when it may.
+    private func readyUnaimed(focusMatters: Bool) async throws -> StepResult? {
+        try await waitIfPaused()
+        // A check since the pause, for a scroll, found the focus moved or couldn't tell.
+        if focusMatters, let doubt = focusDoubt { return .replan(doubt, look: true) }
+        guard checkMark != pauseCount else { return nil }
+        if case .problem(let result) = try await reobserve(app: taskApp, focusMatters: focusMatters) { return result }
+        return nil
+    }
+
+    /// `action` with a scroll that has no point aimed (`scrollPoint`).
+    private func aimed(_ action: Action) async -> Action {
+        guard case .scroll(let direction, nil) = action else { return action }
+        return .scroll(direction, at: await scrollPoint(preferPointer: true))
+    }
+
+    /// Where a scroll without a target goes: into the front app's focused window, never wherever the pointer was left
+    /// (on the HUD after Resume, on another app's window, or anywhere the user moved it during a lesson), since the
+    /// window under the pointer is what scrolls. With `preferPointer` (the user's or the Brain's scroll step), under the
+    /// pointer while it is over that window and the window on top there is the front app's (the pane the user points
+    /// at); otherwise the window's middle. Nil, under the pointer, only when the window isn't known.
+    private func scrollPoint(preferPointer: Bool) async -> CGPoint? {
+        let accessibility = ports.accessibility
+        guard let window = await accessibility.focusedWindowFrame(), window.width >= 1, window.height >= 1 else {
+            return nil
+        }
+        if preferPointer, let pointer = await accessibility.pointerLocation(), window.contains(pointer),
+           let front = await accessibility.frontmostApp()?.bundleID,
+           await accessibility.windowOwner(at: pointer) == front {
+            return pointer
+        }
+        return CGPoint(x: window.midX, y: window.midY)
+    }
+
+    /// The pause mark of a look that begins now: the pause count, or for a look taken while paused the count before
+    /// that pause, since the user may still change what it sees.
+    private var markNow: Int { paused ? pauseCount - 1 : pauseCount }
+
+    /// What the Pilot knows of the screen is stale: the user had it (a pause), or gave input during their turn that an
+    /// action would have been blind to (`ActionHeld`). The first time since its last check, what it knew is kept for
+    /// `reobserve` to compare with.
+    private func markStale() {
+        if checkMark == pauseCount { known = Known(inTheWay: inTheWay, focus: focus, unsettled: unsettled) }
+        pauseCount += 1
+    }
+
+    /// A check of the screen for an action (`locate`, `reobserve`), whose look began with pause mark `mark`.
+    private func checked(mark: Int) {
+        checkMark = mark
+        if mark == pauseCount { known = nil }
+    }
+
+    /// Whether what a look that began with pause mark `mark` found may update what the Pilot knows: nothing made that
+    /// stale since its last check or since the look began.
+    private func isCurrent(_ mark: Int) -> Bool {
+        mark == pauseCount && checkMark == pauseCount && !paused
+    }
+
+    /// A look that began with pause mark `mark` saw `app` in front.
+    private func saw(_ app: AppInfo?, mark: Int) {
+        guard let app, isCurrent(mark) else { return }
+        taskApp = app
+    }
+
+    /// Jev judged the screen of a look that began with pause mark `mark` (`ReflexAsk.screen`).
+    private func judged(_ verdict: Verdict, mark: Int) {
+        guard isCurrent(mark) else { return }
+        let state = blocker(verdict)
+        inTheWay = state == .dialog || state == .error
+    }
+
+    /// The Brain's look for a turn, which began with pause mark `mark`: its steps are planned for that screen, in the
+    /// app in front then and for the focus then. After a pause, that look is what the check before the turn's first
+    /// step without a target compares with: the Brain planned for the screen as the user left it, a dialog they opened
+    /// included.
+    private func plannedOn(_ observation: Observation, mark: Int) async {
+        let place = await readFocus()
+        guard mark == pauseCount, !paused else { return }
+        if let app = observation.app { taskApp = app }
+        // The turn's steps are planned for this focus, wherever an earlier pause left it.
+        focusDoubt = nil
+        if checkMark == pauseCount {
+            focus = place
+            unsettled = false
+        } else {
+            known = Known(inTheWay: nil, focus: place)
+        }
+    }
+
+    /// Reads where the task is (the app in front and the focus) and keeps it, unless what the Pilot knows went stale
+    /// before or while it read: the screen may be the user's doing then.
+    private func notePlace() async {
+        let mark = pauseCount
+        guard isCurrent(mark) else { return }
+        let app = await ports.accessibility.frontmostApp()
+        let place = await readFocus()
+        guard isCurrent(mark) else { return }
+        if let app { taskApp = app }
+        focus = place
+        unsettled = false
+    }
+
+    private func readFocus() async -> Focus {
+        Focus(element: await ports.accessibility.focusedElement(), window: await ports.accessibility.focusedWindowTitle())
+    }
+
+    /// Where keys and typing go: the focused element (never its value) and its window's title. Two drafts, or two
+    /// conversations, differ in one of them.
+    struct Focus: Equatable {
+        var role: String?
+        var subrole: String?
+        var label: String?
+        var frame: CGRect?
+        var owner: String?
+        var window: String?
+
+        init(element: UIElement?, window: String?) {
+            role = element?.role
+            subrole = element?.subrole
+            label = element?.label
+            frame = element?.frame
+            owner = element?.ownerBundleID
+            self.window = window
+        }
+
+        /// How far the focused element may move, or change size, and still be the same one (points): a reflow by a
+        /// scrollbar or a caret line. Two drafts' bodies, or a cascaded second window, sit further apart.
+        static let frameSlack: CGFloat = 4
+
+        /// Whether keys and typing go where they went at `other`: the same element (role, subrole, label, owner) at
+        /// about the same place (`frameSlack`), in a window of the same title once counts and marks that change on
+        /// their own are dropped (`steadyTitle`): "(5) Inbox - Gmail" is still "(4) Inbox - Gmail".
+        func isSamePlace(as other: Focus) -> Bool {
+            guard role == other.role, subrole == other.subrole, label == other.label, owner == other.owner,
+                  Self.steadyTitle(window) == Self.steadyTitle(other.window) else { return false }
+            switch (frame, other.frame) {
+            case (nil, nil): return true
+            case let (now?, was?):
+                let slack = Self.frameSlack
+                return abs(now.minX - was.minX) <= slack && abs(now.minY - was.minY) <= slack
+                    && abs(now.width - was.width) <= slack && abs(now.height - was.height) <= slack
+            default: return false
+            }
+        }
+
+        /// A window title without what changes in it on its own: unread counts in brackets ("(5)", "[12]", "(99+)")
+        /// and unread or unsaved marks ("•", "●"). Other numbers stay: "Draft 2" isn't "Draft 3".
+        static func steadyTitle(_ title: String?) -> String? {
+            guard let title else { return nil }
+            let steady = title.replacing(/[(\[]\d+\+?[)\]]/, with: "").replacing(/[•●]/, with: "")
+            return steady.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        }
+    }
+
+    static let focusMovedReason = "The focus moved while you were in control."
+    /// A pause came before the Pilot read where its last action left the focus: it can't tell whether the user moved it.
+    static let focusUnknownReason = "You took over before the last step's result was seen, so where keys go now is unknown."
+
+    /// OBSERVE again, for an action with no target to find again, once a pause or a held action made what the step was
+    /// decided on stale. When the screen has settled, it must be ready (loading is waited out up to `loadingCap`), and
+    /// `app` (the app in front when the step was decided) still in front. A dialog or an error blocks the step (so a
+    /// contingency may clear it) only when it is new: Jev saw none in the way before it went stale. One that was there,
+    /// or one Jev hadn't judged since the last action (the step was planned on the Brain's look), may be what the step is
+    /// for: a Save sheet's name field, Return to answer an alert. With `focusMatters` (keys, typing at the focus), the
+    /// focus must be where it was (`Focus.isSamePlace`). Anything else re-plans on a fresh look.
+    ///
+    /// Once the Pilot's last action had settled unread when it went stale (`Known.unsettled`), nothing says what was
+    /// there before: a dialog or an error blocks, and a key or typing re-plans. A step that doesn't care about the focus
+    /// (a scroll) goes ahead, but a moved or unknown focus is kept for the next key or typing (`focusDoubt`).
+    private func reobserve(app: AppInfo?, focusMatters: Bool) async throws -> Reobserved {
+        let before = known ?? Known(inTheWay: inTheWay, focus: focus, unsettled: unsettled)
+        var loadingSince: ContinuousClock.Instant?
+        while true {
+            try await waitIfPaused()
+            try checkTime()
+            let mark = pauseCount
+            let start = ContinuousClock.now
+            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            let observed = ContinuousClock.now
+            let verdict = try await ports.reflexes.verdict(ReflexAsk(screen: true), in: observation)
+            let answered = ContinuousClock.now
+            usage = usage + verdict.usage
+            report(.look, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+            checked(mark: mark)
+            if await frontmostChanged(from: app) {
+                return .problem(.replan("\(app?.name ?? "The app") is no longer in front.", look: true))
+            }
+            let state = blocker(verdict)
+            if state == .loading {
+                let since = loadingSince ?? answered
+                loadingSince = since
+                if since.duration(to: answered) > settings.loadingCap {
+                    return .problem(.replan("\(observation.app?.name ?? "The app") kept loading."))
+                }
+                emit(.state(.waiting))
+                try await Task.sleep(for: .milliseconds(80))
+                continue
+            }
+            if loadingSince != nil { emit(.state(.acting)) }
+            // Nothing in the way before, or nothing known: the last action hadn't settled.
+            let clearBefore = before.inTheWay == false || before.unsettled
+            if clearBefore, state == .dialog {
+                return .problem(.blocked("An unexpected dialog appeared.", missing: false))
+            }
+            if clearBefore, state == .error {
+                return .problem(.blocked("The app is showing an error.", missing: false))
+            }
+            let now = await readFocus()
+            let doubt: String? = if before.unsettled {
+                Self.focusUnknownReason
+            } else if let was = before.focus, !now.isSamePlace(as: was) {
+                Self.focusMovedReason
+            } else {
+                focusDoubt
+            }
+            if focusMatters, let doubt { return .problem(.replan(doubt, look: true)) }
+            judged(verdict, mark: mark)
+            if isCurrent(mark) {
+                focus = now
+                unsettled = false
+                focusDoubt = doubt
+            }
+            return .ready(mark)
+        }
+    }
+
+    /// Waits for the screen to settle after the last action, then notes where the task is (`notePlace`): the action may
+    /// have opened another app or moved the focus.
     private func settleAfterAction() async throws {
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        await notePlace()
     }
 
     // MARK: - Helpers
@@ -1207,6 +1652,24 @@ public actor Pilot {
     }
 
     private func emit(_ event: PilotEvent) { sink.yield(event) }
+
+    /// Reports one decision, with the run's Jev usage so far.
+    private func report(_ kind: Timing.Kind, observe: Duration = .zero, reflex: Duration = .zero,
+                        ground: Duration = .zero, act: Duration = .zero) {
+        emit(.timing(Timing(kind, observe: observe, reflex: reflex, ground: ground, act: act, usage: usage)))
+    }
+
+    static func timingKind(_ step: Step) -> Timing.Kind {
+        switch step.kind {
+        case .click, .doubleClick, .rightClick: .click
+        case .point: step.doneWhen == nil ? .point : .teach
+        case .type: .type
+        case .key: .key
+        case .scroll: .scroll
+        case .openApp: .openApp
+        case .wait, .say: .wait
+        }
+    }
 
     /// `emit` for code running off the actor (a turn's reader).
     private nonisolated var emitter: @Sendable (PilotEvent) -> Void {

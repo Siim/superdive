@@ -150,7 +150,9 @@ final class AppModel {
         }
     }
 
+    /// Setup's Try it: a fresh point-only task, only from idle. During a task it would be a correction of that task.
     func tryFirstTask() {
+        guard FirstTask.blocker(ready: true, taskRunning: session.hasTask) == nil else { return }
         session.submit(FirstTask.request)
     }
 
@@ -158,7 +160,10 @@ final class AppModel {
 
     func showSetup() {
         if setupWindow == nil {
-            let view = SetupView(permissions: permissions, keys: keys) { [weak self] in self?.tryFirstTask() }
+            let view = SetupView(permissions: permissions, keys: keys,
+                                 taskRunning: { [weak self] in self?.session.hasTask ?? false }) { [weak self] in
+                self?.tryFirstTask()
+            }
             setupWindow = makeWindow(title: "Set up Superdive", content: view, size: CGSize(width: 480, height: 700),
                                      autosave: "SuperdiveSetup")
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: setupWindow,

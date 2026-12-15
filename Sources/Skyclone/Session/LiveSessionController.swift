@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Observation
 import SkycloneMac
 // Selective: SkycloneCore's `Observation` struct would shadow the module @Observable expands into.
@@ -23,31 +22,39 @@ import struct SkycloneCore.Step
 ///
 /// - The review card is the Guard (`ReviewGate`): the Pilot's `.confirm` reaches the HUD only once its mode is known,
 ///   with where the step acts (`reviewPlace`). Nothing counts down while the user is in control or in a corrected run.
-/// - Takeover runs while a task does. Input over the HUD and during a teach or point step (which never acts) is the
-///   user's own and never pauses; anything else pauses ("You're in control"), and Escape twice stops, straight from the
-///   event tap. A takeover, or a pause asked for on the HUD, before the Pilot's run exists (the task still starting, or
-///   a correction restarting it) pauses the run as soon as it does. While an explicit review waits, moving the pointer
+/// - Takeover runs while a task does. Input over the HUD and during the user's turn in a teach or point step (from the
+///   circle on, `TaskWatch.teaching`) is the user's own and never pauses, and so are pointer moves while a lesson looks
+///   for its next point (`TaskWatch.pointerFree`); anything else pauses ("You're in control"),
+///   and Escape twice stops, straight from the event tap. An action the Pilot decided on a look at the screen taken
+///   before a click, scroll or key the user gave during their turn is held back (`beforeAction`), and the Pilot looks
+///   again first; the task doesn't pause, as the user only did what they were shown. A
+///   takeover, or a pause asked for on the HUD, before the Pilot's run exists (the task still starting, or a correction
+///   restarting it) pauses the run as soon as it does. While an explicit review waits, moving the pointer
 ///   (to the card) is the user's too; a click, scroll or key elsewhere, or another app coming to the front, is a
 ///   takeover: the task pauses with the review still waiting, and Resume brings back the app it was about and shows the
-///   card again, so the step only goes ahead on an explicit answer given on the screen as it is now. After Approve or
+///   card again, with its window and recipient read again, so the step only goes ahead on an explicit answer given on
+///   the screen as it is now. After Approve or
 ///   Resume clicked on the HUD, the pointer's one continuous trip back to the user's work doesn't pause.
 /// - While the Pilot is paused, the HUD keeps showing Paused (`TaskWatch`): a review the Pilot asks for meanwhile is
 ///   explicit and doesn't treat the user's input as leaving it; once answered, Paused and its Resume come back.
-/// - Screen capture runs only while a task does (U8): it starts with the request, stops on pause and when the task ends,
-///   and starts again on resume.
+/// - Screen capture runs only while a task does (U8): it starts with the request (or with a spoken one planned ahead, see
+///   Talk), stops on pause and when the task ends, and starts again on resume.
 /// - Before acting, the app the user was in comes back to the front, so Setup, Settings or the HUD never stay
 ///   frontmost; should Superdive's own window stay in front, nothing acts. On Resume, the app the task was acting in
-///   comes back first, so a key the Pilot was about to press can't land where the user went meanwhile. The HUD moves off
+///   comes back first, so a key the Pilot was about to press can't land where the user went meanwhile; should it not
+///   come to the front (or have quit), the task stays paused: "Click your app, then Resume". The HUD moves off
 ///   any point the Pilot is about to click (`TaskHands`), and takes the keyboard for a correction only once the Pilot's
 ///   typing has finished.
 /// - A request while a task runs or is paused is a correction: the task restarts with the original request, the steps
 ///   already done (not to repeat them) and the corrections as context. The HUD moves on to the corrected run at once,
 ///   and the replaced run's last words (its review, states and outcome) no longer reach it. After Stop, a request is a
 ///   new task. Try again reruns the task as it last ran, corrections included.
-/// - Setup's first task runs point-only: should the Pilot try to act, the task fails instead.
+/// - Setup's first task runs point-only: should the Pilot try to act, the task fails instead. Setup offers it only while
+///   no task runs (`FirstTask.blocker`), as a request during a task would be a correction of that task.
 /// - Talk (`Listener`) runs each committed sentence through `submit`. A partial that holds still while no task runs is
-///   planned ahead (`Pilot.prepare`) from the words alone, as the screen isn't captured before there is a request;
-///   `run` adopts that plan when the sentence matches. Words that never become a request drop it.
+///   planned ahead (`Pilot.prepare`): screen capture starts then (and the indicator shows it), so that plan sees the
+///   screen as one made at commit does; `run` adopts it when the sentence matches. Words that never become a request
+///   drop it, and capture stops again.
 @MainActor
 @Observable
 final class LiveSessionController: SessionController {
@@ -174,6 +181,8 @@ final class LiveSessionController: SessionController {
             // input so far was theirs; from now on takeover watches for the corrected run, also before it exists.
             clearReview()
             watch.reset()
+            // What the user did before correcting is accounted for in the correction.
+            monitor.clearPassiveInput()
             pausePending = false
             clearNotice()
             updateMonitor()
@@ -242,15 +251,26 @@ final class LiveSessionController: SessionController {
             // The app the task was acting in comes back first: the user may have gone elsewhere (or opened Setup or
             // Settings) meanwhile, and a key or scroll the Pilot was about to post would land there. A waiting review
             // is answered in the app it was about.
-            let inFront = await bringBack(waiting?.app ?? taskApp)
+            let target = waiting?.app ?? taskApp
+            let inFront = await bringBack(target)
             guard self.runner == runner, !self.stopping else { return }
             if !inFront {
-                // Superdive's own window stayed in front: acting now could type or click into it.
-                return holdPaused(notice: Self.ownWindowNotice)
+                // The task's app didn't come to the front (activation was refused or slow) or has quit, or Superdive's
+                // own window stayed in front: acting now would type or click where the user is. Once the user has
+                // clicked the app to use, Resume goes on there; a task app that quit can't come back, so the next Resume
+                // goes on in the app in front.
+                if let target, target.isTerminated, waiting == nil { taskApp = nil }
+                return holdPaused(notice: Self.notInFrontNotice(target))
             }
             if let waiting, review?.number == waiting.number, gate.isPending(request: waiting.number) {
+                // The card says where the step acts as the screen shows it now, not as it did when the Pilot asked:
+                // the user may have changed the recipient, the draft or the conversation meanwhile.
+                let place = await Self.place(of: waiting.app)
+                guard self.runner == runner, !self.stopping, review?.number == waiting.number,
+                      gate.isPending(request: waiting.number) else { return }
                 engine.eyes.resume()
                 screenObserved = true
+                reviewPlace = place
                 reshow(waiting)
             } else if pausePending {
                 // The user took over again while their app came back: the task stays theirs.
@@ -324,6 +344,14 @@ final class LiveSessionController: SessionController {
         "Superdive's own window stayed in front, so nothing was done. Click the app you want to use, then try again."
     /// Why Resume didn't go on, for the same reason.
     static let ownWindowNotice = "Superdive's window is in front. Click your app, then Resume."
+
+    /// Why Resume didn't go on: the task's app isn't in front.
+    static func notInFrontNotice(_ app: NSRunningApplication?) -> String {
+        guard let app else { return ownWindowNotice }
+        let name = app.localizedName ?? "The app"
+        if app.isTerminated { return "\(name) has quit. Click your app, then Resume." }
+        return "\(name) didn't come to the front. Click your app, then Resume."
+    }
     /// How long the paused HUD shows a notice.
     static let noticeDuration: Duration = .seconds(6)
 
@@ -558,8 +586,9 @@ final class LiveSessionController: SessionController {
         Task { await pilot.pause() }
     }
 
-    /// Shows the card of a review still waiting after Resume. The Pilot stays paused until it is answered, and input
-    /// before this (while the app came back) doesn't pause it again after the answer: the card has the user's attention.
+    /// Shows the card of a review still waiting after Resume, with where the step acts read again (`reviewPlace`, set by
+    /// the caller). The Pilot stays paused until it is answered, and input before this (while the app came back) doesn't
+    /// pause it again after the answer: the card has the user's attention.
     private func reshow(_ held: ShownReview) {
         reviewHeld = false
         reviewReshown = held.number
@@ -588,7 +617,23 @@ final class LiveSessionController: SessionController {
 
     private func updateMonitor() {
         monitor.passive = watch.teaching
+        monitor.pointerFree = watch.pointerFree
         monitor.reviewing = reviewing != nil
+    }
+
+    /// Right before each of the Pilot's actions. A click, scroll or key the user gave during their turn in a teach or
+    /// point step didn't pause the task (takeover was passive); an action the Pilot decided on a look at the screen taken
+    /// before that input would be blind to it, so it is held back (false), and the Pilot looks at the screen again before
+    /// it tries again (`ActionHeld`). That costs a look, not a pause: the user only did their turn. Otherwise the HUD
+    /// moves out of the way and the action goes ahead.
+    private func beforeAction(_ action: Action) async -> Bool {
+        if let engine, TakeoverMonitor.isBlind(to: monitor.passiveInputAt, lastLook: engine.eyes.lastLook) {
+            // The look the Pilot takes now covers it.
+            monitor.clearPassiveInput()
+            return false
+        }
+        await clearHUD(for: action)
+        return true
     }
 
     /// The Pilot is about to put the pointer down where `action` acts: when the HUD is there, it moves off first. The HUD
@@ -669,37 +714,29 @@ final class LiveSessionController: SessionController {
         return front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? userApp : front
     }
 
-    /// The app and its focused window's title, read off the main thread with a short Accessibility timeout.
+    /// The app, its focused window's title and that window's recipient field (To, Recipients) as it reads now, off the
+    /// main thread with a short Accessibility timeout: the card names where the step really acts and who a message
+    /// really goes to, not what the Brain typed.
     private static func place(of app: NSRunningApplication?) async -> ReviewPlace? {
         guard let app else { return nil }
         let pid = app.processIdentifier
-        let title = await Task.detached { focusedWindowTitle(pid: pid) }.value
-        return ReviewPlace(app: app.localizedName, window: title)
-    }
-
-    private nonisolated static func focusedWindowTitle(pid: pid_t) -> String? {
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 0.25)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        let window = unsafeDowncast(value, to: AXUIElement.self)
-        AXUIElementSetMessagingTimeout(window, 0.25)
-        var title: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success else { return nil }
-        return title as? String
+        let read = await Task.detached { RecipientField.read(pid: pid) }.value
+        return ReviewPlace(app: app.localizedName, window: read.window, recipient: read.recipient)
     }
 
     // MARK: Voice
 
     /// A committed sentence. A plan made ahead stays with the Pilot, whose `run` adopts it when the words match.
     private func heard(_ sentence: String) {
+        let plannedAhead = planningAhead
         planningAhead = false
         submit(sentence)
+        // Nothing to run after all (only spaces): the plan made ahead and its capture go.
+        if plannedAhead, runner == nil { abandonPlanAhead() }
     }
 
     /// The user's first words of a new request: the engine for the current settings gets ready, so a partial that holds
-    /// still can be planned ahead. The screen isn't captured yet: capture starts with the request (U8, story 71).
+    /// still can be planned ahead. The screen isn't captured yet: only once there is something to plan (`planAhead`).
     private func readyToPlanAhead() {
         guard runner == nil, let jevKey = keys.key(.jev) else { return }
         let engine = currentEngine(jevKey: jevKey)
@@ -707,23 +744,39 @@ final class LiveSessionController: SessionController {
         Task { await pilot.update(pilotSettings) }
     }
 
-    /// A partial that held still while no task runs: the Pilot starts planning it. With capture off until the request,
-    /// the Brain gets the words (and what the computer said, when that is on), not the screen.
+    /// A partial that held still while no task runs: the Pilot starts planning it, with the screen. Capture starts now,
+    /// and the screen indicator with it: a plan made without the screen would be adopted all the same, where the request
+    /// typed would be planned with it. Capture stops again when no request follows (`listeningEnded`).
     private func planAhead(_ partial: String) {
-        // Without a Jev key the request can't run, so the Brain isn't asked for nothing.
-        guard runner == nil, let engine, engine.config.jevKey != nil else { return }
+        // Without a Jev key the request can't run, so the Brain isn't asked for nothing. The Pilot plans only partials
+        // of 3 words or more: capture doesn't start for less.
+        guard runner == nil, let engine, engine.config.jevKey != nil,
+              partial.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
         planningAhead = true
+        engine.eyes.beginEarly()
+        screenObserved = true
         let pilot = engine.pilot
         // A drop asked for later reaches the Pilot after this and supersedes it. Should one ever overtake it, the
         // Pilot's next `prepare`, `run` or `stop` drops the stale plan, and it is never adopted after 10 s.
         Task { await pilot.prepare(partial) }
     }
 
-    /// Listening ended without a request: the plan made ahead goes.
+    /// Listening ended without a request: the plan made ahead goes, and capture stops. A task that started meanwhile (a
+    /// request typed while talking) adopts or drops the plan itself, and the capture is its own.
     private func listeningEnded() {
-        guard planningAhead, let pilot = engine?.pilot else { return }
+        guard planningAhead else { return }
         planningAhead = false
+        guard runner == nil else { return }
+        abandonPlanAhead()
+    }
+
+    /// No request took up the plan made ahead: it goes, and so does the capture started for it.
+    private func abandonPlanAhead() {
+        guard let engine else { return }
+        let pilot = engine.pilot
         dropPlanAhead = Task { await pilot.stop() }
+        engine.eyes.end()
+        screenObserved = false
     }
 
     /// Voice couldn't start or went wrong. With no task, the HUD says why and Try again listens again (the request is
@@ -759,7 +812,7 @@ final class LiveSessionController: SessionController {
         let pilot: Pilot
 
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
-             beforeAction: @escaping @Sendable (Action) async -> Void) {
+             beforeAction: @escaping @Sendable (Action) async -> Bool) {
             self.config = config
             services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor)
             eyes = TaskEyes(services.eyes)
@@ -794,7 +847,7 @@ final class LiveSessionController: SessionController {
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
-                           beforeAction: { [weak self] action in await self?.clearHUD(for: action) })
+                           beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true })
         // Only the stream: holding the Pilot here would keep it, and so this loop, alive for good.
         let events = fresh.pilot.events
         Task { [weak self] in
@@ -850,27 +903,32 @@ final class LiveSessionController: SessionController {
         }
     }
 
-    /// Brings `app` to the front when it isn't (the app the task acts in, or a held review was about), or else the app
-    /// the user was last in when Superdive itself is frontmost (Setup's Try it, a --run launch, Setup or Settings opened
-    /// while paused). The HUD hands the keyboard back on its own after typing. Returns false when Superdive itself is
-    /// still frontmost after `bringBackWait`.
+    /// Brings `app` to the front when it isn't (the app the task acts in, or a held review was about), or else, without
+    /// one, the app the user was last in when Superdive itself is frontmost (Setup's Try it, a --run launch, Setup or
+    /// Settings opened while paused). The HUD hands the keyboard back on its own after typing. Returns whether the task
+    /// may act (`AppReturn.inFront`): with `app`, only when `app` itself is frontmost after `bringBackWait` (one that quit
+    /// never is); without, when anything but Superdive is.
     private func bringBack(_ app: NSRunningApplication? = nil) async -> Bool {
         let own = ProcessInfo.processInfo.processIdentifier
         func front() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
-        let target: NSRunningApplication?
-        if let app, !app.isTerminated, front() != app.processIdentifier {
-            target = app
-        } else if front() == own {
-            target = userApp.flatMap { $0.isTerminated ? nil : $0 }
-        } else {
-            return true
+        func ready() -> Bool {
+            AppReturn.inFront(target: app?.processIdentifier, targetQuit: app?.isTerminated ?? false, front: front(),
+                              own: own)
         }
-        if let target { target.activate() } else { NSApp.deactivate() }
+        if ready() { return true }
+        if let app, app.isTerminated { return false }
+        let target = app ?? userApp.flatMap { $0.isTerminated ? nil : $0 }
+        if let target {
+            // Cooperative activation: Superdive hands over its own activation (when it has it) to the app first.
+            NSApp.yieldActivation(to: target)
+            target.activate()
+        } else {
+            NSApp.deactivate()
+        }
         let deadline = ContinuousClock.now + Self.bringBackWait
-        while ContinuousClock.now < deadline {
-            if let target { if front() == target.processIdentifier { break } } else if front() != own { break }
+        while ContinuousClock.now < deadline, !ready() {
             try? await Task.sleep(for: .milliseconds(15))
         }
-        return front() != own
+        return ready()
     }
 }

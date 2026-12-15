@@ -294,7 +294,11 @@ enum EventText {
         case .annotation(let rect, let label): return "  ◎ \(label) \(describe(rect))"
         case .reply(let text): return "» \(text)"
         case .confirm: return nil
-        case .timing(let timing): return "  observe \(f(ms(timing.observe), 1)) ms · jev \(f(ms(timing.reflex))) ms · act \(f(ms(timing.act), 1)) ms"
+        case .timing(let timing):
+            if timing.kind == .brain {
+                return "  brain: first step \(timing.firstStep.map { f(ms($0)) } ?? "–") ms · end \(timing.turn.map { f(ms($0)) } ?? "–") ms"
+            }
+            return "  \(timing.kind.rawValue): observe \(f(ms(timing.observe), 1)) ms · jev \(f(ms(timing.reflex))) ms · ground \(f(ms(timing.ground), 1)) ms · act \(f(ms(timing.act), 1)) ms"
         case .usage(let usage): return "jev usage: \(usage.input) in / \(usage.output) out tokens"
         case .note(let note): return "  (\(note))"
         case .outcome(let outcome):

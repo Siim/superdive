@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SkycloneCore
 import SkycloneMac
@@ -134,6 +135,31 @@ private final class Endpoint: KeyTestTransport {
         // A point step circles its target and never clicks; the Grammar reads it, so no Brain is needed.
         #expect(command?.step.kind == .point)
     }
+
+    @Test func tryItRunsOnlyFromIdle() {
+        #expect(FirstTask.blocker(ready: true, taskRunning: false) == nil)
+        // During a task (running, paused or starting) it would be a correction that carries the task on.
+        #expect(FirstTask.blocker(ready: true, taskRunning: true) == FirstTask.busy)
+        #expect(FirstTask.blocker(ready: false, taskRunning: true) == FirstTask.busy)
+        #expect(FirstTask.blocker(ready: false, taskRunning: false) == FirstTask.notSetUp)
+    }
+}
+
+@Suite struct AppReturnTests {
+    let own: pid_t = 1, messages: pid_t = 10, slack: pid_t = 20
+
+    @Test func onlyTheTasksOwnAppInFrontLetsItGoOn() {
+        #expect(AppReturn.inFront(target: messages, front: messages, own: own))
+        // The user went to Slack and Messages couldn't be brought back: a key meant for Messages would land in Slack.
+        #expect(!AppReturn.inFront(target: messages, front: slack, own: own))
+        #expect(!AppReturn.inFront(target: messages, front: own, own: own))
+        #expect(!AppReturn.inFront(target: messages, targetQuit: true, front: messages, own: own), "it quit")
+    }
+
+    @Test func withoutATargetAnythingButSuperdiveWillDo() {
+        #expect(AppReturn.inFront(target: nil, front: slack, own: own))
+        #expect(!AppReturn.inFront(target: nil, front: own, own: own))
+    }
 }
 
 @Suite struct TaskStatsTests {
@@ -150,7 +176,56 @@ private final class Endpoint: KeyTestTransport {
 
         stats.receive(.timing(first), at: at(300))
         #expect(stats.decisions == 2)
-        #expect(HUDCopy.decision(stats) == "#2 · observe 40 · reflex 250 · act 12 ms")
+        #expect(HUDCopy.decision(stats) == "#2 click · obs 40 jev 250 act 12 ms")
+    }
+
+    @Test func theStripMovesOnEveryKindOfDecision() {
+        // Setup's first task: the Grammar's point step, found and circled. Before, only a click moved the strip.
+        var stats = TaskStats()
+        let apple = Step(kind: .point, target: "the Apple menu", text: "the Apple menu")
+        stats.receive(.state(.routing), at: at(0))
+        stats.receive(.plan(Plan(steps: [apple])), at: at(1))
+        stats.receive(.step(index: 0, apple), at: at(2))
+        stats.receive(.timing(Timing(.point, observe: .milliseconds(30), reflex: .milliseconds(280),
+                                     ground: .milliseconds(6), usage: Usage(input: 1_100, output: 20))), at: at(320))
+        #expect(HUDCopy.decision(stats) == "#1 point · obs 30 jev 280 hit 6 ms")
+        #expect(HUDCopy.jevUsage(stats.usage) == "jev \(HUDCopy.usage(Usage(input: 1_100, output: 20)))",
+                "usage shows while the task runs, not only once it ends")
+
+        // A typed text, a key, a verify loop, a teach step's waits, a Router call and a Brain turn each move it.
+        let decisions: [(Timing, String)] = [
+            (Timing(.type, act: .milliseconds(140)), "#2 type · act 140 ms"),
+            (Timing(.key, act: .milliseconds(3)), "#3 key · act 3 ms"),
+            (Timing(.verify, observe: .milliseconds(20), reflex: .milliseconds(240)), "#4 verify · obs 20 jev 240 ms"),
+            (Timing(.wait, observe: .milliseconds(18), reflex: .milliseconds(230)), "#5 wait · obs 18 jev 230 ms"),
+            (Timing(.unless, observe: .milliseconds(25), reflex: .milliseconds(260)), "#6 unless · obs 25 jev 260 ms"),
+            (Timing(.route, reflex: .milliseconds(190)), "#7 route · jev 190 ms"),
+            (Timing(.brain, firstStep: .milliseconds(2_900), turn: .milliseconds(5_200)), "#8 brain · first 2900 end 5200 ms"),
+            (Timing(.openApp, act: .milliseconds(90)), "#9 open app · act 90 ms"),
+            (Timing(.scroll, act: .milliseconds(8)), "#10 scroll · act 8 ms"),
+            (Timing(.look, observe: .milliseconds(22), reflex: .milliseconds(250)), "#11 look · obs 22 jev 250 ms"),
+        ]
+        for (index, (timing, shown)) in decisions.enumerated() {
+            stats.receive(.timing(timing), at: at(400 + index * 100))
+            #expect(HUDCopy.decision(stats) == shown)
+        }
+        // A Brain turn reports no Jev usage: the running count stays.
+        #expect(stats.usage == Usage(input: 1_100, output: 20))
+    }
+
+    @Test func runningUsageGivesWayToTheRunsTotalAndCorrectionsAddUp() {
+        var stats = TaskStats()
+        stats.receive(.timing(Timing(.click, usage: Usage(input: 500, output: 10))), at: at(0))
+        stats.receive(.timing(Timing(.verify, usage: Usage(input: 900, output: 14))), at: at(100))
+        #expect(stats.usage == Usage(input: 900, output: 14))
+        // The run ends: its total replaces the running count.
+        stats.receive(.usage(Usage(input: 1_000, output: 15)), at: at(200))
+        #expect(stats.usage == Usage(input: 1_000, output: 15))
+        // A corrected run counts from zero; the task's total adds both.
+        stats.receive(.timing(Timing(.key, usage: Usage(input: 300, output: 5))), at: at(300))
+        #expect(stats.usage == Usage(input: 1_300, output: 20))
+        stats.receive(.usage(Usage(input: 300, output: 5)), at: at(400))
+        #expect(stats.usage == Usage(input: 1_300, output: 20))
     }
 
     @Test func theBrainWaitEndsWithItsFirstStep() {
@@ -178,13 +253,41 @@ private final class Endpoint: KeyTestTransport {
         #expect(HUDCopy.waits(stats) == "brain – · step – ms")
     }
 
+    @Test func theStripsRowsFitTheTaskHUDOnOneLine() {
+        // The row is cut off past the task HUD's width less its padding: the act time at its end must still show for a
+        // long task's decisions (every verify poll counts) with slow stages.
+        let font = NSFont.monospacedSystemFont(ofSize: HUDMetrics.debugFontSize, weight: .regular)
+        let room = HUDMetrics.taskWidth - 2 * HUDMetrics.debugPadding
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        var stats = TaskStats()
+        let slow = Duration.milliseconds(9_999)
+        for kind in Timing.Kind.allCases {
+            for _ in stats.decisions..<(kind == .click ? 999 : stats.decisions + 1) {
+                stats.receive(.timing(Timing(kind, observe: slow, reflex: slow, ground: slow, act: slow,
+                                             firstStep: .milliseconds(99_999), turn: .milliseconds(99_999))), at: at(0))
+            }
+            let row = HUDCopy.decision(stats)
+            #expect(width(row) <= room, "\(row): \(width(row)) pt in \(room)")
+            #expect(row.hasSuffix(kind == .brain ? "end 99999 ms" : "act 9999 ms"))
+        }
+        // The second row with a long task's waits (a Brain that thought for half a minute, a teach step the user took
+        // their time over) and Jev usage, its two parts 8 + 4 + 8 pt apart.
+        stats.receive(.state(.planning), at: at(0))
+        stats.receive(.plan(Plan(steps: [Step(kind: .type, text: "a")])), at: at(30_000))
+        stats.receive(.step(index: 0, Step(kind: .type, text: "a")), at: at(30_001))
+        stats.receive(.stepFinished(index: 0), at: at(130_000))
+        stats.receive(.usage(Usage(input: 250_000, output: 5_000)), at: at(130_001))
+        let second = width(HUDCopy.waits(stats)) + 20 + width(HUDCopy.jevUsage(stats.usage))
+        #expect(second <= room, "\(HUDCopy.waits(stats)) \(HUDCopy.jevUsage(stats.usage)): \(second) pt in \(room)")
+    }
+
     @Test func stepsWithoutADecisionStillShowTheirTime() {
         var stats = TaskStats()
         stats.receive(.step(index: 0, Step(kind: .type, text: "84")), at: at(100))
         stats.receive(.stepFinished(index: 0), at: at(340))
         #expect(stats.step == .milliseconds(240))
         #expect(stats.decision == nil)
-        #expect(HUDCopy.decision(stats) == "observe – · reflex – · act – ms")
+        #expect(HUDCopy.decision(stats) == "obs – jev – act – ms")
     }
 
     @Test func usageArrivesAsRunsEndAndAddsUpAcrossCorrections() {

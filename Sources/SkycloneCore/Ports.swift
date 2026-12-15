@@ -44,11 +44,22 @@ public protocol Accessibility: Sendable {
     /// Accessibility: what a synthetic click there lands on, whichever app is in front and whether or not an element
     /// was found there. Superdive's own windows don't count. Nil when unknown. About 1 ms, no message to any app.
     func windowOwner(at point: CGPoint) async -> String?
+    /// The title of the frontmost app's focused window, nil when unknown. With `focusedElement`, where keys and typing
+    /// go: two drafts or two conversations often differ only in it.
+    func focusedWindowTitle() async -> String?
+    /// The on-screen part of the frontmost app's focused window (global points, y down), nil when unknown. A scroll
+    /// without a target aims inside it.
+    func focusedWindowFrame() async -> CGRect?
+    /// Where the pointer is (global points, y down), nil when unknown.
+    func pointerLocation() async -> CGPoint?
 }
 
 extension Accessibility {
     public func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { [] }
     public func windowOwner(at point: CGPoint) async -> String? { nil }
+    public func focusedWindowTitle() async -> String? { nil }
+    public func focusedWindowFrame() async -> CGRect? { nil }
+    public func pointerLocation() async -> CGPoint? { nil }
 }
 
 /// Jev: fast typed decisions.

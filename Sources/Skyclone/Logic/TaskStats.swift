@@ -5,22 +5,38 @@ import struct SkycloneCore.Usage
 /// Where the task's time went and what it cost, folded from Pilot events as they arrive. The debug strip shows it;
 /// the answer card shows the usage.
 ///
-/// The Pilot reports observe, reflex and act times with each click it decides (`.timing`). The Brain's time isn't in
-/// an event, so it is measured here: from a turn's `.planning` to the first plan it sends, which is the wait the user
-/// sees. Steps without a decision (typing, keys, opening an app) still show how long they took.
+/// The Pilot reports every decision as it makes it (`.timing`): each Jev verdict and what came of it (observe, reflex,
+/// ground and act times), each action, the Router and each Brain turn (to its first step and to its end), with the run's
+/// Jev usage so far. The wait the user sees for the Brain is measured here: from a turn's `.planning` to the first plan
+/// it sends. Each step's time is measured from its start to its check passing.
 struct TaskStats: Equatable {
     /// The last decision's times.
     private(set) var decision: Timing?
     /// Decisions so far in this task, so the strip visibly moves even when two take the same time.
     private(set) var decisions = 0
-    /// How long the last Brain turn took to send its first step.
+    /// How long the last Brain turn kept the user waiting for its first step.
     private(set) var brain: Duration?
     /// How long the last finished step took, from starting it to its check passing.
     private(set) var step: Duration?
-    /// The task's Jev tokens. The Pilot reports them when a run ends; a corrected task's runs add up. Nil until then.
-    private(set) var usage: Usage?
+    /// The Jev tokens of the task's runs that ended: the Pilot reports each run's total as it ends, and a corrected
+    /// task's runs add up.
+    private var settled: Usage?
+    /// The running run's tokens so far, as its decisions report them.
+    private var running: Usage?
     private var planningSince: ContinuousClock.Instant?
     private var stepSince: ContinuousClock.Instant?
+
+    /// The task's Jev tokens so far. Nil until a decision or a run's end reports any.
+    var usage: Usage? {
+        guard settled != nil || running != nil else { return nil }
+        return Self.sum(settled, running)
+    }
+
+    /// Spelled out: the selective import doesn't bring `Usage`'s `+`.
+    private static func sum(_ a: Usage?, _ b: Usage?) -> Usage {
+        let a = a ?? Usage(), b = b ?? Usage()
+        return Usage(input: a.input + b.input, output: a.output + b.output)
+    }
 
     mutating func receive(_ event: PilotEvent, at now: ContinuousClock.Instant) {
         switch event {
@@ -39,9 +55,11 @@ struct TaskStats: Equatable {
         case .timing(let timing):
             decision = timing
             decisions += 1
+            if let spent = timing.usage { running = spent }
         case .usage(let spent):
-            let before = usage ?? Usage()
-            usage = Usage(input: before.input + spent.input, output: before.output + spent.output)
+            // The run's total, which its decisions' running count was part of.
+            settled = Self.sum(settled, spent)
+            running = nil
         default:
             break
         }

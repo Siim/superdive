@@ -17,6 +17,12 @@ private final class FakeCapture: CapturingEyes {
         var startFailure: SkycloneError?
         /// The next this many starts fail, whatever `startFailure` says.
         var failingStarts = 0
+        /// The sequence of the frames looks hand out.
+        var sequence: UInt64 = 7
+        /// A look takes this long, and hands its frame out even when capture stopped meanwhile.
+        var lookDelay: Duration = .zero
+        /// When the frames looks hand out were captured; nil for `observation`'s.
+        var capturedAt: ContinuousClock.Instant?
     }
 
     static let observation = Observation(frame: Frame(sequence: 7, capturedAt: .now, image: Data([1, 2, 3]), format: .jpeg,
@@ -61,12 +67,18 @@ private final class FakeCapture: CapturingEyes {
     }
 
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
-        let hold = state.withLock { state -> Bool? in
+        let (hold, sequence, delay, capturedAt) = state.withLock { state in
             state.looks += 1
-            return state.running ? state.holdLooks : nil
+            return (state.running ? state.holdLooks : nil, state.sequence, state.lookDelay, state.capturedAt)
         }
         guard let hold else { throw Self.stopped }
-        guard hold else { return Self.observation }
+        if delay > .zero { try? await Task.sleep(for: delay) }
+        guard hold else {
+            var observation = Self.observation
+            observation.frame.sequence = sequence
+            if let capturedAt { observation.frame.capturedAt = capturedAt }
+            return observation
+        }
         return try await withCheckedThrowingContinuation { continuation in
             let running = state.withLock { state -> Bool in
                 if state.running { state.held.append(continuation) }
@@ -83,6 +95,7 @@ private final class FakeCapture: CapturingEyes {
         return Self.observation.frame
     }
 
+    /// A restarted capture has no history: it never saw a change.
     func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool { false }
 }
 
@@ -276,6 +289,77 @@ private func until(_ condition: () -> Bool) async {
         await eyes.settled()
         #expect(fake.log == ["start", "stop"])
         #expect(!fake.running)
+    }
+
+    // MARK: Changes across a pause
+
+    @Test func framesHandedOutBeforeAPauseOrEndCountAsChanged() async throws {
+        let fake = FakeCapture()
+        let eyes = TaskEyes(fake)
+        try await eyes.begin()
+        let before = try await eyes.observe(after: nil, detail: .look)
+        let button = CGRect(x: 100, y: 100, width: 40, height: 20)
+        #expect(await !eyes.changed(button, since: before.frame.sequence), "while capture runs, the capture answers")
+
+        // The user takes over and changes the screen; Resume restarts capture, which forgets what changed.
+        eyes.pause()
+        eyes.resume()
+        fake.set { $0.sequence = 9 }
+        let after = try await eyes.observe(after: nil, detail: .glance)
+        #expect(await eyes.changed(button, since: before.frame.sequence))
+        #expect(await eyes.changed(nil, since: before.frame.sequence))
+        #expect(await !eyes.changed(button, since: after.frame.sequence), "frames after Resume are the capture's again")
+
+        eyes.end()
+        #expect(await eyes.changed(button, since: after.frame.sequence), "nor after the task ended")
+    }
+
+    @Test func aFrameThatArrivesAfterAPauseBeganIsStale() async throws {
+        let fake = FakeCapture()
+        let eyes = TaskEyes(fake)
+        try await eyes.begin()
+        #expect(eyes.lastLook == nil)
+        fake.set { $0.lookDelay = .milliseconds(40) }
+        let look = Task { try await eyes.observe(after: nil, detail: .look) }
+        try await Task.sleep(for: .milliseconds(10))
+        eyes.pause()
+        // The look was on its way when the user took over: its frame shows the screen from before.
+        let frame = try await look.value
+        eyes.resume()
+        #expect(await eyes.changed(nil, since: frame.frame.sequence))
+        #expect(eyes.lastLook == nil, "a frame from before the pause isn't a look at the screen as it is")
+
+        fake.set { $0.lookDelay = .zero }
+        let started = ContinuousClock.now
+        _ = try await eyes.observe(after: nil, detail: .look)
+        #expect(eyes.lastLook.map { $0 >= started - TaskEyes.frameLatency } == true)
+        eyes.end()
+    }
+
+    @Test func theLastLookGoesByWhenItsFrameShowedTheScreenNotWhenItWasHandedOut() async throws {
+        let fake = FakeCapture()
+        let eyes = TaskEyes(fake)
+        try await eyes.begin()
+        // A still screen: the newest frame is old, and shows the screen as it was until shortly before the look began.
+        fake.set { $0.capturedAt = .now - .seconds(5) }
+        let began = ContinuousClock.now
+        _ = try await eyes.observe(after: nil, detail: .look)
+        let still = try #require(eyes.lastLook)
+        #expect(still >= began - TaskEyes.frameLatency)
+        #expect(still < began, "the frame handed out may predate input that came just before the look")
+        #expect(TakeoverMonitor.isBlind(to: began - .milliseconds(20), lastLook: still), "input just before the look")
+        #expect(!TakeoverMonitor.isBlind(to: began - .milliseconds(300), lastLook: still), "input well before it")
+
+        // A frame captured after the look began (it waited for a new one) counts from its capture.
+        let captured = ContinuousClock.now + .milliseconds(30)
+        fake.set { $0.capturedAt = captured }
+        _ = try await eyes.observe(after: nil, detail: .look)
+        #expect(eyes.lastLook == captured)
+        // An older frame handed out later never moves it back.
+        fake.set { $0.capturedAt = .now - .seconds(5) }
+        _ = try await eyes.observe(after: nil, detail: .look)
+        #expect(eyes.lastLook == captured)
+        eyes.end()
     }
 
     @Test func aFailedStartReachesBeginAndTheWaitingLook() async throws {

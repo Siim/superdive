@@ -8,7 +8,9 @@ import Synchronization
 /// - Counts the actions in flight, so the HUD can wait for the Pilot's typing to finish before it takes the keyboard
 ///   (`idle`). Pausing the Pilot freezes it before its next action, never during one.
 /// - Asks `beforeAction` first, so the HUD can move off a point the Pilot is about to click or scroll at. The HUD is left
-///   out of screen capture, so the Pilot can't see it in the way.
+///   out of screen capture, so the Pilot can't see it in the way. It may also hold the action back (false), when the
+///   user was busy at the screen after the Pilot last looked: the action then throws `ActionHeld` instead of happening,
+///   and the Pilot looks again before it tries again.
 /// - Can refuse every action (`refusal`), for a task that must only point: the action throws instead of happening.
 public final class TaskHands: Hands, Sendable {
     private struct State {
@@ -17,10 +19,11 @@ public final class TaskHands: Hands, Sendable {
     }
 
     private let hands: any Hands
-    private let beforeAction: (@Sendable (Action) async -> Void)?
+    private let beforeAction: (@Sendable (Action) async -> Bool)?
     private let state = Mutex(State())
 
-    public init(_ hands: any Hands, beforeAction: (@Sendable (Action) async -> Void)? = nil) {
+    /// `beforeAction` returns whether the action may go ahead.
+    public init(_ hands: any Hands, beforeAction: (@Sendable (Action) async -> Bool)? = nil) {
         self.hands = hands
         self.beforeAction = beforeAction
     }
@@ -41,7 +44,7 @@ public final class TaskHands: Hands, Sendable {
         }
         defer { state.withLock { $0.inFlight -= 1 } }
         if let refusal { throw refusal }
-        await beforeAction?(action)
+        if let beforeAction, await !beforeAction(action) { throw ActionHeld() }
         // Stopped while the way was being cleared: the action doesn't happen.
         try Task.checkCancellation()
         try await hands.perform(action)

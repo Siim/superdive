@@ -8,12 +8,20 @@ import enum SkycloneCore.StepKind
 /// - Paused: from `.state(.paused)` until Resume or the run's closing state. The Pilot blocks only right before it
 ///   acts, so while paused it may still plan, wait for the screen and ask for a review. Its routing, planning, acting
 ///   and waiting states are held back meanwhile, so the HUD keeps "Paused · You're in control" and its Resume button.
-/// - Teaching: a teach or point step is under way, which only points and never acts, so takeover ignores the user's
-///   input (Escape twice still stops). It covers the whole step: locating its target, the user's turn, and the move on
-///   to the next step of a lesson, so a user who keeps moving the pointer after doing a step isn't paused. A point step
-///   counts when it waits for the user (`doneWhen`) or the plan so far only points and talks (a lesson, "Show me the
-///   Apple menu"). It ends the moment the Pilot may act itself: a step of another kind, a target, a review, or any
-///   note (a contingency or a scroll to find the target is announced by one). The point's annotation starts it again.
+/// - Teaching: it is the user's turn in a teach or point step, so takeover ignores the user's input (Escape twice still
+///   stops). It starts with the point's annotation, once the target is circled: while the Pilot is still looking for
+///   it, the user's input pauses the task as usual, since a target it can't see leads it to scroll. It lasts until the
+///   next step begins. A point step counts when it waits for the user (`doneWhen`) or the plan so far only points and
+///   talks (a lesson, "Show me the Apple menu"). It ends the moment the Pilot may act itself: a step of another kind, a
+///   target, a review, or any note (a contingency or a scroll to find the target is announced by one).
+/// - Pointer free: in a lesson, while the Pilot looks for the next point step's target after the user's turn, so a
+///   user who keeps moving the pointer after doing a step isn't paused; a click, scroll or key is a takeover, as the
+///   Pilot may scroll to look. That scroll goes into the middle of the front window, not under the pointer
+///   (`Pilot.scrollPoint`), so wherever the user moved the pointer meanwhile, it can't scroll another app. Its
+///   annotation makes it the user's turn again; anything that ends teaching ends it.
+///   A click, scroll or key the user's turn let through still counts against the Pilot's next action
+///   (`TakeoverMonitor.passiveInputAt`): one decided on a look at the screen taken before that input is held back, and
+///   the Pilot looks again first. Pointer moves don't count.
 /// - A review the gate had already declined when its `.confirm` came through (the task was being stopped) shows no
 ///   card: `dropReview` holds back its `.state(.confirming)` too.
 struct TaskWatch {
@@ -21,13 +29,21 @@ struct TaskWatch {
     /// The step under way, and whether the plan so far only points and talks.
     private var step: Step?
     private var onlyPoints = false
-    /// The Pilot announced it may act inside the point step (a note); its next annotation ends that.
-    private var interrupted = false
+    /// The user's turn: a point's annotation is up, and nothing since says the Pilot may act.
+    private var usersTurn = false
+    /// The user's turn has passed on to the lesson's next point step, whose target the Pilot is looking for.
+    private var afterUsersTurn = false
     private var dropsConfirming = false
 
     /// Takeover ignores the user's input: see the type's doc.
-    var teaching: Bool {
-        guard let step, step.kind == .point, !interrupted else { return false }
+    var teaching: Bool { usersTurn && inLesson }
+
+    /// Takeover lets the user move the pointer, but a click, scroll or key pauses: see the type's doc.
+    var pointerFree: Bool { afterUsersTurn && inLesson }
+
+    /// A point step under way that waits for the user, or is part of a plan that only points and talks.
+    private var inLesson: Bool {
+        guard let step, step.kind == .point else { return false }
         return step.doneWhen != nil || onlyPoints
     }
 
@@ -38,16 +54,22 @@ struct TaskWatch {
             onlyPoints = !plan.steps.isEmpty && plan.steps.allSatisfy { $0.kind == .point || $0.kind == .say }
         case .step(_, let next):
             step = next
-            interrupted = false
+            // A lesson's next point step only looks for its target, so the user may move on from the step they did;
+            // any other step acts.
+            afterUsersTurn = usersTurn && next.kind == .point
+            usersTurn = false
         case .annotation:
-            interrupted = false
+            usersTurn = true
+            afterUsersTurn = false
         case .target, .confirm, .note:
-            interrupted = true
+            usersTurn = false
+            afterUsersTurn = false
         case .state(.routing), .state(.idle), .state(.done), .state(.failed), .state(.stopped):
             // A new run, or the run's end: nothing is under way.
             step = nil
             onlyPoints = false
-            interrupted = false
+            usersTurn = false
+            afterUsersTurn = false
         default:
             break
         }

@@ -90,6 +90,7 @@ private func until(_ condition: () -> Bool) async {
         let hands = TaskHands(fake) { action in
             cleared.withLock { $0.append(action) }
             try? await Task.sleep(for: .milliseconds(50))
+            return true
         }
         let click = Action.click(at: CGPoint(x: 700, y: 870), button: .left, count: 1)
         try? await hands.perform(click)
@@ -101,6 +102,18 @@ private func until(_ condition: () -> Bool) async {
         stopped.cancel()
         await #expect(throws: CancellationError.self) { try await stopped.value }
         #expect(fake.log.count == 1, "the Pilot was stopped while the HUD moved: no click")
+    }
+
+    @Test func anActionHeldBackThrowsAndNeverHappens() async {
+        let fake = FakeHands()
+        let hold = Mutex(true)
+        let hands = TaskHands(fake) { _ in !hold.withLock { $0 } }
+        await #expect(throws: ActionHeld()) { try await hands.perform(.keys(KeyChord(key: "return"))) }
+        #expect(fake.log.isEmpty)
+        #expect(!hands.isActing)
+        hold.withLock { $0 = false }
+        try? await hands.perform(.keys(KeyChord(key: "return")))
+        #expect(fake.log.count == 1)
     }
 
     @Test func whereEachActionPutsThePointerDown() {

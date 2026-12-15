@@ -18,6 +18,9 @@ extension ScreenCaptureEyes: CapturingEyes {}
 /// taken again afterwards, so a takeover never ends the task. `end`, a restart that fails, or cancelling the caller makes
 /// them throw. Starts and stops run one at a time in the order they were asked for, so a quick pause and resume can't
 /// land the wrong way round. `beginEarly`, `pause`, `resume` and `end` return at once.
+///
+/// A restart clears the capture's change history, so it can't tell whether the screen changed across a pause: the user
+/// was in control meanwhile. `changed(_:since:)` says it did for every frame handed out before a pause or end.
 public final class TaskEyes: Eyes, Sendable {
     private enum Phase: Equatable { case off, starting, running, paused }
 
@@ -34,6 +37,17 @@ public final class TaskEyes: Eyes, Sendable {
         var lastTransition: Task<Void, Never>?
         /// The start under way, so `begin` can wait for one that `beginEarly` or `resume` asked for.
         var start: Task<SkycloneError?, Never>?
+        /// The newest frame handed out (`observe`, `crop`).
+        var newest: UInt64?
+        /// Every frame up to this one was handed out before a pause or end: the screen may have changed since.
+        var staleThrough: UInt64?
+        /// What the looks have seen of the screen goes up to then (`lastLook`).
+        var lastLook: ContinuousClock.Instant?
+
+        /// Capture stops: what was seen so far may be out of date once it runs again.
+        mutating func markStale() {
+            if let newest { staleThrough = max(staleThrough ?? newest, newest) }
+        }
 
         mutating func takeWaiters() -> [CheckedContinuation<Void, any Error>] {
             defer { waiters.removeAll() }
@@ -71,7 +85,8 @@ public final class TaskEyes: Eyes, Sendable {
     }
 
     /// Starts capture without waiting. Looks wait until frames flow; `begin` waits for this start and reports its
-    /// failure. Only once there is a task: the app doesn't capture while the user is still saying what to do (U8).
+    /// failure. For a task about to start: a request, or a spoken one planned ahead while the user finishes saying it
+    /// (`end` when no request follows).
     public func beginEarly() {
         _ = requestStart()
     }
@@ -82,6 +97,7 @@ public final class TaskEyes: Eyes, Sendable {
             guard state.phase == .running || state.phase == .starting else { return }
             state.phase = .paused
             state.generation += 1
+            state.markStale()
             schedule(&state) { await self.capture.stop() }
         }
     }
@@ -103,6 +119,7 @@ public final class TaskEyes: Eyes, Sendable {
             guard state.phase != .off else { return [] }
             state.phase = .off
             state.generation += 1
+            state.markStale()
             schedule(&state) { await self.capture.stop() }
             return state.takeWaiters()
         }
@@ -172,30 +189,65 @@ public final class TaskEyes: Eyes, Sendable {
     // MARK: Eyes
 
     public func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
-        try await look { try await capture.observe(after: after, detail: detail) }
+        try await look({ try await capture.observe(after: after, detail: detail) }, frame: \.frame)
     }
 
     public func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {
-        try await look { try await capture.settle(after: after, timeout: timeout) }
+        try await look({ try await capture.settle(after: after, timeout: timeout) }, frame: { _ in nil })
     }
 
     public func crop(_ region: CGRect) async throws -> Frame {
-        try await look { try await capture.crop(region) }
+        try await look({ try await capture.crop(region) }, frame: { $0 })
     }
 
+    /// True for any frame handed out before a pause or end (the restart cleared the capture's history, and the user had
+    /// the screen meanwhile); otherwise the capture's answer.
     public func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool {
-        await capture.changed(region, since: sequence)
+        if let stale = state.withLock({ $0.staleThrough }), sequence <= stale { return true }
+        return await capture.changed(region, since: sequence)
     }
 
-    /// Runs `body` while capture runs. When a pause cut it short, waits for `resume` and runs it again.
-    private func look<T: Sendable>(_ body: () async throws -> T) async throws -> T {
+    /// What the looks have seen of the screen goes up to this time, nil before the first look. Not when a frame was
+    /// handed out: a change shows in the capture only some time after it happened (`frameLatency`), so a look can hand
+    /// out a frame from before input that came just before it. For each frame handed out it is the later of when the
+    /// frame was captured and `frameLatency` before its look began: capture delivers a frame only when the screen
+    /// changes, so the newest frame of a still screen shows it as it was up to then. A frame taken across a pause
+    /// doesn't count.
+    public var lastLook: ContinuousClock.Instant? {
+        state.withLock { $0.lastLook }
+    }
+
+    /// How long after a change on screen the capture may still hand out the frame from before it: about a frame at
+    /// 24 fps, plus the time to draw the change and deliver its frame.
+    public static let frameLatency: Duration = .milliseconds(100)
+
+    /// Runs `body` while capture runs. When a pause cut it short, waits for `resume` and runs it again. A frame it hands
+    /// out is noted (`changed`, `lastLook`); one that came back although a pause or end began meanwhile is stale at once.
+    private func look<T: Sendable>(_ body: () async throws -> T, frame: (T) -> Frame?) async throws -> T {
         while true {
             let generation = try await running()
+            let began = ContinuousClock.now
             do {
-                return try await body()
+                let result = try await body()
+                if let handedOut = frame(result) { noteHandedOut(handedOut, began: began, generation: generation) }
+                return result
             } catch {
                 try Task.checkCancellation()
                 guard state.withLock({ $0.generation }) != generation else { throw error }
+            }
+        }
+    }
+
+    private func noteHandedOut(_ frame: Frame, began: ContinuousClock.Instant, generation: Int) {
+        let sequence = frame.sequence
+        let seenUntil = max(frame.capturedAt, began - Self.frameLatency)
+        state.withLock { state in
+            state.newest = max(state.newest ?? sequence, sequence)
+            if state.generation == generation {
+                state.lastLook = max(state.lastLook ?? seenUntil, seenUntil)
+            } else {
+                // Taken before a pause or end that came while it was on its way.
+                state.staleThrough = max(state.staleThrough ?? sequence, sequence)
             }
         }
     }

@@ -14,6 +14,9 @@ enum HUDMetrics {
     static let buttonHeight: CGFloat = 28
     static let planRowHeight: CGFloat = 28
     static let planVisibleRows = 5
+    /// The debug strip's monospaced text and its side padding. Its rows stay on one line in a task's HUD.
+    static let debugFontSize: CGFloat = 10.5
+    static let debugPadding: CGFloat = 14
 }
 
 /// The HUD is always dark (it sits on the HUD material), so these are the dark values of Superscribe's

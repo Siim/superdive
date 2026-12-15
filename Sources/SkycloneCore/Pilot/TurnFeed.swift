@@ -9,7 +9,8 @@ import Synchronization
 /// - Once the turn fails (the stream throws, ends without `.end`, or sends a step that doesn't validate), every read
 ///   returns `.failed`, even for steps that already arrived: unexecuted steps of a dead turn never run.
 /// - Anything after `.end` is ignored, so a turn that finished cleanly can't be killed afterwards.
-/// - While not `live` (speculation) it emits nothing; once live it emits the plan so far each time a step arrives.
+/// - While not `live` (speculation) it emits nothing; once live it emits the plan so far each time a step arrives, and
+///   the turn's timing (`Timing.Kind.brain`) when its first step and its trailer arrive.
 /// - After `cancel()` it emits nothing and stops consuming the stream (which cancels the Brain's turn).
 /// - The reader may give up on a turn that went quiet (`abandon`): it then fails like any other dead turn. A turn that
 ///   already ended cleanly can't be given up.
@@ -33,6 +34,10 @@ final class TurnFeed: Sendable {
         var cancelled = false
         /// When the turn last sent something (a step or its trailer), or started.
         var lastEvent = ContinuousClock.now
+        /// When the turn started, and when its first step and its trailer arrived: the Brain's timing.
+        let startedAt = ContinuousClock.now
+        var firstStepAt: ContinuousClock.Instant?
+        var endedAt: ContinuousClock.Instant?
         /// The turn has sent something.
         var heard = false
         /// Bumped on every change; a waiter only sleeps if nothing changed since it last looked.
@@ -43,6 +48,12 @@ final class TurnFeed: Sendable {
         var finished: Bool { trailer != nil || failure != nil || cancelled }
 
         var planSoFar: Plan { Plan(reply: trailer?.reply, steps: steps, more: trailer?.more ?? false) }
+
+        /// The turn's times so far, as a Brain decision.
+        var timing: Timing {
+            Timing(.brain, firstStep: firstStepAt.map { startedAt.duration(to: $0) },
+                   turn: endedAt.map { startedAt.duration(to: $0) })
+        }
 
         /// Marks a change and hands back the waiters to wake (outside the lock).
         mutating func changed() -> [CheckedContinuation<Void, Never>] {
@@ -154,6 +165,7 @@ final class TurnFeed: Sendable {
             state.live = true
             if !state.steps.isEmpty || state.trailer != nil { emit(.plan(state.planSoFar)) }
             if let reply = state.trailer?.reply { emit(.reply(reply)) }
+            if state.firstStepAt != nil || state.endedAt != nil { emit(.timing(state.timing)) }
         }
     }
 
@@ -199,14 +211,21 @@ final class TurnFeed: Sendable {
                     state.failure = "The plan had a step that couldn't be used (\(error))."
                     return (false, state.changed())
                 }
-                if state.live { emit(.plan(state.planSoFar)) }
+                let first = state.firstStepAt == nil
+                if first { state.firstStepAt = .now }
+                if state.live {
+                    emit(.plan(state.planSoFar))
+                    if first { emit(.timing(state.timing)) }
+                }
                 return (true, state.changed())
             case .end(let reply, let more):
                 let trimmed = reply?.trimmingCharacters(in: .whitespacesAndNewlines)
                 state.trailer = Trailer(reply: trimmed?.isEmpty == false ? trimmed : nil, more: more)
+                state.endedAt = .now
                 if state.live {
                     emit(.plan(state.planSoFar))
                     if let reply = state.trailer?.reply { emit(.reply(reply)) }
+                    emit(.timing(state.timing))
                 }
                 return (false, state.changed())
             }

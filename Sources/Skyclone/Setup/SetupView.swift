@@ -5,6 +5,8 @@ import SwiftUI
 struct SetupView: View {
     let permissions: PermissionCenter
     let keys: KeyCenter
+    /// Whether a task is under way: Try it then waits, as a request would correct that task.
+    let taskRunning: () -> Bool
     let tryIt: () -> Void
 
     var body: some View {
@@ -63,19 +65,19 @@ struct SetupView: View {
     }
 
     private var tryRow: some View {
-        let ready = permissions.requiredGranted && keys.hasRequiredKeys
+        let blocker = FirstTask.blocker(ready: permissions.requiredGranted && keys.hasRequiredKeys,
+                                        taskRunning: taskRunning())
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Try it").font(.headline)
-                Text(ready ? "A harmless first task: Superdive circles the Apple menu and clicks nothing."
-                     : "Allow the required permissions and add your Jev key first.")
+                Text(blocker ?? FirstTask.ready)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Button(FirstTask.request, action: tryIt)
-                .disabled(!ready)
+                .disabled(blocker != nil)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .accessibilityHint("Runs a first task that only points, without clicking")
@@ -227,7 +229,7 @@ struct PrivacyNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Where your data goes", systemImage: "lock.shield").font(.headline)
-            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; Jev also gets your request as text with your installed app names, to sort simple commands. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. Each time the Brain you choose (Claude Code, Codex or Antigravity) plans, it gets your request as text, the names and text of the front window's controls, what the computer said recently when listening to computer audio is on, and, for Claude Code and Codex, a screenshot. To save time, Superdive starts planning while you are still talking: the Brain may get your words so far, even if you then stop, but no screenshot until you have finished your request. Frames and audio stay in memory and are never saved, except the screenshot Codex needs, kept in a private temporary file until Codex answers. The screen is captured only while a task runs, and capture stops when it pauses or ends.")
+            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; Jev also gets your request as text with your installed app names, to sort simple commands. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. Each time the Brain you choose (Claude Code, Codex or Antigravity) plans, it gets your request as text, the names and text of the front window's controls, what the computer said recently when listening to computer audio is on, and, for Claude Code and Codex, a screenshot. To save time, Superdive starts planning while you are still talking: once your words hold still, screen capture starts and the Brain may get your words so far with what is on screen, even if you then stop; capture stops again if no request follows. Frames and audio stay in memory and are never saved, except the screenshot Codex needs, kept in a private temporary file until Codex answers. Otherwise the screen is captured only while a task runs, and capture stops when it pauses or ends.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

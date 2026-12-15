@@ -257,6 +257,20 @@ private func until(_ condition: () -> Bool) async {
         #expect(hud.review?.rows.first == ReviewSummary.Row(label: "In", value: "general (Channel) - Acme - Slack"))
     }
 
+    @Test func aCardShownAgainAfterResumeSaysWhereTheStepActsNow() {
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        session.reviewPlace = ReviewPlace(app: "Mail", window: "New Message", recipient: "anna@a.example")
+        apply(.state(.routing), .state(.planning), .plan(Plan(steps: [send])), .step(index: 0, send), .state(.acting),
+              .confirm(send), .state(.confirming))
+        #expect(hud.review?.title == "Send email to anna@a.example?")
+        // The user took over and changed the To field; Resume reads the place again and shows the card again.
+        apply(.state(.paused))
+        session.reviewPlace = ReviewPlace(app: "Mail", window: "New Message", recipient: "bob@b.example")
+        apply(.confirm(send), .state(.confirming))
+        #expect(hud.review?.title == "Send email to bob@b.example?")
+        #expect(hud.review?.rows.contains(ReviewSummary.Row(label: "To", value: "bob@b.example")) == true)
+    }
+
     @Test func waitingNamesTheAppInFront() async throws {
         session.frontApp = "Mail"
         apply(.state(.routing), .state(.acting), .state(.waiting))

@@ -132,6 +132,78 @@ import Testing
         #expect(filter.handle(move(420, 300)) == .takeover)
     }
 
+    @Test func aDragChangesTheScreenLikeAClick() {
+        #expect(TakeoverMonitor.kind(of: .leftMouseDragged, event: CGEvent(source: nil)!) == .mouseDragged)
+        #expect(TakeoverMonitor.kind(of: .otherMouseDragged, event: CGEvent(source: nil)!) == .mouseDragged)
+        let drag = { (x: CGFloat, time: Double) in TakeoverFilter.Input(kind: .mouseDragged, location: CGPoint(x: x, y: 0), time: time) }
+        // During the user's turn a drag is theirs, but remembered: an action decided before it may be blind to it.
+        var passive = TakeoverFilter()
+        passive.reset(anchor: .zero)
+        passive.passive = true
+        #expect(passive.handle(drag(200, 1.0)) == .ignore)
+        #expect(passive.lastPassiveInput == 1.0)
+        // Between a lesson's steps the pointer is free, but a drag is not just the pointer: a takeover.
+        var free = TakeoverFilter()
+        free.reset(anchor: .zero)
+        free.pointerFree = true
+        #expect(free.handle(move(200, 0, at: 1.0)) == .ignore)
+        #expect(free.handle(drag(260, 2.0)) == .takeover)
+    }
+
+    @Test func passiveRemembersTheClicksScrollsAndKeysThatWouldHaveBeenATakeover() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: .zero)
+        filter.passive = true
+        #expect(filter.handle(move(2, 1, at: 1.0)) == .ignore)
+        #expect(filter.lastPassiveInput == nil, "jitter is nothing")
+        // Moving the pointer away from the step just done changes nothing on screen an action could be blind to.
+        #expect(filter.handle(move(300, 200, at: 2.0)) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.5)) == .ignore)
+        #expect(filter.lastPassiveInput == nil, "a pointer move or a modifier alone isn't remembered")
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 300, y: 200), time: 3.0)) == .ignore)
+        #expect(filter.lastPassiveInput == 3.0)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 300, y: 200), time: 3.5)) == .ignore)
+        #expect(filter.lastPassiveInput == 3.5)
+        #expect(filter.handle(key(0, at: 4.0)) == .ignore)
+        #expect(filter.lastPassiveInput == 4.0)
+        #expect(filter.handle(move(10, 10, at: 4.5)) == .ignore)
+        #expect(filter.lastPassiveInput == 4.0)
+        // Escape, our own events and the HUD aren't the user working.
+        #expect(filter.handle(key(escape, at: 5.0)) == .ignore)
+        #expect(filter.handle(move(900, 900, at: 6.0, synthetic: true)) == .ignore)
+        #expect(filter.lastPassiveInput == 4.0)
+        // Not passive: a takeover as ever, and not remembered.
+        filter.passive = false
+        #expect(filter.handle(move(400, 400, at: 7.0)) == .takeover)
+        #expect(filter.lastPassiveInput == 4.0)
+    }
+
+    @Test func betweenALessonsStepsOnlyThePointerIsFree() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: .zero)
+        filter.pointerFree = true
+        #expect(filter.handle(move(300, 200, at: 1.0)) == .ignore, "moving on from the step just done")
+        #expect(filter.lastPassiveInput == nil, "a move isn't remembered")
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 300, y: 200), time: 2.0)) == .takeover)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 300, y: 200), time: 3.0)) == .takeover)
+        #expect(filter.handle(key(0, at: 4.0)) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 5.0)) == .takeover)
+        #expect(filter.lastPassiveInput == nil)
+        #expect(filter.handle(key(escape, at: 6.0)) == .ignore)
+        #expect(filter.handle(key(escape, at: 6.2)) == .doubleEscape)
+        // The user's turn lets everything through, whatever else is set.
+        filter.passive = true
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 300, y: 200), time: 7.0)) == .ignore)
+    }
+
+    @Test func anActionIsBlindToInputAfterTheLookItWasDecidedOn() {
+        let look = ContinuousClock.now
+        #expect(!TakeoverMonitor.isBlind(to: nil, lastLook: look), "no input while passive")
+        #expect(!TakeoverMonitor.isBlind(to: look - .milliseconds(200), lastLook: look), "the look saw it")
+        #expect(TakeoverMonitor.isBlind(to: look + .milliseconds(200), lastLook: look))
+        #expect(TakeoverMonitor.isBlind(to: look, lastLook: nil), "no look at all")
+    }
+
     @Test func passiveKeysStillBreakAnEscapePair() {
         var filter = TakeoverFilter()
         filter.passive = true

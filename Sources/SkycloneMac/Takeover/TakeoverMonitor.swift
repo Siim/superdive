@@ -7,8 +7,10 @@ import Synchronization
 ///
 /// Events tagged with `SkycloneEventTag`, pointer jitter up to 3 pt and mouse events inside `excludedRects` or where
 /// `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape presses within 600 ms call
-/// `onDoubleEscape` instead (the first Escape alone calls nothing). While `passive`, only the double Escape counts; while
-/// `reviewing`, pointer travel is the user's and a click, scroll or key away from the HUD calls `onLeftReview`.
+/// `onDoubleEscape` instead (the first Escape alone calls nothing). While `passive`, only the double Escape counts, and
+/// a click, scroll or key that would have been a takeover is timed (`passiveInputAt`); while `pointerFree`, pointer
+/// moves are the user's (a click, scroll or key is a takeover then); while `reviewing`, pointer travel is the user's and
+/// a click, scroll or key away from the HUD calls `onLeftReview`.
 /// Callbacks run on the monitor's thread; hop to your own actor in them.
 public final class TakeoverMonitor: Sendable {
     public typealias Callback = @Sendable () -> Void
@@ -21,6 +23,8 @@ public final class TakeoverMonitor: Sendable {
         var isExcluded: (@Sendable (CGPoint) -> Bool)?
         /// Until then, pointer travel is not a takeover (see `allowPointerTravel`).
         var pointerGraceUntil: ContinuousClock.Instant?
+        /// See `passiveInputAt`.
+        var passiveInputAt: ContinuousClock.Instant?
     }
 
     private final class Running: @unchecked Sendable {
@@ -51,6 +55,31 @@ public final class TakeoverMonitor: Sendable {
     public var passive: Bool {
         get { state.withLock { $0.filter.passive } }
         set { state.withLock { $0.filter.passive = newValue } }
+    }
+
+    /// Between a lesson's steps: moving the pointer is the user's, a click, scroll or key a takeover
+    /// (`TakeoverFilter.pointerFree`).
+    public var pointerFree: Bool {
+        get { state.withLock { $0.filter.pointerFree } }
+        set { state.withLock { $0.filter.pointerFree = newValue } }
+    }
+
+    /// When the user last clicked, scrolled or pressed a key while only `passive` kept that from being a takeover, since
+    /// `start` or `clearPassiveInput` (`TakeoverFilter.lastPassiveInput`).
+    public var passiveInputAt: ContinuousClock.Instant? {
+        state.withLock { $0.passiveInputAt }
+    }
+
+    public func clearPassiveInput() {
+        state.withLock { $0.passiveInputAt = nil }
+    }
+
+    /// Whether an action decided on a look at the screen taken at `lastLook` (nil: none) is blind to the user's input
+    /// at `passiveInput` (nil: none): they were busy at the screen after the look, while takeover was passive.
+    public static func isBlind(to passiveInput: ContinuousClock.Instant?, lastLook: ContinuousClock.Instant?) -> Bool {
+        guard let passiveInput else { return false }
+        guard let lastLook else { return true }
+        return passiveInput > lastLook
     }
 
     /// An explicit review waits: pointer travel is the user's, but a click, scroll or key away from the HUD calls
@@ -95,7 +124,7 @@ public final class TakeoverMonitor: Sendable {
 
     static let eventMask: CGEventMask = [
         CGEventType.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged,
-        .rightMouseDragged, .scrollWheel, .keyDown, .flagsChanged,
+        .rightMouseDragged, .otherMouseDragged, .scrollWheel, .keyDown, .flagsChanged,
     ].reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
 
     /// Creates the tap and starts listening. Does nothing when already started.
@@ -103,7 +132,10 @@ public final class TakeoverMonitor: Sendable {
     public func start() throws {
         if running.withLock({ $0 != nil }) { return }
         let pointer = CGEvent(source: nil)?.location
-        state.withLock { $0.filter.reset(anchor: pointer) }
+        state.withLock { state in
+            state.filter.reset(anchor: pointer)
+            state.passiveInputAt = nil
+        }
 
         let box = Running()
         let ready = DispatchSemaphore(value: 0)
@@ -169,7 +201,9 @@ public final class TakeoverMonitor: Sendable {
                 kind: kind, location: location, time: Double(event.timestamp) / 1e9,
                 isSynthetic: event.getIntegerValueField(.eventSourceUserData) == SkycloneEventTag, isExcluded: excluded,
                 inPointerGrace: state.pointerGraceUntil.map { now < $0 } ?? false)
+            let passiveBefore = state.filter.lastPassiveInput
             let decision = state.filter.handle(input)
+            if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
             switch decision {
             case .ignore: return (decision, nil)
             case .takeover: return (decision, state.onTakeover)
@@ -182,7 +216,8 @@ public final class TakeoverMonitor: Sendable {
 
     static func kind(of type: CGEventType, event: CGEvent) -> TakeoverFilter.Kind? {
         switch type {
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged: .mouseMoved
+        case .mouseMoved: .mouseMoved
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: .mouseDragged
         case .leftMouseDown, .rightMouseDown, .otherMouseDown: .mouseDown
         case .scrollWheel: .scroll
         case .keyDown:

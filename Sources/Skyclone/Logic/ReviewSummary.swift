@@ -19,11 +19,15 @@ struct ReviewSummary: Equatable, Sendable {
     var rows: [Row]
 
     static let previewLimit = 140
+    /// The row for a recipient the plan typed, when the screen's recipient field couldn't be read.
+    static let typedRecipientLabel = "To (as typed)"
 
     /// Builds the card for `step`, reading earlier `type` steps of `plan` (before `index`) for the
     /// recipient, subject and message. `app` is the app the task is working in, when known. `place` is where the step
-    /// acts as the screen shows it (the front app and its window's title); it names the destination ("In") when the
-    /// plan typed no recipient.
+    /// acts as the screen shows it: the front app and its window's title (the "In" row, always shown when known), and
+    /// the recipient field's real value, which names the recipient in place of what the plan typed into it (a typed
+    /// "Anna" the app completed to someone else shows as that someone). Without that value, what the plan typed is
+    /// only what was typed: its row says so ("To (as typed)"), and the title doesn't name it.
     static func make(step: Step, plan: Plan?, index: Int?, app: String?, place: ReviewPlace? = nil) -> ReviewSummary {
         let earlier: [Step] = {
             guard let plan else { return [] }
@@ -39,21 +43,29 @@ struct ReviewSummary: Equatable, Sendable {
                 return words.contains { matchesWord($0, in: target) }
             }?.text
         }
-        let recipient = typedInto(["to", "recipient", "recipients"])
+        let typedRecipient = typedInto(["to", "recipient", "recipients"])
+        let action = Verb.classify(step: step, app: app)
+        /// Who the step really goes to, read off the screen. Only a step that sends has one: a To field elsewhere in the
+        /// window says nothing about a Delete or a Pay.
+        let recipient = action.takesRecipient ? place?.shownRecipient : nil
         let subject = typedInto(["subject"])
         let message = typedInto(["body", "message", "reply", "comment", "post", "text"])
-            ?? typed.last(where: { $0.text != recipient && $0.text != subject })?.text
+            ?? typed.last(where: { $0.text != typedRecipient && $0.text != subject })?.text
 
-        let action = Verb.classify(step: step, app: app)
         var rows: [Row] = []
-        if let recipient { rows.append(Row(label: "To", value: recipient)) }
+        if let recipient {
+            rows.append(Row(label: "To", value: recipient))
+        } else if let typedRecipient {
+            // The app may have completed it to someone else: not shown as where it goes.
+            rows.append(Row(label: Self.typedRecipientLabel, value: typedRecipient))
+        }
         if let subject { rows.append(Row(label: "Subject", value: subject)) }
         if let message { rows.append(Row(label: "Message", value: "“\(preview(message))”")) }
         if let total = price(in: [step.target, step.text, message].compactMap { $0 }) {
             rows.append(Row(label: "Total", value: total))
         }
         if rows.isEmpty { rows.append(Row(label: "Action", value: step.summary)) }
-        if recipient == nil, let destination = place?.line(app: app) {
+        if let destination = place?.line(app: app) {
             rows.insert(Row(label: "In", value: destination), at: 0)
         }
 
@@ -149,13 +161,25 @@ struct ReviewSummary: Equatable, Sendable {
     }
 }
 
-/// Where a reviewed step acts, as the screen shows it when the review is asked: the front app and the title of its
-/// focused window (a conversation, a draft's subject, a document).
+/// Where a reviewed step acts, as the screen shows it when the review is asked: the front app, the title of its
+/// focused window (a conversation, a draft's subject, a document), and the value of that window's recipient field (To,
+/// Recipients), read through Accessibility.
 struct ReviewPlace: Equatable, Sendable {
     var app: String?
     var window: String?
+    var recipient: String?
 
     static let titleLimit = 60
+    static let recipientLimit = 120
+
+    /// The recipient field's value on one line, shortened; nil when it is empty.
+    var shownRecipient: String? {
+        let flat = (recipient ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard !flat.isEmpty else { return nil }
+        guard flat.count > Self.recipientLimit else { return flat }
+        return String(flat.prefix(Self.recipientLimit - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    }
 
     /// The card's "In" line: the window's title and the app, without saying the app twice. Nil when nothing is known.
     func line(app fallback: String?) -> String? {

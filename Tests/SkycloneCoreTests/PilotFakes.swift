@@ -24,7 +24,11 @@ final class FakeEyes: Eyes, @unchecked Sendable {
     /// The detail asked for each frame, by sequence.
     let details = Locked<[UInt64: FrameDetail]>([:])
 
+    /// While set, every look throws it, as capture that isn't running does.
+    let failure = Locked<SkycloneError?>(nil)
+
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+        if let failure = failure.get() { throw failure }
         observeCount.mutate { $0 += 1 }
         let next = sequence.mutate { value -> UInt64 in value += 1; return value }
         details.mutate { $0[next] = detail }
@@ -33,7 +37,12 @@ final class FakeEyes: Eyes, @unchecked Sendable {
         return Observation(frame: frame, app: app.get())
     }
 
-    func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {}
+    /// Runs on every `settle`, as the Pilot waits for the screen to settle (after an action, before a look).
+    let onSettle = Locked<@Sendable () async -> Void>({})
+
+    func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {
+        await onSettle.get()()
+    }
 
     func crop(_ region: CGRect) async throws -> Frame {
         Frame(sequence: sequence.get(), capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
@@ -100,6 +109,15 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
     }
     func lookalikes(of element: UIElement) async -> [UIElement] { twins.get().filter { $0.id != element.id } }
     func focusedElement() async -> UIElement? { focused.get() }
+    /// Answers `focusedWindowTitle()`.
+    let windowTitle = Locked<String?>(nil)
+    func focusedWindowTitle() async -> String? { windowTitle.get() }
+    /// Answers `focusedWindowFrame()`.
+    let windowFrame = Locked<CGRect?>(nil)
+    func focusedWindowFrame() async -> CGRect? { windowFrame.get() }
+    /// Answers `pointerLocation()`.
+    let pointer = Locked<CGPoint?>(nil)
+    func pointerLocation() async -> CGPoint? { pointer.get() }
     func focusedValue() async -> String? { value.get() }
     func summary(limit: Int) async -> [UIElement] { Array(elements.get().prefix(limit)) }
     func isSecureInputActive() -> Bool { secureInput.get() }
@@ -156,8 +174,21 @@ final class ScriptedBrain: Brain, @unchecked Sendable {
 final class RecordingHands: Hands, @unchecked Sendable {
     let actions = Locked<[Action]>([])
     let onPerform = Locked<@Sendable (Action) -> Void>({ _ in })
+    /// The next this many actions are held back (`ActionHeld`) instead of performed, as TaskHands does when the user was
+    /// busy after the Pilot last looked.
+    let holds = Locked(0)
+    /// Every action held back, in order.
+    let held = Locked<[Action]>([])
 
     func perform(_ action: Action) async throws {
+        if holds.mutate({ count -> Bool in
+            guard count > 0 else { return false }
+            count -= 1
+            return true
+        }) {
+            held.mutate { $0.append(action) }
+            throw ActionHeld()
+        }
         actions.mutate { $0.append(action) }
         onPerform.get()(action)
     }

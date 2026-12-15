@@ -55,15 +55,26 @@ enum HUDCopy {
         "\(usage.input.formatted()) in · \(usage.output.formatted()) out"
     }
 
-    /// "observe 42 · reflex 286 · act 18 ms"
+    /// One decision's stages that took any time: "obs 42 jev 286 hit 3 act 18 ms" (capture and encode, Jev's answer,
+    /// finding the control: hit-tests, label lookups, a sharper look; the action). A Brain turn's time to its first step
+    /// and to its end: "first 2900 end 5200 ms". Short, so the strip's row keeps the act time on one line in the task
+    /// HUD even with four-digit stages.
     static func timing(_ timing: Timing) -> String {
-        "observe \(milliseconds(timing.observe)) · reflex \(milliseconds(timing.reflex)) · act \(milliseconds(timing.act)) ms"
+        if timing.kind == .brain {
+            func shown(_ duration: Duration?) -> String { duration.map { String(milliseconds($0)) } ?? "–" }
+            return "first \(shown(timing.firstStep)) end \(shown(timing.turn)) ms"
+        }
+        let stages = [("obs", timing.observe), ("jev", timing.reflex), ("hit", timing.ground),
+                      ("act", timing.act)].filter { $0.1 > .zero }
+        guard !stages.isEmpty else { return "0 ms" }
+        return stages.map { "\($0.0) \(milliseconds($0.1))" }.joined(separator: " ") + " ms"
     }
 
-    /// The debug strip's first row: the last decision, numbered. "#3 · observe 42 · reflex 286 · act 18 ms"
+    /// The debug strip's first row: the last decision, numbered, and what it was for.
+    /// "#3 click · obs 42 jev 286 act 18 ms"
     static func decision(_ stats: TaskStats) -> String {
-        guard let last = stats.decision else { return "observe – · reflex – · act – ms" }
-        return "#\(stats.decisions) · \(timing(last))"
+        guard let last = stats.decision else { return "obs – jev – act – ms" }
+        return "#\(stats.decisions) \(last.kind.rawValue) · \(timing(last))"
     }
 
     /// The second row: the last Brain wait and the last step. "brain 3140 · step 812 ms"
@@ -72,7 +83,7 @@ enum HUDCopy {
         return "brain \(shown(stats.brain)) · step \(shown(stats.step)) ms"
     }
 
-    /// "jev 1,204 in · 36 out", or "jev –" until the Pilot reports the task's usage as it ends.
+    /// "jev 1,204 in · 36 out", or "jev –" until the Pilot reports a decision's usage.
     static func jevUsage(_ spent: Usage?) -> String {
         spent.map { "jev \(usage($0))" } ?? "jev –"
     }

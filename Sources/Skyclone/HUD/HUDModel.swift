@@ -172,7 +172,7 @@ final class HUDModel {
 
     var outcomeText: String { outcome.map(HUDCopy.outcome) ?? "" }
 
-    /// The task's Jev tokens so far (reported as each run ends).
+    /// The task's Jev tokens so far, as its decisions report them.
     var usage: Usage { stats.usage ?? Usage() }
 
     var request: String? { session.request ?? lastRequest }

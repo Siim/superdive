@@ -26,7 +26,13 @@ enum EventTrace {
         case .reply(let text): return "reply: \(text)"
         case .confirm(let step): return "confirm: \(summary(step))"
         case .timing(let timing):
-            return "timing observe \(ms(timing.observe)) ms, decide \(ms(timing.reflex)) ms, act \(ms(timing.act)) ms"
+            if timing.kind == .brain {
+                func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }
+                return "timing brain first step \(shown(timing.firstStep)), end \(shown(timing.turn))"
+            }
+            return "timing \(timing.kind.rawValue) observe \(ms(timing.observe)) ms, decide \(ms(timing.reflex)) ms, "
+                + "ground \(ms(timing.ground)) ms, act \(ms(timing.act)) ms"
+                + (timing.usage.map { ", jev \($0.input) in / \($0.output) out" } ?? "")
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
         case .note(let note): return "note: \(note)"
         case .outcome(let outcome):

@@ -547,11 +547,11 @@ struct DebugStrip: View {
                 Text(HUDCopy.jevUsage(stats.usage))
             }
         }
-        .font(.system(size: 10.5, design: .monospaced))
+        .font(.system(size: HUDMetrics.debugFontSize, design: .monospaced))
         .foregroundStyle(HUDColor.muted)
         .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, HUDMetrics.debugPadding)
         .padding(.vertical, 6)
         .background(Color.black.opacity(0.18))
         .accessibilityElement(children: .ignore)
