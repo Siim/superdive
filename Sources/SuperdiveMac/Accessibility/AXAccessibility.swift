@@ -314,7 +314,8 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         let running = pid.flatMap { NSRunningApplication(processIdentifier: $0) } ?? NSWorkspace.shared.frontmostApplication
         guard let running else { return nil }
         let name = running.localizedName ?? running.bundleURL?.deletingPathExtension().lastPathComponent ?? "App"
-        return AppInfo(name: name, bundleID: running.bundleIdentifier, pid: running.processIdentifier)
+        return AppInfo(name: name, bundleID: running.bundleIdentifier, pid: running.processIdentifier,
+                       ownerBundleID: ownerBundleID(pid: running.processIdentifier))
     }
 
     // MARK: Elements
