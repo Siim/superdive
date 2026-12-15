@@ -144,10 +144,9 @@ struct EarsLiveTests {
     @Test func earsListenFlushesOnStop() async throws {
         let speech = try Self.speech()
         let mic = PacedSource(chunks: speech)
-        let key = try apiKey()
-        let ears = Ears(microphone: mic, computer: PacedSource(chunks: [])) { config in
-            ScribeSession(config: config, apiKey: key)
-        }
+        _ = try apiKey()
+        // Talk's own settings (turn prediction, 1.5 s silence): Talk again must still send at once.
+        let ears = Ears.live(keys: keys, microphone: mic)
         let start = ContinuousClock.now
         let events = try await ears.listen(keyterms: ["Safari", "Tallinn"])
         let collector = Task {
