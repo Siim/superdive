@@ -64,11 +64,12 @@ if [[ "$NOTARIZE" == true ]]; then
     PROFILE="${SUPERDIVE_NOTARY_PROFILE:-superscribe-notarize-2}"
     # The submission goes from a temporary archive: dist/Superdive.zip only ever holds the stapled, assessed app.
     ZIP="dist/Superdive.zip"
-    SUBMIT="$(mktemp -d)/Superdive.zip"
+    SUBMIT_DIR="$(mktemp -d)"
+    trap 'rm -rf "$SUBMIT_DIR"' EXIT
+    SUBMIT="$SUBMIT_DIR/Superdive.zip"
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$SUBMIT"
     xcrun notarytool submit "$SUBMIT" --keychain-profile "$PROFILE" --wait
-    rm -f "$SUBMIT"
     xcrun stapler staple "$APP"
     spctl --assess --type execute --verbose=2 "$APP"
     ditto -c -k --keepParent "$APP" "$ZIP"
