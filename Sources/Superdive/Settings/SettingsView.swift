@@ -131,7 +131,7 @@ struct SettingsView: View {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
                                  problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
             }
-            Text("Talk starts or stops listening, and stops a running task. Type opens the text field.")
+            Text(SetupCopy.shortcutRoles)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

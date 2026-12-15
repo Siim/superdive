@@ -106,8 +106,10 @@ final class AppModel {
 
     // MARK: Shortcuts and menu actions
 
-    /// Talk: toggles listening, or stops a running task (also one still being prepared, before its first status).
+    /// Talk: toggles listening, or stops a running task (also one still being prepared, before its first status),
+    /// except while the mic is live for a spoken correction: then it finishes listening and the correction is sent.
     func talk() {
+        ShortcutRecording.end()
         if hud.isTaskActive || session.hasTask, !session.micLive {
             hud.stop()
         } else {
@@ -118,6 +120,7 @@ final class AppModel {
 
     /// Type: opens the HUD text field (a correction while a task runs).
     func type() {
+        ShortcutRecording.end()
         session.prewarm()
         if hud.isComposing {
             hud.cancelComposing()
@@ -135,9 +138,9 @@ final class AppModel {
 
     /// Why `shortcut` can't be used for `slot`, or nil when it can.
     func shortcutProblem(_ shortcut: Shortcut, for slot: HotKeyCenter.Slot) -> String? {
-        let other = slot == .talk ? settings.app.typeShortcut : settings.app.talkShortcut
-        if shortcut == other { return "\(shortcut.display) is already the \(slot == .talk ? "Type" : "Talk") shortcut." }
-        return HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot) ? nil : "\(shortcut.display) is taken by another app."
+        ShortcutCheck.problem(shortcut, talk: slot == .talk, in: settings.app) {
+            HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot)
+        }
     }
 
     func recordingShortcut(_ recording: Bool) {
@@ -149,8 +152,10 @@ final class AppModel {
     }
 
     /// Setup's Try it: a fresh point-only task, only from idle. During a task it would be a correction of that task.
+    /// A shortcut recording in Setup ends first, so Talk works during the task.
     func tryFirstTask() {
         guard FirstTask.blocker(ready: true, taskRunning: session.hasTask) == nil else { return }
+        ShortcutRecording.end()
         session.submit(FirstTask.request)
     }
 
@@ -158,7 +163,9 @@ final class AppModel {
 
     func showSetup() {
         if setupWindow == nil {
-            let view = SetupView(permissions: permissions, keys: keys,
+            let view = SetupView(permissions: permissions, keys: keys, settings: settings,
+                                 shortcutProblem: { [weak self] in self?.shortcutProblem($0, for: $1) },
+                                 recordingShortcut: { [weak self] in self?.recordingShortcut($0) },
                                  taskRunning: { [weak self] in self?.session.hasTask ?? false }) { [weak self] in
                 self?.tryFirstTask()
             }
@@ -167,6 +174,8 @@ final class AppModel {
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: setupWindow,
                                                    queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.permissions.stopPolling() }
+                // As in Settings: closing the window ends a shortcut recording, so the global shortcuts come back.
+                ShortcutRecording.end()
             }
         }
         permissions.refresh()
@@ -189,7 +198,7 @@ final class AppModel {
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: settingsWindow,
                                                    queue: .main) { _ in
-                NotificationCenter.default.post(name: .superdiveEndShortcutRecording, object: nil)
+                ShortcutRecording.end()
             }
         }
         present(settingsWindow)

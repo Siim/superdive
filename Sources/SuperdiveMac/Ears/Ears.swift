@@ -261,7 +261,7 @@ public actor Ears: Overhearing {
     }
 
     /// Starts or stops transcribing the computer's own audio. Stopping clears the transcript.
-    /// Throws `SuperdiveError.permission("Screen Recording")` or `.missingKey`.
+    /// Throws `SuperdiveError.permission(Permission.screenRecording.title)` or `.missingKey`.
     public func overhear(enabled: Bool) async throws {
         guard enabled else {
             await stopOverhearing()

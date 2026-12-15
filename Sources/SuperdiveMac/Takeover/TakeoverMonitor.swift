@@ -128,7 +128,7 @@ public final class TakeoverMonitor: Sendable {
     ].reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
 
     /// Creates the tap and starts listening. Does nothing when already started.
-    /// Throws `SuperdiveError.permission("Input Monitoring")` when macOS refuses the tap.
+    /// Throws `SuperdiveError.permission(Permission.inputMonitoring.title)` when macOS refuses the tap.
     public func start() throws {
         if running.withLock({ $0 != nil }) { return }
         let pointer = CGEvent(source: nil)?.location
@@ -166,7 +166,7 @@ public final class TakeoverMonitor: Sendable {
         thread.start()
         ready.wait()
         guard box.tap != nil else {
-            throw SuperdiveError.permission("Input Monitoring")
+            throw SuperdiveError.permission(Permission.inputMonitoring.title)
         }
         running.withLock { $0 = box }
     }

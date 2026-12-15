@@ -103,7 +103,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) throws {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
-        else { throw SuperdiveError.permission("Accessibility") }
+        else { throw SuperdiveError.permission(Permission.accessibility.title) }
         if type != .mouseMoved { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
         post(event)
     }
@@ -150,7 +150,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             case .text(var units):
                 guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
-                else { throw SuperdiveError.permission("Accessibility") }
+                else { throw SuperdiveError.permission(Permission.accessibility.title) }
                 for event in [down, up] {
                     event.flags = []
                     event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
@@ -188,7 +188,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     private func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags) throws {
         guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
-        else { throw SuperdiveError.permission("Accessibility") }
+        else { throw SuperdiveError.permission(Permission.accessibility.title) }
         event.flags = flags
         post(event)
     }
@@ -211,7 +211,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             for step in 0..<Self.scrollSteps {
                 guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1,
                                           wheel1: delta, wheel2: 0, wheel3: 0)
-                else { throw SuperdiveError.permission("Accessibility") }
+                else { throw SuperdiveError.permission(Permission.accessibility.title) }
                 event.location = location
                 event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                 event.setIntegerValueField(.scrollWheelEventScrollPhase, value: step == 0 ? 1 : 2)  // began, changed

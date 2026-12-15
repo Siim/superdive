@@ -14,13 +14,20 @@
 
 Simple commands ("open Safari", "click Compose", "scroll down", "press command N") skip the Brain and finish in about one Jev round trip. Multi-step tasks call the Brain once, then run at Jev speed.
 
+## Guides
+
+- [User guide](docs/user-guide.md): setup, talking and typing, the HUD, review cards, taking over and stopping, corrections, settings and troubleshooting.
+- [Safety](docs/safety.md): what Superdive will and won't do, when it asks you, sensitive apps, limits, what is sent where and what stays on disk.
+- [Privacy](docs/privacy.md): who gets what, and why the Brain follows your own Claude, Codex or Antigravity data and training settings.
+
 ## Staying in control
 
-- Move your mouse or press a key: Superdive pauses at once and never resumes on its own.
-- Press Escape twice, or the shortcut again, to stop.
-- Sending, deleting, paying and posting wait for your explicit OK. Terminals, password managers and System Settings ask before every action.
+- Move your mouse or press a key (one Escape alone only arms the stop): Superdive pauses at once and never resumes on its own.
+- Press Stop or Escape twice to stop. The Talk shortcut also stops a task, except while you are saying a correction: then it sends the correction and the task goes on.
+- Sending, deleting, paying and posting wait for your OK on a review card. If you turn on the countdown (Settings › Staying in control), a card goes ahead when the countdown ends unless you cancel; [Safety](docs/safety.md#review-rules) lists the cards that always wait. In terminals, password managers and System Settings every click, key press and typed text waits for your explicit OK.
 - Superdive never reads or types into password fields, and pauses while one is active.
-- Screen frames and audio stay in memory. The one exception is a single screenshot file for a Codex re-plan, which is deleted when Codex returns.
+- Screen frames and audio stay in memory. The one exception is when Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or when the check for it fails): the screenshot then goes in a private temporary file that is deleted when Codex returns.
+- The Brain runs through your own signed-in Claude Code, Codex or Antigravity, so its data and training settings are your account's. See [Privacy](docs/privacy.md).
 
 ## Build
 

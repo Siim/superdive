@@ -1,11 +1,6 @@
 import AppKit
 import SwiftUI
 
-extension Notification.Name {
-    /// Ends any shortcut recording: another recorder started, or the Settings window closed.
-    static let superdiveEndShortcutRecording = Notification.Name("superdive.endShortcutRecording")
-}
-
 /// Click, then press the new shortcut. Escape cancels. Global shortcuts are paused while recording, and only
 /// one recorder records at a time.
 struct ShortcutRecorder: View {
@@ -36,10 +31,13 @@ struct ShortcutRecorder: View {
         }
         .onDisappear { stop() }
         .onReceive(NotificationCenter.default.publisher(for: .superdiveEndShortcutRecording)) { _ in stop() }
+        // Once another app is in front (System Settings, or the app a task brings back), no key reaches the recorder,
+        // so it stops and the global shortcuts come back.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in stop() }
     }
 
     private func start() {
-        NotificationCenter.default.post(name: .superdiveEndShortcutRecording, object: nil)
+        ShortcutRecording.end()
         message = nil
         recording = true
         onRecording(true)

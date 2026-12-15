@@ -17,15 +17,7 @@ public enum Permission: String, Sendable, CaseIterable, Equatable {
     /// Speech input.
     case microphone
 
-    /// The name System Settings uses.
-    public var title: String {
-        switch self {
-        case .screenRecording: "Screen Recording"
-        case .accessibility, .postEvents: "Accessibility"
-        case .inputMonitoring: "Input Monitoring"
-        case .microphone: "Microphone"
-        }
-    }
+    // `title`, the name System Settings uses, depends on the macOS version: see `PermissionNames`.
 
     /// One line for the first-run checklist.
     public var reason: String {

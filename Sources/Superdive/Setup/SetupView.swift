@@ -1,3 +1,4 @@
+import AppKit
 import SuperdiveMac
 import SwiftUI
 
@@ -5,6 +6,10 @@ import SwiftUI
 struct SetupView: View {
     let permissions: PermissionCenter
     let keys: KeyCenter
+    @Bindable var settings: SettingsStore
+    /// Why a shortcut can't be used for a slot (the same check as Settings), or nil.
+    let shortcutProblem: (Shortcut, HotKeyCenter.Slot) -> String?
+    let recordingShortcut: (Bool) -> Void
     /// Whether a task is under way: Try it then waits, as a request would correct that task.
     let taskRunning: () -> Bool
     let tryIt: () -> Void
@@ -13,33 +18,8 @@ struct SetupView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
-                SetupSection(title: "Permissions", footnote: "Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts; allowing Accessibility usually covers Input Monitoring. Superdive asks for each when it starts, and status updates when you come back from System Settings.") {
-                    let rows = Permission.setupRows.filter(\.isRequired)
-                    ForEach(rows, id: \.self) { permission in
-                        PermissionRow(permission: permission, status: permissions.status(permission),
-                                      reopen: permission == .screenRecording
-                                          && permissions.askedThisLaunch.contains(permission) ? permissions.reopen : nil) {
-                            permissions.openSettings(for: permission)
-                        }
-                        if permission != rows.last { Divider() }
-                    }
-                }
-                SetupSection(title: "Keys", footnote: "Keys you paste are kept in your Keychain, never in files. The superdive command-line tool reads the same keys.") {
-                    ForEach(KeyKind.allCases.filter(\.isRequired), id: \.self) { kind in
-                        KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
-                    }
-                }
-                // U7: the microphone and ElevenLabs wait until voice is used; Superdive asks for them then.
-                SetupSection(title: "Voice (optional)", footnote: "Only to talk to Superdive or let it hear your computer's audio. You can skip this: Superdive asks the first time you use voice.") {
-                    ForEach(Permission.setupRows.filter { !$0.isRequired }, id: \.self) { permission in
-                        PermissionRow(permission: permission, status: permissions.status(permission)) {
-                            permissions.openSettings(for: permission)
-                        }
-                        Divider()
-                    }
-                    ForEach(KeyKind.allCases.filter { !$0.isRequired }, id: \.self) { kind in
-                        KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
-                    }
+                ForEach(SetupStep.allCases, id: \.self) { step in
+                    SetupSection(title: step.title, footnote: step.footnote) { content(of: step) }
                 }
                 PrivacyNote()
                 tryRow
@@ -50,6 +30,46 @@ struct SetupView: View {
         .frame(maxHeight: .infinity)
         .onAppear { permissions.refresh(); permissions.startPolling(); keys.reload() }
         .onDisappear { permissions.stopPolling() }
+    }
+
+    @ViewBuilder
+    private func content(of step: SetupStep) -> some View {
+        switch step {
+        case .permissions:
+            let rows = Permission.setupRows.filter(\.isRequired)
+            ForEach(rows, id: \.self) { permission in
+                PermissionRow(permission: permission, status: permissions.status(permission),
+                              reopen: permission == .screenRecording
+                                  && permissions.askedThisLaunch.contains(permission) ? permissions.reopen : nil) {
+                    permissions.openSettings(for: permission)
+                }
+                if permission != rows.last { Divider() }
+            }
+        case .keys:
+            ForEach(KeyKind.allCases.filter(\.isRequired), id: \.self) { kind in
+                KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
+            }
+        case .shortcuts:
+            // G23: the shortcut is picked here, with the same recorder and conflict check as Settings.
+            ShortcutSetupRow(title: "Talk", detail: SetupCopy.talkDetail, symbol: "mic",
+                             shortcut: $settings.app.talkShortcut, problem: { shortcutProblem($0, .talk) },
+                             onRecording: recordingShortcut)
+            Divider()
+            ShortcutSetupRow(title: "Type", detail: SetupCopy.typeDetail, symbol: "keyboard",
+                             shortcut: $settings.app.typeShortcut, problem: { shortcutProblem($0, .type) },
+                             onRecording: recordingShortcut)
+        case .voice:
+            // U7: the microphone and ElevenLabs wait until voice is used; Superdive asks for them then.
+            ForEach(Permission.setupRows.filter { !$0.isRequired }, id: \.self) { permission in
+                PermissionRow(permission: permission, status: permissions.status(permission)) {
+                    permissions.openSettings(for: permission)
+                }
+                Divider()
+            }
+            ForEach(KeyKind.allCases.filter { !$0.isRequired }, id: \.self) { kind in
+                KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
+            }
+        }
     }
 
     private var header: some View {
@@ -140,6 +160,14 @@ struct PermissionRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 StatusLabel(granted: status == .granted, text: label, warn: refused)
+                ForEach(PermissionHelp.items(for: permission, status: status, app: Permissions.appToAdd()),
+                        id: \.self) { help in
+                    switch help {
+                    case .instructions(let text): note(text)
+                    case .dragApp(let app): AddAppHelper(permission: permission, app: app)
+                    case .outsideApp: note(SetupCopy.outsideApp)
+                    }
+                }
                 if let reopen {
                     HStack(spacing: 6) {
                         Text("Just allowed it? macOS applies it once Superdive reopens.")
@@ -160,6 +188,13 @@ struct PermissionRow: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(permission.title), \(label)")
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -239,16 +274,137 @@ struct KeyRow: View {
     }
 }
 
-/// U8: who gets what, before first use.
+/// U8 and G24: who gets what, before first use, and whose rules apply to it.
 struct PrivacyNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Where your data goes", systemImage: "lock.shield").font(.headline)
-            Text("While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; Jev also gets your request as text with your installed app names, to sort simple commands. When you talk, your microphone audio goes to ElevenLabs Scribe, and computer audio too if you turn that on. Each time the Brain you choose (Claude Code, Codex or Antigravity) plans, it gets your request as text, the names and text of the front window's controls, what the computer said recently when listening to computer audio is on, and, for Claude Code and Codex, a screenshot. To save time, Superdive starts planning while you are still talking: once your words hold still, screen capture starts and the Brain may get your words so far with what is on screen, even if you then stop; capture stops again if no request follows. Frames and audio stay in memory and are never saved, except the screenshot Codex needs, kept in a private temporary file until Codex answers. Otherwise the screen is captured only while a task runs, and capture stops when it pauses or ends.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            ForEach(SetupCopy.privacyNote, id: \.self) { paragraph in
+                Text(paragraph)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// G23: one shortcut, picked with the recorder Settings uses. A conflict shows under the keys and keeps the old one.
+struct ShortcutSetupRow: View {
+    let title: String
+    let detail: String
+    let symbol: String
+    @Binding var shortcut: Shortcut
+    let problem: (Shortcut) -> String?
+    let onRecording: (Bool) -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 15))
+                .frame(width: 22)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.body.weight(.medium))
+                Text(detail)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            ShortcutRecorder(title: title, shortcut: $shortcut, problem: problem, onRecording: onRecording)
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// G23: for a permission list Superdive is missing from. The app icon drags into the list in System Settings, and
+/// Show in Finder shows the app there and opens the list.
+struct AddAppHelper: View {
+    let permission: Permission
+    let app: URL
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            AppDragSource(app: app)
+                .frame(width: 36, height: 36)
+                .help("Drag into the \(permission.title) list in System Settings")
+                .accessibilityLabel("Superdive app icon")
+                .accessibilityHint("Drag it into the \(permission.title) list in System Settings")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(SetupCopy.dragHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Show in Finder") { Permissions.showForAdding(permission, app: app) }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .accessibilityHint("Shows Superdive in Finder and opens \(permission.title) in System Settings")
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.quaternary, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+    }
+}
+
+/// The app's icon as a drag source that puts the app's file URL on the pasteboard, as dragging it from Finder does,
+/// which is what System Settings' permission lists take.
+struct AppDragSource: NSViewRepresentable {
+    let app: URL
+
+    func makeNSView(context: Context) -> DragView { DragView(app: app) }
+
+    func updateNSView(_ view: DragView, context: Context) {
+        view.app = app
+        view.needsDisplay = true
+    }
+
+    final class DragView: NSView, NSDraggingSource {
+        var app: URL
+        /// One drag per press: mouseDragged keeps coming until the session takes over the pointer.
+        private var dragging = false
+
+        init(app: URL) {
+            self.app = app
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        private var icon: NSImage { NSWorkspace.shared.icon(forFile: app.path) }
+
+        override var intrinsicContentSize: NSSize { NSSize(width: 36, height: 36) }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func draw(_ dirtyRect: NSRect) {
+            icon.draw(in: bounds)
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+
+        // Taken here, so the press starts a drag rather than reaching the window.
+        override func mouseDown(with event: NSEvent) { dragging = false }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard !dragging else { return }
+            dragging = true
+            let item = NSDraggingItem(pasteboardWriter: app as NSURL)
+            item.setDraggingFrame(bounds, contents: icon)
+            beginDraggingSession(with: [item], event: event, source: self)
+        }
+
+        func draggingSession(_ session: NSDraggingSession,
+                             sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+            context == .outsideApplication ? [.copy, .link, .generic] : []
+        }
+
+        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            dragging = false
+        }
     }
 }
