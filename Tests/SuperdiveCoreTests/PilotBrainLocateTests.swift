@@ -289,12 +289,12 @@ import Testing
         #expect(PilotSettings().stillLoadingGrace == .milliseconds(1500))
         let canvas = Step(kind: .click, target: "the white canvas")
         let still = PilotRig(reflexes: Self.loadingReflexes(), plans: [Plan(steps: [canvas])]) {
-            $0.loadingCap = .seconds(5)
+            $0.loadingCap = Starved.patience
             $0.stillLoadingGrace = .milliseconds(30)
         }
         let started = ContinuousClock.now
         #expect(await still.run("use the canvas, then stop") == .done(nil))
-        #expect(started.duration(to: .now) < .seconds(1))
+        #expect(started.duration(to: .now) < Starved.patience - Starved.lag)
         #expect(still.hands.actions.get() == [.click(at: CGPoint(x: 500, y: 500), button: .left, count: 1)])
         #expect(Self.notes(still).filter { $0 == Pilot.stillScreenNote } == ["The screen is still, so it isn't loading"])
         // The whole screen is watched, from the first frame Jev called loading.
