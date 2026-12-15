@@ -413,6 +413,21 @@ private final class TaskSlot: Sendable {
         #expect(poster.events.last?.type == up)
     }
 
+    @Test func aStopWhileADragHoldsStillAtItsEndSaysItWasCutOff() async {
+        let start = CGPoint(x: 100, y: 100), end = CGPoint(x: 400, y: 100)
+        let poster = RecordingPoster(pointer: start)
+        let hands = hands(poster, brake: ActionBrake())
+        let task = TaskSlot()
+        // Stop as the last dragged event goes out: the dwell before letting go is cut short.
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in if let last = poster.events.last, last.type == CGEventType.leftMouseDragged.rawValue,
+                           last.location == end { task.cancel() } }
+        }
+        let drag = task.start { try await hands.perform(.drag([start, end])) }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await drag.value }
+        #expect(poster.events.last?.type == up && poster.events.last?.location == end)
+    }
+
     @Test func aTakeoverWhileADragHoldsStillLetsGoAtOnce() async {
         let start = CGPoint(x: 100, y: 100), end = CGPoint(x: 400, y: 100)
         // The user grabs the mouse right as the button goes down (before the stroke moves), then right as the stroke
