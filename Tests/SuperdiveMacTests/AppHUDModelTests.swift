@@ -178,8 +178,8 @@ private func until(_ condition: () -> Bool) async {
         // Streamed: only the first step has arrived when it runs.
         apply(.state(.routing), .state(.planning), .plan(Plan(steps: [file])), .step(index: 0, file), .state(.acting),
               .annotation(CGRect(x: 0, y: 0, width: 40, height: 22), label: "Click File"), .state(.waiting))
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(hud.shownState == .waiting)
+        // Waiting shows once it has lasted 250 ms, whenever a starved runner gets round to it.
+        #expect(await Starved.eventually { hud.shownState == .waiting })
         #expect(hud.phase == .teach)
         #expect(hud.stripText == "Click File")
         // The next step is the Pilot's again until its annotation.
@@ -330,7 +330,8 @@ private func until(_ condition: () -> Bool) async {
     @Test func waitingNamesTheAppInFront() async throws {
         session.frontApp = "Mail"
         apply(.state(.routing), .state(.acting), .state(.waiting))
-        try await Task.sleep(for: .milliseconds(400))
+        // Waiting shows once it has lasted 250 ms, whenever a starved runner gets round to it.
+        #expect(await Starved.eventually { hud.shownState == .waiting })
         #expect(hud.phase == .waiting)
         #expect(hud.stripText == "Waiting for Mail to load…")
     }

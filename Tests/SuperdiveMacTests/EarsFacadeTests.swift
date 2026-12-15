@@ -301,6 +301,8 @@ extension Array where Element: Sendable {
         let mic = FakeAudioSource()
         let factory = SessionFactory()
         let ears = makeEars(factory, mic: mic)
+        // A stop that waited for words would wait this long: further out than a starved runner can be late.
+        await ears.setFlushTimeout(Starved.patience)
         let events = try await ears.listen()
         let session = try #require(factory.sessions.first)
         await mic.feed(loud)
@@ -308,12 +310,15 @@ extension Array where Element: Sendable {
         try await Task.sleep(for: .milliseconds(20))
         await session.emit(.partial("hello"))
         await session.emit(.committed("Hello."))
-        let collector = collect(events)
-        try await Task.sleep(for: .milliseconds(30))
+        let heard = Mutex<[TranscriptEvent]>([])
+        let collector = Task { for await event in events { heard.withLock { $0.append(event) } } }
+        // Stops once Ears has passed the commit on, however long a starved runner takes to get there.
+        #expect(await Starved.eventually { heard.withLock { $0.count == 3 } })
         let started = ContinuousClock.now
         await ears.stopListening()
-        #expect(ContinuousClock.now - started < .milliseconds(500))
-        #expect(await collector.value == [.started, .partial("hello"), .committed("Hello.")])
+        #expect(ContinuousClock.now - started < Starved.lag)
+        await collector.value
+        #expect(heard.withLock { $0 } == [.started, .partial("hello"), .committed("Hello.")])
         #expect(await session.commits == 0)
     }
 
