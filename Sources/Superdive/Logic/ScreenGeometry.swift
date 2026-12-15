@@ -1,0 +1,122 @@
+import CoreGraphics
+
+// Pure geometry for the HUD and the overlay. No AppKit, so the test target compiles this file as well
+// (Tests/SuperdiveMacTests/AppUIShared*.swift are symlinks to the files in this folder).
+
+/// Global CoreGraphics space has its origin at the top-left of the primary display and y going down.
+/// AppKit screen space has its origin at the bottom-left of the primary display and y going up.
+/// Both are anchored to the primary display, so one flip about its height converts every screen.
+enum ScreenGeometry {
+    /// `primaryHeight` is the height of the primary display (`NSScreen.screens[0].frame.height`).
+    static func appKitRect(fromGlobal rect: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    static func globalRect(fromAppKit rect: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    static func globalPoint(fromAppKit point: CGPoint, primaryHeight: CGFloat) -> CGPoint {
+        CGPoint(x: point.x, y: primaryHeight - point.y)
+    }
+
+    /// `rect` (global) in the coordinates of a top-left-origin view that covers `screen` (global), as SwiftUI draws.
+    static func local(_ rect: CGRect, inScreen screen: CGRect) -> CGRect {
+        rect.offsetBy(dx: -screen.minX, dy: -screen.minY)
+    }
+
+    /// Indexes of the screens (global frames) that `rect` overlaps.
+    static func screens(touching rect: CGRect, in screens: [CGRect]) -> [Int] {
+        screens.indices.filter { screens[$0].intersects(rect) }
+    }
+
+    /// The screen that holds the centre of `rect`, else the one it overlaps most.
+    static func screen(holding rect: CGRect, in screens: [CGRect]) -> Int? {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        if let index = screens.firstIndex(where: { $0.contains(center) }) { return index }
+        let overlaps = screens.indices.map { index -> (Int, CGFloat) in
+            let overlap = screens[index].intersection(rect)
+            return (index, overlap.isNull ? 0 : overlap.width * overlap.height)
+        }
+        guard let best = overlaps.max(by: { $0.1 < $1.1 }), best.1 > 0 else { return nil }
+        return best.0
+    }
+}
+
+/// Where the HUD sits: 24 pt above the bottom of the visible frame, or 24 pt below its top when it would
+/// cover the target. All rects here are AppKit screen rects.
+enum HUDPlacement {
+    enum Edge: Equatable, Sendable { case bottom, top }
+
+    static let margin: CGFloat = 24
+
+    /// The HUD frame for `size` on a screen whose visible frame is `visible`.
+    /// `centerX` keeps a dragged HUD's horizontal position; nil centres it.
+    static func frame(size: CGSize, visible: CGRect, edge: Edge, centerX: CGFloat? = nil) -> CGRect {
+        let y = edge == .bottom ? visible.minY + margin : visible.maxY - margin - size.height
+        let x = (centerX ?? visible.midX) - size.width / 2
+        return clamp(CGRect(x: x, y: y, width: size.width, height: size.height), into: visible)
+    }
+
+    /// The frame after the content changes size. It grows away from its edge (upward at the bottom,
+    /// downward at the top) and never sideways: the centre stays put.
+    static func resized(_ frame: CGRect, to size: CGSize, edge: Edge, visible: CGRect) -> CGRect {
+        let y = edge == .bottom ? frame.minY : frame.maxY - size.height
+        let resized = CGRect(x: frame.midX - size.width / 2, y: y, width: size.width, height: size.height)
+        return clamp(resized, into: visible)
+    }
+
+    /// True when the HUD hides the target (with a little room so the outline stays clear).
+    static func covers(hud: CGRect, target: CGRect, padding: CGFloat = 8) -> Bool {
+        hud.insetBy(dx: -padding, dy: -padding).intersects(target)
+    }
+
+    static func opposite(_ edge: Edge) -> Edge { edge == .bottom ? .top : .bottom }
+
+    static func clamp(_ rect: CGRect, into bounds: CGRect) -> CGRect {
+        var result = rect
+        if result.width <= bounds.width {
+            result.origin.x = min(max(result.minX, bounds.minX), bounds.maxX - result.width)
+        }
+        if result.height <= bounds.height {
+            result.origin.y = min(max(result.minY, bounds.minY), bounds.maxY - result.height)
+        }
+        return result
+    }
+}
+
+/// Layout of a point/teach annotation inside one display, in top-left-origin coordinates (y down).
+enum AnnotationLayout {
+    static let minimumRing: CGFloat = 44
+    static let ringPadding: CGFloat = 10
+
+    /// The ring around a target: the target padded by 10 pt, never smaller than 44 pt on a side.
+    /// With `display`, a ring at the edge of the screen (the Apple menu) is nudged inside it, 3 pt in.
+    static func ring(around target: CGRect, display: CGRect? = nil) -> CGRect {
+        let padded = target.insetBy(dx: -ringPadding, dy: -ringPadding)
+        let width = max(padded.width, minimumRing)
+        let height = max(padded.height, minimumRing)
+        let ring = CGRect(x: target.midX - width / 2, y: target.midY - height / 2, width: width, height: height)
+        guard let display else { return ring }
+        return HUDPlacement.clamp(ring, into: display.insetBy(dx: 3, dy: 3))
+    }
+
+    /// Where the label goes: below the ring, else above, right or left, whichever fits inside `display`
+    /// (with `margin`); when none fits it is clamped inside the display below the ring.
+    static func label(size: CGSize, ring: CGRect, display: CGRect, gap: CGFloat = 8, margin: CGFloat = 8) -> CGRect {
+        let safe = display.insetBy(dx: margin, dy: margin)
+        let candidates = [
+            CGRect(x: ring.midX - size.width / 2, y: ring.maxY + gap, width: size.width, height: size.height),
+            CGRect(x: ring.midX - size.width / 2, y: ring.minY - gap - size.height, width: size.width, height: size.height),
+            CGRect(x: ring.maxX + gap, y: ring.midY - size.height / 2, width: size.width, height: size.height),
+            CGRect(x: ring.minX - gap - size.width, y: ring.midY - size.height / 2, width: size.width, height: size.height),
+        ]
+        // Prefer a spot that only needs a horizontal nudge to fit, keeping the label next to the ring.
+        for candidate in candidates.prefix(2) {
+            let nudged = HUDPlacement.clamp(candidate, into: safe)
+            if nudged.minY == candidate.minY, safe.contains(nudged), !nudged.intersects(ring) { return nudged }
+        }
+        for candidate in candidates.suffix(2) where safe.contains(candidate) { return candidate }
+        return HUDPlacement.clamp(candidates[0], into: safe)
+    }
+}

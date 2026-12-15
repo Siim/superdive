@@ -1,1 +1,0 @@
-../../Sources/Skyclone/Support/BrandMark.swift
