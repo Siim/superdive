@@ -907,11 +907,13 @@ public actor Pilot {
             // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is.
             let sends = chord.key == "return"
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
-            // Deletes and sends by key are risky by rule, whatever the plan says, and so is a delete after select-all
-            // unless it only clears a text field. Deleting several selected items is, whatever the key: plain Delete in
-            // Mail's message list deletes all of them. That shows how many, on a card that never counts down.
+            // Deletes and sends by key are risky by rule, whatever the plan says, in the app in front or the one with
+            // the keyboard focus, and so is a delete after select-all unless it only clears a text field. Deleting
+            // several selected items is, whatever the key: plain Delete in Mail's message list deletes all of them.
+            // That shows how many, on a card that never counts down.
             let wipes = selectedAll && deletes && !SafetyRules.clearsOnlyAField(focused)
-            let flagged = step.risky || sends || wipes || SafetyRules.isRisky(chord, app: front?.bundleID)
+            let flagged = step.risky || sends || wipes
+                || [front?.bundleID, focus].contains { SafetyRules.isRisky(chord, app: $0) }
             let many = deletes && !SafetyRules.editsText(focused)
                 ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
             let risky = flagged || many != nil
@@ -1000,7 +1002,8 @@ public actor Pilot {
             }
 
             let label = located.element?.label
-            let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
+            let flagged = step.risky || RiskWords.isRisky(label)
+                || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
             let app = located.observation.app
             // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do.
@@ -1009,9 +1012,11 @@ public actor Pilot {
             if let refusal = SafetyRules.refusal(control: label, target: target, apps: apps) {
                 throw SuperdiveError.refused(refusal)
             }
-            // Deleting several selected items needs an explicit OK, on a card that says how many.
-            let many = risky && SafetyRules.deletesSelection(label: label, target: target)
+            // Deleting several selected items needs an explicit OK, on a card that says how many, whatever the plan and
+            // Jev made of the control (a Move to Trash with no label to read): it is risky by rule.
+            let many = SafetyRules.deletesSelection(label: label, target: target)
                 ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
+            let risky = flagged || many != nil
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart.
             var given: (window: String?, owners: [String?])?
@@ -1135,7 +1140,11 @@ public actor Pilot {
                 }
                 located = found
                 into = found.point
-                field = found.element
+                // Grounding may not take a field too large for Jev's box (an editor's terminal pane), but the click
+                // lands on what a hit-test at the point finds: that is what the text goes into, and what is judged.
+                field = if let element = found.element { element } else {
+                    await ports.accessibility.actionableElement(at: found.point)
+                }
                 given = await destination(of: found)
                 owners = await self.owners(of: found)
                 // The field keeps its pixels in another conversation: one other than the step was decided in (`focus`'s
@@ -1216,49 +1225,31 @@ public actor Pilot {
         guard let doneWhen = step.doneWhen else {
             if !breaksLine, let value = await ports.accessibility.focusedValue(),
                !Self.squash(value).contains(Self.squash(text)) {
-                if try await retypeIfDropped(text, slow: slow, typedInto: field, pauseMark: pauseMark) { return .done }
                 return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).")
             }
             return .done
         }
         if case .replan = try await verifyDone(step, refire: nil) {
-            // Characters that went missing may be why the condition didn't show: typed over once, it is checked again.
-            if !breaksLine, try await retypeIfDropped(text, slow: slow, typedInto: field, pauseMark: pauseMark),
-               try await verifyDone(step, refire: nil) == .done {
-                return .done
-            }
             // The condition first: the reason is cut at 500 characters, and the typed text is in the history line.
             return .replan("Typed into \(step.target ?? "the field"), but \"\(doneWhen)\" didn't show (outcome unknown).")
         }
         return .done
     }
 
-    /// Characters went missing: the app couldn't take them that fast. When the focused field holds nothing but what
-    /// arrived of `text`, it is typed over once, slowly (`retypeSlowly`), before a re-plan. Returns whether the field
-    /// shows the text now. Never after typing that was already slow (`slow`), and only in the field the text went to
-    /// (`typedInto`, as read before typing or found as the step's target).
-    private func retypeIfDropped(_ text: String, slow: Bool, typedInto: UIElement?, pauseMark: Int) async throws -> Bool {
-        guard !slow, let typedInto, let value = await ports.accessibility.focusedValue(),
-              TypingPace.dropped(typed: text, field: value) else {
-            return false
-        }
-        return try await retypeSlowly(text, typedInto: typedInto, pauseMark: pauseMark)
-    }
-
     /// Types `text` at the focus, or into `into` (clicked first): in one action, or for an app that drops fast input
     /// (`slow`) one character at a time, `TypingPace.slowGap` apart. Paused part-way through slow typing, what was typed
-    /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in (or the
-    /// typing continues an action `begun` before it), the rest is one action under way, as fast typing is one event: a
-    /// Brain turn that dies meanwhile doesn't cut it off (`fire`).
-    private func type(_ text: String, into: CGPoint?, slow: Bool, pauseMark: Int, begun: Bool = false) async throws {
-        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark, begun: begun) }
+    /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in, the
+    /// rest is one action under way, as fast typing is one event: a Brain turn that dies meanwhile doesn't cut it off
+    /// (`fire`).
+    private func type(_ text: String, into: CGPoint?, slow: Bool, pauseMark: Int) async throws {
+        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark) }
         let started = ContinuousClock.now
         var typed = 0
         for character in text {
             if typed > 0 { try await Task.sleep(for: TypingPace.slowGap) }
             do {
                 try await fire(.type(String(character), into: typed == 0 ? into : nil), pauseMark: pauseMark,
-                               begun: begun || typed > 0)
+                               begun: typed > 0)
             } catch is Interrupted where typed > 0 {
                 throw PartlyDone(reason: Self.cutOffReason(stepInFlight))
             }
@@ -1267,28 +1258,6 @@ public actor Pilot {
             if riskyInFlight { firedRisky = true }
         }
         lastActDuration = started.duration(to: .now)
-    }
-
-    /// Selects what arrived of `text` in the focused text field and types it all again, one character at a time: once,
-    /// before a re-plan, and only when no pause since the step's look (`pauseMark`) made what it knows stale. The focus
-    /// must still be the field typed into (`typedInto`): a form that moved it on to the next field holds the overflow
-    /// there (`TypingPace.isSameField`). Returns whether the field shows the text now.
-    private func retypeSlowly(_ text: String, typedInto: UIElement, pauseMark: Int) async throws -> Bool {
-        guard let field = await ports.accessibility.focusedElement(), !field.isSecure,
-              TypingPace.fieldRoles.contains(field.role) || field.subrole == "AXSearchField",
-              TypingPace.isSameField(field, as: typedInto) else { return false }
-        emit(.note("Some characters didn't arrive: typing it again, slowly"))
-        do {
-            try await fire(.keys(KeyChord(modifiers: [.command], key: "a")), pauseMark: pauseMark)
-            // Selected: typing it over is the rest of this action.
-            try await type(text, into: nil, slow: true, pauseMark: pauseMark, begun: true)
-        } catch is Interrupted {
-            return false
-        }
-        report(.type, act: lastActDuration)
-        try await settleAfterAction()
-        guard let value = await ports.accessibility.focusedValue() else { return false }
-        return Self.squash(value).contains(Self.squash(text))
     }
 
     // MARK: - Locate (OBSERVE + GROUND)
@@ -2337,10 +2306,12 @@ public actor Pilot {
     }
 
     private func waitIfPaused() async throws {
-        // A stopped task never waits on a pause: nothing would end it (`stop` releases only the waiters it finds).
+        // A stopped task never waits on a pause: nothing would end it (`stop` releases only the waiters it finds), not
+        // even a step Stop just woke when a late pause lands before it runs again.
         try Task.checkCancellation()
         while paused {
             await withCheckedContinuation { waiters.append($0) }
+            try Task.checkCancellation()
         }
         try Task.checkCancellation()
     }

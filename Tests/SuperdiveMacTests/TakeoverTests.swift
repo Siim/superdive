@@ -109,6 +109,16 @@ import Testing
         #expect(filter.handle(key(0, at: 2.0)) == .takeover)
     }
 
+    @Test func escapeTwiceStopsAcrossTheSwitchFromEscapeAloneToTakeover() {
+        // The first Escape while the request was spoken, the second once the task's takeover started.
+        var filter = TakeoverFilter()
+        filter.escapeOnly = true
+        #expect(filter.handle(key(escape, at: 1.0)) == .ignore)
+        filter.escapeOnly = false
+        filter.reset(anchor: .zero)
+        #expect(filter.handle(key(escape, at: 1.4)) == .doubleEscape)
+    }
+
     @Test func autorepeatAndSyntheticEscapesDontCount() {
         var filter = TakeoverFilter()
         #expect(filter.handle(key(escape, at: 1.0)) == .ignore)

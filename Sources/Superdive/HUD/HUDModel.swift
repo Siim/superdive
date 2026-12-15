@@ -277,7 +277,7 @@ final class HUDModel {
             shownState = nil
         }
         if terminal.contains(state), isComposing { cancelComposing() }
-        if state == .paused { cancelCountdown(decline: previous == .confirming) }
+        if state == .paused { cancelCountdown() }
         if state != .confirming, review != nil, state != .paused { clearReview() }
         // Idle after a finished task keeps the outcome on screen until dismissed.
         if state == .idle, outcome != nil { return }
@@ -349,10 +349,11 @@ final class HUDModel {
         review = nil
     }
 
-    private func cancelCountdown(decline: Bool) {
+    private func cancelCountdown() {
         guard countdown != nil, review != nil else { return }
-        // Any takeover cancels a countdown: the step does not go ahead.
-        if decline { answer(false) } else { clearReview() }
+        // Any takeover cancels a countdown: the step doesn't go ahead by itself. It isn't declined either, which would
+        // end the task (Talk's own modifier is a takeover): the session holds it for an explicit answer after Resume.
+        clearReview()
     }
 
     // MARK: Buttons
@@ -414,9 +415,12 @@ final class HUDModel {
         }
     }
 
-    /// The mic button during a task: pause, then listen for the correction.
+    /// The mic button during a task: pause, then listen for the correction. Also a task still being prepared, before
+    /// its first state (`session.hasTask`): it is paused as soon as its run exists.
     func correctByVoice() {
-        if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
+        if [.routing, .acting, .waiting, .planning].contains(pilotState) || (session.hasTask && !isTaskActive) {
+            session.pause()
+        }
         session.startListening()
     }
 
@@ -440,8 +444,8 @@ final class HUDModel {
             focusToken += 1
             return
         }
-        // Pausing stops the Pilot's typing at its next character (the brake): the field takes the keyboard only once it
-        // has stopped, so none of it can land here (and a typed Return can't submit it).
+        // Pausing stops the Pilot's typing before its next posted event (the brake): the field takes the keyboard only
+        // once it has stopped, so none of it can land here (and a typed Return can't submit it).
         let generation = composeGeneration
         Task {
             await session.untilActionsFinish()

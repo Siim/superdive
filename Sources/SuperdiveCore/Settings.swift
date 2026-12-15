@@ -66,7 +66,7 @@ public struct PilotSettings: Sendable, Equatable, Codable {
         "com.apple.DiskUtility", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm",
     ]
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
-    /// apart. Elsewhere, characters found missing after typing are typed again once at that pace before re-planning.
+    /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
 
     public init() {}

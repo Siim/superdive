@@ -9,11 +9,13 @@ import Synchronization
 /// Every event carries `SuperdiveEventTag` in `eventSourceUserData` and is posted at the HID tap, so it looks like
 /// hardware input to apps while `TakeoverMonitor` can still tell it from the user's.
 ///
-/// User input wins mid-action: before every event (each glide sample, click, character, chord part and scroll tick) it
-/// checks the `brake` (a takeover) and the task's cancellation (Stop), and drops the rest of the action at that
-/// boundary. A cut-off glide never clicks. What is already down is still let go: a mouse button goes up, a key and the
-/// modifiers held for it go up, and a scroll gesture ends, so nothing stays pressed behind the user's own input. A brake
-/// throws `ActionInterrupted` (saying whether anything with an effect landed first); a stop throws `CancellationError`.
+/// User input wins mid-action: before every posted event (each glide sample, click, character or chunk of long text,
+/// chord part and scroll tick) it checks the `brake` (a takeover) and the task's cancellation (Stop), and drops the
+/// rest of the action at that boundary. A cut-off glide never clicks. What is already down is still let go: a mouse
+/// button goes up, a key and the modifiers held for it go up, and a scroll gesture ends, so nothing stays pressed
+/// behind the user's own input. A brake throws `ActionInterrupted` (saying whether anything with an effect landed
+/// first); a stop throws `CancellationError`, or `ActionInterrupted(partial: true)` once something with an effect
+/// landed (the Return that sent a message's first line), so the Pilot never reports that nothing was sent.
 public final class CGEventHands: Hands, @unchecked Sendable {
     // @unchecked: `source` is only used to create events (thread-safe in CoreGraphics); `speed` is behind a Mutex.
 
@@ -73,20 +75,25 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     public func perform(_ action: Action) async throws {
         let stroke = Stroke()
-        switch action {
-        case let .click(point, button, count):
-            try await click(at: point, button: button, count: count, stroke: stroke)
-        case let .press(element, clickIfFails):
-            try await press(element, clickIfFails: clickIfFails, stroke: stroke)
-        case let .type(text, into):
-            try await type(text, into: into, stroke: stroke)
-        case let .keys(chord):
-            try await press(chord, stroke: stroke)
-        case let .scroll(direction, point):
-            try await scroll(direction, at: point, stroke: stroke)
-        case let .openApp(name):
-            try checkpoint(stroke)
-            try await openApp(name)
+        do {
+            switch action {
+            case let .click(point, button, count):
+                try await click(at: point, button: button, count: count, stroke: stroke)
+            case let .press(element, clickIfFails):
+                try await press(element, clickIfFails: clickIfFails, stroke: stroke)
+            case let .type(text, into):
+                try await type(text, into: into, stroke: stroke)
+            case let .keys(chord):
+                try await press(chord, stroke: stroke)
+            case let .scroll(direction, point):
+                try await scroll(direction, at: point, stroke: stroke)
+            case let .openApp(name):
+                try checkpoint(stroke)
+                try await openApp(name)
+            }
+        } catch is CancellationError where stroke.landed {
+            // Stopped part-way: what landed is said, as for a takeover.
+            throw ActionInterrupted(partial: true)
         }
     }
 
@@ -218,7 +225,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             throw SuperdiveError.refused("Superdive doesn't type into password fields.")
         }
         // Some apps (Calculator, games, terminals) read one character per key event, so short text goes one
-        // grapheme per event. Long text goes in 20-unit chunks for speed.
+        // grapheme per event. Long text goes in 20-unit chunks for speed: the brake is checked before every posted
+        // event, so a takeover lets at most the one chunk in flight through (about 4 ms).
         let pieces = text.count <= 48 ? text.flatMap { TextChunker.pieces(String($0)) } : TextChunker.pieces(text)
         for piece in pieces {
             try checkpoint(stroke)

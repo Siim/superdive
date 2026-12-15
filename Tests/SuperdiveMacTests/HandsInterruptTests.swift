@@ -112,6 +112,38 @@ private final class TaskSlot: Sendable {
         #expect(poster.events.map(\.text) == ["h", "h", "e", "e", "l", "l"], "three characters, then nothing")
     }
 
+    @Test func aTakeoverDuringLongTextStopsBeforeTheNextChunk() async {
+        // Long text goes 20 UTF-16 units per event for speed; the brake is checked before every posted event, so a
+        // takeover lets through at most the chunk in flight.
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake)
+        let text = "Hi Anna, thanks for the notes from Tuesday. I'll send the revised budget tomorrow morning."
+        poster.onPost.withLock { $0 = { count in if count == 1 { brake.engage() } } }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await hands.perform(.type(text, into: nil)) }
+        let first = String(text.prefix(TextChunker.maxUnits))
+        #expect(poster.events.map(\.text) == [first, first], "the first chunk's down and up, then nothing")
+    }
+
+    @Test func aStopAfterPartOfTheTextLandedSaysSo() async {
+        // Stop once the Return of "Hi\nSee you at 5" is in: the first line may have been sent, so the Pilot must hear
+        // that part of the action happened (not a bare cancellation, which reads as nothing sent).
+        let poster = RecordingPoster(pointer: .zero)
+        let hands = hands(poster, brake: ActionBrake())
+        let task = TaskSlot()
+        let returnCode = Int64(KeyCodes.returnKey)
+        poster.onPost.withLock { [poster] in
+            $0 = { _ in
+                if let last = poster.events.last, last.keyCode == returnCode, last.type == CGEventType.keyUp.rawValue {
+                    task.cancel()
+                }
+            }
+        }
+        let typing = task.start { try await hands.perform(.type("Hi\nSee you at 5", into: nil)) }
+        await #expect(throws: ActionInterrupted(partial: true)) { try await typing.value }
+        #expect(!poster.events.map(\.text).contains("S"), "nothing after Stop")
+    }
+
     @Test func aChordCutOffPartWayLetsGoOfTheModifiersItHeld() async {
         let poster = RecordingPoster(pointer: .zero)
         let brake = ActionBrake()
