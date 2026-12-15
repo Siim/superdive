@@ -982,11 +982,13 @@ public actor Pilot {
             // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is.
             let sends = chord.key == "return"
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
-            // Deletes and sends by key are risky by rule, whatever the plan says, and so is a delete after select-all
-            // unless it only clears a text field. Deleting several selected items is, whatever the key: plain Delete in
-            // Mail's message list deletes all of them. That shows how many, on a card that never counts down.
+            // Deletes and sends by key are risky by rule, whatever the plan says, in the app in front or the one with
+            // the keyboard focus, and so is a delete after select-all unless it only clears a text field. Deleting
+            // several selected items is, whatever the key: plain Delete in Mail's message list deletes all of them.
+            // That shows how many, on a card that never counts down.
             let wipes = selectedAll && deletes && !SafetyRules.clearsOnlyAField(focused)
-            let flagged = step.risky || sends || wipes || SafetyRules.isRisky(chord, app: front?.bundleID)
+            let flagged = step.risky || sends || wipes
+                || [front?.bundleID, focus].contains { SafetyRules.isRisky(chord, app: $0) }
             let many = deletes && !SafetyRules.editsText(focused)
                 ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
             let risky = flagged || many != nil
@@ -1075,7 +1077,8 @@ public actor Pilot {
             }
 
             let label = located.element?.label ?? located.pointLabel
-            let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
+            let flagged = step.risky || RiskWords.isRisky(label)
+                || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
             let app = located.observation.app
             // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do.
@@ -1084,9 +1087,11 @@ public actor Pilot {
             if let refusal = SafetyRules.refusal(control: label, target: target, apps: apps) {
                 throw SuperdiveError.refused(refusal)
             }
-            // Deleting several selected items needs an explicit OK, on a card that says how many.
-            let many = risky && SafetyRules.deletesSelection(label: label, target: target)
+            // Deleting several selected items needs an explicit OK, on a card that says how many, whatever the plan and
+            // Jev made of the control (a Move to Trash with no label to read): it is risky by rule.
+            let many = SafetyRules.deletesSelection(label: label, target: target)
                 ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
+            let risky = flagged || many != nil
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart.
             var given: (window: String?, owners: [String?])?
@@ -1144,13 +1149,14 @@ public actor Pilot {
     /// A drag through the step's path, placed on the screenshot its turn was planned on (`turnLook`): the path is
     /// never grounded again, so the parts of a drawing planned on one look stay aligned. Its target is the area the
     /// whole path must stay inside, found on a fresh look like any target (or where the Brain pointed, `at`). Nothing
-    /// is dragged when the display or the focused window changed since the turn's look, or when the path leaves the
-    /// target.
+    /// is dragged when the display changed or the focused window moved since the turn's look, or when the path leaves
+    /// the target: a box the Brain drew (`at`) exactly, edges included, as it is placed on the path's own look.
     ///
     /// A drag that may move items (`DragRisk`), or starts or ends on a risky control or over a sensitive app, needs an
-    /// OK bound to the control under its start, the window's title, the apps at both ends and the app in front (the
-    /// path is the plan's, the same on every look); one found elsewhere asks again, as a click does. It never re-fires:
-    /// a drawing adds up, so a second drag would draw it twice, and one cut off part-way re-plans (`PartlyDone`).
+    /// OK bound to the controls at both ends, the window's title, the apps at both ends and the app in front (the
+    /// path is the plan's, the same on every look); one found elsewhere asks again, as a click does. Carrying several
+    /// selected items to a delete (the Trash) needs an explicit OK for that many, as a click's delete does. It never
+    /// re-fires: a drawing adds up, so a second drag would draw it twice, and one cut off part-way re-plans (`PartlyDone`).
     private func dragStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
         let unplaced = StepResult.replan("The drag wasn't planned on a screenshot.", look: true)
         guard let target = step.target, let path = step.path, let look = turnLook else { return unplaced }
@@ -1159,8 +1165,10 @@ public actor Pilot {
         let start = points[0], end = points[points.count - 1]
         let xs = points.map(\.x), ys = points.map(\.y)
         let bounds = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
-        /// What the Guard's last OK for this drag covers.
-        var approved: (role: String?, label: String?, window: String?, owners: [String?], app: AppInfo?)?
+        /// What the Guard's last OK for this drag covers: the controls at both ends (role and label of each).
+        var approved: (controls: [String?], window: String?, owners: [String?], app: AppInfo?)?
+        /// The selected items that OK covers carrying to a delete (`manyItemsSelected`).
+        var approvedMany: ManyItems?
         var stale = 0
         while true {
             let located: Located
@@ -1183,10 +1191,15 @@ public actor Pilot {
                 timed()
                 return .replan("The window moved since the plan, so nothing was dragged.", look: true)
             }
-            // The area found, with the control there, and a little slack for a box that cuts an edge.
+            // The area found, with the control there, and a little slack for a box that cuts an edge. A box the Brain
+            // drew (`at`) is mapped from the path's own look, so it holds exactly (but for half a point of rounding):
+            // the slack is for Jev's coarse box, never past the Brain's edges into the panel beside it.
             let slack = display.width * 0.02
             let area = located.element.map { located.box.union($0.frame) } ?? located.box
-            let fence = area.insetBy(dx: -slack, dy: -slack)
+            var fence = area.insetBy(dx: -slack, dy: -slack)
+            if let at = step.at, at.count == 4, let boxed = Grounding.rect(fractions: at, in: look.frame) {
+                fence = fence.intersection(boxed.insetBy(dx: -0.5, dy: -0.5))
+            }
             func inside(_ point: CGPoint, _ rect: CGRect) -> Bool {
                 (rect.minX...rect.maxX).contains(point.x) && (rect.minY...rect.maxY).contains(point.y)
             }
@@ -1197,33 +1210,48 @@ public actor Pilot {
 
             let app = located.observation.app
             let ends = await dragEnds(start, end)
-            let label = ends.start?.label
+            let label = ends.start?.label, endLabel = ends.end?.label
             let owners = await owners(of: located) + ends.owners
-            let risky = step.risky || RiskWords.isRisky(label) || RiskWords.isRisky(ends.end?.label)
+            let flagged = step.risky || RiskWords.isRisky(label) || RiskWords.isRisky(endLabel)
                 || (located.verdict.risk ?? 0) >= settings.riskThreshold
                 || DragRisk.movesItems(app: app, owners: owners)
-            // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do.
+            // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do,
+            // from either end.
             let apps = [app?.bundleID] + owners
             if SafetyRules.isSystemPrompt(apps) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
-            if let refusal = SafetyRules.refusal(control: label, target: target, apps: apps) {
+            if let refusal = SafetyRules.refusal(control: label, target: target, apps: apps)
+                ?? SafetyRules.refusal(control: endLabel, target: target, apps: apps) {
                 throw SuperdiveError.refused(refusal)
             }
+            // Carrying several selected items to a delete (the Trash) needs an explicit OK, on a card that says how many,
+            // whatever the plan and Jev made of the ends (no label to read at either): it is risky by rule, as a click's
+            // delete is.
+            let many = SafetyRules.deletesSelection(label: label, target: target)
+                || SafetyRules.deletesSelection(label: endLabel, target: target)
+                ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
+            let risky = flagged || many != nil
+            let controls = [ends.start?.role, label, ends.end?.role, endLabel]
             /// Where the OK was given, read as right before the drag (`dragEnds`).
-            var given: (window: String?, owners: [String?])?
+            var given: (window: String?, owners: [String?], controls: [String?])?
             if risky || isSensitive(app, owners: owners) {
-                let found = (role: ends.start?.role, label: label, window: ends.window, owners: owners, app: app)
-                if approved.map({ $0 != found }) ?? true {
-                    guard try await approve(Self.asFound(step, label: label, owners: owners, app: app), risky: risky,
-                                            app: app, owners: owners, explicitOnly: explicitOnly) else {
+                let found = (controls: controls, window: ends.window, owners: owners, app: app)
+                if (approved.map({ $0 != found }) ?? true) || (many != nil && many != approvedMany) {
+                    // The Guard sees both ends: "report.pdf to Trash" (the plan's area for an unlabelled start).
+                    let named = { (text: String?) in text.flatMap { $0.isEmpty ? nil : $0 } }
+                    let shown = named(endLabel).map { "\(named(label) ?? target) to \($0)" } ?? label
+                    guard try await approve(Self.asFound(step, label: shown, owners: owners, app: app), risky: risky,
+                                            app: app, owners: owners, explicitly: many != nil,
+                                            explicitOnly: explicitOnly) else {
                         return .declined
                     }
                     approved = found
+                    approvedMany = many
                 }
-                given = (ends.window, ends.owners)
+                given = (ends.window, ends.owners, controls)
             }
 
             // FIRE only while the pixels under the path (never the whole canvas: drawing changes it), the app in front
-            // and both ends are as they were found.
+            // and both ends (their controls, windows and apps) are as they were found.
             let regionChanged = await ports.eyes.changed(bounds.insetBy(dx: -8, dy: -8),
                                                          since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: app)
@@ -1231,6 +1259,7 @@ public actor Pilot {
             if let given {
                 let now = await dragEnds(start, end)
                 elsewhere = now.window != given.window || now.owners != given.owners
+                    || [now.start?.role, now.start?.label, now.end?.role, now.end?.label] != given.controls
             }
             if regionChanged || appChanged || elsewhere {
                 timed()
@@ -1342,7 +1371,11 @@ public actor Pilot {
                 }
                 located = found
                 into = found.point
-                field = found.element
+                // Grounding may not take a field too large for Jev's box (an editor's terminal pane), but the click
+                // lands on what a hit-test at the point finds: that is what the text goes into, and what is judged.
+                field = if let element = found.element { element } else {
+                    await ports.accessibility.actionableElement(at: found.point)
+                }
                 given = await destination(of: found)
                 owners = await self.owners(of: found)
                 // The field keeps its pixels in another conversation: one other than the step was decided in (`focus`'s
@@ -1423,49 +1456,31 @@ public actor Pilot {
         guard let doneWhen = step.doneWhen else {
             if !breaksLine, let value = await ports.accessibility.focusedValue(),
                !Self.squash(value).contains(Self.squash(text)) {
-                if try await retypeIfDropped(text, slow: slow, typedInto: field, pauseMark: pauseMark) { return .done }
                 return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).")
             }
             return .done
         }
         if case .replan = try await verifyDone(step, refire: nil) {
-            // Characters that went missing may be why the condition didn't show: typed over once, it is checked again.
-            if !breaksLine, try await retypeIfDropped(text, slow: slow, typedInto: field, pauseMark: pauseMark),
-               try await verifyDone(step, refire: nil) == .done {
-                return .done
-            }
             // The condition first: the reason is cut at 500 characters, and the typed text is in the history line.
             return .replan("Typed into \(step.target ?? "the field"), but \"\(doneWhen)\" didn't show (outcome unknown).")
         }
         return .done
     }
 
-    /// Characters went missing: the app couldn't take them that fast. When the focused field holds nothing but what
-    /// arrived of `text`, it is typed over once, slowly (`retypeSlowly`), before a re-plan. Returns whether the field
-    /// shows the text now. Never after typing that was already slow (`slow`), and only in the field the text went to
-    /// (`typedInto`, as read before typing or found as the step's target).
-    private func retypeIfDropped(_ text: String, slow: Bool, typedInto: UIElement?, pauseMark: Int) async throws -> Bool {
-        guard !slow, let typedInto, let value = await ports.accessibility.focusedValue(),
-              TypingPace.dropped(typed: text, field: value) else {
-            return false
-        }
-        return try await retypeSlowly(text, typedInto: typedInto, pauseMark: pauseMark)
-    }
-
     /// Types `text` at the focus, or into `into` (clicked first): in one action, or for an app that drops fast input
     /// (`slow`) one character at a time, `TypingPace.slowGap` apart. Paused part-way through slow typing, what was typed
-    /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in (or the
-    /// typing continues an action `begun` before it), the rest is one action under way, as fast typing is one event: a
-    /// Brain turn that dies meanwhile doesn't cut it off (`fire`).
-    private func type(_ text: String, into: CGPoint?, slow: Bool, pauseMark: Int, begun: Bool = false) async throws {
-        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark, begun: begun) }
+    /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in, the
+    /// rest is one action under way, as fast typing is one event: a Brain turn that dies meanwhile doesn't cut it off
+    /// (`fire`).
+    private func type(_ text: String, into: CGPoint?, slow: Bool, pauseMark: Int) async throws {
+        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark) }
         let started = ContinuousClock.now
         var typed = 0
         for character in text {
             if typed > 0 { try await Task.sleep(for: TypingPace.slowGap) }
             do {
                 try await fire(.type(String(character), into: typed == 0 ? into : nil), pauseMark: pauseMark,
-                               begun: begun || typed > 0)
+                               begun: typed > 0)
             } catch is Interrupted where typed > 0 {
                 throw PartlyDone(reason: Self.cutOffReason(stepInFlight))
             }
@@ -1474,28 +1489,6 @@ public actor Pilot {
             if riskyInFlight { firedRisky = true }
         }
         lastActDuration = started.duration(to: .now)
-    }
-
-    /// Selects what arrived of `text` in the focused text field and types it all again, one character at a time: once,
-    /// before a re-plan, and only when no pause since the step's look (`pauseMark`) made what it knows stale. The focus
-    /// must still be the field typed into (`typedInto`): a form that moved it on to the next field holds the overflow
-    /// there (`TypingPace.isSameField`). Returns whether the field shows the text now.
-    private func retypeSlowly(_ text: String, typedInto: UIElement, pauseMark: Int) async throws -> Bool {
-        guard let field = await ports.accessibility.focusedElement(), !field.isSecure,
-              TypingPace.fieldRoles.contains(field.role) || field.subrole == "AXSearchField",
-              TypingPace.isSameField(field, as: typedInto) else { return false }
-        emit(.note("Some characters didn't arrive: typing it again, slowly"))
-        do {
-            try await fire(.keys(KeyChord(modifiers: [.command], key: "a")), pauseMark: pauseMark)
-            // Selected: typing it over is the rest of this action.
-            try await type(text, into: nil, slow: true, pauseMark: pauseMark, begun: true)
-        } catch is Interrupted {
-            return false
-        }
-        report(.type, act: lastActDuration)
-        try await settleAfterAction()
-        guard let value = await ports.accessibility.focusedValue() else { return false }
-        return Self.squash(value).contains(Self.squash(text))
     }
 
     // MARK: - Locate (OBSERVE + GROUND)
@@ -1730,7 +1723,11 @@ public actor Pilot {
                                                   : "Using the spot the Brain pointed at for \(target)"))
                     }
                     if let control {
-                        return located(spot.union(control.frame), point: control.frame.center, element: control)
+                        // Its centre only when a click there lands on it (`landing`), as for a label correction: a
+                        // smaller control there (Don't Save over Save) would be clicked instead. Else the spot, on it.
+                        let landed = await landing(on: control, target: target)
+                        return located(spot.union(control.frame), point: landed != nil ? control.frame.center : spot.center,
+                                       element: landed ?? control)
                     }
                     // Nothing to snap to (a point on a canvas): the spot itself, owned by what a click there lands on,
                     // whose label is read for risk (`Located.pointLabel`).
@@ -2619,10 +2616,12 @@ public actor Pilot {
     }
 
     private func waitIfPaused() async throws {
-        // A stopped task never waits on a pause: nothing would end it (`stop` releases only the waiters it finds).
+        // A stopped task never waits on a pause: nothing would end it (`stop` releases only the waiters it finds), not
+        // even a step Stop just woke when a late pause lands before it runs again.
         try Task.checkCancellation()
         while paused {
             await withCheckedContinuation { waiters.append($0) }
+            try Task.checkCancellation()
         }
         try Task.checkCancellation()
     }

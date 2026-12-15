@@ -445,6 +445,16 @@ private func until(_ condition: () -> Bool) async {
         #expect(!session.calls.contains("stop"))
     }
 
+    @Test func pushToTalksTalkPausesATaskStillBeingPrepared() {
+        store.app.voiceMode = .pushToTalk
+        session.micStaysOpen = false
+        // Requested, but the Pilot's first state hasn't come yet.
+        session.hasTask = true
+        session.tasksStarted = 1
+        hud.talk()
+        #expect(session.calls == ["pause", "startListening"], "it doesn't start acting while the correction is said")
+    }
+
     @Test func pushToTalkSendsWhenTalkIsLetGoAfterAHold() {
         store.app.voiceMode = .pushToTalk
         session.micStaysOpen = false

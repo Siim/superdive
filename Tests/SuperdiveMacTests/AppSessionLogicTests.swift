@@ -383,6 +383,15 @@ private func until(_ condition: () -> Bool) async {
         #expect(relay.done.isEmpty, "a new task starts over")
     }
 
+    @Test func aTaskThatCarriesAnotherOnKeepsItsStepsForItsCorrections() {
+        var relay = SessionRelay()
+        relay.taskStarted(done: ["Open Notes"])
+        relay.runStarted()
+        let new = Step(kind: .key, keys: "cmd+n")
+        _ = pass([.step(index: 0, new), .stepFinished(index: 0)], &relay)
+        #expect(relay.done == ["Open Notes", "Press cmd+n"], "a correction of it won't open Notes again")
+    }
+
     @Test func countsReviews() {
         var relay = SessionRelay()
         relay.runStarted()

@@ -156,6 +156,17 @@ import Testing
         #expect(outcome == .done("Left it open."))
     }
 
+    @Test func aBrainSpotOnAControlsEdgeClicksWhereItLands() async {
+        // The spot hits Save's exposed edge; a click at Save's centre would land on the smaller Don't Save over it.
+        let save = button(1, "Save", CGRect(x: 200, y: 500, width: 200, height: 40))
+        let dontSave = button(2, "Don't Save", CGRect(x: 270, y: 505, width: 60, height: 30))
+        let rig = PilotRig(reflexes: Self.blind(),
+                           plans: [Plan(steps: [Step(kind: .click, target: "the Save button", at: [0.21, 0.52])])])
+        rig.ax.elements.set([save, dontSave])
+        _ = await rig.run("save it, then stop")
+        #expect(rig.hands.actions.get() == [.click(at: CGPoint(x: 210, y: 520), button: .left, count: 1)])
+    }
+
     @Test func aBrainSpotOnANeighbourReplans() async {
         // The spot comes from a downscaled look and may land one control off: a label that doesn't name the target is
         // never clicked on the spot's word alone. With nothing from Jev, the Brain hears what is at its spot, for free.
