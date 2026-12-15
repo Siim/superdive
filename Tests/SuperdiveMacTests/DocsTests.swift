@@ -101,6 +101,28 @@ import Testing
         }
     }
 
+    /// Pilot.manyItemsSelected counts a delete's items only where the focused view says what is selected: unread,
+    /// Finder's delete asks explicitly without a count, and Mail's goes by the other rules
+    /// (PilotDestructiveActionTests).
+    @Test func thePagesSayASeveralItemDeleteIsCountedOnlyWhereTheAppSays() throws {
+        let safety = try read("docs/safety.md"), guide = try read("docs/user-guide.md")
+        #expect(safety.contains("Superdive can count them only where the app says what is selected: where Finder "
+            + "doesn't, its deletes still ask explicitly, without a count; in other apps, the other rules here decide."))
+        #expect(safety.contains("- for deleting several items the app says are selected, or for a delete in Finder "
+            + "when Finder doesn't say;"))
+        #expect(guide.contains("for deleting several items the app says are selected (in Finder, also when it "
+            + "doesn't say)"))
+    }
+
+    /// Pilot.typeStep checks a doneWhen on screen; only a typing step without one has the field's value read, and never
+    /// for text with a line break.
+    @Test func theSafetyPageSaysWhenTypedTextIsCheckedAgainstTheField() throws {
+        let safety = try read("docs/safety.md")
+        #expect(safety.contains("A typing step that doesn't say what should show has the field's value checked for the "
+            + "text instead, where it can be read and the text has no line break."))
+        #expect(!safety.contains("typed text is checked against the field's value where it can be read"))
+    }
+
     /// The old marker for a decided behaviour this build didn't have yet. Everything it marked has shipped.
     static let notInThisBuild = "not in this build yet"
 
@@ -204,6 +226,41 @@ import Testing
         for page in [privacy, safety] {
             #expect(page.contains("pass with nothing said to Superdive (time a task is acting doesn't count)"))
         }
+    }
+
+    /// The open mic drops a sentence only while an explicit review waits (`SpokenRouterHost.reviewWaiting`); a
+    /// countdown's card leaves it a correction.
+    @Test func theGuideSaysOnlyAnExplicitReviewDropsWhatYouSay() throws {
+        func request(reviewWaiting: Bool) -> VoiceRouting.SpokenRequest {
+            VoiceRouting.spokenRequest(taskRunning: true, paused: false, reviewWaiting: reviewWaiting, continues: false,
+                                       heardOnItsOwn: true)
+        }
+        #expect(request(reviewWaiting: true) == .holdForReview)
+        #expect(request(reviewWaiting: false) == .correct)
+        let guide = try read("docs/user-guide.md")
+        #expect(guide.contains("While a review waits for your explicit answer, what you say is dropped"))
+        #expect(!guide.contains("While a review card waits, answer it first: what you say then is dropped."))
+    }
+
+    /// Simple commands run without the Brain (`Grammar.parse`), so custom instructions go only when it plans.
+    @Test func theGuideSaysCustomInstructionsGoWhenTheBrainPlans() throws {
+        #expect(Grammar.parse("open Safari", apps: ["Safari"]) != nil)
+        let guide = try read("docs/user-guide.md")
+        #expect(guide.contains("| Custom instructions | How you like things done, sent to the Brain whenever it "
+            + "plans |"))
+        #expect(!guide.contains("with every new task"))
+    }
+
+    /// VoiceRouting.route: with the wake phrase, "stop" or "wait" on its own acts during a task without the name; any
+    /// other sentence needs it.
+    @Test func theGuideSaysWhatTheWakePhraseTakesWithoutItsName() throws {
+        #expect(VoiceRouting.route("stop", mode: .wakePhrase, busy: true) == .control(.stop))
+        #expect(VoiceRouting.route("wait", mode: .wakePhrase, busy: true) == .control(.pause))
+        #expect(VoiceRouting.route("open Notes", mode: .wakePhrase, busy: true) == .ignore)
+        let guide = try read("docs/user-guide.md")
+        #expect(guide.contains("During a task, \"stop\" or \"wait\" on its own needs no name: it stops or pauses the "
+            + "task at once."))
+        #expect(!guide.contains("takes only sentences that start with its name"))
     }
 
     /// The sentences of `text` that say the Talk shortcut ("Talk", or "the shortcut") stops or ends a task. Decided (#22,

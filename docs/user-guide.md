@@ -68,7 +68,7 @@ Choose how Superdive listens in **Settings… › Listening › Voice**:
 
 - **Open mic**, the default. The microphone stays open while a session is open, and you just talk. During a task, what you say goes to the task as a correction or a next step, and the task doesn't stop. Talk mutes or unmutes the microphone. Only stretches of speech go to ElevenLabs, and Jev checks each sentence to tell whether it was meant for Superdive. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks.
 - **Push to talk.** Press Talk to start listening and press it again to send at once. Or hold Talk while you speak and let go to send: a press held longer than about 0.4 seconds sends when you release it, and a quick tap starts or sends.
-- **Wake phrase.** Like the open mic, but Superdive takes only sentences that start with its name: "Superdive, open Notes" or "Hey Superdive, open Notes". The phrase is found in the transcript, so other speech goes to ElevenLabs too.
+- **Wake phrase.** Like the open mic, but Superdive takes only requests that start with its name: "Superdive, open Notes" or "Hey Superdive, open Notes". During a task, "stop" or "wait" on its own needs no name: it stops or pauses the task at once. The phrase is found in the transcript, so other speech goes to ElevenLabs too.
 
 ### Talking
 
@@ -132,7 +132,7 @@ Before anything that sends, deletes, pays, posts or submits, and before every cl
 
 Escape or **Cancel** declines, and the task stops there ("Stopped. Nothing sent." when nothing risky went ahead before it). Return never approves. If you click, scroll or type somewhere else while a card waits, the task pauses; on Resume the card comes back with the window and recipient read again.
 
-In **Settings… › Staying in control** you can switch from "Ask me every time" to "Count down, then go ahead" (3 to 30 seconds, 8 by default). The card then says "Sending in 8s" and goes ahead unless you cancel. A countdown is never used in sensitive apps or an editor's terminal, for deleting several items, for a risky step the Brain only came up with in a re-plan, after a correction, or while you are in control. Those always wait for your answer.
+In **Settings… › Staying in control** you can switch from "Ask me every time" to "Count down, then go ahead" (3 to 30 seconds, 8 by default). The card then says "Sending in 8s" and goes ahead unless you cancel. A countdown is never used in sensitive apps or an editor's terminal, for deleting several items the app says are selected (in Finder, also when it doesn't say), for a risky step the Brain only came up with in a re-plan, after a correction, or while you are in control. Those always wait for your answer.
 
 ## Taking over and stopping
 
@@ -149,7 +149,7 @@ Superdive also pauses while a password field has the keyboard, and it never type
 
 While a task runs, click **Type a correction…** or press the Type shortcut. The task pauses and the HUD asks "What should change?". Type the correction and press Return. The task starts again with your original request, the steps already done and your corrections, so it doesn't repeat what worked. A corrected run's review cards always wait for your answer.
 
-With the open mic, just say the correction: the task doesn't pause, and goes on with it. A task you paused stays paused until you press **Resume**. While a review card waits, answer it first: what you say then is dropped. The HUD's microphone button mutes or unmutes.
+With the open mic, just say the correction: the task doesn't pause, and goes on with it. A task you paused stays paused until you press **Resume**. While a review waits for your explicit answer, what you say is dropped: answer it first. The HUD's microphone button mutes or unmutes.
 
 With push to talk, click the HUD's microphone or press Talk: the task pauses while you say the correction. Pressing Talk while you are saying it sends it at once: it doesn't stop the task. To stop the task, press Stop or Escape twice.
 
@@ -161,7 +161,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 
 | Section | Settings |
 |---|---|
-| Custom instructions | How you like things done, sent to the Brain with every new task |
+| Custom instructions | How you like things done, sent to the Brain whenever it plans |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity) |
 | Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (24 by default) |
 | Staying in control | Ask every time, or count down before risky steps; cursor speed (Instant, Fast or Slow); go on by itself after you let go of the mouse (off by default) |
