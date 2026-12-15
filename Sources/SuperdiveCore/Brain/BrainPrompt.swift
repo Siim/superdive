@@ -4,7 +4,7 @@ import Foundation
 /// The Brain's system prompts and the per-request user prompts.
 ///
 /// The system prompt is static so the harness can cache it: keep it above 1024 tokens (below that the prompt
-/// cache never hits) and around 1.4–1.8k. Everything that changes per request goes in the user message, last.
+/// cache never hits) and around 1.9–2.2k. Everything that changes per request goes in the user message, last.
 public enum BrainPrompt {
     /// Caps for the user prompt sections.
     public static let maxElementLines = 120
@@ -97,6 +97,12 @@ public enum BrainPrompt {
     Mail window", "the search field with placeholder Search at the top of the Finder window", "the 7 key on the \
     Calculator keypad". Bad: "the send button" (which one?), "the button to submit" (intent, not looks), "the \
     third row" (Jev can't count). Quote label text exactly as it appears on screen.
+
+    LOCATING. at = where target is in the attached screenshot, in its pixels: [x,y] for a point, or \
+    [left,top,right,bottom] for an area. Keep target too: the pilot checks the spot against it. Add at when a re-plan \
+    reason says "Couldn't find", "Several things match" or "Found …, not …" and you can see the thing, and for a spot \
+    nothing else names (a point on a canvas). If you can't see it, never guess: scroll the area it is in, open the menu \
+    or panel that shows it, or use the app's keyboard shortcut.
 
     DONE CONDITIONS. doneWhen is a literal condition someone can verify by looking at the screen after the step, \
     e.g. "a new empty note is open", "the To field shows anna@example.com", "the Calculator display shows 84". Never \

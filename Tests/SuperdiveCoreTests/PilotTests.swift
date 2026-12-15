@@ -57,6 +57,28 @@ import Testing
         #expect(rig.brain.requests.get().count == 1)
     }
 
+    /// Jev reads "draw a dog picture in Sketch" as opening Sketch, but not as a single action: the Brain plans it, and
+    /// nothing the Router read runs.
+    @Test func aDrawingRequestTheRouterReadsAsOpenAppGoesToTheBrain() async {
+        let reflexes = ScriptedReflexes()
+        reflexes.routeResult.set(Route(intent: .openApp, probability: 0.97, confidence: 0.9, app: "Sketch",
+                                       appProbability: 0.95, single: 0.3))
+        let rig = PilotRig(reflexes: reflexes, plans: [Plan(reply: "Drawing a dog.", steps: [])])
+        #expect(await rig.run("draw a dog picture in Sketch") == .done("Drawing a dog."))
+        #expect(rig.reflexes.routeCalls.get() == 1)
+        #expect(rig.brain.requests.get().count == 1)
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    /// A Router that fails (Jev down, a bad answer) is no answer: the Brain plans the request.
+    @Test func aRouterErrorGoesToTheBrain() async {
+        let rig = PilotRig(plans: [Plan(reply: "Drawing a dog.", steps: [])])
+        #expect(rig.reflexes.routeResult.get() == nil)
+        #expect(await rig.run("draw a dog picture in Sketch") == .done("Drawing a dog."))
+        #expect(rig.reflexes.routeCalls.get() == 1)
+        #expect(rig.brain.requests.get().count == 1)
+    }
+
     // MARK: Plans
 
     @Test func multiStepPlanRunsWithDoneChecksAndVerifiedTyping() async {
@@ -141,10 +163,14 @@ import Testing
     }
 
     @Test func missingTargetRetriesScrollsTwiceThenReplans() async {
+        // The first miss of a Brain-planned target goes back to the Brain (`PilotBrainLocateTests`); its plan asks for
+        // the same target again, and that second miss is scrolled for.
+        let click = Step(kind: .click, target: "the Export button")
         let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
-                           plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
+                           plans: [Plan(steps: [click]), Plan(steps: [click])])
         _ = await rig.run("export it, then close it")
         #expect(rig.reflexes.asks.get().count >= 9)
+        #expect(rig.brain.requests.get().count == 3)
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export button.")
         // Scrolling to reveal the target is the only thing that happens; the click never fires.
         #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
@@ -152,11 +178,13 @@ import Testing
 
     @Test func aScrollForAMissingTargetCountsAgainstTheBudget() async {
         // The link shows after two scrolls. With one step allowed, the first scroll uses it: no second scroll, no click.
+        // (The first miss went back to the Brain, which asked for the link again; that miss is scrolled for.)
         let scrolled = Locked(0)
+        let privacy = Step(kind: .click, target: "the Privacy link")
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
             guard ask.target != nil else { return .done(obs) }
             return scrolled.get() >= 2 ? .found(obs, x: 0.5, y: 0.9) : .found(obs, x: 0.5, y: 0.5, visible: 0.1)
-        }, plans: [Plan(steps: [Step(kind: .click, target: "the Privacy link")])]) { $0.maxSteps = 1 }
+        }, plans: [Plan(steps: [privacy]), Plan(steps: [privacy])]) { $0.maxSteps = 1 }
         rig.hands.onPerform.set { action in
             if case .scroll = action { scrolled.mutate { $0 += 1 } }
         }

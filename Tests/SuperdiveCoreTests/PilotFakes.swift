@@ -28,6 +28,8 @@ final class FakeEyes: Eyes, @unchecked Sendable {
     let failure = Locked<SuperdiveError?>(nil)
     /// The cutoff (`after`) of every look, in order.
     let afters = Locked<[ContinuousClock.Instant?]>([])
+    /// The display each frame shows, by sequence.
+    let display = Locked<@Sendable (UInt64) -> CGRect>({ _ in testDisplay })
 
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
         if let failure = failure.get() { throw failure }
@@ -36,7 +38,7 @@ final class FakeEyes: Eyes, @unchecked Sendable {
         let next = sequence.mutate { value -> UInt64 in value += 1; return value }
         details.mutate { $0[next] = detail }
         let frame = Frame(sequence: next, capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
-                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: testDisplay)
+                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: display.get()(next))
         return Observation(frame: frame, app: app.get())
     }
 
@@ -130,6 +132,7 @@ final class ScriptedReflexes: Reflexes, @unchecked Sendable {
     let asks = Locked<[ReflexAsk]>([])
     let verdictHandler: Locked<@Sendable (ReflexAsk, Observation, Int) async -> Verdict>
     let pickResult = Locked<(index: Int, probability: Double)>((0, 0.9))
+    let pickCalls = Locked(0)
     let routeResult = Locked<Route?>(nil)
     let routeCalls = Locked(0)
 
@@ -145,7 +148,8 @@ final class ScriptedReflexes: Reflexes, @unchecked Sendable {
     }
 
     func pick(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double) {
-        pickResult.get()
+        pickCalls.mutate { $0 += 1 }
+        return pickResult.get()
     }
 
     func route(_ request: String, apps: [String]) async throws -> Route {

@@ -46,6 +46,15 @@ import Testing
         #expect(Grammar.parse(request, apps: apps) == nil)
     }
 
+    /// Drawing is planned by the Brain with the app's own tools: no fast path reads "draw" or "drag", even with the app
+    /// installed.
+    @Test func drawRequestsAreNotFastPathed() {
+        for request in ["draw a dog picture in Sketch", "Draw a rectangle", "drag the slider to the right",
+                        "think hard: draw a simple cartoon dog in Sketch"] {
+            #expect(Grammar.parse(request, apps: apps + ["Sketch"]) == nil, "\(request)")
+        }
+    }
+
     @Test func pressTheNamedControlClicksIt() {
         #expect(Grammar.parse("press the Continue button", apps: apps) == .click(target: "the Continue button", kind: .click))
     }

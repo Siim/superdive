@@ -264,11 +264,32 @@ import Testing
         #expect(!streaming.contains(#""reply":"12 × 7 = 84""#))
     }
 
-    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 1.4–1.8k (≈4 characters a token).
+    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 1.9–2.2k (≈4 characters a token).
     @Test func streamingSystemPromptStaysInTheCacheableRange() {
-        #expect((5_000...8_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
+        #expect((8_000...9_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
         // The JSON prompt too: above 1024 tokens.
-        #expect((4_500...8_000).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+        #expect((7_200...8_200).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+    }
+
+    /// A target Jev can't find, several things matching it or the opposite control found go back to the Brain on a
+    /// sharp look: the prompt says to point at it (`at`) when it can see it, and never to guess when it can't.
+    @Test func bothSystemPromptsSayHowToLocateATarget() throws {
+        let locating = """
+        LOCATING. at = where target is in the attached screenshot, in its pixels: [x,y] for a point, or \
+        [left,top,right,bottom] for an area. Keep target too: the pilot checks the spot against it. Add at when a \
+        re-plan reason says "Couldn't find", "Several things match" or "Found …, not …" and you can see the thing, and \
+        for a spot nothing else names (a point on a canvas). If you can't see it, never guess: scroll the area it is \
+        in, open the menu or panel that shows it, or use the app's keyboard shortcut.
+        """
+        for system in [BrainPrompt.system, BrainPrompt.streamingSystem] {
+            let at = try #require(system.range(of: locating))
+            // Right after TARGETS, as its own paragraph.
+            let targets = try #require(system.range(of: "TARGETS."))
+            let done = try #require(system.range(of: "DONE CONDITIONS."))
+            #expect(targets.upperBound < at.lowerBound && at.upperBound < done.lowerBound)
+            #expect(system[at.upperBound...].hasPrefix("\n\nDONE CONDITIONS."))
+            #expect(system[..<at.lowerBound].hasSuffix("on screen.\n\n"))
+        }
     }
 
     @Test func includesEverySection() {

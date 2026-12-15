@@ -86,6 +86,15 @@ public actor Pilot {
     /// The say text of a contingency branch that ran for the step in progress. Held like the plan's own say steps and
     /// reported only once the retried step was seen to work (`finished`).
     private var branchSaid: String?
+    /// The step in progress re-plans to have the Brain locate its target on a sharp look (a Brain-planned target Jev
+    /// couldn't find, several things matching it, or the opposite control found): that re-plan doesn't use up
+    /// `maxReplans` (`execute`). Set only under `maxLocateAsks`; cleared before each step.
+    private var locateAsk = false
+    /// Locate re-plans this task (`locateAsk`). They still count against `maxTurns`.
+    private var locateAsks = 0
+    /// Targets (`squash`ed) the Brain was already asked to locate after a miss this task: a second miss on one scrolls
+    /// for it, as a Grammar step's does.
+    private var askedToLocate: Set<String> = []
     /// What happened so far, oldest first. Every turn gets all of it (`BrainRequest.history`); a session that keeps
     /// context sends only the lines it hasn't sent yet.
     private var history: [String] = []
@@ -398,6 +407,9 @@ public actor Pilot {
         executed = 0
         history = []
         turns = 0
+        locateAsk = false
+        locateAsks = 0
+        askedToLocate = []
         // Grammar and Router plans have no look; a Brain turn sets one.
         turnLook = nil
         // Where the user is as they ask: where a command the Grammar or the Router plans goes.
@@ -588,6 +600,7 @@ public actor Pilot {
                 // The turn died: nothing it sent that hasn't run yet will run.
                 history.append("The plan broke off: \(reason)")
                 replan = (reason, false)
+                locateAsk = false
             case .step(let step):
                 try checkLimits()
                 emit(.step(index: index, step))
@@ -634,6 +647,12 @@ public actor Pilot {
             if replanByUser {
                 // The user took over part-way through an action: the plan didn't fail, so this re-plan is free.
                 replanByUser = false
+                locateAsk = false
+            } else if locateAsk {
+                // The Brain is asked to locate a target on a sharp look: no re-plan used up (`maxLocateAsks` caps them,
+                // and the turn still counts against `maxTurns`).
+                locateAsk = false
+                locateAsks += 1
             } else {
                 guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
                 replans += 1
@@ -718,10 +737,12 @@ public actor Pilot {
         case blocked(String, missing: Bool)
     }
 
-    /// Runs one step, then tries what can unblock it without the Brain: a matching Brain-written contingency (then the
-    /// step once more), and for a missing target, scrolling down up to twice.
+    /// Runs one step, then tries what can unblock it: a matching Brain-written contingency (then the step once more), and
+    /// for a missing target, the Brain on a sharp look when it planned the step (once per target, `askedToLocate`), else
+    /// scrolling down up to twice.
     private func runStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         branchSaid = nil
+        locateAsk = false
         var result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         guard case .blocked = result else { return result }
 
@@ -756,6 +777,15 @@ public actor Pilot {
             // Retry the step once, within what the branch's steps left of the budget.
             try checkLimits()
             result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        }
+
+        // A target the Brain planned that Jev can't find: the Brain sees the screen and may point at it (`at`), describe
+        // it again, or plan a scroll, a menu or a shortcut. That beats scrolling blind, which a second miss on the same
+        // target still does, as does the user's own command, and a miss on the last Brain turn (none is left to ask).
+        if case .blocked(let reason, missing: true) = result, !userDirected, locateAsks < Self.maxLocateAsks,
+           turns < settings.maxTurns, askedToLocate.insert(Self.squash(step.target ?? "")).inserted {
+            locateAsk = true
+            return .replan(reason, look: true)
         }
 
         // A target below the fold: scroll down and look again, up to twice. Scrolling a window's content can't reveal
@@ -853,6 +883,15 @@ public actor Pilot {
 
     /// A contingency runs only when Jev is at least this sure its condition holds.
     static let contingencyThreshold = 0.8
+
+    /// Locate re-plans per task that don't use up `maxReplans` (`locateAsk`).
+    static let maxLocateAsks = 3
+
+    /// A re-plan for the Brain to locate the target on a sharp look: free while under `maxLocateAsks`.
+    private func locateReplan(_ reason: String) -> StepResult {
+        if locateAsks < Self.maxLocateAsks { locateAsk = true }
+        return .replan(reason, look: true)
+    }
 
     private func perform(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         switch step.kind {
@@ -1028,7 +1067,7 @@ public actor Pilot {
                 return try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4, failure: "Waited for you to \(step.summary)")
             }
 
-            let label = located.element?.label
+            let label = located.element?.label ?? located.pointLabel
             let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
             let app = located.observation.app
@@ -1333,6 +1372,9 @@ public actor Pilot {
         /// With no `element`, the owner of what a hit-test at the clicked point found but didn't accept (too large,
         /// say): the click lands there all the same.
         var pointOwner: String?
+        /// With no `element`, the label of what a click on a Brain spot lands on but wasn't snapped to (a bar too large
+        /// for the spot): read for risk and shown to the Guard, as an element's would be. Nil on Jev's path.
+        var pointLabel: String?
         var pauseMark: Int
         var observeTime: Duration
         var reflexTime: Duration
@@ -1397,6 +1439,9 @@ public actor Pilot {
     private func locate(_ step: Step, target: String, askDone: Bool, askRisk: Bool) async throws -> Locating {
         var misses = 0
         var loadingSince: ContinuousClock.Instant?
+        /// The frame Jev first called loading on (`stillLoadingGrace`), whether the step waits on loading, and whether a
+        /// still screen was taken as ready.
+        var loadingFrom: UInt64?, waiting = false, stillNoted = false
         let place = LabelMatch(target)
         let menuBar = place.mentionsMenuBar
         /// For a target not placed in the menu bar: whether the lookup by label made on a miss has run (once per
@@ -1440,15 +1485,17 @@ public actor Pilot {
                 guard let label = control?.label, place.contradicts(label), place.score(label: label) == 0 else { return nil }
                 return label
             }
-            func located(_ box: CGRect, point: CGPoint, element: UIElement?, pointHit: UIElement? = nil) -> Locating {
+            func located(_ box: CGRect, point: CGPoint, element: UIElement?, pointHit: UIElement? = nil,
+                         pointLabel: String? = nil) -> Locating {
                 // The opposite control never stands in, however it was found (under the box, by label, by a probe), nor
                 // where a click with nothing found lands all the same (`pointHit`: a bar too large for the box).
                 if let label = opposite(element ?? pointHit) {
-                    return .result(.replan("Found \(label), not \(target).", look: true))
+                    return .result(locateReplan("Found \(label), not \(target)."))
                 }
                 locateHandedOver = true
                 return .found(Located(observation: observation, verdict: verdict, box: box, point: point, element: element,
-                                      pointOwner: element == nil ? pointHit?.ownerBundleID : nil, pauseMark: mark,
+                                      pointOwner: element == nil ? pointHit?.ownerBundleID : nil,
+                                      pointLabel: element == nil ? pointLabel : nil, pauseMark: mark,
                                       observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered),
                                       groundTime: answered.duration(to: .now)))
             }
@@ -1464,7 +1511,7 @@ public actor Pilot {
                 let choice = Grounding.choose(byLabel: Grounding.actionable(candidates, display: display), target: target)
                 switch choice {
                 case .one(let item): return (choice, await foundByLabel(item))
-                case .several: return (choice, .result(.replan("Several things match \(target). Describe it more specifically.")))
+                case .several: return (choice, .result(locateReplan("Several things match \(target). Describe it more specifically.")))
                 case .none: return (choice, nil)
                 }
             }
@@ -1481,23 +1528,78 @@ public actor Pilot {
             case .loading:
                 let since = loadingSince ?? answered
                 loadingSince = since
-                if since.duration(to: answered) > settings.loadingCap {
-                    return .result(.replan("\(observation.app?.name ?? "The app") kept loading."))
+                let from = loadingFrom ?? observation.frame.sequence
+                loadingFrom = from
+                // Jev calls a blank or half-drawn page loading, and an empty canvas is one. Pixels that haven't moved
+                // since it first said so (a spinner or a page still drawing moves them) make a screen that is ready.
+                let isStill = since.duration(to: answered) >= settings.stillLoadingGrace
+                    ? !(await ports.eyes.changed(nil, since: from)) : false
+                guard isStill else {
+                    if since.duration(to: answered) > settings.loadingCap {
+                        return .result(.replan("\(observation.app?.name ?? "The app") kept loading."))
+                    }
+                    waiting = true
+                    emit(.state(.waiting))
+                    try await Task.sleep(for: .milliseconds(80))
+                    continue
                 }
-                emit(.state(.waiting))
-                try await Task.sleep(for: .milliseconds(80))
-                continue
+                if !stillNoted {
+                    stillNoted = true
+                    emit(.note(Self.stillScreenNote))
+                }
+                if waiting { emit(.state(.acting)) }
+                waiting = false
             case .dialog where visible < settings.visibleThreshold:
                 return .result(.blocked("An unexpected dialog appeared.", missing: false))
             case .error where visible < settings.visibleThreshold:
                 return .result(.blocked("The app is showing an error.", missing: false))
             default:
-                if loadingSince != nil { emit(.state(.acting)) }
+                if waiting { emit(.state(.acting)) }
+                waiting = false
                 loadingSince = nil
+                loadingFrom = nil
             }
 
-            guard visible >= settings.visibleThreshold, let box = verdict.target,
-                  (verdict.targetConfidence ?? 1) >= settings.boxConfidence else {
+            /// Jev's box on this look, when it is usable.
+            let usableBox = visible >= settings.visibleThreshold && (verdict.targetConfidence ?? 1) >= settings.boxConfidence
+                ? verdict.target : nil
+
+            // The Brain pointed at the target on its look (`at`): used while its pixels are unchanged, on the same
+            // display (`brainSpot`). A control there is snapped to; the opposite one re-plans (`located`). Jev's answer
+            // on this look still stands for the rest: a done condition, a blocker, the risk.
+            if let at = step.at, let spot = await brainSpot(at, on: observation) {
+                let hit = await accessibility.actionableElement(at: spot.center)
+                let control = hit.flatMap { Grounding.accepts($0, for: spot, display: display) ? $0 : nil }
+                /// The label of a control at the spot that doesn't name the target (`LabelMatch.score`): the spot comes
+                /// from a downscaled look, a control or so off ("Block Sender" beside "the Archive button"). Never
+                /// clicked on the spot's word alone. The opposite control re-plans as anywhere (`located`).
+                let misfit = control.flatMap { control in
+                    control.label.flatMap { label in
+                        !label.isEmpty && place.score(label: label) == 0 && opposite(control) == nil ? label : nil
+                    }
+                }
+                if let misfit, let control {
+                    // Jev's box on another control grounds the step as usual; otherwise the Brain hears what is there.
+                    guard let box = usableBox,
+                          !control.frame.contains(Grounding.rect(of: box, in: observation.frame).center) else {
+                        return .result(locateReplan("Found \(misfit), not \(target)."))
+                    }
+                } else {
+                    if opposite(hit) == nil {
+                        let name = control?.label.flatMap { $0.isEmpty ? nil : $0 } ?? target
+                        emit(.note(control != nil ? "Found \(name) where the Brain pointed"
+                                                  : "Using the spot the Brain pointed at for \(target)"))
+                    }
+                    if let control {
+                        return located(spot.union(control.frame), point: control.frame.center, element: control)
+                    }
+                    // Nothing to snap to (a point on a canvas): the spot itself, owned by what a click there lands on,
+                    // whose label is read for risk (`Located.pointLabel`).
+                    return located(spot, point: spot.center, element: nil, pointHit: hit, pointLabel: hit?.label)
+                }
+            }
+
+            guard let box = usableBox else {
                 // No usable box: a menu-bar item found by label is used when it alone names everything the
                 // description names and a click at its centre lands on it.
                 if menuBar, let pick = await chooseByLabel(await labelled).pick { return pick }
@@ -1641,13 +1743,13 @@ public actor Pilot {
                     let pick = try await ports.reflexes.pick(labels, for: target)
                     guard candidates.indices.contains(pick.index), pick.probability >= 0.6,
                           candidates[pick.index].frame.contains(boxRect.center) || candidates[pick.index] == chosen else {
-                        return .result(.replan("Several things match \(target). Describe it more specifically."))
+                        return .result(locateReplan("Several things match \(target). Describe it more specifically."))
                     }
                     element = candidates[pick.index]
                     point = candidates[pick.index].frame.center
                 }
             } else if element == nil, verdict.targetCount == .several, (verdict.targetConfidence ?? 0) < 0.8 {
-                return .result(.replan("Several things match \(target). Describe it more specifically."))
+                return .result(locateReplan("Several things match \(target). Describe it more specifically."))
             }
 
             // A control found by label may lie outside the box: the region checked for changes before firing and
@@ -1655,6 +1757,18 @@ public actor Pilot {
             let watched = byLabel ? element.map { boxRect.union($0.frame) } ?? boxRect : boxRect
             return located(watched, point: point, element: element, pointHit: pointHit)
         }
+    }
+
+    static let stillScreenNote = "The screen is still, so it isn't loading"
+
+    /// A step's `at` in global points, mapped through the look its turn was planned on, while it still stands for
+    /// `observation`: the same display, and nothing changed around it since that look (an earlier step of the turn may
+    /// have moved what the Brain pointed at). Nil otherwise: Jev grounds the step as usual.
+    private func brainSpot(_ at: [Double], on observation: Observation) async -> CGRect? {
+        guard let look = turnLook, look.frame.displayFrame == observation.frame.displayFrame,
+              let spot = Grounding.rect(fractions: at, in: look.frame),
+              !(await ports.eyes.changed(spot.insetBy(dx: -8, dy: -8), since: look.frame.sequence)) else { return nil }
+        return spot
     }
 
     /// Of `candidates` found by label (`Accessibility.labelled`, under 60 ms), the one nearest the box among the best
