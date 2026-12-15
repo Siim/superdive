@@ -1,0 +1,135 @@
+{
+ "ink": {
+  "glyph": 11.75,
+  "glyph_lum": 0.787,
+  "tile_lum": 0.021,
+  "edge": {
+   "black": 3.32,
+   "dark": 2.66,
+   "light": 5.55,
+   "white": 6.33
+  },
+  "tile": {
+   "Y": 0.0242,
+   "L": 16.1,
+   "L_top": 21.1,
+   "L_bottom": 10.7
+  }
+ },
+ "inkglass": {
+  "glyph": 8.21,
+  "glyph_lum": 0.795,
+  "tile_lum": 0.053,
+  "edge": {
+   "black": 4.34,
+   "dark": 3.48,
+   "light": 4.24,
+   "white": 4.84
+  },
+  "tile": {
+   "Y": 0.0594,
+   "L": 27.6,
+   "L_top": 34.0,
+   "L_bottom": 20.6
+  }
+ },
+ "clear": {
+  "glyph": 7.24,
+  "glyph_lum": 0.797,
+  "tile_lum": 0.067,
+  "edge": {
+   "black": 4.53,
+   "dark": 3.63,
+   "light": 4.06,
+   "white": 4.63
+  },
+  "tile": {
+   "Y": 0.0727,
+   "L": 31.3,
+   "L_top": 37.1,
+   "L_bottom": 24.9
+  }
+ },
+ "cream": {
+  "glyph": 10.4,
+  "glyph_lum": 0.035,
+  "tile_lum": 0.838,
+  "edge": {
+   "black": 11.0,
+   "dark": 8.81,
+   "light": 1.67,
+   "white": 1.91
+  },
+  "tile": {
+   "Y": 0.8558,
+   "L": 94.1,
+   "L_top": 96.5,
+   "L_bottom": 91.4
+  }
+ },
+ "harbor": {
+  "glyph": 8.24,
+  "glyph_lum": 0.031,
+  "tile_lum": 0.615,
+  "edge": {
+   "black": 8.89,
+   "dark": 7.13,
+   "light": 2.07,
+   "white": 2.36
+  },
+  "tile": {
+   "Y": 0.6348,
+   "L": 83.4,
+   "L_top": 88.0,
+   "L_bottom": 78.3
+  }
+ },
+ "grove": {
+  "glyph": 8.62,
+  "glyph_lum": 0.03,
+  "tile_lum": 0.64,
+  "edge": {
+   "black": 9.41,
+   "dark": 7.54,
+   "light": 1.96,
+   "white": 2.23
+  },
+  "tile": {
+   "Y": 0.6611,
+   "L": 84.8,
+   "L_top": 89.3,
+   "L_bottom": 79.9
+  }
+ },
+ "today": {
+  "glyph": 21.0,
+  "glyph_lum": 1.0,
+  "tile_lum": 0.0,
+  "edge": {
+   "black": 2.08,
+   "dark": 1.67,
+   "light": 8.84,
+   "white": 10.09
+  },
+  "tile": {
+   "Y": 0.0,
+   "L": 0.0,
+   "L_top": 0.0,
+   "L_bottom": 0.0
+  }
+ },
+ "reference": {
+  "superscribe-ink": {
+   "Y": 0.0371,
+   "L": 21.7,
+   "L_top": 27.0,
+   "L_bottom": 15.8
+  },
+  "superscribe-inkglass": {
+   "Y": 0.0594,
+   "L": 27.6,
+   "L_top": 34.0,
+   "L_bottom": 20.6
+  }
+ }
+}
