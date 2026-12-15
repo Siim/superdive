@@ -41,8 +41,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         switch action {
         case let .click(point, button, count):
             try await click(at: point, button: button, count: count)
-        case let .press(element):
-            try await press(element)
+        case let .press(element, clickIfFails):
+            try await press(element, clickIfFails: clickIfFails)
         case let .type(text, into):
             try await type(text, into: into)
         case let .keys(chord):
@@ -115,11 +115,13 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     // MARK: Press
 
-    public func press(_ element: UIElement) async throws {
+    public func press(_ element: UIElement, clickIfFails: Bool = true) async throws {
         switch await accessibility.press(element) {
         case .pressed, .timedOut:
             return
         case .unknownElement, .failed:
+            // AX only (a re-fire after a click): nothing more happens.
+            guard clickIfFails else { return }
             let frame = element.frame
             guard frame.width > 0, frame.height > 0 else {
                 throw SuperdiveError.refused("That control is gone from the screen.")

@@ -163,3 +163,19 @@ import Testing
         #expect(SuperdiveEventTag == 0x5C1D_C10E)
     }
 }
+
+@Suite struct PressTests {
+    private struct NoApps: AppCatalog { func appNames() async -> [String] { [] } }
+
+    @Test func aPressThatMayNotClickDoesNothingWhereAccessibilityCannotPress() async throws {
+        // An element Accessibility no longer knows (evicted from the registry). Its frame is empty, so the click an
+        // ordinary press falls back to refuses instead of posting anything: that shows the fallback is reached. A
+        // re-fire's press (`clickIfFails: false`) never gets there.
+        let gone = UIElement(id: 1, snapshot: .max, role: "AXButton", label: "Next", frame: .zero, actions: ["AXPress"])
+        let hands = CGEventHands(accessibility: AXAccessibility(), apps: NoApps())
+        await #expect(throws: SuperdiveError.refused("That control is gone from the screen.")) {
+            try await hands.perform(.press(gone))
+        }
+        try await hands.perform(.press(gone, clickIfFails: false))
+    }
+}

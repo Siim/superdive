@@ -250,8 +250,8 @@ public enum RiskWords {
 }
 
 /// Chat and mail apps, where Return (or a typed line break) sends. Matched within an app's name, or a window's title for
-/// one in a browser ("general - Acme - Slack", "Inbox - Gmail", "Messaging | LinkedIn"). "chat" covers WeChat, Google
-/// Chat and the like.
+/// one in a browser ("general - Acme - Slack", "Inbox - Gmail", "Messaging | LinkedIn"; by a whole word in an app not
+/// known as one, `names`). "chat" covers WeChat, Google Chat and the like.
 public enum SendApps {
     public static let messaging = ["messages", "messenger", "messaging", "chat", "slack", "whatsapp", "telegram", "discord",
                                    "signal", "teams"]
@@ -260,5 +260,22 @@ public enum SendApps {
     public static func matches(_ name: String?) -> Bool {
         guard let name = name?.lowercased(), !name.isEmpty else { return false }
         return (messaging + mail).contains(where: name.contains)
+    }
+
+    /// Web browsers, by a whole word of their name ("Google Chrome", "Brave Browser", "Safari Technology Preview"):
+    /// the apps whose window's title names the site in front.
+    static let browsers: Set<String> = ["safari", "chrome", "chromium", "firefox", "edge", "brave", "arc", "opera",
+                                        "vivaldi", "orion", "dia", "zen", "comet", "duckduckgo", "browser"]
+
+    static func isBrowser(_ name: String?) -> Bool {
+        guard let name = name?.lowercased() else { return false }
+        return name.split(whereSeparator: { !$0.isLetter }).contains { browsers.contains(String($0)) }
+    }
+
+    /// `matches` by a whole word only, for a title that may name a document instead of a site: "general - Acme - Slack"
+    /// in a browser not known by name, but not "email-parser.swift — Xcode".
+    static func names(_ title: String?) -> Bool {
+        guard let title = title?.lowercased() else { return false }
+        return title.split(whereSeparator: { !$0.isLetter }).contains { (messaging + mail).contains(String($0)) }
     }
 }

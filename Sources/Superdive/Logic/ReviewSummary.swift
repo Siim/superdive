@@ -64,7 +64,9 @@ struct ReviewSummary: Equatable, Sendable {
         if let total = price(in: [step.target, step.text, message].compactMap { $0 }) {
             rows.append(Row(label: "Total", value: total))
         }
-        if rows.isEmpty { rows.append(Row(label: "Action", value: step.summary)) }
+        // What the Guard is asked about: the control found and, when another app owns it, that app (`Pilot.asFound`).
+        // Typed content doesn't say it, so it is never left out.
+        rows.append(Row(label: "Action", value: step.summary))
         if let destination = place?.line(app: app) {
             rows.insert(Row(label: "In", value: destination), at: 0)
         }

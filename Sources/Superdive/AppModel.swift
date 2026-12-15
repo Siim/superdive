@@ -61,9 +61,10 @@ final class AppModel {
         let trace = options.trace
         if trace { startTrace() }
         eventsTask = Task { [weak self] in
+            var typed: Set<String> = []
             for await event in events {
                 guard let self else { return }
-                if trace { EventTrace.write(EventTrace.line(event)) }
+                if trace { EventTrace.write(EventTrace.line(event, typed: &typed)) }
                 self.hud.apply(event)
                 self.overlay.apply(event)
             }

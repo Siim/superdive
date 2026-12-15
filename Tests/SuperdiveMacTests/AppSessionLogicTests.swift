@@ -463,7 +463,7 @@ private func until(_ condition: () -> Bool) async {
         let to = Step(kind: .type, target: "the To field", text: "Anna Kask")
         let withRecipient = ReviewSummary.make(step: send, plan: Plan(steps: [to, body, send]), index: 2, app: nil,
                                                place: place)
-        #expect(withRecipient.rows.map(\.label) == ["In", "To (as typed)", "Message"])
+        #expect(withRecipient.rows.map(\.label) == ["In", "To (as typed)", "Message", "Action"])
         #expect(withRecipient.rows.contains(ReviewSummary.Row(label: "To (as typed)", value: "Anna Kask")))
         #expect(withRecipient.title == "Send email?")
     }
@@ -491,18 +491,19 @@ private func until(_ condition: () -> Bool) async {
             ReviewSummary.Row(label: "In", value: "New Message · Mail"),
             ReviewSummary.Row(label: "To", value: "Anna Tamm <anna.tamm@old.example>"),
             ReviewSummary.Row(label: "Message", value: "“Running late”"),
+            ReviewSummary.Row(label: "Action", value: "Click the Send button"),
         ])
         // Nothing read back (an empty field, or none found): the typed text is shown as typed, never as where it goes.
         let empty = ReviewSummary.make(step: send, plan: plan, index: 2, app: nil,
                                        place: ReviewPlace(app: "Mail", window: "New Message", recipient: " \n"))
         #expect(empty.title == "Send email?")
-        #expect(empty.rows.map(\.label) == ["In", "To (as typed)", "Message"])
+        #expect(empty.rows.map(\.label) == ["In", "To (as typed)", "Message", "Action"])
         #expect(empty.rows.contains(ReviewSummary.Row(label: "To (as typed)", value: "Anna")))
         // A recipient on screen counts even when the plan typed none (a reply goes to the sender).
         let reply = ReviewSummary.make(step: send, plan: Plan(steps: [body, send]), index: 1, app: nil,
                                        place: ReviewPlace(app: "Mail", window: "Re: Lunch", recipient: "Mart Kask"))
         #expect(reply.title == "Send email to Mart Kask?")
-        #expect(reply.rows.map(\.label) == ["In", "To", "Message"])
+        #expect(reply.rows.map(\.label) == ["In", "To", "Message", "Action"])
     }
 }
 
@@ -587,23 +588,25 @@ private func until(_ condition: () -> Bool) async {
 
 @Suite struct EventTraceTests {
     @Test func typedTextShowsAsItsLengthOnly() {
+        var typed: Set<String> = []
         let step = Step(kind: .type, target: "the search field", text: "my secret note")
-        let line = EventTrace.line(.step(index: 1, step))
+        let line = EventTrace.line(.step(index: 1, step), typed: &typed)
         #expect(line == "step 2: Type \"<14 characters>\" into the search field")
-        #expect(!EventTrace.line(.plan(Plan(steps: [step]))).contains("secret"))
-        #expect(!EventTrace.line(.confirm(step)).contains("secret"))
+        #expect(!EventTrace.line(.plan(Plan(steps: [step])), typed: &typed).contains("secret"))
+        #expect(!EventTrace.line(.confirm(step), typed: &typed).contains("secret"))
     }
 
     @Test func otherEventsReadAsTheCLIShowsThem() {
-        #expect(EventTrace.line(.state(.paused)) == "state paused")
-        #expect(EventTrace.line(.step(index: 0, Step(kind: .openApp, app: "Calculator"))) == "step 1: Open Calculator")
-        #expect(EventTrace.line(.outcome(.failed("Couldn't find Export."))) == "outcome FAILED: Couldn't find Export.")
+        var typed: Set<String> = []
+        #expect(EventTrace.line(.state(.paused), typed: &typed) == "state paused")
+        #expect(EventTrace.line(.step(index: 0, Step(kind: .openApp, app: "Calculator")), typed: &typed) == "step 1: Open Calculator")
+        #expect(EventTrace.line(.outcome(.failed("Couldn't find Export.")), typed: &typed) == "outcome FAILED: Couldn't find Export.")
         let timing = Timing(observe: .milliseconds(12), reflex: .milliseconds(340), act: .milliseconds(5))
-        #expect(EventTrace.line(.timing(timing)) == "timing click observe 12 ms, decide 340 ms, ground 0 ms, act 5 ms")
+        #expect(EventTrace.line(.timing(timing), typed: &typed) == "timing click observe 12 ms, decide 340 ms, ground 0 ms, act 5 ms")
         let verify = Timing(.verify, observe: .milliseconds(9), reflex: .milliseconds(210), usage: Usage(input: 900, output: 4))
-        #expect(EventTrace.line(.timing(verify))
+        #expect(EventTrace.line(.timing(verify), typed: &typed)
                 == "timing verify observe 9 ms, decide 210 ms, ground 0 ms, act 0 ms, jev 900 in / 4 out")
-        #expect(EventTrace.line(.timing(Timing(.brain, firstStep: .milliseconds(2_900))))
+        #expect(EventTrace.line(.timing(Timing(.brain, firstStep: .milliseconds(2_900))), typed: &typed)
                 == "timing brain first step 2900 ms, end -")
     }
 }

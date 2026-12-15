@@ -140,6 +140,20 @@ import Testing
         #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
     }
 
+    @Test func aScrollForAMissingTargetCountsAgainstTheBudget() async {
+        // The link shows after two scrolls. With one step allowed, the first scroll uses it: no second scroll, no click.
+        let scrolled = Locked(0)
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            guard ask.target != nil else { return .done(obs) }
+            return scrolled.get() >= 2 ? .found(obs, x: 0.5, y: 0.9) : .found(obs, x: 0.5, y: 0.5, visible: 0.1)
+        }, plans: [Plan(steps: [Step(kind: .click, target: "the Privacy link")])]) { $0.maxSteps = 1 }
+        rig.hands.onPerform.set { action in
+            if case .scroll = action { scrolled.mutate { $0 += 1 } }
+        }
+        #expect(await rig.run("read their privacy policy") == .failed("Stopped after 1 steps."))
+        #expect(rig.hands.actions.get() == [.scroll(.down, at: nil)])
+    }
+
     // MARK: Fire once
 
     @Test func clickRefiresOnceWithTheOtherMethodThenReplans() async {
@@ -149,7 +163,9 @@ import Testing
         }, plans: [Plan(steps: [Step(kind: .click, target: "the Next button", doneWhen: "page 2 is shown")])])
         rig.ax.elements.set([element])
         _ = await rig.run("go to the next page of results, then stop")
-        #expect(rig.hands.actions.get() == [.click(at: CGPoint(x: 510, y: 500), button: .left, count: 1), .press(element)])
+        // The re-fire is an AXPress only: where AX can't press, it never becomes a second click.
+        #expect(rig.hands.actions.get() == [.click(at: CGPoint(x: 510, y: 500), button: .left, count: 1),
+                                            .press(element, clickIfFails: false)])
         #expect(rig.brain.requests.get().last?.replanReason?.contains("outcome unknown") == true)
     }
 
@@ -220,6 +236,109 @@ import Testing
         _ = await targeted.run("tell them I'm on my way")
         #expect(targeted.guardian.steps.get().count == 2)
         #expect(targeted.hands.actions.get() == [.type("on my way", into: CGPoint(x: 500, y: 500))])
+    }
+
+    @Test func typingGoesOnlyIntoTheConversationTheStepWasDecidedIn() async {
+        // A chat app: switching conversations keeps the message field where it was; the window's title changes.
+        let message = UIElement(id: 1, role: "AXTextArea", label: "Message", frame: CGRect(x: 400, y: 480, width: 200, height: 40))
+
+        // The Brain looked at Anna's conversation. While it wrote the step, the window moved to Bob's (no takeover: a
+        // notification, the app's own doing). The note for Anna is never typed, nor pasted, there: the step re-plans.
+        for step in [Step(kind: .type, text: "running late, sorry"), Step(kind: .key, keys: "cmd+v")] {
+            let planned = Gate(), written = Gate()
+            let brain = StreamingBrain([[.mark(planned), .hold(written), .step(step), .end()]])
+            let atTheFocus = PilotRig(brain: brain)
+            atTheFocus.ax.focused.set(message)
+            atTheFocus.ax.windowTitle.set("Anna Kask")
+            let run = Task { await atTheFocus.run("tell Anna I'm running late") }
+            await planned.wait()
+            atTheFocus.ax.windowTitle.set("Bob Tamm")
+            written.open()
+            _ = await run.value
+            #expect(atTheFocus.hands.actions.get().isEmpty, "\(step.kind)")
+            #expect(brain.requests.get().last?.replanReason == Pilot.driftedReason, "\(step.kind)")
+        }
+
+        // Typing into the field found in Anna's conversation, OK'd there: while the Guard asked, the window moved to
+        // Bob's. The field is found again, in a conversation the step wasn't decided in: nothing is typed, and the step
+        // re-plans without asking again.
+        let targeted = PilotRig(reflexes: readyReflexes(), plans: [
+            Plan(steps: [Step(kind: .type, target: "the message field", text: "running late, sorry", risky: true)]),
+        ])
+        targeted.ax.elements.set([message])
+        targeted.ax.windowTitle.set("Anna Kask")
+        let asked = Locked(0)
+        targeted.guardian.onConfirm.set { [title = targeted.ax.windowTitle, guardian = targeted.guardian] _ in
+            if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                title.set("Bob Tamm")
+            } else {
+                guardian.answer.set(false)
+            }
+        }
+        _ = await targeted.run("tell Anna I'm running late")
+        #expect(targeted.guardian.steps.get().count == 1)
+        #expect(targeted.hands.actions.get().isEmpty)
+        #expect(targeted.brain.requests.get().last?.replanReason == Pilot.driftedReason)
+    }
+
+    @Test func aStepPlannedForOneConversationNeverActsInAnother() async {
+        let message = UIElement(id: 1, role: "AXTextArea", label: "Message", frame: CGRect(x: 400, y: 480, width: 200, height: 40))
+        let request = "tell Anna I'm running late"
+
+        // Typing into the field the step names: the Brain looked at Anna's conversation, and while it wrote the step the
+        // window moved to Bob's, where the field keeps its pixels. Nothing is typed there: the step re-plans.
+        let planned = Gate(), written = Gate()
+        let brain = StreamingBrain([[.mark(planned), .hold(written),
+                                     .step(Step(kind: .type, target: "the message field", text: "running late, sorry")), .end()]])
+        let targeted = PilotRig(reflexes: readyReflexes(), brain: brain)
+        targeted.ax.elements.set([message])
+        targeted.ax.windowTitle.set("Anna Kask")
+        let run = Task { await targeted.run(request) }
+        await planned.wait()
+        targeted.ax.windowTitle.set("Bob Tamm")
+        written.open()
+        _ = await run.value
+        #expect(targeted.hands.actions.get().isEmpty)
+        #expect(brain.requests.get().last?.replanReason == Pilot.driftedReason)
+
+        // Planned while the user spoke, on Anna's conversation; Bob's is in front once they finish. That plan isn't
+        // used: the task plans afresh on the conversation in front.
+        let ahead = StreamingBrain([[.step(Step(kind: .type, text: "running late, sorry")), .end()], [.end()]])
+        let spoken = PilotRig(brain: ahead)
+        spoken.ax.focused.set(message)
+        spoken.ax.windowTitle.set("Anna Kask")
+        await spoken.pilot.prepare(request)
+        await ahead.sessions.get().last?.turnFinished.wait()
+        spoken.ax.windowTitle.set("Bob Tamm")
+        _ = await spoken.run(request)
+        #expect(spoken.hands.actions.get().isEmpty)
+        #expect(ahead.requests.get().count == 2)
+
+        // Not another conversation: Notes, once open, puts the keyboard focus in its note body on its own, after that step
+        // settled. The key, or the typing at the focus, the Brain wrote for Notes still goes.
+        let notesApp = AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 7)
+        for (step, action) in [(keyStep("cmd+n"), pressed("cmd+n")),
+                               (Step(kind: .type, text: "Groceries"), Action.type("Groceries", into: nil))] {
+            let opened = Gate()
+            let notesBrain = StreamingBrain([[.step(Step(kind: .openApp, app: "Notes")), .hold(opened), .step(step), .end()]])
+            let notes = PilotRig(brain: notesBrain)
+            notes.hands.onPerform.set { [front = notes.ax.front, seen = notes.eyes.app] action in
+                if case .openApp = action {
+                    front.set(notesApp)
+                    seen.set(notesApp)
+                }
+            }
+            let opening = Task { await notes.run("open Notes and then start a new note") }
+            for _ in 0..<400 where !notes.events.get().contains(.stepFinished(index: 0)) {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            notes.ax.focused.set(UIElement(id: 2, role: "AXTextArea", label: "Note body",
+                                           frame: CGRect(x: 300, y: 100, width: 600, height: 700)))
+            opened.open()
+            _ = await opening.value
+            #expect(notes.hands.actions.get() == [.openApp("Notes"), action], "\(step.kind)")
+            #expect(notesBrain.requests.get().count == 1, "\(step.kind)")
+        }
     }
 
     @Test func looksAfterAnActionAreCutOffAtItsLastInputNotItsStart() async {
@@ -395,6 +514,48 @@ import Testing
             rig.guardian.answer.set(false)
             #expect(await rig.run(request) == .stopped("Stopped. Nothing sent."), "\(app)")
             #expect(rig.hands.actions.get().isEmpty, "\(app)")
+        }
+    }
+
+    @Test func aReturnTheUserNamedNeedsAnOKWhereAChatAppHasTheKeyboardFocus() async {
+        // TestApp is in front, but Slack's panel on top has the keyboard focus: "press return" would send there.
+        let rig = PilotRig()
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Message",
+                                     frame: CGRect(x: 100, y: 800, width: 600, height: 40),
+                                     ownerBundleID: "com.tinyspeck.slackmacgap"))
+        rig.guardian.answer.set(false)
+        #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aWindowTitleNamesAChatOrMailSiteOnlyInABrowser() async {
+        // Xcode with email-parser.swift open: a file's name says nothing of where Return goes.
+        let rig = PilotRig()
+        let xcode = AppInfo(name: "Xcode", bundleID: "com.apple.dt.Xcode", pid: 9)
+        rig.eyes.app.set(xcode)
+        rig.ax.front.set(xcode)
+        rig.ax.windowTitle.set("email-parser.swift — Xcode")
+        #expect(await rig.run("press return") == .done(nil))
+        #expect(rig.guardian.modes.get().isEmpty)
+        #expect(rig.hands.actions.get() == [pressed("return")])
+    }
+
+    @Test func aReturnTheUserNamedNeedsAnOKWhereAnyAppsWindowNamesAChatOrMailSite() async {
+        // Browsers Superdive doesn't know by name, and a wrapper app for chat sites: the window's title still names the
+        // site Return would send in.
+        for (name, title) in [("LibreWolf", "Inbox (3) - anna@gmail.com - Gmail — LibreWolf"),
+                              ("Waterfox", "general - Acme - Slack — Waterfox"), ("Floorp", "Inbox - anna@gmail.com - Gmail"),
+                              ("SigmaOS", "Messaging | LinkedIn"), ("Rambox", "WhatsApp")] {
+            let rig = PilotRig()
+            let app = AppInfo(name: name, bundleID: "org.example.\(name.lowercased())", pid: 9)
+            rig.eyes.app.set(app)
+            rig.ax.front.set(app)
+            rig.ax.windowTitle.set(title)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."), "\(name)")
+            #expect(rig.guardian.modes.get() == [.explicit], "\(name)")
+            #expect(rig.hands.actions.get().isEmpty, "\(name)")
         }
     }
 

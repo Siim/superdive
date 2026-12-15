@@ -106,6 +106,24 @@ public struct Step: Codable, Sendable, Equatable {
 
     /// Text to type (or a request or correction, which may hold some) as traces and logs show it: its length only.
     public static func redacted(_ text: String) -> String { "<\(text.count) characters>" }
+
+    /// `message` (a failure reason, a note) as traces and logs show it: each of `typed`, texts the task types, that it
+    /// holds as a whole word or phrase in any case (a done condition may quote one), as its length only (`redacted`).
+    /// So is each line and clause of one, without the punctuation that ends it: "Meet me at Kalamaja 12" of "Meet me at
+    /// Kalamaja 12.", "my PIN is 4921" of "Hi Anna, my PIN is 4921".
+    public static func redacting(_ typed: some Sequence<String>, in message: String) -> String {
+        let phrases = typed.flatMap { text in
+            ([Substring(text)] + text.split(separator: /\R|[,;:.!?]+(?=\s|$)/)).map { (words: String($0), text: text) }
+        }
+        return phrases.sorted { $0.words.count > $1.words.count }.reduce(message) { message, phrase in
+            let words = phrase.words.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !words.isEmpty else { return message }
+            let pattern = #"(?<![\p{L}\p{N}])"# + NSRegularExpression.escapedPattern(for: words) + #"(?![\p{L}\p{N}])"#
+            return message.replacingOccurrences(of: pattern,
+                                                with: NSRegularExpression.escapedTemplate(for: redacted(phrase.text)),
+                                                options: [.regularExpression, .caseInsensitive])
+        }
+    }
 }
 
 public struct Plan: Codable, Sendable, Equatable {
@@ -138,6 +156,11 @@ public enum PlanError: Error, Equatable, Sendable {
 }
 
 extension Plan {
+    /// The texts the plan types, its contingencies' included: what traces and logs show as their length only.
+    public var typedTexts: [String] {
+        (steps + steps.flatMap { $0.unless.flatMap(\.steps) }).compactMap { $0.kind == .type ? $0.text : nil }
+    }
+
     /// Trims fields and checks every step carries what its kind needs.
     public func validated(maxSteps: Int) throws -> Plan {
         guard steps.count <= maxSteps else { throw PlanError.tooManySteps(steps.count) }

@@ -138,29 +138,42 @@ public actor CodexAppServer {
     /// Codex loaded for it (`instructionSources`: the user's global `AGENTS.md`, which no override keeps out). The
     /// user's MCP servers are read right before (`config/read`, a few ms): Codex loads `config.toml` again for every
     /// thread, so a server removed since an earlier read would fail the thread, and one added since would start with it.
-    func startThread(model: String) async throws
-        -> (id: String, events: AsyncStream<CodexEvent>, instructionSources: [String]) {
+    /// A caller that is cancelled (Stop) stops waiting at once with `CancellationError`; Codex's answers can't be
+    /// cancelled, so the start goes on by itself and lets its thread go when Codex answers.
+    func startThread(model: String) async throws -> StartedThread {
         try await ready()
-        guard let cwd = workspace?.cwd.path else { throw CodexRPCError.unavailable }
-        let generation = generation
-        let mcpServers = try await mcpServerNames(cwd: cwd)
-        guard generation == self.generation else { throw CodexRPCError.unavailable }
-        let params = CodexProtocol.threadStart(model: model, cwd: cwd, mcpServers: mcpServers)
-        let result = try await call("thread/start", params: params, timeout: handshakeTimeout)
-        // The answer came, but its process went before this resumed: the thread went with it.
-        guard generation == self.generation else { throw CodexRPCError.unavailable }
-        guard let id = CodexProtocol.threadID(inThreadStart: result) else {
-            throw CodexRPCError.response(code: 0, message: "Codex started a thread without an id.")
+        let (answer, waiter) = AsyncThrowingStream.makeStream(of: StartedThread.self)
+        Task { await self.startThread(model: model, answering: waiter) }
+        for try await started in answer { return started }
+        throw CancellationError()
+    }
+
+    typealias StartedThread = (id: String, events: AsyncStream<CodexEvent>, instructionSources: [String])
+
+    private func startThread(model: String, answering waiter: AsyncThrowingStream<StartedThread, any Error>.Continuation) async {
+        do {
+            guard let cwd = workspace?.cwd.path else { throw CodexRPCError.unavailable }
+            let generation = generation
+            let mcpServers = try await mcpServerNames(cwd: cwd)
+            guard generation == self.generation else { throw CodexRPCError.unavailable }
+            let params = CodexProtocol.threadStart(model: model, cwd: cwd, mcpServers: mcpServers)
+            let result = try await call("thread/start", params: params, timeout: handshakeTimeout)
+            // The answer came, but its process went before this resumed: the thread went with it.
+            guard generation == self.generation else { throw CodexRPCError.unavailable }
+            guard let id = CodexProtocol.threadID(inThreadStart: result) else {
+                throw CodexRPCError.response(code: 0, message: "Codex started a thread without an id.")
+            }
+            let (events, sink) = AsyncStream.makeStream(of: CodexEvent.self)
+            threads[id] = sink
+            // Its caller was cancelled and stopped waiting: only this thread goes. The process stays for the other
+            // sessions on it.
+            if case .terminated = waiter.yield((id, events, CodexProtocol.instructionSources(inThreadStart: result))) {
+                release(thread: id, interrupting: nil)
+            }
+            waiter.finish()
+        } catch {
+            waiter.finish(throwing: error)
         }
-        // Cancelled while Codex started it: only this thread goes, as `release` lets one go. The process stays for
-        // the other sessions on it.
-        if Task.isCancelled {
-            send("thread/unsubscribe", params: CodexProtocol.thread(id))
-            throw CancellationError()
-        }
-        let (events, sink) = AsyncStream.makeStream(of: CodexEvent.self)
-        threads[id] = sink
-        return (id, events, CodexProtocol.instructionSources(inThreadStart: result))
     }
 
     /// The names of the user's MCP servers, from `config/read`. A CLI that can't answer it gets none: the user's

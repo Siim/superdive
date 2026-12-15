@@ -190,14 +190,14 @@ import Testing
         #expect(summary.title == "Send email?")
         #expect(summary.approve == "Send email")
         #expect(summary.countdownVerb == "Sending")
-        #expect(summary.rows.map(\.label) == ["To (as typed)", "Subject", "Message"])
+        #expect(summary.rows.map(\.label) == ["To (as typed)", "Subject", "Message", "Action"])
         #expect(summary.rows[0].value == "Anna Kask")
         #expect(summary.rows[2].value == "“Hi Anna, I'm running late.”")
         // Read off the screen, it names the recipient.
         let read = ReviewSummary.make(step: plan.steps[4], plan: plan, index: 4, app: nil,
                                       place: ReviewPlace(app: "Mail", window: "Running late", recipient: "Anna Kask"))
         #expect(read.title == "Send email to Anna Kask?")
-        #expect(read.rows.map(\.label) == ["In", "To", "Subject", "Message"])
+        #expect(read.rows.map(\.label) == ["In", "To", "Subject", "Message", "Action"])
     }
 
     @Test func neverSaysOK() {
@@ -243,6 +243,19 @@ import Testing
         let summary = ReviewSummary.make(step: step, plan: nil, index: nil, app: nil)
         #expect(summary.title == "Click the Continue button?")
         #expect(summary.rows == [.init(label: "Action", value: "Click the Continue button")])
+    }
+
+    /// The Guard is asked about the control found, by its real label and the app owning it when that isn't the one in
+    /// front (`Pilot.asFound`): text typed earlier in the task fills the card's rows but never hides them.
+    @Test func theCardAlwaysNamesTheControlFoundAndItsApp() {
+        let plan = Plan(steps: [
+            Step(kind: .openApp, app: "Safari"),
+            Step(kind: .type, target: "the search field", text: "superdive release notes"),
+            Step(kind: .click, target: "the Archive button", risky: true),
+        ])
+        let found = Step(kind: .click, target: "Delete All in com.example.other", risky: true)
+        let card = ReviewSummary.make(step: found, plan: plan, index: 2, app: nil, place: ReviewPlace(app: "Safari"))
+        #expect(card.rows.contains(.init(label: "Action", value: "Click Delete All in com.example.other")), "\(card)")
     }
 
     @Test func longMessagesArePreviewed() {

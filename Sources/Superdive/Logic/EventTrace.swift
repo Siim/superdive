@@ -12,18 +12,22 @@ enum EventTrace {
         FileHandle.standardError.write(Data((String(format: "[trace %7.0f ms] ", ms) + line + "\n").utf8))
     }
 
-    static func line(_ event: PilotEvent) -> String {
+    /// `typed` keeps the texts the plans so far type (`Plan.typedTexts`), which free text (a failure reason, a note, the
+    /// reply, a target's label) shows as their length only: a done condition may quote one.
+    static func line(_ event: PilotEvent, typed: inout Set<String>) -> String {
         switch event {
         case .state(let state): return "state \(state.rawValue)"
         case .route(let route): return "route \(route.intent.rawValue)\(route.app.map { " app=\($0)" } ?? "")"
         case .plan(let plan):
+            typed.formUnion(plan.typedTexts)
             return "plan: " + plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary)" }
                 .joined(separator: "  ") + (plan.more ? " (more)" : "")
         case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary)"
         case .stepFinished(let index): return "step \(index + 1) finished"
-        case .target(let rect, let label): return "target \(label ?? "-") \(describe(rect))"
+        case .target(let rect, let label):
+            return "target \(label.map { Step.redacting(typed, in: $0) } ?? "-") \(describe(rect))"
         case .annotation(let rect, let label): return "annotation \"\(label)\" \(describe(rect))"
-        case .reply(let text): return "reply: \(text)"
+        case .reply(let text): return "reply: \(Step.redacting(typed, in: text))"
         case .confirm(let step): return "confirm: \(step.redactedSummary)"
         case .timing(let timing):
             if timing.kind == .brain {
@@ -34,11 +38,11 @@ enum EventTrace {
                 + "ground \(ms(timing.ground)) ms, act \(ms(timing.act)) ms"
                 + (timing.usage.map { ", jev \($0.input) in / \($0.output) out" } ?? "")
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
-        case .note(let note): return "note: \(note)"
+        case .note(let note): return "note: \(Step.redacting(typed, in: note))"
         case .outcome(let outcome):
             switch outcome {
-            case .done(let reply): return "outcome DONE" + (reply.map { ": \($0)" } ?? "")
-            case .failed(let message): return "outcome FAILED: \(message)"
+            case .done(let reply): return "outcome DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")
+            case .failed(let message): return "outcome FAILED: \(Step.redacting(typed, in: message))"
             case .stopped(let message): return "outcome STOPPED: \(message)"
             }
         }

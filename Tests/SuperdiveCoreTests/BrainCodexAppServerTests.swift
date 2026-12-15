@@ -1405,7 +1405,13 @@ import Testing
         #expect(await brainEventually { process.isGated }) // its thread/start is on its way
         let kept = Task { try await Self.session(on: server) }
         late.cancel()
+        // Codex hasn't answered: the cancelled open ends anyway, without waiting for the answer or its deadline.
+        let lateEnded = Mutex(false)
+        Task { _ = await late.result; lateEnded.withLock { $0 = true } }
+        let endedUnanswered = await brainEventually { lateEnded.withLock { $0 } }
+        #expect(process.isGated)
         process.openGate()
+        try #require(endedUnanswered, "the open waited for thread/start's answer")
         await #expect(throws: CancellationError.self) { try await late.value }
         let session = try await kept.value
         #expect(await brainEventually { process.params("thread/unsubscribe").map { $0["threadId"] as? String } == ["thread-1"] })

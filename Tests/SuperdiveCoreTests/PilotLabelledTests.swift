@@ -261,7 +261,8 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(await blank.run("click the Copy Password button") == .done(nil))
         #expect(blank.guardian.modes.get() == [.explicit])
         #expect(blank.hands.actions.get() == [clicked(500, 500)])
-        #expect(blank.ax.windowOwnerCalls.get() == [CGPoint(x: 500, y: 500)])
+        // Asked at the point clicked: for the OK, and again right before the click.
+        #expect(blank.ax.windowOwnerCalls.get() == [CGPoint(x: 500, y: 500), CGPoint(x: 500, y: 500)])
 
         // Accessibility found Safari's button, under 1Password's panel: the click lands on the panel. The owner asked
         // is the one at the point clicked, the button's centre.
@@ -410,6 +411,48 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(otherConversation.hands.actions.get().isEmpty)
     }
 
+    @Test func anOKIsCheckedAgainstTheConversationAndAppsRightBeforeTheClick() async {
+        // The user OK'd Send in Anna's conversation. While the Guard asked, the window moved to Bob's conversation, or
+        // another app's window came on top at the button, with the button's pixels the same. The OK was for neither, so
+        // the Guard is asked again, and its No clicks nothing.
+        func changedDuringTheAsk(_ change: @escaping @Sendable (FakeAccessibility) -> Void) async -> PilotRig {
+            let rig = PilotRig(reflexes: centredReflexes())
+            rig.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40))])
+            rig.ax.windowTitle.set("Anna Kask")
+            let ax = rig.ax, guardian = rig.guardian, asked = Locked(0)
+            rig.guardian.onConfirm.set { _ in
+                if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                    change(ax)
+                } else {
+                    guardian.answer.set(false)
+                }
+            }
+            #expect(await rig.run("click the Send button") == .stopped("Stopped. Nothing sent."))
+            return rig
+        }
+
+        let otherConversation = await changedDuringTheAsk { $0.windowTitle.set("Bob Tamm") }
+        #expect(otherConversation.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherConversation.hands.actions.get().isEmpty)
+
+        let otherApp = await changedDuringTheAsk { $0.windowOwnerAnswer.set { _ in "com.tinyspeck.slackmacgap" } }
+        #expect(otherApp.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherApp.hands.actions.get().isEmpty)
+    }
+
+    @Test func anOKStillCoversItsConversationWhenOnlyAnUnreadCountChanged() async {
+        // The user OK'd Send in Gmail. While the Guard asked, a mail came in ("(4)" became "(5)") and the region changed:
+        // the re-locate finds the same Send in the same conversation, which the OK covers.
+        let rig = PilotRig(reflexes: centredReflexes())
+        rig.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40))])
+        rig.ax.windowTitle.set("(4) Inbox - anna@example.com - Gmail")
+        rig.eyes.changedAnswers.set([true])
+        rig.guardian.onConfirm.set { [title = rig.ax.windowTitle] _ in title.set("(5) Inbox - anna@example.com - Gmail") }
+        #expect(await rig.run("click the Send button") == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get() == [clicked(510, 500)])
+    }
+
     @Test func theGuardIsAskedAboutTheControlFoundNotThePlansWords() async {
         // The plan says Archive; the control under the box is Delete Forever. The card names that control.
         let misgrounded = PilotRig(reflexes: centredReflexes())
@@ -438,6 +481,18 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         _ = await rig.run("tell Anna I'm on my way")
         #expect(rig.hands.actions.get().isEmpty)
         #expect(rig.brain.requests.get().count == 2)
+        #expect(rig.brain.requests.get().last?.replanReason == "Send isn't a text field, so nothing was typed.")
+    }
+
+    @Test func typingNeverClicksAControlTooLargeForTheBoxThatIsNotAField() async {
+        // A Send bar 400 pt wide under the 50 pt box for "the message field" is too large to be taken as the target, so
+        // grounding hands over no control. A click at the point still lands on it: it isn't clicked, and no OK is asked.
+        let rig = PilotRig(reflexes: centredReflexes(),
+                           plans: [Plan(steps: [Step(kind: .type, target: "the message field", text: "on my way")])])
+        rig.ax.elements.set([button(1, "Send", CGRect(x: 300, y: 475, width: 400, height: 50))])
+        _ = await rig.run("tell Anna I'm on my way")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.guardian.steps.get().isEmpty)
         #expect(rig.brain.requests.get().last?.replanReason == "Send isn't a text field, so nothing was typed.")
     }
 
@@ -775,7 +830,8 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         let item = menuItem(3, "Dropbox", x: 80)
         rig.ax.find([item])
         _ = await rig.run("open my Dropbox menu, then stop")
-        #expect(rig.hands.actions.get() == [clicked(92, 12), .press(item)])
+        // The re-fire is an AXPress only, never a second click.
+        #expect(rig.hands.actions.get() == [clicked(92, 12), .press(item, clickIfFails: false)])
         let regions = rig.eyes.changedRegions.get()
         #expect(regions.count == 2)
         #expect(regions.allSatisfy { $0?.contains(item.frame) == true })
@@ -1202,6 +1258,48 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         _ = await alone.run("close it without saving")
         #expect(alone.hands.actions.get().isEmpty)
         #expect(alone.brain.requests.get().last?.replanReason == "Found Save, not the Don't Save button.")
+    }
+
+    @Test func theOppositeControlNeverStandsInHoweverItWasFound() async {
+        let save = [Plan(steps: [Step(kind: .click, target: "the Save button")])]
+        // Under the box: "No, don't save". The name before its comma ("No") doesn't name the Save button, so what
+        // follows it isn't a state the control is in: it is the other answer.
+        let boxed = PilotRig(reflexes: centredReflexes(), plans: save)
+        boxed.ax.elements.set([button(1, "No, don't save", CGRect(x: 470, y: 480, width: 80, height: 40))])
+        _ = await boxed.run("keep my changes and close it")
+        #expect(boxed.hands.actions.get().isEmpty)
+        #expect(boxed.brain.requests.get().last?.replanReason == "Found No, don't save, not the Save button.")
+
+        // Nothing under the box; the lookup by label finds Save, but a click at its centre lands on Don't Save, which
+        // shares its frame.
+        let frame = CGRect(x: 540, y: 480, width: 60, height: 40)
+        let lookup = PilotRig(reflexes: centredReflexes(), plans: save)
+        lookup.ax.elements.set([button(2, "Don't Save", frame)])
+        lookup.ax.find([button(3, "Save", frame)])
+        _ = await lookup.run("keep my changes and close it")
+        #expect(lookup.hands.actions.get().isEmpty)
+        #expect(lookup.brain.requests.get().last?.replanReason == "Found Don't Save, not the Save button.")
+    }
+
+    @Test func theOppositeControlNeverStandsInWhereTheClickWouldLand() async {
+        let save = [Plan(steps: [Step(kind: .click, target: "the Save button")])]
+        // Under the 50 pt box, a full-width Don't Save bar too large to be taken for it: nothing is taken, yet a click at
+        // the box's centre lands on that bar all the same. It isn't clicked.
+        let tooLarge = PilotRig(reflexes: centredReflexes(), plans: save)
+        tooLarge.ax.elements.set([button(1, "Don't Save", CGRect(x: 300, y: 475, width: 400, height: 50))])
+        _ = await tooLarge.run("keep my changes and close it")
+        #expect(tooLarge.hands.actions.get().isEmpty)
+        #expect(tooLarge.brain.requests.get().last?.replanReason == "Found Don't Save, not the Save button.")
+
+        // Don't Save under the box, with a lookalike: Jev isn't asked to pick among controls that aren't the target, and
+        // the re-plan says what was found.
+        let twins = PilotRig(reflexes: centredReflexes(), plans: save)
+        twins.ax.elements.set([button(1, "Don't Save", CGRect(x: 470, y: 480, width: 80, height: 40))])
+        twins.ax.twins.set([button(2, "Don't Save", CGRect(x: 570, y: 480, width: 80, height: 40))])
+        twins.reflexes.pickResult.set((0, 0.3))
+        _ = await twins.run("keep my changes and close it")
+        #expect(twins.hands.actions.get().isEmpty)
+        #expect(twins.brain.requests.get().last?.replanReason == "Found Don't Save, not the Save button.")
     }
 
     @Test func aControlWhoseStateSaysNotIsStillTheOneMeant() async {

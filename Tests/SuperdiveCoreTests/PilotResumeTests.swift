@@ -625,6 +625,24 @@ import Testing
         #expect(replanReasons(rig) == [Pilot.focusMovedReason])
     }
 
+    @Test func aHeldScrollIsGuardedWhereItLandsWhenItGoesAgain() async {
+        // The scroll was held over TestApp's window, which needs no OK. Meanwhile a Terminal window came on top there:
+        // the scroll that goes again lands on Terminal, which needs an explicit OK, and its No scrolls nothing.
+        let rig = PilotRig(reflexes: readyReflexes())
+        rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 600, height: 400))
+        rig.ax.windowOwnerAnswer.set { _ in testApp.bundleID }
+        rig.hands.holds.set(1)
+        rig.guardian.answer.set(false)
+        rig.reflexes.verdictHandler.set { [owner = rig.ax.windowOwnerAnswer] ask, obs, _ in
+            if Self.isLook(ask) { owner.set { _ in "com.apple.Terminal" } }
+            return .done(obs)
+        }
+        #expect(await rig.run("scroll down") == .stopped("Stopped. Nothing sent."))
+        #expect(rig.hands.held.get() == [.scroll(.down, at: CGPoint(x: 400, y: 300))])
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
     @Test func aHeldClickFindsItsTargetAgain() async {
         let rig = PilotRig(reflexes: readyReflexes())
         rig.hands.holds.set(1)

@@ -68,7 +68,7 @@ public final class TaskHands: Hands, Sendable {
         case .click(let point, _, _): point
         case .type(_, let into): into
         case .scroll(_, let at): at ?? pointer()
-        case .press(let element): CGPoint(x: element.frame.midX, y: element.frame.midY)
+        case .press(let element, _): CGPoint(x: element.frame.midX, y: element.frame.midY)
         case .keys, .openApp: nil
         }
     }
