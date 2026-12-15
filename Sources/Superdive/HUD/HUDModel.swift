@@ -440,8 +440,8 @@ final class HUDModel {
             focusToken += 1
             return
         }
-        // Pausing freezes the Pilot before its next action, not during one: the field takes the keyboard only once the
-        // Pilot's typing has finished, so the rest of it can't land here (and a typed Return can't submit it).
+        // Pausing stops the Pilot's typing at its next character (the brake): the field takes the keyboard only once it
+        // has stopped, so none of it can land here (and a typed Return can't submit it).
         let generation = composeGeneration
         Task {
             await session.untilActionsFinish()

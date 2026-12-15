@@ -5,8 +5,9 @@ import Synchronization
 
 /// Hands as the app's tasks use them, over the real ones:
 ///
-/// - Counts the actions in flight, so the HUD can wait for the Pilot's typing to finish before it takes the keyboard
-///   (`idle`). Pausing the Pilot freezes it before its next action, never during one.
+/// - Counts the actions in flight, so the HUD can wait for the Pilot's typing to stop before it takes the keyboard
+///   (`idle`). Pausing the Pilot freezes it before its next action; the brake engaged with the pause
+///   (`ActionBrake`) stops the one in flight at its next event.
 /// - Asks `beforeAction` first, so the HUD can move off a point the Pilot is about to click or scroll at. The HUD is left
 ///   out of screen capture, so the Pilot can't see it in the way. It may also hold the action back (false), when the
 ///   user was busy at the screen after the Pilot last looked: the action then throws `ActionHeld` instead of happening,
@@ -62,7 +63,8 @@ public final class TaskHands: Hands, Sendable {
     }
 
     /// Where `action` puts the pointer down (global points, y down), when it does. A scroll without a point goes where
-    /// the pointer is; an AX press may fall back to a click at the control's centre.
+    /// the pointer is while it is over the app in front (else into that app's window: `CGEventHands`); an AX press may
+    /// fall back to a click at the control's centre.
     public static func point(of action: Action, pointer: @autoclosure () -> CGPoint?) -> CGPoint? {
         switch action {
         case .click(let point, _, _): point

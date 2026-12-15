@@ -33,6 +33,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var talkShortcut: Shortcut = .talk
     var typeShortcut: Shortcut = .type
     var showDebugStrip = false
+    /// Go on by itself once the user lets go after taking over (`AutoResume`). Off: never resumes on its own.
+    var autoResume = false
+    /// How long the user must leave the mouse and keyboard alone before it goes on.
+    var autoResumeSeconds = AutoResume.defaultSeconds
 
     init() {}
 
@@ -45,6 +49,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         talkShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .talkShortcut) ?? defaults.talkShortcut
         typeShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .typeShortcut) ?? defaults.typeShortcut
         showDebugStrip = try container.decodeIfPresent(Bool.self, forKey: .showDebugStrip) ?? defaults.showDebugStrip
+        autoResume = try container.decodeIfPresent(Bool.self, forKey: .autoResume) ?? defaults.autoResume
+        autoResumeSeconds = try container.decodeIfPresent(Int.self, forKey: .autoResumeSeconds) ?? defaults.autoResumeSeconds
     }
 }
 
@@ -88,6 +94,7 @@ final class SettingsStore {
         var pilot = fresh
         pilot.approval = self.pilot.approval
         pilot.sensitiveApps = self.pilot.sensitiveApps
+        pilot.slowTypingApps = self.pilot.slowTypingApps
         self.pilot = pilot
     }
 

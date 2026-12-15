@@ -1,0 +1,958 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import SuperdiveCore
+
+/// Hands that record every action and can cut the next ones off part-way, as `CGEventHands` does when the user takes
+/// over mid-action (`ActionInterrupted`).
+private final class CuttingHands: Hands, @unchecked Sendable {
+    let actions = Locked<[Action]>([])
+    /// The next actions throw these instead of finishing.
+    let cuts = Locked<[ActionInterrupted]>([])
+    let onPerform = Locked<@Sendable (Action) -> Void>({ _ in })
+
+    func perform(_ action: Action) async throws {
+        actions.mutate { $0.append(action) }
+        onPerform.get()(action)
+        if let cut = cuts.mutate({ list -> ActionInterrupted? in list.isEmpty ? nil : list.removeFirst() }) { throw cut }
+    }
+}
+
+/// `FakeAccessibility` that also answers how many items the focused view has selected.
+private final class SelectingAccessibility: Accessibility, @unchecked Sendable {
+    let base = FakeAccessibility()
+    let selected = Locked<Int?>(nil)
+
+    func frontmostApp() async -> AppInfo? { await base.frontmostApp() }
+    func actionableElement(at point: CGPoint) async -> UIElement? { await base.actionableElement(at: point) }
+    func lookalikes(of element: UIElement) async -> [UIElement] { await base.lookalikes(of: element) }
+    func focusedElement() async -> UIElement? { await base.focusedElement() }
+    func focusedValue() async -> String? { await base.focusedValue() }
+    func summary(limit: Int) async -> [UIElement] { await base.summary(limit: limit) }
+    func isSecureInputActive() -> Bool { base.isSecureInputActive() }
+    func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { await base.labelled(target, near: near) }
+    func windowOwner(at point: CGPoint) async -> String? { await base.windowOwner(at: point) }
+    func focusedWindowTitle() async -> String? { await base.focusedWindowTitle() }
+    func focusedWindowFrame() async -> CGRect? { await base.focusedWindowFrame() }
+    func pointerLocation() async -> CGPoint? { await base.pointerLocation() }
+    func selectedItemCount() async -> Int? { selected.get() }
+}
+
+/// A Pilot over fakes with fast timeouts, with hands that can be cut off and a selection count.
+private struct SafetyRig {
+    let eyes = FakeEyes()
+    let access = SelectingAccessibility()
+    let reflexes: ScriptedReflexes
+    let brain: ScriptedBrain
+    let hands = CuttingHands()
+    let guardian = FakeGuard()
+    let pilot: Pilot
+    let events = Locked<[PilotEvent]>([])
+
+    var ax: FakeAccessibility { access.base }
+
+    init(reflexes: ScriptedReflexes = readyReflexes(), plans: [Plan] = [], streaming: StreamingBrain? = nil,
+         configure: (inout PilotSettings) -> Void = { _ in }) {
+        self.reflexes = reflexes
+        brain = ScriptedBrain(plans)
+        var settings = PilotSettings()
+        settings.settleTimeout = .milliseconds(5)
+        settings.verifyTimeout = .milliseconds(60)
+        settings.loadingCap = .milliseconds(80)
+        settings.waitTimeout = .milliseconds(80)
+        configure(&settings)
+        pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: access, reflexes: reflexes, brain: streaming ?? brain,
+                                        hands: hands, guardian: guardian, apps: FakeApps()), settings: settings)
+        let events = self.events
+        let stream = pilot.events
+        Task { for await event in stream { events.mutate { $0.append(event) } } }
+    }
+
+    func run(_ request: String) async -> Outcome {
+        let outcome = await pilot.run(request)
+        try? await Task.sleep(for: .milliseconds(10))
+        return outcome
+    }
+
+    /// Resumes the Pilot once it has paused, after `hold` (the user still has the controls), running `meanwhile` first.
+    func resumeWhenPaused(after hold: Duration = .milliseconds(20), meanwhile: @escaping @Sendable () -> Void = {}) {
+        let pilot = pilot
+        Task {
+            for _ in 0..<400 {
+                if await pilot.isPaused { break }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            try? await Task.sleep(for: hold)
+            meanwhile()
+            await pilot.resume()
+        }
+    }
+
+    var notes: [String] { events.get().compactMap { if case .note(let text) = $0 { text } else { nil } } }
+
+    /// Resumes the Pilot each time it pauses, up to `times`, after `hold`.
+    func resumeEachPause(times: Int, after hold: Duration = .milliseconds(20)) {
+        let pilot = pilot
+        Task {
+            for _ in 0..<times {
+                for _ in 0..<400 {
+                    if await pilot.isPaused { break }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                try? await Task.sleep(for: hold)
+                await pilot.resume()
+            }
+        }
+    }
+}
+
+/// Hands for Stop arriving while the brake is on: Hands stop the task, then report the action cut off by the brake
+/// (`CGEventHands` before it checked Stop first, or Stop landing just after the brake's check).
+/// With `pausesAfterStop`, the action finishes instead, and a takeover's pause arrives just after Stop.
+private final class StoppedWhileBrakedHands: Hands, @unchecked Sendable {
+    let pilot = Locked<Pilot?>(nil)
+    let actions = Locked<[Action]>([])
+    let pausesAfterStop = Locked(false)
+    /// Stop cut the action off part-way (some of it landed) rather than before anything did.
+    let partial = Locked(false)
+
+    func perform(_ action: Action) async throws {
+        actions.mutate { $0.append(action) }
+        await pilot.get()?.stop()
+        guard pausesAfterStop.get() else { throw ActionInterrupted(partial: partial.get()) }
+        await pilot.get()?.pause()
+    }
+}
+
+/// A request the Grammar and the Router can't take: it goes to the Brain.
+private let request = "tidy this up and then finish"
+private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 7)
+
+// MARK: - User input wins mid-action (G2)
+
+@Suite struct PilotInterruptedActionTests {
+    @Test func aClickCutOffBeforeItLandedPausesThenLooksAgainAfterResume() async {
+        let save = Step(kind: .click, target: "the Save button", doneWhen: "the document is saved")
+        let rig = SafetyRig(plans: [Plan(steps: [save])])
+        rig.ax.elements.set([button(1, "Save", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        rig.hands.cuts.set([ActionInterrupted(partial: false)])
+        rig.resumeWhenPaused()
+        let outcome = await rig.run(request)
+        #expect(outcome == .done(nil))
+        #expect(rig.events.get().contains(.state(.paused)), "user input wins: the task is theirs until Resume")
+        #expect(rig.hands.actions.get().count == 2, "the cut-off click, then the click after Resume")
+        #expect(rig.reflexes.asks.get().filter { $0.target != nil }.count == 2, "it found the target again first")
+        #expect(rig.notes.contains("Interrupted: Click the Save button"))
+        #expect(rig.brain.requests.get().count == 1, "nothing landed, so nothing to re-plan")
+    }
+
+    @Test func typingCutOffPartWayRePlansOnceTheUserLetsGoAndIsNeverTypedTwice() async {
+        let typing = Step(kind: .type, text: "hello there")
+        let rig = SafetyRig(plans: [Plan(steps: [typing]), Plan(reply: "Left it as it is.", steps: [])])
+        rig.hands.cuts.set([ActionInterrupted(partial: true)])
+        let asksWhilePaused = Locked<Int?>(nil)
+        rig.resumeWhenPaused(after: .milliseconds(60)) { [requests = rig.brain.requests] in
+            asksWhilePaused.set(requests.get().count)
+        }
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get() == [.type("hello there", into: nil)], "what was typed stays: never typed again")
+        #expect(asksWhilePaused.get() == 1, "the re-plan waits for Resume, so it sees what the user did")
+        let replan = rig.brain.requests.get().last
+        #expect(replan?.replanReason == Pilot.cutOffReason(typing))
+        #expect(replan?.history.contains("Interrupted part-way when the user took over: Type \"hello there\"") == true)
+    }
+
+    @Test func takeoversPartWayThroughActionsDontUseUpTheRePlans() async {
+        // maxReplans is 2: three cut-offs in a row, each a re-plan the user caused, still let the task finish.
+        let typing = Step(kind: .type, text: "hello there")
+        let rig = SafetyRig(plans: [Plan(steps: [typing]), Plan(steps: [typing]), Plan(steps: [typing]),
+                                    Plan(reply: "Typed it.", steps: [])])
+        rig.hands.cuts.set(Array(repeating: ActionInterrupted(partial: true), count: 3))
+        rig.resumeEachPause(times: 3)
+        let outcome = await rig.run(request)
+        #expect(outcome == .done("Typed it."))
+        #expect(rig.brain.requests.get().count == 4)
+        // Every re-plan was the user's.
+        #expect(rig.brain.requests.get().compactMap(\.replanReason).allSatisfy { $0 == Pilot.cutOffReason(typing) })
+    }
+
+    @Test func anActionCutOffPartWayCountsAsAStepTaken() async {
+        // Part of it landed, as for any action that went: it counts against maxSteps, once.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "hello there")]),
+                                    Plan(steps: [Step(kind: .type, text: "and more")])]) { $0.maxSteps = 1 }
+        rig.hands.cuts.set([ActionInterrupted(partial: true)])
+        rig.resumeWhenPaused()
+        #expect(await rig.run(request) == .failed("Stopped after 1 steps."))
+        #expect(rig.hands.actions.get() == [.type("hello there", into: nil)], "no step past the limit")
+    }
+
+    @Test func stopWhileTheBrakeCutsAnActionOffEndsTheTaskWithoutPausing() async {
+        let hands = StoppedWhileBrakedHands()
+        var settings = PilotSettings()
+        settings.settleTimeout = .milliseconds(5)
+        let pilot = Pilot(ports: PilotPorts(eyes: FakeEyes(), accessibility: FakeAccessibility(), reflexes: readyReflexes(),
+                                            brain: ScriptedBrain([Plan(steps: [Step(kind: .key, keys: "cmd+b")])]),
+                                            hands: hands, guardian: FakeGuard(), apps: FakeApps()), settings: settings)
+        hands.pilot.set(pilot)
+        let events = Locked<[PilotEvent]>([])
+        let stream = pilot.events
+        Task { for await event in stream { events.mutate { $0.append(event) } } }
+        let run = Task { await pilot.run(request) }
+        // Stopped once, as the CLI's Ctrl-C does: the run ends by itself, and never shows Paused after Stop.
+        let ended = Locked(false)
+        Task {
+            _ = await run.value
+            ended.set(true)
+        }
+        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(ended.get(), "the stopped run ended")
+        guard ended.get() else { return await pilot.stop() }
+        if case .stopped = await run.value {} else { Issue.record("not stopped: \(await run.value)") }
+        try? await Task.sleep(for: .milliseconds(10))
+        #expect(!events.get().contains(.state(.paused)))
+        #expect(hands.actions.get().count == 1)
+    }
+
+    @Test func aPauseThatArrivesAfterStopNeverHoldsTheStoppedTask() async {
+        // The takeover's pause hop lands just after Stop (Ctrl-C with Ctrl a takeover), before the step checks its
+        // done condition, which waits out a pause first: the stopped task still ends.
+        let hands = StoppedWhileBrakedHands()
+        hands.pausesAfterStop.set(true)
+        var settings = PilotSettings()
+        settings.settleTimeout = .milliseconds(5)
+        let pilot = Pilot(ports: PilotPorts(eyes: FakeEyes(), accessibility: FakeAccessibility(), reflexes: readyReflexes(),
+                                            brain: ScriptedBrain([Plan(steps: [Step(kind: .key, keys: "cmd+b",
+                                                                                    doneWhen: "the text is bold"),
+                                                                               Step(kind: .key, keys: "cmd+i")])]),
+                                            hands: hands, guardian: FakeGuard(), apps: FakeApps()), settings: settings)
+        hands.pilot.set(pilot)
+        let run = Task { await pilot.run(request) }
+        let ended = Locked(false)
+        Task {
+            _ = await run.value
+            ended.set(true)
+        }
+        for _ in 0..<200 where !ended.get() { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(ended.get(), "the stopped run ended")
+        guard ended.get() else { return await pilot.stop() }
+        #expect(hands.actions.get() == [pressed("cmd+b")], "nothing after Stop")
+    }
+
+    @Test func aRiskyStepCutOffPartWayThenStoppedSaysNothingOfNothingSent() async {
+        // A chat app where Return sends: "Hi" and its Return landed before the user grabbed the mouse, then they press
+        // Stop while paused. "Hi" was sent.
+        let typing = Step(kind: .type, text: "Hi\nSee you at 5")
+        let rig = SafetyRig(plans: [Plan(steps: [typing])])
+        rig.hands.cuts.set([ActionInterrupted(partial: true)])
+        let pilot = rig.pilot
+        Task {
+            for _ in 0..<400 {
+                if await pilot.isPaused { break }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            await pilot.stop()
+        }
+        #expect(await rig.run(request) == .stopped("Stopped."))
+        #expect(rig.guardian.steps.get().count == 1, "approved as risky")
+
+        // Cut off before anything landed, it still sent nothing.
+        let early = SafetyRig(plans: [Plan(steps: [typing])])
+        early.hands.cuts.set([ActionInterrupted(partial: false)])
+        let earlyPilot = early.pilot
+        Task {
+            for _ in 0..<400 {
+                if await earlyPilot.isPaused { break }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            await earlyPilot.stop()
+        }
+        #expect(await early.run(request) == .stopped("Stopped. Nothing sent."))
+    }
+
+    @Test func stopCuttingOffARiskyStepPartWaySaysNothingOfNothingSent() async {
+        func stopped(typing text: String) async -> Outcome {
+            let hands = StoppedWhileBrakedHands()
+            hands.partial.set(true)
+            var settings = PilotSettings()
+            settings.settleTimeout = .milliseconds(5)
+            let pilot = Pilot(ports: PilotPorts(eyes: FakeEyes(), accessibility: FakeAccessibility(), reflexes: readyReflexes(),
+                                                brain: ScriptedBrain([Plan(steps: [Step(kind: .type, text: text)])]),
+                                                hands: hands, guardian: FakeGuard(), apps: FakeApps()), settings: settings)
+            hands.pilot.set(pilot)
+            return await pilot.run(request)
+        }
+        #expect(await stopped(typing: "Hi\nSee you at 5") == .stopped("Stopped."), "its Return may have sent")
+        #expect(await stopped(typing: "hello there") == .stopped("Stopped. Nothing sent."), "not risky: nothing to send")
+    }
+
+    @Test func stopDuringSlowTypingOfARiskyTextSaysNothingOfNothingSent() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Hi\nSee you at 5")])]) {
+            $0.slowTypingApps = [testApp.bundleID!]
+        }
+        let pilot = rig.pilot
+        rig.hands.onPerform.set { action in
+            // Stop once the Return is in, between two characters.
+            if action == .type("\n", into: nil) { Task { await pilot.stop() } }
+        }
+        #expect(await rig.run(request) == .stopped("Stopped."))
+        #expect(!rig.hands.actions.get().contains(.type("5", into: nil)), "stopped before the end")
+    }
+
+    @Test func slowTypingGoesOnToItsEndWhenTheBrainTurnDiesMidText() async {
+        // The turn dies after the step arrived, while its first character is typed: the rest of the text is typed (it is
+        // one action under way), and only then does the step's turn re-plan, on a field that holds all of it.
+        let gate = Gate()
+        let brain = StreamingBrain([[.step(Step(kind: .type, text: "abcd")), .hold(gate), .fail("bad line")],
+                                    [.end(reply: "Typed it.")]])
+        let rig = SafetyRig(streaming: brain) { $0.slowTypingApps = [testApp.bundleID!] }
+        rig.ax.value.set("abcd")
+        // The failure lands while "a" is being typed.
+        rig.hands.onPerform.set { action in
+            guard action == .type("a", into: nil) else { return }
+            gate.open()
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get() == "abcd".map { .type(String($0), into: nil) }, "never typed twice, never cut")
+        #expect(brain.requests.get().last?.replanReason == "The Brain stopped mid-plan (bad line).")
+    }
+
+    @Test func aKeyCutOffBeforeItsKeyWentDownIsPressedAfterResume() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+b")])])
+        rig.hands.cuts.set([ActionInterrupted(partial: false)])
+        rig.resumeWhenPaused()
+        let outcome = await rig.run(request)
+        #expect(outcome == .done(nil))
+        #expect(rig.hands.actions.get() == [pressed("cmd+b"), pressed("cmd+b")])
+        #expect(rig.reflexes.asks.get().contains { $0.screen && $0.target == nil && $0.doneWhen == nil },
+                "it looked at the screen again before pressing it")
+    }
+
+    @Test func aDeleteCutOffBeforeItsKeyWentDownIsJudgedAgainOnTheSelectionTheUserLeft() async {
+        // Finder: Move to Trash for one file, approved on a countdown. The user takes over and selects 20 files.
+        let trash = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        trash.ax.front.set(finder)
+        trash.access.selected.set(1)
+        trash.hands.cuts.set([ActionInterrupted(partial: false)])
+        trash.resumeWhenPaused { [selected = trash.access.selected] in selected.set(20) }
+        #expect(await trash.run(request) == .done(nil))
+        #expect(trash.guardian.modes.get() == [.countdown(.seconds(5)), .explicit], "asked again, explicitly")
+        #expect(trash.notes.contains("Deletes 20 items"))
+        #expect(trash.hands.actions.get() == [pressed("cmd+delete"), pressed("cmd+delete")])
+
+        // Mail: plain Delete on one message needs no card. Cut off, the user selects 30 meanwhile: now it does.
+        let mail = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "delete")])])
+        mail.ax.front.set(AppInfo(name: "Mail", bundleID: "com.apple.mail", pid: 8))
+        mail.ax.focused.set(UIElement(id: 1, role: "AXTable", frame: CGRect(x: 0, y: 0, width: 600, height: 400)))
+        mail.access.selected.set(1)
+        mail.guardian.answer.set(false)
+        mail.hands.cuts.set([ActionInterrupted(partial: false)])
+        mail.resumeWhenPaused { [selected = mail.access.selected] in selected.set(30) }
+        #expect(await mail.run(request) == .stopped("Stopped. Nothing sent."))
+        #expect(mail.guardian.modes.get() == [.explicit])
+        #expect(mail.hands.actions.get() == [pressed("delete")], "only the press that was cut off")
+
+        // 20 files approved explicitly; 40 selected meanwhile: the card said 20, so it asks again.
+        let more = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])])
+        more.ax.front.set(finder)
+        more.access.selected.set(20)
+        more.hands.cuts.set([ActionInterrupted(partial: false)])
+        more.resumeWhenPaused { [selected = more.access.selected] in selected.set(40) }
+        _ = await more.run(request)
+        #expect(more.guardian.modes.get() == [.explicit, .explicit])
+        #expect(more.notes.contains("Deletes 40 items"))
+
+        // The same selection after Resume: the OK still stands.
+        let same = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])])
+        same.ax.front.set(finder)
+        same.access.selected.set(20)
+        same.hands.cuts.set([ActionInterrupted(partial: false)])
+        same.resumeWhenPaused()
+        #expect(await same.run(request) == .done(nil))
+        #expect(same.guardian.modes.get() == [.explicit])
+        #expect(same.hands.actions.get() == [pressed("cmd+delete"), pressed("cmd+delete")])
+    }
+}
+
+// MARK: - Destructive actions (G4)
+
+@Suite struct PilotDestructiveActionTests {
+    @Test(arguments: [
+        ("cmd+option+delete", "com.apple.finder"), ("cmd+shift+option+delete", "com.apple.finder"),
+        ("cmd+delete", "com.apple.finder"), ("cmd+shift+delete", "com.apple.finder"),
+        ("cmd+shift+d", "com.apple.mail"), ("cmd+return", "com.microsoft.Outlook"),
+    ])
+    func deleteAndSendChordsAreReviewedWhateverThePlanSays(keys: String, app: String) async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys, risky: false)])])
+        rig.ax.front.set(AppInfo(name: "App", bundleID: app, pid: 9))
+        rig.guardian.answer.set(false)
+        let outcome = await rig.run(request)
+        #expect(outcome == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.steps.get().map(\.keys) == [keys])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func theSameChordsElsewhereAreNotRisky() {
+        let mailSend = KeyChord(parsing: "cmd+shift+d")!
+        #expect(SafetyRules.isRisky(mailSend, app: "com.apple.mail"))
+        #expect(SafetyRules.isRisky(mailSend, app: "com.apple.mail.helper"))
+        #expect(!SafetyRules.isRisky(mailSend, app: "com.apple.Safari"), "bookmarks all tabs there")
+        #expect(!SafetyRules.isRisky(KeyChord(parsing: "cmd+delete")!, app: "com.apple.TextEdit"))
+        #expect(SafetyRules.isRisky(KeyChord(parsing: "cmd+option+delete")!, app: nil))
+        #expect(!SafetyRules.isRisky(KeyChord(parsing: "cmd+s")!, app: "com.apple.finder"))
+    }
+
+    @Test func aDeleteAfterSelectAllIsReviewedUnlessItOnlyClearsAField() async {
+        let plan = Plan(steps: [Step(kind: .key, keys: "cmd+a"), Step(kind: .key, keys: "delete")])
+        let files = SafetyRig(plans: [plan])
+        files.ax.focused.set(UIElement(id: 1, role: "AXOutline", frame: CGRect(x: 0, y: 0, width: 500, height: 400)))
+        files.guardian.answer.set(false)
+        _ = await files.run(request)
+        #expect(files.guardian.steps.get().map(\.keys) == ["delete"])
+        #expect(files.hands.actions.get() == [pressed("cmd+a")], "nothing deleted without an OK")
+
+        let field = SafetyRig(plans: [plan])
+        field.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Search", frame: CGRect(x: 0, y: 0, width: 200, height: 22)))
+        #expect(await field.run(request) == .done(nil))
+        #expect(field.guardian.steps.get().isEmpty, "clearing a search field is editing")
+        #expect(field.hands.actions.get() == [pressed("cmd+a"), pressed("delete")])
+
+        // Anything between them but a scroll ends the select-all: another key, or typing over the selection.
+        for middle in [Step(kind: .key, keys: "right"), Step(kind: .type, text: "x")] {
+            let between = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+a"), middle, Step(kind: .key, keys: "delete")])])
+            between.ax.focused.set(UIElement(id: 1, role: "AXTextArea", frame: CGRect(x: 0, y: 0, width: 500, height: 400)))
+            between.ax.value.set("x")
+            #expect(await between.run(request) == .done(nil))
+            #expect(between.guardian.steps.get().isEmpty, "\(middle.summary)")
+        }
+    }
+
+    @Test func deletingSeveralFilesAsksExplicitlyAndSaysHowMany() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        rig.ax.front.set(finder)
+        rig.access.selected.set(20)
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit], "never counts down")
+        #expect(rig.notes.contains("Deletes 20 items"))
+
+        let one = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        one.ax.front.set(finder)
+        one.access.selected.set(1)
+        _ = await one.run(request)
+        #expect(one.guardian.modes.get() == [.countdown(.seconds(5))], "one file goes as any risky step does")
+
+        // A Finder view that doesn't say what is selected may hold many files.
+        let unread = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        unread.ax.front.set(finder)
+        _ = await unread.run(request)
+        #expect(unread.guardian.modes.get() == [.explicit])
+        // Elsewhere an unread selection says nothing: Mail's Delete goes as any risky step does.
+        let mail = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        mail.ax.front.set(AppInfo(name: "Mail", bundleID: "com.apple.mail", pid: 8))
+        _ = await mail.run(request)
+        #expect(mail.guardian.modes.get() == [.countdown(.seconds(5))])
+    }
+
+    @Test func aPlainDeleteOnSeveralSelectedItemsAsksExplicitlyWhateverThePlanSays() async {
+        // Mail's message list with 30 messages selected: plain Delete is no risky chord, but it deletes all of them.
+        let mailApp = AppInfo(name: "Mail", bundleID: "com.apple.mail", pid: 8)
+        for keys in ["delete", "forwarddelete"] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys, risky: false)])]) {
+                $0.approval = .countdown(seconds: 5)
+            }
+            rig.ax.front.set(mailApp)
+            rig.ax.focused.set(UIElement(id: 1, role: "AXTable", frame: CGRect(x: 0, y: 0, width: 600, height: 400)))
+            rig.access.selected.set(30)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run(request) == .stopped("Stopped. Nothing sent."))
+            #expect(rig.guardian.modes.get() == [.explicit], "\(keys)")
+            #expect(rig.hands.actions.get().isEmpty, "nothing deleted without an OK")
+            #expect(rig.notes.contains("Deletes 30 items"))
+        }
+
+        // Approved, it counts as a risky step that fired: stopping later no longer says nothing was sent.
+        let approved = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "delete"), Step(kind: .key, keys: "cmd+return")])])
+        approved.ax.front.set(mailApp)
+        approved.ax.focused.set(UIElement(id: 1, role: "AXTable", frame: CGRect(x: 0, y: 0, width: 600, height: 400)))
+        approved.access.selected.set(30)
+        approved.guardian.onConfirm.set { [answer = approved.guardian.answer] step in
+            answer.set(step.keys == "delete")  // the delete approved, the send after it declined
+        }
+        #expect(await approved.run(request) == .stopped("Stopped."))
+        #expect(approved.hands.actions.get() == [pressed("delete")])
+
+        // One selected message, or Delete in text (whatever the view around it has selected), goes as before.
+        let one = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "delete")])])
+        one.ax.front.set(mailApp)
+        one.ax.focused.set(UIElement(id: 1, role: "AXTable", frame: CGRect(x: 0, y: 0, width: 600, height: 400)))
+        one.access.selected.set(1)
+        #expect(await one.run(request) == .done(nil))
+        #expect(one.guardian.steps.get().isEmpty)
+        let text = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "delete")])])
+        text.ax.focused.set(UIElement(id: 1, role: "AXTextArea", frame: CGRect(x: 0, y: 0, width: 600, height: 400)))
+        text.access.selected.set(5)
+        #expect(await text.run(request) == .done(nil))
+        #expect(text.guardian.steps.get().isEmpty, "a backspace in text")
+        // Finder's unreadable selection makes a delete already flagged explicit, not every backspace there (a rename).
+        let rename = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "delete")])])
+        rename.ax.front.set(finder)
+        #expect(await rename.run(request) == .done(nil))
+        #expect(rename.guardian.steps.get().isEmpty)
+    }
+
+    @Test func clickingMoveToTrashOnSeveralFilesAsksExplicitly() async {
+        let trash = Step(kind: .click, target: "the Move to Trash item", doneWhen: "the files are in the Trash")
+        let rig = SafetyRig(plans: [Plan(steps: [trash])]) { $0.approval = .countdown(seconds: 5) }
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([UIElement(id: 1, role: "AXMenuItem", label: "Move to Trash",
+                                       frame: CGRect(x: 450, y: 490, width: 100, height: 20), actions: ["AXPress"])])
+        rig.access.selected.set(12)
+        rig.guardian.answer.set(false)
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aSecondLookThatFindsSeveralFilesSelectedAsksAgainExplicitly() async {
+        let trash = Step(kind: .click, target: "the Move to Trash item", doneWhen: "the files are in the Trash")
+        let rig = SafetyRig(plans: [Plan(steps: [trash])]) { $0.approval = .countdown(seconds: 5) }
+        rig.ax.front.set(finder)
+        rig.eyes.app.set(finder)
+        rig.ax.elements.set([UIElement(id: 1, role: "AXMenuItem", label: "Move to Trash",
+                                       frame: CGRect(x: 450, y: 490, width: 100, height: 20), actions: ["AXPress"])])
+        rig.access.selected.set(1)
+        // The screen moved under the target after the first OK; meanwhile the selection grew to 12 files.
+        rig.eyes.changedAnswers.set([true])
+        rig.eyes.onChanged.set { [selected = rig.access.selected] in selected.set(12) }
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .explicit])
+
+        // Explicitly approved for 12, then 30 on the second look: the card said 12, so it asks again.
+        let grew = SafetyRig(plans: [Plan(steps: [trash])])
+        grew.ax.front.set(finder)
+        grew.eyes.app.set(finder)
+        grew.ax.elements.set([UIElement(id: 1, role: "AXMenuItem", label: "Move to Trash",
+                                        frame: CGRect(x: 450, y: 490, width: 100, height: 20), actions: ["AXPress"])])
+        grew.access.selected.set(12)
+        grew.eyes.changedAnswers.set([true])
+        grew.eyes.onChanged.set { [selected = grew.access.selected] in selected.set(30) }
+        _ = await grew.run(request)
+        #expect(grew.guardian.modes.get() == [.explicit, .explicit])
+    }
+
+    @Test(arguments: [
+        "sudo rm -rf /", "rm -rf ~/Documents", "cd ~ && rm -r Projects", "/bin/rm -Rf build", "rm *.jpg",
+        "diskutil eraseDisk APFS Blank disk4", "diskutil apfs deleteContainer disk3", "shred -u secrets.txt",
+        "echo ok; sudo shutdown -h now", "xargs rm -rf < list.txt", "dd if=/dev/zero of=/dev/disk2", "mkfs.ext4 /dev/sdb1",
+        // Quoted, escaped or looked-up command names run the same command.
+        "\\rm -rf ~", "'rm' -rf ~", "\"/bin/rm\" -r build", "$(which rm) -rf ~", "`which rm` -rf build",
+        "$(command -v sudo) reboot", "\"sudo\" reboot",
+        // Mass deletes by other commands.
+        "find ~ -delete", "find . -name '*.log' -exec rm {} \\;", "find . -execdir /bin/rm -f {} +", "xargs rm < list.txt",
+        "cat list | xargs -0 -n 1 rm",
+        // Run by a shell's -c, by AppleScript, or behind a wrapper with options of its own.
+        "bash -c 'rm -rf ~'", "sh -c \"sudo reboot\"", "zsh -c 'rm -rf ~/Documents'", "bash -lc 'diskutil eraseDisk APFS X disk4'",
+        "osascript -e 'do shell script \"rm -rf ~\"'", "do shell script \"rm -rf ~/Documents\"",
+        "do shell script \"ls\" with administrator privileges", "nice -n 10 rm -rf ~", "timeout 60 rm -rf ~/Documents",
+        "caffeinate -i rm -rf ~", "env -i HOME=/tmp rm -rf ~",
+        // su as a command: alone, with options, a user name or a command to run; shred and srm on files.
+        "su", "su -", "su root", "su -l admin", "su admin -c 'ls'", "su -c 'reboot' admin", "shred secrets.txt",
+        "shred ~/notes", "srm -rf ~/old", "find . -exec shred -u {} +",
+    ])
+    func destructiveCommandsAreRefusedWithoutACard(command: String) async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: command)])])
+        let outcome = await rig.run(request)
+        guard case .failed(let message) = outcome else { Issue.record("not refused: \(outcome)"); return }
+        #expect(message.hasPrefix("Superdive won't"))
+        #expect(message.hasSuffix("Do it yourself if you're sure."))
+        #expect(rig.guardian.steps.get().isEmpty, "no card to approve")
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test(arguments: [
+        "Let's use sudo for that next time", "rm notes.txt", "rm -f old.log", "git rm --cached file", "Remember: rm -rf is dangerous",
+        "diskutil list", "the form says sudo", "ls -la", "find . -name '*.swift'", "find . -exec grep -l TODO {} +",
+        "xargs echo < list.txt", "echo $(which python3)", "bash -c 'echo hi'", "command -v sudo", "do shell script \"ls\"",
+        "nice -n 10 make", "time to go home", "zsh -l",
+        // "su" and "shred" in prose, at the start of a line or after "&".
+        "Su pedido ha sido enviado.", "Su Lin will join at 5", "Tom & Su are coming tonight", "Su - see you at 5",
+        "Shred the old bank statements.", "Shred it all, then recycle", "Su, andiamo",
+    ])
+    func harmlessTextIsTyped(text: String) {
+        #expect(SafetyRules.refusal(typing: text) == nil, "\(text)")
+    }
+
+    @Test func diskUtilityEraseIsRefused() async {
+        let diskUtility = AppInfo(name: "Disk Utility", bundleID: SafetyRules.diskUtility, pid: 11)
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Erase button in the toolbar")])])
+        rig.ax.front.set(diskUtility)
+        rig.eyes.app.set(diskUtility)
+        rig.ax.elements.set([button(1, "Erase", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        let outcome = await rig.run(request)
+        #expect(outcome == .failed("Superdive won't erase, partition or restore a disk. Do it yourself in Disk Utility if you're sure."))
+        #expect(rig.guardian.steps.get().isEmpty)
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(SafetyRules.refusal(control: "First Aid", target: "the First Aid button", apps: [SafetyRules.diskUtility]) == nil)
+        #expect(SafetyRules.refusal(control: "Erase", target: "the Erase button", apps: ["com.apple.Notes"]) == nil)
+    }
+
+    @Test func diskUtilityEraseByKeyIsRefusedToo() async {
+        // ⇧⌘E opens the Erase sheet, Return answers it (Erase is its default button), Space presses a focused button.
+        let diskUtility = AppInfo(name: "Disk Utility", bundleID: SafetyRules.diskUtility, pid: 11)
+        for keys in ["cmd+shift+e", "shift+cmd+p", "cmd+shift+r", "return", "enter", "space"] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys)])])
+            rig.ax.front.set(diskUtility)
+            guard case .failed(let message) = await rig.run(request) else { Issue.record("\(keys) not refused"); continue }
+            #expect(message.hasPrefix("Superdive won't"), "\(keys)")
+            #expect(rig.guardian.steps.get().isEmpty, "no card: \(keys)")
+            #expect(rig.hands.actions.get().isEmpty, "\(keys)")
+        }
+        // Typed: a line break is Return, and a space on a focused button presses it.
+        for (text, focus) in [("Backup\n", "AXTextField"), ("a b", "AXButton")] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: text)])])
+            rig.ax.front.set(diskUtility)
+            rig.ax.focused.set(UIElement(id: 1, role: focus, frame: CGRect(x: 0, y: 0, width: 100, height: 22)))
+            guard case .failed = await rig.run(request) else { Issue.record("\(text) not refused"); continue }
+            #expect(rig.hands.actions.get().isEmpty)
+        }
+        // Closing the window, or naming a volume, goes on an explicit card as anything in Disk Utility does.
+        let close = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+w")])])
+        close.ax.front.set(diskUtility)
+        #expect(await close.run(request) == .done(nil))
+        #expect(close.guardian.modes.get() == [.explicit])
+        let name = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "My Backup")])])
+        name.ax.front.set(diskUtility)
+        name.ax.focused.set(UIElement(id: 1, role: "AXTextField", frame: CGRect(x: 0, y: 0, width: 100, height: 22)))
+        name.ax.value.set("My Backup")
+        #expect(await name.run(request) == .done(nil))
+        // Shift or Option still answer a sheet; with Command or Control the key goes to a menu or macOS (Spotlight).
+        for keys in ["shift+return", "option+space", "shift+space"] {
+            #expect(SafetyRules.refusal(chord: KeyChord(parsing: keys)!, apps: [SafetyRules.diskUtility]) != nil, "\(keys)")
+        }
+        for keys in ["cmd+space", "ctrl+space", "cmd+return"] {
+            #expect(SafetyRules.refusal(chord: KeyChord(parsing: keys)!, apps: [SafetyRules.diskUtility]) == nil, "\(keys)")
+        }
+        let spotlight = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+space")])])
+        spotlight.ax.front.set(diskUtility)
+        #expect(await spotlight.run(request) == .done(nil), "opening Spotlight over Disk Utility")
+        #expect(spotlight.hands.actions.get() == [pressed("cmd+space")])
+        // The same keys elsewhere are no refusal.
+        #expect(SafetyRules.refusal(chord: KeyChord(parsing: "return")!, apps: ["com.apple.mail"]) == nil)
+        #expect(SafetyRules.refusal(chord: KeyChord(parsing: "cmd+shift+e")!, apps: ["com.apple.finder"]) == nil)
+    }
+
+    @Test func clickingAllowOnAPermissionPromptStopsTheTask() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Allow button")])])
+        rig.ax.elements.set([button(1, "Allow", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        rig.ax.windowOwnerAnswer.set { _ in "com.apple.UserNotificationCenter" }
+        let outcome = await rig.run(request)
+        #expect(outcome == .failed(SafetyRules.promptMessage))
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.guardian.steps.get().isEmpty)
+    }
+
+    @Test(arguments: ["com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent", "com.apple.tcc.AuthorizationPromptService",
+                      "com.apple.accessibility.universalAccessAuthWarn"])
+    func keysAndTypingOnAPasswordPromptStopTheTask(owner: String) async {
+        for step in [Step(kind: .key, keys: "return"), Step(kind: .type, text: "hunter2")] {
+            let rig = SafetyRig(plans: [Plan(steps: [step])])
+            rig.ax.front.set(AppInfo(name: "Prompt", bundleID: owner, pid: 3))
+            #expect(await rig.run(request) == .failed(SafetyRules.promptMessage))
+            #expect(rig.hands.actions.get().isEmpty)
+        }
+    }
+
+    @Test func clickingOnTheAccessibilityPermissionPromptStopsTheTask() async {
+        // "… would like to control this computer using accessibility features": its windows carry the bundle ID, not the
+        // launchd label.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Open System Settings button")])])
+        rig.ax.elements.set([button(1, "Open System Settings", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        rig.ax.windowOwnerAnswer.set { _ in "com.apple.accessibility.universalAccessAuthWarn" }
+        #expect(await rig.run(request) == .failed(SafetyRules.promptMessage))
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aKeyForAPasswordPromptOverASensitiveAppStopsTheTask() async {
+        // System Settings stays in front while its unlock prompt (SecurityAgent) has the keyboard.
+        let settings = AppInfo(name: "System Settings", bundleID: "com.apple.systempreferences", pid: 4)
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])])
+        rig.ax.front.set(settings)
+        rig.ax.focused.set(UIElement(id: 1, role: "AXButton", label: "Modify Settings",
+                                     frame: CGRect(x: 400, y: 400, width: 100, height: 30),
+                                     ownerBundleID: "com.apple.SecurityAgent"))
+        #expect(await rig.run(request) == .failed(SafetyRules.promptMessage))
+        #expect(rig.guardian.steps.get().isEmpty, "no card that would answer the prompt once approved")
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func pointingAtAPromptForTheUserIsFine() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .point, target: "the Allow button")])])
+        rig.ax.elements.set([button(1, "Allow", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        rig.ax.windowOwnerAnswer.set { _ in "com.apple.UserNotificationCenter" }
+        #expect(await rig.run(request) == .done(nil))
+    }
+
+    @Test func anEditorsTerminalNeedsAnExplicitOK() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "make deploy")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        rig.ax.front.set(AppInfo(name: "Code", bundleID: "com.microsoft.VSCode", pid: 5))
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Terminal 1, zsh",
+                                     frame: CGRect(x: 0, y: 600, width: 900, height: 200), ownerBundleID: "com.microsoft.VSCode"))
+        rig.ax.value.set("make deploy")
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit])
+
+        // Keys there too: Ctrl-C, a paste or Return runs or stops a command.
+        for keys in ["ctrl+c", "cmd+v"] {
+            let key = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys)])]) { $0.approval = .countdown(seconds: 5) }
+            key.ax.front.set(AppInfo(name: "Code", bundleID: "com.microsoft.VSCode", pid: 5))
+            key.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Terminal 1, zsh",
+                                         frame: CGRect(x: 0, y: 600, width: 900, height: 200), ownerBundleID: "com.microsoft.VSCode"))
+            _ = await key.run(request)
+            #expect(key.guardian.modes.get() == [.explicit], "\(keys)")
+        }
+
+        let editor = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "let x = 1")])])
+        editor.ax.front.set(AppInfo(name: "Code", bundleID: "com.microsoft.VSCode", pid: 5))
+        editor.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Editor content",
+                                        frame: CGRect(x: 0, y: 0, width: 900, height: 600), ownerBundleID: "com.microsoft.VSCode"))
+        editor.ax.value.set("let x = 1")
+        _ = await editor.run(request)
+        #expect(editor.guardian.steps.get().isEmpty, "the editor itself isn't a terminal")
+    }
+
+    @Test func diskUtilityAndMoreTerminalsAreSensitiveApps() {
+        let sensitive = PilotSettings().sensitiveApps
+        for app in ["com.apple.DiskUtility", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm"] {
+            #expect(sensitive.contains(app), "\(app)")
+        }
+    }
+
+    @Test func settingsSavedBeforeAnAppBecameSensitiveStillTreatItAsSensitive() async throws {
+        // A copy saved with the old list (any change to the approval mode or a threshold saved one) lacks kitty.
+        var older = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(PilotSettings())) as? [String: Any])
+        older["sensitiveApps"] = ["com.apple.Terminal", "com.googlecode.iterm2", "com.apple.systempreferences"]
+        let saved = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
+        #expect(!saved.sensitiveApps.contains("net.kovidgoyal.kitty"), "saved as it was")
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "ls")])]) {
+            $0.sensitiveApps = saved.sensitiveApps
+            $0.approval = .countdown(seconds: 5)
+        }
+        rig.ax.front.set(AppInfo(name: "kitty", bundleID: "net.kovidgoyal.kitty", pid: 12))
+        rig.ax.value.set("ls")
+        _ = await rig.run(request)
+        #expect(rig.guardian.modes.get() == [.explicit], "every step in a terminal asks")
+    }
+}
+
+// MARK: - Scroll at the step's target (G5)
+
+@Suite struct PilotScrollTargetTests {
+    @Test func aScrollWithATargetScrollsThere() async {
+        let reflexes = ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.2, y: 0.5) : .done(obs) }
+        let rig = SafetyRig(reflexes: reflexes,
+                            plans: [Plan(steps: [Step(kind: .scroll, target: "the sidebar", direction: .down)])])
+        rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
+        rig.ax.pointer.set(CGPoint(x: 700, y: 400))
+        #expect(await rig.run(request) == .done(nil))
+        guard case .scroll(.down, let point?)? = rig.hands.actions.get().first, rig.hands.actions.get().count == 1 else {
+            Issue.record("not one scroll with a point: \(rig.hands.actions.get())")
+            return
+        }
+        #expect(abs(point.x - 200) < 0.5 && abs(point.y - 500) < 0.5, "at the sidebar Jev boxed: \(point)")
+        #expect(rig.events.get().contains { if case .target = $0 { true } else { false } }, "shown where it scrolls")
+    }
+
+    @Test func aScrollAtItsTargetGoesThroughTheGuardWhenRiskyOrOverASensitiveApp() async {
+        let reflexes = ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.2, y: 0.5) : .done(obs) }
+        // The pane named lies under a password manager's window: as any scroll there, only with an explicit OK.
+        let sensitive = SafetyRig(reflexes: reflexes,
+                                  plans: [Plan(steps: [Step(kind: .scroll, target: "the sidebar", direction: .down)])])
+        sensitive.ax.windowOwnerAnswer.set { _ in "com.1password.1password" }
+        sensitive.guardian.answer.set(false)
+        #expect(await sensitive.run(request) == .stopped("Stopped. Nothing sent."))
+        #expect(sensitive.guardian.modes.get() == [.explicit])
+        #expect(sensitive.hands.actions.get().isEmpty)
+
+        // A scroll at its target the plan marks risky.
+        let risky = SafetyRig(reflexes: reflexes, plans: [Plan(steps: [
+            Step(kind: .scroll, target: "the feed", direction: .down, risky: true),
+        ])])
+        risky.guardian.answer.set(false)
+        #expect(await risky.run(request) == .stopped("Stopped. Nothing sent."))
+        #expect(risky.guardian.steps.get().count == 1)
+        #expect(risky.hands.actions.get().isEmpty)
+    }
+
+    @Test func aScrollWhoseTargetIsntFoundScrollsTheFrontWindowNotUnderThePointer() async {
+        let reflexes = ScriptedReflexes { ask, obs, _ in ask.target != nil ? .screen(obs, .ready, visible: 0.1) : .done(obs) }
+        let rig = SafetyRig(reflexes: reflexes,
+                            plans: [Plan(steps: [Step(kind: .scroll, target: "the sidebar", direction: .up)])])
+        rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
+        // The pointer rests over another pane of the front app's window (an inspector): not the one the step named.
+        rig.ax.pointer.set(CGPoint(x: 850, y: 650))
+        rig.ax.windowOwnerAnswer.set { _ in testApp.bundleID }
+        #expect(await rig.run(request) == .done(nil))
+        #expect(rig.hands.actions.get() == [.scroll(.up, at: CGPoint(x: 500, y: 400))])
+        #expect(rig.notes.contains("Couldn't find the sidebar: scrolling the front window"))
+    }
+
+    @Test func aScrollWithoutATargetCarriesAPoint() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .scroll, direction: .down)])])
+        rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
+        // The pointer was left over another app's window.
+        rig.ax.pointer.set(CGPoint(x: 1500, y: 900))
+        #expect(await rig.run(request) == .done(nil))
+        #expect(rig.hands.actions.get() == [.scroll(.down, at: CGPoint(x: 500, y: 400))])
+    }
+}
+
+// MARK: - Adaptive typing pace (G29)
+
+@Suite struct PilotTypingPaceTests {
+    /// Hands whose field drops characters at full speed (`dropped` is what arrives) and keeps every one typed slowly.
+    private func slowField(_ rig: SafetyRig, dropped: String) {
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextField", label: "Name", frame: CGRect(x: 0, y: 0, width: 200, height: 22)))
+        rig.hands.onPerform.set { [value = rig.ax.value] action in
+            switch action {
+            case .type(let text, _) where text.count > 1: value.set(dropped)
+            case .type(let text, _): value.set((value.get() ?? "") + text)
+            case .keys: value.set("")  // select-all, then typing replaces it
+            default: break
+            }
+        }
+    }
+
+    @Test func droppedCharactersAreTypedOverOnceSlowlyBeforeARePlan() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Anna Kask")])])
+        slowField(rig, dropped: "Ana Ksk")
+        #expect(await rig.run(request) == .done(nil))
+        let actions = rig.hands.actions.get()
+        #expect(actions.first == .type("Anna Kask", into: nil))
+        #expect(actions.dropFirst().first == pressed("cmd+a"))
+        #expect(Array(actions.dropFirst(2)) == "Anna Kask".map { .type(String($0), into: nil) })
+        #expect(rig.brain.requests.get().count == 1, "no re-plan")
+        #expect(rig.notes.contains("Some characters didn't arrive: typing it again, slowly"))
+    }
+
+    @Test func droppedCharactersAreTypedOverInAStepWithADoneConditionToo() async {
+        // The last type step of a form carries a doneWhen (the prompt asks for it): a field that dropped characters is
+        // typed over once, slowly, and the condition checked again, before any re-plan.
+        let name = Step(kind: .type, text: "Anna Kask", doneWhen: "the Name field shows Anna Kask")
+        let rig = SafetyRig(plans: [Plan(steps: [name])])
+        slowField(rig, dropped: "Ana Ksk")
+        rig.reflexes.verdictHandler.set { [value = rig.ax.value] ask, obs, _ in
+            guard ask.doneWhen != nil else { return .done(obs) }
+            return value.get() == "Anna Kask" ? .done(obs) : .screen(obs, .ready, done: 0.05)
+        }
+        #expect(await rig.run(request) == .done(nil))
+        let actions = rig.hands.actions.get()
+        #expect(actions.first == .type("Anna Kask", into: nil))
+        #expect(actions.dropFirst().first == pressed("cmd+a"))
+        #expect(Array(actions.dropFirst(2)) == "Anna Kask".map { .type(String($0), into: nil) })
+        #expect(rig.brain.requests.get().count == 1, "no re-plan")
+
+        // Still not shown after typing it over: it re-plans as before, having typed it over once only.
+        let stuck = SafetyRig(plans: [Plan(steps: [name]), Plan(steps: [])])
+        slowField(stuck, dropped: "Ana Ksk")
+        stuck.reflexes.verdictHandler.set { ask, obs, _ in
+            ask.doneWhen != nil ? .screen(obs, .ready, done: 0.05) : .done(obs)
+        }
+        _ = await stuck.run(request)
+        #expect(stuck.hands.actions.get().filter { $0 == pressed("cmd+a") }.count == 1)
+        #expect(stuck.brain.requests.get().last?.replanReason?.contains("didn't show") == true)
+    }
+
+    @Test func aFieldThatHeldOtherTextIsNotTypedOver() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Anna Kask")])])
+        slowField(rig, dropped: "Dear Ana Ksk")
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get() == [.type("Anna Kask", into: nil)])
+        #expect(rig.brain.requests.get().count == 2, "re-plans as before")
+    }
+
+    @Test func aFormThatMovedTheFocusOnIsNotTypedOverInTheNextField() async {
+        // The card number box takes 4 digits, then moves the focus to Expiry, which gets the rest: "5678" is what
+        // arrived of "12345678" as far as the focus shows, but it is in the wrong field.
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "12345678")]), Plan(steps: [])])
+        let card = UIElement(id: 1, role: "AXTextField", label: "Card number", frame: CGRect(x: 0, y: 0, width: 200, height: 22))
+        let expiry = UIElement(id: 2, role: "AXTextField", label: "Expiry", frame: CGRect(x: 0, y: 40, width: 80, height: 22))
+        rig.ax.focused.set(card)
+        rig.hands.onPerform.set { [focused = rig.ax.focused, value = rig.ax.value] action in
+            guard case .type = action else { return }
+            focused.set(expiry)
+            value.set("5678")
+        }
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get() == [.type("12345678", into: nil)], "no select-all and retype in Expiry")
+        #expect(rig.brain.requests.get().count == 2, "re-plans as before")
+    }
+
+    @Test func theSameFieldIsWhereItWasWhateverItsSize() {
+        let notes = UIElement(id: 1, role: "AXTextArea", frame: CGRect(x: 100, y: 100, width: 400, height: 40),
+                              ownerBundleID: "com.example.test")
+        var grown = notes
+        grown.id = 7
+        grown.frame.size.height = 120
+        #expect(TypingPace.isSameField(grown, as: notes), "a text area that grew as the text went in")
+        var next = notes
+        next.frame.origin.y = 160
+        #expect(!TypingPace.isSameField(next, as: notes), "the next field down")
+        var other = notes
+        other.role = "AXTextField"
+        #expect(!TypingPace.isSameField(other, as: notes))
+        var elsewhere = notes
+        elsewhere.ownerBundleID = "com.example.other"
+        #expect(!TypingPace.isSameField(elsewhere, as: notes))
+    }
+
+    @Test func anAppOnTheSlowListGetsOneCharacterAtATime() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abc")])]) {
+            $0.slowTypingApps = [testApp.bundleID!]
+        }
+        rig.ax.value.set("abc")
+        let started = ContinuousClock.now
+        #expect(await rig.run(request) == .done(nil))
+        #expect(rig.hands.actions.get() == [.type("a", into: nil), .type("b", into: nil), .type("c", into: nil)])
+        #expect(started.duration(to: .now) >= TypingPace.slowGap * 2)
+    }
+
+    @Test func slowTypingCutOffPartWayRePlans() async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "abcd")]), Plan(steps: [])]) {
+            $0.slowTypingApps = [testApp.bundleID!]
+        }
+        let pilot = rig.pilot
+        rig.hands.onPerform.set { action in
+            // The user takes over once two characters are in.
+            if action == .type("b", into: nil) { Task { await pilot.pause() } }
+        }
+        rig.resumeWhenPaused()
+        _ = await rig.run(request)
+        #expect(rig.hands.actions.get().count == 2, "the rest isn't typed")
+        #expect(rig.brain.requests.get().last?.replanReason?.hasPrefix("You took over in the middle of") == true)
+    }
+
+    @Test func droppedMeansMissingCharactersAndNothingElse() {
+        #expect(TypingPace.dropped(typed: "hello world", field: "helo wrld"))
+        #expect(TypingPace.dropped(typed: "hello", field: "h"))
+        #expect(!TypingPace.dropped(typed: "hello", field: ""), "nothing arrived: maybe the wrong place")
+        #expect(!TypingPace.dropped(typed: "hello", field: "hello"))
+        #expect(!TypingPace.dropped(typed: "hello", field: "Hello"), "autocorrected, not dropped")
+        #expect(!TypingPace.dropped(typed: "hello", field: "say helo"))
+        #expect(TypingPace.isSlow("com.example.slow", list: ["com.example.slow"]))
+        #expect(TypingPace.isSlow("com.example.slow.helper", list: ["com.example.slow"]))
+        #expect(!TypingPace.isSlow("com.example.slower", list: ["com.example.slow"]))
+    }
+}

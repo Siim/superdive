@@ -114,6 +114,16 @@ public actor Pilot {
     /// `inTheWay` and `focus` when what the Pilot knew went stale, kept until it checks the screen again: what
     /// `reobserve` compares the screen with.
     private var known: Known?
+    /// The step being attempted: what an action the user cut off was for (`fire`).
+    private var stepInFlight: Step?
+    /// The step in flight was cleared as risky (it may send or delete): any part of it that lands counts as fired
+    /// (`firedRisky`), also when the user cuts it off part-way or Stop ends it mid-way, so Stop never says "Nothing sent".
+    private var riskyInFlight = false
+    /// The Pilot's last action was select-all (cmd+a): a delete now deletes everything selected (`SafetyRules`).
+    private var selectedAll = false
+    /// The re-plan under way is the user's doing: they cut an action off part-way (`replan(after:)`). It doesn't count
+    /// against `maxReplans`.
+    private var replanByUser = false
 
     /// What the Pilot knew of the screen when it went stale.
     private struct Known {
@@ -360,6 +370,10 @@ public actor Pilot {
         unsettled = false
         focusDoubt = nil
         known = nil
+        stepInFlight = nil
+        riskyInFlight = false
+        selectedAll = false
+        replanByUser = false
         taskEffort = nil
         executed = 0
         history = []
@@ -591,8 +605,13 @@ public actor Pilot {
                 }
             }
 
-            guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
-            replans += 1
+            if replanByUser {
+                // The user took over part-way through an action: the plan didn't fail, so this re-plan is free.
+                replanByUser = false
+            } else {
+                guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
+                replans += 1
+            }
             // Stop reading the old turn first: its unexecuted steps never fire. Its failure is final once cancelled.
             current.cancel()
             if current.failure != nil {
@@ -721,6 +740,8 @@ public actor Pilot {
         while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
+            stepInFlight = step
+            defer { stepInFlight = nil }
             do {
                 // On the look that missed the target. Into the window it looked at: where the pointer is says nothing
                 // about where to look (the user may have moved it after their turn in a lesson). In a sensitive app, or
@@ -740,6 +761,8 @@ public actor Pilot {
                 // Paused since the step last looked: it looks again instead of scrolling on what it saw before.
             } catch let died as TurnDied {
                 return .replan(died.reason)
+            } catch let cut as PartlyDone {
+                return try await replan(after: cut)
             }
             // Retry the step within what the scrolls left of the budget.
             try checkLimits()
@@ -749,19 +772,36 @@ public actor Pilot {
         return result
     }
 
-    /// One pass through the per-step machine. A Brain turn that died before this step fired turns into a re-plan. A pass
-    /// that finished, or that fired whatever came of it (an outcome the screen didn't show), counts once against
-    /// `maxSteps`. A pass blocked before it acted doesn't, so a step retried after one counts once.
+    /// One pass through the per-step machine. A Brain turn that died before this step fired turns into a re-plan, and
+    /// so does an action the user cut off part-way (`PartlyDone`). A pass that finished, or that fired whatever came of
+    /// it (an outcome the screen didn't show), counts once against `maxSteps`. A pass blocked before it acted doesn't,
+    /// so a step retried after one counts once.
     private func attempt(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        stepInFlight = step
+        defer {
+            stepInFlight = nil
+            riskyInFlight = false
+        }
         let before = lastAction
         let result: StepResult
         do {
             result = try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly)
         } catch let died as TurnDied {
             result = .replan(died.reason)
+        } catch let cut as PartlyDone {
+            result = try await replan(after: cut)
         }
         if result == .done || lastAction != before { executed += 1 }
         return result
+    }
+
+    /// An action cut off part-way re-plans on a fresh look at the screen as the user leaves it: it waits out the
+    /// pause, so the Brain sees what the user did meanwhile and what of the action landed. The user caused it, so it
+    /// doesn't count against `maxReplans` (`replanByUser`).
+    private func replan(after cut: PartlyDone) async throws -> StepResult {
+        try await waitIfPaused()
+        replanByUser = true
+        return .replan(cut.reason, look: true)
     }
 
     /// The first of `contingencies` whose condition Jev sees as true, checked together on one fresh frame.
@@ -797,12 +837,17 @@ public actor Pilot {
             return try await waitUntil(step.doneWhen, timeout: settings.waitTimeout,
                                        failure: "Waited too long for \(step.doneWhen ?? "the screen")")
         case .scroll:
+            // A pane named ("the sidebar", "the message list") is found like a click's target and scrolled there. Not
+            // found, the front window's middle scrolls: the pane under the pointer isn't the one the step named.
+            if let target = step.target,
+               let result = try await targetedScroll(step, target: target, explicitOnly: explicitOnly) { return result }
             if let problem = try await readyUnaimed(focusMatters: false) { return problem }
             let mark = checkMark
             let front = await ports.accessibility.frontmostApp()
             // A risky step, or a sensitive app's window or focus where it lands, needs an OK first (`fireUnaimed`).
             if let problem = try await fireUnaimed(.scroll(step.direction ?? .down, at: nil), step: step, mark: mark,
-                                                   app: front, focusMatters: false, explicitOnly: explicitOnly) {
+                                                   app: front, focusMatters: false, preferPointer: step.target == nil,
+                                                   explicitOnly: explicitOnly) {
                 return problem
             }
             if step.risky { firedRisky = true }
@@ -824,30 +869,102 @@ public actor Pilot {
             if let now = await ports.accessibility.frontmostApp(), Self.sameApp(now.name, app) { return .done }
             return .replan("\(app) didn't come to the front.")
         case .key:
-            guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
-            if let problem = try await readyUnaimed(focusMatters: true) { return problem }
-            let mark = checkMark
-            let front = await ports.accessibility.frontmostApp()
-            // Keys go to the keyboard focus, as typing does, which may be in another app's menu or panel (its status
-            // item's) while `front` stays in front. They go where the step was decided (`decidedFocus`): another field,
-            // conversation or app since, while the Brain planned, re-plans (`drifted`).
-            let place = await decidedFocus()
-            // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is.
-            let sends = chord.key == "return"
-                ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
-            guard try await approve(step, risky: step.risky || sends, app: front, owners: [place.owner],
-                                    explicitOnly: explicitOnly) else { return .declined }
-            if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
-            if let problem = try await fireUnaimed(.keys(chord), step: step, mark: mark, app: front, focusMatters: true,
-                                                   explicitOnly: explicitOnly) {
-                return problem
-            }
-            if step.risky || sends { firedRisky = true }
-            return try await verifyDone(step, refire: nil)
+            return try await keyStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
         case .type:
             return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
         case .click, .doubleClick, .rightClick, .point:
             return try await targetStep(step, explicitOnly: explicitOnly)
+        }
+    }
+
+    /// A key step. What the chord would do is judged where it lands (the app in front and the keyboard focus), and judged
+    /// again before every later try to fire it: a pause or a takeover that cut it off before its key went down leaves
+    /// the user's changes behind (another selection, another focus), and Resume would otherwise press it on what the
+    /// Guard never saw. A check that raises the stakes asks again (`Clearance`): a delete that now takes several items, or
+    /// a different number of them.
+    private func keyStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
+        if let problem = try await readyUnaimed(focusMatters: true) { return problem }
+        var mark = checkMark
+        let deletes = SafetyRules.deletes(chord)
+        // Keys go to the keyboard focus, as typing does, which may be in another app's menu or panel (its status item's)
+        // while the app in front stays in front. They go where the step was decided (`decidedFocus`): another field,
+        // conversation or app since, while the Brain planned, re-plans (`drifted`).
+        let place = await decidedFocus()
+        var clearance = Clearance()
+        while true {
+            let front = await ports.accessibility.frontmostApp()
+            // The focus now, read in a sensitive app too: a password prompt over System Settings has the focus while
+            // System Settings stays in front.
+            let focused = await ports.accessibility.focusedElement()
+            let focus = focused?.ownerBundleID
+            // Return or Space on a password or permission prompt would answer it: that is the user's alone.
+            if SafetyRules.isSystemPrompt([front?.bundleID, focus]) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+            // Disk Utility's Erase, Partition and Restore by key, or the Return or Space that answers their sheets.
+            if let refusal = SafetyRules.refusal(chord: chord, apps: [front?.bundleID, focus]) {
+                throw SuperdiveError.refused(refusal)
+            }
+            // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is.
+            let sends = chord.key == "return"
+                ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
+            // Deletes and sends by key are risky by rule, whatever the plan says, and so is a delete after select-all
+            // unless it only clears a text field. Deleting several selected items is, whatever the key: plain Delete in
+            // Mail's message list deletes all of them. That shows how many, on a card that never counts down.
+            let wipes = selectedAll && deletes && !SafetyRules.clearsOnlyAField(focused)
+            let flagged = step.risky || sends || wipes || SafetyRules.isRisky(chord, app: front?.bundleID)
+            let many = deletes && !SafetyRules.editsText(focused)
+                ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
+            let risky = flagged || many != nil
+            let explicitly = many != nil || SafetyRules.isEditorTerminal(focused)
+            let sensitive = explicitly || isSensitive(front, owners: [place.owner])
+            if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many) {
+                guard try await approve(step, risky: risky, app: front, owners: [place.owner], explicitly: explicitly,
+                                        explicitOnly: explicitOnly) else { return .declined }
+                clearance.cleared(risky: risky, sensitive: sensitive, many: many,
+                                  mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly))
+            }
+            if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
+            riskyInFlight = risky
+            do {
+                try await fire(.keys(chord), pauseMark: mark)
+            } catch is Interrupted {
+                // Paused or held before the key went down: the screen is checked again (the same app still in front,
+                // the focus where it was), then the chord is judged again.
+                switch try await reobserve(app: front, focusMatters: true) {
+                case .problem(let result): return result
+                case .ready(let fresh): mark = fresh
+                }
+                continue
+            }
+            report(Self.timingKind(step), act: lastActDuration)
+            if risky { firedRisky = true }
+            return try await verifyDone(step, refire: nil)
+        }
+    }
+
+    /// What the Guard has cleared of a step that is judged again before it fires (a click's target found again, a key
+    /// after a pause). A check that raises the stakes asks again: a risky step the Guard wasn't asked about, a sensitive
+    /// one whose OK wasn't explicit (a countdown for a risky label doesn't cover it), or a delete of several selected
+    /// items whose number isn't the one the Guard saw (the user selected more, or others, meanwhile).
+    private struct Clearance {
+        /// Through `approve` at all (a step that needs no Guard passes it at once).
+        var asked = false
+        var guarded = false
+        var explicitOK = false
+        var many: ManyItems?
+
+        func needsAsking(risky: Bool, sensitive: Bool, many: ManyItems?) -> Bool {
+            let needsGuard = risky || sensitive
+            return !asked || (needsGuard && !guarded) || (sensitive && !explicitOK)
+                || (many != nil && many != self.many)
+        }
+
+        mutating func cleared(risky: Bool, sensitive: Bool, many: ManyItems?, mode: ConfirmMode) {
+            let needsGuard = risky || sensitive
+            asked = true
+            guarded = guarded || needsGuard
+            explicitOK = explicitOK || (needsGuard && mode == .explicit)
+            if needsGuard { self.many = many }
         }
     }
 
@@ -860,6 +977,9 @@ public actor Pilot {
         /// another (another row's Delete, Send in another conversation), nor a countdown for a sensitive app. Risk is
         /// judged on every look, since each may find another control.
         var approved: (role: String?, label: String?, point: CGPoint, window: String?, owners: [String?], app: AppInfo?)?
+        /// The selected items that OK covers deleting (`manyItemsSelected`): a delete that now takes several, or another
+        /// number of them, asks again.
+        var approvedMany: ManyItems?
         var stale = 0
         while true {
             let located: Located
@@ -883,6 +1003,15 @@ public actor Pilot {
             let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
             let app = located.observation.app
+            // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do.
+            let apps = [app?.bundleID] + owners
+            if SafetyRules.isSystemPrompt(apps) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+            if let refusal = SafetyRules.refusal(control: label, target: target, apps: apps) {
+                throw SuperdiveError.refused(refusal)
+            }
+            // Deleting several selected items needs an explicit OK, on a card that says how many.
+            let many = risky && SafetyRules.deletesSelection(label: label, target: target)
+                ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart.
             var given: (window: String?, owners: [String?])?
@@ -891,12 +1020,14 @@ public actor Pilot {
                 let window = here.window
                 let found = (role: located.element?.role, label: label, point: located.point, window: window,
                              owners: owners, app: app)
-                if approved.map({ $0 != found }) ?? true {
+                if (approved.map({ $0 != found }) ?? true) || (many != nil && many != approvedMany) {
                     guard try await approve(Self.asFound(step, label: label, owners: owners, app: app), risky: risky,
-                                            app: app, owners: owners, explicitOnly: explicitOnly) else {
+                                            app: app, owners: owners, explicitly: many != nil,
+                                            explicitOnly: explicitOnly) else {
                         return .declined
                     }
                     approved = found
+                    approvedMany = many
                 }
                 given = here
             }
@@ -921,6 +1052,7 @@ public actor Pilot {
             // same actuation twice would be a second click. The focus is read first, to tell whether the click moved it.
             let other = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: true)
             let before = !risky && step.doneWhen != nil && other != action ? await readFocus() : nil
+            riskyInFlight = risky
             do {
                 try await fire(action, pauseMark: located.pauseMark)
             } catch is Interrupted {
@@ -934,9 +1066,51 @@ public actor Pilot {
         }
     }
 
+    /// A scroll step that names where to scroll ("the sidebar", "the message list"): the place is found like a click's
+    /// target (Jev's box, snapped to the control under it) and scrolled there, so that pane moves, never whatever the
+    /// pointer was left over. Nil when the place can't be found: the step scrolls the middle of the front window instead
+    /// (`scrollPoint` without `preferPointer`). A risky step, or a sensitive app's window or focus where it lands
+    /// (`scrollOwners`), needs an OK for those owners first, as an unaimed scroll does (`fireUnaimed`).
+    private func targetedScroll(_ step: Step, target: String, explicitOnly: Bool) async throws -> StepResult? {
+        let direction = step.direction ?? .down
+        /// The owners the Guard's last OK covers.
+        var approved: [String?]?
+        while true {
+            let located: Located
+            switch try await locate(step, target: target, askDone: true, askRisk: false) {
+            case .result(.blocked(_, missing: true)), .result(.replan(_, look: true)):
+                emit(.note("Couldn't find \(target): scrolling the front window"))
+                return nil
+            case .result(let result): return result
+            case .found(let found): located = found
+            }
+            let app = located.observation.app
+            let owners = await scrollOwners(direction, at: located.point)
+            if owners != approved, step.risky || isSensitive(app, owners: owners) {
+                guard try await approve(step, risky: step.risky, app: app, owners: owners,
+                                        explicitOnly: explicitOnly) else { return .declined }
+                approved = owners
+                // Where it lands may have changed while the Guard asked: found again, and asked again for that.
+                if await scrollOwners(direction, at: located.point) != owners { continue }
+            }
+            emit(.target(located.element?.frame ?? located.box, label: located.element?.label ?? target))
+            do {
+                try await fire(.scroll(direction, at: located.point), pauseMark: located.pauseMark)
+            } catch is Interrupted {
+                continue
+            }
+            if step.risky { firedRisky = true }
+            report(.scroll, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime,
+                   act: lastActDuration)
+            return try await verifyDone(step, refire: nil)
+        }
+    }
+
     /// `moved` counts the times the target was found again because it changed before typing.
     private func typeStep(_ step: Step, userDirected: Bool, explicitOnly: Bool, moved: Int = 0) async throws -> StepResult {
         let text = step.text ?? ""
+        // A command that wipes files or disks, or runs as an administrator, is never typed: no card, the user does it.
+        if let refusal = SafetyRules.refusal(typing: text) { throw SuperdiveError.refused(refusal) }
         var into: CGPoint?
         var field: UIElement?
         /// The apps that own what is typed into, when known (`owners(of:)`).
@@ -986,13 +1160,18 @@ public actor Pilot {
             owners = [field?.ownerBundleID]
         }
         if field?.isSecure == true { throw SuperdiveError.refused("Superdive doesn't type into password fields.") }
+        if SafetyRules.isSystemPrompt([app?.bundleID] + owners) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+        if let refusal = SafetyRules.refusal(typing: text, into: field, apps: [app?.bundleID] + owners) {
+            throw SuperdiveError.refused(refusal)
+        }
         // A typed newline sends in chat apps, as Return does (`mightSend`).
         // Any line break (\n, \r, \r\n, U+2028 …) becomes a Return press.
         let breaksLine = text.contains(where: \.isNewline)
         let sends = breaksLine ? await mightSend(userDirected: userDirected, app: app, owners: owners) : false
         let risky = step.risky || sends
         let asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
-        guard try await approve(asked, risky: risky, app: app, owners: owners, explicitOnly: explicitOnly) else {
+        guard try await approve(asked, risky: risky, app: app, owners: owners,
+                                explicitly: SafetyRules.isEditorTerminal(field), explicitOnly: explicitOnly) else {
             return .declined
         }
         // Waiting for the plan and the OK may take long. Another app in front, the target's region changed, or the same
@@ -1017,8 +1196,11 @@ public actor Pilot {
         } else if let place, await drifted(from: app, focus: place) {
             return .replan(Self.driftedReason, look: true)
         }
+        // An app on the user's slow-typing list gets one character at a time.
+        let slow = TypingPace.isSlow(app?.bundleID, list: settings.slowTypingApps)
+        riskyInFlight = risky
         do {
-            try await fire(.type(text, into: into), pauseMark: pauseMark)
+            try await type(text, into: into, slow: slow, pauseMark: pauseMark)
         } catch is Interrupted {
             // Paused or held before typing: a target is found again; typing at the focus checks the screen and the
             // focus again first (`readyUnaimed`), then reads the focus again.
@@ -1034,15 +1216,79 @@ public actor Pilot {
         guard let doneWhen = step.doneWhen else {
             if !breaksLine, let value = await ports.accessibility.focusedValue(),
                !Self.squash(value).contains(Self.squash(text)) {
+                if try await retypeIfDropped(text, slow: slow, typedInto: field, pauseMark: pauseMark) { return .done }
                 return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).")
             }
             return .done
         }
         if case .replan = try await verifyDone(step, refire: nil) {
+            // Characters that went missing may be why the condition didn't show: typed over once, it is checked again.
+            if !breaksLine, try await retypeIfDropped(text, slow: slow, typedInto: field, pauseMark: pauseMark),
+               try await verifyDone(step, refire: nil) == .done {
+                return .done
+            }
             // The condition first: the reason is cut at 500 characters, and the typed text is in the history line.
             return .replan("Typed into \(step.target ?? "the field"), but \"\(doneWhen)\" didn't show (outcome unknown).")
         }
         return .done
+    }
+
+    /// Characters went missing: the app couldn't take them that fast. When the focused field holds nothing but what
+    /// arrived of `text`, it is typed over once, slowly (`retypeSlowly`), before a re-plan. Returns whether the field
+    /// shows the text now. Never after typing that was already slow (`slow`), and only in the field the text went to
+    /// (`typedInto`, as read before typing or found as the step's target).
+    private func retypeIfDropped(_ text: String, slow: Bool, typedInto: UIElement?, pauseMark: Int) async throws -> Bool {
+        guard !slow, let typedInto, let value = await ports.accessibility.focusedValue(),
+              TypingPace.dropped(typed: text, field: value) else {
+            return false
+        }
+        return try await retypeSlowly(text, typedInto: typedInto, pauseMark: pauseMark)
+    }
+
+    /// Types `text` at the focus, or into `into` (clicked first): in one action, or for an app that drops fast input
+    /// (`slow`) one character at a time, `TypingPace.slowGap` apart. Paused part-way through slow typing, what was typed
+    /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in (or the
+    /// typing continues an action `begun` before it), the rest is one action under way, as fast typing is one event: a
+    /// Brain turn that dies meanwhile doesn't cut it off (`fire`).
+    private func type(_ text: String, into: CGPoint?, slow: Bool, pauseMark: Int, begun: Bool = false) async throws {
+        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark, begun: begun) }
+        let started = ContinuousClock.now
+        var typed = 0
+        for character in text {
+            if typed > 0 { try await Task.sleep(for: TypingPace.slowGap) }
+            do {
+                try await fire(.type(String(character), into: typed == 0 ? into : nil), pauseMark: pauseMark,
+                               begun: begun || typed > 0)
+            } catch is Interrupted where typed > 0 {
+                throw PartlyDone(reason: Self.cutOffReason(stepInFlight))
+            }
+            typed += 1
+            // Part of a risky text is in: should Stop or a cut end the rest, it wasn't "Nothing sent".
+            if riskyInFlight { firedRisky = true }
+        }
+        lastActDuration = started.duration(to: .now)
+    }
+
+    /// Selects what arrived of `text` in the focused text field and types it all again, one character at a time: once,
+    /// before a re-plan, and only when no pause since the step's look (`pauseMark`) made what it knows stale. The focus
+    /// must still be the field typed into (`typedInto`): a form that moved it on to the next field holds the overflow
+    /// there (`TypingPace.isSameField`). Returns whether the field shows the text now.
+    private func retypeSlowly(_ text: String, typedInto: UIElement, pauseMark: Int) async throws -> Bool {
+        guard let field = await ports.accessibility.focusedElement(), !field.isSecure,
+              TypingPace.fieldRoles.contains(field.role) || field.subrole == "AXSearchField",
+              TypingPace.isSameField(field, as: typedInto) else { return false }
+        emit(.note("Some characters didn't arrive: typing it again, slowly"))
+        do {
+            try await fire(.keys(KeyChord(modifiers: [.command], key: "a")), pauseMark: pauseMark)
+            // Selected: typing it over is the rest of this action.
+            try await type(text, into: nil, slow: true, pauseMark: pauseMark, begun: true)
+        } catch is Interrupted {
+            return false
+        }
+        report(.type, act: lastActDuration)
+        try await settleAfterAction()
+        guard let value = await ports.accessibility.focusedValue() else { return false }
+        return Self.squash(value).contains(Self.squash(text))
     }
 
     // MARK: - Locate (OBSERVE + GROUND)
@@ -1539,10 +1785,11 @@ public actor Pilot {
     // MARK: - CONFIRM
 
     /// `app` is the frontmost app and `owners` the bundle IDs of the apps owning what the step acts on, when known: any
-    /// of them being a sensitive app makes the step sensitive.
-    private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [],
+    /// of them being a sensitive app makes the step sensitive. So does `explicitly` (several items deleted at once, an
+    /// editor's terminal): such a step always needs an explicit OK, whatever the approval mode.
+    private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [], explicitly: Bool = false,
                          explicitOnly: Bool) async throws -> Bool {
-        let sensitive = isSensitive(app, owners: owners)
+        let sensitive = explicitly || isSensitive(app, owners: owners)
         guard risky || sensitive else { return true }
         // The Guard sees a step only once its whole turn has arrived: a turn cut off mid-plan re-plans instead.
         if let feed {
@@ -1588,14 +1835,31 @@ public actor Pilot {
     /// Owners matter for apps that aren't frontmost: a menu-bar status item, the menu it opens, or a panel on top
     /// belongs to its own app (a password manager) while another app stays in front. With no known owner it goes by
     /// `app`. A bundle ID under a sensitive one ("com.apple.Passwords.MenuBarExtra", a helper app shipped inside
-    /// Passwords) counts as that app.
+    /// Passwords) counts as that app. The built-in ones count whatever the saved settings list.
     private func isSensitive(_ app: AppInfo?, owners: [String?]) -> Bool {
-        let sensitive = settings.sensitiveApps
+        let sensitive = settings.sensitiveApps + PilotSettings.builtInSensitiveApps
         func matches(_ bundleID: String?) -> Bool {
             guard let bundleID else { return false }
             return sensitive.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
         }
         return matches(app?.bundleID) || owners.contains(where: matches)
+    }
+
+    /// Several selected items a delete would take at once: how many, when the view says.
+    private struct ManyItems: Equatable {
+        var count: Int?
+    }
+
+    /// Whether a delete in `app` may delete several items at once: the focused list or view has more than one selected,
+    /// or, for a delete already flagged (`unreadMayBeMany`: Move to Trash), it is Finder and the selection can't be read
+    /// (some of its views don't say), so it may be many files. Nil when it takes one item at most.
+    private func manyItemsSelected(in app: AppInfo?, unreadMayBeMany: Bool) async -> ManyItems? {
+        guard let count = await ports.accessibility.selectedItemCount() else {
+            return unreadMayBeMany && app?.bundleID == SafetyRules.finder ? ManyItems(count: nil) : nil
+        }
+        guard count > 1 else { return nil }
+        emit(.note("Deletes \(count) items"))
+        return ManyItems(count: count)
     }
 
     // MARK: - FIRE
@@ -1605,12 +1869,28 @@ public actor Pilot {
     /// The step's Brain turn died (cut off, bad line, process gone) before the step fired.
     private struct TurnDied: Error { let reason: String }
 
+    /// The user cut an action off part-way (`ActionInterrupted.partial`): part of it happened, so doing it again would
+    /// repeat that. The step re-plans once the pause is over (`replan(after:)`).
+    private struct PartlyDone: Error { let reason: String }
+
+    static func cutOffReason(_ step: Step?) -> String {
+        "You took over in the middle of \"\(step?.summary ?? "the step")\", and only part of it happened."
+    }
+
     /// Posts one action. A pause since `pauseMark` (the pause count of the look it was decided on) means what was seen
     /// is stale: throws `Interrupted`, and the step looks again. So does an action Hands held back (`ActionHeld`: the
     /// user gave input during their turn after that look), without pausing the task: the user only did what they were
     /// shown, and a look costs less than a Resume. Secure input (a password field has the keyboard) pauses it first,
     /// checked again after every pause: the user may have gone into one meanwhile.
-    private func fire(_ action: Action, pauseMark: Int) async throws {
+    ///
+    /// An action the user cut off while it was being posted (`ActionInterrupted`: a takeover, Stop or a locked screen)
+    /// pauses the task and is recorded. Cut off before anything landed (a glide), it throws `Interrupted` and the step
+    /// looks again after Resume; cut off part-way, it throws `PartlyDone` and the step re-plans. Stopped meanwhile, the
+    /// task ends: it never pauses then.
+    ///
+    /// `begun`: the action continues one under way (slow typing's next character), which a Brain turn that died since
+    /// doesn't cut off: only the steps after it are dropped.
+    private func fire(_ action: Action, pauseMark: Int, begun: Bool = false) async throws {
         repeat {
             if ports.accessibility.isSecureInputActive(), !paused {
                 pause()
@@ -1619,7 +1899,7 @@ public actor Pilot {
             try await waitIfPaused()
         } while ports.accessibility.isSecureInputActive() && current != nil
         if pauseMark != pauseCount { throw Interrupted() }
-        if let failure = feed?.failure { throw TurnDied(reason: failure) }
+        if !begun, let failure = feed?.failure { throw TurnDied(reason: failure) }
         let started = ContinuousClock.now
         do {
             try await ports.hands.perform(action)
@@ -1627,6 +1907,30 @@ public actor Pilot {
             // Nothing happened. What the step was decided on is stale, as after a pause: it looks again first.
             markStale()
             throw Interrupted()
+        } catch let cut as ActionInterrupted {
+            // Looks must come after what of it went out, as after any action (the epoch rule).
+            let cutAt = ContinuousClock.now
+            lastAction = cutAt
+            lastActDuration = started.duration(to: cutAt)
+            // Part of a risky action landed (the Return of "Hi\nSee you at 5"): Stop can't say nothing was sent.
+            if cut.partial, riskyInFlight { firedRisky = true }
+            // Stopped as it was cut off (Stop while the brake was on): the task ends, and a pause now would outlive it.
+            try Task.checkCancellation()
+            // User input wins: the task is theirs until Resume, which looks again before acting. A takeover's own
+            // pause may not have arrived yet; a locked screen's never does.
+            if !paused { pause() }
+            if pauseMark == pauseCount { markStale() }
+            let summary = stepInFlight?.summary ?? "the step"
+            emit(.note("Interrupted: \(summary)"))
+            history.append(cut.partial ? "Interrupted part-way when the user took over: \(summary)"
+                                       : "Interrupted before it acted when the user took over: \(summary)")
+            guard cut.partial else { throw Interrupted() }
+            // Part of it landed: the screen is its doing, as after any action.
+            inTheWay = nil
+            focus = nil
+            unsettled = true
+            selectedAll = false
+            throw PartlyDone(reason: Self.cutOffReason(stepInFlight))
         }
         // The cutoff for looks is once the action's last input was posted, not when it began: a frame from the pointer's
         // glide to the target shows the screen before the click.
@@ -1640,21 +1944,28 @@ public actor Pilot {
         unsettled = true
         // A scroll leaves the focus where it was; any other action puts it where the plan wants it.
         if case .scroll = action {} else { focusDoubt = nil }
+        // Select-all makes the next delete delete everything selected; anything else but a scroll ends that.
+        switch action {
+        case .keys(let chord): selectedAll = SafetyRules.isSelectAll(chord)
+        case .scroll: break
+        default: selectedAll = false
+        }
     }
 
     /// Fires an action with no target to find again (keys, a scroll, opening an app). When a pause or a held action made
     /// what the step was decided on stale since `mark` (its check mark, `readyUnaimed`), it checks the screen again
-    /// (`reobserve`) and fires only when that finds nothing in the way, as often as that happens. A scroll is guarded
-    /// where each attempt lands (`scrollOwners`): a risky step, or a sensitive app's window or focus there, needs an OK
-    /// for those owners, aimed again once given. Returns why the step can't go on, or nil once it fired.
+    /// (`reobserve`) and fires only when that finds nothing in the way, as often as that happens. A scroll is aimed as
+    /// it fires (`aimed`), under the pointer only with `preferPointer`, and guarded where each attempt lands
+    /// (`scrollOwners`): a risky step, or a sensitive app's window or focus there, needs an OK for those owners, aimed
+    /// again once given. Returns why the step can't go on, or nil once it fired.
     private func fireUnaimed(_ action: Action, step: Step, mark: Int, app: AppInfo?, focusMatters: Bool,
-                             explicitOnly: Bool) async throws -> StepResult? {
+                             preferPointer: Bool = true, explicitOnly: Bool) async throws -> StepResult? {
         var mark = mark
         /// The owners the Guard's last OK for a scroll covers.
         var approved: [String?]?
         while true {
             // Aimed as it fires: after a pause or the OK, where the pointer is now.
-            let next = await aimed(action)
+            let next = await aimed(action, preferPointer: preferPointer)
             if case .scroll(let direction, let point) = next {
                 let owners = await scrollOwners(direction, at: point)
                 if owners != approved, step.risky || isSensitive(app, owners: owners) {
@@ -1698,9 +2009,9 @@ public actor Pilot {
     }
 
     /// `action` with a scroll that has no point aimed (`scrollPoint`).
-    private func aimed(_ action: Action) async -> Action {
+    private func aimed(_ action: Action, preferPointer: Bool) async -> Action {
         guard case .scroll(let direction, nil) = action else { return action }
-        return .scroll(direction, at: await scrollPoint(preferPointer: true))
+        return .scroll(direction, at: await scrollPoint(preferPointer: preferPointer))
     }
 
     /// Where a scroll without a target goes: into the front app's focused window, never wherever the pointer was left
@@ -2026,6 +2337,8 @@ public actor Pilot {
     }
 
     private func waitIfPaused() async throws {
+        // A stopped task never waits on a pause: nothing would end it (`stop` releases only the waiters it finds).
+        try Task.checkCancellation()
         while paused {
             await withCheckedContinuation { waiters.append($0) }
         }

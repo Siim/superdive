@@ -55,12 +55,19 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var deepEffort: String = "xhigh"
     /// Bundle IDs where every action needs an explicit OK (terminals, password managers, System Settings), whether the
     /// app is frontmost, owns the control acted on or has keyboard focus, or owns the window a click lands on. A bundle
-    /// ID under a listed one ("com.apple.Passwords.MenuBarExtra") counts as that app.
-    public var sensitiveApps: [String] = [
+    /// ID under a listed one ("com.apple.Passwords.MenuBarExtra") counts as that app. The built-in ones
+    /// (`builtInSensitiveApps`) count whatever this says: a copy saved before one was added lacks it.
+    public var sensitiveApps: [String] = PilotSettings.builtInSensitiveApps
+    /// The apps that are always sensitive.
+    public static let builtInSensitiveApps: [String] = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
         "com.apple.systempreferences", "com.apple.Passwords", "com.1password.1password", "com.agilebits.onepassword7",
         "com.bitwarden.desktop", "com.apple.keychainaccess",
+        "com.apple.DiskUtility", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm",
     ]
+    /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
+    /// apart. Elsewhere, characters found missing after typing are typed again once at that pace before re-planning.
+    public var slowTypingApps: [String] = []
 
     public init() {}
 }
@@ -96,6 +103,7 @@ extension PilotSettings {
         try read(.replanEffort, &replanEffort)
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
+        try read(.slowTypingApps, &slowTypingApps)
     }
 }
 

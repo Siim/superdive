@@ -6,11 +6,15 @@ import Synchronization
 /// Watches the user's mouse and keyboard while Superdive acts, with a listen-only session event tap on its own thread.
 ///
 /// Events tagged with `SuperdiveEventTag`, pointer jitter up to 3 pt and mouse events inside `excludedRects` or where
-/// `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape presses within 600 ms call
-/// `onDoubleEscape` instead (the first Escape alone calls nothing). While `passive`, only the double Escape counts, and
+/// `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape presses within 1 s call
+/// `onDoubleEscape` instead (the first Escape alone calls nothing). While `escapeOnly` (no task runs: the user is talking
+/// a request in), only the double Escape counts and nothing else is watched for. While `passive`, only the double
+/// Escape counts, and
 /// a click, scroll or key that would have been a takeover is timed (`passiveInputAt`); while `pointerFree`, pointer
 /// moves are the user's (a click, scroll or key is a takeover then); while `reviewing`, pointer travel is the user's and
 /// a click, scroll or key away from the HUD calls `onLeftReview`.
+/// A takeover engages `brake` right on the tap's thread, before `onTakeover`: the action in flight stops at its next
+/// event without waiting for any hop. Any input of the user's at all, over the HUD too, is timed (`userInputAt`).
 /// Callbacks run on the monitor's thread; hop to your own actor in them.
 public final class TakeoverMonitor: Sendable {
     public typealias Callback = @Sendable () -> Void
@@ -25,6 +29,9 @@ public final class TakeoverMonitor: Sendable {
         var pointerGraceUntil: ContinuousClock.Instant?
         /// See `passiveInputAt`.
         var passiveInputAt: ContinuousClock.Instant?
+        /// See `userInputAt`.
+        var userInputAt: ContinuousClock.Instant?
+        var brake: ActionBrake?
     }
 
     private final class Running: @unchecked Sendable {
@@ -51,6 +58,12 @@ public final class TakeoverMonitor: Sendable {
         set { state.withLock { $0.isExcluded = newValue } }
     }
 
+    /// No task runs: only Escape twice counts, as a stop (`TakeoverFilter.escapeOnly`).
+    public var escapeOnly: Bool {
+        get { state.withLock { $0.filter.escapeOnly } }
+        set { state.withLock { $0.filter.escapeOnly = newValue } }
+    }
+
     /// The user is meant to act (a teach step): only Escape twice counts.
     public var passive: Bool {
         get { state.withLock { $0.filter.passive } }
@@ -72,6 +85,17 @@ public final class TakeoverMonitor: Sendable {
 
     public func clearPassiveInput() {
         state.withLock { $0.passiveInputAt = nil }
+    }
+
+    /// When the user last gave any input, takeover or not, over the HUD included (`TakeoverFilter.lastUserInput`).
+    public var userInputAt: ContinuousClock.Instant? {
+        state.withLock { $0.userInputAt }
+    }
+
+    /// Engaged by every takeover, on the tap's thread before `onTakeover` runs: user input wins mid-action.
+    public var brake: ActionBrake? {
+        get { state.withLock { $0.brake } }
+        set { state.withLock { $0.brake = newValue } }
     }
 
     /// Whether an action decided on a look at the screen taken at `lastLook` (nil: none) is blind to the user's input
@@ -127,15 +151,17 @@ public final class TakeoverMonitor: Sendable {
         .rightMouseDragged, .otherMouseDragged, .scrollWheel, .keyDown, .flagsChanged,
     ].reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
 
-    /// Creates the tap and starts listening. Does nothing when already started.
+    /// Creates the tap and starts listening. Already started (watching for Escape twice while the user talked), it only
+    /// starts over from where the pointer is now, as a new tap would.
     /// Throws `SuperdiveError.permission("Input Monitoring")` when macOS refuses the tap.
     public func start() throws {
-        if running.withLock({ $0 != nil }) { return }
         let pointer = CGEvent(source: nil)?.location
         state.withLock { state in
             state.filter.reset(anchor: pointer)
             state.passiveInputAt = nil
+            state.userInputAt = nil
         }
+        if running.withLock({ $0 != nil }) { return }
 
         let box = Running()
         let ready = DispatchSemaphore(value: 0)
@@ -182,7 +208,8 @@ public final class TakeoverMonitor: Sendable {
 
     // MARK: Tap
 
-    fileprivate func handle(type: CGEventType, event: CGEvent) {
+    /// One event from the tap (tests feed events they made).
+    func handle(type: CGEventType, event: CGEvent) {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if let tap = running.withLock({ $0?.tap }) { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -202,11 +229,15 @@ public final class TakeoverMonitor: Sendable {
                 isSynthetic: event.getIntegerValueField(.eventSourceUserData) == SuperdiveEventTag, isExcluded: excluded,
                 inPointerGrace: state.pointerGraceUntil.map { now < $0 } ?? false)
             let passiveBefore = state.filter.lastPassiveInput
+            let inputBefore = state.filter.lastUserInput
             let decision = state.filter.handle(input)
             if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
+            if state.filter.lastUserInput != inputBefore { state.userInputAt = now }
             switch decision {
             case .ignore: return (decision, nil)
-            case .takeover: return (decision, state.onTakeover)
+            case .takeover:
+                state.brake?.engage()
+                return (decision, state.onTakeover)
             case .doubleEscape: return (decision, state.onDoubleEscape)
             case .leftReview: return (decision, state.onLeftReview)
             }

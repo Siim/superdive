@@ -83,6 +83,22 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
     }
 
+    /// How many items the focused list, outline, table or icon view has selected (Finder's files), nil when unknown. The
+    /// focus may be a row or cell inside the view, so its parent is asked too.
+    public func selectedItemCount() async -> Int? {
+        await onQueue {
+            guard var element = self.focusedAXElement() else { return nil }
+            for _ in 0..<2 {
+                for name in ["AXSelectedRows", "AXSelectedChildren"] {
+                    if let items = AX.attribute(element, name) as? [AnyObject] { return items.count }
+                }
+                guard let parent = AX.element(AX.attribute(element, AX.parent)) else { return nil }
+                element = parent
+            }
+            return nil
+        }
+    }
+
     public func focusedWindowTitle() async -> String? {
         await onQueue { self.focusedWindow().flatMap { AX.string(AX.attribute($0, AX.title)) } }
     }
@@ -154,7 +170,13 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     /// The vertical scroll position (0 top … 1 bottom) of the scroll area under `point`, or nil.
     public func verticalScrollPosition(at point: CGPoint) async -> Double? {
-        await onQueue {
+        await scrollPane(at: point)?.position
+    }
+
+    /// The scroll area under `point`, or nil when there is none: its position, and whether the keyboard focus is in it.
+    public func scrollPane(at point: CGPoint) async -> ScrollPane? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        return await onQueue {
             var raw: AXUIElement?
             guard AXUIElementCopyElementAtPosition(self.systemWide, Float(point.x), Float(point.y), &raw) == .success else { return nil }
             var current = raw
@@ -163,14 +185,58 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                 let values = AX.values(element, [AX.role, AX.parent, AX.verticalScrollBar])
                 let role = AX.string(values[0])
                 if role == "AXScrollArea" {
-                    guard let bar = AX.element(values[2]) else { return nil }
-                    return AX.double(AX.attribute(bar, AX.value))
+                    let position = AX.element(values[2]).flatMap { AX.double(AX.attribute($0, AX.value)) }
+                    return ScrollPane(position: position, holdsFocus: self.focusIsInside(element))
                 }
                 if let role, AXRules.boundaryRoles.contains(role) { return nil }
                 current = AX.element(values[1])
             }
             return nil
         }
+    }
+
+    /// Whether the keyboard focus is `area` or inside it. On `queue`.
+    private func focusIsInside(_ area: AXUIElement) -> Bool {
+        var current = focusedAXElement()
+        for _ in 0..<40 {
+            guard let element = current else { return false }
+            if CFEqual(element, area) { return true }
+            current = AX.element(AX.attribute(element, AX.parent))
+        }
+        return false
+    }
+
+    /// Where a scroll that names no point goes (`CGEventHands`): under the pointer while it is over a window of the app
+    /// in front, otherwise in the middle of that app's frontmost window on screen. Nil when it has none: a scroll is never
+    /// aimed over another app's window.
+    public func unaimedScrollPoint() async -> CGPoint? {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let pointer = CGEvent(source: nil)?.location
+        return await onQueue {
+            guard let front = self.frontmostAppOnQueue()?.pid, let pointer else { return nil }
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] ?? []
+            return Self.unaimedScrollPoint(pointer: pointer, front: front, windows: windows, screens: AX.screensBounds(),
+                                           excluding: me)
+        }
+    }
+
+    /// `unaimedScrollPoint` over `windows` (front to back, as `CGWindowListCopyWindowInfo` lists them), for the app with
+    /// pid `front`, on `screens`.
+    static func unaimedScrollPoint(pointer: CGPoint, front: pid_t, windows: [[String: Any]], screens: CGRect,
+                                   excluding excluded: pid_t) -> CGPoint? {
+        if windowOwnerPID(at: pointer, in: windows, excluding: excluded) == front { return pointer }
+        for window in windows {
+            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == front,
+                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0 == 0 else { continue }
+            if let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
+            guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
+            let visible = frame.intersection(screens)
+            guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { continue }
+            return CGPoint(x: visible.midX, y: visible.midY)
+        }
+        return nil
     }
 
     /// Brings `pid` to the front through Accessibility. Works when a background process can't activate apps itself.
@@ -521,5 +587,18 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
             budget -= walked
         }
         return matches
+    }
+}
+
+/// The scroll area under a point (`AXAccessibility.scrollPane(at:)`).
+public struct ScrollPane: Sendable, Equatable {
+    /// Its vertical position, 0 top … 1 bottom; nil without a readable vertical scroll bar.
+    public var position: Double?
+    /// Whether the keyboard focus is in it, so Home, End and cmd+arrow reach it.
+    public var holdsFocus: Bool
+
+    public init(position: Double?, holdsFocus: Bool) {
+        self.position = position
+        self.holdsFocus = holdsFocus
     }
 }
