@@ -15,6 +15,7 @@ struct CLI {
             case "point": try await PointCommand.run(Options(rest))
             case "run": exit(try await RunCommand.run(Options(rest)))
             case "bench": try await BenchCommand.run(Options(rest))
+            case "listen": exit(try await ListenCommand.run(Options(rest)))
             case "-h", "--help", "help": usage(status: 0)
             default: usage()
             }
@@ -31,6 +32,7 @@ struct CLI {
           point "<thing>" [--repeat N]       Find a target on the live screen and show the control it snaps to
           run "<request>" [--brain claude-code|codex|antigravity|none] [--model M] [--effort E] [--cursor instant|fast|slow]
               [--takeover off]               Do a task end to end; asks y/N before risky steps
+          listen [--brain …]                 Talk: each committed sentence runs as a task; say "stop" to stop it
           bench                              Capture fps, encode, Jev and Accessibility timings
 
         Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
@@ -62,24 +64,9 @@ struct Options {
     func int(_ name: String, default value: Int) -> Int { flags[name].flatMap(Int.init) ?? value }
 }
 
-/// Keys from the environment or the private dev file. Never printed.
+/// Keys from the Keychain, the environment or the private dev file (KeyStore's order). Never printed.
 enum DevKeys {
-    static var jev: String? { value(["JEV_API_KEY", "TYPESAFE_API_KEY"]) }
-    static var elevenLabs: String? { value(["ELEVENLABS_API_KEY"]) }
-
-    static func value(_ names: [String]) -> String? {
-        let environment = ProcessInfo.processInfo.environment
-        for name in names { if let value = environment[name], !value.isEmpty { return value } }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        for path in [".config/superdive/dev.env", ".config/skyclone/dev.env"] {
-            guard let text = try? String(contentsOf: home.appendingPathComponent(path), encoding: .utf8) else { continue }
-            for line in text.split(separator: "\n") {
-                let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                if parts.count == 2, names.contains(parts[0]), !parts[1].isEmpty { return parts[1] }
-            }
-        }
-        return nil
-    }
+    static var jev: String? { KeyStore().key(.jev) }
 }
 
 func ms(_ duration: Duration) -> Double {
