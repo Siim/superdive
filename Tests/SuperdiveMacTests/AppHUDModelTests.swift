@@ -29,6 +29,7 @@ final class HUDTestSession: SessionController {
     var computerAudioOn = false
     var hasTask = false
     var tasksStarted = 0
+    var checkingSentences = false
     var reviewPlace: ReviewPlace?
     var frontApp: String?
     var notice: String?
@@ -36,6 +37,8 @@ final class HUDTestSession: SessionController {
     /// While true, an action of the Pilot's is in flight: `untilActionsFinish` waits.
     @ObservationIgnored var acting = false
     @ObservationIgnored var waitedForActions = 0
+    /// Times the HUD asked for the Jev connection to open ahead (kept out of `calls`).
+    @ObservationIgnored var prewarms = 0
 
     func submit(_ request: String) { calls.append("submit \(request)") }
     func retry() { calls.append("retry") }
@@ -72,6 +75,7 @@ final class HUDTestSession: SessionController {
     func stop() { calls.append("stop") }
     func resume() { calls.append("resume") }
     func answerConfirm(_ approved: Bool) { calls.append("answer \(approved)") }
+    func prewarm() { prewarms += 1 }
 }
 
 @MainActor

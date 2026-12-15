@@ -50,11 +50,12 @@ enum EventTrace {
         }
     }
 
-    /// The HUD's phase, the request and each sensor. The request (which may hold text to type) and the live transcript
-    /// show as their lengths.
+    /// The HUD's phase (with "(orb)" while minimized to it), the request and each sensor. The request (which may hold
+    /// text to type) and the live transcript show as their lengths.
     @MainActor
     static func sensors(hud: HUDModel, session: any SessionController) -> String {
-        "hud \(hud.phase)" + (hud.phase == .paused ? " (\(session.notice ?? "You're in control."))" : "")
+        "hud \(hud.phase)" + (hud.showsOrb ? " (orb)" : "")
+            + (hud.phase == .paused ? " (\(session.notice ?? "You're in control."))" : "")
             + " | request \(session.request.map(Step.redacted) ?? "-")"
             + " | screen \(session.screenObserved ? "observed" : "off")"
             + " | mic \(session.micLive ? "live" : "off")"

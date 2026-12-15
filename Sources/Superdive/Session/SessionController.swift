@@ -35,6 +35,9 @@ protocol SessionController: AnyObject {
     /// keeps it until that task's first state arrives, so the HUD doesn't blink out between Listening (or the text
     /// field) and the task.
     var tasksStarted: Int { get }
+    /// The open mic: committed sentences are still being checked for whether they were said to Superdive, so one may
+    /// yet start a task.
+    var checkingSentences: Bool { get }
 
     /// Starts a task from typed text or committed speech. While a task runs (or is paused for a
     /// correction) it is a correction: the original request stays as context.
@@ -87,6 +90,7 @@ extension SessionController {
     /// A scripted session reports its tasks through events only.
     var hasTask: Bool { false }
     var tasksStarted: Int { 0 }
+    var checkingSentences: Bool { false }
 
     var reviewPlace: ReviewPlace? { nil }
     var micStaysOpen: Bool { false }

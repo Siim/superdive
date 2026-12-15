@@ -211,6 +211,21 @@ enum BrandMark {
         }
     }
 
+    // MARK: Glyph
+
+    /// The pointer as large as fits inside `rect` (y down) and centred there, split by a seam `seam` points wide: the
+    /// session orb's mark. Pure geometry, so SwiftUI shapes can draw it off the main thread.
+    nonisolated static func glyph(fitting rect: CGRect, seam: CGFloat = 1.1) -> NSBezierPath {
+        let outline: [CGPoint] = Facet.corners(gap: 0).map { Facet.screen($0.u, $0.v) }
+        let xs: [CGFloat] = outline.map(\.x), ys: [CGFloat] = outline.map(\.y)
+        let minX = xs.min() ?? 0, maxX = xs.max() ?? 1, minY = ys.min() ?? 0, maxY = ys.max() ?? 1
+        let k: Double = min(rect.width / (maxX - minX), rect.height / (maxY - minY))
+        guard k > 0, k.isFinite else { return NSBezierPath() }
+        let dx: Double = rect.midX - (minX + maxX) / 2 * k
+        let dy: Double = rect.midY - (minY + maxY) / 2 * k
+        return Facet.path(gap: Double(seam) / k, scale: k) { CGPoint(x: dx + $0.x * k, y: dy + $0.y * k) }
+    }
+
     /// Places the pointer (units to points) centred in `rect`, and the points per unit. The icon family makes the
     /// rounded outline 0.585 of the tile tall; measured here by its corners (a little taller than its fillets), that is
     /// 0.6.
