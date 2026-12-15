@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import SuperdiveMac
@@ -5,14 +6,21 @@ import SuperdiveMac
 import protocol SuperdiveCore.AppCatalog
 import enum SuperdiveCore.AudioLevel
 import struct SuperdiveCore.ScribeConfig
+import enum SuperdiveCore.ScribeErrorKind
 import enum SuperdiveCore.TranscriptEvent
+import enum SuperdiveCore.VoiceMode
 
 /// Voice in, over one `Ears`: the Talk shortcut's microphone (#13) and the computer's own audio (#14).
 ///
-/// - Talk opens the mic. The first committed sentence goes to `onSentence` and closes it; Talk again commits what is
-///   still in flight first, and so does silence once nothing has been heard for `ListenState.idleTimeout`. Partials are
-///   shown, and handed to `onSteady` to plan ahead once they hold still. They never run. Microphone access and the
-///   ElevenLabs key are asked for here, the first time voice is used.
+/// - The open mic (the default, and the wake phrase): Talk opens the mic for the session and Talk again mutes it. Every
+///   committed sentence goes to `onSentence` and the mic stays open; it closes by itself once nothing was said to
+///   Superdive (`addressed`) for `VoiceRouting.openMicIdle` while no task acts (`keepsOpen`), and whenever the screen
+///   locks or the Mac sleeps. Unlocking never opens it again. Ears sends only speech, so an open mic in a quiet room costs nothing.
+/// - Push to talk: Talk opens the mic. The first committed sentence goes to `onSentence` and closes it; Talk again
+///   commits what is still in flight first, and so does silence once nothing has been heard for
+///   `ListenState.idleTimeout`.
+/// - Partials are shown, and handed to `onSteady` to plan ahead once they hold still. They never run. Microphone access
+///   and the ElevenLabs key are asked for here, the first time voice is used.
 /// - Computer audio follows its Settings toggle. The same `Ears` is the Pilot's `Overhearing` port, so the Brain gets
 ///   the last five minutes as `heard`. Turning it off stops capture and clears that transcript.
 @MainActor
@@ -26,20 +34,39 @@ final class Listener {
     /// Why computer audio went off although it was turned on.
     private(set) var computerAudioProblem: String?
 
+    /// The open mic is speaking to ElevenLabs now (nothing is sent while nobody speaks).
+    private(set) var streaming = false
+
     var micLive: Bool { state.micLive }
     var partialTranscript: String { state.partial }
+    /// The live session is the open mic.
+    var staysOpen: Bool { state.micLive && state.staysOpen }
+    /// The voice mode the next Talk opens, or the live session's.
+    var mode: VoiceMode { state.micLive ? sessionMode : settings.app.voiceMode }
 
     @ObservationIgnored let ears: Ears
-    /// A committed sentence: the request, or the correction, to run.
-    @ObservationIgnored var onSentence: (String) -> Void = { _ in }
+    /// A committed sentence: the request, or the correction, to run. `explicit`: Talk again or "Stop listening and send"
+    /// committed it (`ListenState.Heard`). `mode`: the voice mode of the session that heard it, which a sentence committed
+    /// as that session closes still goes by (Settings may say otherwise by now).
+    @ObservationIgnored var onSentence: (_ sentence: String, _ explicit: Bool, _ mode: VoiceMode) -> Void = { _, _, _ in }
+    /// The open mic's words showing went without a commit (echo, a lost socket): nothing will run for them.
+    @ObservationIgnored var onWordsLost: () -> Void = {}
     /// The first words of this Talk arrived (the first partial with text).
     @ObservationIgnored var onFirstWords: () -> Void = {}
     /// A partial that held still for 250 ms while no task ran: worth planning ahead.
     @ObservationIgnored var onSteady: (String) -> Void = { _ in }
     /// Listening ended without a sentence, with the problem when it failed.
     @ObservationIgnored var onEnd: (VoiceProblem?) -> Void = { _ in }
+    /// The screen locked or the Mac went to sleep: nothing said before it may act after it. Before `onEnd`.
+    @ObservationIgnored var onSystemStop: () -> Void = {}
+    /// The open mic hit a problem it carries on through (no network for a moment): worth a notice, not an end.
+    @ObservationIgnored var onProblem: (VoiceProblem) -> Void = { _ in }
     /// True while a task runs. Nothing is planned ahead then.
     @ObservationIgnored var isBusy: () -> Bool = { false }
+    /// True while a task is acting (not paused, not waiting on a review card): the open mic's minute doesn't run then.
+    @ObservationIgnored var keepsOpen: () -> Bool = { false }
+    /// The open mic closes after this long without anything said to Superdive outside a task.
+    @ObservationIgnored var openMicIdle: Duration = VoiceRouting.openMicIdle
 
     @ObservationIgnored private let keys: KeyStore
     @ObservationIgnored private let settings: SettingsStore
@@ -53,6 +80,10 @@ final class Listener {
     @ObservationIgnored private var silenceCheck: Task<Void, Never>?
     /// When the mic went live, or words last arrived.
     @ObservationIgnored private var lastWords = ContinuousClock.now
+    /// The open mic: when it went live, or something was last said to Superdive (or a task last ran).
+    @ObservationIgnored private var lastAddressed = ContinuousClock.now
+    @ObservationIgnored private var sessionMode: VoiceMode = .openMic
+    @ObservationIgnored private var systemObservers: [(NotificationCenter, any NSObjectProtocol)] = []
     /// The last computer-audio change asked for. Each waits for the one before.
     @ObservationIgnored private var computerAudioChange: Task<Void, Never>?
     @ObservationIgnored private var computerAudioWatch: Task<Void, Never>?
@@ -69,6 +100,41 @@ final class Listener {
                 if self.micLive { self.micLevel = Double(AudioLevel.meter(rms: level)) }
             }
         }
+        Task { [weak self, ears] in
+            for await activity in ears.activity {
+                guard let self else { return }
+                self.streaming = activity == .streaming
+            }
+        }
+        observeSystem()
+    }
+
+    // MARK: Lock and sleep
+
+    /// The screen locking, the Mac or its displays going to sleep: the mic closes (and the orange dot with it). Unlocking
+    /// and waking leave it closed: Talk opens it again.
+    private func observeSystem() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
+        let events: [(NotificationCenter, Notification.Name, VoiceRouting.SystemEvent)] = [
+            (distributed, Notification.Name("com.apple.screenIsLocked"), .screenLocked),
+            (distributed, Notification.Name("com.apple.screenIsUnlocked"), .screenUnlocked),
+            (workspace, NSWorkspace.willSleepNotification, .willSleep),
+            (workspace, NSWorkspace.screensDidSleepNotification, .screensDidSleep),
+            (workspace, NSWorkspace.didWakeNotification, .didWake),
+        ]
+        for (center, name, event) in events {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.system(event) }
+            }
+            systemObservers.append((center, token))
+        }
+    }
+
+    func system(_ event: VoiceRouting.SystemEvent) {
+        guard VoiceRouting.stopsMic(event) else { return }
+        onSystemStop()
+        if stop() { onEnd(nil) }
     }
 
     // MARK: Microphone
@@ -78,12 +144,20 @@ final class Listener {
     func start() -> VoiceProblem? {
         guard !state.micLive else { return nil }
         guard keys.key(.elevenLabs) != nil else { return .missingKey }
-        guard let id = state.open() else { return nil }
+        sessionMode = settings.app.voiceMode
+        guard let id = state.open(staysOpen: sessionMode.staysOpen) else { return nil }
         timer.reset()
         heardWords = false
         micLevel = 0
-        Task { await listen(id) }
+        lastAddressed = .now
+        let mode = sessionMode
+        Task { await listen(id, mode: mode) }
         return nil
+    }
+
+    /// Something was said to Superdive: the open mic's minute starts again.
+    func addressed() {
+        lastAddressed = .now
     }
 
     /// Talk again: closes the mic once the words in flight are committed, so they still run.
@@ -91,6 +165,16 @@ final class Listener {
         let flushNow = state.finish()
         cancelSteadyCheck()
         if flushNow { closeMic(state.session, flush: true) }
+    }
+
+    /// Stop during a task, with the open mic staying open: what is being said is dropped (it never runs), and the mic
+    /// listens on for what comes next.
+    func discard() {
+        guard state.micLive, state.staysOpen else { return }
+        cancelSteadyCheck()
+        _ = state.receive(.partial(""), from: state.session)
+        heardWords = false
+        Task { [ears] in await ears.discardPending() }
     }
 
     /// Stop: closes the mic and drops what was said. Returns whether it was live.
@@ -113,11 +197,12 @@ final class Listener {
         }
     }
 
-    private func listen(_ id: Int) async {
+    private func listen(_ id: Int, mode: VoiceMode) async {
         let stream: AsyncStream<TranscriptEvent>
         do {
-            var config = await ears.listenConfig
-            config.model = settings.service.scribeModel
+            // Turn prediction with a 1.5 s silence threshold, in the user's language (G7).
+            let config = ScribeConfig.openMic(model: settings.service.scribeModel,
+                                              languageCode: VoiceRouting.languageCode(setting: settings.app.voiceLanguage))
             await ears.setListenConfig(config)
             let keyterms = await apps.appNames()
             // Stopped or replaced meanwhile: a late `listen` would replace the newer session in Ears.
@@ -133,13 +218,33 @@ final class Listener {
         case .close: break
         }
         for await event in stream {
-            if let sentence = state.receive(event, from: id) {
+            let heard = state.take(event, from: id)
+            if case .sentence(let sentence, let explicit) = heard {
                 cancelSteadyCheck()
+                if state.session == id, state.micLive {
+                    // The open mic stays open: the next sentence is a new request, or a correction while a task runs.
+                    timer.reset()
+                    heardWords = false
+                    onSentence(sentence, explicit, mode)
+                    continue
+                }
                 cancelSilenceCheck()
                 micLevel = 0
-                onSentence(sentence)
+                onSentence(sentence, explicit, mode)
                 // Nothing runs on the main actor between the commit and this call, so it closes this session.
                 await ears.stopListening(flush: false)
+                continue
+            }
+            if heard == .wordsLost {
+                // Words said again are planned again: the plan made for these goes (`onWordsLost`).
+                cancelSteadyCheck()
+                timer.reset()
+                heardWords = false
+                onWordsLost()
+            }
+            if case .error(let kind, let detail) = event, state.session == id, state.staysOpen,
+               kind != .insufficientAudioActivity, !kind.needsUser {
+                onProblem(VoiceProblem(kind, detail: detail))
             } else if case .partial = event, state.session == id, state.phase == .live {
                 if !state.partial.isEmpty { lastWords = .now }
                 if !heardWords, !state.partial.isEmpty {
@@ -150,7 +255,9 @@ final class Listener {
                 scheduleSteadyCheck()
             }
         }
-        end(state.ended(id))
+        // Ears ended it for a reason Scribe didn't report (the key was removed meanwhile): that is how it ended.
+        let failure = await ears.listenFailure
+        end(state.ended(id, error: failure))
     }
 
     private func end(_ ending: ListenState.Ending?) {
@@ -181,6 +288,18 @@ final class Listener {
     /// When to look again for silence in session `id`, or nil once it is over (or has just been closed for silence).
     private func silenceDeadline(_ id: Int) -> ContinuousClock.Instant? {
         guard state.session == id, state.micLive else { return nil }
+        if state.staysOpen {
+            // The open mic: a minute without anything said to Superdive, not counting the time a task acts. A task paused
+            // or waiting on a review card doesn't hold it open: that could be for good.
+            if keepsOpen() { lastAddressed = .now }
+            let deadline = lastAddressed + openMicIdle
+            guard ContinuousClock.now >= deadline else { return min(deadline, .now + .seconds(2)) }
+            // Words showing don't keep it open: a TV talking on would hold it (and the stream to ElevenLabs) for good.
+            guard state.idle(id) else { return nil }
+            cancelSteadyCheck()
+            closeMic(id, flush: false)
+            return nil
+        }
         let deadline = lastWords + ListenState.idleTimeout
         guard ContinuousClock.now >= deadline else { return deadline }
         // Words showing are Scribe's to commit: look again later.

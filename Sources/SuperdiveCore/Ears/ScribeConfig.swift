@@ -42,4 +42,15 @@ public struct ScribeConfig: Sendable, Equatable {
         self.keyterms = keyterms
         self.includeTimestamps = includeTimestamps
     }
+
+    /// The microphone channel of the open mic: `turn_prediction` with a 1.5 s silence threshold, so a thinking pause
+    /// ("open Notes … and make a note") is not split while a finished command still commits on turn prediction (or on
+    /// the client's own commit, `TurnCommitTracker`). The language is given so Scribe doesn't guess it from the first
+    /// syllable (measured: no foreign-script partial flicker, faster commits).
+    public static func openMic(model: String = "scribe_v3_live", languageCode: String?) -> ScribeConfig {
+        ScribeConfig(model: model, commitStrategy: .turnPrediction, vadSilenceThresholdSecs: openMicSilence,
+                     languageCode: languageCode)
+    }
+
+    public static let openMicSilence = 1.5
 }

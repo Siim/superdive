@@ -78,6 +78,11 @@ final class AppModel {
             _ = (self.settings.app.talkShortcut, self.settings.app.typeShortcut)
             self.registerShortcuts()
         }
+        observeChanges { [weak self] in
+            guard let self else { return }
+            self.registerSwitchShortcut(VoiceKeys.wantsGlobalSwitch(micLive: self.session.micLive,
+                                                                    taskRunning: self.session.hasTask || self.hud.isTaskActive))
+        }
 
         switch options.show {
         case "setup": showSetup()
@@ -106,14 +111,15 @@ final class AppModel {
 
     // MARK: Shortcuts and menu actions
 
-    /// Talk: toggles listening, or stops a running task (also one still being prepared, before its first status).
+    /// Talk (`HUDModel.talk`).
     func talk() {
-        if hud.isTaskActive || session.hasTask, !session.micLive {
-            hud.stop()
-        } else {
-            session.prewarm()
-            hud.toggleListening()
-        }
+        hud.talk()
+    }
+
+    /// Command-D: Voice to Typing while the mic is live. The text field handles it itself while it has focus.
+    func switchVoiceAndTyping() {
+        session.prewarm()
+        hud.toggleVoiceAndTyping()
     }
 
     /// Type: opens the HUD text field (a correction while a task runs).
@@ -140,11 +146,24 @@ final class AppModel {
         return HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot) ? nil : "\(shortcut.display) is taken by another app."
     }
 
+    /// Command-D is a global key only while the mic is live and no task runs, so Finder's Duplicate works the rest of the
+    /// time, and a Command-D the Pilot presses reaches its app.
+    private func registerSwitchShortcut(_ wanted: Bool) {
+        let center = HotKeyCenter.shared
+        if wanted {
+            center.register(.switchMode, shortcut: VoiceKeys.switchShortcut) { [weak self] in self?.switchVoiceAndTyping() }
+        } else {
+            center.unregister(.switchMode)
+        }
+    }
+
     func recordingShortcut(_ recording: Bool) {
         if recording {
             HotKeyCenter.shared.suspend()
         } else {
             HotKeyCenter.shared.resume(with: [.talk: settings.app.talkShortcut, .type: settings.app.typeShortcut])
+            registerSwitchShortcut(VoiceKeys.wantsGlobalSwitch(micLive: session.micLive,
+                                                               taskRunning: session.hasTask || hud.isTaskActive))
         }
     }
 

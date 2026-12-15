@@ -5,6 +5,7 @@ import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
+import enum SuperdiveCore.VoiceMode
 import enum SuperdiveMac.CursorSpeed
 
 /// How the cursor travels to a target. Instant promises feedback (the outline), not a preview.
@@ -33,6 +34,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var talkShortcut: Shortcut = .talk
     var typeShortcut: Shortcut = .type
     var showDebugStrip = false
+    /// How the microphone listens. Open mic by default; wake phrase and push to talk are for calls and noisy rooms.
+    var voiceMode: VoiceMode = .openMic
+    /// Scribe's `language_code`: "" follows the system language, "auto" lets Scribe detect it, else an ISO 639-1 code.
+    var voiceLanguage = ""
 
     init() {}
 
@@ -45,6 +50,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
         talkShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .talkShortcut) ?? defaults.talkShortcut
         typeShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .typeShortcut) ?? defaults.typeShortcut
         showDebugStrip = try container.decodeIfPresent(Bool.self, forKey: .showDebugStrip) ?? defaults.showDebugStrip
+        // An unknown mode (from a newer build) falls back to the default rather than losing every preference.
+        voiceMode = (try? container.decodeIfPresent(VoiceMode.self, forKey: .voiceMode)) ?? defaults.voiceMode
+        voiceLanguage = try container.decodeIfPresent(String.self, forKey: .voiceLanguage) ?? defaults.voiceLanguage
     }
 }
 

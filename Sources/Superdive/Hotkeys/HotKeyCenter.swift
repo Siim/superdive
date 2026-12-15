@@ -9,6 +9,8 @@ final class HotKeyCenter {
     enum Slot: UInt32, CaseIterable, Sendable {
         case talk = 1
         case type = 2
+        /// Command-D, registered only while the mic is live (G16).
+        case switchMode = 3
     }
 
     private var refs: [Slot: EventHotKeyRef] = [:]
