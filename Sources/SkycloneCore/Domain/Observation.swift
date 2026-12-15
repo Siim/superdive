@@ -50,9 +50,12 @@ public struct UIElement: Sendable, Equatable, Identifiable {
     public var isEnabled: Bool
     /// True for secure text fields. Skyclone never reads or types into these.
     public var isSecure: Bool
+    /// Inside an AXWebArea (browser or Electron content), where AXPress is unreliable.
+    public var inWebArea: Bool
 
     public init(id: Int, snapshot: UInt64 = 0, role: String, subrole: String? = nil, label: String? = nil,
-                frame: CGRect, actions: [String] = [], isEnabled: Bool = true, isSecure: Bool = false) {
+                frame: CGRect, actions: [String] = [], isEnabled: Bool = true, isSecure: Bool = false,
+                inWebArea: Bool = false) {
         self.id = id
         self.snapshot = snapshot
         self.role = role
@@ -62,6 +65,7 @@ public struct UIElement: Sendable, Equatable, Identifiable {
         self.actions = actions
         self.isEnabled = isEnabled
         self.isSecure = isSecure
+        self.inWebArea = inWebArea
     }
 }
 

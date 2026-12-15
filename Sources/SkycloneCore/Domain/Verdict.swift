@@ -24,6 +24,10 @@ public enum ScreenState: String, Sendable, CaseIterable, Equatable {
     case ready, loading, dialog, error
 }
 
+public enum TargetCount: String, Sendable, CaseIterable, Equatable {
+    case none, one, several
+}
+
 public struct Usage: Sendable, Equatable {
     public var input: Int
     public var output: Int
@@ -46,14 +50,18 @@ public struct ReflexAsk: Sendable, Equatable {
     public var target: String?
     /// Adds the `screen` Choice: ready, loading, dialog or error.
     public var screen: Bool
-    /// Adds a `risk` Noul about this action summary.
+    /// Adds a `risk` Noul about this action, described with the real control's label.
     public var risk: String?
+    /// Adds a `target_count` Choice (none, one, several) for the target.
+    public var count: Bool
 
-    public init(doneWhen: String? = nil, target: String? = nil, screen: Bool = true, risk: String? = nil) {
+    public init(doneWhen: String? = nil, target: String? = nil, screen: Bool = true, risk: String? = nil,
+                count: Bool = false) {
         self.doneWhen = doneWhen
         self.target = target
         self.screen = screen
         self.risk = risk
+        self.count = count
     }
 }
 
@@ -69,14 +77,19 @@ public struct Verdict: Sendable, Equatable {
     public var targetVisible: Double?
     public var screen: ScreenState?
     public var screenConfidence: Double?
+    /// Probability of each screen state. Act on `ready` by probability, not argmax, since `ready` is listed first.
+    public var screenProbabilities: [ScreenState: Double]
     /// Probability the action sends, deletes, spends or posts.
     public var risk: Double?
+    /// none, one or several matches for the target.
+    public var targetCount: TargetCount?
     public var usage: Usage
     public var latency: Duration
 
     public init(frameSequence: UInt64, done: Double? = nil, target: JevBox? = nil, targetConfidence: Double? = nil,
                 targetVisible: Double? = nil, screen: ScreenState? = nil, screenConfidence: Double? = nil,
-                risk: Double? = nil, usage: Usage = Usage(), latency: Duration = .zero) {
+                screenProbabilities: [ScreenState: Double] = [:], risk: Double? = nil, targetCount: TargetCount? = nil,
+                usage: Usage = Usage(), latency: Duration = .zero) {
         self.frameSequence = frameSequence
         self.done = done
         self.target = target
@@ -84,7 +97,9 @@ public struct Verdict: Sendable, Equatable {
         self.targetVisible = targetVisible
         self.screen = screen
         self.screenConfidence = screenConfidence
+        self.screenProbabilities = screenProbabilities
         self.risk = risk
+        self.targetCount = targetCount
         self.usage = usage
         self.latency = latency
     }
@@ -116,12 +131,14 @@ public struct Route: Sendable, Equatable {
     /// Key chord text from the closed key set, when the intent could be `press_keys`.
     public var keys: String?
     public var keysProbability: Double?
+    /// Companion Noul: probability the request is exactly one action with nothing after it.
+    public var single: Double?
     public var usage: Usage
     public var latency: Duration
 
     public init(intent: Intent, probability: Double, confidence: Double, app: String? = nil, appProbability: Double? = nil,
                 direction: ScrollDirection? = nil, keys: String? = nil, keysProbability: Double? = nil,
-                usage: Usage = Usage(), latency: Duration = .zero) {
+                single: Double? = nil, usage: Usage = Usage(), latency: Duration = .zero) {
         self.intent = intent
         self.probability = probability
         self.confidence = confidence
@@ -130,6 +147,7 @@ public struct Route: Sendable, Equatable {
         self.direction = direction
         self.keys = keys
         self.keysProbability = keysProbability
+        self.single = single
         self.usage = usage
         self.latency = latency
     }

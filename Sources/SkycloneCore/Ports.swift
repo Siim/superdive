@@ -1,19 +1,50 @@
 import CoreGraphics
 import Foundation
 
-/// The frame source plus Accessibility snapshot. Implemented with ScreenCaptureKit in SkycloneMac.
+/// How sharp a frame the caller needs. Jev reads small text better at higher detail but answers faster at lower.
+public enum FrameDetail: Sendable, Equatable {
+    /// About 768 px on the long side. For `done` and screen-state questions.
+    case glance
+    /// About 1024 px on the long side. For Box questions.
+    case look
+}
+
+/// The frame source. Implemented with ScreenCaptureKit in SkycloneMac.
 public protocol Eyes: Sendable {
     /// The newest observation whose frame was captured strictly after `after` (any frame when nil).
-    /// Waits for a new frame when the latest one is too old.
-    func observe(after: ContinuousClock.Instant?) async throws -> Observation
+    /// Waits for a new frame when the latest one is too old. `Observation.elements` is left empty.
+    func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation
     /// Returns once the screen stops changing after `after`, or when `timeout` passes. Never throws for a timeout.
     func settle(after: ContinuousClock.Instant, timeout: Duration) async throws
+    /// A sharper crop of `region` (global points) cut from the native-resolution buffer of the newest frame,
+    /// encoded with each side between 280 and 1568 px. The crop's `displayFrame` is the region it covers.
+    func crop(_ region: CGRect) async throws -> Frame
+    /// Whether anything inside `region` (global points; nil means anywhere) changed in frames after `sequence`.
+    func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool
+}
+
+/// Accessibility reads, bounded by short messaging timeouts. Implemented in SkycloneMac.
+public protocol Accessibility: Sendable {
+    func frontmostApp() async -> AppInfo?
+    /// The first actionable element at or above the element under `point` (global points), or nil.
+    func actionableElement(at point: CGPoint) async -> UIElement?
+    /// Other on-screen elements in the frontmost window with the same role and label, excluding `element`.
+    func lookalikes(of element: UIElement) async -> [UIElement]
+    func focusedElement() async -> UIElement?
+    /// The focused element's text value. Nil when unavailable or secure.
+    func focusedValue() async -> String?
+    /// A capped walk of the focused window (at most `limit` elements, about 20 ms) for the Brain's context.
+    func summary(limit: Int) async -> [UIElement]
+    /// True while some app holds secure event input (a password field). Takeover can't see keys then.
+    func isSecureInputActive() -> Bool
 }
 
 /// Jev: fast typed decisions.
 public protocol Reflexes: Sendable {
     func verdict(_ ask: ReflexAsk, in observation: Observation) async throws -> Verdict
-    /// Sorts a request into a fast-path intent. `apps` are installed app names, most used first.
+    /// Picks which of `candidates` (labels of lookalike controls) the step means, from the request text alone.
+    func pick(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double)
+    /// Sorts a request into a fast-path intent. `apps` are installed app names.
     func route(_ request: String, apps: [String]) async throws -> Route
 }
 
@@ -49,12 +80,24 @@ public protocol Hands: Sendable {
     func perform(_ action: Action) async throws
 }
 
-/// Review gate for risky steps. Returns true to go ahead.
-public protocol ActionGuard: Sendable {
-    func confirm(_ step: Step, countdown: Duration) async -> Bool
+public enum ConfirmMode: Sendable, Equatable {
+    /// The user must press the action button. Escape or Cancel declines.
+    case explicit
+    /// Goes ahead when the countdown ends unless the user cancels or takes over.
+    case countdown(Duration)
 }
 
-/// Installed app names for the Router, most used first.
+/// Review gate for risky steps. Returns true to go ahead.
+public protocol ActionGuard: Sendable {
+    func confirm(_ step: Step, mode: ConfirmMode) async -> Bool
+}
+
+/// Installed app names, running apps first.
 public protocol AppCatalog: Sendable {
     func appNames() async -> [String]
+}
+
+/// Recent computer audio, for the Brain.
+public protocol Overhearing: Sendable {
+    func recentTranscript() async -> String?
 }
