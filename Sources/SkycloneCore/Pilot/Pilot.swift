@@ -29,7 +29,9 @@ public struct PilotPorts: Sendable {
 /// a click may re-fire once with the other method when the screen shows it had no effect.
 ///
 /// A task keeps one Brain session. Steps are pulled from the current turn as the Brain writes them, so step 1 can act
-/// while step 2 is still being written. Re-plans and continuations (`more`) are further turns on the same session.
+/// while step 2 is still being written. Re-plans and continuations (`more`) are further turns on the same session,
+/// except after a turn died or the session broke between turns (`BrainSession.isOpen`): that session is closed and
+/// the next turn opens a fresh one. Every turn carries the whole history (see `BrainRequest.history`).
 public actor Pilot {
     public nonisolated let events: AsyncStream<PilotEvent>
     private let sink: AsyncStream<PilotEvent>.Continuation
@@ -57,9 +59,9 @@ public actor Pilot {
     private var taskEffort: String?
     /// Steps run so far, including contingency steps. Capped by `maxSteps`.
     private var executed = 0
-    /// What happened so far, oldest first. Sessions that keep context get only the lines they haven't seen.
+    /// What happened so far, oldest first. Every turn gets all of it (`BrainRequest.history`); a session that keeps
+    /// context sends only the lines it hasn't sent yet.
     private var history: [String] = []
-    private var sentHistory = 0
 
     // The task's Brain conversation.
     private var session: (any BrainSession)?
@@ -251,7 +253,6 @@ public actor Pilot {
         }
         session = candidate.session
         turns = 1
-        sentHistory = 0
         feed = candidate.feed
         emit(.state(.planning))
         emit(.note("Planned while you spoke"))
@@ -273,7 +274,6 @@ public actor Pilot {
         taskEffort = nil
         executed = 0
         history = []
-        sentHistory = 0
         turns = 0
         let outcome = await plan(request)
         await endConversation()
@@ -324,6 +324,11 @@ public actor Pilot {
     private func endConversation() async {
         feed?.cancel()
         feed = nil
+        await closeSession()
+    }
+
+    /// Closes the task's Brain session, if one is open. The next turn opens a fresh one.
+    private func closeSession() async {
         if let open = session {
             session = nil
             await open.close()
@@ -365,7 +370,9 @@ public actor Pilot {
         return observation
     }
 
-    /// Starts the next Brain turn on the task's session (opening it for the first turn) and starts reading it.
+    /// Starts the next Brain turn on the task's session (opening one for the first turn, after a dead turn closed the
+    /// last, or when the last broke between turns) and starts reading it. The turn gets the whole history: the
+    /// session sends what it hasn't sent.
     private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?) async throws -> TurnFeed {
         guard turns < settings.maxTurns else {
             throw LimitReached(message: "Stopped after \(settings.maxTurns) Brain turns.")
@@ -374,6 +381,11 @@ public actor Pilot {
         let observation = await brainObservation(after: lastAction, detail: detail)
         let heard = await ports.overhearing?.recentTranscript()
         try Task.checkCancellation()
+        if let open = session, await !open.isOpen {
+            // It broke between turns (its process died, or ended at its lifetime cap): a turn on it would fail at
+            // once and cost a re-plan, so this turn runs on a fresh session, which gets the whole history.
+            await closeSession()
+        }
         let conversation: any BrainSession
         if let session {
             conversation = session
@@ -382,12 +394,8 @@ public actor Pilot {
             session = conversation
             try Task.checkCancellation()
         }
-        // A one-shot session forgets between turns, so it gets the whole history every time.
-        let keepsContext = !(conversation is OneShotSession)
-        let lines = keepsContext ? Array(history[min(sentHistory, history.count)...]) : history
-        sentHistory = history.count
         turns += 1
-        let request = BrainRequest(task: task, observation: observation, history: lines, replanReason: reason,
+        let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
                                    heard: heard, effort: effort)
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
@@ -455,8 +463,15 @@ public actor Pilot {
 
             guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
             replans += 1
-            // Stop reading the old turn first: its unexecuted steps never fire.
+            // Stop reading the old turn first: its unexecuted steps never fire. Its failure is final once cancelled.
             current.cancel()
+            if current.failure != nil {
+                // The turn died (its stream threw, was cut off, sent a step that doesn't validate, or went quiet), so
+                // its session may be broken or still busy with it: the re-plan runs on a fresh one, which gets the
+                // whole history. A live turn stopped here for the re-plan keeps the session, which stops and absorbs
+                // the rest of that turn.
+                await closeSession()
+            }
             // The first re-plan keeps the task's effort; later ones may think harder.
             let effort = replans >= 2 ? (taskEffort ?? settings.replanEffort) : taskEffort
             emit(.note("Plan updated"))
@@ -581,7 +596,11 @@ public actor Pilot {
             // Return sends in chat and mail apps: risky unless the user asked for exactly this key.
             let sends = chord.key == "return" && !userDirected
             let front = await ports.accessibility.frontmostApp()
-            guard try await approve(step, risky: step.risky || sends, app: front, explicitOnly: explicitOnly) else { return .declined }
+            // Keys go to the keyboard focus, as typing does, which may be in another app's menu or panel (its status
+            // item's) while `front` stays in front.
+            let focus = isSensitive(front, owners: []) ? nil : await ports.accessibility.focusedElement()?.ownerBundleID
+            guard try await approve(step, risky: step.risky || sends, app: front, owners: [focus],
+                                    explicitOnly: explicitOnly) else { return .declined }
             try await fire(.keys(chord))
             if step.risky || sends { firedRisky = true }
             return try await verifyDone(step, refire: nil)
@@ -594,10 +613,12 @@ public actor Pilot {
 
     private func targetStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
         guard let target = step.target else { return .replan("The step had no target.") }
-        /// Whether this step has been through the Guard, and whether it has been cleared at all. A re-locate that
-        /// raises the stakes (a risky label, a sensitive app) asks again.
+        /// Whether this step has been through the Guard, whether it has been cleared at all, and whether the Guard's OK
+        /// was explicit. A re-locate that raises the stakes asks again: a risky label when the Guard wasn't asked, a
+        /// sensitive app when the OK wasn't explicit (a countdown for a risky label doesn't cover it).
         var guarded = false
         var cleared = false
+        var explicitOK = false
         var stale = 0
         while true {
             let located: Located
@@ -617,13 +638,18 @@ public actor Pilot {
 
             let label = located.element?.label
             let risky = step.risky || RiskWords.isRisky(label) || (located.verdict.risk ?? 0) >= settings.riskThreshold
-            let needsGuard = risky || isSensitive(located.observation.app)
-            if !cleared || (needsGuard && !guarded) {
-                guard try await approve(step, risky: risky, app: located.observation.app, explicitOnly: explicitOnly) else {
+            let owners = await owners(of: located)
+            let sensitive = isSensitive(located.observation.app, owners: owners)
+            let needsGuard = risky || sensitive
+            if !cleared || (needsGuard && !guarded) || (sensitive && !explicitOK) {
+                guard try await approve(step, risky: risky, app: located.observation.app, owners: owners,
+                                        explicitOnly: explicitOnly) else {
                     return .declined
                 }
                 cleared = true
                 guarded = guarded || needsGuard
+                let mode = confirmMode(sensitive: sensitive, explicitOnly: explicitOnly)
+                explicitOK = explicitOK || (needsGuard && mode == .explicit)
             }
 
             // FIRE only on a verdict that still matches the screen.
@@ -653,6 +679,8 @@ public actor Pilot {
         let text = step.text ?? ""
         var into: CGPoint?
         var field: UIElement?
+        /// The apps that own what is typed into, when known (`owners(of:)`).
+        var owners: [String?] = []
         var pauseMark = pauseCount
         var app = await ports.accessibility.frontmostApp()
         if let target = step.target {
@@ -661,19 +689,23 @@ public actor Pilot {
             case .found(let located):
                 into = located.point
                 field = located.element
+                owners = await self.owners(of: located)
                 pauseMark = located.pauseMark
                 app = located.observation.app ?? app
                 emit(.target(located.element?.frame ?? located.box, label: located.element?.label ?? target))
             }
         } else {
             field = await ports.accessibility.focusedElement()
+            owners = [field?.ownerBundleID]
         }
         if field?.isSecure == true { throw SkycloneError.refused("Superdive doesn't type into password fields.") }
         // A typed newline sends in chat apps: risky unless the user dictated exactly this text.
         // Any line break (\n, \r, \r\n, U+2028 …) becomes a Return press.
         let breaksLine = text.contains(where: \.isNewline)
         let risky = step.risky || (breaksLine && !userDirected)
-        guard try await approve(step, risky: risky, app: app, explicitOnly: explicitOnly) else { return .declined }
+        guard try await approve(step, risky: risky, app: app, owners: owners, explicitOnly: explicitOnly) else {
+            return .declined
+        }
         do {
             try await fire(.type(text, into: into), pauseMark: pauseMark)
         } catch is Interrupted {
@@ -700,9 +732,26 @@ public actor Pilot {
         var box: CGRect
         var point: CGPoint
         var element: UIElement?
+        /// With no `element`, the owner of what a hit-test at the clicked point found but didn't accept (too large,
+        /// say): the click lands there all the same.
+        var pointOwner: String?
         var pauseMark: Int
         var observeTime: Duration
         var reflexTime: Duration
+
+        /// The app that owns what the click lands on, when known (`UIElement.ownerBundleID`).
+        var owner: String? {
+            if let element { return element.ownerBundleID }
+            return pointOwner
+        }
+    }
+
+    /// The apps a step aimed at `located` acts on, when known: the owner of the element found there (what an AXPress
+    /// reaches) and the owner of the window on top at the point (what a click lands on, from the window server). They
+    /// differ when Accessibility found nothing there, or found a control of the app in front under another app's open
+    /// menu or panel.
+    private func owners(of located: Located) async -> [String?] {
+        [located.owner, await ports.accessibility.windowOwner(at: located.point)]
     }
 
     private enum Locating {
@@ -732,10 +781,10 @@ public actor Pilot {
             let answered = ContinuousClock.now
             usage = usage + verdict.usage
             if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
-            func located(_ box: CGRect, point: CGPoint, element: UIElement?) -> Locating {
+            func located(_ box: CGRect, point: CGPoint, element: UIElement?, pointOwner: String? = nil) -> Locating {
                 .found(Located(observation: observation, verdict: verdict, box: box, point: point, element: element,
-                               pauseMark: mark, observeTime: start.duration(to: observed),
-                               reflexTime: observed.duration(to: answered)))
+                               pointOwner: element == nil ? pointOwner : nil, pauseMark: mark,
+                               observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered)))
             }
 
             let visible = verdict.targetVisible ?? 0
@@ -789,8 +838,11 @@ public actor Pilot {
             /// that box would be no better a guess (a neighbouring row's identical button), so none stands in for what
             /// the box found, and nothing found under it re-plans as before.
             let ambiguous = verdict.targetCount == .several && (verdict.targetConfidence ?? 0) < 0.8
-            if let found = await ports.accessibility.actionableElement(at: point),
-               Grounding.accepts(found, for: boxRect, display: observation.frame.displayFrame) {
+            let centreHit = await ports.accessibility.actionableElement(at: point)
+            /// Who owns what a click at `point` lands on, from the hit-tests there even when they aren't accepted: with
+            /// no element the click still goes to `point`, and a sensitive app's window there needs an explicit OK.
+            var pointOwner = centreHit?.ownerBundleID
+            if let found = centreHit, Grounding.accepts(found, for: boxRect, display: observation.frame.displayFrame) {
                 element = found
                 point = found.frame.center
             } else if let probed = await probe(boxRect, target: target, display: observation.frame.displayFrame) {
@@ -807,7 +859,9 @@ public actor Pilot {
             } else if Grounding.needsRefine(box, below: settings.refineBelow),
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
-                if let found = await ports.accessibility.actionableElement(at: refined), found.frame.contains(refined),
+                let refinedHit = await ports.accessibility.actionableElement(at: refined)
+                if let owner = refinedHit?.ownerBundleID { pointOwner = owner }
+                if let found = refinedHit, found.frame.contains(refined),
                    Grounding.accepts(found, for: CGRect(origin: refined, size: .zero).insetBy(dx: -12, dy: -12),
                                      display: observation.frame.displayFrame) {
                     element = found
@@ -875,7 +929,7 @@ public actor Pilot {
             // A control found by label may lie outside the box: the region checked for changes before firing and
             // before a re-fire covers it too. Other paths watch the box, as before.
             let watched = byLabel ? element.map { boxRect.union($0.frame) } ?? boxRect : boxRect
-            return located(watched, point: point, element: element)
+            return located(watched, point: point, element: element, pointOwner: pointOwner)
         }
     }
 
@@ -990,8 +1044,11 @@ public actor Pilot {
 
     // MARK: - CONFIRM
 
-    private func approve(_ step: Step, risky: Bool, app: AppInfo?, explicitOnly: Bool) async throws -> Bool {
-        let sensitive = isSensitive(app)
+    /// `app` is the frontmost app and `owners` the bundle IDs of the apps owning what the step acts on, when known: any
+    /// of them being a sensitive app makes the step sensitive.
+    private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [],
+                         explicitOnly: Bool) async throws -> Bool {
+        let sensitive = isSensitive(app, owners: owners)
         guard risky || sensitive else { return true }
         // The Guard sees a step only once its whole turn has arrived: a turn cut off mid-plan re-plans instead.
         if let feed {
@@ -1000,15 +1057,7 @@ public actor Pilot {
                 throw TurnDied(reason: failure)
             }
         }
-        let mode: ConfirmMode
-        if explicitOnly || sensitive {
-            mode = .explicit
-        } else {
-            switch settings.approval {
-            case .explicit: mode = .explicit
-            case .countdown(let seconds): mode = .countdown(.seconds(seconds))
-            }
-        }
+        let mode = confirmMode(sensitive: sensitive, explicitOnly: explicitOnly)
         emit(.confirm(step))
         emit(.state(.confirming))
         let started = ContinuousClock.now
@@ -1019,8 +1068,27 @@ public actor Pilot {
         return approved
     }
 
-    private func isSensitive(_ app: AppInfo?) -> Bool {
-        app?.bundleID.map { settings.sensitiveApps.contains($0) } ?? false
+    /// How the Guard asks: a sensitive step, or any risky step from the second plan on, needs an explicit OK.
+    private func confirmMode(sensitive: Bool, explicitOnly: Bool) -> ConfirmMode {
+        if explicitOnly || sensitive { return .explicit }
+        switch settings.approval {
+        case .explicit: return .explicit
+        case .countdown(let seconds): return .countdown(.seconds(seconds))
+        }
+    }
+
+    /// Whether the frontmost `app`, or any app that owns what the step acts on (`owners`), is one of `sensitiveApps`.
+    /// Owners matter for apps that aren't frontmost: a menu-bar status item, the menu it opens, or a panel on top
+    /// belongs to its own app (a password manager) while another app stays in front. With no known owner it goes by
+    /// `app`. A bundle ID under a sensitive one ("com.apple.Passwords.MenuBarExtra", a helper app shipped inside
+    /// Passwords) counts as that app.
+    private func isSensitive(_ app: AppInfo?, owners: [String?]) -> Bool {
+        let sensitive = settings.sensitiveApps
+        func matches(_ bundleID: String?) -> Bool {
+            guard let bundleID else { return false }
+            return sensitive.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+        }
+        return matches(app?.bundleID) || owners.contains(where: matches)
     }
 
     // MARK: - FIRE

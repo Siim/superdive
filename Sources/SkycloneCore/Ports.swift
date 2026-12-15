@@ -40,10 +40,15 @@ public protocol Accessibility: Sendable {
     /// On-screen elements whose label fits `target` (menu bar, menu-bar extras and the focused window), nearest
     /// to `near` first. Bounded to about 60 ms. Finds tiny controls Jev's box can't place (e.g. the Apple menu).
     func labelled(_ target: String, near: CGPoint?) async -> [UIElement]
+    /// The bundle ID of the app whose window is on top at `point` (global points), from the window server rather than
+    /// Accessibility: what a synthetic click there lands on, whichever app is in front and whether or not an element
+    /// was found there. Superdive's own windows don't count. Nil when unknown. About 1 ms, no message to any app.
+    func windowOwner(at point: CGPoint) async -> String?
 }
 
 extension Accessibility {
     public func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { [] }
+    public func windowOwner(at point: CGPoint) async -> String? { nil }
 }
 
 /// Jev: fast typed decisions.
@@ -60,7 +65,10 @@ public struct BrainRequest: Sendable, Equatable {
     public var task: String
     /// The current screen. Harnesses that accept images send `observation.frame.image`.
     public var observation: Observation?
-    /// Steps already done and what went wrong, oldest first, as short lines.
+    /// Steps already done and what went wrong, oldest first, as short lines. Always the task's WHOLE history, on every
+    /// turn of a session too: a session that keeps context sends only the lines it hasn't sent yet, since it alone
+    /// knows what it actually wrote (a turn dropped before its message went out sends nothing, so its lines go with
+    /// the next message). A fresh session sends them all.
     public var history: [String]
     /// Why the Pilot is asking again, e.g. "an unexpected dialog appeared". Nil for the first plan.
     public var replanReason: String?

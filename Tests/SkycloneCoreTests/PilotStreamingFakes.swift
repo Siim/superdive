@@ -60,6 +60,8 @@ final class StreamingBrain: Brain, @unchecked Sendable {
     let turnScripts: Locked<[[Beat]]>
     let requests = Locked<[BrainRequest]>([])
     let sessions = Locked<[GatedSession]>([])
+    /// For each `open()`, whether each session opened before it was closed by then.
+    let closedAtOpen = Locked<[[Bool]]>([])
 
     init(_ turns: [[Beat]]) { turnScripts = Locked(turns) }
 
@@ -68,8 +70,12 @@ final class StreamingBrain: Brain, @unchecked Sendable {
     }
 
     func open() async -> any BrainSession {
-        let session = GatedSession(brain: self, number: sessions.get().count + 1)
-        sessions.mutate { $0.append(session) }
+        let session = sessions.mutate { list -> GatedSession in
+            closedAtOpen.mutate { $0.append(list.map(\.isClosed)) }
+            let session = GatedSession(brain: self, number: list.count + 1)
+            list.append(session)
+            return session
+        }
         return session
     }
 
@@ -100,10 +106,19 @@ final class GatedSession: BrainSession, @unchecked Sendable {
         self.number = number
     }
 
+    /// Set by the test: the session broke between turns (its process died). It reports itself not open, and a turn
+    /// started on it fails at once without using a script.
+    let broken = Locked(false)
+
     var isClosed: Bool { closedFlag.get() }
+
+    var isOpen: Bool { !closedFlag.get() && !broken.get() }
 
     func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
         requests.mutate { $0.append(request) }
+        if broken.get() {
+            return AsyncThrowingStream { $0.finish(throwing: BrainBroke(description: "the process is gone")) }
+        }
         let beats = brain.nextScript(request)
         let finished = turnFinished
         let ends = endsYielded

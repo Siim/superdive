@@ -52,10 +52,14 @@ public struct UIElement: Sendable, Equatable, Identifiable {
     public var isSecure: Bool
     /// Inside an AXWebArea (browser or Electron content), where AXPress is unreliable.
     public var inWebArea: Bool
+    /// Bundle ID of the app that owns the element, when known. Usually the frontmost app, but not for menu-bar status
+    /// items and the menus they open, which belong to their own app while another stays in front. A helper app shipped
+    /// inside another (a menu-bar extra, a login item) reports the app containing it. Nil when unknown.
+    public var ownerBundleID: String?
 
     public init(id: Int, snapshot: UInt64 = 0, role: String, subrole: String? = nil, label: String? = nil,
                 frame: CGRect, actions: [String] = [], isEnabled: Bool = true, isSecure: Bool = false,
-                inWebArea: Bool = false) {
+                inWebArea: Bool = false, ownerBundleID: String? = nil) {
         self.id = id
         self.snapshot = snapshot
         self.role = role
@@ -66,6 +70,7 @@ public struct UIElement: Sendable, Equatable, Identifiable {
         self.isEnabled = isEnabled
         self.isSecure = isSecure
         self.inWebArea = inWebArea
+        self.ownerBundleID = ownerBundleID
     }
 }
 

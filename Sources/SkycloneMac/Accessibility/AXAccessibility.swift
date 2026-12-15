@@ -36,6 +36,8 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     private var registry: ElementRegistry<AXUIElement>
     private var snapshotCounter: UInt64 = 0
     private var preparedPIDs: Set<pid_t> = []
+    /// Bundle IDs of the apps that own reported elements, by pid, with when each was looked up (`ownerBundleID`).
+    private var owners: [pid_t: (bundleID: String?, at: ContinuousClock.Instant)] = [:]
     /// Which apps own menu-bar extras, shared with the background discovery in `AXLabelled.swift`.
     let extrasOwners = ExtrasOwnerCache()
 
@@ -84,6 +86,16 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     public func summary(limit: Int) async -> [UIElement] {
         guard limit > 0 else { return [] }
         return await onQueue { self.walkFocusedWindow(limit: limit) }
+    }
+
+    public func windowOwner(at point: CGPoint) async -> String? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        let me = ProcessInfo.processInfo.processIdentifier
+        return await onQueue {
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] ?? []
+            return Self.windowOwnerPID(at: point, in: windows, excluding: me).flatMap { self.ownerBundleID(pid: $0) }
+        }
     }
 
     public func isSecureInputActive() -> Bool {
@@ -225,13 +237,76 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     // MARK: Elements
 
+    /// Every element handed out is made here, so every one carries its owner (`ownerBundleID(of:)`, no message to the
+    /// app): the Pilot's sensitive-app gate reads it.
     func makeElement(_ element: AXUIElement, info: AXNodeInfo, snapshot: UInt64, id: Int, inWebArea: Bool,
-                             actions: [String]? = nil, label: String?? = nil) -> UIElement {
+                     actions: [String]? = nil, label: String?? = nil) -> UIElement {
         registry.insert(element, snapshot: snapshot, id: id)
         return UIElement(id: id, snapshot: snapshot, role: info.role, subrole: info.subrole,
                          label: label ?? self.label(element, info: info), frame: info.frame ?? .zero,
                          actions: actions ?? AX.actions(element), isEnabled: info.enabled, isSecure: info.isSecure,
-                         inWebArea: inWebArea)
+                         inWebArea: inWebArea, ownerBundleID: ownerBundleID(of: element))
+    }
+
+    /// How long a pid's bundle ID is trusted: pids get reused, though rarely this soon.
+    static let ownerLifetime: Duration = .seconds(60)
+
+    /// The bundle ID of the app that owns `element`, or nil (a process without a bundle). A helper app shipped inside
+    /// another (Passwords' menu-bar extra, a login item) counts as the app containing it (`owningAppBundleID`). Cheap
+    /// enough for every element a lookup reports: `AXUIElementGetPid` reads the pid from the reference without
+    /// messaging the app, and `NSRunningApplication` is asked once per pid (per `ownerLifetime`).
+    func ownerBundleID(of element: AXUIElement) -> String? {
+        AX.pid(element).flatMap { ownerBundleID(pid: $0) }
+    }
+
+    /// The bundle ID of the app process `pid` belongs to (`ownerBundleID(of:)`), cached per pid.
+    func ownerBundleID(pid: pid_t) -> String? {
+        let now = ContinuousClock.now
+        if let known = owners[pid], now - known.at < Self.ownerLifetime { return known.bundleID }
+        if owners.count >= 256 { owners.removeAll() }
+        let running = NSRunningApplication(processIdentifier: pid)
+        let bundleID = Self.owningAppBundleID(bundleURL: running?.bundleURL, bundleID: running?.bundleIdentifier)
+        owners[pid] = (bundleID, now)
+        return bundleID
+    }
+
+    /// The bundle ID of the app a process belongs to: its own (`bundleID`), or for a helper app inside another one, the
+    /// outermost app's. Passwords' menu-bar extra,
+    /// `Passwords.app/Contents/Library/LoginItems/PasswordsMenuBarExtra.app` ("com.apple.Passwords.MenuBarExtra"), is
+    /// Passwords ("com.apple.Passwords"), so the gate for an app covers the status items and panels its helpers show.
+    static func owningAppBundleID(bundleURL: URL?, bundleID: String?) -> String? {
+        guard let bundleURL, let outer = outermostApp(containing: bundleURL),
+              outer.standardizedFileURL.path != bundleURL.standardizedFileURL.path,
+              let outerID = Bundle(url: outer)?.bundleIdentifier else { return bundleID }
+        return outerID
+    }
+
+    /// Of `windows` (`CGWindowListCopyWindowInfo` entries, front to back), the owner pid of the first one that
+    /// contains `point` and can take a click there: not fully transparent, and not `excluded`'s (Superdive's own
+    /// overlays, which let clicks through).
+    static func windowOwnerPID(at point: CGPoint, in windows: [[String: Any]], excluding excluded: pid_t) -> pid_t? {
+        for window in windows {
+            guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber).map({ pid_t($0.int32Value) }),
+                  pid > 0, pid != excluded else { continue }
+            if let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0 { continue }
+            guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  frame.contains(point) else { continue }
+            return pid
+        }
+        return nil
+    }
+
+    /// The outermost `.app` folder on `url`'s path (`url` itself for a top-level app), or nil when none is.
+    static func outermostApp(containing url: URL) -> URL? {
+        var components: [String] = []
+        for component in url.standardizedFileURL.pathComponents {
+            components.append(component)
+            if component.lowercased().hasSuffix(".app") {
+                return URL(fileURLWithPath: NSString.path(withComponents: components), isDirectory: true)
+            }
+        }
+        return nil
     }
 
     /// The element's label; static text, which keeps its words in AXValue, falls back to that.

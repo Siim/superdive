@@ -53,7 +53,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var replanEffort: String? = nil
     /// Brain effort for requests that start with "think hard" or "carefully".
     public var deepEffort: String = "xhigh"
-    /// Bundle IDs where every action needs an explicit OK (terminals, password managers, System Settings).
+    /// Bundle IDs where every action needs an explicit OK (terminals, password managers, System Settings), whether the
+    /// app is frontmost, owns the control acted on or has keyboard focus, or owns the window a click lands on. A bundle
+    /// ID under a listed one ("com.apple.Passwords.MenuBarExtra") counts as that app.
     public var sensitiveApps: [String] = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
         "com.apple.systempreferences", "com.apple.Passwords", "com.1password.1password", "com.agilebits.onepassword7",

@@ -24,9 +24,21 @@ public struct Contingency: Codable, Sendable, Equatable {
 
 /// One conversation with the Brain for one task. Re-plans and continuations are further turns that send only
 /// what changed (reason, new history lines, a fresh screenshot), so the Brain keeps its context.
+///
+/// History contract: every `turn(_:)` gets the task's whole history in `BrainRequest.history`, and the session works
+/// out what is new. A session that keeps context remembers how many lines it actually wrote and sends only the rest
+/// (a turn dropped before its message was written wrote none, so its lines go with the next message); a session that
+/// forgets between turns sends them all. Callers never trim the history for a session.
 public protocol BrainSession: Sendable {
     func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error>
     func close() async
+    /// Whether the session can take another turn. False once it is closed or broken between turns (its process
+    /// died): a turn on it would fail at once, so the caller opens a fresh session instead. True by default.
+    var isOpen: Bool { get async }
+}
+
+extension BrainSession {
+    public var isOpen: Bool { get async { true } }
 }
 
 /// Wraps a one-shot `Brain.plan` as a session whose turns arrive in one burst.

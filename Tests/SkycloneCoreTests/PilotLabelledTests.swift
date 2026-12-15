@@ -3,10 +3,10 @@ import Foundation
 import Testing
 @testable import SkycloneCore
 
-/// A menu-bar item 24 pt square at the top of the test display.
-private func menuItem(_ id: Int, _ label: String, x: CGFloat) -> UIElement {
+/// A menu-bar item 24 pt square at the top of the test display, owned by `owner` (a bundle ID) when given.
+private func menuItem(_ id: Int, _ label: String, x: CGFloat, owner: String? = nil) -> UIElement {
     UIElement(id: id, role: "AXMenuBarItem", label: label, frame: CGRect(x: x, y: 0, width: 24, height: 24),
-              actions: ["AXPress"])
+              actions: ["AXPress"], ownerBundleID: owner)
 }
 
 /// Jev doesn't see the target well enough to box it (live: the Apple logo got 0.3–0.6).
@@ -123,6 +123,223 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(outcome == .stopped("Stopped. Nothing sent."))
         #expect(rig.guardian.modes.get() == [.explicit])
         #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    // MARK: Sensitive apps that aren't in front
+
+    private static let safari = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 7)
+    private static let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5)
+    private static let onePassword = "com.1password.1password"
+
+    /// A rig with `front` frontmost, in countdown mode, so only a sensitive step asks for an explicit OK.
+    private static func rig(front: AppInfo, reflexes: ScriptedReflexes = unsureReflexes(), plans: [Plan] = []) -> PilotRig {
+        let rig = PilotRig(reflexes: reflexes, plans: plans) { $0.approval = .countdown(seconds: 3) }
+        rig.eyes.app.set(front)
+        rig.ax.front.set(front)
+        return rig
+    }
+
+    @Test func aSensitiveAppsMenuBarItemNeedsAnExplicitOKWhileAnotherAppIsInFront() async {
+        // 1Password's status item belongs to 1Password; clicking it never brings 1Password to the front.
+        let rig = Self.rig(front: Self.safari)
+        rig.ax.find([menuItem(1, "1Password", x: 600, owner: Self.onePassword)])
+        let outcome = await rig.run("click the 1Password icon in the menu bar")
+        #expect(outcome == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get() == [clicked(612, 12)])
+    }
+
+    @Test func anItemInASensitiveAppsMenuNeedsAnExplicitOKWhileAnotherAppIsInFront() async {
+        // The menu 1Password's status item opened, found under Jev's box: Safari is still the frontmost app.
+        let rig = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        let item = UIElement(id: 1, role: "AXMenuItem", label: "Show Vault", frame: CGRect(x: 470, y: 480, width: 80, height: 40),
+                             actions: ["AXPress"], ownerBundleID: Self.onePassword)
+        rig.ax.elements.set([item])
+        rig.guardian.answer.set(false)
+        let outcome = await rig.run("click the Show Vault menu item")
+        #expect(outcome == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aTargetWithoutAKnownOwnerGoesByTheFrontmostApp() async {
+        // Owner unknown, Safari in front: nothing sensitive, so nothing to approve.
+        let plain = Self.rig(front: Self.safari)
+        plain.ax.find([menuItem(1, "Dropbox", x: 600)])
+        #expect(await plain.run("click \(Self.dropbox)") == .done(nil))
+        #expect(plain.guardian.modes.get().isEmpty)
+        #expect(plain.hands.actions.get() == [clicked(612, 12)])
+
+        // Owner unknown, Terminal in front: sensitive, as before owners were known.
+        let unknown = Self.rig(front: Self.terminal)
+        unknown.ax.find([menuItem(1, "Dropbox", x: 600)])
+        #expect(await unknown.run("click \(Self.dropbox)") == .done(nil))
+        #expect(unknown.guardian.modes.get() == [.explicit])
+
+        // A harmless owner doesn't clear a sensitive frontmost app.
+        let owned = Self.rig(front: Self.terminal)
+        owned.ax.find([menuItem(1, "Dropbox", x: 600, owner: "com.getdropbox.dropbox")])
+        #expect(await owned.run("click \(Self.dropbox)") == .done(nil))
+        #expect(owned.guardian.modes.get() == [.explicit])
+    }
+
+    @Test func aSensitiveAppsHelperCountsAsThatApp() async {
+        // Passwords' menu-bar extra is a helper app of its own, "com.apple.Passwords.MenuBarExtra".
+        let helper = "com.apple.Passwords.MenuBarExtra"
+        let owned = Self.rig(front: Self.safari)
+        owned.ax.find([menuItem(1, "Passwords", x: 600, owner: helper)])
+        #expect(await owned.run("click the Passwords icon in the menu bar") == .done(nil))
+        #expect(owned.guardian.modes.get() == [.explicit])
+        #expect(owned.hands.actions.get() == [clicked(612, 12)])
+
+        // Its popover may bring the helper itself to the front.
+        let front = Self.rig(front: AppInfo(name: "Passwords", bundleID: helper, pid: 9))
+        front.ax.find([menuItem(1, "Passwords", x: 600)])
+        #expect(await front.run("click the Passwords icon in the menu bar") == .done(nil))
+        #expect(front.guardian.modes.get() == [.explicit])
+
+        // A bundle ID that only starts with the same letters isn't the app.
+        let other = Self.rig(front: Self.safari)
+        other.ax.find([menuItem(1, "Passwords", x: 600, owner: "com.apple.PasswordsHelperOfSomeoneElse")])
+        #expect(await other.run("click the Passwords icon in the menu bar") == .done(nil))
+        #expect(other.guardian.modes.get().isEmpty)
+    }
+
+    @Test func typingIntoASensitiveAppsFocusedFieldNeedsAnExplicitOK() async {
+        // 1Password's Quick Access search field has focus while Safari stays in front.
+        let rig = Self.rig(front: Self.safari)
+        rig.ax.focused.set(UIElement(id: 0, role: "AXTextField", frame: CGRect(x: 400, y: 300, width: 200, height: 24),
+                                     ownerBundleID: Self.onePassword))
+        rig.guardian.answer.set(false)
+        let outcome = await rig.run("type github")
+        #expect(outcome == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test(arguments: [(field: onePassword, window: nil), (field: nil, window: onePassword)] as [(field: String?, window: String?)])
+    func typingIntoATargetedFieldOfASensitiveAppNeedsAnExplicitOK(field owner: String?, window: String?) async {
+        // Safari is in front. The field is 1Password's (Quick Access), or Safari's under a 1Password window on top,
+        // where the click that focuses it lands.
+        let rig = Self.rig(front: Self.safari, reflexes: centredReflexes(),
+                           plans: [Plan(steps: [Step(kind: .type, target: "the search field", text: "github")])])
+        rig.ax.elements.set([UIElement(id: 1, role: "AXTextField", label: "Search",
+                                       frame: CGRect(x: 470, y: 480, width: 80, height: 40), ownerBundleID: owner)])
+        rig.ax.windowOwnerAnswer.set { _ in window }
+        rig.guardian.answer.set(false)
+        let outcome = await rig.run("look up github in my passwords")
+        #expect(outcome == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func aKeyPressIntoASensitiveAppsFocusedMenuNeedsAnExplicitOK() async {
+        // 1Password's status menu has the keyboard while Safari stays in front: keys go where typing would.
+        let rig = Self.rig(front: Self.safari, plans: [Plan(steps: [Step(kind: .key, keys: "down")])])
+        rig.ax.focused.set(UIElement(id: 0, role: "AXMenuItem", label: "Copy Password",
+                                     frame: CGRect(x: 600, y: 30, width: 200, height: 22), ownerBundleID: Self.onePassword))
+        rig.guardian.answer.set(false)
+        let outcome = await rig.run("move to the next item of the open menu")
+        #expect(outcome == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get().isEmpty)
+
+        // A focus that isn't a sensitive app's needs nothing.
+        let plain = Self.rig(front: Self.safari, plans: [Plan(steps: [Step(kind: .key, keys: "down")])])
+        plain.ax.focused.set(UIElement(id: 0, role: "AXMenuItem", label: "Reload",
+                                       frame: CGRect(x: 600, y: 30, width: 200, height: 22), ownerBundleID: "com.apple.Safari"))
+        #expect(await plain.run("move to the next item of the open menu") == .done(nil))
+        #expect(plain.guardian.modes.get().isEmpty)
+        #expect(plain.hands.actions.get() == [.keys(KeyChord(parsing: "down")!)])
+    }
+
+    @Test func aClickIntoASensitiveAppsWindowOnTopNeedsAnExplicitOKWhateverAccessibilityFound() async {
+        // 1Password's panel is on top of Safari, which stays in front. Accessibility finds nothing at the box centre
+        // (no answer in time, or nothing actionable): the window server still knows whose window the click lands on.
+        let blank = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        blank.ax.windowOwnerAnswer.set { _ in Self.onePassword }
+        #expect(await blank.run("click the Copy Password button") == .done(nil))
+        #expect(blank.guardian.modes.get() == [.explicit])
+        #expect(blank.hands.actions.get() == [clicked(500, 500)])
+        #expect(blank.ax.windowOwnerCalls.get() == [CGPoint(x: 500, y: 500)])
+
+        // Accessibility found Safari's button, under 1Password's panel: the click lands on the panel. The owner asked
+        // is the one at the point clicked, the button's centre.
+        let covered = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        covered.ax.elements.set([UIElement(id: 1, role: "AXButton", label: "Copy", frame: CGRect(x: 470, y: 480, width: 80, height: 40),
+                                           actions: ["AXPress"], ownerBundleID: "com.apple.Safari")])
+        covered.ax.windowOwnerAnswer.set { $0 == CGPoint(x: 510, y: 500) ? Self.onePassword : nil }
+        #expect(await covered.run("click the Copy button") == .done(nil))
+        #expect(covered.guardian.modes.get() == [.explicit])
+        #expect(covered.hands.actions.get() == [clicked(510, 500)])
+
+        // Safari's own window on top: nothing to approve.
+        let plain = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        plain.ax.windowOwnerAnswer.set { _ in "com.apple.Safari" }
+        #expect(await plain.run("click the Copy Password button") == .done(nil))
+        #expect(plain.guardian.modes.get().isEmpty)
+    }
+
+    @Test func aRefinedClickPointOnASensitiveAppsWindowNeedsAnExplicitOK() async {
+        // A tiny box at (200, 200) is refined on a 160 pt crop to (208, 208). Nothing is under the box; Terminal's text
+        // area behind Safari starts just past it, so only the refined point hits it, too large to accept as the target.
+        let rig = Self.rig(front: Self.safari, reflexes: ScriptedReflexes { ask, obs, _ in
+            if obs.frame.displayFrame != testDisplay { return .found(obs, x: 0.55, y: 0.55, size: 0.1) }
+            return ask.target != nil ? .found(obs, x: 0.2, y: 0.2, size: 0.01) : .done(obs)
+        })
+        rig.ax.elements.set([UIElement(id: 1, role: "AXTextArea", frame: CGRect(x: 206, y: 206, width: 700, height: 700),
+                                       ownerBundleID: "com.apple.Terminal")])
+        #expect(await rig.run("click the close dot") == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get() == [clicked(208, 208)])
+    }
+
+    @Test func aClickThatLandsOnASensitiveAppsWindowNeedsAnExplicitOKWithoutAControl() async {
+        // Under Jev's box is Terminal's text area, behind Safari: too large to accept as the target, so the click goes
+        // to the box centre, into Terminal all the same.
+        let rig = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        rig.ax.elements.set([UIElement(id: 1, role: "AXTextArea", frame: CGRect(x: 100, y: 100, width: 800, height: 800),
+                                       ownerBundleID: "com.apple.Terminal")])
+        let outcome = await rig.run("click the prompt")
+        #expect(outcome == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get() == [clicked(500, 500)])
+    }
+
+    @Test func aRelocateOntoASensitiveAppsControlAsksForAnExplicitOK() async {
+        // Safari's Archive button needs no OK. Before the click, the region changes and the re-locate finds a
+        // 1Password control there.
+        let rig = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        let frame = CGRect(x: 470, y: 480, width: 80, height: 40)
+        rig.ax.elements.set([button(1, "Archive", frame)])
+        rig.eyes.changedAnswers.set([true])
+        let ax = rig.ax
+        rig.eyes.onChanged.set {
+            ax.elements.set([UIElement(id: 2, role: "AXButton", label: "Archive", frame: frame, actions: ["AXPress"],
+                                       ownerBundleID: Self.onePassword)])
+        }
+        let outcome = await rig.run("click the Archive button")
+        #expect(outcome == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.hands.actions.get() == [clicked(510, 500)])
+    }
+
+    @Test func aRiskyControlApprovedByCountdownAndRelocatedOntoASensitiveAppsControlAsksAgain() async {
+        // The countdown OK'd Safari's Delete button. During it a 1Password control took that spot: the countdown
+        // doesn't cover a sensitive app, which needs an explicit OK.
+        let rig = Self.rig(front: Self.safari, reflexes: centredReflexes())
+        let frame = CGRect(x: 470, y: 480, width: 80, height: 40)
+        rig.ax.elements.set([button(1, "Delete", frame)])
+        rig.eyes.changedAnswers.set([true])
+        let ax = rig.ax
+        rig.guardian.onConfirm.set { _ in
+            ax.elements.set([UIElement(id: 2, role: "AXButton", label: "Delete", frame: frame, actions: ["AXPress"],
+                                       ownerBundleID: Self.onePassword)])
+        }
+        let outcome = await rig.run("click the Delete button")
+        #expect(outcome == .done(nil))
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(3)), .explicit])
+        #expect(rig.hands.actions.get() == [clicked(510, 500)])
     }
 
     @Test func aWindowControlNamedAfterTheMenuBarStillScrolls() async {

@@ -154,8 +154,9 @@ private let request = "select everything and then bold it"
         #expect(outcome == .done("Done now."))
         #expect(brain.requests.get().count == 2)
         #expect(brain.requests.get().last?.replanReason?.contains("cut off") == true)
-        // Re-plans stay on the task's one session.
-        #expect(brain.opened == 1)
+        // A dead turn's session is closed; the re-plan runs on a fresh one.
+        #expect(brain.opened == 2)
+        #expect(brain.closed == 2)
 
         let failing = PilotRig(brain: StreamingBrain([[.step(keyStep("cmd+a"))]])) { $0.maxReplans = 0 }
         #expect(await failing.run(request) == .failed("Couldn't finish: The plan was cut off before it finished."))
@@ -211,7 +212,7 @@ private let request = "select everything and then bold it"
 
     // MARK: Turns
 
-    @Test func continuationTurnsCarryAFreshScreenAndOnlyNewHistory() async {
+    @Test func continuationTurnsCarryAFreshScreenAndTheWholeHistory() async {
         let post = Step(kind: .click, target: "the Post button", risky: true)
         let brain = StreamingBrain([
             [.step(keyStep("cmd+a")), .end(more: true)],
@@ -225,9 +226,10 @@ private let request = "select everything and then bold it"
         #expect(requests.count == 3)
         #expect(brain.opened == 1)
         #expect(brain.closed == 1)
+        // Every turn gets the whole history; the session sends only what it hasn't sent (`BrainRequest.history`).
         #expect(requests[0].history.isEmpty)
         #expect(requests[1].history == ["Done: Press cmd+a"])
-        #expect(requests[2].history == ["Done: Press cmd+b"])
+        #expect(requests[2].history == ["Done: Press cmd+a", "Done: Press cmd+b"])
         #expect(requests[1].replanReason == Pilot.continueReason)
         let sequences = requests.compactMap { $0.observation?.frame.sequence }
         #expect(sequences.count == 3)

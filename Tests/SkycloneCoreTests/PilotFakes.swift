@@ -76,6 +76,16 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
         return await labelledAnswer.get()(target, near)
     }
 
+    /// Answers `windowOwner(at:)`: the bundle ID of the app whose window is on top at a point. Every point asked is
+    /// recorded in `windowOwnerCalls`.
+    let windowOwnerAnswer = Locked<@Sendable (CGPoint) -> String?>({ _ in nil })
+    let windowOwnerCalls = Locked<[CGPoint]>([])
+
+    func windowOwner(at point: CGPoint) async -> String? {
+        windowOwnerCalls.mutate { $0.append(point) }
+        return windowOwnerAnswer.get()(point)
+    }
+
     func frontmostApp() async -> AppInfo? { front.get() }
     /// The smallest control containing `point`, of `elements` and `onScreen`.
     func actionableElement(at point: CGPoint) async -> UIElement? {

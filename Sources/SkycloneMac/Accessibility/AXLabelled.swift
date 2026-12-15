@@ -103,6 +103,8 @@ extension AXAccessibility {
             (element: UIElement(id: index, snapshot: snapshot, role: hit.info.role, label: hit.label,
                                 frame: hit.info.frame ?? .zero), score: hit.score)
         }
+        // Each reported item gets its owner from `makeElement` (menu-bar extras belong to their own apps, not the
+        // frontmost one).
         return LabelMatch.rank(candidates, near: near, limit: Self.labelledLimit).map { ranked in
             let hit = found[ranked.id]
             return makeElement(hit.element, info: hit.info, snapshot: snapshot, id: ranked.id, inWebArea: hit.inWebArea,
