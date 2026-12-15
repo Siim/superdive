@@ -13,10 +13,12 @@ struct SetupView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
-                SetupSection(title: "Permissions", footnote: "Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts. Status updates when you come back from System Settings.") {
+                SetupSection(title: "Permissions", footnote: "Screen Recording, Accessibility and Input Monitoring are needed before Superdive acts; allowing Accessibility usually covers Input Monitoring. Superdive asks for each when it starts, and status updates when you come back from System Settings.") {
                     let rows = Permission.setupRows.filter(\.isRequired)
                     ForEach(rows, id: \.self) { permission in
-                        PermissionRow(permission: permission, status: permissions.status(permission)) {
+                        PermissionRow(permission: permission, status: permissions.status(permission),
+                                      reopen: permission == .screenRecording
+                                          && permissions.askedThisLaunch.contains(permission) ? permissions.reopen : nil) {
                             permissions.openSettings(for: permission)
                         }
                         if permission != rows.last { Divider() }
@@ -106,6 +108,8 @@ struct SetupSection<Content: View>: View {
 struct PermissionRow: View {
     let permission: Permission
     let status: PermissionStatus
+    /// Screen Recording, once asked: macOS applies a new grant after Superdive reopens.
+    var reopen: (() -> Void)? = nil
     let open: () -> Void
 
     /// Only the microphone can say it was refused; the other checks can't tell refused from not asked yet.
@@ -136,6 +140,17 @@ struct PermissionRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 StatusLabel(granted: status == .granted, text: label, warn: refused)
+                if let reopen {
+                    HStack(spacing: 6) {
+                        Text("Just allowed it? macOS applies it once Superdive reopens.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Reopen", action: reopen)
+                            .controlSize(.small)
+                            .accessibilityHint("Quits and opens Superdive again")
+                    }
+                }
             }
             Spacer(minLength: 8)
             if status != .granted {

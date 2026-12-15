@@ -32,7 +32,7 @@ public enum Permission: String, Sendable, CaseIterable, Equatable {
         switch self {
         case .screenRecording: "To see the screen while a task runs, so it can find what to click."
         case .accessibility: "To click and type for you, and read control names to aim precisely."
-        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over."
+        case .inputMonitoring: "To notice your own mouse and keys, so it pauses the moment you take over. Usually comes with Accessibility."
         case .postEvents: "To move the pointer, click and type for you."
         case .microphone: "To hear you when you press Talk. Only needed for voice."
         }
@@ -61,7 +61,10 @@ public enum Permissions {
         switch permission {
         case .screenRecording: CGPreflightScreenCaptureAccess() ? .granted : .denied
         case .accessibility: AXIsProcessTrusted() ? .granted : .denied
-        case .inputMonitoring: CGPreflightListenEventAccess() ? .granted : .denied
+        // On this macOS, Accessibility covers listening to keys: the takeover tap works with no Input Monitoring entry
+        // (and no dialog for one), while the listen check can lag behind a grant made since launch. So once
+        // Accessibility is on, a key tap decides; tried only then, so it never brings up a dialog early.
+        case .inputMonitoring: CGPreflightListenEventAccess() || (AXIsProcessTrusted() && canListenToKeys()) ? .granted : .denied
         case .postEvents: CGPreflightPostEventAccess() ? .granted : .denied
         case .microphone:
             switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -70,6 +73,17 @@ public enum Permissions {
             default: .denied
             }
         }
+    }
+
+    /// Whether macOS lets Superdive make a listen-only key tap right now (the takeover tap's keys). Unlike the listen
+    /// check, it sees a grant made since launch, and an explicit Input Monitoring refusal.
+    static func canListenToKeys() -> Bool {
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                                          eventsOfInterest: CGEventMask(1) << CGEventMask(CGEventType.keyDown.rawValue),
+                                          callback: { _, _, event, _ in Unmanaged.passUnretained(event) }, userInfo: nil)
+        else { return false }
+        CFMachPortInvalidate(tap)
+        return true
     }
 
     public static func statuses() -> [Permission: PermissionStatus] {
