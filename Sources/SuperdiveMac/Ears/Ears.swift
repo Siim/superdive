@@ -52,8 +52,11 @@ public actor Ears: Overhearing {
     /// replaces the mic, e.g. with `FileAudioSource` for checks without speakers.
     public static func live(keys: KeyStore = KeyStore(), settings: ServiceSettings = ServiceSettings(),
                             microphone: any AudioCaptureSource = MicrophoneSource()) -> Ears {
+        // Talk: a thinking pause ("open Notes … and make a note") must not end the request. Turn prediction commits a
+        // finished one, and 1.5 s of silence the rest (0.5 s split it; measured in open-mic-neon.md). Talk again sends at once.
         Ears(microphone: microphone, computer: SystemAudioSource(),
-             listenConfig: ScribeConfig(model: settings.scribeModel),
+             listenConfig: ScribeConfig(model: settings.scribeModel, commitStrategy: .turnPrediction,
+                                        vadSilenceThresholdSecs: 1.5),
              overhearConfig: ScribeConfig(model: settings.scribeModel, vadSilenceThresholdSecs: 0.8)) { config in
             ScribeSession(config: config, apiKey: try keys.require(.elevenLabs))
         }

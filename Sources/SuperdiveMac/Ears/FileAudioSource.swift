@@ -16,9 +16,10 @@ public actor FileAudioSource: AudioCaptureSource {
         let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
         feeder = Task {
             var chunker = PCMChunker()
-            // A short lead-in of silence, the speech, then trailing silence so voice-activity detection can commit.
+            // A short lead-in of silence, the speech, then 2 s of trailing silence, past Talk's 1.5 s threshold, so
+            // voice-activity detection can commit as it does with a live mic.
             let silence = Data(count: 16_000 * 2 / 2)
-            for piece in chunker.append(silence) + chunker.append(pcm) + chunker.append(silence + silence) {
+            for piece in chunker.append(silence) + chunker.append(pcm) + chunker.append(Data(count: 16_000 * 2 * 2)) {
                 if Task.isCancelled { break }
                 chunkSink.yield(piece)
                 levelSink.yield(AudioLevel.rms(piece))

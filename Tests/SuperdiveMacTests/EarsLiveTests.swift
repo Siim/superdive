@@ -144,10 +144,9 @@ struct EarsLiveTests {
     @Test func earsListenFlushesOnStop() async throws {
         let speech = try Self.speech()
         let mic = PacedSource(chunks: speech)
-        let key = try apiKey()
-        let ears = Ears(microphone: mic, computer: PacedSource(chunks: [])) { config in
-            ScribeSession(config: config, apiKey: key)
-        }
+        _ = try apiKey()
+        // Talk's own settings (turn prediction, 1.5 s silence): Talk again must still send at once.
+        let ears = Ears.live(keys: keys, microphone: mic)
         let start = ContinuousClock.now
         let events = try await ears.listen(keyterms: ["Safari", "Tallinn"])
         let collector = Task {
@@ -195,6 +194,35 @@ struct EarsLiveTests {
         #expect(committed?.lowercased().contains("tallinn") == true)
         #expect(await heardSound.value, "the meter moves with the file's speech")
         #expect(await !ears.isListening)
+    }
+
+    /// A thinking pause mid-request ("open Notes … and make a new note called groceries") stays one request: Talk
+    /// used to commit at the first 0.5 s of silence, which ran "Open Notes." and dropped the rest.
+    @Test(.timeLimit(.minutes(1))) func aThinkingPauseDoesNotSplitTheRequest() async throws {
+        let url = URL(fileURLWithPath: "/tmp/superdive-say-pause.aiff")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = ["-o", url.path, "open Notes [[slnc 1000]] and make a new note called groceries"]
+        try say.run()
+        say.waitUntilExit()
+        try #require(say.terminationStatus == 0)
+        _ = try apiKey()
+
+        let ears = Ears.live(keys: keys, microphone: FileAudioSource(url: url))
+        let start = ContinuousClock.now
+        let events = try await ears.listen(keyterms: ["Notes"])
+        var committed: String?
+        for await event in events {
+            if case .committed(let text) = event, !text.isEmpty {
+                committed = text
+                break
+            }
+        }
+        print("── Pause mid-request: committed \"\(committed ?? "-")\" after \(Self.ms(.now - start))")
+        await ears.stopListening(flush: false)
+        let sentence = committed?.lowercased() ?? ""
+        #expect(sentence.contains("notes") && sentence.contains("groceries"))
     }
 
     @Test func keytermLimitsAreAccepted() async throws {
