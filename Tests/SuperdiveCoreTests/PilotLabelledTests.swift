@@ -462,6 +462,55 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(rig.hands.actions.get().isEmpty)
     }
 
+    @Test func anOKNeverCoversAnotherAppsControlUnderTheClickPointOnARelocate() async {
+        // The user OK'd TestApp's Send. While the Guard asked, Slack's smaller Send came on top at the button's centre
+        // (510, 500), where the click goes, but not at the box centre (500, 500): the re-locate still finds TestApp's
+        // Send there. The click would land on Slack's, which the OK wasn't for: the Guard is asked again, naming Slack.
+        let rig = PilotRig(reflexes: centredReflexes())
+        rig.ax.elements.set([UIElement(id: 1, role: "AXButton", label: "Send", frame: CGRect(x: 470, y: 480, width: 80, height: 40),
+                                       actions: ["AXPress"], ownerBundleID: testApp.bundleID)])
+        let slack = "com.tinyspeck.slackmacgap"
+        let ax = rig.ax, guardian = rig.guardian, asked = Locked(0)
+        rig.guardian.onConfirm.set { _ in
+            if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                ax.elements.mutate {
+                    $0.append(UIElement(id: 2, role: "AXButton", label: "Send", frame: CGRect(x: 505, y: 490, width: 20, height: 20),
+                                        actions: ["AXPress"], ownerBundleID: slack))
+                }
+            } else {
+                guardian.answer.set(false)
+            }
+        }
+        #expect(await rig.run("click the Send button") == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.steps.get().map(\.target) == ["Send", "Send in \(slack)"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func anOKOnARelocateGoesByTheReadingCheckedRightBeforeTheClick() async {
+        // The user OK'd TestApp's Send; the region changed while the Guard asked, so it is found again. Slack's window,
+        // its Send looking the same, came on top at the button after the re-locate's first read of the point: the OK
+        // and the check right before the click go by one later read, so the Guard is asked again, naming Slack.
+        let rig = PilotRig(reflexes: centredReflexes())
+        rig.ax.elements.set([UIElement(id: 1, role: "AXButton", label: "Send", frame: CGRect(x: 470, y: 480, width: 80, height: 40),
+                                       actions: ["AXPress"], ownerBundleID: testApp.bundleID)])
+        rig.eyes.changedAnswers.set([true])
+        let slack = "com.tinyspeck.slackmacgap"
+        // Reads of the window on top since the change: the check that found it, then the re-locate's first.
+        let reads = Locked<Int?>(nil)
+        rig.eyes.onChanged.set { reads.set(0) }
+        rig.ax.windowOwnerAnswer.set { _ in
+            reads.mutate { count -> Int? in count = count.map { $0 + 1 }; return count }.map { $0 > 2 } == true
+                ? slack : testApp.bundleID
+        }
+        let guardian = rig.guardian, asked = Locked(0)
+        rig.guardian.onConfirm.set { _ in
+            if asked.mutate({ count -> Int in count += 1; return count }) > 1 { guardian.answer.set(false) }
+        }
+        #expect(await rig.run("click the Send button") == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.steps.get().map(\.target) == ["Send", "Send in \(slack)"])
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
     @Test func anOKOnARefinedPointWithNothingThereStillActs() async {
         // A tiny box at (500, 500) is refined to (510, 500). Under the box centre is a TestApp control too large to take;
         // a hit-test at the refined point finds nothing. Nothing changes while the Guard asks: one OK, then it acts there.
@@ -1150,9 +1199,90 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         _ = await rig.run("click the Archive button")
         #expect(rig.hands.actions.get() == [clicked(570, 500)])
         #expect(rig.ax.labelledCalls.get().isEmpty)
-        // As before the label lookup: the check before firing watches Jev's box (475–525, grown by 8), not the sibling.
+        // The check before firing watches Jev's box (475–525) and the sibling clicked (540–600), grown by 8.
         let watched = rig.eyes.changedRegions.get().first ?? nil
-        #expect(watched.map { abs($0.minX - 467) < 0.01 && abs($0.maxX - 533) < 0.01 } == true)
+        #expect(watched.map { abs($0.minX - 467) < 0.01 && abs($0.maxX - 608) < 0.01 } == true)
+    }
+
+    @Test func aCorrectedControlCoveredWhileTheGuardAsksIsNotClicked() async {
+        // Jev's box is on Cancel; its sibling Save (540–600, outside the box) fits the description and is taken. While
+        // the Guard asked, Don't Save came on top at Save's centre, in the same app: the region watched covers Save, and
+        // a click there would land on Don't Save, so nothing is clicked and the step re-plans.
+        let step = Step(kind: .click, target: "the Save button", risky: true)
+        let rig = PilotRig(reflexes: centredReflexes(), plans: [Plan(steps: [step])])
+        let save = button(2, "Save", CGRect(x: 540, y: 480, width: 60, height: 40))
+        rig.ax.elements.set([button(1, "Cancel", CGRect(x: 470, y: 480, width: 60, height: 40)), save])
+        let ax = rig.ax, asked = Locked(0)
+        rig.guardian.onConfirm.set { _ in
+            if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                ax.elements.mutate { $0.append(button(3, "Don't Save", CGRect(x: 555, y: 490, width: 30, height: 20))) }
+            }
+        }
+        _ = await rig.run("save it")
+        #expect(rig.hands.actions.get().isEmpty)
+        #expect(rig.brain.requests.get().last?.replanReason == "A click on Save would land on something else.")
+        let watched = rig.eyes.changedRegions.get().first ?? nil
+        #expect(watched?.contains(save.frame) == true)
+    }
+
+    @Test func aClickGoesOnlyWhereItLandedWhenTheGuardWasAsked() async {
+        // A tiny box (495–505) is refined to (516, 500), where only TestApp's group, too large to take, is found. While
+        // the Guard asked, TestApp's smaller Don't Save came on top there, outside the box: no owner changed, yet the
+        // click would land on it. Nothing is clicked.
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            if obs.frame.displayFrame != testDisplay { return .found(obs, x: 0.6, y: 0.5, size: 0.1) }
+            return ask.target != nil ? .found(obs, x: 0.5, y: 0.5, size: 0.01) : .done(obs)
+        }, plans: [Plan(steps: [Step(kind: .click, target: "the Save button", risky: true)])])
+        rig.ax.elements.set([UIElement(id: 1, role: "AXGroup", frame: CGRect(x: 300, y: 300, width: 300, height: 400),
+                                       ownerBundleID: testApp.bundleID)])
+        let ax = rig.ax, asked = Locked(0)
+        rig.guardian.onConfirm.set { _ in
+            if asked.mutate({ count -> Int in count += 1; return count }) == 1 {
+                ax.elements.mutate {
+                    $0.append(UIElement(id: 2, role: "AXButton", label: "Don't Save", frame: CGRect(x: 514, y: 494, width: 8, height: 12),
+                                        actions: ["AXPress"], ownerBundleID: testApp.bundleID))
+                }
+            }
+        }
+        _ = await rig.run("save it")
+        #expect(rig.guardian.steps.get().count == 1)
+        #expect(rig.hands.actions.get().isEmpty)
+
+        // The box is on Save; Don't Save came on top at Save's centre but not at the box centre. Each re-locate finds the
+        // same Save, which the OK still covers, but a click there would not land where it did when the user OK'd it.
+        let onSave = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.48, y: 0.5) : .done(obs) },
+                              plans: [Plan(steps: [Step(kind: .click, target: "the Save button", risky: true)])])
+        onSave.ax.elements.set([button(1, "Save", CGRect(x: 460, y: 480, width: 80, height: 40))])
+        let saveAX = onSave.ax
+        onSave.guardian.onConfirm.set { _ in saveAX.elements.mutate { $0.append(button(2, "Don't Save", CGRect(x: 495, y: 490, width: 20, height: 20))) } }
+        _ = await onSave.run("save it")
+        #expect(onSave.guardian.steps.get().count == 1)
+        #expect(onSave.hands.actions.get().isEmpty)
+        #expect(onSave.brain.requests.get().last?.replanReason == "the Save button kept moving.")
+
+        // Without an OK nothing changes while it waits: a list row's Name cell, found under the box at its file icon,
+        // is clicked at its centre, where its own name field lies, as before.
+        let finder = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.32, y: 0.5) : .done(obs) })
+        finder.ax.elements.set([UIElement(id: 1, role: "AXCell", frame: CGRect(x: 300, y: 490, width: 400, height: 20), actions: ["AXPress"]),
+                                UIElement(id: 2, role: "AXTextField", label: "Quarterly report", frame: CGRect(x: 340, y: 492, width: 260, height: 16))])
+        _ = await finder.run("click the Quarterly report file")
+        #expect(finder.hands.actions.get() == [clicked(500, 500)])
+    }
+
+    @Test func theRegionWatchedBeforeAClickCoversARefinedPointPastTheBox() async {
+        // A tiny box (495–505) is refined to (516, 500), past the box and the 8 pt around it, where a hit-test finds only
+        // TestApp's group, too large to take: Accessibility would tell no change there. The region checked for changes
+        // right before the click covers the point clicked.
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            if obs.frame.displayFrame != testDisplay { return .found(obs, x: 0.6, y: 0.5, size: 0.1) }
+            return ask.target != nil ? .found(obs, x: 0.5, y: 0.5, size: 0.01) : .done(obs)
+        })
+        rig.ax.elements.set([UIElement(id: 1, role: "AXGroup", frame: CGRect(x: 300, y: 300, width: 300, height: 400),
+                                       ownerBundleID: testApp.bundleID)])
+        _ = await rig.run("click the Save button")
+        #expect(rig.hands.actions.get() == [clicked(516, 500)])
+        let watched = rig.eyes.changedRegions.get().first ?? nil
+        #expect(watched?.contains(CGPoint(x: 516, y: 500)) == true, "\(String(describing: watched))")
     }
 
     @Test func noControlUnderTheBoxIsFoundByALabelLookup() async {

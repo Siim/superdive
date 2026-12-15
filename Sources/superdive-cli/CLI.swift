@@ -205,24 +205,42 @@ actor TerminalLines {
 
 /// Asks y/N in the terminal. While the user answers, which means typing, takeover is passive: only Esc×2 counts, and it
 /// still stops the task. A task stopped meanwhile (Esc×2, Ctrl-C) ends the question, declined.
+///
+/// The question names the step as it is only on a terminal (`interactive`), where the user reading it decides. Stdout
+/// sent to a file or a pipe, which may be kept, gets only the kind of step, with each of its texts as its length only
+/// (`Step.redacted`): any may quote a text the task types (a PIN), and which do is known only once the printer has
+/// followed the plan, which may be after the question.
 final class TerminalGuard: ActionGuard, @unchecked Sendable {
     let lines: TerminalLines
     let monitor: TakeoverMonitor
+    let interactive: Bool
 
-    init(lines: TerminalLines, monitor: TakeoverMonitor) {
+    init(lines: TerminalLines, monitor: TakeoverMonitor, interactive: Bool = isatty(STDOUT_FILENO) == 1) {
         self.lines = lines
         self.monitor = monitor
+        self.interactive = interactive
+    }
+
+    /// The question about `step`, which names it as the type's doc says.
+    func question(_ step: Step, mode: ConfirmMode) -> String {
+        var shown = step
+        if !interactive {
+            shown.target = step.target.map(Step.redacted)
+            shown.text = step.text.map(Step.redacted)
+            shown.app = step.app.map(Step.redacted)
+            shown.doneWhen = step.doneWhen.map(Step.redacted)
+        }
+        switch mode {
+        case .explicit: return "\n  ⚠︎ Needs you: \(shown.summary)\n    Allow? [y/N] "
+        case .countdown(let duration):
+            return "\n  ⚠︎ Going ahead in \(f(ms(duration) / 1000)) s: \(shown.summary)\n    Allow? [Y/n] "
+        }
     }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         monitor.passive = true
         defer { monitor.passive = false }
-        switch mode {
-        case .explicit:
-            print("\n  ⚠︎ Needs you: \(step.summary)\n    Allow? [y/N] ", terminator: "")
-        case .countdown(let duration):
-            print("\n  ⚠︎ Going ahead in \(f(ms(duration) / 1000)) s: \(step.summary)\n    Allow? [Y/n] ", terminator: "")
-        }
+        print(question(step, mode: mode), terminator: "")
         fflush(stdout)
         let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
         if Task.isCancelled { return false }
