@@ -128,7 +128,7 @@ struct OpenMicLiveTests {
     /// Says `phrase` into a file, plays it through the gate into Ears at real-time pace, and records what comes back.
     func run(_ title: String, phrase: String, clientCommit: Bool = true, idleSocket: Duration = .seconds(12)) async throws -> Run {
         let key = try keys.require(.elevenLabs)
-        let url = try sayFile(phrase, name: "openmic")
+        let url = try await sayFile(phrase, name: "openmic")
         defer { try? FileManager.default.removeItem(at: url) }
         let audio = try FileAudioSource.read(url)
         let samples = Array(UnsafeBufferPointer(start: audio.floatChannelData![0], count: Int(audio.frameLength)))

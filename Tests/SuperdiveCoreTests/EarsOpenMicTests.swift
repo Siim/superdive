@@ -61,8 +61,20 @@ enum Signal {
     }
 }
 
+private let dspQueue = DispatchQueue(label: "superdive.tests.core.dsp", qos: .background)
+
+/// Runs CPU-heavy synchronous DSP off Swift's cooperative thread pool, serialized at background priority so it cannot
+/// starve concurrent timing-sensitive tests.
+private func offPool<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    await withCheckedContinuation { continuation in
+        dspQueue.async {
+            continuation.resume(returning: work())
+        }
+    }
+}
+
 /// Feeds `signal` through a gate in `buffer`-long tap buffers whose payload is the buffer's index.
-struct GateRun {
+struct GateRun: Sendable {
     var passed: [Int] = []
     /// Each event with when it was found: the end of the tap buffer that held it, from the start of the signal.
     var activity: [(found: Duration, event: VoiceActivity)] = []
@@ -118,24 +130,26 @@ enum Noise: String, CaseIterable, Sendable {
 // Pilot tests running beside it.
 @Suite(.serialized) struct SpeechGateTests {
     @Test(arguments: Noise.allCases)
-    func noiseNeverOpensTheGate(noise: Noise) {
-        let run = GateRun(noise.signal)
+    func noiseNeverOpensTheGate(noise: Noise) async {
+        let run = await offPool { GateRun(noise.signal) }
         #expect(run.passed.isEmpty, "\(noise) sent \(run.passed.count) buffers")
         #expect(run.events.isEmpty, "\(noise)")
         #expect(run.gate.heldBack <= 5, "the pre-roll stays bounded")
     }
 
-    @Test func theSilentStartIsHeldBackAsBoundedPreRoll() {
-        let run = GateRun(Signal.noise(10, dbfs: -50))
+    @Test func theSilentStartIsHeldBackAsBoundedPreRoll() async {
+        let run = await offPool { GateRun(Signal.noise(10, dbfs: -50)) }
         #expect(run.gate.heldBack == 4, "400 ms of 100 ms tap buffers")
         #expect(run.passed.isEmpty)
     }
 
-    @Test func speechOpensWithinTheOnsetAndSendsThePreRollFirst() throws {
-        // 1 s of room noise, 1.2 s of speech, then 3 s of room noise.
-        let signal = Signal.mix(Signal.noise(5.2, dbfs: -50),
-                                Signal.silence(1) + Signal.speech(1.2, dbfs: -24) + Signal.silence(3))
-        let run = GateRun(signal)
+    @Test func speechOpensWithinTheOnsetAndSendsThePreRollFirst() async throws {
+        let run = await offPool {
+            // 1 s of room noise, 1.2 s of speech, then 3 s of room noise.
+            let signal = Signal.mix(Signal.noise(5.2, dbfs: -50),
+                                    Signal.silence(1) + Signal.speech(1.2, dbfs: -24) + Signal.silence(3))
+            return GateRun(signal)
+        }
         let onset = try #require(run.speechStarts.first)
         // The onset's first frame is at most one 20 ms frame after the speech begins at 1.0 s.
         #expect(ms(onset) >= 999 && ms(onset) <= 1041, "onset at \(ms(onset)) ms")
@@ -145,10 +159,12 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(Array(run.passed.prefix(5)) == [6, 7, 8, 9, 10])
     }
 
-    @Test func theGateHangsTwoSecondsAfterTheLastSpeechThenCloses() throws {
-        // Four syllables: speech ends 0.9 s after it starts at 1.0 s.
-        let signal = Signal.mix(Signal.noise(6, dbfs: -50), Signal.silence(1) + Signal.speech(0.9, dbfs: -24) + Signal.silence(4.1))
-        let run = GateRun(signal)
+    @Test func theGateHangsTwoSecondsAfterTheLastSpeechThenCloses() async throws {
+        let run = await offPool {
+            // Four syllables: speech ends 0.9 s after it starts at 1.0 s.
+            let signal = Signal.mix(Signal.noise(6, dbfs: -50), Signal.silence(1) + Signal.speech(0.9, dbfs: -24) + Signal.silence(4.1))
+            return GateRun(signal)
+        }
         #expect(run.speechStops.count == 1, "the gaps between syllables are not stops")
         let lastSpeech = try #require(run.speechStops.last)
         #expect(ms(lastSpeech) >= 1820 && ms(lastSpeech) <= 1901, "last speech frame ends at \(ms(lastSpeech)) ms")
@@ -163,81 +179,98 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(run.count(.gateClosed) == 1)
     }
 
-    @Test func aPauseShorterThanTheHangKeepsOneOpening() {
-        let speech = Signal.speech(0.7, dbfs: -24)
-        let signal = Signal.mix(Signal.noise(5, dbfs: -50), Signal.silence(0.5) + speech + Signal.silence(1.2) + speech
-                                + Signal.silence(2.6))
-        let run = GateRun(signal)
+    @Test func aPauseShorterThanTheHangKeepsOneOpening() async {
+        let run = await offPool {
+            let speech = Signal.speech(0.7, dbfs: -24)
+            let signal = Signal.mix(Signal.noise(5, dbfs: -50), Signal.silence(0.5) + speech + Signal.silence(1.2) + speech
+                                    + Signal.silence(2.6))
+            return GateRun(signal)
+        }
         #expect(run.count(.gateOpened) == 1)
         #expect(run.count(.gateClosed) == 1)
         #expect(run.speechStarts.count == 2, "the local VAD reports the thinking pause, for the commit guard")
         #expect(run.speechStops.count == 2)
     }
 
-    @Test func theOnsetCountsFramesNotTapCallbacks() {
-        // 80 ms of speech inside one 100 ms buffer is enough; counting buffers would need 300 ms.
-        var config = SpeechGateConfig()
-        config.hang = .milliseconds(200)
-        let burst = Signal.silence(1) + Signal.speech(0.08, dbfs: -20) + Signal.silence(1)
-        let run = GateRun(Signal.mix(burst, Signal.noise(2.08, dbfs: -55)), config: config)
+    @Test func theOnsetCountsFramesNotTapCallbacks() async {
+        let run = await offPool {
+            // 80 ms of speech inside one 100 ms buffer is enough; counting buffers would need 300 ms.
+            var config = SpeechGateConfig()
+            config.hang = .milliseconds(200)
+            let burst = Signal.silence(1) + Signal.speech(0.08, dbfs: -20) + Signal.silence(1)
+            return GateRun(Signal.mix(burst, Signal.noise(2.08, dbfs: -55)), config: config)
+        }
         #expect(run.events.contains(.gateOpened))
     }
 
-    @Test func aClickShorterThanTheOnsetNeverOpens() {
-        // A loud 24 ms burst in the speech band, faded in and out, wherever it falls on the 20 ms frame grid.
-        let length = Signal.samples(0.024)
-        let click = (0..<length).map { index in
-            Float(0.25 * sin(2 * Double.pi * 1200 * Double(index) / Signal.rate)
-                  * sin(Double.pi * Double(index) / Double(length)))
+    @Test func aClickShorterThanTheOnsetNeverOpens() async {
+        let run = await offPool {
+            // A loud 24 ms burst in the speech band, faded in and out, wherever it falls on the 20 ms frame grid.
+            let length = Signal.samples(0.024)
+            let click = (0..<length).map { index in
+                Float(0.25 * sin(2 * Double.pi * 1200 * Double(index) / Signal.rate)
+                      * sin(Double.pi * Double(index) / Double(length)))
+            }
+            let signal = Signal.mix(Signal.noise(3, dbfs: -55), Signal.silence(1.011) + click + Signal.silence(0.5) + click
+                                    + Signal.silence(1.441))
+            return GateRun(signal)
         }
-        let signal = Signal.mix(Signal.noise(3, dbfs: -55), Signal.silence(1.011) + click + Signal.silence(0.5) + click
-                                + Signal.silence(1.441))
-        let run = GateRun(signal)
         #expect(run.passed.isEmpty)
     }
 
-    @Test func tapBuffersOfAnySizeGiveTheSameDecision() {
-        let signal = Signal.mix(Signal.noise(4, dbfs: -50), Signal.silence(1) + Signal.speech(0.6, dbfs: -24) + Signal.silence(2.4))
-        for buffer in [0.01, 0.021, 0.04, 0.1, 0.25] {
-            let run = GateRun(signal, buffer: buffer)
+    @Test func tapBuffersOfAnySizeGiveTheSameDecision() async {
+        let runs = await offPool {
+            let signal = Signal.mix(Signal.noise(4, dbfs: -50), Signal.silence(1) + Signal.speech(0.6, dbfs: -24) + Signal.silence(2.4))
+            return [0.01, 0.021, 0.04, 0.1, 0.25].map { ($0, GateRun(signal, buffer: $0)) }
+        }
+        for (buffer, run) in runs {
             #expect(run.count(.gateOpened) == 1, "\(buffer) s buffers")
             #expect(run.count(.gateClosed) == 1, "\(buffer) s buffers")
         }
     }
 
-    @Test func softSpeechOverRoomNoiseOpensAndLoudNoiseRaisesTheBar() {
-        let soft = Signal.mix(Signal.noise(3, dbfs: -55), Signal.silence(1) + Signal.speech(1, dbfs: -30) + Signal.silence(1))
-        #expect(GateRun(soft).events.contains(.gateOpened), "about 10 dB over a quiet room")
-        let drowned = Signal.mix(Signal.noise(3, dbfs: -30), Signal.silence(1) + Signal.speech(1, dbfs: -40) + Signal.silence(1))
-        #expect(!GateRun(drowned).events.contains(.gateOpened), "under the noise floor's SNR")
+    @Test func softSpeechOverRoomNoiseOpensAndLoudNoiseRaisesTheBar() async {
+        let (softRun, drownedRun) = await offPool {
+            let soft = Signal.mix(Signal.noise(3, dbfs: -55), Signal.silence(1) + Signal.speech(1, dbfs: -30) + Signal.silence(1))
+            let drowned = Signal.mix(Signal.noise(3, dbfs: -30), Signal.silence(1) + Signal.speech(1, dbfs: -40) + Signal.silence(1))
+            return (GateRun(soft), GateRun(drowned))
+        }
+        #expect(softRun.events.contains(.gateOpened), "about 10 dB over a quiet room")
+        #expect(!drownedRun.events.contains(.gateOpened), "under the noise floor's SNR")
     }
 
-    @Test func resetForgetsThePreRollAndTheOpenGate() {
-        var gate = SpeechGate<Int>()
-        let quiet = Signal.noise(0.5, dbfs: -55)
-        _ = quiet.withUnsafeBufferPointer { gate.feed($0, sampleRate: Signal.rate, payload: 0, end: .now) }
-        let speech = Signal.speech(0.5, dbfs: -20)
-        let output = speech.withUnsafeBufferPointer { gate.feed($0, sampleRate: Signal.rate, payload: 1, end: .now) }
-        #expect(output.activity.contains(.gateOpened))
-        #expect(output.pass == [0, 1])
-        gate.reset()
-        #expect(!gate.isOpen)
-        #expect(gate.heldBack == 0)
+    @Test func resetForgetsThePreRollAndTheOpenGate() async {
+        let (activity, pass, isOpen, heldBack) = await offPool {
+            var gate = SpeechGate<Int>()
+            let quiet = Signal.noise(0.5, dbfs: -55)
+            _ = quiet.withUnsafeBufferPointer { gate.feed($0, sampleRate: Signal.rate, payload: 0, end: .now) }
+            let speech = Signal.speech(0.5, dbfs: -20)
+            let output = speech.withUnsafeBufferPointer { gate.feed($0, sampleRate: Signal.rate, payload: 1, end: .now) }
+            gate.reset()
+            return (output.activity, output.pass, gate.isOpen, gate.heldBack)
+        }
+        #expect(activity.contains(.gateOpened))
+        #expect(pass == [0, 1])
+        #expect(!isOpen)
+        #expect(heldBack == 0)
     }
 
     @Test(arguments: [16_000.0, 44_100.0])
-    func theFilterWorksAtOtherSampleRates(rate: Double) {
+    func theFilterWorksAtOtherSampleRates(rate: Double) async {
         // The 16 kHz files FileAudioSource reads, and a 44.1 kHz Bluetooth input.
-        let frame = Int(rate * 0.02)
-        func run(_ tone: Double) -> Bool {
-            var vad = SpeechBandVAD()
-            let quiet = (0..<frame).map { Float(0.0005 * sin(Double($0) * 1.7)) }
-            for _ in 0..<10 { _ = quiet.withUnsafeBufferPointer { vad.isSpeech($0, sampleRate: rate) } }
-            let signal = (0..<frame).map { Float(0.1 * sin(2 * Double.pi * tone * Double($0) / rate)) }
-            return signal.withUnsafeBufferPointer { vad.isSpeech($0, sampleRate: rate) }
+        let (inBand, hum) = await offPool {
+            let frame = Int(rate * 0.02)
+            func run(_ tone: Double) -> Bool {
+                var vad = SpeechBandVAD()
+                let quiet = (0..<frame).map { Float(0.0005 * sin(Double($0) * 1.7)) }
+                for _ in 0..<10 { _ = quiet.withUnsafeBufferPointer { vad.isSpeech($0, sampleRate: rate) } }
+                let signal = (0..<frame).map { Float(0.1 * sin(2 * Double.pi * tone * Double($0) / rate)) }
+                return signal.withUnsafeBufferPointer { vad.isSpeech($0, sampleRate: rate) }
+            }
+            return (run(1000), run(60))
         }
-        #expect(run(1000), "a 1 kHz tone is in the speech band")
-        #expect(!run(60), "mains hum is not")
+        #expect(inBand, "a 1 kHz tone is in the speech band")
+        #expect(!hum, "mains hum is not")
     }
 }
 
@@ -474,23 +507,32 @@ enum Noise: String, CaseIterable, Sendable {
     }
 
     /// Each guard on its own: a signal that only it keeps out.
-    @Test func lowFrequencyHeavySoundIsNotSpeech() {
+    @Test func lowFrequencyHeavySoundIsNotSpeech() async {
         // A loud 40 Hz rumble with a little 1 kHz in it: the band's crossings look like speech, its share of the energy
         // doesn't.
-        let rumble = Signal.silence(1) + Signal.mix(Self.tone(2, hz: 40, amplitude: 0.3), Self.tone(2, hz: 1000, amplitude: 0.05))
-        #expect(GateRun(rumble).events.isEmpty)
+        let run = await offPool {
+            let rumble = Signal.silence(1) + Signal.mix(Self.tone(2, hz: 40, amplitude: 0.3), Self.tone(2, hz: 1000, amplitude: 0.05))
+            return GateRun(rumble)
+        }
+        #expect(run.events.isEmpty)
     }
 
-    @Test func hissAboveTheBandIsNotSpeech() {
+    @Test func hissAboveTheBandIsNotSpeech() async {
         // An 8 kHz whine leaks enough into the band, but crosses zero far too often.
-        let hiss = Signal.silence(1) + Self.tone(2, hz: 8000, amplitude: 0.1)
-        #expect(GateRun(hiss).events.isEmpty)
+        let run = await offPool {
+            let hiss = Signal.silence(1) + Self.tone(2, hz: 8000, amplitude: 0.1)
+            return GateRun(hiss)
+        }
+        #expect(run.events.isEmpty)
     }
 
-    @Test func aSilentRoomsFaintestSoundStaysUnderTheFloor() {
+    @Test func aSilentRoomsFaintestSoundStaysUnderTheFloor() async {
         // About -52 dBFS in the band, over digital silence: ten times the noise floor, under -48 dBFS.
-        let faint = Signal.silence(1) + Self.tone(2, hz: 1000, amplitude: 0.004)
-        #expect(GateRun(faint).events.isEmpty)
+        let run = await offPool {
+            let faint = Signal.silence(1) + Self.tone(2, hz: 1000, amplitude: 0.004)
+            return GateRun(faint)
+        }
+        #expect(run.events.isEmpty)
     }
 
     @Test func theDefaultsAreTheMeasuredDesign() {
@@ -504,20 +546,25 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(config.hang == .seconds(2))
     }
 
-    @Test func inBandSoundMustRiseAboutTenDecibelsOverTheFloor() {
+    @Test func inBandSoundMustRiseAboutTenDecibelsOverTheFloor() async {
         // A steady 1 kHz tone sets the floor; the same tone stepping up 2.5 times stays under 3.2 times the floor,
         // 4 times goes over it.
-        let floor = Self.tone(2, hz: 1000, amplitude: 0.01)
-        let under = GateRun(floor + Self.tone(1, hz: 1000, amplitude: 0.025))
+        let (under, over) = await offPool {
+            let floor = Self.tone(2, hz: 1000, amplitude: 0.01)
+            let under = GateRun(floor + Self.tone(1, hz: 1000, amplitude: 0.025))
+            let over = GateRun(floor + Self.tone(1, hz: 1000, amplitude: 0.04))
+            return (under, over)
+        }
         #expect(under.events.isEmpty, "2.5 times the floor is not speech")
-        let over = GateRun(floor + Self.tone(1, hz: 1000, amplitude: 0.04))
         #expect(over.count(.gateOpened) == 1)
     }
 
-    @Test func aSteadySoundInTheBandCantHoldTheGateOpen() {
+    @Test func aSteadySoundInTheBandCantHoldTheGateOpen() async {
         // A fan or a hum that switches on and never stops: the floor creeps up even while it sounds like speech.
-        let fan = Signal.silence(1) + Self.tone(30, hz: 600, amplitude: 0.05)
-        let run = GateRun(fan)
+        let run = await offPool {
+            let fan = Signal.silence(1) + Self.tone(30, hz: 600, amplitude: 0.05)
+            return GateRun(fan)
+        }
         #expect(run.count(.gateOpened) == 1)
         #expect(run.count(.gateClosed) == 1, "closed after \(run.found(.gateClosed).map(ms) ?? -1) ms")
         #expect((run.found(.gateClosed).map(ms) ?? .infinity) < 20_000)
