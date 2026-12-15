@@ -130,7 +130,7 @@ public actor Ears: Overhearing {
         /// A socket that failed to open is tried again only after this.
         var retryAfter: ContinuousClock.Instant?
         var backoff: Duration = .seconds(1)
-        /// Words heard since the last commit.
+        /// Words heard since the last commit that had any.
         var pendingSpeech = false
         /// The idle check has committed those words on this socket, and Scribe hasn't answered yet.
         var idleCommitSent = false
@@ -522,8 +522,12 @@ public actor Ears: Overhearing {
             listening?.turn.turn(probability, at: .now)
             scheduleCommitCheck(id: id)
         case .committed(let text):
-            listening?.pendingSpeech = false
-            listening?.idleCommitSent = false
+            // An empty commit leaves the words showing (the listener keeps them): they stay pending, and an idle close
+            // still takes them with the socket.
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                listening?.pendingSpeech = false
+                listening?.idleCommitSent = false
+            }
             listening?.sentSinceCommit = false
             listening?.turn.committed()
             scheduleCommitCheck(id: id)
