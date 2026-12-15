@@ -18,15 +18,17 @@ enum ListenCommand {
         let monitor = TakeoverMonitor()
         let pilot = services.pilot(brain: BrainChoice.make(options.flags["brain"] == "none" ? nil : service),
                                    guardian: TerminalGuard(lines: lines, monitor: monitor))
+        // The open mic: a local speech gate sends only speech, turn prediction with a 1.5 s silence threshold, and the
+        // language given (`--language auto` lets Scribe detect it).
+        let language = options.flags["language"].map { $0 == "auto" ? nil : $0 } ?? "en"
         let ears: Ears
         if let file = options.flags["audio-file"] {
-            // Speech from a file instead of the mic, for checks without speakers (e.g. `say -o cmd.aiff "open calculator"`).
-            ears = Ears(microphone: FileAudioSource(url: URL(fileURLWithPath: file)), computer: SystemAudioSource(),
-                        listenConfig: ScribeConfig(model: service.scribeModel)) { config in
-                ScribeSession(config: config, apiKey: try keys.require(.elevenLabs))
-            }
+            // Speech from a file instead of the mic, for checks without speakers (e.g. `say -o cmd.aiff "open calculator"`),
+            // through the same gate.
+            ears = Ears.live(keys: keys, settings: service, languageCode: language,
+                             microphone: FileAudioSource(url: URL(fileURLWithPath: file)))
         } else {
-            ears = Ears.live(keys: keys, settings: service)
+            ears = Ears.live(keys: keys, settings: service, languageCode: language)
         }
 
         let start = ContinuousClock.now

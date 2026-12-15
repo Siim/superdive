@@ -11,6 +11,8 @@ struct CommandField: NSViewRepresentable {
     var focusToken: Int
     var onSubmit: () -> Void
     var onCancel: () -> Void
+    /// Command-D: switch to voice, keeping the text.
+    var onToggleVoice: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -42,17 +44,20 @@ struct CommandField: NSViewRepresentable {
             DispatchQueue.main.async {
                 guard let window = field.window else { return }
                 window.makeFirstResponder(field)
+                GrowingTextField.placeCaretAtEnd(of: field)
             }
         }
     }
 
-    private func apply(_ field: NSTextField) {
+    private func apply(_ field: GrowingTextField) {
+        field.onCommandD = onToggleVoice
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .foregroundColor: NSColor.white.withAlphaComponent(0.5),
             .font: NSFont.systemFont(ofSize: 13),
         ])
         field.setAccessibilityLabel(accessibilityLabel)
-        field.setAccessibilityHelp("Return sends. Shift-Return adds a line. Escape cancels.")
+        field.setAccessibilityHelp(onToggleVoice == nil ? "Return sends. Shift-Return adds a line. Escape cancels."
+                                   : "Return sends. Shift-Return adds a line. Command-D switches to voice. Escape cancels.")
     }
 
     @MainActor
@@ -98,6 +103,26 @@ struct CommandField: NSViewRepresentable {
 /// A wrapping text field whose height follows its lines, also while it is being edited.
 final class GrowingTextField: NSTextField {
     private var lastWidth: CGFloat = 0
+    /// Command-D while the field has focus. Only here, never a global key, so Finder's Duplicate keeps working.
+    var onCommandD: (() -> Void)?
+
+    /// Focusing a field selects all its text, so the first key typed would replace words carried in from voice (G16):
+    /// the caret goes after them instead.
+    static func placeCaretAtEnd(of field: NSTextField) {
+        guard let editor = field.currentEditor() else { return }
+        editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags
+        if let onCommandD, VoiceKeys.isCommandD(keyCode: event.keyCode, command: flags.contains(.command),
+                                                shift: flags.contains(.shift), option: flags.contains(.option),
+                                                control: flags.contains(.control)) {
+            onCommandD()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override var intrinsicContentSize: NSSize {
         let lineHeight = ceil((font ?? .systemFont(ofSize: 13)).boundingRectForFont.height)

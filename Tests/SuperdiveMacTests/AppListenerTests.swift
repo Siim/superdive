@@ -1,0 +1,324 @@
+import AppKit
+import Foundation
+import Synchronization
+import Testing
+import SuperdiveCore
+@testable import SuperdiveMac
+
+// The open mic's session (G7) over a real `Ears`, with a fed microphone and a scripted Scribe socket. `Listener` is
+// compiled in through AppUISharedListener.swift.
+
+/// A microphone the test feeds; nothing is captured.
+private actor FedMicrophone: AudioCaptureSource {
+    private var chunks: AsyncStream<Data>.Continuation?
+
+    func start() async throws -> AudioCapture {
+        stop()
+        let (chunkStream, chunks) = AsyncStream.makeStream(of: Data.self)
+        let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        levelSink.finish()
+        self.chunks = chunks
+        return AudioCapture(chunks: chunkStream, levels: levels)
+    }
+
+    func stop() {
+        chunks?.finish()
+        chunks = nil
+    }
+
+    func feed() { chunks?.yield(Data(repeating: 1, count: 1280)) }
+}
+
+/// A Scribe socket that says what the test tells it to.
+private actor ScriptedSocket: SpeechSession {
+    nonisolated let events: AsyncStream<TranscriptEvent>
+    private let continuation: AsyncStream<TranscriptEvent>.Continuation
+    let config: ScribeConfig
+    private(set) var connected = false
+    private var commitAnswer: String?
+
+    init(config: ScribeConfig) {
+        self.config = config
+        (events, continuation) = AsyncStream.makeStream(of: TranscriptEvent.self)
+    }
+
+    func connect() async throws {
+        connected = true
+        continuation.yield(.started)
+    }
+
+    func send(pcm: Data) {}
+
+    func commit() {
+        if let commitAnswer { continuation.yield(.committed(commitAnswer)) }
+    }
+
+    func close() { continuation.finish() }
+
+    func say(_ event: TranscriptEvent) { continuation.yield(event) }
+    /// The server drops the socket.
+    func drop() { continuation.finish() }
+    func answerCommits(with text: String) { commitAnswer = text }
+}
+
+private final class ScriptedSockets: Sendable {
+    private let made = Mutex<[ScriptedSocket]>([])
+    private let failure = Mutex<SuperdiveError?>(nil)
+    var all: [ScriptedSocket] { made.withLock { $0 } }
+
+    /// Sockets can't be made from now on, as when the key is removed.
+    func failFromNow(_ error: SuperdiveError) { failure.withLock { $0 = error } }
+
+    func make(_ config: ScribeConfig) async throws -> any SpeechSession {
+        if let error = failure.withLock({ $0 }) { throw error }
+        let socket = ScriptedSocket(config: config)
+        made.withLock { $0.append(socket) }
+        return socket
+    }
+}
+
+private final class MemorySecrets: SecretStore {
+    func read(account: String) throws -> String? { nil }
+    func write(_ secret: String, account: String) throws {}
+    func delete(account: String) throws {}
+}
+
+private struct NoApps: AppCatalog {
+    func appNames() async -> [String] { [] }
+}
+
+/// What the listener told the session.
+@MainActor
+private final class Heard {
+    var sentences: [(String, Bool)] = []
+    var modes: [VoiceMode] = []
+    var problems: [VoiceProblem?] = []
+    var ends = 0
+    var systemStops = 0
+    var wordsLost = 0
+}
+
+@MainActor
+private func soon(_ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + Starved.patience
+    while ContinuousClock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
+}
+
+@MainActor
+@Suite(.serialized) struct OpenMicListenerTests {
+    private let mic = FedMicrophone()
+    private let sockets = ScriptedSockets()
+    private let store: SettingsStore
+    private let ears: Ears
+    private let listener: Listener
+    private let heard = Heard()
+
+    init() {
+        store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.listener.\(UUID().uuidString)")!)
+        store.app.voiceMode = .openMic
+        store.app.voiceLanguage = "et"
+        ears = Ears(microphone: mic, computer: FedMicrophone(), makeSession: sockets.make)
+        // A made-up key from the environment the store is given; nothing reaches ElevenLabs.
+        let keys = KeyStore(secrets: MemorySecrets(), environment: ["ELEVENLABS_API_KEY": "test-only"], devFiles: [])
+        listener = Listener(ears: ears, keys: keys, settings: store, apps: NoApps())
+        listener.onSentence = { [heard] in
+            heard.sentences.append(($0, $1))
+            heard.modes.append($2)
+        }
+        listener.onEnd = { [heard] in
+            heard.ends += 1
+            heard.problems.append($0)
+        }
+        listener.onSystemStop = { [heard] in heard.systemStops += 1 }
+        listener.onWordsLost = { [heard] in heard.wordsLost += 1 }
+    }
+
+    /// Talk, then the first speech opens the socket.
+    private func openAndConnect() async throws -> ScriptedSocket {
+        #expect(listener.start() == nil)
+        #expect(await soon { await ears.isListening })
+        await mic.feed()
+        let socket = try #require(sockets.all.first)
+        #expect(await soon { await socket.connected })
+        return socket
+    }
+
+    @Test func everySentenceRunsAndTheOpenMicStaysOpen() async throws {
+        let socket = try await openAndConnect()
+        await socket.say(.partial("open notes"))
+        await socket.say(.committed("Open Notes."))
+        #expect(await soon { heard.sentences.count == 1 })
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(listener.micLive, "the open mic doesn't close with a sentence")
+        #expect(await ears.isListening)
+        await socket.say(.committed("And make a new note called groceries."))
+        #expect(await soon { heard.sentences.count == 2 }, "a follow-up is heard, not dropped")
+        #expect(heard.sentences.map(\.1) == [false, false], "heard on its own: checked before it runs")
+        #expect(heard.ends == 0)
+        _ = listener.stop()
+    }
+
+    @Test func pushToTalkClosesAfterItsSentence() async throws {
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect()
+        await socket.say(.committed("Open Safari."))
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(await soon { await !ears.isListening })
+        #expect(!listener.micLive)
+    }
+
+    @Test func scribeIsToldTheLanguageAndTurnPrediction() async throws {
+        let socket = try await openAndConnect()
+        #expect(socket.config.languageCode == "et", "the Settings language, not Scribe's guess")
+        #expect(socket.config.commitStrategy == .turnPrediction)
+        #expect(socket.config.vadSilenceThresholdSecs == 1.5)
+        _ = listener.stop()
+    }
+
+    @Test func wordsShowingDoNotKeepTheOpenMicOpenOnlyWordsSaidToSuperdiveDo() async throws {
+        listener.openMicIdle = Starved.lag
+        let socket = try await openAndConnect()
+        // A TV talks on: words keep coming, none of them said to Superdive.
+        var index = 0
+        let closed = await soon {
+            if !listener.micLive { return true }
+            await socket.say(.partial("and in other news tonight \(index)"))
+            index += 1
+            try? await Task.sleep(for: .milliseconds(40))
+            return !listener.micLive
+        }
+        #expect(closed, "closed after its idle time although words kept coming")
+        #expect(await soon { await !ears.isListening })
+        #expect(await soon { heard.ends == 1 })
+
+        // Said to Superdive now and then: it stays open.
+        heard.ends = 0
+        let second = try await openAndConnectAgain()
+        let keepUntil = ContinuousClock.now + listener.openMicIdle + .milliseconds(300)
+        while ContinuousClock.now < keepUntil {
+            listener.addressed()
+            await second.say(.partial("open the"))
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(listener.micLive, "something was said to Superdive within each idle time")
+        #expect(await soon { !listener.micLive }, "then nothing: it closes")
+    }
+
+    @Test func aRunningTaskKeepsTheOpenMicOpen() async throws {
+        listener.openMicIdle = .milliseconds(200)
+        listener.keepsOpen = { true }
+        _ = try await openAndConnect()
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(listener.micLive, "the time a task acts doesn't count")
+        listener.keepsOpen = { false }
+        #expect(await soon { !listener.micLive })
+    }
+
+    @Test func aPausedTaskDoesNotHoldTheOpenMicOpen() async throws {
+        // A task the user took over (a call came in) or one waiting on a review card is still there (busy), but never
+        // goes on by itself: the mic closes after its idle time all the same.
+        listener.openMicIdle = Starved.lag
+        listener.isBusy = { true }
+        listener.keepsOpen = { false }
+        _ = try await openAndConnect()
+        #expect(await soon { !listener.micLive })
+        #expect(await soon { await !ears.isListening })
+        #expect(!VoiceRouting.taskKeepsMicOpen(taskRunning: true, paused: true, reviewWaiting: false))
+        #expect(!VoiceRouting.taskKeepsMicOpen(taskRunning: true, paused: false, reviewWaiting: true))
+        #expect(VoiceRouting.taskKeepsMicOpen(taskRunning: true, paused: false, reviewWaiting: false))
+        #expect(!VoiceRouting.taskKeepsMicOpen(taskRunning: false, paused: false, reviewWaiting: false))
+    }
+
+    @Test func aSentenceGoesByTheModeOfTheSessionThatHeardIt() async throws {
+        // Push to talk is live; Settings switches to the open mic meanwhile. The sentence closes the session, and is
+        // still push to talk's: it runs as said, not checked.
+        store.app.voiceMode = .pushToTalk
+        let socket = try await openAndConnect()
+        store.app.voiceMode = .openMic
+        await socket.say(.committed("Open Safari."))
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(heard.modes == [.pushToTalk])
+        #expect(!listener.micLive)
+
+        // And the other way round.
+        store.app.voiceMode = .openMic
+        let second = try await openAndConnectAgain()
+        store.app.voiceMode = .pushToTalk
+        await second.say(.committed("What time is dinner?"))
+        #expect(await soon { heard.sentences.count == 2 })
+        #expect(heard.modes == [.pushToTalk, .openMic])
+        _ = listener.stop()
+    }
+
+    @Test func lockingOrSleepingClosesTheMicAndUnlockingNeverOpensIt() async throws {
+        _ = try await openAndConnect()
+        listener.system(.screenLocked)
+        #expect(!listener.micLive)
+        #expect(heard.systemStops == 1 && heard.ends == 1)
+        #expect(await soon { await !ears.isListening })
+        listener.system(.screenUnlocked)
+        listener.system(.didWake)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!listener.micLive)
+        #expect(await !ears.isListening)
+        #expect(sockets.all.count == 1, "nothing opened again")
+
+        // The observers are wired: the Mac going to sleep (posted in this process only) closes it too.
+        _ = try await openAndConnectAgain()
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(await soon { !listener.micLive })
+        #expect(heard.systemStops == 2)
+    }
+
+    @Test func whatStopListeningAndSendCommitsIsExplicit() async throws {
+        let socket = try await openAndConnect()
+        await socket.answerCommits(with: "What time is dinner?")
+        await socket.say(.partial("what time is dinner"))
+        #expect(await soon { await ears.hasPendingSpeech })
+        listener.finish()
+        #expect(await soon { heard.sentences.count == 1 })
+        #expect(heard.sentences.first?.0 == "What time is dinner?")
+        #expect(heard.sentences.first?.1 == true, "sent by the user: it runs without the addressee check")
+    }
+
+    @Test func wordsThatGoWithoutACommitAreReported() async throws {
+        let socket = try await openAndConnect()
+        await socket.say(.partial("click the settings icon in the toolbar"))
+        await socket.say(.partial("")) // Ears drops the commit as the computer's own audio
+        #expect(await soon { heard.wordsLost == 1 })
+        await socket.say(.partial("open the"))
+        await socket.drop() // a Wi-Fi blip takes the socket
+        #expect(await soon { heard.wordsLost == 2 })
+        #expect(listener.micLive, "the open mic carries on")
+        #expect(heard.sentences.isEmpty)
+        _ = listener.stop()
+    }
+
+    @Test func aKeyRemovedWhileTheOpenMicRunsEndsItAsAMissingKey() async throws {
+        let socket = try await openAndConnect()
+        await socket.drop() // the socket goes: the next speech needs a new one
+        #expect(await soon { await !ears.isMicSocketOpen })
+        sockets.failFromNow(.missingKey("ElevenLabs"))
+        await mic.feed()
+        #expect(await soon { heard.ends == 1 })
+        #expect(heard.problems == [.missingKey], "Setup opens for the key; no network notice")
+        #expect(!listener.micLive)
+    }
+
+    /// Talk again after the last session ended: the next speech opens another socket.
+    private func openAndConnectAgain() async throws -> ScriptedSocket {
+        let before = sockets.all.count
+        #expect(listener.start() == nil)
+        #expect(await soon { await ears.isListening })
+        // The new session's spare socket.
+        #expect(await soon { sockets.all.count > before })
+        await mic.feed()
+        let socket = sockets.all[before]
+        #expect(await soon { await socket.connected })
+        return socket
+    }
+}

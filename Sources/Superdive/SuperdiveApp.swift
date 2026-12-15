@@ -49,7 +49,10 @@ struct MenuContent: View {
             .keyboardShortcut(app.settings.app.typeShortcut.keyboardShortcut)
         if app.session.isSensing {
             Divider()
-            if app.session.micLive { Text("Microphone is live") }
+            if app.session.micLive {
+                Text(app.session.micStaysOpen && !app.session.micStreaming ? "Microphone is listening (nothing is sent)"
+                     : "Microphone is live")
+            }
             if app.session.screenObserved { Text("Screen is being observed") }
             if app.session.computerAudioOn { Text("Computer audio is on") }
         }

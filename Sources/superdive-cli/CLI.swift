@@ -32,7 +32,8 @@ struct CLI {
           point "<thing>" [--repeat N]       Find a target on the live screen and show the control it snaps to
           run "<request>" [--brain claude-code|codex|antigravity|none] [--model M] [--effort E] [--cursor instant|fast|slow]
               [--takeover off]               Do a task end to end; asks y/N before risky steps
-          listen [--brain …]                 Talk: each committed sentence runs as a task; say "stop" to stop it
+          listen [--brain …] [--language en|auto] [--audio-file f]
+                                             The open mic: each committed sentence runs as a task; say "stop" to stop it
           bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
                                              and click times (clicks only a pad of its own under the pointer)
 

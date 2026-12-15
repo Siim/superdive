@@ -21,6 +21,10 @@ final class HUDTestSession: SessionController {
     var micLevel: Double = 0
     var partialTranscript = ""
     var micLive = false
+    var micStaysOpen = false
+    var micStreaming = false
+    /// Words carried in from the text field.
+    var carried = ""
     var screenObserved = false
     var computerAudioOn = false
     var hasTask = false
@@ -39,7 +43,30 @@ final class HUDTestSession: SessionController {
         waitedForActions += 1
         while acting { try? await Task.sleep(for: .milliseconds(5)) }
     }
-    func startListening() { calls.append("startListening") }
+    /// Voice can't start (no ElevenLabs key): the mic stays off.
+    @ObservationIgnored var startFails = false
+    func startListening() {
+        calls.append("startListening")
+        if !startFails { micLive = true }
+    }
+    func setMicMuted(_ muted: Bool) {
+        calls.append(muted ? "mute" : "unmute")
+        micLive = !muted
+    }
+    func takeSpokenDraft() -> String {
+        calls.append("takeSpokenDraft")
+        let spoken = [carried, partialTranscript].filter { !$0.isEmpty }.joined(separator: " ")
+        carried = ""
+        partialTranscript = ""
+        micLive = false
+        return spoken
+    }
+    func carryDraftIntoVoice(_ draft: String) {
+        calls.append("carry \(draft)")
+        carried = draft
+    }
+    /// Set by the HUD: the test hands a carried draft back through it, as a voice session that failed would.
+    @ObservationIgnored var onDraftReturned: ((String) -> Void)?
     func stopListening() { calls.append("stopListening") }
     func pause() { calls.append("pause") }
     func stop() { calls.append("stop") }
@@ -113,8 +140,12 @@ private func until(_ condition: () -> Bool) async {
     }
 
     @Test func talkWhileATaskIsStillBeingPreparedPausesIt() {
+        // Push to talk: the open mic never pauses (a correction said while the task runs is applied as it goes).
+        let store = SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.hud.\(UUID().uuidString)")!)
+        store.app.voiceMode = .pushToTalk
+        let hud = HUDModel(session: session, settings: store)
         // The request went off; the task's first state hasn't arrived (the HUD still knows only the last task's Done).
-        apply(.state(.routing), .state(.acting), .state(.done), .outcome(.done(nil)))
+        [.state(.routing), .state(.acting), .state(.done), .outcome(.done(nil))].forEach(hud.apply)
         session.hasTask = true
         session.tasksStarted = 1
         hud.correctByVoice()

@@ -8,6 +8,7 @@ import enum SuperdiveCore.StepKind
 import enum SuperdiveCore.Outcome
 import struct SuperdiveCore.Usage
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.VoiceMode
 
 /// What the HUD is showing.
 enum HUDPhase: Equatable, Sendable {
@@ -96,6 +97,8 @@ final class HUDModel {
     @ObservationIgnored private var planUpdatedTask: Task<Void, Never>?
     @ObservationIgnored private var lastAnnounced: HUDPhase = .hidden
     @ObservationIgnored private var lastRequest: String?
+    /// Hold to talk (`talkPressed`, `talkReleased`).
+    @ObservationIgnored private var talkHold = TalkHold()
     /// The session's `tasksStarted` when this HUD last saw a new task's first state. While the session is ahead of it,
     /// a request is on its way to the Pilot and the HUD shows Planning.
     private var tasksSeen = 0
@@ -110,6 +113,7 @@ final class HUDModel {
         self.session = session
         self.settings = settings
         observeChanges { [weak self] in self?.announcePhase() }
+        session.onDraftReturned = { [weak self] in self?.draftReturned($0) }
     }
 
     // MARK: Derived
@@ -125,10 +129,25 @@ final class HUDModel {
     var isStartingTask: Bool { (submitting || session.tasksStarted != tasksSeen) && !isTaskActive }
 
     var phase: HUDPhase {
-        if session.micLive { return .listening }
+        if session.micLive, !session.micStaysOpen { return .listening }
         if isComposing, !isTaskActive { return .composing }
         // From the mic closing (or the text field) to the task's first state: Planning, not a blink of nothing.
         if isStartingTask { return .planning }
+        let task = taskPhase
+        if session.micLive, session.micStaysOpen {
+            // The open mic: words being said show over the task (never over a review card), and with nothing else to
+            // show the HUD says it is listening.
+            if !session.partialTranscript.isEmpty, task != .needsYou { return .listening }
+            if task == .hidden { return .listening }
+        }
+        return task
+    }
+
+    /// The open mic is the voice mode, whether or not it is live now.
+    var openMic: Bool { session.micLive ? session.micStaysOpen : settings.app.voiceMode.staysOpen }
+
+    /// What the task's state shows, leaving the mic and the text field aside.
+    private var taskPhase: HUDPhase {
         guard !dismissed, let state = shownState else { return .hidden }
         switch state {
         case .idle: return .hidden
@@ -183,7 +202,8 @@ final class HUDModel {
         case .hidden, .composing: ""
         case .listening:
             if isTaskActive { session.partialTranscript.isEmpty ? HUDCopy.correctionPrompt : session.partialTranscript }
-            else { session.partialTranscript.isEmpty ? HUDCopy.listening : session.partialTranscript }
+            // The open mic's notice (no network for a moment) shows until words come.
+            else { session.partialTranscript.isEmpty ? (session.notice ?? HUDCopy.listening) : session.partialTranscript }
         case .planning: HUDCopy.planning
         case .acting: currentStep?.summary ?? "Acting"
         case .waiting: HUDCopy.waiting(app: appName ?? session.frontApp)
@@ -403,11 +423,50 @@ final class HUDModel {
         Announcer.announce("Copied")
     }
 
+    /// The Talk shortcut. The open mic (and the wake phrase): mutes or unmutes it. Push to talk: toggles listening; during
+    /// a task (also one still being prepared, before its first status) it pauses the task and listens for a correction.
+    /// Never stops a task, in any mode. From the text field: voice, keeping the draft (G16).
+    @discardableResult
+    func talk() -> VoiceRouting.TalkAction {
+        let action = VoiceRouting.talk(mode: openMic ? .openMic : .pushToTalk, micLive: session.micLive,
+                                       taskActive: isTaskActive || session.hasTask, composing: isComposing)
+        session.prewarm()
+        switch action {
+        case .correct:
+            correctByVoice()
+        case .switchToVoice:
+            switchToVoice()
+        case .mute, .unmute, .listen, .finish:
+            toggleListening()
+        }
+        return action
+    }
+
+    /// The Talk shortcut went down at `now`: Talk, and push to talk's hold starts (`TalkHold`).
+    func talkPressed(at now: ContinuousClock.Instant = .now) {
+        let mode: VoiceMode = openMic ? .openMic : .pushToTalk
+        let action = talk()
+        talkHold.pressed(at: now, holds: VoiceRouting.holdsToTalk(action, mode: mode))
+    }
+
+    /// The Talk shortcut came up at `now`: after a hold, push to talk sends what was said, as Talk again does. Nothing
+    /// once the mic has closed (the sentence was already sent, or Stop dropped it).
+    func talkReleased(at now: ContinuousClock.Instant = .now) {
+        guard talkHold.released(at: now), session.micLive, !session.micStaysOpen else { return }
+        stopListeningAndSend()
+    }
+
     func toggleListening() {
+        // From the text field, Talk switches to voice and keeps the draft (G16).
+        if isComposing { return switchToVoice() }
+        if openMic {
+            // Talk mutes or unmutes the open mic; it never stops a task.
+            if !session.micLive, !isTaskActive, !dismissed { dismiss() }
+            return session.setMicMuted(session.micLive)
+        }
         if session.micLive {
             session.stopListening()
         } else {
-            if isComposing { cancelComposing() }
             // A new request by voice: the last task's result goes, as it does for typing, so it can't flash back up
             // between the mic closing and the new task's first status.
             if !isTaskActive, !dismissed { dismiss() }
@@ -416,12 +475,55 @@ final class HUDModel {
     }
 
     /// The mic button during a task: pause, then listen for the correction. Also a task still being prepared, before
-    /// its first state (`session.hasTask`): it is paused as soon as its run exists.
+    /// its first state (`session.hasTask`): it is paused as soon as its run exists. The open mic doesn't pause: a
+    /// correction said while the task runs is applied as it goes.
     func correctByVoice() {
+        if openMic {
+            if !session.micLive { session.setMicMuted(false) }
+            return
+        }
         if [.routing, .acting, .waiting, .planning].contains(pilotState) || (session.hasTask && !isTaskActive) {
             session.pause()
         }
         session.startListening()
+    }
+
+    /// The meter: stop listening, and send what was being said.
+    func stopListeningAndSend() {
+        session.stopListening()
+    }
+
+    /// Command-D: from the text field to voice, or from voice to the text field. The draft and what was said but not
+    /// committed go across.
+    func toggleVoiceAndTyping() {
+        if isComposing {
+            switchToVoice()
+        } else if session.micLive {
+            beginComposing()
+        }
+    }
+
+    /// Typing to voice: the field closes and its draft goes in front of what is said next (shown with the transcript),
+    /// and the mic opens. Nothing is sent until a spoken sentence is committed.
+    func switchToVoice() {
+        guard isComposing else { return }
+        let carried = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = ""
+        isComposing = false
+        session.carryDraftIntoVoice(carried)
+        Task { await endTyping(true) }
+        if !session.micLive {
+            if !isTaskActive, !dismissed { dismiss() }
+            session.startListening()
+            // Voice couldn't start (no ElevenLabs key): the draft stays the field's, for when it opens again.
+            if !session.micLive { draft = carried }
+        }
+    }
+
+    /// Typing carried into voice came back unused (the voice session failed, or closed for silence): it is the field's
+    /// draft again, there the next time the field opens, as when voice couldn't start at all.
+    func draftReturned(_ text: String) {
+        draft = VoiceRouting.join(text, draft)
     }
 
     /// Opens the text field: a new request when idle, "What should change?" during a task.
@@ -432,8 +534,10 @@ final class HUDModel {
             Announcer.announce("Answer the review first: \(review?.approve ?? "approve") or Cancel.")
             return
         }
-        // Typing turns the mic off. With no task this drops the dictation; during a task it commits the correction.
-        if session.micLive { isTaskActive ? session.stopListening() : session.stop() }
+        // Typing turns the mic off. What was said but not committed (and a draft carried into voice) goes into the field.
+        if session.micLive {
+            draft = VoiceRouting.join(draft, session.takeSpokenDraft())
+        }
         if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
         if !isTaskActive, !dismissed { dismiss() }
         isComposing = true

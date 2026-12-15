@@ -1,8 +1,37 @@
 import Foundation
 import SuperdiveCore
 
+/// What the microphone channel is doing, for the indicator: off, listening locally (nothing leaves the Mac), or
+/// streaming speech to ElevenLabs.
+public enum MicActivity: Sendable, Equatable {
+    case off
+    case armed
+    case streaming
+}
+
+/// What the open mic did, for measurements and the debug strip.
+public struct OpenMicStats: Sendable, Equatable {
+    /// Scribe sockets opened (lazily, on speech).
+    public var connects = 0
+    /// Sockets closed after `idleSocketTimeout` with nothing sent.
+    public var idleCloses = 0
+    /// Commits sent by `TurnCommitTracker` before Scribe's own silence threshold.
+    public var clientCommits = 0
+    /// Mic segments dropped as the computer's own audio.
+    public var echoesDropped = 0
+    /// 40 ms chunks sent, so audio billed is `chunksSent × 40 ms`.
+    public var chunksSent = 0
+    /// From the first chunk of a stretch of speech to `session_started`, for the newest connect.
+    public var lastConnect: Duration?
+
+    public init() {}
+}
+
 /// Speech input. Two independent Scribe channels:
-/// - the microphone (`listen`), which carries the user's commands and is open only while listening;
+/// - the microphone (`listen`), which carries the user's commands. The device is open from `listen` to
+///   `stopListening`; its gate passes only speech, and a Scribe socket opens on the first speech (the pre-roll waits in
+///   the stream meanwhile and goes out in one burst), stays warm while nothing is sent for `idleSocketTimeout` (sending
+///   nothing costs nothing) and closes then, to open again on the next speech;
 /// - the computer's own audio (`overhear`), kept as a rolling five-minute transcript for the Brain.
 /// Audio and transcripts stay in memory.
 public actor Ears: Overhearing {
@@ -14,17 +43,29 @@ public actor Ears: Overhearing {
     public var overhearConfig: ScribeConfig
     /// How long `stopListening()` waits for the last words to be committed.
     public var flushTimeout: Duration = .milliseconds(1500)
+    /// How long the mic's socket stays open with nothing sent. Scribe closes an idle socket at 15 s; 12 s leaves a margin.
+    public var idleSocketTimeout: Duration = .seconds(12)
+    /// Commit a finished turn before Scribe's silence threshold (`TurnCommitTracker`). Off only to measure without it.
+    public var clientTurnCommit = true
     /// Why overhearing turned itself off (bad key, quota), if it did.
     public private(set) var overhearError: SuperdiveError?
+    /// Why the microphone channel ended by itself with a problem only the user can fix that Scribe didn't report (the
+    /// key was removed while the open mic ran, so a socket couldn't be made), if it did. Cleared by `listen`. A rejected
+    /// key or quota comes as the stream's own `.error` instead.
+    public private(set) var listenFailure: SuperdiveError?
+    public private(set) var stats = OpenMicStats()
 
-    /// Microphone RMS (0–1) per 40 ms chunk while listening, for a meter. Holds only the newest value.
+    /// Microphone RMS (0–1) per tap buffer while listening, for a meter. Holds only the newest value.
     public nonisolated let levels: AsyncStream<Float>
+    /// The microphone channel's state, for the indicator. Holds only the newest value.
+    public nonisolated let activity: AsyncStream<MicActivity>
 
     private let microphone: any AudioCaptureSource
     private let computer: any AudioCaptureSource
     private let makeSession: SessionFactory
     private let now: @Sendable () -> ContinuousClock.Instant
     private let levelSink: AsyncStream<Float>.Continuation
+    private let activitySink: AsyncStream<MicActivity>.Continuation
 
     private var listenGeneration = 0
     /// The `listen` that last started the microphone. Only it may stop a microphone it started once it is out of date.
@@ -46,17 +87,19 @@ public actor Ears: Overhearing {
         self.now = now
         self.makeSession = makeSession
         (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        (activity, activitySink) = AsyncStream.makeStream(of: MicActivity.self, bufferingPolicy: .bufferingNewest(1))
     }
 
-    /// Real microphone, ScreenCaptureKit system audio and Scribe, with the ElevenLabs key from `keys`. `microphone`
-    /// replaces the mic, e.g. with `FileAudioSource` for checks without speakers.
+    /// Real microphone (gated, with echo cancellation on the built-in speakers), ScreenCaptureKit system audio and
+    /// Scribe, with the ElevenLabs key from `keys`. `microphone` replaces the mic, e.g. with `FileAudioSource` for checks
+    /// without speakers. The mic channel is the open mic's: turn prediction with a 1.5 s silence threshold.
     public static func live(keys: KeyStore = KeyStore(), settings: ServiceSettings = ServiceSettings(),
+                            languageCode: String? = nil,
                             microphone: any AudioCaptureSource = MicrophoneSource()) -> Ears {
         // Talk: a thinking pause ("open Notes … and make a note") must not end the request. Turn prediction commits a
         // finished one, and 1.5 s of silence the rest (0.5 s split it; measured in open-mic-neon.md). Talk again sends at once.
         Ears(microphone: microphone, computer: SystemAudioSource(),
-             listenConfig: ScribeConfig(model: settings.scribeModel, commitStrategy: .turnPrediction,
-                                        vadSilenceThresholdSecs: 1.5),
+             listenConfig: .openMic(model: settings.scribeModel, languageCode: languageCode),
              overhearConfig: ScribeConfig(model: settings.scribeModel, vadSilenceThresholdSecs: 0.8)) { config in
             ScribeSession(config: config, apiKey: try keys.require(.elevenLabs))
         }
@@ -65,98 +108,167 @@ public actor Ears: Overhearing {
     public func setListenConfig(_ config: ScribeConfig) { listenConfig = config }
     public func setOverhearConfig(_ config: ScribeConfig) { overhearConfig = config }
     public func setFlushTimeout(_ timeout: Duration) { flushTimeout = timeout }
+    public func setIdleSocketTimeout(_ timeout: Duration) { idleSocketTimeout = timeout }
+    public func setClientTurnCommit(_ enabled: Bool) { clientTurnCommit = enabled }
 
     // MARK: Microphone
 
     private struct Listening {
         var id: Int
-        var session: any SpeechSession
+        var config: ScribeConfig
         var output: AsyncStream<TranscriptEvent>.Continuation
-        var sender: Task<Void, Never>
-        var tasks: [Task<Void, Never>]
-        /// Words heard since the last commit.
+        var sender: Task<Void, Never>?
+        var tasks: [Task<Void, Never>] = []
+        /// The open socket, nil until speech and again after an idle close.
+        var session: (any SpeechSession)?
+        /// Made up front, so a missing key fails `listen` instead of the first words. Connected on the first speech.
+        var spare: (any SpeechSession)?
+        /// Bumped for every socket, so a closed one's late events and end are ignored.
+        var sessionToken = 0
+        var lastSent: ContinuousClock.Instant?
+        var idleWatch: Task<Void, Never>?
+        /// A socket that failed to open is tried again only after this.
+        var retryAfter: ContinuousClock.Instant?
+        var backoff: Duration = .seconds(1)
+        /// Words heard since the last commit that had any.
         var pendingSpeech = false
-        /// Audio sent since the last commit, which Scribe may not have shown as words yet.
+        /// The idle check has committed those words on this socket, and Scribe hasn't answered yet.
+        var idleCommitSent = false
+        /// Audio sent on this socket since the last commit, which Scribe may not have shown as words yet.
         var sentSinceCommit = false
+        /// Where the gate's events fall among the chunks, so what is dropped is decided in capture order.
+        var marks: CaptureMarks
+        /// `discardPending`: every chunk captured before it is dropped, wherever it still waits...
+        var discardBefore = 0
+        /// ... and so is the rest of the speech it cut into, up to the next onset (the onsets noted by then).
+        var discardOnsets: Int?
+        /// A socket was lost (or couldn't open) partway through this gate stretch: the rest of what was being said is
+        /// dropped, so only whole utterances reach a new socket ("Don't send it" never commits as "send it").
+        var lost: LostSpeech?
+        /// The number of the chunk last sent on the open socket.
+        var lastSentIndex: Int?
+        /// The socket now open has said `.started`: another one on it means it reconnected by itself, losing audio.
+        var startedToken: Int?
+        /// The gate is open (the indicator says streaming while it is, and while chunks it passed wait to be sent).
+        var gateOpen = false
+        /// Chunks the sender has sent or dropped so far.
+        var handled = 0
+        /// What the indicator says now.
+        var activity = MicActivity.armed
         var stopping = false
         var flushWaiter: CheckedContinuation<Void, Never>?
+        var turn = TurnCommitTracker()
+        var commitCheck: Task<Void, Never>?
+        var commitDeadline: ContinuousClock.Instant?
+        /// When the gate opened for the stretch of speech now being sent, for `stats.lastConnect`.
+        var speechSince: ContinuousClock.Instant?
     }
 
-    /// Opens the microphone and a Scribe session and streams what the user says. A second call replaces the first.
-    /// The stream finishes when listening stops: `stopListening()`, the session ending, or the caller dropping or
-    /// cancelling the stream (which also stops listening).
-    /// Throws `SuperdiveError.permission("Microphone")`, `.missingKey` or a `.scribe` error.
+    /// Where a socket was lost: in gate stretch `stretch`, at chunk `at`.
+    struct LostSpeech: Equatable {
+        var stretch: Int
+        var at: Int
+    }
+
+    /// After a socket is lost, what was being said is dropped up to a pause of this many chunks (1.3 s from the gate's
+    /// report, about 1.5 s of silence, where Scribe ends a turn anyway): "Don't … send it" is one utterance.
+    static let lostPauseChunks = 33
+    /// ... and never more than this many chunks (5 s) past the loss, so speech that holds the gate open on and on (a TV
+    /// talking, a colleague nearby) can't keep the open mic deaf: a later "stop" gets through.
+    static let lostLimitChunks = 125
+
+    /// Opens the microphone and streams what the user says, for as long as it stays open. A second call replaces the
+    /// first. Only speech is sent: a Scribe socket opens on the first words and after an idle close (`.started` each
+    /// time). The stream finishes when listening stops: `stopListening()`, the source ending (after its last words are
+    /// committed), an error only the user can fix (a rejected key, no quota), or the caller dropping or cancelling the
+    /// stream (which also stops listening). A socket that fails or drops otherwise (or reconnects by itself, which counts
+    /// as a drop) is reported as `.error` and opened again on the next utterance; the rest of what was being said when
+    /// it was lost is dropped, up to a pause where Scribe would end the turn and for at most 5 s, so a new socket never
+    /// commits half of it and speech that holds the gate open can't keep the mic deaf. A key removed meanwhile ends
+    /// listening, with `listenFailure` saying so.
+    /// Throws `SuperdiveError.permission("Microphone")` or `.missingKey`.
     public func listen(keyterms: [String] = []) async throws -> AsyncStream<TranscriptEvent> {
-        await stopListening(flush: false)
+        // Claimed before the session this replaces is closed: a stop that comes meanwhile (mute, the screen locking)
+        // cancels this listen too.
         listenGeneration += 1
         let id = listenGeneration
+        await closeListening(flush: false)
+        guard listenGeneration == id else { throw CancellationError() }
+        listenFailure = nil
         var config = listenConfig
         config.keyterms = keyterms
-
-        // The microphone opens first, so words said while the socket connects are buffered, not lost.
-        microphoneStartedBy = id
-        let capture = try await microphone.start()
-        // Stopped while the microphone was opening (the first-use permission prompt can take a while): close it again.
+        let spare = try await makeSession(config)
         guard listenGeneration == id else {
-            await releaseMicrophone(startedBy: id)
+            await spare.close()
             throw CancellationError()
         }
-        let session: any SpeechSession
+
+        microphoneStartedBy = id
+        let capture: AudioCapture
         do {
-            session = try await makeSession(config)
-            try await session.connect()
+            capture = try await microphone.start()
         } catch {
+            await spare.close()
             await releaseMicrophone(startedBy: id)
             throw error
         }
+        // Stopped while the microphone was opening (the first-use permission prompt can take a while): close it again.
         guard listenGeneration == id else {
-            await session.close()
+            await spare.close()
             await releaseMicrophone(startedBy: id)
             throw CancellationError()
         }
 
         let (stream, output) = AsyncStream.makeStream(of: TranscriptEvent.self, bufferingPolicy: .unbounded)
+        listening = Listening(id: id, config: config, output: output, spare: spare, marks: capture.marks)
+        // One chunk at a time: while a socket opens, later chunks wait in the capture's stream and go out in a burst.
+        // Each is numbered as the capture's marks count them.
         let sender = Task {
+            var index = 0
             for await chunk in capture.chunks {
-                await session.send(pcm: chunk)
-                if self.listening?.id == id { self.listening?.sentSinceCommit = true }
+                await self.send(chunk, index: index, id: id)
+                index += 1
             }
+            await self.captureEnded(id: id)
         }
         let meter = Task { [levelSink] in
             for await level in capture.levels {
                 levelSink.yield(level)
             }
         }
-        let pump = Task {
-            for await event in session.events {
-                self.heard(event, id: id)
+        let voice = Task {
+            for await event in capture.voice {
+                self.voiceActivity(event, id: id)
             }
-            await self.listenEnded(id: id)
         }
         output.onTermination = { reason in
             guard case .cancelled = reason else { return }
             Task { await self.stopListening(id: id, flush: false) }
         }
-        listening = Listening(id: id, session: session, output: output, sender: sender, tasks: [meter, pump])
+        listening?.sender = sender
+        listening?.tasks = [meter, voice]
+        activitySink.yield(.armed)
         return stream
     }
 
     /// Stops the microphone that `listen` call `id` started, unless a newer `listen` has started it since (that one owns
-    /// it now). Used when `id` fails or turns out to be out of date before its session is set up.
+    /// it now). Used when `id` fails or turns out to be out of date before it is set up.
     private func releaseMicrophone(startedBy id: Int) async {
         guard microphoneStartedBy == id else { return }
         microphoneStartedBy = nil
         await microphone.stop()
     }
 
-    /// Closes the microphone. With `flush`, first commits words still in flight and waits briefly for their text.
+    /// Closes the microphone. With `flush`, first sends what the gate passed, commits words still in flight and waits
+    /// briefly for their text.
     public func stopListening(flush: Bool = true) async {
-        guard let id = listening?.id else {
-            // Also cancels a `listen` that is still connecting.
-            listenGeneration += 1
-            await microphone.stop()
-            return
-        }
+        // Also cancels a `listen` that is still opening the microphone, or closing the session it replaces.
+        listenGeneration += 1
+        await closeListening(flush: flush)
+    }
+
+    private func closeListening(flush: Bool) async {
+        guard let id = listening?.id else { return await microphone.stop() }
         await stopListening(id: id, flush: flush)
     }
 
@@ -165,27 +277,48 @@ public actor Ears: Overhearing {
     /// Words heard on the microphone that are not committed yet.
     public var hasPendingSpeech: Bool { listening?.pendingSpeech ?? false }
 
-    private func stopListening(id: Int, flush: Bool) async {
+    /// Whether the microphone's Scribe socket is open now.
+    public var isMicSocketOpen: Bool { listening?.session != nil }
+
+    /// The microphone this `Ears` listens to.
+    nonisolated var microphoneSource: any AudioCaptureSource { microphone }
+
+    /// The speakers played in the last `EchoFilter.window` with nothing cancelling them on the microphone
+    /// (`MicrophoneSource.speakersUnprotected`): what it heard may be them, whether or not computer audio is transcribed.
+    public nonisolated var mayHearSpeakers: Bool {
+        (microphone as? MicrophoneSource)?.speakersUnprotected(within: EchoFilter.window) ?? false
+    }
+
+    /// Chunks of this listening session the sender has sent or dropped.
+    var chunksHandled: Int { listening?.handled ?? 0 }
+
+    /// `senderDone`: called from the sender itself, whose chunks are all sent (awaiting it would wait forever).
+    private func stopListening(id: Int, flush: Bool, senderDone: Bool = false) async {
         guard var current = listening, current.id == id else { return }
         guard !current.stopping else {
-            // A stop that drops the last words (Stop, or a `listen` replacing this session) doesn't wait for them: the
-            // session goes now, so the stop already under way never waits on state a newer session has replaced.
-            if !flush { teardownListening(id: id) }
+            // A stop that drops the last words (Stop, or a `listen` replacing this session) doesn't wait for a flushing
+            // stop already under way: the session and its sockets go now, so that stop finds nothing of a newer session
+            // to act on when it resumes.
+            if !flush { await teardownListening(id: id) }
             return
         }
         current.stopping = true
         listening = current
-        listenGeneration += 1
 
         await microphone.stop()
-        await current.sender.value // every buffered chunk is sent
+        if flush {
+            if !senderDone { await current.sender?.value } // every chunk the gate passed is sent
+        } else {
+            current.sender?.cancel()
+        }
         // Audio sent since the last commit is committed too: a short command may not have shown a partial yet.
-        if flush, awaitsText(id) {
-            await current.session.commit()
+        if flush, awaitsText(id), let session = listening?.session {
+            await session.commit()
         }
         // The commit may already be answered; otherwise wait for it, at most `flushTimeout`.
         if flush, awaitsText(id) {
             await withCheckedContinuation { continuation in
+                guard listening?.id == id else { return continuation.resume() }
                 listening?.flushWaiter = continuation
                 Task { [flushTimeout] in
                     try? await Task.sleep(for: flushTimeout)
@@ -193,29 +326,348 @@ public actor Ears: Overhearing {
                 }
             }
         }
-        await current.session.close()
-        teardownListening(id: id)
+        // Nothing when a newer stop has torn this session down meanwhile: that closed its sockets.
+        await teardownListening(id: id)
     }
 
-    /// Session `id` is still current and has words or audio no commit has answered yet.
+    /// Session `id` is still current, has a socket open, and has words or audio that no commit has answered yet.
     private func awaitsText(_ id: Int) -> Bool {
-        guard let listening, listening.id == id else { return false }
+        guard let listening, listening.id == id, listening.session != nil else { return false }
         return listening.pendingSpeech || listening.sentSinceCommit
     }
 
-    private func heard(_ event: TranscriptEvent, id: Int) {
+    /// Stop during a task, with the open mic staying open: the words in flight never run. Their socket closes without a
+    /// commit (and their partial goes), every chunk captured before now is dropped (also those still queued behind a
+    /// socket that is connecting), and while the user is still talking the rest of that speech is dropped too, up to
+    /// the next onset. The next speech opens another socket. Listening carries on.
+    public func discardPending() async {
+        guard let current = listening, !current.stopping else { return }
+        let id = current.id
+        listening?.discardBefore = current.marks.yielded
+        let onsets = current.marks.onsetCount
+        listening?.discardOnsets = onsets > 0 ? onsets : nil
+        listening?.turn.committed()
+        scheduleCommitCheck(id: id)
+        // A socket with nothing in flight stays: it is ready for the next words.
+        guard let session = current.session, current.pendingSpeech || current.sentSinceCommit else { return }
+        listening?.sessionToken += 1
+        listening?.session = nil
+        listening?.sentSinceCommit = false
+        listening?.idleWatch?.cancel()
+        if current.pendingSpeech {
+            listening?.pendingSpeech = false
+            listening?.output.yield(.partial(""))
+        }
+        await session.close()
+    }
+
+    /// The capture ended by itself (an audio file ran out, the device went away for good): the words in flight are
+    /// committed and listening ends.
+    private func captureEnded(id: Int) async {
+        guard let current = listening, current.id == id, !current.stopping else { return }
+        await stopListening(id: id, flush: true, senderDone: true)
+    }
+
+    /// Sends chunk number `index`, unless it is to be dropped (`drops`), decided again once its socket has opened.
+    private func send(_ chunk: Data, index: Int, id: Int) async {
+        defer { chunkHandled(index, id: id) }
+        guard let current = listening, current.id == id, !drops(index, current) else { return }
+        guard let session = await micSession(id: id, index: index) else { return }
+        // Discarded or lost while this socket opened: this chunk was part of it.
+        guard let after = listening, after.id == id, !drops(index, after) else { return }
+        let token = after.sessionToken
+        await session.send(pcm: chunk)
         guard listening?.id == id else { return }
+        if listening?.sessionToken == token {
+            listening?.sentSinceCommit = true
+            listening?.lastSentIndex = index
+        }
+        listening?.lastSent = now()
+        stats.chunksSent += 1
+    }
+
+    /// Chunk `index` was captured before a discard or is the rest of the speech it cut into, or is the rest of what was
+    /// being said when a socket was lost (`lost(_:_:)`).
+    private func drops(_ index: Int, _ listening: Listening) -> Bool {
+        if index < listening.discardBefore { return true }
+        if let onsets = listening.discardOnsets, listening.marks.onsets(through: index) == onsets { return true }
+        return lost(index, listening)
+    }
+
+    /// Chunk `index` is the rest of what was being said where a socket was lost: the same gate stretch, the same
+    /// utterance (no pause of `lostPauseChunks` since), and at most `lostLimitChunks` later.
+    private func lost(_ index: Int, _ listening: Listening) -> Bool {
+        guard let lost = listening.lost, listening.marks.openings(through: index) == lost.stretch else { return false }
+        return listening.marks.sameUtterance(index, as: lost.at, gap: Self.lostPauseChunks, limit: Self.lostLimitChunks)
+    }
+
+    /// What is being said at chunk `index` is lost, up to where `lost(_:_:)` stops. Nothing for a source without a gate.
+    private func loseStretch(of index: Int?) {
+        guard let index, let marks = listening?.marks else { return }
+        let stretch = marks.openings(through: index)
+        if stretch > 0 { listening?.lost = LostSpeech(stretch: stretch, at: index) }
+    }
+
+    /// The sender is done with chunk `index`: once the gate is closed and nothing it passed waits any more, the indicator
+    /// says nothing is sent.
+    private func chunkHandled(_ index: Int, id: Int) {
+        guard listening?.id == id else { return }
+        listening?.handled = index + 1
+        reportActivity(id: id)
+    }
+
+    /// Streaming while the gate is open or chunks it passed still wait to be sent (behind a socket that is connecting,
+    /// say); armed otherwise.
+    private func reportActivity(id: Int) {
+        guard let current = listening, current.id == id else { return }
+        let activity: MicActivity = current.gateOpen || current.handled < current.marks.yielded ? .streaming : .armed
+        guard activity != current.activity else { return }
+        listening?.activity = activity
+        activitySink.yield(activity)
+    }
+
+    /// What the indicator says now; `.off` while not listening.
+    var micActivity: MicActivity { listening?.activity ?? .off }
+
+    /// The open mic socket, opening one when there is none. Nil while backing off after a failure, or once listening
+    /// has moved on; chunk `index`, which wanted it, is then lost, and so is the rest of its stretch.
+    private func micSession(id: Int, index: Int) async -> (any SpeechSession)? {
+        guard let current = listening, current.id == id else { return nil }
+        if let session = current.session { return session }
+        if let retryAfter = current.retryAfter, now() < retryAfter {
+            loseStretch(of: index)
+            return nil
+        }
+        let started = ContinuousClock.now
+        let session: any SpeechSession
+        do {
+            if let spare = current.spare {
+                listening?.spare = nil
+                session = spare
+            } else {
+                session = try await makeSession(current.config)
+            }
+            try await session.connect()
+        } catch {
+            guard listening?.id == id else { return nil }
+            loseStretch(of: index)
+            connectFailed(error, id: id)
+            return nil
+        }
+        guard listening?.id == id else {
+            await session.close()
+            return nil
+        }
+        stats.connects += 1
+        stats.lastConnect = .now - (listening?.speechSince ?? started)
+        listening?.retryAfter = nil
+        listening?.backoff = .seconds(1)
+        listening?.sessionToken += 1
+        let token = listening?.sessionToken ?? 0
+        listening?.session = session
+        listening?.sentSinceCommit = false
+        listening?.idleCommitSent = false
+        listening?.lastSentIndex = nil
+        listening?.lastSent = now()
+        let pump = Task {
+            for await event in session.events {
+                await self.heard(event, id: id, token: token)
+            }
+            self.socketEnded(id: id, token: token)
+        }
+        listening?.tasks.append(pump)
+        watchIdle(id: id, token: token)
+        return session
+    }
+
+    /// A socket couldn't open. A key or quota problem ends listening; anything else is reported, and the next speech
+    /// after a growing pause tries again.
+    private func connectFailed(_ error: any Error, id: Int) {
+        let scribeKind = ScribeErrorKind.allCases.first { $0 != .connection && $0.userError() == error as? SuperdiveError }
+        if scribeKind == nil, Self.needsUser(error) {
+            // Not a Scribe error (the key was removed while the open mic ran): no network notice for it. Listening ends,
+            // and `listenFailure` says why.
+            listenFailure = error as? SuperdiveError
+            endListening(id: id)
+            return
+        }
+        let kind = scribeKind ?? .connection
+        let detail = (error as? SuperdiveError).map { "\($0)" } ?? ""
+        listening?.output.yield(.error(kind, detail))
+        if kind.needsUser || Self.needsUser(error) {
+            endListening(id: id)
+            return
+        }
+        let backoff = listening?.backoff ?? .seconds(1)
+        listening?.retryAfter = now() + backoff
+        listening?.backoff = min(backoff * 2, .seconds(30))
+    }
+
+    private func heard(_ event: TranscriptEvent, id: Int, token: Int) async {
+        guard let current = listening, current.id == id, current.sessionToken == token else { return }
         switch event {
+        case .started:
+            guard current.startedToken != token else {
+                // The socket reconnected by itself (`ScribeSession` does once after a blip): audio sent meanwhile was
+                // lost, and the new connection heard only the rest. It goes as a dropped socket does, with the rest of
+                // what was being said; the next speech opens a fresh one.
+                return await dropSocket(id: id, token: token)
+            }
+            listening?.startedToken = token
         case .partial(let text):
             listening?.pendingSpeech = !text.trimmingCharacters(in: .whitespaces).isEmpty
-        case .committed:
-            listening?.pendingSpeech = false
+            listening?.turn.partial(text)
+            scheduleCommitCheck(id: id)
+        case .turn(let probability):
+            listening?.turn.turn(probability, at: .now)
+            scheduleCommitCheck(id: id)
+        case .committed(let text):
+            // An empty commit leaves the words showing (the listener keeps them): they stay pending, and an idle close
+            // still takes them with the socket.
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                listening?.pendingSpeech = false
+                listening?.idleCommitSent = false
+            }
             listening?.sentSinceCommit = false
+            listening?.turn.committed()
+            scheduleCommitCheck(id: id)
+            if isEcho(text) {
+                // The speakers, not the user: the words shown go, and nothing runs.
+                stats.echoesDropped += 1
+                listening?.output.yield(.partial(""))
+                resumeFlush(id: id)
+                return
+            }
         default:
             break
         }
         listening?.output.yield(event)
         if case .committed = event { resumeFlush(id: id) }
+        if case .error(let kind, _) = event, kind.needsUser { endListening(id: id) }
+    }
+
+    /// A mic segment that repeats what the computer said in the last 8 s, while computer audio is transcribed.
+    private func isEcho(_ text: String) -> Bool {
+        guard overhearing != nil, SpokenControl.parse(text) == nil else { return false }
+        return EchoFilter.isEcho(text, against: log.recent(within: EchoFilter.window, now: now()))
+    }
+
+    /// The socket ended: dropped by Scribe, or failed. Listening goes on; the next speech opens another. Words in
+    /// flight on it are lost, and their partial goes, and so is the rest of the stretch they were in: a new socket gets
+    /// only whole utterances.
+    private func socketEnded(id: Int, token: Int) {
+        guard let current = listening, current.id == id, current.sessionToken == token else { return }
+        loseStretch(of: current.lastSentIndex)
+        forgetSocket(current, id: id)
+    }
+
+    /// Socket `token` is open but can't be trusted with the rest of what is being said: it is closed, and treated as
+    /// one that dropped (`socketEnded`).
+    private func dropSocket(id: Int, token: Int) async {
+        guard let current = listening, current.id == id, current.sessionToken == token,
+              let session = current.session else { return }
+        loseStretch(of: current.lastSentIndex)
+        forgetSocket(current, id: id)
+        // Its end, once closed, is no longer this session's.
+        listening?.sessionToken += 1
+        await session.close()
+    }
+
+    /// The open socket is gone, with the words in flight on it.
+    private func forgetSocket(_ current: Listening, id: Int) {
+        listening?.session = nil
+        listening?.sentSinceCommit = false
+        listening?.idleWatch?.cancel()
+        listening?.turn.committed()
+        if current.pendingSpeech {
+            listening?.pendingSpeech = false
+            listening?.output.yield(.partial(""))
+        }
+        resumeFlush(id: id)
+    }
+
+    private func voiceActivity(_ event: VoiceActivity, id: Int) {
+        guard listening?.id == id else { return }
+        switch event {
+        case .speechStarted:
+            listening?.turn.speechStarted()
+        case .speechStopped(let at):
+            listening?.turn.speechStopped(at: at)
+        case .gateOpened:
+            listening?.speechSince = .now
+            listening?.gateOpen = true
+        case .gateClosed:
+            listening?.gateOpen = false
+        }
+        reportActivity(id: id)
+        scheduleCommitCheck(id: id)
+    }
+
+    // MARK: Client commit
+
+    private func scheduleCommitCheck(id: Int) {
+        guard let current = listening, current.id == id else { return }
+        guard clientTurnCommit, let deadline = current.turn.deadline else {
+            listening?.commitCheck?.cancel()
+            listening?.commitCheck = nil
+            listening?.commitDeadline = nil
+            return
+        }
+        guard deadline != current.commitDeadline else { return }
+        listening?.commitCheck?.cancel()
+        listening?.commitDeadline = deadline
+        listening?.commitCheck = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            await self.commitTurn(id: id)
+        }
+    }
+
+    private func commitTurn(id: Int) async {
+        guard listening?.id == id, let session = listening?.session else { return }
+        listening?.commitDeadline = nil
+        guard listening?.turn.fire(at: .now) == true else { return }
+        stats.clientCommits += 1
+        await session.commit()
+    }
+
+    // MARK: Idle socket
+
+    /// Closes socket `token` once nothing has been sent on it for `idleSocketTimeout`.
+    private func watchIdle(id: Int, token: Int) {
+        listening?.idleWatch?.cancel()
+        listening?.idleWatch = Task {
+            while !Task.isCancelled {
+                guard let deadline = await self.idleDeadline(id: id, token: token) else { return }
+                try? await Task.sleep(until: deadline, clock: .continuous)
+            }
+        }
+    }
+
+    /// When to look again, or nil once socket `token` is gone (or has just been closed for idling).
+    private func idleDeadline(id: Int, token: Int) async -> ContinuousClock.Instant? {
+        guard let current = listening, current.id == id, current.sessionToken == token, !current.stopping,
+              let session = current.session else { return nil }
+        let deadline = (current.lastSent ?? now()) + idleSocketTimeout
+        let remaining = deadline - now()
+        guard remaining <= .zero else { return .now + remaining }
+        if current.pendingSpeech, !current.idleCommitSent {
+            // Words still uncommitted after the gate closed: commit them, and close once they're in (or next time).
+            listening?.idleCommitSent = true
+            await session.commit()
+            return .now + .milliseconds(1500)
+        }
+        // A commit Scribe never answered: the words showing go with the socket.
+        if current.pendingSpeech {
+            listening?.pendingSpeech = false
+            listening?.output.yield(.partial(""))
+        }
+        listening?.sessionToken += 1
+        listening?.session = nil
+        listening?.sentSinceCommit = false
+        stats.idleCloses += 1
+        await session.close()
+        return nil
     }
 
     private func resumeFlush(id: Int) {
@@ -224,25 +676,26 @@ public actor Ears: Overhearing {
         waiter.resume()
     }
 
-    private func listenEnded(id: Int) async {
-        guard let current = listening, current.id == id else { return }
-        if current.stopping {
-            resumeFlush(id: id)
-            return
-        }
-        // The session ended by itself (error, time limit): the microphone must not stay open.
-        listenGeneration += 1
-        await microphone.stop()
-        teardownListening(id: id)
+    /// Listening ends for good (an error only the user can fix): the microphone closes and the stream finishes.
+    private func endListening(id: Int) {
+        guard let current = listening, current.id == id, !current.stopping else { return }
+        Task { await self.stopListening(id: id, flush: false) }
     }
 
-    private func teardownListening(id: Int) {
+    /// Ends session `id` now: a stop waiting on its flush goes on, the stream finishes, and its sockets close.
+    private func teardownListening(id: Int) async {
         guard let current = listening, current.id == id else { return }
         resumeFlush(id: id)
         listening = nil
-        current.sender.cancel()
+        current.sender?.cancel()
         current.tasks.forEach { $0.cancel() }
+        current.idleWatch?.cancel()
+        current.commitCheck?.cancel()
         current.output.finish()
+        activitySink.yield(.off)
+        // A socket still opening isn't here: it sees the session gone once it has opened, and closes itself.
+        await current.session?.close()
+        await current.spare?.close()
     }
 
     // MARK: Computer audio

@@ -6,6 +6,8 @@ public enum TranscriptEvent: Sendable, Equatable {
     case started
     /// The running text of the current segment. It may still change. Empty when nothing is heard yet.
     case partial(String)
+    /// Scribe v3 Live's estimate (0–1) that the speaker has finished, sent right after the `.partial` it belongs to.
+    case turn(Double)
     /// The final text of one segment. This is what a Request is made of.
     case committed(String)
     /// The same segment again with word timings. Only sent with `includeTimestamps`; `.committed` came first.

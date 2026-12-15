@@ -111,6 +111,7 @@ public enum ScribeCodec {
         var reason: String?
         var detail: String?
         var words: [ScribeWord]?
+        var turn_probability: Double?
     }
 
     /// Decodes one server message. Returns nil for message types Superdive does not use, unknown types and
@@ -120,8 +121,25 @@ public enum ScribeCodec {
     }
 
     public static func decode(_ data: Data) -> TranscriptEvent? {
-        guard let message = try? JSONDecoder().decode(Incoming.self, from: data), let type = message.message_type
-        else { return nil }
+        decodeAll(data).first
+    }
+
+    /// Every event in one server message: a partial transcript with a `turn_probability` is `.partial` then `.turn`.
+    public static func decodeAll(_ text: String) -> [TranscriptEvent] {
+        decodeAll(Data(text.utf8))
+    }
+
+    public static func decodeAll(_ data: Data) -> [TranscriptEvent] {
+        guard let message = try? JSONDecoder().decode(Incoming.self, from: data) else { return [] }
+        guard let event = event(message) else { return [] }
+        if case .partial = event, let probability = message.turn_probability, probability.isFinite {
+            return [event, .turn(min(1, max(0, probability)))]
+        }
+        return [event]
+    }
+
+    private static func event(_ message: Incoming) -> TranscriptEvent? {
+        guard let type = message.message_type else { return nil }
         switch type {
         case "session_started":
             return .started

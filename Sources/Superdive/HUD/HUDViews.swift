@@ -58,7 +58,15 @@ struct HUDStrip: View {
 
     @ViewBuilder private var lead: some View {
         switch model.phase {
-        case .listening: MicMeter(level: model.session.micLevel)
+        case .listening:
+            // The waveform is a button: stop listening and send what was being said.
+            Button { model.stopListeningAndSend() } label: {
+                MicMeter(level: model.session.micLevel, streaming: model.session.micStreaming || !model.openMic)
+            }
+            .buttonStyle(.plain)
+            .help("Stop listening and send")
+            .accessibilityLabel("Stop listening and send")
+            .accessibilityValue(model.session.micStreaming ? "Hearing you" : "Listening")
         case .planning: StatusDot(color: HUDColor.accent, breathing: true)
         case .acting: StatusDot(color: HUDColor.accent)
         case .waiting: StatusDot(color: HUDColor.idle, breathing: true)
@@ -74,6 +82,9 @@ struct HUDStrip: View {
             if model.session.computerAudioOn {
                 ComputerAudioBadge()
             }
+            if model.openMic, model.phase != .listening, model.phase.isActive || model.session.micLive {
+                MuteButton(model: model)
+            }
             switch model.phase {
             case .teach:
                 EmptyView()
@@ -84,7 +95,7 @@ struct HUDStrip: View {
                         model.planExpanded.toggle()
                     }
                 }
-                if model.phase != .planning {
+                if model.phase != .planning, !model.openMic {
                     HUDIconButton(systemName: "mic", label: "Correct by voice. Pauses the task.") { model.correctByVoice() }
                 }
             case .paused:
@@ -105,6 +116,19 @@ struct HUDStrip: View {
             if model.phase.isActive {
                 StopButton { model.stop() }
             }
+        }
+    }
+}
+
+/// The open mic's mute toggle: Talk does the same. Muting closes the microphone (the orange dot goes off).
+struct MuteButton: View {
+    let model: HUDModel
+
+    var body: some View {
+        let live = model.session.micLive
+        HUDIconButton(systemName: live ? "mic.fill" : "mic.slash", label: live ? "Mute the microphone" : "Unmute the microphone",
+                      active: live) {
+            model.session.setMicMuted(live)
         }
     }
 }
@@ -217,12 +241,13 @@ struct ComposeStrip: View {
                          accessibilityLabel: "Request for Superdive",
                          focusToken: model.focusToken,
                          onSubmit: { model.submitDraft() },
-                         onCancel: { model.cancelComposing() })
+                         onCancel: { model.cancelComposing() },
+                         onToggleVoice: { model.toggleVoiceAndTyping() })
                 .fixedSize(horizontal: false, vertical: true)
             if model.session.computerAudioOn {
                 ComputerAudioBadge()
             }
-            HUDIconButton(systemName: "mic", label: "Talk instead") { model.toggleListening() }
+            HUDIconButton(systemName: "mic", label: "Talk instead (Command-D). Keeps what you typed.") { model.switchToVoice() }
             HUDIconButton(systemName: "xmark", label: "Close") { model.cancelComposing() }
         }
         .padding(.leading, 16)
@@ -374,9 +399,14 @@ struct CorrectionBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            HUDIconButton(systemName: model.session.micLive ? "mic.fill" : "mic",
-                          label: "Correct by voice. Pauses the task.", active: model.session.micLive) {
-                model.session.micLive ? model.session.stopListening() : model.correctByVoice()
+            if model.openMic {
+                // The open mic hears corrections without pausing: this is its mute toggle.
+                MuteButton(model: model)
+            } else {
+                HUDIconButton(systemName: model.session.micLive ? "mic.fill" : "mic",
+                              label: "Correct by voice. Pauses the task.", active: model.session.micLive) {
+                    model.session.micLive ? model.session.stopListening() : model.correctByVoice()
+                }
             }
             Group {
                 if model.isComposing {
@@ -385,7 +415,8 @@ struct CorrectionBar: View {
                                  accessibilityLabel: "Correction",
                                  focusToken: model.focusToken,
                                  onSubmit: { model.submitDraft() },
-                                 onCancel: { model.cancelComposing() })
+                                 onCancel: { model.cancelComposing() },
+                                 onToggleVoice: { model.toggleVoiceAndTyping() })
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Button { model.beginComposing() } label: {
