@@ -44,7 +44,7 @@ enum ListenCommand {
         interrupt.resume()
 
         try await services.eyes.start()
-        _ = await services.jev.prewarm()
+        await services.warmUp()
         if options.flags["takeover"] != "off" { try? monitor.start() }
         let transcript = try await ears.listen(keyterms: await services.apps.appNames())
         print("Listening. Say a command, \"stop\" to stop a task, Ctrl-C to quit.")

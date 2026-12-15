@@ -21,6 +21,16 @@ public final class Services: Sendable {
         reflexes = JevReflexes(client: jev)
     }
 
+    /// Pays the first-call costs up front, in parallel: the Jev connection and the first walk of the apps
+    /// that own menu-bar status items (70–190 ms cold). Returns whether Jev answered.
+    @discardableResult
+    public func warmUp() async -> Bool {
+        async let extras: Void = accessibility.prepareMenuBarExtras()
+        let jevReady = await jev.prewarm()
+        await extras
+        return jevReady
+    }
+
     /// A Pilot over these adapters with the given Brain and review gate.
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
                       overhearing: (any Overhearing)? = nil) -> Pilot {
