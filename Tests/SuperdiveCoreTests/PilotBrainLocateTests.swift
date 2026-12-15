@@ -244,6 +244,23 @@ import Testing
         #expect(outcome == .done("Which one?"))
     }
 
+    @Test func aScrollThatScrollsAnywayGetsNoFreeRePlan() async {
+        // A scroll whose place matches several things scrolls the front window instead (the safety lane's
+        // `targetedScroll`): no locate re-plan is owed, so a done condition it then misses uses up a re-plan as usual.
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            guard ask.target != nil else { return .done(obs, 0.1) }
+            var verdict = Verdict.found(obs, x: 0.5, y: 0.5, confidence: 0.5)
+            verdict.targetCount = .several
+            return verdict
+        }, plans: [Plan(steps: [Step(kind: .scroll, target: "the sidebar", direction: .down,
+                                     doneWhen: "the Archive folder shows")]),
+                   Plan(reply: "Scrolled.", steps: [])]) { $0.maxReplans = 0 }
+        let outcome = await rig.run("find the archive folder, then stop")
+        #expect(rig.hands.actions.get() == [.scroll(.down, at: nil)])
+        #expect(rig.brain.requests.get().count == 1)
+        #expect(outcome == .failed("Couldn't finish: Did \"Scroll down\", but \"the Archive folder shows\" didn't happen (outcome unknown)."))
+    }
+
     // MARK: B5: a still screen isn't loading
 
     /// Jev calls the screen loading on every look, with the target boxed at (500, 500).

@@ -647,7 +647,6 @@ public actor Pilot {
             if replanByUser {
                 // The user took over part-way through an action: the plan didn't fail, so this re-plan is free.
                 replanByUser = false
-                locateAsk = false
             } else if locateAsk {
                 // The Brain is asked to locate a target on a sharp look: no re-plan used up (`maxLocateAsks` caps them,
                 // and the turn still counts against `maxTurns`).
@@ -1277,6 +1276,8 @@ public actor Pilot {
             let located: Located
             switch try await locate(step, target: target, askDone: true, askRisk: false) {
             case .result(.blocked(_, missing: true)), .result(.replan(_, look: true)):
+                // It scrolls anyway, so the Brain isn't asked to locate the place: a re-plan after it is counted.
+                locateAsk = false
                 emit(.note("Couldn't find \(target): scrolling the front window"))
                 return nil
             case .result(let result): return result
