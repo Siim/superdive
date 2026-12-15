@@ -26,12 +26,16 @@ public struct BrainRequest: Sendable, Equatable {
     public var history: [String]
     /// Why the Pilot is asking again, e.g. "an unexpected dialog appeared". Nil for the first plan.
     public var replanReason: String?
+    /// What the computer said recently (system-audio transcript from Scribe), oldest first. Nil when not listening.
+    public var heard: String?
 
-    public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil) {
+    public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
+                heard: String? = nil) {
         self.task = task
         self.observation = observation
         self.history = history
         self.replanReason = replanReason
+        self.heard = heard
     }
 }
 
