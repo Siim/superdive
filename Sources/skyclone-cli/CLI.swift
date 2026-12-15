@@ -6,6 +6,7 @@ import SkycloneMac
 @main
 struct CLI {
     static func main() async {
+        setvbuf(stdout, nil, _IOLBF, 0)
         let arguments = Array(CommandLine.arguments.dropFirst())
         guard let command = arguments.first else { usage() }
         let rest = Array(arguments.dropFirst())
@@ -29,7 +30,7 @@ struct CLI {
 
           point "<thing>" [--repeat N]       Find a target on the live screen and show the control it snaps to
           run "<request>" [--brain claude-code|codex|antigravity|none] [--model M] [--effort E] [--cursor instant|fast|slow]
-                                             Do a task end to end; asks y/N before risky steps
+              [--takeover off]               Do a task end to end; asks y/N before risky steps
           bench                              Capture fps, encode, Jev and Accessibility timings
 
         Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
@@ -170,6 +171,8 @@ enum PointCommand {
 actor TerminalLines {
     private var pending: CheckedContinuation<String, Never>?
     private var onIdle: (@Sendable (String) async -> Void)?
+    /// Stdin reached its end (e.g. `< /dev/null`): every question gets an empty answer, which declines.
+    private var closed = false
 
     func start(onIdle: @escaping @Sendable (String) async -> Void) {
         self.onIdle = onIdle
@@ -177,12 +180,20 @@ actor TerminalLines {
             while let line = readLine() {
                 Task { await self.deliver(line) }
             }
+            Task { await self.close() }
         }
         thread.start()
     }
 
     func next() async -> String {
-        await withCheckedContinuation { pending = $0 }
+        if closed { return "" }
+        return await withCheckedContinuation { pending = $0 }
+    }
+
+    private func close() {
+        closed = true
+        pending?.resume(returning: "")
+        pending = nil
     }
 
     private func deliver(_ line: String) async {
@@ -261,7 +272,11 @@ enum RunCommand {
 
         try await services.eyes.start()
         _ = await services.jev.prewarm()
-        do { try monitor.start() } catch { print("note: takeover is off (\(error))") }
+        if options.flags["takeover"] == "off" {
+            print("note: takeover is off for this run")
+        } else {
+            do { try monitor.start() } catch { print("note: takeover is off (\(error))") }
+        }
 
         let outcome = await pilot.run(request)
         monitor.stop()

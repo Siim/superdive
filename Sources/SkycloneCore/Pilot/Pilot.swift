@@ -450,6 +450,10 @@ public actor Pilot {
                Grounding.accepts(found, for: boxRect, display: observation.frame.displayFrame) {
                 element = found
                 point = found.frame.center
+            } else if let probed = await probe(boxRect, target: target, display: observation.frame.displayFrame) {
+                // The centre fell between controls: hit-test inside the box, preferring a label that fits.
+                element = probed
+                point = probed.frame.center
             } else if Grounding.needsRefine(box, below: settings.refineBelow),
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
@@ -458,6 +462,16 @@ public actor Pilot {
                                      display: observation.frame.displayFrame) {
                     element = found
                     point = found.frame.center
+                }
+            }
+
+            // A neighbouring control whose label fits the description beats a hit whose label doesn't.
+            if let hit = element, let hitLabel = hit.label, !hitLabel.isEmpty, !Grounding.label(hitLabel, fits: target) {
+                let nearby = await ports.accessibility.summary(limit: 250)
+                if let corrected = Grounding.labelCorrection(for: hit, target: target, box: boxRect, nearby: nearby) {
+                    emit(.note("Snapped to \(corrected.label ?? corrected.role) instead of \(hit.label ?? hit.role)"))
+                    element = corrected
+                    point = corrected.frame.center
                 }
             }
 
@@ -470,7 +484,7 @@ public actor Pilot {
                     let labels = candidates.map { "\($0.label ?? $0.role) at the \(Grounding.region(of: $0.frame, in: display))" }
                     let pick = try await ports.reflexes.pick(labels, for: target)
                     guard candidates.indices.contains(pick.index), pick.probability >= 0.6,
-                          candidates[pick.index].frame.contains(boxRect.center) else {
+                          candidates[pick.index].frame.contains(boxRect.center) || candidates[pick.index] == chosen else {
                         return .result(.replan("Several things match \(target). Describe it more specifically."))
                     }
                     element = candidates[pick.index]
@@ -484,6 +498,19 @@ public actor Pilot {
                                   pauseMark: mark, observeTime: start.duration(to: observed),
                                   reflexTime: observed.duration(to: answered)))
         }
+    }
+
+    private func probe(_ box: CGRect, target: String, display: CGRect) async -> UIElement? {
+        var found: [UIElement] = []
+        for point in Grounding.probes(in: box) {
+            if let element = await ports.accessibility.actionableElement(at: point),
+               Grounding.accepts(element, for: CGRect(origin: point, size: .zero).insetBy(dx: -box.width / 4, dy: -box.height / 4),
+                                 display: display),
+               !found.contains(element) {
+                found.append(element)
+            }
+        }
+        return found.first { Grounding.label($0.label, fits: target) } ?? (found.count == 1 ? found[0] : nil)
     }
 
     /// Second Box question on a sharper crop; accepted only when it agrees with the first box.

@@ -179,6 +179,25 @@ import Testing
 
     // MARK: Lookalikes
 
+    @Test func aBoxCentreBetweenKeysProbesInsideTheBox() async {
+        // Box centred at (500, 500) falls in the gap; the multiply key covers the box's lower-right probe.
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.5, y: 0.5, size: 0.06) : .done(obs) })
+        let multiply = button(1, "Multiply", CGRect(x: 505, y: 505, width: 48, height: 48))
+        let divide = button(2, "Divide", CGRect(x: 505, y: 440, width: 48, height: 48))
+        rig.ax.elements.set([multiply, divide])
+        _ = await rig.run("click the multiply key")
+        #expect(rig.hands.actions.get() == [.click(at: CGPoint(x: 529, y: 529), button: .left, count: 1)])
+    }
+
+    @Test func aNeighbourWhoseLabelFitsBeatsAMisplacedBox() async {
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.28, y: 0.85) : .done(obs) })
+        let two = button(2, "2", CGRect(x: 203, y: 824, width: 48, height: 48))
+        let three = button(3, "3", CGRect(x: 257, y: 824, width: 48, height: 48))
+        rig.ax.elements.set([two, three])
+        _ = await rig.run("click the 2 key")
+        #expect(rig.hands.actions.get() == [.click(at: CGPoint(x: 227, y: 848), button: .left, count: 1)])
+    }
+
     @Test func lookalikesArePickedAndMustContainTheBox() async {
         let first = button(1, "Reply", CGRect(x: 480, y: 480, width: 60, height: 40))
         let second = button(2, "Reply", CGRect(x: 480, y: 800, width: 60, height: 40))

@@ -36,7 +36,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     private var snapshotCounter: UInt64 = 0
     private var preparedPIDs: Set<pid_t> = []
 
-    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(20)) {
+    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(60)) {
         self.messagingTimeout = messagingTimeout
         self.walkDeadline = walkDeadline
         registry = ElementRegistry(capacity: registrySnapshots)

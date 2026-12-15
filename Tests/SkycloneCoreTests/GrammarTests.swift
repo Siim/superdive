@@ -95,6 +95,37 @@ import Testing
         #expect(!Grounding.needsRefine(JevBox(top: 0, bottom: 0.05, left: 0, right: 0.2), below: 0.03))
     }
 
+    @Test func labelCorrectionPicksTheNeighbourThatFits() {
+        let three = button(3, "3", CGRect(x: 257, y: 824, width: 48, height: 48))
+        let two = button(2, "2", CGRect(x: 203, y: 824, width: 48, height: 48))
+        let one = button(1, "1", CGRect(x: 149, y: 824, width: 48, height: 48))
+        let box = CGRect(x: 250, y: 820, width: 40, height: 40)
+        let fixed = Grounding.labelCorrection(for: three, target: "the 2 key on the Calculator keypad", box: box, nearby: [one, two, three])
+        #expect(fixed == two)
+        // A hit whose label fits stays put.
+        let multiply = button(9, "Multiply", CGRect(x: 311, y: 716, width: 48, height: 48))
+        #expect(Grounding.labelCorrection(for: multiply, target: "the orange multiply key with × symbol", box: box, nearby: [two]) == nil)
+        // The window around the keys never wins, even when its label fits ("Calculator").
+        let window = UIElement(id: 7, role: "AXGroup", label: "Calculator", frame: CGRect(x: 48, y: 213, width: 230, height: 498))
+        #expect(Grounding.labelCorrection(for: three, target: "the grey C key on the Calculator keypad", box: box, nearby: [window]) == nil)
+        // Nothing nearby fits: keep the hit.
+        #expect(Grounding.labelCorrection(for: three, target: "the 8 key", box: box, nearby: [one, two]) == nil)
+    }
+
+    @Test func landmarksDontCount() {
+        #expect(Grounding.head(of: "the orange multiply (×) button on the right side, below the divide button") == "the orange multiply (×) button")
+        #expect(!Grounding.label("Divide", fits: "the orange multiply button below the divide button"))
+        #expect(Grounding.label("Multiply", fits: "the orange multiply button below the divide button"))
+    }
+
+    @Test func labelFits() {
+        #expect(Grounding.label("Multiply", fits: "the orange multiply key with × symbol"))
+        #expect(Grounding.label("2", fits: "Click the 2 key"))
+        #expect(!Grounding.label("3", fits: "Click the 2 key"))
+        #expect(!Grounding.label("Search threads", fits: "the Search field in the left sidebar"))
+        #expect(!Grounding.label(nil, fits: "anything"))
+    }
+
     @Test func regionWords() {
         let display = CGRect(x: 0, y: 0, width: 900, height: 900)
         #expect(Grounding.region(of: CGRect(x: 10, y: 10, width: 10, height: 10), in: display) == "top left")

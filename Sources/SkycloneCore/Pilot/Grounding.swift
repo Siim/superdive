@@ -53,6 +53,62 @@ public enum Grounding {
     }
 
     static func clamp(_ value: Double) -> Double { min(max(value, 0), 1) }
+
+    /// Lowercased words and symbols of a description or label: "the 2 key" → ["the", "2", "key"], "×" stays.
+    static func words(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        for character in text.lowercased() {
+            if character.isLetter || character.isNumber {
+                current.append(character)
+            } else {
+                if !current.isEmpty { result.append(current); current = "" }
+                if !character.isWhitespace, !character.isPunctuation || "+−-=%÷×/.".contains(character) {
+                    result.append(String(character))
+                }
+            }
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
+    }
+
+    /// The part of a description that names the control itself, before landmarks:
+    /// "the multiply button below the divide button" → "the multiply button".
+    public static func head(of target: String) -> String {
+        let lower = target.lowercased()
+        let landmarks = [" below ", " above ", " under ", " next to ", " beside ", " left of ", " right of ", " near ",
+                         " on the ", " in the ", " at the ", " of the ", " inside ", " within ", " to the ", " after ",
+                         " before ", " between ", ", "]
+        let cut = landmarks.compactMap { lower.range(of: $0)?.lowerBound }.min()
+        return cut.map { String(target[..<$0]) } ?? target
+    }
+
+    /// Whether every word of an element's label appears in the head of the target description.
+    public static func label(_ label: String?, fits target: String) -> Bool {
+        let labelWords = words(label ?? "")
+        guard !labelWords.isEmpty else { return false }
+        return Set(labelWords).isSubset(of: Set(words(head(of: target))))
+    }
+
+    /// Points to hit-test inside a box when its centre lands between controls.
+    public static func probes(in box: CGRect) -> [CGPoint] {
+        [0.3, 0.7].flatMap { y in [0.3, 0.7].map { x in CGPoint(x: box.minX + box.width * x, y: box.minY + box.height * y) } }
+    }
+
+    /// Jev's box can land one control off (a neighbouring key). When the snapped control's label doesn't fit the
+    /// description but a nearby control's label does, the nearby one is meant: "the 2 key" never clicks "3".
+    public static func labelCorrection(for hit: UIElement, target: String, box: CGRect,
+                                       nearby candidates: [UIElement]) -> UIElement? {
+        guard let hitLabel = hit.label, !words(hitLabel).isEmpty, !label(hitLabel, fits: target) else { return nil }
+        let radius = max(box.width, box.height, hit.frame.width, hit.frame.height) * 2.5
+        let hitArea = max(hit.frame.width * hit.frame.height, 1)
+        return candidates
+            .filter { $0.id != hit.id || $0.snapshot != hit.snapshot }
+            // Only sibling controls: same role and a similar size, never the window or panel around them.
+            .filter { $0.role == hit.role && (0.25...4).contains($0.frame.width * $0.frame.height / hitArea) }
+            .filter { label($0.label, fits: target) && hypot($0.frame.midX - box.midX, $0.frame.midY - box.midY) <= radius }
+            .min { hypot($0.frame.midX - box.midX, $0.frame.midY - box.midY) < hypot($1.frame.midX - box.midX, $1.frame.midY - box.midY) }
+    }
 }
 
 extension CGRect {
