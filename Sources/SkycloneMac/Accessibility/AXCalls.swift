@@ -24,9 +24,14 @@ enum AX {
     static let frontmost = "AXFrontmost"
     static let verticalScrollBar = "AXVerticalScrollBar"
     static let press = "AXPress"
+    static let identifier = "AXIdentifier"
+    static let menuBar = "AXMenuBar"
+    static let extrasMenuBar = "AXExtrasMenuBar"
 
     /// The attributes read for every element Skyclone reports, in one round trip.
     static let elementAttributes = [role, subrole, title, description, placeholder, position, size, enabled]
+    /// `elementAttributes` plus the identifier, which names Apple menu extras ("com.apple.menuextra.wifi").
+    static let labelledAttributes = elementAttributes + [identifier]
 
     /// Reads `attributes` in one IPC round trip. Missing or failed attributes come back nil.
     static func values(_ element: AXUIElement, _ attributes: [String]) -> [AnyObject?] {
@@ -131,7 +136,12 @@ struct AXNodeInfo {
     var enabled: Bool
 
     init(_ element: AXUIElement) {
-        let values = AX.values(element, AX.elementAttributes)
+        self.init(values: AX.values(element, AX.elementAttributes))
+    }
+
+    /// From values read in `AX.elementAttributes` order (extra trailing values are ignored).
+    init(values: [AnyObject?]) {
+        precondition(values.count >= AX.elementAttributes.count)
         role = AX.string(values[0]) ?? "AXUnknown"
         subrole = AX.string(values[1])
         title = AX.string(values[2])

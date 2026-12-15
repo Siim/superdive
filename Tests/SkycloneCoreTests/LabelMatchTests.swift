@@ -1,0 +1,142 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import SkycloneCore
+
+@Suite struct LabelMatchTests {
+    // MARK: Keys
+
+    struct KeysCase: Sendable, CustomTestStringConvertible {
+        let text: String
+        let keys: [String]
+        var testDescription: String { text }
+    }
+
+    @Test(arguments: [
+        KeysCase(text: "the Apple logo", keys: ["the", "apple", "logo"]),
+        KeysCase(text: "Wi-Fi", keys: ["wifi"]),
+        KeysCase(text: "Wi\u{2011}Fi, connected, 3 bars", keys: ["wifi", "connected", "3", "bars"]),
+        KeysCase(text: "the wifi icon", keys: ["the", "wifi", "icon"]),
+        KeysCase(text: "wi fi", keys: ["wifi"]),
+        KeysCase(text: "the wireless icon", keys: ["the", "wifi", "icon"]),
+        KeysCase(text: "Control Centre", keys: ["control", "center"]),
+        KeysCase(text: "Control Center", keys: ["control", "center"]),
+        KeysCase(text: "Café", keys: ["cafe"]),
+        KeysCase(text: "\u{F8FF} menu", keys: ["apple", "menu"]),
+        // Dashes next to digits or spaces are kept: "the - key" names the minus key.
+        KeysCase(text: "the - key", keys: ["the", "-", "key"]),
+        KeysCase(text: "3-4", keys: ["3", "-", "4"]),
+    ])
+    func keys(_ test: KeysCase) {
+        #expect(LabelMatch.keys(test.text) == test.keys)
+    }
+
+    @Test func targetKeysUseTheHeadOnly() {
+        let match = LabelMatch("the Apple logo in the menu bar")
+        #expect(match.keys == ["the", "apple", "logo"])
+        #expect(match.content == ["apple"])
+        #expect(match.mentionsMenuBar)
+        #expect(!LabelMatch("the Send button").mentionsMenuBar)
+        #expect(LabelMatch("the wifi icon in the menubar").mentionsMenuBar)
+    }
+
+    // MARK: Names
+
+    @Test func namesIncludeTheNameBeforeTheStateAndTheIdentifier() {
+        #expect(LabelMatch.names(label: "Wi‑Fi, connected, 3 bars", identifier: "com.apple.menuextra.wifi")
+            == ["Wi‑Fi, connected, 3 bars", "Wi‑Fi", "Wi-Fi"])
+        #expect(LabelMatch.names(label: "  ", identifier: nil) == [])
+        #expect(LabelMatch.names(label: "Apple", identifier: nil) == ["Apple"])
+        #expect(LabelMatch.names(label: nil, identifier: "com.apple.menuextra.now-playing") == ["Now Playing"])
+    }
+
+    @Test func identifierNames() {
+        #expect(LabelMatch.identifierName("com.apple.menuextra.controlcenter") == "Control Center")
+        #expect(LabelMatch.identifierName("com.apple.menuextra.battery") == "battery")
+        #expect(LabelMatch.identifierName("com.apple.menuextra.") == nil)
+        #expect(LabelMatch.identifierName("com.example.thing") == nil)
+        #expect(LabelMatch.identifierName(nil) == nil)
+    }
+
+    // MARK: Scores
+
+    struct ScoreCase: Sendable, CustomTestStringConvertible {
+        let target: String
+        let label: String?
+        var identifier: String? = nil
+        /// nil: must not fit. Otherwise the expected score.
+        let score: Double?
+        var testDescription: String { "\(target) ← \(label ?? identifier ?? "nil")" }
+    }
+
+    @Test(arguments: [
+        // The Apple menu, by logo or menu, with or without the place.
+        ScoreCase(target: "the Apple logo in the menu bar", label: "Apple", score: 1),
+        ScoreCase(target: "the Apple menu", label: "Apple", score: 1),
+        ScoreCase(target: "apple logo", label: "Apple", score: 1),
+        ScoreCase(target: "the \u{F8FF} menu", label: "Apple", score: 1),
+        // Wi-Fi in every spelling, matched by the name before the state.
+        ScoreCase(target: "the Wi-Fi icon in the menu bar", label: "Wi‑Fi, connected, 3 bars",
+                  identifier: "com.apple.menuextra.wifi", score: 0.95),
+        ScoreCase(target: "the wifi icon", label: "Wi‑Fi, connected, 3 bars", score: 0.95),
+        ScoreCase(target: "the wireless status icon", label: "Wi‑Fi", score: 1),
+        ScoreCase(target: "the Wi-Fi icon", label: nil, identifier: "com.apple.menuextra.wifi", score: 0.95),
+        // Control Centre in either spelling.
+        ScoreCase(target: "the control centre icon", label: "Control Center", score: 1),
+        ScoreCase(target: "Control Center in the menu bar", label: "Control Center", score: 1),
+        // Partial coverage scores lower.
+        ScoreCase(target: "the Bluetooth battery icon", label: "Battery", score: 0.75),
+        // Labels must be inside the head of the description.
+        ScoreCase(target: "the Apple logo in the menu bar", label: "Battery", score: nil),
+        ScoreCase(target: "the Apple logo", label: "Apple Music", score: nil),
+        ScoreCase(target: "the Wi-Fi icon", label: "Bluetooth", score: nil),
+        ScoreCase(target: "the Apple logo in the menu bar", label: "Menu Extras", score: nil),
+        // A label of only look-words names nothing.
+        ScoreCase(target: "the Wi-Fi icon", label: "Icon", score: nil),
+        ScoreCase(target: "the battery", label: nil, score: nil),
+        ScoreCase(target: "the battery", label: "", score: nil),
+    ])
+    func score(_ test: ScoreCase) {
+        let score = LabelMatch(test.target).score(label: test.label, identifier: test.identifier)
+        if let expected = test.score {
+            #expect(abs(score - expected) < 0.0001, "score \(score)")
+        } else {
+            #expect(score == 0)
+        }
+    }
+
+    @Test func fitsWhereverGroundingFits() {
+        // Every label Grounding accepts, LabelMatch accepts too.
+        let pairs = [("the 2 key", "2"), ("the multiply button below the divide button", "multiply"),
+                     ("the Send button", "Send"), ("the × button", "×")]
+        for (target, label) in pairs {
+            #expect(Grounding.label(label, fits: target))
+            #expect(LabelMatch(target).score(label: label) > 0, "\(target) ← \(label)")
+        }
+    }
+
+    // MARK: Ranking
+
+    private func element(_ id: Int, x: CGFloat) -> UIElement {
+        UIElement(id: id, role: "AXMenuBarItem", label: "Control Center", frame: CGRect(x: x, y: 5, width: 26, height: 22))
+    }
+
+    @Test func rankSortsByDistanceWhenNearIsGiven() {
+        let candidates = [(element(0, x: 1567), 1.0), (element(1, x: 1609), 1.0), (element(2, x: 100), 0.0)]
+        let ranked = LabelMatch.rank(candidates.map { (element: $0.0, score: $0.1) }, near: CGPoint(x: 1620, y: 16))
+        #expect(ranked.map(\.id) == [1, 0])
+    }
+
+    @Test func rankSortsByScoreThenOrderWithoutNear() {
+        let candidates = [(element(0, x: 10), 0.75), (element(1, x: 20), 1.0), (element(2, x: 30), 1.0)]
+        let ranked = LabelMatch.rank(candidates.map { (element: $0.0, score: $0.1) }, near: nil)
+        #expect(ranked.map(\.id) == [1, 2, 0])
+        #expect(LabelMatch.rank(candidates.map { (element: $0.0, score: $0.1) }, near: nil, limit: 1).map(\.id) == [1])
+    }
+
+    @Test func distanceBreaksBeforeScore() {
+        let near = CGPoint(x: 0, y: 0)
+        let candidates = [(element: element(0, x: 500), score: 1.0), (element: element(1, x: 0), score: 0.6)]
+        #expect(LabelMatch.rank(candidates, near: near).map(\.id) == [1, 0])
+    }
+}
