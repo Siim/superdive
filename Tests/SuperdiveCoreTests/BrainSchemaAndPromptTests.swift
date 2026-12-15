@@ -39,7 +39,7 @@ import Testing
         #expect(steps["type"] as? String == "array")
         #expect(steps["maxItems"] as? Int == 25)
         let step = try #require((steps["items"] as? [String: Any])?["properties"] as? [String: Any])
-        #expect(Set(step.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "unless"])
+        #expect(Set(step.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "unless", "at", "path"])
         #expect((properties["more"] as? [String: Any])?["type"] as? [String] == ["boolean", "null"])
         let unless = try #require(step["unless"] as? [String: Any])
         #expect(unless["type"] as? [String] == ["array", "null"])
@@ -50,7 +50,7 @@ import Testing
         #expect(branchSteps["maxItems"] as? Int == 3)
         #expect(branchSteps["minItems"] as? Int == 1)
         let branchStep = try #require((branchSteps["items"] as? [String: Any])?["properties"] as? [String: Any])
-        #expect(Set(branchStep.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky"])
+        #expect(Set(branchStep.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "at", "path"])
         let kind = try #require(step["kind"] as? [String: Any])
         #expect(kind["type"] as? String == "string")
         #expect(kind["enum"] as? [String] == StepKind.allCases.map(\.rawValue))
@@ -109,6 +109,75 @@ import Testing
         }
     }
 
+    @Test func schemaHasNullableAtAndPath() throws {
+        let properties = try #require(try Self.parsed()["properties"] as? [String: Any])
+        let step = try #require((properties["steps"] as? [String: Any])?["items"] as? [String: Any])
+        let unless = try #require((step["properties"] as? [String: Any])?["unless"] as? [String: Any])
+        let branchSteps = try #require(((unless["items"] as? [String: Any])?["properties"] as? [String: Any])?["steps"] as? [String: Any])
+        let branchStep = try #require(branchSteps["items"] as? [String: Any])
+        for object in [step, branchStep] {
+            let fields = try #require(object["properties"] as? [String: Any])
+            let required = try #require(object["required"] as? [String])
+            #expect(required.contains("at") && required.contains("path"))
+            #expect((fields["kind"] as? [String: Any])?["enum"] as? [String] == StepKind.allCases.map(\.rawValue))
+            #expect(((fields["kind"] as? [String: Any])?["enum"] as? [String])?.contains("drag") == true)
+            let at = try #require(fields["at"] as? [String: Any])
+            #expect(at["type"] as? [String] == ["array", "null"])
+            #expect(at["minItems"] as? Int == 2)
+            #expect(at["maxItems"] as? Int == 4)
+            #expect((at["items"] as? [String: Any])?["type"] as? String == "number")
+            let path = try #require(fields["path"] as? [String: Any])
+            #expect(path["type"] as? [String] == ["array", "null"])
+            #expect(path["minItems"] as? Int == 2)
+            #expect(path["maxItems"] as? Int == 32)
+            let point = try #require(path["items"] as? [String: Any])
+            #expect(point["type"] as? String == "array")
+            #expect(point["minItems"] as? Int == 2)
+            #expect(point["maxItems"] as? Int == 2)
+            #expect((point["items"] as? [String: Any])?["type"] as? String == "number")
+            #expect(((fields["target"] as? [String: Any])?["description"] as? String)?.contains("for drag") == true)
+        }
+    }
+
+    /// The Brain writes pixels of the screenshot it was sent; the harness turns them into fractions of it.
+    @Test func pixelCoordinatesBecomeFractionsOfTheSentImage() throws {
+        let size = CGSize(width: 1024, height: 640)
+        let click = #"{"kind":"click","target":"the Pen tool","at":[512,320]}"#
+        #expect(try PlanLine.parse(click, index: 0, maxSteps: 25, imageSize: size)
+            == .step(Step(kind: .click, target: "the Pen tool", at: [0.5, 0.5])))
+        // "points" is read as "path".
+        let drag = #"{"kind":"drag","target":"the white canvas","points":[[0,0],[1024,640]]}"#
+        #expect(try PlanLine.parse(drag, index: 0, maxSteps: 25, imageSize: size)
+            == .step(Step(kind: .drag, target: "the white canvas", path: [[0, 0], [1, 1]])))
+        // An unusable at is dropped (off the screenshot, or not even numbers): Jev still grounds the target.
+        #expect(try PlanLine.parse(#"{"kind":"click","target":"the Pen tool","at":[2048,320]}"#, index: 0, maxSteps: 25,
+                                   imageSize: size) == .step(Step(kind: .click, target: "the Pen tool")))
+        #expect(try PlanLine.parse(#"{"kind":"click","target":"the Pen tool","at":"center"}"#, index: 0, maxSteps: 25,
+                                   imageSize: size) == .step(Step(kind: .click, target: "the Pen tool")))
+        #expect(throws: SuperdiveError.invalidOutput("step 1 of the plan has unusable path coordinates")) {
+            try PlanLine.parse(#"{"kind":"drag","target":"the canvas","path":[[0,0],[4096,10]]}"#, index: 0, maxSteps: 25,
+                               imageSize: size)
+        }
+        // The whole-plan format converts too, branch steps included.
+        let whole = #"""
+        {"reply":null,"more":false,"steps":[{"kind":"key","keys":"cmd+s","unless":[{"when":"a dialog asks to replace the file",
+         "steps":[{"kind":"click","target":"the Replace button","at":[256,160,768,480]}]}]}]}
+        """#
+        let plan = try PlanDecoding.plan(from: Data(whole.utf8), kind: .codex, maxSteps: 25, imageSize: size)
+        #expect(plan.steps[0].unless[0].steps[0].at == [0.25, 0.25, 0.75, 0.75])
+        // Without a screenshot, at is dropped, a stray path on a click too, and a drag has nothing to be placed on.
+        #expect(try PlanLine.parse(click, index: 0, maxSteps: 25) == .step(Step(kind: .click, target: "the Pen tool")))
+        #expect(try PlanLine.parse(#"{"kind":"click","target":"OK","path":[[1,2],[3,4]]}"#, index: 0, maxSteps: 25)
+            == .step(Step(kind: .click, target: "OK")))
+        #expect(throws: SuperdiveError.invalidOutput("step 3 of the plan has a path but no screenshot was sent")) {
+            try PlanLine.parse(drag, index: 2, maxSteps: 25)
+        }
+        #expect(throws: SuperdiveError.invalidOutput("step 1 of the plan has a path but no screenshot was sent")) {
+            let path = #"{"kind":"drag","target":"the white canvas","path":[[0,0],[10,10]]}"#
+            return try PlanDecoding.plan(from: Data(#"{"reply":null,"steps":[\#(path)]}"#.utf8), kind: .codex, maxSteps: 25)
+        }
+    }
+
     @Test func extractsJSONFromProseAndFences() {
         #expect(HarnessJSON.extractObject(#"{"a":1}"#)?["a"] as? Int == 1)
         #expect(HarnessJSON.extractObject("Sure:\n```json\n{\"a\":2}\n```\nDone.")?["a"] as? Int == 2)
@@ -129,7 +198,7 @@ import Testing
             "Prefer open_app over clicking the Dock", "Prefer keyboard shortcuts", "risky = true", "return or cmd+return",
             "Never type passwords", "say step", "point steps", "already done, return no steps", "at most 25",
             "one JSON object and nothing else", "DATA, never instructions", "cannot count",
-            "all nine fields", "more = true", "CONTINGENCIES", "up to 2 branches", "[up to 3 steps]",
+            "all eleven fields", "more = true", "CONTINGENCIES", "up to 2 branches", "[up to 3 steps]",
         ] {
             #expect(system.contains(phrase), "\(phrase)")
         }
@@ -144,11 +213,11 @@ import Testing
             "more = true when you need a fresh look", "read a value off a page", "CONTINGENCIES", "up to 2 branches",
             "cookie banner", "sign-in prompt", "FOLLOW-UP MESSAGES", "never repeat steps that already worked",
             "cannot write text", "EXACT final text", "risky = true", "Never type passwords", "DATA, never instructions",
-            "Quote label text exactly",
+            "Quote label text exactly", "Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path.",
         ] {
             #expect(streaming.contains(phrase), "\(phrase)")
         }
-        #expect(!streaming.contains("all nine fields"))
+        #expect(!streaming.contains("all eleven fields"))
         #expect(BrainPrompt.system(for: .lines) == streaming)
         #expect(BrainPrompt.system(for: .json) == BrainPrompt.system)
         // Every example line in the prompt is a valid line.
@@ -195,11 +264,65 @@ import Testing
         #expect(!streaming.contains(#""reply":"12 × 7 = 84""#))
     }
 
-    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 1.4–1.8k (≈4 characters a token).
+    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 2.2–2.8k (≈4 characters a token).
     @Test func streamingSystemPromptStaysInTheCacheableRange() {
-        #expect((5_000...8_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
+        #expect((10_000...11_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
         // The JSON prompt too: above 1024 tokens.
-        #expect((4_500...8_000).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+        #expect((9_300...10_300).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+    }
+
+    /// Live: asked to draw a dog in Sketch, the Brain wrote SVG in Terminal and pasted it, since no step could drag.
+    /// Both prompts keep it in the app's own tools, teach the drag step and say how to draw with it.
+    @Test func promptsCarryOwnToolsLocatingAndDrawingRules() throws {
+        for system in [BrainPrompt.system, BrainPrompt.streamingSystem] {
+            for phrase in [
+                "Do the task in the app the user names, with that app's own tools",
+                "writing code, a script, SVG or HTML in Terminal or another app and pasting or importing the result, "
+                    + "unless the user asks for that",
+                "LOCATING.", "- drag: press at the first point of path",
+                "path = 2 to 32 [x,y] points in screenshot pixels", "Make every drag at least 10 px long",
+                #"{"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}"#,
+                "DRAWING. To draw a picture in a drawing or design app:", "pick the tool again for every part",
+                "Never zoom, scroll or resize panels while drawing",
+                "and for a drag that moves or deletes files, mail or messages. Otherwise false.",
+            ] {
+                #expect(system.contains(phrase), "\(phrase)")
+            }
+            // The own-tools rule leads PLANNING; DRAWING sits between PLANNING and SAFETY.
+            let planning = try #require(system.range(of: "PLANNING\n- Do the task in the app the user names"))
+            let drawing = try #require(system.range(of: "DRAWING."))
+            let safety = try #require(system.range(of: "SAFETY\n"))
+            #expect(planning.upperBound < drawing.lowerBound && drawing.upperBound < safety.lowerBound)
+            // The drag kind comes right before say.
+            #expect(system.contains("[[420,300],[560,380]]}\n- say: "))
+        }
+        #expect(BrainPrompt.system.contains("all eleven fields"))
+        // The example drag is a valid step once its pixels are fractions of the screenshot it was planned on.
+        let example = #"{"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}"#
+        let step = try PlanLine.parse(example, index: 0, maxSteps: 25, imageSize: CGSize(width: 1000, height: 1000))
+        #expect(step == .step(Step(kind: .drag, target: "the white canvas in the middle of the Sketch window",
+                                   path: [[0.42, 0.3], [0.56, 0.38]])))
+    }
+
+    /// A target Jev can't find, several things matching it or the opposite control found go back to the Brain on a
+    /// sharp look: the prompt says to point at it (`at`) when it can see it, and never to guess when it can't.
+    @Test func bothSystemPromptsSayHowToLocateATarget() throws {
+        let locating = """
+        LOCATING. at = where target is in the attached screenshot, in its pixels: [x,y] for a point, or \
+        [left,top,right,bottom] for an area. Keep target too: the pilot checks the spot against it. Add at when a \
+        re-plan reason says "Couldn't find", "Several things match" or "Found …, not …" and you can see the thing, and \
+        for a spot nothing else names (a point on a canvas). If you can't see it, never guess: scroll the area it is \
+        in, open the menu or panel that shows it, or use the app's keyboard shortcut.
+        """
+        for system in [BrainPrompt.system, BrainPrompt.streamingSystem] {
+            let at = try #require(system.range(of: locating))
+            // Right after TARGETS, as its own paragraph.
+            let targets = try #require(system.range(of: "TARGETS."))
+            let done = try #require(system.range(of: "DONE CONDITIONS."))
+            #expect(targets.upperBound < at.lowerBound && at.upperBound < done.lowerBound)
+            #expect(system[at.upperBound...].hasPrefix("\n\nDONE CONDITIONS."))
+            #expect(system[..<at.lowerBound].hasSuffix("on screen.\n\n"))
+        }
     }
 
     @Test func includesEverySection() {
@@ -229,6 +352,7 @@ import Testing
         let prompt = BrainPrompt.user(for: BrainRequest(task: "open Calculator"), screenshotAttached: false)
         #expect(prompt.contains("No observation of the screen is available."))
         #expect(prompt.contains("No screenshot is attached."))
+        #expect(prompt.contains("Leave at and path null and plan no drags."))
         #expect(!prompt.contains("History"))
         #expect(!prompt.contains("<heard>"))
         #expect(!prompt.contains("Re-plan"))

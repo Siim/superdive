@@ -10,8 +10,10 @@ enum PlanLine: Equatable {
     case skip
 
     /// Parses and validates one line. `index` is the step's position in the turn, for messages and the step cap.
-    /// `kind` names the harness in messages. Every failure is `SuperdiveError.invalidOutput`.
-    static func parse(_ raw: String, index: Int, maxSteps: Int, kind: HarnessKind = .claudeCode) throws -> PlanLine {
+    /// `kind` names the harness in messages. `imageSize` is the pixel size of the screenshot the turn sent, nil when it
+    /// sent none: `at` and `path` become fractions of it. Every failure is `SuperdiveError.invalidOutput`.
+    static func parse(_ raw: String, index: Int, maxSteps: Int, kind: HarnessKind = .claudeCode,
+                      imageSize: CGSize? = nil) throws -> PlanLine {
         let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard line.hasPrefix("{") else { return .skip }
         guard var object = HarnessJSON.object(line) else {
@@ -26,18 +28,23 @@ enum PlanLine: Equatable {
             return .end(reply: reply?.isEmpty == false ? reply : nil, more: object["more"] as? Bool ?? false)
         }
         if object["kind"] == nil, object["steps"] is [Any] {
-            return .plan(try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps))
+            return .plan(try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps, imageSize: imageSize))
         }
         guard index < maxSteps else { throw SuperdiveError.invalidOutput(PlanDecoding.describe(.tooManySteps(index + 1))) }
-        // A common slip: "key" for "keys".
+        // Common slips: "key" for "keys", "points" for "path".
         if object["keys"] == nil, let key = object["key"] { object["keys"] = key }
         object["key"] = nil
-        let step: Step
+        if object["path"] == nil, let points = object["points"] { object["path"] = points }
+        object["points"] = nil
+        var step: Step
         do {
             let data = try JSONSerialization.data(withJSONObject: object)
             step = try JSONDecoder().decode(Step.self, from: data)
         } catch {
             throw SuperdiveError.invalidOutput("step \(index + 1) of the plan isn't a step Superdive can read")
+        }
+        do { step = try step.inFractions(of: imageSize) } catch let error as PlanError {
+            throw SuperdiveError.invalidOutput(PlanDecoding.describe(error.atStep(index)))
         }
         return .step(try StepValidation.validated(step, index: index))
     }
@@ -92,6 +99,8 @@ extension PlanError {
         case .tooManySteps: self
         case .missingField(_, let field): .missingField(step: index, field: field)
         case .badKeys(_, let keys): .badKeys(step: index, keys: keys)
+        case .badCoordinates(_, let field): .badCoordinates(step: index, field: field)
+        case .noScreenshot: .noScreenshot(step: index)
         }
     }
 }

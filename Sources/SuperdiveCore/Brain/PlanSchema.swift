@@ -22,7 +22,8 @@ public enum PlanSchema {
             "kind": ["type": "string", "enum": StepKind.allCases.map(\.rawValue)],
             "target": nullableString(
                 "Literal visual description of the one control or field, with its label text, colour and region. "
-                + "Required for click, double_click, right_click and point; for type, the field to click first."),
+                + "Required for click, double_click, right_click and point; for drag, the area the whole path stays "
+                + "inside; for type, the field to click first."),
             "text": nullableString("type: the exact final text. say: the answer. point: a short label."),
             "keys": nullableString("key: one chord such as \"cmd+n\" or \"return\"."),
             "app": nullableString("open_app: the app's name."),
@@ -32,6 +33,15 @@ public enum PlanSchema {
             ] as [String: Any],
             "doneWhen": nullableString("A literal condition visible on screen once the step worked, or null."),
             "risky": ["type": "boolean", "description": "True for sending, submitting, deleting, paying or posting."],
+            "at": [
+                "type": ["array", "null"], "minItems": 2, "maxItems": 4, "items": ["type": "number"],
+                "description": "Where target is in the attached screenshot, in its pixels: [x,y] or [left,top,right,bottom].",
+            ] as [String: Any],
+            "path": [
+                "type": ["array", "null"], "minItems": 2, "maxItems": 32,
+                "description": "drag: 2 to 32 [x,y] points in the attached screenshot's pixels.",
+                "items": ["type": "array", "minItems": 2, "maxItems": 2, "items": ["type": "number"]] as [String: Any],
+            ] as [String: Any],
         ]
         if !nested {
             properties["unless"] = [

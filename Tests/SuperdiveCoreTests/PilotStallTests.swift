@@ -452,6 +452,7 @@ private func performed(_ rig: PilotRig, _ action: Action, within limit: Duration
         custom.maxTurns = 7
         custom.turnStallTimeout = .seconds(45)
         custom.loadingCap = .seconds(9)
+        custom.stillLoadingGrace = .milliseconds(1501)
         custom.settleTimeout = .milliseconds(601)
         custom.verifyTimeout = .milliseconds(2501)
         custom.waitTimeout = .seconds(16)

@@ -111,6 +111,25 @@ import Testing
         #expect(await !rig.pilot.isSpeculating)
     }
 
+    /// The turn planned while the user spoke points at its target on the look it was planned on: adopted, that look
+    /// maps the spot.
+    @Test func anAdoptedSpeculationKeepsItsLookForBrainSpots() async {
+        let pen = Step(kind: .click, target: "the Pen tool", at: [0.30, 0.10])
+        let brain = StreamingBrain([[.step(pen), .end()]])
+        // Jev can't box the tool; only the Brain's spot finds it.
+        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            ask.target != nil ? .found(obs, x: 0.5, y: 0.5, visible: 0.1) : .done(obs)
+        }, brain: brain)
+        rig.ax.elements.set([button(1, "Pen", CGRect(x: 290, y: 90, width: 20, height: 20))])
+        let partial = "pick the pen tool and then draw"
+        await speculate(rig, brain, partial)
+        #expect(await rig.run(partial) == .done(nil))
+        #expect(brain.requests.get().count == 1)
+        #expect(rig.events.get().contains(.note("Planned while you spoke")))
+        #expect(rig.hands.actions.get() == [.click(at: CGPoint(x: 300, y: 100), button: .left, count: 1)])
+        #expect(rig.events.get().contains(.note("Found Pen where the Brain pointed")))
+    }
+
     @Test func shortPartialsAndGrammarCommandsAreNotSpeculated() async {
         let brain = StreamingBrain([])
         let rig = PilotRig(brain: brain)

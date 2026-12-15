@@ -258,6 +258,13 @@ import Testing
         #expect(card.rows.contains(.init(label: "Action", value: "Click Delete All in com.example.other")), "\(card)")
     }
 
+    @Test func aDragIsReviewedAsDrag() {
+        let canvas = Step(kind: .drag, target: "the canvas", path: [[0.2, 0.3], [0.6, 0.7]])
+        #expect(ReviewSummary.Verb.classify(step: canvas, app: nil).approve == "Drag")
+        let trash = Step(kind: .drag, target: "the Trash icon in the Dock", path: [[0.2, 0.3], [0.6, 0.7]])
+        #expect(ReviewSummary.Verb.classify(step: trash, app: "Finder").approve == "Delete")
+    }
+
     @Test func longMessagesArePreviewed() {
         let long = String(repeating: "word ", count: 60)
         #expect(ReviewSummary.preview(long).count == ReviewSummary.previewLimit)

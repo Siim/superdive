@@ -49,4 +49,30 @@ public enum CursorPath {
             return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
         }
     }
+
+    /// The samples of a drag through `points`, one per 1/`rate` s whatever the speed setting: straight lines with no
+    /// easing, starting after `points[0]` (where the button goes down), through every vertex and ending exactly at the
+    /// last point. Gaps are at most `spacing`, widened on a long path so there are at most `maxSamples` (a stroke under
+    /// about 1.5 s); a short path is split into at least `minSamples`. Apps such as Sketch need several dragged events
+    /// per stroke: an instant move would be a single jump.
+    public static func stroke(through points: [CGPoint], spacing: CGFloat = 6, minSamples: Int = 6,
+                              maxSamples: Int = 180) -> [CGPoint] {
+        guard let last = points.last else { return [] }
+        let segments = zip(points, points.dropFirst()).map { ($0, $1, hypot($1.x - $0.x, $1.y - $0.y)) }
+        let length = segments.reduce(0) { $0 + $1.2 }
+        guard length > 0 else { return Array(repeating: last, count: max(1, minSamples)) }
+        // Each segment rounds its count up, by at most one sample: room for that keeps the total under `maxSamples`.
+        var gap = max(spacing, length / CGFloat(max(1, maxSamples - segments.count)))
+        func count(_ segment: CGFloat) -> Int { segment > 0 ? Int((segment / gap).rounded(.up)) : 0 }
+        if segments.reduce(0, { $0 + count($1.2) }) < minSamples { gap = length / CGFloat(minSamples) }
+        return segments.flatMap { start, end, segment -> [CGPoint] in
+            let samples = count(segment)
+            guard samples > 0 else { return [] }
+            return (1...samples).map { sample in
+                if sample == samples { return end }
+                let progress = CGFloat(sample) / CGFloat(samples)
+                return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
+            }
+        }
+    }
 }

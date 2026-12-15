@@ -555,9 +555,11 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
 
     @Test func aWindowControlNamedAfterTheMenuBarStillScrolls() async {
         // "Show Menu Bar" is a checkbox in a settings window, not something in the menu bar: no label lookup, and a
-        // missing one is still scrolled for twice before the re-plan, like any window control.
+        // missing one is still scrolled for twice before the re-plan, like any window control. (Its first miss goes
+        // back to the Brain, which asks for it again: the second miss is the one scrolled for.)
         let target = "the Show Menu Bar checkbox"
-        let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .click, target: target)])])
+        let step = Step(kind: .click, target: target)
+        let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [step]), Plan(steps: [step])])
         _ = await rig.run("tick the show menu bar box, then stop")
         #expect(rig.ax.labelledCalls.get().isEmpty)
         #expect(rig.hands.actions.get().filter { if case .scroll = $0 { true } else { false } }.count == 2)
@@ -626,24 +628,25 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
 
     @Test func aMenuBarItemNamedWithoutTheMenuBarIsTakenOnlyAsTheOneFullFit() async {
         // A menu title naming only part of the description, or two that name all of it, aren't taken: the target is
-        // scrolled for and re-planned as before.
+        // missed, and the Brain that planned it is asked again on the screen.
         let partial = PilotRig(reflexes: unsureReflexes(),
                                plans: [Plan(steps: [Step(kind: .click, target: "the Clipboard History icon")])])
         partial.ax.find([menuItem(1, "History", x: 210)])
         _ = await partial.run("show my clipboard history, then stop")
-        #expect(partial.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+        #expect(partial.hands.actions.get().isEmpty)
+        #expect(partial.brain.requests.get().last?.replanReason == "Couldn't find the Clipboard History icon.")
 
         let twins = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .click, target: "the Dropbox icon")])])
         twins.ax.find([menuItem(1, "Dropbox", x: 600), menuItem(2, "Dropbox", x: 700)])
         _ = await twins.run("open my Dropbox menu, then stop")
-        #expect(twins.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+        #expect(twins.hands.actions.get().isEmpty)
         #expect(twins.brain.requests.get().last?.replanReason == "Couldn't find the Dropbox icon.")
     }
 
     @Test func aMenuTitleNamedLikeAWindowControlOrPlacedElsewhereIsNeverTaken() async {
         // Menu titles go by the names of window buttons, and every app has one named after itself. The window's
         // control may be missing from the lookup (its walk is cut short at 60 ms) or not drawn yet: the menu title,
-        // the one full fit, is not it. Each is scrolled for and re-planned as before, with no lookup.
+        // the one full fit, is not it. Each is missed and goes back to the Brain that planned it, with no lookup.
         let cases: [(target: String, title: String)] = [
             ("the Run button in the toolbar", "Run"),
             ("the Edit button", "Edit"),
@@ -657,7 +660,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
             let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .click, target: target)])])
             rig.ax.find([menuItem(1, title, x: 300)])
             _ = await rig.run("do it, then stop")
-            #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)], "\(target)")
+            #expect(rig.hands.actions.get().isEmpty, "\(target)")
             #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).", "\(target)")
             #expect(rig.ax.labelledCalls.get().isEmpty, "\(target)")
         }
@@ -693,16 +696,16 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
     @Test func anIconIsAStatusItemNeverAMenuTitleOfTheAppInFront() async {
         // Every app has a menu title named after itself, and titles go by the names of toolbar icons ("Help",
         // "History"). When Jev can't box "the Finder icon" (the Dock is hidden) or the window walk misses the toolbar
-        // button, that title is the one full fit: it is not taken, and the step is scrolled for and re-planned.
+        // button, that title is the one full fit: it is not taken, and the step goes back to the Brain that planned it.
         let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 3)
         for (target, title) in [("the Finder icon", "Finder"), ("the Help icon", "Help"), ("the History symbol", "History")] {
             let rig = Self.rig(front: finder, plans: [Plan(steps: [Step(kind: .click, target: target)])])
             rig.ax.find([menuItem(1, title, x: 44, owner: finder.bundleID)])
             _ = await rig.run("do it, then stop")
-            #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)], "\(target)")
+            #expect(rig.hands.actions.get().isEmpty, "\(target)")
             #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).", "\(target)")
-            // Looked up once per look, on the first miss: the title was found, and turned down.
-            #expect(rig.ax.labelledCalls.get() == Array(repeating: .init(target: target, near: nil), count: 3), "\(target)")
+            // Looked up once over the step's three looks, on the first miss: the title was found, and turned down.
+            #expect(rig.ax.labelledCalls.get() == [.init(target: target, near: nil)], "\(target)")
         }
 
         // A status item belongs to its own app: it is taken, however its look is named.
@@ -727,18 +730,19 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         let unknown = Self.rig(front: finder, plans: [Plan(steps: [Step(kind: .click, target: "the Wi-Fi icon")])])
         unknown.ax.find([menuItem(1, "Wi-Fi", x: 880)])
         _ = await unknown.run("do it, then stop")
-        #expect(unknown.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+        #expect(unknown.hands.actions.get().isEmpty)
+        #expect(unknown.brain.requests.get().last?.replanReason == "Couldn't find the Wi-Fi icon.")
     }
 
     @Test func aWindowControlNamedLikeTheMenuBarItemLeavesNoClearWinner() async {
         // Deliberate: a window lookalike ("Apple" among Safari's favourites) makes two full fits, and the menu-bar
         // item is taken only as the one clear winner. Picking among menu-bar items alone would let a description of
-        // a window control take a menu title. So it is scrolled for and re-planned, as before.
+        // a window control take a menu title. So it is missed, and goes back to the Brain that planned it.
         let favourite = button(9, "Apple", CGRect(x: 120, y: 90, width: 50, height: 22))
         let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .point, target: "the Apple menu")])])
         rig.ax.find([Self.appleMenu, favourite])
         _ = await rig.run("where is the apple menu, then stop")
-        #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+        #expect(rig.hands.actions.get().isEmpty)
         #expect(!rig.events.get().contains { if case .annotation = $0 { true } else { false } })
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Apple menu.")
     }
@@ -1406,7 +1410,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
                            plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
         rig.ax.find([button(1, "Export", CGRect(x: 100, y: 100, width: 80, height: 30))])
         _ = await rig.run("export it, then close it")
-        #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+        #expect(rig.hands.actions.get().isEmpty)
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export button.")
         #expect(rig.ax.labelledCalls.get().isEmpty)
     }
@@ -1420,9 +1424,10 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
                                plans: [Plan(steps: [Step(kind: .click, target: "the Export icon")])])
             rig.ax.find([button(1, "Export", frame)])
             _ = await rig.run("export it, then close it")
-            #expect(rig.hands.actions.get() == [.scroll(.down, at: nil), .scroll(.down, at: nil)])
+            #expect(rig.hands.actions.get().isEmpty)
             #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export icon.")
-            #expect(rig.ax.labelledCalls.get() == Array(repeating: .init(target: "the Export icon", near: nil), count: 3))
+            // Looked up once over the step's three looks, on the first miss.
+            #expect(rig.ax.labelledCalls.get() == [.init(target: "the Export icon", near: nil)])
         }
     }
 

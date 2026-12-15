@@ -17,7 +17,7 @@ public struct Timing: Sendable, Equatable {
     /// What the decision was for.
     public enum Kind: String, Sendable, Equatable, CaseIterable {
         /// Finding a step's target and acting on it, by kind of step.
-        case click, point, teach, type, key, scroll
+        case click, point, teach, type, key, scroll, drag
         case openApp = "open app"
         /// A check after an action that its `doneWhen` came true.
         case verify

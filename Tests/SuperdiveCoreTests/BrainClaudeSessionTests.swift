@@ -152,6 +152,31 @@ import Testing
         await session.close()
     }
 
+    /// `at` is in pixels of the image each message attached: the raw frame first, a 768 px JPEG of it after.
+    @Test func followUpCoordinatesUseTheFittedImageSize() async throws {
+        let process = SessionProcess(turns: [
+            ClaudeStream.turn([#"{"kind":"click","target":"the Pen tool","at":[512,320]}"# + "\n",
+                               #"{"end":true,"reply":null,"more":true}"#]),
+            ClaudeStream.turn([#"{"kind":"click","target":"the Pen tool","at":[384,240]}"# + "\n",
+                               #"{"end":true,"reply":null,"more":false}"#]),
+        ])
+        let (session, _) = try await Self.session(process)
+        let observation = Observation(frame: Self.pngFrame(width: 1024, height: 640))
+        let pen = PlanEvent.step(Step(kind: .click, target: "the Pen tool", at: [0.5, 0.5]))
+        let first = await brainCollect(session.turn(BrainRequest(task: "pick the Pen tool", observation: observation)))
+        #expect(first.error == nil)
+        #expect(first.events == [pen, .end(reply: nil, more: true)])
+        let second = await brainCollect(session.turn(BrainRequest(task: "pick the Pen tool", observation: observation,
+                                                                  replanReason: "Couldn't find the Pen tool.")))
+        #expect(second.error == nil)
+        #expect(second.events == [pen, .end(reply: nil, more: false)])
+        #expect(process.prompt(0)?.contains("It is 1024×640 px; at and path use its pixels (x to the right, y down).") == true)
+        #expect(process.prompt(1)?.contains("It is 768×480 px; at and path use its pixels") == true)
+        let sent = try #require(Data(base64Encoded: process.image(1)?["data"] as? String ?? ""))
+        #expect(Self.pixelSize(sent) == CGSize(width: 768, height: 480))
+        await session.close()
+    }
+
     @Test func aContinuationWithoutReasonSaysContinueAndSendsChangedHeard() async throws {
         let process = SessionProcess(turns: [
             ClaudeStream.turn([#"{"end":true,"reply":null,"more":true}"#]),

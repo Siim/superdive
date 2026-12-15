@@ -207,23 +207,31 @@ enum HarnessJSON {
 }
 
 enum PlanDecoding {
-    /// Decodes with `Plan`'s own Decodable, then validates the steps and their `unless` branches. Every failure becomes
-    /// `SuperdiveError.invalidOutput`.
-    static func plan(from object: [String: Any], kind: HarnessKind, maxSteps: Int) throws -> Plan {
+    /// Decodes with `Plan`'s own Decodable, turns `at` and `path` into fractions of the screenshot the turn sent
+    /// (`imageSize`, nil when it sent none), then validates the steps and their `unless` branches. Every failure
+    /// becomes `SuperdiveError.invalidOutput`.
+    static func plan(from object: [String: Any], kind: HarnessKind, maxSteps: Int, imageSize: CGSize? = nil) throws -> Plan {
         let data: Data
         do { data = try JSONSerialization.data(withJSONObject: object) } catch {
             throw SuperdiveError.invalidOutput("\(kind.label) returned a plan that isn't JSON.")
         }
-        return try plan(from: data, kind: kind, maxSteps: maxSteps)
+        return try plan(from: data, kind: kind, maxSteps: maxSteps, imageSize: imageSize)
     }
 
-    static func plan(from data: Data, kind: HarnessKind, maxSteps: Int) throws -> Plan {
-        let decoded: Plan
+    static func plan(from data: Data, kind: HarnessKind, maxSteps: Int, imageSize: CGSize? = nil) throws -> Plan {
+        var decoded: Plan
         do { decoded = try JSONDecoder().decode(Plan.self, from: data) } catch {
             throw SuperdiveError.invalidOutput("\(kind.label) returned a plan Superdive can't read.")
         }
         let validated: Plan
-        do { validated = try decoded.validated(maxSteps: maxSteps) } catch let error as PlanError {
+        do {
+            for (index, step) in decoded.steps.enumerated() {
+                do { decoded.steps[index] = try step.inFractions(of: imageSize) } catch let error as PlanError {
+                    throw error.atStep(index)
+                }
+            }
+            validated = try decoded.validated(maxSteps: maxSteps)
+        } catch let error as PlanError {
             throw SuperdiveError.invalidOutput(describe(error))
         }
         return try StepValidation.validated(validated)
@@ -234,6 +242,8 @@ enum PlanDecoding {
         case .tooManySteps(let count): "the plan has \(count) steps"
         case .missingField(let step, let field): "step \(step + 1) of the plan has no \(field)"
         case .badKeys(let step, let keys): "step \(step + 1) of the plan has unknown keys \"\(HarnessErrors.safe(keys, limit: 40))\""
+        case .badCoordinates(let step, let field): "step \(step + 1) of the plan has unusable \(field) coordinates"
+        case .noScreenshot(let step): "step \(step + 1) of the plan has a path but no screenshot was sent"
         }
     }
 }

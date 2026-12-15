@@ -39,6 +39,11 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// How long the button stays down in a click.
     public let clickHold: Duration = .milliseconds(10)
 
+    /// How long a drag holds the button down before it moves, and still at its last point before it lets go: apps
+    /// read a quick press-and-move as a click. Tuned live.
+    public let dragHold: Duration = .milliseconds(50)
+    public let dragDwell: Duration = .milliseconds(80)
+
     /// When the last event was posted. How long input went on after each takeover is `ActionBrake.overruns`.
     public var lastPosted: ContinuousClock.Instant? { lastPost.withLock { $0 } }
 
@@ -87,6 +92,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         case let .openApp(name):
             try checkpoint(stroke)
             try await openApp(name)
+        case let .drag(points):
+            try await drag(points, stroke: stroke)
         }
     }
 
@@ -161,14 +168,59 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         }
     }
 
+    /// Presses at `points[0]`, moves through the rest with the button held and lets go at the last. The glide to the
+    /// first point goes at the user's speed; cut off there, nothing is pressed. The stroke itself is paced on its own
+    /// (`CursorPath.stroke`, 120 Hz), never by the speed setting: an instant one would be a single jump. Once the
+    /// button is down it always comes up, where the stroke got to, whatever cuts it off: a takeover (part of it landed,
+    /// `ActionInterrupted(partial: true)`), Stop or an error.
+    private func drag(_ points: [CGPoint], stroke: Stroke) async throws {
+        guard let first = points.first, points.count >= 2 else {
+            throw SuperdiveError.invalidOutput("a drag needs at least two points")
+        }
+        for point in points { try validate(point) }
+        let here = pointer()
+        if hypot(here.x - first.x, here.y - first.y) > 0.5 {
+            try await move(to: first, stroke: stroke)
+        }
+        try checkpoint(stroke)
+        try post(mouse: .leftMouseDown, at: first, button: .left)
+        stroke.landed = true
+        var last = first
+        do {
+            try? await Task.sleep(for: dragHold)
+            let interval = Duration.seconds(1 / CursorPath.rate)
+            let clock = ContinuousClock()
+            var deadline = clock.now
+            for sample in CursorPath.stroke(through: points) {
+                deadline += interval
+                // Not throwing: Stop is caught at the checkpoint, which lets the button up.
+                try? await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+                try checkpoint(stroke)
+                try post(mouse: .leftMouseDragged, at: sample, button: .left, from: last)
+                last = sample
+            }
+            try? await Task.sleep(for: dragDwell)
+        } catch {
+            try? post(mouse: .leftMouseUp, at: last, button: .left)
+            throw error
+        }
+        try post(mouse: .leftMouseUp, at: last, button: .left)
+    }
+
     private func validate(_ point: CGPoint) throws {
         guard point.x.isFinite, point.y.isFinite else { throw SuperdiveError.invalidOutput("a click point off the screen") }
     }
 
-    private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) throws {
+    /// `previous`: where the last move of a drag left the pointer, which its delta fields say it moved from.
+    private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1,
+                      from previous: CGPoint? = nil) throws {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
         else { throw SuperdiveError.permission("Accessibility") }
         if type != .mouseMoved { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
+        if let previous {
+            event.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - previous.x).rounded()))
+            event.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - previous.y).rounded()))
+        }
         post(event)
     }
 

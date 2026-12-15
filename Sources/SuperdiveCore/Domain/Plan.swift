@@ -11,10 +11,12 @@ public enum StepKind: String, Codable, Sendable, CaseIterable {
     case scroll
     case wait
     case point
+    /// Press at the first point of `path`, move through the rest with the button held, release at the last.
+    case drag
     case say
 
     /// Steps that need an on-screen target found by a Jev box.
-    public var needsTarget: Bool { [.click, .doubleClick, .rightClick, .point].contains(self) }
+    public var needsTarget: Bool { [.click, .doubleClick, .rightClick, .point, .drag].contains(self) }
 }
 
 public enum ScrollDirection: String, Codable, Sendable, CaseIterable {
@@ -39,9 +41,15 @@ public struct Step: Codable, Sendable, Equatable {
     public var risky: Bool
     /// Up to 2 Brain-written branches for predictable blockers, picked by Jev at run time.
     public var unless: [Contingency]
+    /// Where `target` is, as fractions of the turn's screenshot (x to the right, y down): [x, y] for a point, or
+    /// [left, top, right, bottom] for a box. The Brain writes screenshot pixels; the harness converts (`inFractions`).
+    public var at: [Double]?
+    /// drag: the points to drag through, as [x, y] fractions of the turn's screenshot.
+    public var path: [[Double]]?
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
-                direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = []) {
+                direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
+                at: [Double]? = nil, path: [[Double]]? = nil) {
         self.kind = kind
         self.target = target
         self.text = text
@@ -51,9 +59,11 @@ public struct Step: Codable, Sendable, Equatable {
         self.doneWhen = doneWhen
         self.risky = risky
         self.unless = unless
+        self.at = at
+        self.path = path
     }
 
-    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless }
+    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -66,6 +76,10 @@ public struct Step: Codable, Sendable, Equatable {
         doneWhen = try container.decodeIfPresent(String.self, forKey: .doneWhen)
         risky = try container.decodeIfPresent(Bool.self, forKey: .risky) ?? false
         unless = try container.decodeIfPresent([Contingency].self, forKey: .unless) ?? []
+        // Lenient: a wrong-typed `at` is dropped (the target is still grounded), and a wrong-typed path leaves a drag
+        // without one (missingField), rather than making the whole step unreadable.
+        at = (try? container.decodeIfPresent([Double].self, forKey: .at)) ?? nil
+        path = (try? container.decodeIfPresent([[Double]].self, forKey: .path)) ?? nil
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -79,6 +93,8 @@ public struct Step: Codable, Sendable, Equatable {
         try container.encodeIfPresent(doneWhen, forKey: .doneWhen)
         try container.encode(risky, forKey: .risky)
         if !unless.isEmpty { try container.encode(unless, forKey: .unless) }
+        try container.encodeIfPresent(at, forKey: .at)
+        try container.encodeIfPresent(path, forKey: .path)
     }
 
     /// A short human description used in the HUD, the Guard card and Jev's risk question.
@@ -93,8 +109,32 @@ public struct Step: Codable, Sendable, Equatable {
         case .scroll: "Scroll \(direction?.rawValue ?? "down")"
         case .wait: "Wait until \(doneWhen ?? "the screen settles")"
         case .point: "Point at \(target ?? "")"
+        case .drag: "Drag in \(target ?? "") (\(path?.count ?? 0) points)"
         case .say: text ?? ""
         }
+    }
+
+    /// The step with `at` and `path` turned from pixels of the screenshot the Brain was sent (`image`) into fractions
+    /// of it, and the same for its `unless` branch steps. Without a screenshot, `at` and a path are dropped, but a
+    /// drag throws: it has nothing to be placed on.
+    public func inFractions(of image: CGSize?) throws -> Step {
+        var step = self
+        if let image {
+            // x, y (and right, bottom): even places are x values.
+            func fractions(_ values: [Double]) -> [Double] {
+                values.enumerated().map { $0.element / ($0.offset.isMultiple(of: 2) ? image.width : image.height) }
+            }
+            step.at = at.map(fractions)
+            step.path = path?.map(fractions)
+        } else {
+            guard kind != .drag || path == nil else { throw PlanError.noScreenshot(step: 0) }
+            step.at = nil
+            step.path = nil
+        }
+        step.unless = try unless.map { branch in
+            Contingency(when: branch.when, steps: try branch.steps.map { try $0.inFractions(of: image) })
+        }
+        return step
     }
 
     /// `summary` for traces and logs: the text a typing step types shows as its length only (`redacted`).
@@ -178,6 +218,10 @@ public enum PlanError: Error, Equatable, Sendable {
     case tooManySteps(Int)
     case missingField(step: Int, field: String)
     case badKeys(step: Int, keys: String)
+    /// A drag's `path` (`field`) has the wrong shape or lies outside the screenshot.
+    case badCoordinates(step: Int, field: String)
+    /// A path came back for a turn that had no screenshot to place it on.
+    case noScreenshot(step: Int)
 }
 
 extension Plan {
@@ -210,11 +254,38 @@ extension Plan {
             case .key:
                 guard let keys = step.keys else { throw PlanError.missingField(step: index, field: "keys") }
                 guard KeyChord(parsing: keys) != nil else { throw PlanError.badKeys(step: index, keys: keys) }
+            case .drag where step.path == nil: throw PlanError.missingField(step: index, field: "path")
             default: break
+            }
+            // `at` only where a target is grounded, and only when it's a point, or a box whose left is left of its right
+            // and whose top is above its bottom. Anything else is dropped: `at` only helps, and the target is still
+            // grounded without it.
+            if step.kind.needsTarget || (step.kind == .type && step.target != nil), let at = step.at,
+               let fractions = Self.fractions(at), fractions.count == 2
+                || (fractions.count == 4 && fractions[0] < fractions[2] && fractions[1] < fractions[3]) {
+                step.at = fractions
+            } else {
+                step.at = nil
+            }
+            if step.kind == .drag, let path = step.path {
+                // 2 to 32 points of exactly two values each.
+                let points = path.compactMap { $0.count == 2 ? Self.fractions($0) : nil }
+                guard (2...32).contains(path.count), points.count == path.count else {
+                    throw PlanError.badCoordinates(step: index, field: "path")
+                }
+                step.path = points
+            } else {
+                step.path = nil
             }
             result.steps.append(step)
         }
         return result
+    }
+
+    /// Finite values in -0.01…1.01, clamped into 0…1 (a pixel on the screenshot's edge may round just past it), or nil.
+    static func fractions(_ values: [Double]) -> [Double]? {
+        guard values.allSatisfy({ $0.isFinite && (-0.01...1.01).contains($0) }) else { return nil }
+        return values.map { min(max($0, 0), 1) }
     }
 }
 

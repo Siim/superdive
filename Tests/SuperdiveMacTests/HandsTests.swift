@@ -159,6 +159,21 @@ import Testing
         #expect(CursorSpeed.slow.duration(forDistance: 200) >= .milliseconds(450))
     }
 
+    @Test func strokeSamplesAreEvenAndEndExactly() {
+        let corner = CGPoint(x: 60, y: 0), end = CGPoint(x: 60, y: 60)
+        let stroke = CursorPath.stroke(through: [.zero, corner, end], spacing: 6)
+        #expect(stroke.count == 20)
+        #expect(stroke.contains(corner))
+        #expect(stroke.last == end)
+        let gaps = zip([CGPoint.zero] + stroke, stroke).map { hypot($1.x - $0.x, $1.y - $0.y) }
+        #expect(gaps.allSatisfy { $0 <= 6 + 1e-9 })
+        // Short strokes still get several events; long ones stay under about 1.5 s at 120 Hz.
+        #expect(CursorPath.stroke(through: [.zero, CGPoint(x: 4, y: 0)]).count >= 6)
+        #expect(CursorPath.stroke(through: [.zero, CGPoint(x: 3000, y: 0)]).count <= 180)
+        let zigzag = (0...31).map { CGPoint(x: Double($0) * 100, y: $0.isMultiple(of: 2) ? 0 : 100) }
+        #expect(CursorPath.stroke(through: zigzag).count <= 180)
+    }
+
     @Test func eventTagIsStable() {
         #expect(SuperdiveEventTag == 0x5C1D_C10E)
     }

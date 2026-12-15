@@ -297,11 +297,15 @@ public actor CodexBrain: HarnessBrain {
         defer { workspace.remove() }
         let schemaFile = try workspace.write(Data(PlanSchema.json.utf8), named: "plan-schema.json")
         var imageFile: URL?
+        var imageSize: CGSize?
         if let frame = request.observation?.frame {
-            imageFile = try workspace.write(frame.image, named: "screen." + frame.format.rawValue)
+            // Fitted as the app-server path does: codex resizes larger images itself, which would move `at` and `path`.
+            let fitted = BrainImage.fitted(frame, maxSide: BrainImage.replanMaxSide)
+            imageFile = try workspace.write(fitted.data, named: "screen." + fitted.format.rawValue)
+            imageSize = fitted.size
         }
         let lastMessageFile = workspace.io.appendingPathComponent("last-message.json")
-        let prompt = BrainPrompt.user(for: request, screenshotAttached: imageFile != nil)
+        let prompt = BrainPrompt.user(for: request, screenshotAttached: imageFile != nil, imageSize: imageSize)
         let processRequest = ProcessRequest(
             executable: executable,
             arguments: Self.arguments(model: model, effort: effort, cwd: workspace.cwd, schemaFile: schemaFile,
@@ -316,7 +320,8 @@ public actor CodexBrain: HarnessBrain {
             throw ProcessFailure.notFound(path)
         }
         try Task.checkCancellation()
-        return try Self.parse(result, lastMessage: Self.readSmallFile(lastMessageFile), model: model, maxSteps: maxSteps)
+        return try Self.parse(result, lastMessage: Self.readSmallFile(lastMessageFile), model: model, maxSteps: maxSteps,
+                              imageSize: imageSize)
     }
 
     /// Version, then app-server (or, without it, the `codex exec` flags), then the sign-in state.
@@ -376,8 +381,10 @@ public actor CodexBrain: HarnessBrain {
     // MARK: Output
 
     /// Reads the JSONL events (`turn.completed`, `turn.failed`, `error`, `item.completed` agent messages) and the
-    /// last-message file, which wins over the streamed agent message.
-    static func parse(_ result: ProcessResult, lastMessage: String?, model: String, maxSteps: Int) throws -> Plan {
+    /// last-message file, which wins over the streamed agent message. `imageSize` is the pixel size of the screenshot
+    /// file it was given, nil when none.
+    static func parse(_ result: ProcessResult, lastMessage: String?, model: String, maxSteps: Int,
+                      imageSize: CGSize? = nil) throws -> Plan {
         let kind = HarnessKind.codex
         var completed = false
         var failure: String?
@@ -406,7 +413,7 @@ public actor CodexBrain: HarnessBrain {
         guard let text, let object = HarnessJSON.extractObject(text) else {
             throw SuperdiveError.invalidOutput("Codex answered without a plan.")
         }
-        return try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps)
+        return try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps, imageSize: imageSize)
     }
 
     /// Codex error messages often embed the API error as JSON: `{"type":"error","status":400,"error":{…}}`. `details`

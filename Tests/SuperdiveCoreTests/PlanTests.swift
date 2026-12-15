@@ -32,6 +32,63 @@ import Testing
         #expect(throws: PlanError.badKeys(step: 0, keys: "cmd+banana")) { try plan.validated(maxSteps: 25) }
     }
 
+    @Test func dragWithPathDecodesValidatesAndRoundTrips() throws {
+        let json = #"{"kind":"drag","target":"the white canvas","path":[[0.2,0.3],[0.6,0.7]],"at":null}"#
+        let decoded = try JSONDecoder().decode(Step.self, from: Data(json.utf8))
+        let step = try #require(try Plan(steps: [decoded]).validated(maxSteps: 25).steps.first)
+        #expect(step == Step(kind: .drag, target: "the white canvas", path: [[0.2, 0.3], [0.6, 0.7]]))
+        #expect(step.summary == "Drag in the white canvas (2 points)")
+        #expect(try JSONDecoder().decode(Step.self, from: JSONEncoder().encode(step)) == step)
+        // A step without them writes neither key.
+        let click = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Step(kind: .click, target: "OK"))) as? [String: Any]
+        #expect(click?["at"] == nil)
+        #expect(click?["path"] == nil)
+        #expect(click?["kind"] as? String == "click")
+    }
+
+    @Test func dragNeedsATargetAndAWellFormedPath() throws {
+        func validated(_ step: Step) throws -> Step { try Plan(steps: [step]).validated(maxSteps: 25).steps[0] }
+        #expect(throws: PlanError.missingField(step: 0, field: "target")) {
+            try validated(Step(kind: .drag, path: [[0, 0], [1, 1]]))
+        }
+        #expect(throws: PlanError.missingField(step: 0, field: "path")) { try validated(Step(kind: .drag, target: "the canvas")) }
+        let bad: [[[Double]]] = [
+            [[0.5, 0.5]], // one point
+            Array(repeating: [0.5, 0.5], count: 33),
+            [[0.1, 0.2, 0.3], [0.5, 0.5]], // a point with three numbers
+            [[.nan, 0.5], [0.5, 0.5]],
+            [[0.5, 0.5], [1.2, 0.5]], // off the screenshot
+        ]
+        for path in bad {
+            #expect(throws: PlanError.badCoordinates(step: 0, field: "path"), "\(path)") {
+                try validated(Step(kind: .drag, target: "the canvas", path: path))
+            }
+        }
+        // 32 points fit, and a point a pixel past the edge is clamped onto it.
+        let edge = try validated(Step(kind: .drag, target: "the canvas",
+                                      path: Array(repeating: [0.5, 0.5], count: 31) + [[1.005, -0.005]]))
+        #expect(edge.path?.count == 32)
+        #expect(edge.path?.last == [1, 0])
+    }
+
+    @Test func atIsCheckedAndDroppedWhereNothingIsGrounded() throws {
+        func validated(_ steps: [Step]) throws -> [Step] { try Plan(steps: steps).validated(maxSteps: 25).steps }
+        #expect(try validated([Step(kind: .click, target: "the Pen tool", at: [0.5, 0.5])])[0].at == [0.5, 0.5])
+        // Three numbers, boxes whose right is left of their left or whose bottom is above their top, and values off the
+        // screenshot: dropped, as the target is still grounded without them.
+        for at in [[0.1, 0.2, 0.3], [0.6, 0.2, 0.4, 0.3], [0.2, 0.6, 0.4, 0.3], [1.5, 0.5]] {
+            #expect(try validated([Step(kind: .click, target: "the Pen tool", at: at)])[0].at == nil, "\(at)")
+        }
+        let steps = try validated([
+            Step(kind: .key, keys: "r", at: [0.5, 0.5]),
+            Step(kind: .click, target: "the canvas", path: [[0, 0], [1, 1]]),
+            Step(kind: .type, text: "hi", at: [0.5, 0.5]), // typing at the focus finds nothing
+            Step(kind: .type, target: "the To field", text: "hi", at: [0.2, 0.1, 0.4, 0.15]),
+        ])
+        #expect(steps.map(\.at) == [nil, nil, nil, [0.2, 0.1, 0.4, 0.15]])
+        #expect(steps[1].path == nil)
+    }
+
     @Test(arguments: [
         ("cmd+n", "cmd+n"), ("Command+Shift+N", "shift+cmd+n"), ("return", "return"), ("enter", "return"),
         ("⌘⇧n", "shift+cmd+n"), ("ctrl alt delete", "ctrl+option+delete"), ("esc", "escape"), ("F5", "f5"),
