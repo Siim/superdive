@@ -44,7 +44,7 @@ private func historyLines(_ prompt: String?) -> [String] {
 
 /// Runs `request`, stopping the Pilot if it hasn't finished within `limit`, so a hang fails the test instead of
 /// hanging it.
-private func run(_ rig: PilotRig, within limit: Duration = .seconds(5)) async -> Outcome {
+private func run(_ rig: PilotRig, within limit: Duration = Starved.patience) async -> Outcome {
     let pilot = rig.pilot
     let watchdog = Task {
         try await Task.sleep(for: limit)
@@ -175,7 +175,9 @@ final class ClaudeProcessBrain: Brain, @unchecked Sendable {
         ])
         let second = SessionProcess(turns: [ClaudeStream.turn([end("ok")])])
         let brain = ClaudeProcessBrain([first, second])
-        let rig = PilotRig(reflexes: dialogReflexes(), brain: brain) { $0.turnStallTimeout = .milliseconds(300) }
+        // Long enough for a starved runner to get turn 2's step through the process before it.
+        let stall = Starved.lag
+        let rig = PilotRig(reflexes: dialogReflexes(), brain: brain) { $0.turnStallTimeout = stall }
         #expect(await run(rig) == .done("ok"))
         #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+b")])
 
@@ -188,9 +190,10 @@ final class ClaudeProcessBrain: Brain, @unchecked Sendable {
         #expect(second.messages.count == 1)
         let prompt = second.prompt(0)
         #expect(prompt?.hasPrefix("Task: \(request)") == true)
+        let quiet = "The Brain went quiet for \(Pilot.spoken(stall))."
         #expect(historyLines(prompt)
-                == ["Done: Press cmd+a", dialogLine, "Done: Press cmd+b", "The plan broke off: The Brain went quiet for 300 ms."])
-        #expect(prompt?.contains("Re-plan reason: The Brain went quiet for 300 ms.") == true)
+                == ["Done: Press cmd+a", dialogLine, "Done: Press cmd+b", "The plan broke off: \(quiet)"])
+        #expect(prompt?.contains("Re-plan reason: \(quiet)") == true)
     }
 
     /// Turn 1 ends cleanly, then its process dies while idle (Claude Code crashed, or hit its lifetime cap). The

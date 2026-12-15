@@ -135,6 +135,47 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
         #expect(!lines.contains { $0.contains("Kalamaja") }, "\(lines)")
     }
 
+    /// A task that starts paused shows no `.routing` (`TaskWatch` holds it back): its first plan starts it, so the text
+    /// the last task typed (a PIN) doesn't hide its words (an order number).
+    @Test func aTaskThatStartsPausedStartsWithNoTypedText() {
+        let say = Step(kind: .say, text: "Order 4921 has shipped.")
+        let events: [PilotEvent] = [
+            .state(.routing), .plan(Plan(steps: [Step(kind: .type, text: "4921")])), .outcome(.done(nil)),
+            .state(.done),
+            // The next task, paused as it starts: no `.routing`.
+            .state(.paused), .plan(Plan(reply: "Order 4921 has shipped.", steps: [say])), .step(index: 0, say),
+            .reply("Order 4921 has shipped."), .outcome(.done("Order 4921 has shipped.")), .state(.done),
+        ]
+        var traced = TypedTexts(), printed = TypedTexts()
+        let trace = events.map { EventTrace.line($0, typed: &traced) }
+        let cli = events.compactMap { EventText.line($0, typed: &printed) }
+        #expect(trace.contains("outcome DONE: Order 4921 has shipped."), "\(trace)")
+        #expect(cli.contains("DONE: Order 4921 has shipped."), "\(cli)")
+    }
+
+    /// The question names the step as it is on a terminal, where the user reading it decides. Stdout sent to a file or
+    /// a pipe gets only the kind of step and each of its texts as its length, in either question, even one asked before
+    /// the printer has followed the plan that types "4921" (none is followed here).
+    @Test func aQuestionShowsTheTextTypedOnlyOnATerminal() {
+        let type = Step(kind: .type, target: "the PIN field", text: "4921", risky: true)
+        let click = Step(kind: .click, target: "the row reading 4921", risky: true)
+        let terminal = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: true)
+        let redirected = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: false)
+        func questions(_ guardian: TerminalGuard) -> [String] {
+            [type, click].flatMap { step in
+                [ConfirmMode.explicit, .countdown(.seconds(3))].map { guardian.question(step, mode: $0) }
+            }
+        }
+        #expect(questions(terminal).allSatisfy { $0.contains("4921") }, "\(questions(terminal))")
+        #expect(!questions(redirected).contains { $0.contains("4921") }, "\(questions(redirected))")
+        #expect(questions(redirected) == [
+            "\n  ⚠︎ Needs you: Type \"<4 characters>\" into <13 characters>\n    Allow? [y/N] ",
+            "\n  ⚠︎ Going ahead in 3 s: Type \"<4 characters>\" into <13 characters>\n    Allow? [Y/n] ",
+            "\n  ⚠︎ Needs you: Click <20 characters>\n    Allow? [y/N] ",
+            "\n  ⚠︎ Going ahead in 3 s: Click <20 characters>\n    Allow? [Y/n] ",
+        ])
+    }
+
     /// While the terminal asks, typing the answer is no takeover but Esc×2 still stops the task; a task stopped meanwhile
     /// (Esc×2 or Ctrl-C) ends the question at once, declined even where silence would allow.
     @Test func aQuestionKeepsEscTwiceArmedAndEndsWhenItsTaskStops() async throws {

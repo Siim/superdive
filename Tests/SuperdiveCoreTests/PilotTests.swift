@@ -415,6 +415,51 @@ import Testing
         }
     }
 
+    @Test func keysAndTypingAtTheFocusNeverGoToAnotherAppsFieldFocusedWhileTheAppInFrontStays() async {
+        // Nothing was focused when the Brain looked. While it wrote the step, Slack's panel on top took the keyboard
+        // focus with its message field, TestApp still in front. That field isn't TestApp's: the note is never typed,
+        // nor pasted, there, and the step re-plans.
+        let slackField = UIElement(id: 1, role: "AXTextArea", label: "Message", frame: CGRect(x: 100, y: 800, width: 600, height: 40),
+                                   ownerBundleID: "com.tinyspeck.slackmacgap")
+        for step in [Step(kind: .type, text: "running late, sorry"), keyStep("cmd+v")] {
+            let planned = Gate(), written = Gate()
+            let brain = StreamingBrain([[.mark(planned), .hold(written), .step(step), .end()]])
+            let rig = PilotRig(brain: brain)
+            let run = Task { await rig.run("write that I'm running late") }
+            await planned.wait()
+            rig.ax.focused.set(slackField)
+            written.open()
+            _ = await run.value
+            #expect(rig.hands.actions.get().isEmpty, "\(step.kind)")
+            #expect(brain.requests.get().last?.replanReason == Pilot.driftedReason, "\(step.kind)")
+        }
+    }
+
+    @Test func keysAndTypingAtTheFocusGoToAFieldTheAppInFrontFocusedThoughItShipsInsideAnotherApp() async {
+        // Instruments, shipped inside Xcode's bundle, is in front: its elements' owner is Xcode's ID, not its own.
+        // Nothing was focused when the Brain looked; while it wrote the step, Instruments focused its own search field.
+        // That field is the app in front's: the typing and the keys go there.
+        let instruments = AppInfo(name: "Instruments", bundleID: "com.apple.dt.Instruments", pid: 42,
+                                  ownerBundleID: "com.apple.dt.Xcode")
+        let search = UIElement(id: 1, role: "AXSearchField", label: "Search", frame: CGRect(x: 100, y: 40, width: 300, height: 24),
+                               ownerBundleID: "com.apple.dt.Xcode")
+        for (step, action) in [(Step(kind: .type, text: "allocations"), Action.type("allocations", into: nil)),
+                               (keyStep("cmd+a"), pressed("cmd+a"))] {
+            let planned = Gate(), written = Gate()
+            let brain = StreamingBrain([[.mark(planned), .hold(written), .step(step), .end()]])
+            let rig = PilotRig(brain: brain)
+            rig.eyes.app.set(instruments)
+            rig.ax.front.set(instruments)
+            let run = Task { await rig.run("search for allocations") }
+            await planned.wait()
+            rig.ax.focused.set(search)
+            written.open()
+            _ = await run.value
+            #expect(rig.hands.actions.get() == [action], "\(step.kind)")
+            #expect(brain.requests.get().allSatisfy { $0.replanReason == nil }, "\(step.kind)")
+        }
+    }
+
     @Test func looksAfterAnActionAreCutOffAtItsLastInputNotItsStart() async {
         // The pointer glides to the target before the click: a frame from the glide shows the screen before the click.
         // The check of its doneWhen only takes a frame from after the click.
@@ -659,6 +704,41 @@ import Testing
         }
     }
 
+    @Test func aChatOrMailSitesHostOrURLEndingLikeAFileIsNoFile() async {
+        // Only a lone name.ext word is a file's name. A host with two or more dots ending in a file's extension (".rs",
+        // Serbia's), or an address with a scheme whose path names a file, still names the site: Return asks.
+        let libreWolf = AppInfo(name: "LibreWolf", bundleID: "org.example.librewolf", pid: 9)
+        for title in ["mail.mycompany.rs", "https://mail.example.com/index.html"] {
+            let rig = PilotRig()
+            rig.eyes.app.set(libreWolf)
+            rig.ax.front.set(libreWolf)
+            rig.ax.windowTitle.set(title)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."), "\(title)")
+            #expect(rig.guardian.modes.get() == [.explicit], "\(title)")
+            #expect(rig.hands.actions.get().isEmpty, "\(title)")
+        }
+    }
+
+    @Test func aFileNameOfSeveralDotsOrAPathToAFileInAnEditorsTitleIsNoChatSite() async {
+        // An editor's title names the file open: a name of several dots ("mail.service.ts") or a path to it, even through
+        // a folder named after mail, says nothing of where Return goes. It needs no OK.
+        for (name, title) in [("Code", "mail.service.ts — myproject"), ("Code", "chat.component.ts — web"),
+                              ("Code", "messages.test.js — app"), ("Code", "mail.d.ts — types"),
+                              ("Xcode", "Chat.test.swift — Xcode"),
+                              ("Sublime Text", "~/code/app/mail/handler.py - Sublime Text")] {
+            let rig = PilotRig()
+            let editor = AppInfo(name: name, bundleID: "org.example.editor", pid: 9)
+            rig.eyes.app.set(editor)
+            rig.ax.front.set(editor)
+            rig.ax.windowTitle.set(title)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("press return") == .done(nil), "\(title)")
+            #expect(rig.guardian.modes.get().isEmpty, "\(title)")
+            #expect(rig.hands.actions.get() == [pressed("return")], "\(title)")
+        }
+    }
+
     @Test func aReturnTheUserNamedNeedsAnOKWhereAnyAppsWindowNamesAChatOrMailSite() async {
         // Browsers Superdive doesn't know by name, and a wrapper app for chat sites: the window's title still names the
         // site Return would send in.
@@ -762,11 +842,15 @@ import Testing
         rig.ax.secureInput.set(true)
         let pilot = rig.pilot
         let ax = rig.ax
-        Task {
-            try? await Task.sleep(for: .milliseconds(60))
+        let events = rig.events
+        // Secure input ends, and the user resumes, once the Pilot has paused for it, however long a starved runner
+        // takes to get there. A Pilot that never paused acts and finishes meanwhile.
+        let release = Task {
+            _ = await Starved.eventually { events.get().contains(.state(.paused)) }
             ax.secureInput.set(false)
             await pilot.resume()
         }
+        defer { release.cancel() }
         _ = await rig.run("click the OK button")
         #expect(rig.events.get().contains(.state(.paused)))
         #expect(rig.hands.actions.get().count == 1)

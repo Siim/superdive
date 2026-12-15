@@ -102,4 +102,15 @@ import Testing
     func rejectsBadChords(input: String) {
         #expect(KeyChord(parsing: input) == nil)
     }
+
+    /// A typed text hides however its letters are encoded: a decomposed "õ" (o + combining tilde) after a task that
+    /// typed the composed one, whose phrase `String` holds equal, and in a message that spells it the other way.
+    @Test func typedTextHidesInEitherUnicodeEncoding() {
+        let composed = "T\u{F5}nis M\u{E4}gi", decomposed = "To\u{303}nis Ma\u{308}gi"
+        #expect(Step.redacting([composed], in: "Sent to \(composed).") == "Sent to <10 characters>.")
+        let lines = [Step.redacting([decomposed], in: "Sent to \(decomposed)."),
+                     Step.redacting([composed], in: "Sent to \(decomposed)."),
+                     Step.redacting([decomposed], in: "Sent to \(composed).")]
+        #expect(lines.allSatisfy { $0 == "Sent to <10 characters>." }, "\(lines.map { Array($0.unicodeScalars) })")
+    }
 }
