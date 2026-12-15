@@ -346,6 +346,68 @@ private func settled() async {
         #expect(!hud.takesNewRequest)
     }
 
+    /// The open mic listens all session: a request begins with its first words or the text field, and the panel
+    /// follows the pointer again then. Never for a correction.
+    @Test func theOpenMicsNextRequestBringsThePanelAgain() {
+        hud.openSession()
+        session.micStaysOpen = true
+        session.micLive = true
+        #expect(hud.takesNewRequest)
+        #expect(!hud.givesNewRequest, "already listening: nothing new yet")
+        session.partialTranscript = "close all the tabs"
+        #expect(hud.givesNewRequest)
+        session.partialTranscript = ""
+        hud.beginComposing()
+        #expect(hud.givesNewRequest)
+        hud.cancelComposing()
+        apply(.state(.routing), .state(.acting))
+        session.partialTranscript = "no, only this window"
+        #expect(!hud.givesNewRequest)
+    }
+
+    /// Moved aside for a target, the panel goes back to its anchor once the task's result goes, also while the open mic
+    /// listens on (never while the result, such as a pointing answer, is still up).
+    @Test func thePanelGoesBackToItsAnchorWhileTheOpenMicListensOn() {
+        hud.openSession()
+        session.micStaysOpen = true
+        session.micLive = true
+        apply(.state(.routing), .state(.acting))
+        #expect(!hud.restsAtAnchor)
+        apply(.outcome(.done(nil)), .state(.done))
+        #expect(!hud.restsAtAnchor, "the result is still up")
+        hud.dismiss()
+        #expect(hud.phase == .listening)
+        #expect(hud.restsAtAnchor)
+    }
+
+    /// The open mic listens on through Stop and a plain Done: minimized, the orb keeps its ring and never says Ready.
+    @Test func aTaskThatEndsInTheOrbKeepsTheOpenMicsRing() {
+        hud.openSession(minimized: true)
+        session.micStaysOpen = true
+        session.micLive = true
+        apply(.state(.routing), .state(.acting), .outcome(.done(nil)), .state(.done))
+        #expect(hud.phase == .done)
+        #expect(hud.orbState == .listening)
+        apply(.state(.routing), .state(.acting), .outcome(.stopped("Stopped.")), .state(.stopped))
+        #expect(hud.phase == .stopped)
+        #expect(hud.orbState == .listening)
+        session.micLive = false
+        #expect(hud.orbState == .idle, "muted, it is at rest")
+    }
+
+    /// A notice while the open mic listens in the orb ("Didn't catch whether that was for me") shows the panel.
+    @Test func aNoticeWhileListeningInTheOrbShowsThePanel() {
+        hud.openSession(minimized: true)
+        session.micStaysOpen = true
+        session.micLive = true
+        #expect(hud.showsOrb)
+        session.notice = "Didn't catch whether that was for me. Say it again."
+        #expect(!hud.showsOrb)
+        #expect(hud.stripText == "Didn't catch whether that was for me. Say it again.")
+        session.notice = nil
+        #expect(hud.showsOrb, "back to the orb once it goes")
+    }
+
     @Test func theIdleBarsTalkAndTypeOpenTheJevConnectionAsTheShortcutsDo() {
         hud.openSession()
         hud.toggleListening()

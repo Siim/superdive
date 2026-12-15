@@ -269,7 +269,8 @@ final class AppModel {
     }
 
     /// Send Feedback…: opens a prefilled GitHub issue with the versions, the settings with nothing personal in them and
-    /// the redacted log. Never keys, requests, transcripts or custom instructions (`FeedbackReport`).
+    /// the redacted log (kinds of events plus timings and counts, never words). Never keys, requests, transcripts or
+    /// custom instructions (`FeedbackReport`).
     func sendFeedback() {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let report = FeedbackReport(

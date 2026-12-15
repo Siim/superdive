@@ -236,16 +236,19 @@ final class HUDModel {
 
     /// What the orb shows for the current phase, or nil when the panel must show in full: the user's turn (a review,
     /// a pause that came by itself, a teach step, the text field, a correction by voice), the words of a request being
-    /// spoken, a failure and an answer to read.
+    /// spoken or a notice, a failure and an answer to read.
     var orbState: OrbState? {
         // Telling a running task what to change, in the field or by voice, is the user's turn: Stop, Resume, the plan and
         // what they're saying stay in sight.
         if isComposing { return nil }
+        // At rest: the ring while the open mic listens on through a stop or a plain Done.
+        let rest: OrbState = session.micLive ? .listening : .idle
         switch phase {
-        case .idle, .stopped: return .idle
-        case .done: return reply == nil ? .idle : nil
+        case .idle, .stopped: return rest
+        case .done: return reply == nil ? rest : nil
         case .listening:
-            guard !isTaskActive, !session.hasTask else { return nil }
+            // A notice (a sentence that went unheard) shows the panel, as on a pause.
+            guard !isTaskActive, !session.hasTask, session.notice == nil else { return nil }
             // A request spoken from the orb: the ring until words come, then the panel, so what is heard is in sight
             // before it runs (as a typed request is, in the field).
             return session.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .listening : nil
@@ -277,6 +280,16 @@ final class HUDModel {
     var takesNewRequest: Bool {
         (phase == .listening || phase == .composing) && !isTaskActive && !session.hasTask
     }
+
+    /// A new request's words are coming or the text field is open. The open mic listens all session, so its requests
+    /// begin here, and the panel follows the pointer again.
+    var givesNewRequest: Bool {
+        takesNewRequest && (phase == .composing || !session.partialTranscript.isEmpty)
+    }
+
+    /// No task and no task's result on show, also while the open mic listens: a panel moved aside for a target goes
+    /// back to its anchor.
+    var restsAtAnchor: Bool { taskPhase == .idle && !isTaskActive && !session.hasTask }
 
     /// The panel is minimized to the orb and nothing needs the user.
     var showsOrb: Bool { minimized && orbState != nil }

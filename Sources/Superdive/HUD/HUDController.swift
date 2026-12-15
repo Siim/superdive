@@ -66,6 +66,8 @@ final class HUDController {
     @ObservationIgnored private var showedOrb = false
     /// Whether a new request was being given at the last sync (`HUDModel.takesNewRequest`).
     @ObservationIgnored private var tookNewRequest = false
+    /// Whether a new request's words or the text field were there at the last sync (`HUDModel.givesNewRequest`).
+    @ObservationIgnored private var gaveNewRequest = false
     @ObservationIgnored private var screen: NSScreen?
     @ObservationIgnored private var contentSize = CGSize(width: HUDMetrics.stripWidth, height: HUDMetrics.stripHeight)
     @ObservationIgnored private var settingFrame = false
@@ -144,14 +146,16 @@ final class HUDController {
             if visible { crossFade() }
         }
         // Moved aside for a target while the task ran: once it's over the panel goes back to the top.
-        if phase == .idle, edge != HUDPlacement.home, !dragging {
+        if model.restsAtAnchor, edge != HUDPlacement.home, !dragging {
             edge = HUDPlacement.home
             place(animated: false)
         }
         // The panel stays up all session: each new request brings it to the display the user is on.
         let newRequest = model.takesNewRequest
-        if newRequest, !tookNewRequest { followPointer() }
+        let giving = model.givesNewRequest
+        if newRequest && !tookNewRequest || giving && !gaveNewRequest { followPointer() }
         tookNewRequest = newRequest
+        gaveNewRequest = giving
     }
 
     private func followPointer() {

@@ -193,7 +193,8 @@ public enum BrainPrompt {
     public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json,
                             imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
-        sections.append("Task: " + oneLine(request.task, limit: maxTaskCharacters))
+        // A correction's task lists the steps already done, which the Brain wrote from the screen: no section tags.
+        sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters))
         // Trusted, from the user: right after the task and before any screen or audio data.
         if let preferences = instructionsSection(request.instructions) { sections.append(preferences) }
         sections += screenSections(request.observation, missing: "No observation of the screen is available.")
@@ -212,7 +213,7 @@ public enum BrainPrompt {
     public static func followUp(for request: BrainRequest, newHistory: [String], heard: String?, taskChanged: Bool,
                                 screenshotAttached: Bool, imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
-        if taskChanged { sections.append("Task: " + oneLine(request.task, limit: maxTaskCharacters)) }
+        if taskChanged { sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters)) }
         sections.append(reasonSection(request.replanReason)
             ?? "Continue: the steps from your last answer ran. Plan the next steps from the current screen.")
         sections += screenSections(request.observation, missing: "No new observation of the screen is available.")
@@ -342,7 +343,8 @@ public enum BrainPrompt {
         defang(text, tags: sectionTags.contains(tag) ? sectionTags : sectionTags + [tag])
     }
 
-    /// `oneLine` for untrusted text outside a fence (app names, history, a re-plan reason): no section tags either.
+    /// `oneLine` for text outside a fence that can hold untrusted text (app names, history, a re-plan reason, the task):
+    /// no section tags either.
     static func untrustedLine(_ text: String, limit: Int) -> String {
         defang(oneLine(text, limit: limit), tags: sectionTags)
     }

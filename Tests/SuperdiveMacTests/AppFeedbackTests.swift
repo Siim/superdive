@@ -99,6 +99,20 @@ import struct SuperdiveCore.Usage
         #expect(plain.contains("sensitive apps: 14 (default)"))
     }
 
+    @Test func typedModelsAndEffortShowAsCustom() {
+        var service = ServiceSettings()
+        service.brainModel = "sk-SECRET-1"
+        service.brainEffort = "SECRET-2"
+        service.jevModel = "SECRET-3"
+        let text = FeedbackReport.settingsLines(pilot: PilotSettings(), service: service, app: AppPreferences())
+            .joined(separator: "\n")
+        #expect(!text.contains("SECRET"))
+        #expect(text.contains("brain: claude-code, model custom, effort custom\njev: custom, 24 fps"))
+        let suggested = FeedbackReport.settingsLines(pilot: PilotSettings(), service: ServiceSettings(), app: AppPreferences())
+        #expect(suggested.contains("brain: claude-code, model claude-sonnet-5-5, effort low"))
+        #expect(suggested.contains("jev: jev-1.14.0, 24 fps"))
+    }
+
     @Test func itOpensAPrefilledGitHubIssue() throws {
         let report = FeedbackReport(version: "0.1.0 (1)", system: "macOS 26.1.0", settings: ["brain: codex"],
                                     log: Self.log().lines)
@@ -112,7 +126,7 @@ import struct SuperdiveCore.Usage
         #expect(body == report.body)
         #expect(body.contains("Superdive 0.1.0 (1) · macOS 26.1.0"))
         #expect(body.contains("```\nbrain: codex\n```"))
-        #expect(body.contains("Redacted log, last 14 events"))
+        #expect(body.contains("Redacted log, last 14 events: kinds of events plus timings and counts, never words"))
         #expect(body.contains("plan 2 steps: type, click!"))
     }
 
