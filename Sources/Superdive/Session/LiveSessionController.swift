@@ -220,11 +220,13 @@ final class LiveSessionController: SessionController {
         trackUserApp()
     }
 
-    /// Wires takeover to the HUD, follows the computer-audio toggle and pays the first-call costs (Jev connection,
-    /// menu-bar extras, the Brain's warm spare).
-    func start(hudFrame: HUDFrameBox) {
+    /// Wires takeover to the HUD (and active overlay dismiss button), follows the computer-audio toggle and pays the
+    /// first-call costs (Jev connection, menu-bar extras, the Brain's warm spare).
+    func start(hudFrame: HUDFrameBox, overlayDismissFrame: HUDFrameBox? = nil) {
         self.hudFrame = hudFrame
-        monitor.isExcluded = { [hudFrame] point in hudFrame.contains(point) }
+        monitor.isExcluded = { [hudFrame, overlayDismissFrame] point in
+            hudFrame.contains(point) || (overlayDismissFrame?.contains(point) ?? false)
+        }
         monitor.onLeftReview = { [weak self] in Task { @MainActor in self?.leftReview() } }
         observeChanges { [weak self] in
             guard let self else { return }

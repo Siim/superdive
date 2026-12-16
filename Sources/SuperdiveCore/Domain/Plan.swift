@@ -13,6 +13,10 @@ public enum StepKind: String, Codable, Sendable, CaseIterable {
     case point
     /// Press at the first point of `path`, move through the rest with the button held, release at the last.
     case drag
+    /// Draw a persistent shape, arrow, path or text callout on Superdive's overlay without clicking.
+    case draw
+    /// Remove all persistent drawings from Superdive's overlay.
+    case clearDrawings = "clear_drawings"
     case say
 
     /// Steps that need an on-screen target found by a Jev box.
@@ -44,12 +48,25 @@ public struct Step: Codable, Sendable, Equatable {
     /// Where `target` is, as fractions of the turn's screenshot (x to the right, y down): [x, y] for a point, or
     /// [left, top, right, bottom] for a box. The Brain writes screenshot pixels; the harness converts (`inFractions`).
     public var at: [Double]?
-    /// drag: the points to drag through, as [x, y] fractions of the turn's screenshot.
+    /// drag or draw(path): the points as [x, y] fractions of the turn's screenshot.
     public var path: [[Double]]?
+    /// draw: which overlay shape to draw (circle, box, arrow, path or text).
+    public var shape: DrawingShape?
+    /// draw(arrow): visual description of the destination control.
+    public var toTarget: String?
+    /// draw(arrow): where `toTarget` (or the arrow's tip) is, as fractions of the turn's screenshot ([x, y] or box).
+    public var toAt: [Double]?
+    /// draw: short caption next to the shape, or the text of a floating text callout.
+    public var label: String?
+    /// draw: 1-based step number for numbered teach circles (`1`, `2`, `3`, …).
+    public var stepNumber: Int?
+    /// draw: optional seconds before the drawing fades out on its own; nil keeps it until dismissed, cleared or session end.
+    public var timeout: Double?
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
-                at: [Double]? = nil, path: [[Double]]? = nil) {
+                at: [Double]? = nil, path: [[Double]]? = nil, shape: DrawingShape? = nil, toTarget: String? = nil,
+                toAt: [Double]? = nil, label: String? = nil, stepNumber: Int? = nil, timeout: Double? = nil) {
         self.kind = kind
         self.target = target
         self.text = text
@@ -61,9 +78,18 @@ public struct Step: Codable, Sendable, Equatable {
         self.unless = unless
         self.at = at
         self.path = path
+        self.shape = shape
+        self.toTarget = toTarget
+        self.toAt = toAt
+        self.label = label
+        self.stepNumber = stepNumber
+        self.timeout = timeout
     }
 
-    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path }
+    enum CodingKeys: String, CodingKey {
+        case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path
+        case shape, toTarget, toAt, label, stepNumber, timeout
+    }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -80,6 +106,12 @@ public struct Step: Codable, Sendable, Equatable {
         // without one (missingField), rather than making the whole step unreadable.
         at = (try? container.decodeIfPresent([Double].self, forKey: .at)) ?? nil
         path = (try? container.decodeIfPresent([[Double]].self, forKey: .path)) ?? nil
+        shape = try container.decodeIfPresent(DrawingShape.self, forKey: .shape)
+        toTarget = try container.decodeIfPresent(String.self, forKey: .toTarget)
+        toAt = (try? container.decodeIfPresent([Double].self, forKey: .toAt)) ?? nil
+        label = try container.decodeIfPresent(String.self, forKey: .label)
+        stepNumber = (try? container.decodeIfPresent(Int.self, forKey: .stepNumber)) ?? nil
+        timeout = (try? container.decodeIfPresent(Double.self, forKey: .timeout)) ?? nil
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -95,6 +127,12 @@ public struct Step: Codable, Sendable, Equatable {
         if !unless.isEmpty { try container.encode(unless, forKey: .unless) }
         try container.encodeIfPresent(at, forKey: .at)
         try container.encodeIfPresent(path, forKey: .path)
+        try container.encodeIfPresent(shape, forKey: .shape)
+        try container.encodeIfPresent(toTarget, forKey: .toTarget)
+        try container.encodeIfPresent(toAt, forKey: .toAt)
+        try container.encodeIfPresent(label, forKey: .label)
+        try container.encodeIfPresent(stepNumber, forKey: .stepNumber)
+        try container.encodeIfPresent(timeout, forKey: .timeout)
     }
 
     /// A short human description used in the HUD, the Guard card and Jev's risk question.
@@ -110,13 +148,34 @@ public struct Step: Codable, Sendable, Equatable {
         case .wait: "Wait until \(doneWhen ?? "the screen settles")"
         case .point: "Point at \(target ?? "")"
         case .drag: "Drag in \(target ?? "") (\(path?.count ?? 0) points)"
+        case .draw: drawSummary
+        case .clearDrawings: "Clear drawings"
         case .say: text ?? ""
         }
     }
 
-    /// The step with `at` and `path` turned from pixels of the screenshot the Brain was sent (`image`) into fractions
-    /// of it, and the same for its `unless` branch steps. Without a screenshot, `at` and a path are dropped, but a
-    /// drag throws: it has nothing to be placed on.
+    private var drawSummary: String {
+        let kindName = shape?.rawValue ?? "shape"
+        let prefix = stepNumber.map { "Step \($0): Draw \(kindName)" } ?? "Draw \(kindName)"
+        let caption = label ?? text
+        switch shape {
+        case .arrow:
+            let from = target ?? "point"
+            let to = toTarget ?? "point"
+            let body = "\(prefix) from \(from) to \(to)"
+            return caption.map { "\(body) “\($0)”" } ?? body
+        case .text:
+            let body = "\(prefix) “\(caption ?? "")”"
+            return target.map { "\(body) at \($0)" } ?? body
+        default:
+            let base = target.map { "\(prefix) on \($0)" } ?? prefix
+            return caption.map { "\(base) “\($0)”" } ?? base
+        }
+    }
+
+    /// The step with `at`, `toAt` and `path` turned from pixels of the screenshot the Brain was sent (`image`) into
+    /// fractions of it, and the same for its `unless` branch steps. Without a screenshot, `at`, `toAt` and `path` are
+    /// dropped, except when a drag or coordinate-anchored draw has nothing else to place itself on (throws `noScreenshot`).
     public func inFractions(of image: CGSize?) throws -> Step {
         var step = self
         if let image {
@@ -125,10 +184,16 @@ public struct Step: Codable, Sendable, Equatable {
                 values.enumerated().map { $0.element / ($0.offset.isMultiple(of: 2) ? image.width : image.height) }
             }
             step.at = at.map(fractions)
+            step.toAt = toAt.map(fractions)
             step.path = path?.map(fractions)
         } else {
             guard kind != .drag || path == nil else { throw PlanError.noScreenshot(step: 0) }
+            if kind == .draw {
+                let needsScreenshot = path != nil || (at != nil && target == nil) || (toAt != nil && toTarget == nil)
+                if needsScreenshot { throw PlanError.noScreenshot(step: 0) }
+            }
             step.at = nil
+            step.toAt = nil
             step.path = nil
         }
         step.unless = try unless.map { branch in
@@ -137,12 +202,21 @@ public struct Step: Codable, Sendable, Equatable {
         return step
     }
 
-    /// `summary` for traces and logs: the text a typing step types shows as its length only (`redacted`).
+    /// `summary` for traces and logs: typed text and overlay drawing labels/text show as their length only (`redacted`).
     public var redactedSummary: String {
-        guard kind == .type else { return summary }
-        var redacted = self
-        redacted.text = Self.redacted(text ?? "")
-        return redacted.summary
+        switch kind {
+        case .type:
+            var redacted = self
+            redacted.text = Self.redacted(text ?? "")
+            return redacted.summary
+        case .draw:
+            var redacted = self
+            redacted.label = label.map(Self.redacted)
+            redacted.text = text.map(Self.redacted)
+            return redacted.summary
+        default:
+            return summary
+        }
     }
 
     /// `redactedSummary` for a step of a task that types `typed` (`Plan.typedTexts`): each of those that the step's own
@@ -150,9 +224,10 @@ public struct Step: Codable, Sendable, Equatable {
     public func redactedSummary(typed: some Collection<String>) -> String {
         var redacted = self
         redacted.target = target.map { Self.redacting(typed, in: $0) }
+        redacted.toTarget = toTarget.map { Self.redacting(typed, in: $0) }
         redacted.app = app.map { Self.redacting(typed, in: $0) }
         redacted.doneWhen = doneWhen.map { Self.redacting(typed, in: $0) }
-        if kind != .type { redacted.text = text.map { Self.redacting(typed, in: $0) } }
+        if kind != .type && kind != .draw { redacted.text = text.map { Self.redacting(typed, in: $0) } }
         return redacted.redactedSummary
     }
 
@@ -243,6 +318,8 @@ extension Plan {
         for (index, original) in steps.enumerated() {
             var step = original
             step.target = clean(step.target)
+            step.toTarget = clean(step.toTarget)
+            step.label = clean(step.label)
             step.keys = clean(step.keys)
             step.app = clean(step.app)
             step.doneWhen = clean(step.doneWhen)
@@ -257,31 +334,118 @@ extension Plan {
                 guard let keys = step.keys else { throw PlanError.missingField(step: index, field: "keys") }
                 guard KeyChord(parsing: keys) != nil else { throw PlanError.badKeys(step: index, keys: keys) }
             case .drag where step.path == nil: throw PlanError.missingField(step: index, field: "path")
+            case .draw:
+                guard let shape = step.shape else { throw PlanError.missingField(step: index, field: "shape") }
+                // Validate `at` (optional hint when target is set, required coordinate anchor when target is absent).
+                if let at = step.at {
+                    if let fractions = Self.validSpotOrBox(at) {
+                        step.at = fractions
+                    } else if step.target == nil {
+                        throw PlanError.badCoordinates(step: index, field: "at")
+                    } else {
+                        step.at = nil
+                    }
+                }
+                // Validate `toAt` (only for arrow).
+                if shape == .arrow, let toAt = step.toAt {
+                    if let fractions = Self.validSpotOrBox(toAt) {
+                        step.toAt = fractions
+                    } else if step.toTarget == nil {
+                        throw PlanError.badCoordinates(step: index, field: "toAt")
+                    } else {
+                        step.toAt = nil
+                    }
+                } else {
+                    step.toAt = nil
+                }
+                if shape != .arrow { step.toTarget = nil }
+                // Validate `path` (required for .path, optional shorthand for .arrow).
+                if shape == .path {
+                    guard let path = step.path else { throw PlanError.missingField(step: index, field: "path") }
+                    guard let points = Self.validPath(path) else {
+                        throw PlanError.badCoordinates(step: index, field: "path")
+                    }
+                    step.path = points
+                } else if shape == .arrow, let path = step.path {
+                    guard let points = Self.validPath(path) else {
+                        throw PlanError.badCoordinates(step: index, field: "path")
+                    }
+                    step.path = points
+                } else {
+                    step.path = nil
+                }
+                // Verify each shape has its required anchors and text.
+                switch shape {
+                case .circle, .box:
+                    guard step.target != nil || step.at != nil else {
+                        throw PlanError.missingField(step: index, field: "target")
+                    }
+                case .arrow:
+                    if step.path == nil {
+                        guard step.target != nil || step.at != nil else {
+                            throw PlanError.missingField(step: index, field: "target")
+                        }
+                        guard step.toTarget != nil || step.toAt != nil else {
+                            throw PlanError.missingField(step: index, field: "toTarget")
+                        }
+                    }
+                case .path:
+                    break
+                case .text:
+                    guard (step.label ?? step.text) != nil else {
+                        throw PlanError.missingField(step: index, field: "label")
+                    }
+                    guard step.target != nil || step.at != nil else {
+                        throw PlanError.missingField(step: index, field: "target")
+                    }
+                }
+                if let n = step.stepNumber, n < 1 { step.stepNumber = nil }
+                if let t = step.timeout, !t.isFinite || t <= 0 { step.timeout = nil }
             default: break
             }
-            // `at` only where a target is grounded, and only when it's a point, or a box whose left is left of its right
-            // and whose top is above its bottom. Anything else is dropped: `at` only helps, and the target is still
-            // grounded without it.
-            if step.kind.needsTarget || (step.kind == .type && step.target != nil), let at = step.at,
-               let fractions = Self.fractions(at), fractions.count == 2
-                || (fractions.count == 4 && fractions[0] < fractions[2] && fractions[1] < fractions[3]) {
-                step.at = fractions
-            } else {
-                step.at = nil
-            }
-            if step.kind == .drag, let path = step.path {
-                // 2 to 32 points of exactly two values each.
-                let points = path.compactMap { $0.count == 2 ? Self.fractions($0) : nil }
-                guard (2...32).contains(path.count), points.count == path.count else {
-                    throw PlanError.badCoordinates(step: index, field: "path")
+            if step.kind != .draw {
+                step.shape = nil
+                step.toTarget = nil
+                step.toAt = nil
+                step.label = nil
+                step.stepNumber = nil
+                step.timeout = nil
+                // `at` only where a target is grounded, and only when it's a point, or a box whose left is left of its right
+                // and whose top is above its bottom. Anything else is dropped: `at` only helps, and the target is still
+                // grounded without it.
+                if step.kind.needsTarget || (step.kind == .type && step.target != nil), let at = step.at,
+                   let fractions = Self.validSpotOrBox(at) {
+                    step.at = fractions
+                } else {
+                    step.at = nil
                 }
-                step.path = points
-            } else {
-                step.path = nil
+                if step.kind == .drag, let path = step.path {
+                    guard let points = Self.validPath(path) else {
+                        throw PlanError.badCoordinates(step: index, field: "path")
+                    }
+                    step.path = points
+                } else {
+                    step.path = nil
+                }
             }
             result.steps.append(step)
         }
         return result
+    }
+
+    /// A valid [x, y] point or [left, top, right, bottom] box in 0…1 fractions, or nil.
+    static func validSpotOrBox(_ values: [Double]) -> [Double]? {
+        guard let fractions = fractions(values),
+              fractions.count == 2 || (fractions.count == 4 && fractions[0] < fractions[2] && fractions[1] < fractions[3])
+        else { return nil }
+        return fractions
+    }
+
+    /// A valid path of 2 to 32 [x, y] fraction points, or nil.
+    static func validPath(_ path: [[Double]]) -> [[Double]]? {
+        let points = path.compactMap { $0.count == 2 ? fractions($0) : nil }
+        guard (2...32).contains(path.count), points.count == path.count else { return nil }
+        return points
     }
 
     /// Finite values in -0.01…1.01, clamped into 0…1 (a pixel on the screenshot's edge may round just past it), or nil.

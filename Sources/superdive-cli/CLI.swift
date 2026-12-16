@@ -229,6 +229,8 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         var shown = step
         if !interactive {
             shown.target = step.target.map(Step.redacted)
+            shown.toTarget = step.toTarget.map(Step.redacted)
+            shown.label = step.label.map(Step.redacted)
             shown.text = step.text.map(Step.redacted)
             shown.app = step.app.map(Step.redacted)
             shown.doneWhen = step.doneWhen.map(Step.redacted)
@@ -356,6 +358,11 @@ enum EventText {
         case .stepFinished(let index): return "  ✓ step \(index + 1)"
         case .target(let rect, let label): return "  target \(Step.redacting(typed, in: label ?? "")) \(describe(rect))"
         case .annotation(let rect, let label): return "  ◎ \(Step.redacting(typed, in: label)) \(describe(rect))"
+        case .drawing(let drawing):
+            let badge = drawing.stepNumber.map { " #\($0)" } ?? ""
+            let caption = drawing.label.map { " \"\(Step.redacted($0))\"" } ?? ""
+            return "  ✎ \(drawing.shape.rawValue)\(badge)\(caption) \(describe(drawing.bounds))"
+        case .clearDrawings: return "  ✎ clear drawings"
         case .reply(let text): return "» \(Step.redacting(typed, in: text))"
         case .confirm: return nil
         case .timing(let timing):

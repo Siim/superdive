@@ -722,7 +722,7 @@ public actor Pilot {
                     let confirmed = Self.confirms(step)
                     verified = confirmed ?? verified
                     // A step that acted, or saw its own doneWhen: the condition the screen didn't show is behind it.
-                    if confirmed == true || ![.say, .point, .wait].contains(step.kind) {
+                    if confirmed == true || ![.say, .point, .draw, .clearDrawings, .wait].contains(step.kind) {
                         unmet = nil
                         unmetCondition = nil
                     }
@@ -830,8 +830,8 @@ public actor Pilot {
     /// waited for it.
     static func confirms(_ step: Step) -> Bool? {
         switch step.kind {
-        case .say: nil
-        case .point, .openApp: step.doneWhen != nil ? true : nil
+        case .say, .clearDrawings: nil
+        case .point, .draw, .openApp: step.doneWhen != nil ? true : nil
         default: step.doneWhen != nil
         }
     }
@@ -893,18 +893,19 @@ public actor Pilot {
         // A target the Brain planned that Jev can't find: the Brain sees the screen and may point at it (`at`), describe
         // it again, or plan a scroll, a menu or a shortcut. That beats scrolling blind, which a second miss on the same
         // target still does, as does the user's own command, and a miss on the last Brain turn (none is left to ask).
+        let locateKey = Self.squash(step.toTarget.map { "\(step.target ?? "")|\($0)" } ?? (step.target ?? ""))
         if case .blocked(let reason, missing: true) = result, !userDirected, locateAsks < Self.maxLocateAsks,
-           turns < settings.maxTurns, askedToLocate.insert(Self.squash(step.target ?? "")).inserted {
+           turns < settings.maxTurns, askedToLocate.insert(locateKey).inserted {
             locateAsk = true
             return .replan(reason, look: true)
         }
 
         // A target below the fold: scroll down and look again, up to twice. Scrolling a window's content can't reveal
         // a menu-bar item, nor anything in a status bar (the menu bar's status items, or a window's bottom bar). Nor is
-        // a drag's area scrolled for: its path is placed on the turn's screenshot, which a scroll would leave behind.
+        // a drag's area or a draw step scrolled for: drags stay on the turn's screenshot, and draw steps never act.
         var scrolls = 0
         let place = LabelMatch(step.target ?? "")
-        let scrolling = !place.mentionsMenuBar && !place.mentionsStatusBar && step.kind != .drag
+        let scrolling = !place.mentionsMenuBar && !place.mentionsStatusBar && step.kind != .drag && step.kind != .draw
         while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
@@ -1053,7 +1054,116 @@ public actor Pilot {
             return try await targetStep(step, explicitOnly: explicitOnly)
         case .drag:
             return try await dragStep(step, explicitOnly: explicitOnly)
+        case .draw:
+            return try await drawStep(step)
+        case .clearDrawings:
+            emit(.clearDrawings)
+            return .done
         }
+    }
+
+    private enum DrawAnchorResult {
+        case resolved(rect: CGRect, observe: Duration, reflex: Duration, ground: Duration)
+        case stop(StepResult)
+    }
+
+    private func resolveDrawAnchor(for step: Step, target: String?, at: [Double]?) async throws -> DrawAnchorResult {
+        if let target {
+            var probe = step
+            probe.target = target
+            probe.at = at
+            probe.doneWhen = nil
+            switch try await locate(probe, target: target, askDone: false, askRisk: false) {
+            case .result(let result): return .stop(result)
+            case .found(let found):
+                return .resolved(rect: found.element?.frame ?? found.box,
+                                 observe: found.observeTime, reflex: found.reflexTime, ground: found.groundTime)
+            }
+        }
+        guard let at else { return .stop(.replan("The draw step had no target or coordinates.")) }
+        guard let look = turnLook else {
+            return .stop(.replan("The drawing wasn't planned on a screenshot.", look: true))
+        }
+        guard let rect = Grounding.rect(fractions: at, in: look.frame) else {
+            return .stop(.replan("The drawing coordinates weren't usable.", look: true))
+        }
+        return .resolved(rect: rect, observe: .zero, reflex: .zero, ground: .zero)
+    }
+
+    /// Places a persistent drawing on Superdive's overlay without clicking or posting any input to `Hands`.
+    /// Shapes anchor either to grounded visual controls (`target` / `toTarget`) or to screenshot coordinates (`at` /
+    /// `toAt` / `path` mapped through `turnLook`). When `doneWhen` is set (a teach lesson), waits for the user to act.
+    private func drawStep(_ step: Step) async throws -> StepResult {
+        guard let shape = step.shape else { return .replan("The draw step had no shape.") }
+        var observeTime: Duration = .zero
+        var reflexTime: Duration = .zero
+        var groundTime: Duration = .zero
+
+        let geometry: DrawingGeometry
+        switch shape {
+        case .circle, .box:
+            switch try await resolveDrawAnchor(for: step, target: step.target, at: step.at) {
+            case .stop(let result): return result
+            case .resolved(let rect, let obs, let ref, let gnd):
+                observeTime += obs; reflexTime += ref; groundTime += gnd
+                geometry = .rect(rect)
+            }
+        case .text:
+            switch try await resolveDrawAnchor(for: step, target: step.target, at: step.at) {
+            case .stop(let result): return result
+            case .resolved(let rect, let obs, let ref, let gnd):
+                observeTime += obs; reflexTime += ref; groundTime += gnd
+                geometry = .text(anchor: rect)
+            }
+        case .path:
+            guard let path = step.path, let look = turnLook else {
+                return .replan("The drawing wasn't planned on a screenshot.", look: true)
+            }
+            let points = path.compactMap { Grounding.point(fraction: $0, in: look.frame) }
+            guard points.count >= 2, points.count == path.count else {
+                return .replan("The drawing path wasn't usable.", look: true)
+            }
+            geometry = .path(points)
+        case .arrow:
+            if step.target == nil, step.at == nil, step.toTarget == nil, step.toAt == nil, let path = step.path {
+                guard let look = turnLook else {
+                    return .replan("The drawing wasn't planned on a screenshot.", look: true)
+                }
+                let points = path.compactMap { Grounding.point(fraction: $0, in: look.frame) }
+                guard let start = points.first, let end = points.last, points.count >= 2 else {
+                    return .replan("The drawing arrow path wasn't usable.", look: true)
+                }
+                geometry = .arrow(from: CGRect(origin: start, size: .zero), to: CGRect(origin: end, size: .zero))
+            } else {
+                let fromRect: CGRect
+                switch try await resolveDrawAnchor(for: step, target: step.target, at: step.at) {
+                case .stop(let result): return result
+                case .resolved(let rect, let obs, let ref, let gnd):
+                    observeTime += obs; reflexTime += ref; groundTime += gnd
+                    fromRect = rect
+                }
+                let toRect: CGRect
+                switch try await resolveDrawAnchor(for: step, target: step.toTarget, at: step.toAt) {
+                case .stop(let result): return result
+                case .resolved(let rect, let obs, let ref, let gnd):
+                    observeTime += obs; reflexTime += ref; groundTime += gnd
+                    toRect = rect
+                }
+                geometry = .arrow(from: fromRect, to: toRect)
+            }
+        }
+
+        let caption = step.label ?? step.text
+        let timeout = step.timeout.map { Duration.seconds($0) }
+        let drawing = OverlayDrawing(shape: shape, geometry: geometry, label: caption,
+                                     stepNumber: step.stepNumber, timeout: timeout)
+        report(Self.timingKind(step), observe: observeTime, reflex: reflexTime, ground: groundTime)
+        emit(.drawing(drawing))
+        guard let doneWhen = step.doneWhen else { return .done }
+        // Teach mode: the user does this step; wait for the screen to show it.
+        emit(.state(.waiting))
+        return try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4,
+                                   failure: "Waited for you to \(step.summary)")
     }
 
     /// A key step. What the chord would do is judged where it lands (the app in front and the keyboard focus), and judged
@@ -2902,6 +3012,8 @@ public actor Pilot {
         switch step.kind {
         case .click, .doubleClick, .rightClick: .click
         case .drag: .drag
+        case .draw: step.doneWhen == nil ? .draw : .teach
+        case .clearDrawings: .draw
         case .point: step.doneWhen == nil ? .point : .teach
         case .type: .type
         case .key: .key

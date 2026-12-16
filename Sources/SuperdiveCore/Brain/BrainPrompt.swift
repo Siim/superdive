@@ -51,7 +51,8 @@ public enum BrainPrompt {
     static let jsonFormat = """
     OUTPUT: one JSON object and nothing else: no prose, no Markdown, no code fences.
     {"reply": string or null, "steps": [step, ...], "more": true, false or null}
-    Every step has all eleven fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path. Use \
+    Every step has all seventeen fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, \
+    shape, toTarget, toAt, label, stepNumber, timeout. Use \
     null for fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have \
     the same fields except unless.
     more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
@@ -65,7 +66,8 @@ public enum BrainPrompt {
     Never comment before, between or after the lines; anything the user should read goes in reply.
     - Each step is ONE line holding a compact JSON object. The pilot starts a step as soon as its line is complete.
     - A step line has "kind" plus only the fields that kind uses. Leave out every null field, and leave out "risky" \
-    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path.
+    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, shape, \
+    toTarget, toAt, label, stepNumber, timeout.
     - The last line is always the end line: {"end":true,"reply":"short text" or null,"more":true or false}
     - more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
@@ -99,6 +101,13 @@ public enum BrainPrompt {
     points. Make every drag at least 10 px long. Example: \
     {"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}
     - say: text = a short answer shown on screen.
+    - draw: draw a persistent annotation on Superdive's overlay without clicking. shape = circle, box, arrow, path or \
+    text. Anchor circle, box or text to target (a grounded control) and/or at ([x,y] or [left,top,right,bottom] in \
+    screenshot pixels); anchor arrow with target/at to toTarget/toAt (or path); path uses 2 to 32 [x,y] points. \
+    label = callout caption or floating text; stepNumber = 1, 2, 3… badge for multi-step teach lessons; timeout = \
+    optional seconds before it fades out (null keeps it until dismissed or cleared). Example: \
+    {"kind":"draw","shape":"arrow","target":"the File menu","toTarget":"the Save button","label":"Start here"}
+    - clear_drawings: remove every persistent drawing currently on Superdive's overlay.
 
     TARGETS. A target is a literal, specific visual description of exactly one thing: its visible label text, \
     colour or icon, kind of control and region of the screen. Good: "the blue Send button at the top-right of the \
@@ -153,7 +162,9 @@ public enum BrainPrompt {
     read), stop there with a doneWhen for the expected screen and set more to true. You will get a fresh screen.
     - Questions you can answer ("what is 12 times 7?", "what does this error mean?"): answer with one say step.
     - "Where is…" or "how do I…" questions: use point steps, never clicks. To teach a sequence, use one point step \
-    per action with doneWhen describing the screen after the user does it themselves.
+    per action with doneWhen describing the screen after the user does it themselves, or draw numbered circles \
+    (shape = "circle", stepNumber = 1, 2, 3…, label, and doneWhen) to guide each step on the overlay. Use draw for \
+    on-screen arrows, boxes, circles, paths and floating text callouts; use clear_drawings to clear them.
     - If the task is impossible, unsafe or unclear, return no steps and explain briefly in reply.
 
     DRAWING. To draw a picture in a drawing or design app:

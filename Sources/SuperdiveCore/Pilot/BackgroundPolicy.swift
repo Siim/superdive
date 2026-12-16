@@ -293,6 +293,7 @@ public enum BackgroundPolicy {
         public static let doubleClick = "double-clicks only work in front"
         public static let scroll = "scrolling only works in front for now"
         public static let drag = "dragging only works in front"
+        public static let draw = "overlay drawings show on the app in front"
         public static let webClick = "web pages take clicks on this kind of element only in front"
         public static let nativeClick = "this control only takes a real click"
         public static let otherWindowClick = "a click in a window that isn't the app's front one may bring it forward"
@@ -351,7 +352,7 @@ public enum BackgroundPolicy {
     /// The per-step table for a class that may run in the background.
     private static func table(_ request: Request) -> Decision {
         switch request.kind {
-        case .wait, .say:
+        case .wait, .say, .clearDrawings:
             return .background([])
         case .openApp:
             // A launched app's window, like a new window or sheet of a running one, lands just behind the user's front
@@ -362,6 +363,8 @@ public enum BackgroundPolicy {
             return .foreground(reason: Reason.scroll)
         case .drag:
             return .foreground(reason: Reason.drag)
+        case .draw:
+            return .foreground(reason: Reason.draw)
         case .rightClick:
             return .foreground(reason: Reason.rightClick)
         case .doubleClick:

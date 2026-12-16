@@ -73,15 +73,17 @@ final class AppModel {
     func start() {
         let hudController = HUDController(model: hud, capturable: options.capturable)
         self.hudController = hudController
-        overlayController = OverlayController(model: overlay, capturable: options.capturable)
+        let overlayController = OverlayController(model: overlay, capturable: options.capturable)
+        self.overlayController = overlayController
         hud.onReset = { [weak self] in self?.overlay.clear() }
+        hud.onSessionEnd = { [weak self] in self?.overlay.clearAll() }
         overlay.onTarget = { [weak hudController] rect in hudController?.avoid(target: rect) }
         if let live = session as? LiveSessionController {
             live.onNeedsSetup = { [weak self] in self?.showSetup() }
             // The Pilot's clicks never land on the HUD: it moves off the point first.
             live.moveHUDAside = { [weak hudController] point in hudController?.moveAside(from: point) }
-            // The Takeover tap reads the HUD's frame on its own thread, so clicks on Stop or Resume never pause.
-            live.start(hudFrame: hudController.frameBox)
+            // The Takeover tap reads the HUD's and dismiss X's frames on its own thread, so clicks there never pause.
+            live.start(hudFrame: hudController.frameBox, overlayDismissFrame: overlayController.dismissFrameBox)
         }
 
         let events = session.events

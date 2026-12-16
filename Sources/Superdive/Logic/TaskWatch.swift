@@ -41,9 +41,9 @@ struct TaskWatch {
     /// Takeover lets the user move the pointer, but a click, scroll or key pauses: see the type's doc.
     var pointerFree: Bool { afterUsersTurn && inLesson }
 
-    /// A point step under way that waits for the user, or is part of a plan that only points and talks.
+    /// A point or draw step under way that waits for the user, or is part of a plan that only points, draws and talks.
     private var inLesson: Bool {
-        guard let step, step.kind == .point else { return false }
+        guard let step, step.kind == .point || step.kind == .draw else { return false }
         return step.doneWhen != nil || onlyPoints
     }
 
@@ -51,14 +51,15 @@ struct TaskWatch {
     mutating func passes(_ event: PilotEvent) -> Bool {
         switch event {
         case .plan(let plan):
-            onlyPoints = !plan.steps.isEmpty && plan.steps.allSatisfy { $0.kind == .point || $0.kind == .say }
+            onlyPoints = !plan.steps.isEmpty
+                && plan.steps.allSatisfy { $0.kind == .point || $0.kind == .draw || $0.kind == .clearDrawings || $0.kind == .say }
         case .step(_, let next):
             step = next
-            // A lesson's next point step only looks for its target, so the user may move on from the step they did;
-            // any other step acts.
-            afterUsersTurn = usersTurn && next.kind == .point
+            // A lesson's next point or draw step only looks for its target, so the user may move on from the step they
+            // did; any other step acts.
+            afterUsersTurn = usersTurn && (next.kind == .point || next.kind == .draw)
             usersTurn = false
-        case .annotation:
+        case .annotation, .drawing:
             usersTurn = true
             afterUsersTurn = false
         case .target, .confirm, .note:

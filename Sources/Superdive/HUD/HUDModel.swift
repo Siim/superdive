@@ -171,8 +171,10 @@ final class HUDModel {
     /// Set by the HUD controller: make the panel key / give the keyboard back and restore the previous app.
     @ObservationIgnored var beginTyping: () -> Void = {}
     @ObservationIgnored var endTyping: (_ restore: Bool) async -> Void = { _ in }
-    /// Set by the app: the HUD was dismissed or a new task started, so stale annotations go.
+    /// Set by the app: the HUD was dismissed or a new task started, so stale transient annotations go.
     @ObservationIgnored var onReset: () -> Void = {}
+    /// Set by the app: the session ended (orb Close), so persistent overlay drawings go too.
+    @ObservationIgnored var onSessionEnd: () -> Void = {}
 
     @ObservationIgnored private var debouncer = StatusDebouncer()
     @ObservationIgnored private var flushTask: Task<Void, Never>?
@@ -414,6 +416,17 @@ final class HUDModel {
             } else if let plan, plan.steps.count > 1, plan.steps.allSatisfy({ $0.kind == .point || $0.kind == .say }) {
                 teachLabel = label
             }
+        case .drawing(let drawing):
+            hasAnnotation = true
+            if currentStep?.kind == .draw, currentStep?.doneWhen != nil {
+                teachLabel = drawing.label ?? currentStep?.target ?? currentStep?.summary
+            } else if let plan, plan.steps.count > 1,
+                      plan.steps.allSatisfy({ $0.kind == .point || $0.kind == .draw || $0.kind == .say }),
+                      let label = drawing.label {
+                teachLabel = label
+            }
+        case .clearDrawings:
+            hasAnnotation = false
         case .reply(let text):
             reply = text
         case .confirm(let step):
@@ -682,6 +695,7 @@ final class HUDModel {
         if !dismissed { dismiss() }
         minimized = false
         sessionOpen = false
+        onSessionEnd()
     }
 
     /// An item of the orb's menu, or its VoiceOver action.
