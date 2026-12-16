@@ -282,6 +282,7 @@ enum RunCommand {
         let printer = Task {
             var typed = TypedTexts()
             for await event in pilot.events {
+                if case .venue(let venue) = event { monitor.scope = TakeoverScope(venue: venue) }
                 if let text = EventText.line(event, typed: &typed) {
                     print("+\(f(ms(start.duration(to: .now)) / 1000, 3))  \(text)")
                 }

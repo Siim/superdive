@@ -1,5 +1,31 @@
 import CoreGraphics
 import Foundation
+import SuperdiveCore
+
+/// What user input counts as taking over from Superdive.
+public enum TakeoverScope: Sendable, Equatable {
+    /// Foreground mode (default): any user mouse movement, click, scroll or key outside the HUD takes over.
+    case foreground
+    /// Background mode (BG8): the user keeps working freely in their own apps; only input aimed at `targetPID`
+    /// (clicks or scrolls on any of its windows, keys while it is frontmost, or activating it) takes over.
+    case background(targetPID: Int32, targetWindowID: UInt32? = nil)
+
+    /// The background target process, or nil in foreground mode.
+    public var targetPID: Int32? {
+        if case .background(let pid, _) = self { return pid }
+        return nil
+    }
+
+    /// Maps a Pilot `Venue` to the matching takeover scope.
+    public init(venue: Venue) {
+        switch venue {
+        case .foreground:
+            self = .foreground
+        case .background(let target):
+            self = .background(targetPID: target.app.pid, targetWindowID: target.windowID)
+        }
+    }
+}
 
 /// The takeover decision for one input event, without any event tap. `TakeoverMonitor` feeds it every event.
 public struct TakeoverFilter: Sendable {
@@ -11,11 +37,13 @@ public struct TakeoverFilter: Sendable {
         case scroll
         case keyDown(keyCode: Int64, isRepeat: Bool)
         case flagsChanged
+        /// An application became frontmost (`NSWorkspace.didActivateApplicationNotification`).
+        case appActivated(pid: Int32)
     }
 
     public struct Input: Sendable, Equatable {
         public var kind: Kind
-        /// Global points, y down. Ignored for keyboard events.
+        /// Global points, y down. Ignored for keyboard and activation events.
         public var location: CGPoint
         /// Seconds on any monotonic clock.
         public var time: Double
@@ -27,15 +55,25 @@ public struct TakeoverFilter: Sendable {
         /// to their work is not a takeover (clicks, scrolls and keys still are, and so is a move after the pointer has
         /// rested; see `tripGap`).
         public var inPointerGrace: Bool
+        /// Background mode (BG8): owner pid of the topmost interactive window under `location` (mouse-down and scroll).
+        public var windowPID: Int32?
+        /// Background mode (BG8): frontmost / focused application pid (keys, modifiers and Escape).
+        public var frontPID: Int32?
+        /// Background mode (BG8): whether Superdive's own HUD currently has keyboard focus (so Escape twice stops).
+        public var hudFocused: Bool
 
         public init(kind: Kind, location: CGPoint = .zero, time: Double, isSynthetic: Bool = false,
-                    isExcluded: Bool = false, inPointerGrace: Bool = false) {
+                    isExcluded: Bool = false, inPointerGrace: Bool = false, windowPID: Int32? = nil,
+                    frontPID: Int32? = nil, hudFocused: Bool = false) {
             self.kind = kind
             self.location = location
             self.time = time
             self.isSynthetic = isSynthetic
             self.isExcluded = isExcluded
             self.inPointerGrace = inPointerGrace
+            self.windowPID = windowPID
+            self.frontPID = frontPID
+            self.hudFocused = hudFocused
         }
     }
 
@@ -48,6 +86,8 @@ public struct TakeoverFilter: Sendable {
         case leftReview
     }
 
+    /// Foreground (whole screen, default) or scoped to one background target app (BG8).
+    public var scope: TakeoverScope = .foreground
     /// Mouse events inside these global rects (the HUD, say) are not a takeover.
     public var excludedRects: [CGRect]
     /// Pointer movement up to this many points from the last known position is jitter.
@@ -101,10 +141,12 @@ public struct TakeoverFilter: Sendable {
     /// Skydive's window for Escape twice.
     public static let defaultEscapeWindow = 1.0
 
-    public init(excludedRects: [CGRect] = [], jitter: CGFloat = 3, escapeWindow: Double = defaultEscapeWindow) {
+    public init(excludedRects: [CGRect] = [], jitter: CGFloat = 3, escapeWindow: Double = defaultEscapeWindow,
+                scope: TakeoverScope = .foreground) {
         self.excludedRects = excludedRects
         self.jitter = jitter
         self.escapeWindow = escapeWindow
+        self.scope = scope
     }
 
     /// Sets the jitter reference, e.g. to the pointer position when the monitor starts. A first Escape already pressed
@@ -120,25 +162,63 @@ public struct TakeoverFilter: Sendable {
         case .mouseMoved, .mouseDown, .mouseDragged, .scroll:
             return handleMouse(input)
         case let .keyDown(keyCode, isRepeat):
-            guard !input.isSynthetic else { return .ignore }
-            guard keyCode == Int64(KeyCodes.escape) else { return takeover(at: input.time, changesScreen: true) }
-            if isRepeat { return .ignore }
-            if let first = firstEscapeAt, input.time - first <= escapeWindow, input.time >= first {
-                firstEscapeAt = nil
-                return .doubleEscape
-            }
-            // The first Escape only arms the stop; on its own it is not a takeover.
-            firstEscapeAt = input.time
-            return .ignore
+            return handleKeyDown(keyCode: keyCode, isRepeat: isRepeat, input: input)
         case .flagsChanged:
-            if input.isSynthetic { return .ignore }
-            // A modifier alone (reaching for a shortcut) leaves no review; the key it goes with does.
-            if reviewing {
+            return handleFlagsChanged(input)
+        case .appActivated(let pid):
+            return handleAppActivated(pid: pid, input: input)
+        }
+    }
+
+    private mutating func handleKeyDown(keyCode: Int64, isRepeat: Bool, input: Input) -> Decision {
+        guard !input.isSynthetic else { return .ignore }
+        if case .background(let targetPID, _) = scope {
+            let onTarget = targetPID > 0 && input.frontPID == targetPID
+            guard keyCode == Int64(KeyCodes.escape) else {
+                if onTarget { return takeover(at: input.time, changesScreen: true) }
+                // Typing in the focused HUD disarms a pending first Escape without taking over.
+                if input.hudFocused { firstEscapeAt = nil }
+                return .ignore
+            }
+            // Background mode (BG8): Escape twice stops only while the target app is frontmost or the HUD has focus.
+            guard onTarget || input.hudFocused else {
                 firstEscapeAt = nil
                 return .ignore
             }
-            return takeover(at: input.time, changesScreen: false)
+            return handleEscape(at: input.time, isRepeat: isRepeat)
         }
+        guard keyCode == Int64(KeyCodes.escape) else { return takeover(at: input.time, changesScreen: true) }
+        return handleEscape(at: input.time, isRepeat: isRepeat)
+    }
+
+    private mutating func handleEscape(at time: Double, isRepeat: Bool) -> Decision {
+        if isRepeat { return .ignore }
+        if let first = firstEscapeAt, time - first <= escapeWindow, time >= first {
+            firstEscapeAt = nil
+            return .doubleEscape
+        }
+        // The first Escape only arms the stop; on its own it is not a takeover.
+        firstEscapeAt = time
+        return .ignore
+    }
+
+    private mutating func handleFlagsChanged(_ input: Input) -> Decision {
+        if input.isSynthetic { return .ignore }
+        if case .background(let targetPID, _) = scope {
+            guard targetPID > 0, input.frontPID == targetPID else { return .ignore }
+        }
+        // A modifier alone (reaching for a shortcut) leaves no review; the key it goes with does.
+        if reviewing {
+            firstEscapeAt = nil
+            return .ignore
+        }
+        return takeover(at: input.time, changesScreen: false)
+    }
+
+    private mutating func handleAppActivated(pid: Int32, input: Input) -> Decision {
+        guard !input.isSynthetic else { return .ignore }
+        guard case .background(let targetPID, _) = scope, targetPID > 0, pid == targetPID else { return .ignore }
+        return takeover(at: input.time, changesScreen: true)
     }
 
     /// A takeover, unless the user is meant to act (remembered when it `changesScreen`: a click, scroll or key), or only
@@ -163,6 +243,20 @@ public struct TakeoverFilter: Sendable {
         // Our own moves, the HUD, a teach step and travel to or back from the HUD still move the pointer: follow them so
         // the next user move is measured from there.
         let ours = input.isSynthetic || input.isExcluded || excludedRects.contains { $0.contains(input.location) }
+        if case .background(let targetPID, _) = scope {
+            anchor = input.location
+            if ours { return .ignore }
+            switch input.kind {
+            case .mouseMoved, .mouseDragged:
+                // Background mode (BG8): pointer travel (and drags started in the user's app) never pause.
+                return .ignore
+            case .mouseDown, .scroll:
+                guard targetPID > 0, input.windowPID == targetPID else { return .ignore }
+                return takeover(at: input.time, changesScreen: true, isMove: false)
+            case .keyDown, .flagsChanged, .appActivated:
+                return .ignore
+            }
+        }
         let travel = !ours && input.kind == .mouseMoved && (reviewing || continuesTrip(input))
         if ours || travel {
             anchor = input.location
@@ -183,6 +277,12 @@ public struct TakeoverFilter: Sendable {
 
     /// Times the user's input (`lastUserInput`) before any mode decides what it means.
     private mutating func noteInput(_ input: Input) {
+        if case .appActivated(let pid) = input.kind {
+            if !input.isSynthetic, let target = scope.targetPID, target > 0, pid == target {
+                lastUserInput = input.time
+            }
+            return
+        }
         if input.kind == .mouseMoved {
             // Superdive's own moves, and the user's beyond jitter, set where the next move is measured from.
             guard let last = inputAnchor else {

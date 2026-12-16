@@ -283,6 +283,30 @@ private func until(_ condition: () -> Bool) async {
         watch.dropReview()
         #expect(pass([.state(.confirming), .state(.confirming)], &watch) == [false, true])
     }
+
+    @Test func followsVenueEventsAndResetsToForegroundWhenTheRunEnds() {
+        var watch = TaskWatch()
+        let target = TargetWindow(app: AppInfo(name: "Calculator", bundleID: "com.apple.calculator", pid: 4242),
+                                  windowID: 1001)
+        #expect(watch.venue == .foreground)
+        #expect(pass([.venue(.background(target))], &watch) == [true])
+        #expect(watch.venue == .background(target))
+        // Routing doesn't wipe a background venue; switching back to foreground updates it immediately.
+        _ = watch.passes(.state(.routing))
+        #expect(watch.venue == .background(target))
+        #expect(pass([.venue(.foreground)], &watch) == [true])
+        #expect(watch.venue == .foreground)
+        // Closing states and reset always restore foreground scope.
+        _ = watch.passes(.venue(.background(target)))
+        _ = watch.passes(.state(.done))
+        #expect(watch.venue == .foreground)
+        _ = watch.passes(.venue(.background(target)))
+        _ = watch.passes(.state(.stopped))
+        #expect(watch.venue == .foreground)
+        _ = watch.passes(.venue(.background(target)))
+        watch.reset()
+        #expect(watch.venue == .foreground)
+    }
 }
 
 @Suite struct SessionRelayTests {

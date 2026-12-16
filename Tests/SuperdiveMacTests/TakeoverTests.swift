@@ -1,4 +1,5 @@
 import CoreGraphics
+import SuperdiveCore
 import Synchronization
 import Testing
 @testable import SuperdiveMac
@@ -384,5 +385,483 @@ import Testing
         monitor.reviewing = false
         monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 600, y: 500)))
         #expect(!brake.isEngaged, "no task: nothing to brake")
+    }
+}
+
+@Suite struct BackgroundTakeoverFilterTests {
+    private let targetPID: Int32 = 500
+    private let userPID: Int32 = 200
+    private let otherPID: Int32 = 300
+    private let escape = Int64(KeyCodes.escape)
+
+    private func backgroundFilter(excludedRects: [CGRect] = []) -> TakeoverFilter {
+        TakeoverFilter(excludedRects: excludedRects, scope: .background(targetPID: targetPID, targetWindowID: 1001))
+    }
+
+    @Test func scopeMapsFromVenue() {
+        #expect(TakeoverScope(venue: .foreground) == .foreground)
+        #expect(TakeoverScope.foreground.targetPID == nil)
+        let target = TargetWindow(app: AppInfo(name: "Calculator", bundleID: "com.apple.calculator", pid: 4242),
+                                  windowID: 777)
+        let scope = TakeoverScope(venue: .background(target))
+        #expect(scope == .background(targetPID: 4242, targetWindowID: 777))
+        #expect(scope.targetPID == 4242)
+    }
+
+    @Test func continuousMouseMovesNeverPauseInBackgroundMode() {
+        var filter = backgroundFilter()
+        filter.reset(anchor: .zero)
+        for step in 1...30 {
+            let x = CGFloat(step * 45)
+            let y = CGFloat(step * 25)
+            let decision = filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: x, y: y),
+                                               time: Double(step) * 0.05, windowPID: targetPID, frontPID: userPID))
+            #expect(decision == .ignore)
+        }
+        // Dragging in the user's app across the screen also never pauses.
+        #expect(filter.handle(.init(kind: .mouseDragged, location: CGPoint(x: 1350, y: 750), time: 2.0,
+                                    windowPID: targetPID, frontPID: userPID)) == .ignore)
+        // Switching back to foreground keeps the anchor where the pointer actually is, so jitter doesn't pause.
+        filter.scope = .foreground
+        #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 1351, y: 751), time: 2.1)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 1380, y: 750), time: 2.2)) == .takeover)
+    }
+
+    @Test func clicksAndScrollsInUsersAppNeverPause() {
+        var filter = backgroundFilter()
+        let point = CGPoint(x: 400, y: 300)
+        #expect(filter.handle(.init(kind: .mouseDown, location: point, time: 1.0, windowPID: userPID, frontPID: userPID))
+                == .ignore)
+        #expect(filter.handle(.init(kind: .scroll, location: point, time: 1.1, windowPID: userPID, frontPID: userPID))
+                == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: point, time: 1.2, windowPID: otherPID, frontPID: userPID))
+                == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: point, time: 1.3, windowPID: nil, frontPID: userPID))
+                == .ignore, "clicking the desktop pauses nothing")
+        #expect(filter.handle(.init(kind: .scroll, location: point, time: 1.4, windowPID: nil, frontPID: userPID))
+                == .ignore)
+    }
+
+    @Test func clickOrScrollOnTargetWindowPausesWithinOneEvent() {
+        var filter = backgroundFilter()
+        let targetPoint = CGPoint(x: 900, y: 400)
+        #expect(filter.handle(.init(kind: .mouseDown, location: targetPoint, time: 1.0, windowPID: targetPID,
+                                    frontPID: userPID)) == .takeover)
+        #expect(filter.handle(.init(kind: .scroll, location: targetPoint, time: 1.1, windowPID: targetPID,
+                                    frontPID: userPID)) == .takeover)
+        // Works with nil targetWindowID too (any window or sheet owned by targetPID).
+        filter.scope = .background(targetPID: targetPID, targetWindowID: nil)
+        #expect(filter.handle(.init(kind: .mouseDown, location: targetPoint, time: 1.2, windowPID: targetPID,
+                                    frontPID: userPID)) == .takeover)
+    }
+
+    @Test func keysAndModifiersPauseOnlyWhenTargetIsFrontmost() {
+        var filter = backgroundFilter()
+        // Typing and holding modifiers in the user's own app never pauses.
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 1.0, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 36, isRepeat: false), time: 1.1, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.2, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 1.3, frontPID: nil)) == .ignore)
+        // Keys and modifiers while the target app is frontmost pause immediately.
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 2.0, frontPID: targetPID)) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, frontPID: targetPID)) == .takeover)
+    }
+
+    @Test func activatingTargetAppPausesImmediately() {
+        var filter = backgroundFilter()
+        #expect(filter.handle(.init(kind: .appActivated(pid: userPID), time: 1.0, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .appActivated(pid: otherPID), time: 1.1, frontPID: otherPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .appActivated(pid: targetPID), time: 1.2, frontPID: targetPID)) == .takeover)
+
+        // Foreground mode stays unchanged: activating an app (e.g. Pilot opening an app) never pauses.
+        var foreground = TakeoverFilter()
+        #expect(foreground.handle(.init(kind: .appActivated(pid: targetPID), time: 2.0, frontPID: targetPID)) == .ignore)
+        #expect(foreground.lastUserInput == nil)
+    }
+
+    @Test func doubleEscapeStopsOnlyWhenTargetFrontmostOrHUDFocused() {
+        var filter = backgroundFilter()
+        // Pressing Escape repeatedly in the user's own Vim / IDE / browser never aborts the background task.
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 1.0,
+                                    frontPID: userPID, hudFocused: false)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 1.2,
+                                    frontPID: userPID, hudFocused: false)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 1.3,
+                                    frontPID: userPID, hudFocused: false)) == .ignore)
+
+        // When the target app is frontmost, Escape twice within 1 s stops (first alone only arms).
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 2.0,
+                                    frontPID: targetPID, hudFocused: false)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 2.4,
+                                    frontPID: targetPID, hudFocused: false)) == .doubleEscape)
+
+        // When the Superdive HUD has focus (even while the user's app is frontmost), Escape twice stops.
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 3.0,
+                                    frontPID: userPID, hudFocused: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: true), time: 3.1,
+                                    frontPID: userPID, hudFocused: true)) == .ignore, "autorepeat doesn't stop")
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 3.2,
+                                    isSynthetic: true, frontPID: userPID, hudFocused: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 3.5,
+                                    frontPID: userPID, hudFocused: true)) == .doubleEscape)
+
+        // Typing a letter in the focused HUD disarms a pending first Escape without taking over.
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 4.0,
+                                    frontPID: userPID, hudFocused: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 4.1,
+                                    frontPID: userPID, hudFocused: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 4.2,
+                                    frontPID: userPID, hudFocused: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 4.4,
+                                    frontPID: userPID, hudFocused: true)) == .doubleEscape)
+
+        // An out-of-scope Escape in the user's app disarms any earlier HUD Escape so pairs never bridge across apps.
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 5.0,
+                                    frontPID: userPID, hudFocused: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 5.2,
+                                    frontPID: userPID, hudFocused: false)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 5.4,
+                                    frontPID: userPID, hudFocused: true)) == .ignore)
+    }
+
+    @Test func syntheticEventsAndHUDClicksStayIgnoredEvenOverTarget() {
+        let hud = CGRect(x: 500, y: 20, width: 300, height: 80)
+        var filter = backgroundFilter(excludedRects: [hud])
+        // Clicks on the HUD never pause even if the target window sits directly behind the HUD.
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 600, y: 50), time: 1.0,
+                                    windowPID: targetPID, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 100, y: 100), time: 1.1,
+                                    isExcluded: true, windowPID: targetPID, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 100, y: 100), time: 1.2,
+                                    isExcluded: true, windowPID: targetPID, frontPID: userPID)) == .ignore)
+        // Tagged agent events never pause or stop.
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 900, y: 400), time: 1.3,
+                                    isSynthetic: true, windowPID: targetPID, frontPID: targetPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 1.4,
+                                    isSynthetic: true, frontPID: targetPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.5, isSynthetic: true, frontPID: targetPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .appActivated(pid: targetPID), time: 1.6, isSynthetic: true)) == .ignore)
+    }
+
+    @Test func reviewingInBackgroundOnlyLeavesOnTargetInput() {
+        var filter = backgroundFilter()
+        filter.reviewing = true
+        // Working in the user's app leaves the background review intact.
+        #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 200, y: 200), time: 1.0)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 200, y: 200), time: 1.1,
+                                    windowPID: userPID, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 200, y: 200), time: 1.2,
+                                    windowPID: userPID, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 1.3, frontPID: userPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .appActivated(pid: userPID), time: 1.4, frontPID: userPID)) == .ignore)
+        // Input on the target leaves the review; a modifier alone does not.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.5, frontPID: targetPID)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 900, y: 400), time: 1.6,
+                                    windowPID: targetPID, frontPID: userPID)) == .leftReview)
+        #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 900, y: 400), time: 1.7,
+                                    windowPID: targetPID, frontPID: userPID)) == .leftReview)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 1.8, frontPID: targetPID))
+                == .leftReview)
+        #expect(filter.handle(.init(kind: .appActivated(pid: targetPID), time: 1.9, frontPID: targetPID)) == .leftReview)
+        // Double-Escape still follows the background focus rule during review.
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 2.0,
+                                    frontPID: userPID, hudFocused: false)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 2.2,
+                                    frontPID: userPID, hudFocused: false)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 3.0,
+                                    frontPID: userPID, hudFocused: true)) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: escape, isRepeat: false), time: 3.2,
+                                    frontPID: userPID, hudFocused: true)) == .doubleEscape)
+    }
+}
+
+/// Counts `onScreenWindows()` reads so the 100 ms scroll cache can be verified deterministically.
+private final class CountingWindowServer: WindowServerReads, @unchecked Sendable {
+    let inner = FakeWindowServer()
+    private let count = Mutex(0)
+
+    var onScreenReads: Int { count.withLock { $0 } }
+
+    func window(_ id: UInt32) -> WindowRecord? { inner.window(id) }
+    func windows(above id: UInt32) -> [WindowRecord] { inner.windows(above: id) }
+    func onScreenWindows() -> [WindowRecord] {
+        count.withLock { $0 += 1 }
+        return inner.onScreenWindows()
+    }
+    func screens() -> [CGRect] { inner.screens() }
+    func frontmostPID() -> Int32? { inner.frontmostPID() }
+    func isRunning(_ pid: Int32) -> Bool { inner.isRunning(pid) }
+}
+
+@Suite struct BackgroundTakeoverMonitorTests {
+    private let ownPID: Int32 = 10
+    private let userPID: Int32 = 200
+    private let targetPID: Int32 = 500
+    private let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+
+    private func mouse(_ type: CGEventType, at point: CGPoint, time: Double = 1.0, synthetic: Bool = false) -> CGEvent {
+        let button: CGMouseButton = type == .rightMouseDown ? .right : .left
+        let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button)!
+        event.timestamp = UInt64(time * 1e9)
+        if synthetic { event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag) }
+        return event
+    }
+
+    private func scroll(at point: CGPoint, time: Double = 1.0, synthetic: Bool = false) -> CGEvent {
+        let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -10, wheel2: 0, wheel3: 0)!
+        event.location = point
+        event.timestamp = UInt64(time * 1e9)
+        if synthetic { event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag) }
+        return event
+    }
+
+    private func key(_ code: Int64, time: Double, isRepeat: Bool = false, synthetic: Bool = false) -> CGEvent {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
+        event.timestamp = UInt64(time * 1e9)
+        if isRepeat { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        if synthetic { event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag) }
+        return event
+    }
+
+    private func flagsChanged(time: Double, synthetic: Bool = false) -> CGEvent {
+        let event = CGEvent(source: nil)!
+        event.type = .flagsChanged
+        event.timestamp = UInt64(time * 1e9)
+        if synthetic { event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag) }
+        return event
+    }
+
+    @Test func windowOwnerPIDSkipsOwnWindowsDockAndTransparentSystemLayers() {
+        let overlay = WindowRecord(id: 1, pid: ownPID, layer: Int(CGWindowLevelForKey(.screenSaverWindow)),
+                                   bounds: screen, ownerName: "Superdive")
+        let hud = WindowRecord(id: 2, pid: ownPID, layer: Int(CGWindowLevelForKey(.floatingWindow)),
+                               bounds: CGRect(x: 600, y: 20, width: 320, height: 64), ownerName: "Superdive")
+        let cursor = WindowRecord(id: 3, pid: 1, layer: VisibleArea.cursorLayer,
+                                  bounds: CGRect(x: 880, y: 380, width: 32, height: 32), ownerName: "Window Server")
+        let dock = WindowRecord(id: 4, pid: 70, layer: TakeoverMonitor.dockLayer, bounds: screen, ownerName: "Dock")
+        let notifCenter = WindowRecord(id: 5, pid: 71, layer: 25, bounds: screen, ownerName: "Notification Center")
+        let invisible = WindowRecord(id: 6, pid: 72, layer: 0, bounds: screen, alpha: 0, ownerName: "Hidden")
+        let userWindow = WindowRecord(id: 7, pid: userPID, layer: 0, bounds: CGRect(x: 0, y: 30, width: 800, height: 900),
+                                      ownerName: "Safari")
+        let targetSheet = WindowRecord(id: 8, pid: targetPID, layer: 3, bounds: CGRect(x: 850, y: 120, width: 220, height: 140),
+                                       ownerName: "Calculator")
+        let targetWindow = WindowRecord(id: 9, pid: targetPID, layer: 0, bounds: CGRect(x: 400, y: 30, width: 700, height: 900),
+                                        ownerName: "Calculator")
+        let windows = [overlay, hud, cursor, dock, notifCenter, invisible, userWindow, targetSheet, targetWindow]
+
+        // Overlap area: Safari is above Calculator -> userPID wins.
+        #expect(TakeoverMonitor.windowOwnerPID(at: CGPoint(x: 500, y: 400), in: windows, ownPID: ownPID,
+                                               screens: [screen]) == userPID)
+        // Exposed strip of Calculator under overlay, cursor, Dock and Notification Center -> targetPID wins.
+        #expect(TakeoverMonitor.windowOwnerPID(at: CGPoint(x: 900, y: 400), in: windows, ownPID: ownPID,
+                                               screens: [screen]) == targetPID)
+        // Target's own floating sheet -> targetPID wins.
+        #expect(TakeoverMonitor.windowOwnerPID(at: CGPoint(x: 950, y: 180), in: windows, ownPID: ownPID,
+                                               screens: [screen]) == targetPID)
+        // Empty strip above windows -> nil.
+        #expect(TakeoverMonitor.windowOwnerPID(at: CGPoint(x: 1500, y: 10), in: windows, ownPID: ownPID,
+                                               screens: [screen]) == nil)
+        // A normal layer-0 full-screen target window is NOT skipped as a system overlay.
+        let fullScreenTarget = WindowRecord(id: 10, pid: targetPID, layer: 0, bounds: screen, ownerName: "Calculator")
+        #expect(TakeoverMonitor.windowOwnerPID(at: CGPoint(x: 100, y: 100), in: [dock, fullScreenTarget], ownPID: ownPID,
+                                               screens: [screen]) == targetPID)
+    }
+
+    @Test func monitorBackgroundMouseMovesClicksAndScrolls() {
+        let server = FakeWindowServer()
+        server.screenRects = [screen]
+        server.frontmost = userPID
+        server.windows = [
+            WindowRecord(id: 1, pid: ownPID, layer: Int(CGWindowLevelForKey(.screenSaverWindow)),
+                         bounds: screen, ownerName: "Superdive"),
+            WindowRecord(id: 2, pid: 70, layer: TakeoverMonitor.dockLayer, bounds: screen, ownerName: "Dock"),
+            WindowRecord(id: 3, pid: userPID, layer: 0, bounds: CGRect(x: 0, y: 30, width: 800, height: 900),
+                         ownerName: "Safari"),
+            WindowRecord(id: 4, pid: targetPID, layer: 0, bounds: CGRect(x: 400, y: 30, width: 700, height: 900),
+                         ownerName: "Calculator"),
+        ]
+        let hudRect = CGRect(x: 820, y: 40, width: 200, height: 60) // sits over Calculator's exposed strip!
+
+        let monitor = TakeoverMonitor(windowServer: server, ownPID: ownPID)
+        monitor.scope = .background(targetPID: targetPID, targetWindowID: 4)
+        monitor.isExcluded = { hudRect.contains($0) }
+        let brake = ActionBrake()
+        monitor.brake = brake
+        let takeovers = Mutex<[Bool]>([])
+        monitor.onTakeover = { takeovers.withLock { $0.append(brake.isEngaged) } }
+
+        // Continuous mouse moves anywhere (including over Calculator) -> 0 pauses.
+        for i in 0..<20 {
+            monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: CGFloat(i * 60), y: 400),
+                                                           time: Double(i) * 0.02))
+        }
+        // Clicks and scrolls on Safari (even where Calculator is covered beneath it) -> 0 pauses.
+        monitor.handle(type: .leftMouseDown, event: mouse(.leftMouseDown, at: CGPoint(x: 500, y: 400), time: 1.0))
+        monitor.handle(type: .scrollWheel, event: scroll(at: CGPoint(x: 500, y: 400), time: 1.1))
+        // Click on Superdive's HUD (even though Calculator is directly behind the HUD) -> 0 pauses.
+        monitor.handle(type: .leftMouseDown, event: mouse(.leftMouseDown, at: CGPoint(x: 900, y: 60), time: 1.2))
+        // Tagged synthetic click on Calculator -> 0 pauses.
+        monitor.handle(type: .leftMouseDown,
+                       event: mouse(.leftMouseDown, at: CGPoint(x: 900, y: 400), time: 1.3, synthetic: true))
+        #expect(!brake.isEngaged)
+        #expect(takeovers.withLock { $0 }.isEmpty)
+
+        // Single click on Calculator's visible strip pauses immediately and engages brake before callback!
+        monitor.handle(type: .leftMouseDown, event: mouse(.leftMouseDown, at: CGPoint(x: 900, y: 400), time: 1.4))
+        #expect(brake.isEngaged)
+        #expect(takeovers.withLock { $0 } == [true])
+
+        // Single scroll on Calculator's visible strip also pauses within 1 event.
+        brake.release()
+        monitor.handle(type: .scrollWheel, event: scroll(at: CGPoint(x: 900, y: 400), time: 1.5))
+        #expect(brake.isEngaged)
+        #expect(takeovers.withLock { $0 } == [true, true])
+
+        // Right-click on Calculator also pauses within 1 event.
+        brake.release()
+        monitor.handle(type: .rightMouseDown, event: mouse(.rightMouseDown, at: CGPoint(x: 900, y: 400), time: 1.6))
+        #expect(brake.isEngaged)
+        #expect(takeovers.withLock { $0 } == [true, true, true])
+    }
+
+    @Test func monitorBackgroundScrollCachesWindowListAndClickRefreshes() {
+        let server = CountingWindowServer()
+        server.inner.screenRects = [screen]
+        server.inner.windows = [
+            WindowRecord(id: 1, pid: userPID, layer: 0, bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
+        ]
+        let monitor = TakeoverMonitor(windowServer: server, ownPID: ownPID)
+        monitor.scope = .background(targetPID: targetPID, targetWindowID: 2)
+        let takeovers = Mutex(0)
+        monitor.onTakeover = { takeovers.withLock { $0 += 1 } }
+
+        let t0 = ContinuousClock.now
+        // First scroll reads the window list once.
+        monitor.handle(type: .scrollWheel, event: scroll(at: CGPoint(x: 500, y: 500), time: 1.0), now: t0)
+        #expect(server.onScreenReads == 1)
+        // Second scroll within 100 ms reuses the cached list.
+        monitor.handle(type: .scrollWheel, event: scroll(at: CGPoint(x: 500, y: 500), time: 1.04),
+                       now: t0 + .milliseconds(40))
+        #expect(server.onScreenReads == 1)
+        // Target moves on top; a mouse-down ALWAYS refreshes immediately instead of using the scroll cache.
+        server.inner.windows = [
+            WindowRecord(id: 2, pid: targetPID, layer: 0, bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000)),
+        ]
+        monitor.handle(type: .leftMouseDown, event: mouse(.leftMouseDown, at: CGPoint(x: 500, y: 500), time: 1.05),
+                       now: t0 + .milliseconds(50))
+        #expect(server.onScreenReads == 2)
+        #expect(takeovers.withLock { $0 } == 1)
+        // After 100 ms passes, scroll refreshes again.
+        monitor.handle(type: .scrollWheel, event: scroll(at: CGPoint(x: 500, y: 500), time: 1.2),
+                       now: t0 + .milliseconds(200))
+        #expect(server.onScreenReads == 3)
+        #expect(takeovers.withLock { $0 } == 2)
+        // App activation invalidates the scroll cache immediately.
+        monitor.handleActivation(pid: userPID, at: 1.21, now: t0 + .milliseconds(210))
+        monitor.handle(type: .scrollWheel, event: scroll(at: CGPoint(x: 500, y: 500), time: 1.22),
+                       now: t0 + .milliseconds(220))
+        #expect(server.onScreenReads == 4)
+    }
+
+    @Test func monitorBackgroundKeysAndDoubleEscape() {
+        let monitor = TakeoverMonitor()
+        monitor.scope = .background(targetPID: targetPID, targetWindowID: 1001)
+        let front = Mutex<Int32?>(userPID)
+        let hudFocus = Mutex(false)
+        monitor.frontmostPID = { front.withLock { $0 } }
+        monitor.isHUDFocused = { hudFocus.withLock { $0 } }
+        let brake = ActionBrake()
+        monitor.brake = brake
+        let takeovers = Mutex(0)
+        let stops = Mutex(0)
+        monitor.onTakeover = { takeovers.withLock { $0 += 1 } }
+        monitor.onDoubleEscape = { stops.withLock { $0 += 1 } }
+
+        let escape = Int64(KeyCodes.escape)
+        // Typing, modifiers, and double-Escape while the user's app is frontmost and HUD is unfocused -> 0 pauses, 0 stops.
+        monitor.handle(type: .keyDown, event: key(0, time: 1.0))
+        monitor.handle(type: .flagsChanged, event: flagsChanged(time: 1.1))
+        monitor.handle(type: .keyDown, event: key(escape, time: 1.2))
+        monitor.handle(type: .keyDown, event: key(escape, time: 1.4))
+        #expect(!brake.isEngaged)
+        #expect(takeovers.withLock { $0 } == 0)
+        #expect(stops.withLock { $0 } == 0)
+
+        // Focusing the HUD makes double-Escape stop even while the user's app is frontmost.
+        hudFocus.withLock { $0 = true }
+        monitor.handle(type: .keyDown, event: key(escape, time: 2.0))
+        monitor.handle(type: .keyDown, event: key(escape, time: 2.3))
+        #expect(stops.withLock { $0 } == 1)
+        #expect(takeovers.withLock { $0 } == 0)
+
+        // Making the target app frontmost: regular keys pause (engaging brake), and double-Escape stops.
+        hudFocus.withLock { $0 = false }
+        front.withLock { $0 = targetPID }
+        monitor.handle(type: .keyDown, event: key(0, time: 3.0))
+        #expect(brake.isEngaged)
+        #expect(takeovers.withLock { $0 } == 1)
+        monitor.handle(type: .keyDown, event: key(escape, time: 4.0))
+        monitor.handle(type: .keyDown, event: key(escape, time: 4.3))
+        #expect(stops.withLock { $0 } == 2)
+    }
+
+    @Test func monitorBackgroundTargetActivationPausesImmediately() {
+        let monitor = TakeoverMonitor()
+        monitor.scope = .background(targetPID: targetPID, targetWindowID: 1001)
+        let brake = ActionBrake()
+        monitor.brake = brake
+        let engagedAtTakeover = Mutex<[Bool]>([])
+        let leftReviews = Mutex(0)
+        monitor.onTakeover = { engagedAtTakeover.withLock { $0.append(brake.isEngaged) } }
+        monitor.onLeftReview = { leftReviews.withLock { $0 += 1 } }
+
+        // Switching between the user's own apps never pauses.
+        monitor.handleActivation(pid: userPID, at: 1.0)
+        #expect(!brake.isEngaged)
+        #expect(engagedAtTakeover.withLock { $0 }.isEmpty)
+
+        // Activating the background target app engages the brake and pauses immediately!
+        monitor.handleActivation(pid: targetPID, at: 1.1)
+        #expect(brake.isEngaged)
+        #expect(engagedAtTakeover.withLock { $0 } == [true])
+
+        // During a review, activating the target fires onLeftReview (and activating another app does nothing).
+        brake.release()
+        monitor.reviewing = true
+        monitor.handleActivation(pid: userPID, at: 1.2)
+        #expect(leftReviews.withLock { $0 } == 0)
+        monitor.handleActivation(pid: targetPID, at: 1.3)
+        #expect(leftReviews.withLock { $0 } == 1)
+
+        // Foreground mode stays unchanged: activation never pauses.
+        monitor.reviewing = false
+        monitor.scope = .foreground
+        monitor.handleActivation(pid: targetPID, at: 1.4)
+        #expect(!brake.isEngaged)
+        #expect(engagedAtTakeover.withLock { $0 } == [true])
+    }
+
+    @Test func monitorSwitchesCleanlyBetweenBackgroundAndForegroundScope() {
+        let monitor = TakeoverMonitor()
+        let owner = Mutex<Int32?>(userPID)
+        monitor.windowOwner = { _ in owner.withLock { $0 } }
+        let brake = ActionBrake()
+        monitor.brake = brake
+        let takeovers = Mutex(0)
+        monitor.onTakeover = { takeovers.withLock { $0 += 1 } }
+
+        monitor.scope = .background(targetPID: targetPID, targetWindowID: 1001)
+        monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: 100, y: 100), time: 1.0))
+        monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: 500, y: 500), time: 1.1))
+        monitor.handle(type: .leftMouseDown, event: mouse(.leftMouseDown, at: CGPoint(x: 500, y: 500), time: 1.2))
+        #expect(takeovers.withLock { $0 } == 0)
+
+        // Switching back to foreground restores full-screen mouse-move takeover, anchored at (500, 500).
+        monitor.scope = .foreground
+        monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: 501, y: 501), time: 1.3))
+        #expect(takeovers.withLock { $0 } == 0, "within jitter of where background left the pointer")
+        monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: 530, y: 500), time: 1.4))
+        #expect(brake.isEngaged)
+        #expect(takeovers.withLock { $0 } == 1)
     }
 }

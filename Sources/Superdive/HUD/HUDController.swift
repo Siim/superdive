@@ -103,6 +103,12 @@ final class HUDController {
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.panelMoved() }
         }
+        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.frameBox.setFocused(true) }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.frameBox.setFocused(false) }
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
                                                queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.screensChanged() }
@@ -174,6 +180,7 @@ final class HUDController {
         hideGeneration += 1
         let generation = hideGeneration
         if panel.isKeyWindow { Task { await endTyping(restore: true) } }
+        frameBox.setFocused(false)
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.12
             panel.animator().alphaValue = 0
@@ -330,6 +337,7 @@ final class HUDController {
         }
         panel.allowsKey = false
         panel.makeFirstResponder(nil)
+        frameBox.setFocused(false)
         // Clearing allowsKey doesn't take key status away. Re-ordering the panel, which can no longer become
         // key, hands the keyboard back to the active app's key window.
         if panel.isKeyWindow {

@@ -2,6 +2,7 @@ import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Step
 import enum SuperdiveCore.StepKind
+import enum SuperdiveCore.Venue
 
 /// What the session follows in the Pilot's events besides passing them on.
 ///
@@ -26,6 +27,8 @@ import enum SuperdiveCore.StepKind
 ///   card: `dropReview` holds back its `.state(.confirming)` too.
 struct TaskWatch {
     private(set) var paused = false
+    /// Where the task currently runs (`.foreground` or `.background(target)`), followed from `.venue` events.
+    private(set) var venue: Venue = .foreground
     /// The step under way, and whether the plan so far only points and talks.
     private var step: Step?
     private var onlyPoints = false
@@ -64,8 +67,17 @@ struct TaskWatch {
         case .target, .confirm, .note:
             usersTurn = false
             afterUsersTurn = false
-        case .state(.routing), .state(.idle), .state(.done), .state(.failed), .state(.stopped):
-            // A new run, or the run's end: nothing is under way.
+        case .venue(let next):
+            venue = next
+        case .state(.routing):
+            // A new run: nothing is under way.
+            step = nil
+            onlyPoints = false
+            usersTurn = false
+            afterUsersTurn = false
+        case .state(.idle), .state(.done), .state(.failed), .state(.stopped):
+            // The run ended: back to foreground defaults.
+            venue = .foreground
             step = nil
             onlyPoints = false
             usersTurn = false
