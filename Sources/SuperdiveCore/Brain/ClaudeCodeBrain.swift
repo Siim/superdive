@@ -175,6 +175,16 @@ public actor ClaudeCodeBrain: HarnessBrain {
         for try await event in events {
             switch event {
             case .step(let step): steps.append(step)
+            case .replace(let index, let step):
+                guard steps.indices.contains(index) else {
+                    throw SuperdiveError.invalidOutput("The plan tried to change a step that doesn't exist.")
+                }
+                steps[index] = step
+            case .drop(let index):
+                guard steps.indices.contains(index) else {
+                    throw SuperdiveError.invalidOutput("The plan tried to drop a step that doesn't exist.")
+                }
+                steps.remove(at: index)
             case .end(let reply, let more): return Plan(reply: reply, steps: steps, more: more)
             }
         }

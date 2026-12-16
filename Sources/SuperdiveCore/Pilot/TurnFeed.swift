@@ -2,16 +2,18 @@ import Foundation
 import Synchronization
 
 /// One Brain turn as the Pilot reads it: a background consumer buffers the turn's steps as they stream in, so the
-/// Pilot can act on step 1 while step 2 is still being written, and can wait for the trailer (`.end`) before a risky
-/// step without losing the steps behind it.
+/// Pilot can act on step 1 while step 2 is still being written, show a review card as soon as a risky step is grounded,
+/// and verify the trailer (`.end`) before firing while withdrawing the card if the turn amends, drops or fails that step.
 ///
 /// Safety rules it enforces:
 /// - Once the turn fails (the stream throws, ends without `.end`, or sends a step that doesn't validate), every read
 ///   returns `.failed`, even for steps that already arrived: unexecuted steps of a dead turn never run.
+/// - Each step carries a monotonic `id`, and `.replace` / `.drop` record the replaced/dropped `id`, so `watchStep` and
+///   `stepStatus` immediately detect if the step currently being reviewed or executed was amended or dropped.
 /// - Anything after `.end` is ignored, so a turn that finished cleanly can't be killed afterwards.
-/// - While not `live` (speculation) it emits nothing; once live it emits the plan so far each time a step arrives, and
-///   the turn's timing (`Timing.Kind.brain`) when its first step and its trailer arrive. The turn's reply is never
-///   emitted on its own: the Pilot shows it with the outcome, once the steps verified.
+/// - While not `live` (speculation) it emits nothing; once live it emits the plan so far each time a step arrives or
+///   changes, and the turn's timing (`Timing.Kind.brain`) when its first step and its trailer arrive. The turn's reply
+///   is never emitted on its own: the Pilot shows it with the outcome, once the steps verified.
 /// - After `cancel()` it emits nothing and stops consuming the stream (which cancels the Brain's turn).
 /// - The reader may give up on a turn that went quiet (`abandon`): it then fails like any other dead turn. A turn that
 ///   already ended cleanly can't be given up.
@@ -22,13 +24,41 @@ final class TurnFeed: Sendable {
         case failed(String)
     }
 
+    /// Like `Item`, carrying each step's monotonic `id` so the Pilot can detect if the step at `index` is amended or
+    /// dropped while it is grounded or reviewed.
+    enum EntryItem: Sendable, Equatable {
+        case step(Step, id: Int)
+        case end(reply: String?, more: Bool)
+        case failed(String)
+    }
+
+    /// Outcome of watching a streamed step `(index, id)` until the turn confirms, amends, drops or fails it.
+    enum StepWatch: Sendable, Equatable {
+        /// `.end` arrived and `(index, id)` is still intact.
+        case confirmed
+        /// The step at `index` was replaced by an amended step.
+        case changed
+        /// The step was dropped from the turn.
+        case dropped
+        /// The turn died (stream error, cut off without trailer, invalid step, stall, or cancelled).
+        case failed(String)
+    }
+
+    private struct Entry: Sendable, Equatable {
+        let id: Int
+        var step: Step
+    }
+
     private struct Trailer: Sendable {
         var reply: String?
         var more: Bool
     }
 
     private struct State: Sendable {
-        var steps: [Step] = []
+        var entries: [Entry] = []
+        var nextStepID = 1
+        var replacedIDs: Set<Int> = []
+        var droppedIDs: Set<Int> = []
         var trailer: Trailer?
         var failure: String?
         var live: Bool
@@ -47,6 +77,8 @@ final class TurnFeed: Sendable {
         var nextWaiter = 0
 
         var finished: Bool { trailer != nil || failure != nil || cancelled }
+
+        var steps: [Step] { entries.map(\.step) }
 
         var planSoFar: Plan {
             Plan(reply: trailer?.reply.map(SensitiveDataScanner.redact(in:)),
@@ -112,7 +144,10 @@ final class TurnFeed: Sendable {
     static func finished(_ plan: Plan, emit: @escaping @Sendable (PilotEvent) -> Void) -> TurnFeed {
         let feed = TurnFeed(live: true, maxSteps: .max, patient: false, emit: emit)
         feed.state.withLock { state in
-            state.steps = plan.steps
+            state.entries = plan.steps.map { step in
+                defer { state.nextStepID += 1 }
+                return Entry(id: state.nextStepID, step: step)
+            }
             state.trailer = Trailer(reply: plan.reply, more: plan.more)
             emit(.plan(state.planSoFar))
         }
@@ -125,8 +160,25 @@ final class TurnFeed: Sendable {
     /// until `deadline` passes (nil).
     func item(at index: Int, until deadline: ContinuousClock.Instant? = nil) async throws -> Item? {
         try await read(until: deadline) { state in
-            if index < state.steps.count, state.failure == nil, !state.cancelled { return .step(state.steps[index]) }
+            if index < state.entries.count, state.failure == nil, !state.cancelled {
+                return .step(state.entries[index].step)
+            }
             return Self.ending(of: state)
+        }
+    }
+
+    /// Like `item(at:until:)`, returning the step together with its monotonic `id`.
+    func entry(at index: Int, until deadline: ContinuousClock.Instant? = nil) async throws -> EntryItem? {
+        try await read(until: deadline) { state in
+            if index < state.entries.count, state.failure == nil, !state.cancelled {
+                let entry = state.entries[index]
+                return .step(entry.step, id: entry.id)
+            }
+            switch Self.ending(of: state) {
+            case .end(let reply, let more): return .end(reply: reply, more: more)
+            case .failed(let reason): return .failed(reason)
+            case .step, nil: return nil
+            }
         }
     }
 
@@ -134,6 +186,16 @@ final class TurnFeed: Sendable {
     /// passes (nil).
     func awaitEnd(until deadline: ContinuousClock.Instant? = nil) async throws -> Item? {
         try await read(until: deadline, Self.ending(of:))
+    }
+
+    /// Current status of step `(index, id)`, or nil while the turn is still streaming with that step intact.
+    func stepStatus(at index: Int, id: Int) -> StepWatch? {
+        state.withLock { Self.stepWatch(of: $0, index: index, id: id) }
+    }
+
+    /// Waits until step `(index, id)` is confirmed by `.end`, amended, dropped, or failed, or until `deadline` passes.
+    func watchStep(at index: Int, id: Int, until deadline: ContinuousClock.Instant? = nil) async throws -> StepWatch? {
+        try await read(until: deadline) { Self.stepWatch(of: $0, index: index, id: id) }
     }
 
     /// Why the turn died, or nil while it is alive or after it ended cleanly.
@@ -181,8 +243,18 @@ final class TurnFeed: Sendable {
         return nil
     }
 
+    private static func stepWatch(of state: State, index: Int, id: Int) -> StepWatch? {
+        if let failure = state.failure { return .failed(failure) }
+        if state.cancelled { return .failed("The plan was cancelled.") }
+        if state.replacedIDs.contains(id) { return .changed }
+        if state.droppedIDs.contains(id) { return .dropped }
+        guard state.entries.indices.contains(index), state.entries[index].id == id else { return .dropped }
+        if state.trailer != nil { return .confirmed }
+        return nil
+    }
+
     /// Waits until `look` finds an answer in the state, or until `deadline` passes (nil).
-    private func read(until deadline: ContinuousClock.Instant?, _ look: (State) -> Item?) async throws -> Item? {
+    private func read<Result>(until deadline: ContinuousClock.Instant?, _ look: (State) -> Result?) async throws -> Result? {
         while true {
             try Task.checkCancellation()
             let (found, version) = state.withLock { state in (look(state), state.version) }
@@ -236,12 +308,14 @@ final class TurnFeed: Sendable {
             state.heard = true
             switch event {
             case .step(let step):
-                guard state.steps.count < maxSteps else {
+                guard state.entries.count < maxSteps else {
                     state.failure = "The plan had more than \(maxSteps) steps."
                     return (false, state.changed())
                 }
                 do {
-                    state.steps.append(try Self.validated(step))
+                    let clean = try Self.validated(step)
+                    state.entries.append(Entry(id: state.nextStepID, step: clean))
+                    state.nextStepID += 1
                 } catch {
                     state.failure = "The plan had a step that couldn't be used (\(error))."
                     return (false, state.changed())
@@ -252,6 +326,31 @@ final class TurnFeed: Sendable {
                     emit(.plan(state.planSoFar))
                     if first { emit(.timing(state.timing)) }
                 }
+                return (true, state.changed())
+            case .replace(let index, let step):
+                guard state.entries.indices.contains(index) else {
+                    state.failure = "The plan tried to change a step that doesn't exist."
+                    return (false, state.changed())
+                }
+                do {
+                    let clean = try Self.validated(step)
+                    state.replacedIDs.insert(state.entries[index].id)
+                    state.entries[index] = Entry(id: state.nextStepID, step: clean)
+                    state.nextStepID += 1
+                } catch {
+                    state.failure = "The plan had a step that couldn't be used (\(error))."
+                    return (false, state.changed())
+                }
+                if state.live { emit(.plan(state.planSoFar)) }
+                return (true, state.changed())
+            case .drop(let index):
+                guard state.entries.indices.contains(index) else {
+                    state.failure = "The plan tried to drop a step that doesn't exist."
+                    return (false, state.changed())
+                }
+                let dropped = state.entries.remove(at: index)
+                state.droppedIDs.insert(dropped.id)
+                if state.live { emit(.plan(state.planSoFar)) }
                 return (true, state.changed())
             case .end(let reply, let more):
                 let trimmed = reply?.trimmingCharacters(in: .whitespacesAndNewlines)

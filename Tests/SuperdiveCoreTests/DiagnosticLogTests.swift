@@ -489,7 +489,7 @@ import Testing
 
         let review = try #require(records.first { $0.kind == .review })
         #expect(review.stepKind == .type)
-        #expect(review.confirmMode == .explicit)
+        #expect(review.confirmMode == .countdown)
         #expect(review.reviewResult == .approved)
         #expect((review.waitMs ?? 0) >= 20)
         #expect(review.appClass == .appKit)

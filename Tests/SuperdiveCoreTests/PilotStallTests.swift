@@ -86,14 +86,14 @@ private struct SlowOneShotBrain: Brain {
         #expect(await run(rig) == .failed("Couldn't finish: The Brain went quiet for 100 ms."))
     }
 
-    @Test func aRiskyStepWhoseTrailerNeverComesReplansWithoutAsking() async {
+    @Test func aRiskyStepWhoseTrailerNeverComesWithdrawsAndReplansWithoutActing() async {
         let never = Gate()
         let send = Step(kind: .click, target: "the Send button", risky: true)
         let brain = StreamingBrain([[.step(send), .hold(never), .end()], [.end(reply: "Not sent.")]])
         let rig = PilotRig(reflexes: readyReflexes(), brain: brain) { $0.turnStallTimeout = .milliseconds(100) }
         let outcome = await run(rig, "write to Anna and send it")
         #expect(outcome == .done("Not sent."))
-        #expect(rig.guardian.modes.get().isEmpty)
+        #expect(rig.events.get().contains(.confirmWithdrawn), "the streamed review card is withdrawn when the turn stalls")
         #expect(rig.hands.actions.get().isEmpty)
         #expect(brain.requests.get().last?.replanReason == "The Brain went quiet for 100 ms.")
     }
@@ -487,6 +487,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.locateDetail = .glance
         custom.verifyDetail = .look
         custom.sensitiveApps = ["com.example.vault"]
+        custom.knownRecipients = ["anna@example.com"]
         custom.slowTypingApps = ["com.example.slow"]
         custom.backgroundModeEnabled = true
         custom.allowPrivateBackgroundClicks = true

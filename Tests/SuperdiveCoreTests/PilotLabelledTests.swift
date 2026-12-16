@@ -100,7 +100,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         let labelled = PilotRig(reflexes: unsureReflexes())
         labelled.ax.find([menuItem(1, "Share", x: 600)])
         _ = await labelled.run("click the Share icon in the menu bar")
-        #expect(labelled.guardian.modes.get() == [.explicit])
+        #expect(labelled.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(labelled.hands.actions.get() == [clicked(612, 12)])
 
         // Jev's risk verdict still counts when the box was no use.
@@ -109,7 +109,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         judged.guardian.answer.set(false)
         let outcome = await judged.run("click the Wi-Fi icon in the menu bar")
         #expect(outcome == .stopped("Stopped. Nothing sent."))
-        #expect(judged.guardian.modes.get() == [.explicit])
+        #expect(judged.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(judged.hands.actions.get().isEmpty)
     }
 
@@ -121,7 +121,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         rig.guardian.answer.set(false)
         let outcome = await rig.run("click the Notes icon in the menu bar")
         #expect(outcome == .stopped("Stopped. Nothing sent."))
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.hands.actions.get().isEmpty)
     }
 
@@ -365,14 +365,14 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
 
         // Delete All: risky by its label.
         let labelled = await relocated(onto: "Delete All", reflexes: centredReflexes())
-        #expect(labelled.guardian.modes.get() == [.explicit, .explicit])
+        #expect(labelled.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(labelled.hands.actions.get().isEmpty)
 
         // Archive, which only Jev sees as risky here: risk is judged again on the look that found it.
         let judged = await relocated(onto: "Archive", reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target != nil ? .found(obs, x: 0.5, y: 0.5, risk: ask.risk == nil ? nil : 0.9) : .done(obs)
         })
-        #expect(judged.guardian.modes.get() == [.explicit, .explicit])
+        #expect(judged.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(judged.hands.actions.get().isEmpty)
     }
 
@@ -403,11 +403,11 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         }
 
         let otherRow = await relocated("Delete", toRow: 0.3, window: "Anna Kask")
-        #expect(otherRow.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherRow.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(otherRow.hands.actions.get().isEmpty)
 
         let otherConversation = await relocated("Send", toRow: 0.5, window: "Bob Tamm")
-        #expect(otherConversation.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherConversation.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(otherConversation.hands.actions.get().isEmpty)
     }
 
@@ -432,11 +432,11 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         }
 
         let otherConversation = await changedDuringTheAsk { $0.windowTitle.set("Bob Tamm") }
-        #expect(otherConversation.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherConversation.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(otherConversation.hands.actions.get().isEmpty)
 
         let otherApp = await changedDuringTheAsk { $0.windowOwnerAnswer.set { _ in "com.tinyspeck.slackmacgap" } }
-        #expect(otherApp.guardian.modes.get() == [.explicit, .explicit])
+        #expect(otherApp.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(otherApp.hands.actions.get().isEmpty)
     }
 
@@ -458,7 +458,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
             }
         }
         #expect(await rig.run("click the Send button") == .stopped("Stopped. Nothing sent."))
-        #expect(rig.guardian.modes.get() == [.explicit, .explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(rig.hands.actions.get().isEmpty)
     }
 
@@ -540,7 +540,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         rig.eyes.changedAnswers.set([true])
         rig.guardian.onConfirm.set { [title = rig.ax.windowTitle] _ in title.set("(5) Inbox - anna@example.com - Gmail") }
         #expect(await rig.run("click the Send button") == .done(nil))
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.hands.actions.get() == [clicked(510, 500)])
     }
 
@@ -1348,7 +1348,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         corrected.ax.elements.set([button(1, "Reply", CGRect(x: 470, y: 480, width: 60, height: 40))])
         corrected.ax.find([button(7, "Delete", CGRect(x: 530, y: 480, width: 40, height: 40))])
         _ = await corrected.run("click the Delete button")
-        #expect(corrected.guardian.modes.get() == [.explicit])
+        #expect(corrected.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(corrected.hands.actions.get() == [clicked(550, 500)])
 
         // Nothing under the box, and the Guard is declined: nothing is clicked.
@@ -1356,7 +1356,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         found.ax.find([button(7, "Delete", CGRect(x: 530, y: 480, width: 40, height: 40))])
         found.guardian.answer.set(false)
         #expect(await found.run("click the Delete button") == .stopped("Stopped. Nothing sent."))
-        #expect(found.guardian.modes.get() == [.explicit])
+        #expect(found.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(found.hands.actions.get().isEmpty)
     }
 

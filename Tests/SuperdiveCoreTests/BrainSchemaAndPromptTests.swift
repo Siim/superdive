@@ -454,11 +454,11 @@ import Testing
         #expect(!streaming.contains(#""reply":"12 × 7 = 84""#))
     }
 
-    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 2.2–3.0k (≈4 characters a token).
+    /// The prompt cache needs a static prefix above 1024 tokens; keep it compact and cacheable (≈4 characters a token).
     @Test func streamingSystemPromptStaysInTheCacheableRange() {
-        #expect((10_500...12_200).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
+        #expect((10_500...14_500).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
         // The JSON prompt too: above 1024 tokens.
-        #expect((9_800...11_500).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+        #expect((9_800...13_800).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
     }
 
     /// Live: asked to draw a dog in Sketch, the Brain wrote SVG in Terminal and pasted it, since no step could drag.

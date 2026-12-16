@@ -39,6 +39,10 @@ final class Gate: @unchecked Sendable {
 /// What one scripted turn does, in order.
 enum Beat: Sendable {
     case step(Step)
+    /// Amends an already-streamed step at `index`.
+    case replace(index: Int, Step)
+    /// Drops an already-streamed step at `index`.
+    case drop(index: Int)
     case end(reply: String? = nil, more: Bool = false)
     /// Holds the stream until the test opens the gate.
     case hold(Gate)
@@ -134,6 +138,8 @@ final class GatedSession: BrainSession, @unchecked Sendable {
                     if Task.isCancelled { break }
                     switch beat {
                     case .step(let step): continuation.yield(.step(step))
+                    case .replace(let index, let step): continuation.yield(.replace(index: index, step))
+                    case .drop(let index): continuation.yield(.drop(index: index))
                     case .end(let reply, let more):
                         ends.mutate { $0 += 1 }
                         ended.set(true)

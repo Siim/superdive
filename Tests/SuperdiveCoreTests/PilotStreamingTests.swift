@@ -39,29 +39,155 @@ private let request = "select everything and then bold it"
         #expect(rig.reflexes.routeCalls.get() == 0)
     }
 
-    // MARK: Risky barrier
+    // MARK: Fast streamed review card (G11)
 
-    @Test func riskyStepReachesTheGuardOnlyAfterTheTrailer() async {
+    @Test func riskyStepShowsCardImmediatelyWhileTurnStreamsAndWaitsForTrailerToFire() async {
         let trailer = Gate()
         let send = Step(kind: .click, target: "the Send button", risky: true)
         let brain = StreamingBrain([[.step(send), .hold(trailer), .end()]])
         let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
         let endSeenAtConfirm = Locked<Bool?>(nil)
+        let actionsBeforeTrailer = Locked<Int?>(nil)
         rig.guardian.onConfirm.set { _ in
             endSeenAtConfirm.set((brain.sessions.get().first?.endsYielded.get() ?? 0) > 0)
-            // A Pilot without the barrier gets here with the trailer still held; let it finish.
-            trailer.open()
         }
-        // A Pilot with the barrier says it is waiting for the whole plan; only then does the trailer arrive.
+        // After early approval, Pilot still waits for the turn trailer before firing the risky action.
         let events = rig.events
+        let hands = rig.hands
         Task {
             while !events.get().contains(.note(Pilot.waitingForPlanNote)) { await Task.yield() }
+            actionsBeforeTrailer.set(hands.actions.get().count)
             trailer.open()
         }
         let outcome = await rig.run("write to Anna and send it")
         #expect(outcome == .done(nil))
-        #expect(endSeenAtConfirm.get() == true)
+        #expect(endSeenAtConfirm.get() == false, "review card must appear as soon as grounded, before the trailer")
+        #expect(actionsBeforeTrailer.get() == 0, "risky action must not fire before the trailer confirms it")
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.hands.actions.get().count == 1)
+    }
+
+    @Test func amendedStepWhileCardIsOpenWithdrawsCardAndRequiresFreshExplicitApproval() async {
+        let amend = Gate(), holdFirst = Gate()
+        let original = Step(kind: .click, target: "the Send button", risky: true)
+        let amended = Step(kind: .click, target: "the Send to Everyone button", risky: true)
+        let brain = StreamingBrain([[.step(original), .hold(amend), .replace(index: 0, amended), .end()]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        let calls = Locked(0)
+        let firstCancelled = Locked(false)
+        rig.guardian.handler.set { _, _ in
+            let call = calls.mutate { n -> Int in n += 1; return n }
+            if call == 1 {
+                amend.open()
+                await holdFirst.wait()
+                firstCancelled.set(Task.isCancelled)
+                return false
+            }
+            return true
+        }
+        let outcome = await rig.run("write to Anna and send it")
+        #expect(outcome == .done(nil))
+        #expect(firstCancelled.get(), "withdrawing the card cancels the open review")
+        #expect(rig.events.get().contains(.confirmWithdrawn))
+        #expect(rig.guardian.steps.get().map(\.target) == ["the Send button", "the Send to Everyone button"])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .explicit],
+                "an amended step requires fresh explicit approval")
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
+    @Test func amendedStepAfterEarlyApprovalDoesNotFireAndRequiresFreshExplicitApproval() async {
+        let amend = Gate()
+        let original = Step(kind: .click, target: "the Send button", risky: true)
+        let amended = Step(kind: .click, target: "the Send to Everyone button", risky: true)
+        let brain = StreamingBrain([[.step(original), .hold(amend), .replace(index: 0, amended), .end()]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        let actionsBeforeAmend = Locked<Int?>(nil)
+        let events = rig.events
+        let hands = rig.hands
+        Task {
+            while !events.get().contains(.note(Pilot.waitingForPlanNote)) { await Task.yield() }
+            actionsBeforeAmend.set(hands.actions.get().count)
+            amend.open()
+        }
+        let outcome = await rig.run("write to Anna and send it")
+        #expect(outcome == .done(nil))
+        #expect(actionsBeforeAmend.get() == 0, "original step never fires before trailer")
+        #expect(rig.events.get().contains(.confirmWithdrawn))
+        #expect(rig.guardian.steps.get().map(\.target) == ["the Send button", "the Send to Everyone button"])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .explicit])
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
+    @Test func droppedStepWhileCardIsOpenWithdrawsCardAndNeverFires() async {
+        let drop = Gate(), holdCard = Gate()
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        let brain = StreamingBrain([[.step(send), .hold(drop), .drop(index: 0), .step(keyStep("cmd+b")), .end()]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        let cancelled = Locked(false)
+        rig.guardian.handler.set { _, _ in
+            drop.open()
+            await holdCard.wait()
+            cancelled.set(Task.isCancelled)
+            return false
+        }
+        let outcome = await rig.run("write to Anna and send it")
+        #expect(outcome == .done(nil))
+        #expect(cancelled.get())
+        #expect(rig.events.get().contains(.confirmWithdrawn))
+        #expect(rig.hands.actions.get() == [pressed("cmd+b")], "dropped risky step never fires")
+    }
+
+    @Test func droppedStepAfterEarlyApprovalNeverFires() async {
+        let drop = Gate()
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        let brain = StreamingBrain([[.step(send), .hold(drop), .drop(index: 0), .end(reply: "Skipped send.")]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        let events = rig.events
+        Task {
+            while !events.get().contains(.note(Pilot.waitingForPlanNote)) { await Task.yield() }
+            drop.open()
+        }
+        let outcome = await rig.run("write to Anna and send it")
+        #expect(outcome == .done("Skipped send."))
+        #expect(rig.events.get().contains(.confirmWithdrawn))
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func truncatedTurnWithoutTrailerWithdrawsCardAndNeverFires() async {
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+
+        // (a) Truncates after early approval: step never fires, card is withdrawn, re-plans.
+        let cutAfterApprove = Gate()
+        let early = PilotRig(reflexes: readyReflexes(), brain: StreamingBrain([
+            [.step(send), .hold(cutAfterApprove)],
+            [.end(reply: "Recovered.")],
+        ]))
+        let events = early.events
+        Task {
+            while !events.get().contains(.note(Pilot.waitingForPlanNote)) { await Task.yield() }
+            cutAfterApprove.open()
+        }
+        #expect(await early.run("write to Anna and send it") == .done("Recovered."))
+        #expect(early.events.get().contains(.confirmWithdrawn))
+        #expect(early.hands.actions.get().isEmpty)
+
+        // (b) Truncates while card is still open: card is cancelled & withdrawn, step never fires, re-plans.
+        let cutWhileOpen = Gate(), holdCard = Gate()
+        let cancelled = Locked(false)
+        let openRig = PilotRig(reflexes: readyReflexes(), brain: StreamingBrain([
+            [.step(send), .hold(cutWhileOpen)],
+            [.end(reply: "Recovered.")],
+        ]))
+        openRig.guardian.handler.set { _, _ in
+            cutWhileOpen.open()
+            await holdCard.wait()
+            cancelled.set(Task.isCancelled)
+            return false
+        }
+        #expect(await openRig.run("write to Anna and send it") == .done("Recovered."))
+        #expect(cancelled.get())
+        #expect(openRig.events.get().contains(.confirmWithdrawn))
+        #expect(openRig.hands.actions.get().isEmpty)
     }
 
     @Test func aRelocatedRiskyControlIsGuardedEvenAfterAHarmlessFirstHit() async {
@@ -77,7 +203,7 @@ private let request = "select everything and then bold it"
             ax.elements.set([button(2, "Delete Forever", CGRect(x: 470, y: 480, width: 80, height: 40))])
         }
         _ = await rig.run("click the first toolbar button")
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.hands.actions.get().count == 1)
     }
 
@@ -114,22 +240,23 @@ private let request = "select everything and then bold it"
     }
 
     @Test func riskyStepOfATurnThatDiesBeforeItsTrailerNeverActs() async {
-        let trailer = Gate(), located = Gate()
+        let trailer = Gate(), holdCard = Gate()
         let send = Step(kind: .click, target: "the Send button", risky: true)
         let brain = StreamingBrain([
             [.step(send), .hold(trailer), .fail("bad line")],
             [.end(reply: "Couldn't send.")],
         ])
-        let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
-            if ask.target != nil { located.open() }
-            return ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
-        }, brain: brain)
-        Task {
-            await located.wait()
+        let cancelled = Locked(false)
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        rig.guardian.handler.set { _, _ in
             trailer.open()
+            await holdCard.wait()
+            cancelled.set(Task.isCancelled)
+            return false
         }
         _ = await rig.run("write to Anna and send it")
-        #expect(rig.guardian.modes.get().isEmpty)
+        #expect(cancelled.get(), "review card is withdrawn when the turn dies")
+        #expect(rig.events.get().contains(.confirmWithdrawn))
         #expect(rig.hands.actions.get().isEmpty)
         #expect(brain.requests.get().count == 2)
         #expect(brain.requests.get().last?.replanReason?.contains("bad line") == true)

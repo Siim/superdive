@@ -135,7 +135,7 @@ final class OverlayModel {
         case .clearDrawings:
             clearDrawings()
             fadeAnnotation()
-        case .stepFinished:
+        case .stepFinished, .confirmWithdrawn:
             fadeTarget()
             if var cursor = agentCursor, cursor.shown, cursor.gesture == .type {
                 cursor.gesture = .move

@@ -180,9 +180,17 @@ public actor Pilot {
     private var known: Known?
     /// The step being attempted: what an action the user cut off was for (`fire`).
     private var stepInFlight: Step?
+    /// The index and monotonic id of the current turn step in `feed`, so `approve` and `fire` detect if the rest of
+    /// the streaming turn amends, drops or fails it.
+    private var currentStepRef: (index: Int, id: Int)?
     /// The step in flight was cleared as risky (it may send or delete): any part of it that lands counts as fired
     /// (`firedRisky`), also when the user cuts it off part-way or Stop ends it mid-way, so Stop never says "Nothing sent".
     private var riskyInFlight = false
+    /// Normalized recipients approved in this Pilot instance (across tasks; cleared on screen lock).
+    private var approvedRecipients: Set<String> = []
+    /// Recipient text typed into a To/Recipient field during the current task, for detecting unverified recipients when
+    /// Accessibility can't read the field back.
+    private var planTypedRecipient: String?
     /// The Pilot's last action was select-all (cmd+a): a delete now deletes everything selected (`SafetyRules`).
     private var selectedAll = false
     /// The re-plan under way is the user's doing: they cut an action off part-way (`replan(after:)`). It doesn't count
@@ -559,10 +567,11 @@ public actor Pilot {
         }
     }
 
-    /// Forgets every ended task, and a turn planned ahead that heard of them (the screen locked: whoever unlocks
-    /// starts afresh).
+    /// Forgets every ended task, approved recipients, and a turn planned ahead that heard of them (the screen locked:
+    /// whoever unlocks starts afresh).
     public func forgetRecentTasks() async {
         recent.removeAll()
+        approvedRecipients.removeAll()
         await discardSpeculation()
     }
 
@@ -638,7 +647,9 @@ public actor Pilot {
         focusDoubt = nil
         known = nil
         stepInFlight = nil
+        currentStepRef = nil
         riskyInFlight = false
+        planTypedRecipient = nil
         selectedAll = false
         replanByUser = false
         loadingReplan = false
@@ -1062,6 +1073,8 @@ public actor Pilot {
         /// Plans this task (the Grammar or Router plan counts). Risky steps from the second plan on need an explicit OK.
         var plans = 1
         var index = 0, replans = 0
+        /// Step indices amended mid-turn: their replacement always requires fresh explicit approval.
+        var amendedIndices: Set<Int> = []
         var reply: String?
         var turnSaid: String?
         var restyleFallbackReply: String?
@@ -1086,7 +1099,7 @@ public actor Pilot {
             }
             let replan: (reason: String, look: Bool, display: Int?)
             let turn = current
-            switch try await waitOn(turn, { try await turn.item(at: index, until: $0) }) {
+            switch try await waitOn(turn, { try await turn.entry(at: index, until: $0) }) {
             case .end(let turnReply, let more):
                 currentStepIndex = nil
                 await recordActiveTurnIfNeeded()
@@ -1109,6 +1122,7 @@ public actor Pilot {
                 userDirected = false
                 index = 0
                 lastStepDisplay = nil
+                amendedIndices = []
                 verified = unmet == nil
                 continue
             case .failed(let reason):
@@ -1119,7 +1133,7 @@ public actor Pilot {
                 replan = (reason, false, nil)
                 locateAsk = false
                 loadingReplan = false
-            case .step(let step):
+            case .step(let step, let stepID):
                 try checkLimits()
                 currentStepIndex = index
                 let shown = Self.forDisplay(step)
@@ -1129,7 +1143,11 @@ public actor Pilot {
                 failedCondition = nil
                 failedDisplay = nil
                 lastStepDisplay = step.display
-                switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
+                currentStepRef = (index: index, id: stepID)
+                let stepResult = try await runStep(step, userDirected: userDirected,
+                                                   explicitOnly: plans > 1 || amendedIndices.contains(index))
+                currentStepRef = nil
+                switch stepResult {
                 case .done:
                     emit(.stepFinished(index: index))
                     let rejectedRestyle = restyleReply?.rejected == true
@@ -1165,6 +1183,14 @@ public actor Pilot {
                     unmetCondition = nil
                     unmetDisplay = nil
                     index += 1
+                    continue
+                case .amended:
+                    // The rest of the streaming turn replaced this step: re-read index and require fresh explicit approval.
+                    amendedIndices.insert(index)
+                    continue
+                case .dropped:
+                    // The rest of the streaming turn dropped this step: re-read index for whatever follows or `.end`.
+                    amendedIndices.remove(index)
                     continue
                 case .declined:
                     return stopped()
@@ -1225,6 +1251,7 @@ public actor Pilot {
             userDirected = false
             index = 0
             lastStepDisplay = nil
+            amendedIndices = []
             turnSaid = nil
             restyleFallbackReply = nil
             verified = unmet == nil
@@ -1295,7 +1322,7 @@ public actor Pilot {
     // MARK: - Steps
 
     private enum StepResult: Equatable {
-        case done, skipped, declined
+        case done, skipped, declined, amended, dropped
         /// The task cannot proceed and ends cleanly with this message (e.g. background step declined twice).
         case failed(String)
         /// Ask the Brain again. `look` re-plans on a sharper screenshot (the target couldn't be found).
@@ -1340,6 +1367,10 @@ public actor Pilot {
                     return .declined
                 case .failed(let message):
                     return .failed(message)
+                case .amended:
+                    return .amended
+                case .dropped:
+                    return .dropped
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     return .replan(reason, look: look)
                 }
@@ -1399,6 +1430,10 @@ public actor Pilot {
                 try await settleAfterAction()
             } catch is Interrupted {
                 // Paused since the step last looked: it looks again instead of scrolling on what it saw before.
+            } catch is StepChanged {
+                return .amended
+            } catch is StepDropped {
+                return .dropped
             } catch let died as TurnDied {
                 return .replan(died.reason)
             } catch let cut as PartlyDone {
@@ -1447,6 +1482,12 @@ public actor Pilot {
                 break
             } catch let unknown as OutcomeUnknown {
                 result = .replan("Did \"\(step.summary)\" (\(unknown.technique.rawValue)): fired, outcome unknown.", look: true)
+                break
+            } catch is StepChanged {
+                result = .amended
+                break
+            } catch is StepDropped {
+                result = .dropped
                 break
             } catch let died as TurnDied {
                 result = .replan(died.reason)
@@ -1786,36 +1827,58 @@ public actor Pilot {
                 && Focus(element: focused, window: place.window, pid: place.pid, app: place.app).isSamePlace(as: place)
             let sends = chord.key == "return" && !loadsAddress
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
+            let isSend = sends || [front?.bundleID, focus].contains { SafetyRules.isSendChord(chord, app: $0) }
+            let payment: Bool
+            if SafetyRules.mayConfirmPayment(step: step, label: focused?.label) {
+                let windowTitle: String?
+                if let existing = place.window {
+                    windowTitle = existing
+                } else {
+                    windowTitle = await ports.accessibility.focusedWindowTitle()
+                }
+                if SafetyRules.isPaymentPage(window: windowTitle, app: front?.name) {
+                    payment = true
+                } else {
+                    let elements = await paymentElements(for: front)
+                    payment = SafetyRules.isPaymentPage(window: windowTitle, elements: elements, app: front?.name)
+                }
+            } else {
+                payment = false
+            }
+            let recipient = isSend && !payment ? await ports.accessibility.recipientFieldValue() : nil
+            let newRecipient = isSend && !payment ? isNewRecipient(recipient) : false
             // Deletes and sends by key are risky by rule, whatever the plan says, in the app in front or the one with
             // the keyboard focus, and so is a delete after select-all unless it only clears a text field. Deleting
             // several selected items is, whatever the key: plain Delete in Mail's message list deletes all of them.
             // That shows how many, on a card that never counts down.
             let wipes = selectedAll && deletes && !SafetyRules.clearsOnlyAField(focused)
-            let sendChord = [front?.bundleID, focus].contains { SafetyRules.isSend(chord, app: $0) }
-            let isSend = sends || sendChord || (step.risky && chord.key == "return")
-            let sensitiveFindings: [SensitiveDataScanner.Finding] = isSend
+            let sendForSensitive = isSend || (step.risky && chord.key == "return")
+            let sensitiveFindings: [SensitiveDataScanner.Finding] = sendForSensitive
                 ? SensitiveDataScanner.unique(typedSensitive + (await focusedSensitiveFindings()))
                 : []
             let hasSensitive = !sensitiveFindings.isEmpty
-            let flagged = step.risky || sends || wipes
+            let flagged = step.risky || sends || wipes || payment
                 || [front?.bundleID, focus].contains { SafetyRules.isRisky(chord, app: $0) }
             let many = deletes && !SafetyRules.editsText(focused)
                 ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
             let risky = flagged || many != nil || hasSensitive
-            let explicitly = many != nil || SafetyRules.isEditorTerminal(focused) || hasSensitive
+            let editorTerminal = SafetyRules.isEditorTerminal(focused)
+            let explicitly = many != nil || payment || newRecipient || editorTerminal || hasSensitive
             let sensitive = explicitly || isSensitive(front, owners: [place.owner])
-            if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many,
+            if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
                                      sensitiveFindings: sensitiveFindings) {
                 let asked = hasSensitive ? Self.highlightingSensitive(step, findings: sensitiveFindings) : step
                 if hasSensitive { emit(.note(Self.sensitiveNote(sensitiveFindings))) }
-                guard try await approve(asked, risky: risky, app: front, owners: [place.owner], explicitly: explicitly,
+                guard try await approve(asked, risky: risky, app: front, owners: [place.owner],
+                                        sensitiveContext: editorTerminal || hasSensitive, explicitly: explicitly,
                                         explicitOnly: explicitOnly, previewRegion: focused?.frame) else { return .declined }
-                clearance.cleared(risky: risky, sensitive: sensitive, many: many,
+                clearance.cleared(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
                                   sensitiveFindings: sensitiveFindings,
                                   mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly))
                 // The OK may take long (a countdown): a delete is judged again on the selection as it is right before
-                // its key goes down, and a send re-checks whether sensitive data appeared meanwhile.
-                if (deletes || isSend), risky || sensitive { continue }
+                // its key goes down, and a send re-checks whether recipient or sensitive data changed meanwhile.
+                if (deletes || sendForSensitive), risky || sensitive { continue }
+                if isSend && !payment, await accessibility.recipientFieldValue() != recipient { continue }
             }
             if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
             riskyInFlight = risky
@@ -1834,6 +1897,7 @@ public actor Pilot {
             diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
                                          risky: risky, appClass: classify(front ?? taskApp))
             if risky { firedRisky = true }
+            if isSend && !payment { rememberApprovedRecipient(recipient) }
             return try await verifyDone(step, refire: nil)
         }
     }
@@ -1856,25 +1920,27 @@ public actor Pilot {
 
     /// What the Guard has cleared of a step that is judged again before it fires (a click's target found again, a key
     /// after a pause). A check that raises the stakes asks again: a risky step the Guard wasn't asked about, a sensitive
-    /// one whose OK wasn't explicit (a countdown for a risky label doesn't cover it), or a delete of several selected
-    /// items whose number isn't the one the Guard saw (the user selected more, or others, meanwhile).
+    /// one whose OK wasn't explicit (a countdown for a risky label doesn't cover it), a delete of several selected
+    /// items whose number isn't the one the Guard saw, or a send whose recipient changed meanwhile.
     private struct Clearance {
         /// Through `approve` at all (a step that needs no Guard passes it at once).
         var asked = false
         var guarded = false
         var explicitOK = false
         var many: ManyItems?
+        var recipient: String?
         var sensitiveFindings: [SensitiveDataScanner.Finding] = []
 
-        func needsAsking(risky: Bool, sensitive: Bool, many: ManyItems?,
+        func needsAsking(risky: Bool, sensitive: Bool, many: ManyItems?, recipient: String? = nil,
                          sensitiveFindings: [SensitiveDataScanner.Finding] = []) -> Bool {
             let needsGuard = risky || sensitive
             return !asked || (needsGuard && !guarded) || (sensitive && !explicitOK)
                 || (many != nil && many != self.many)
+                || (needsGuard && recipient != self.recipient)
                 || (!sensitiveFindings.isEmpty && sensitiveFindings != self.sensitiveFindings)
         }
 
-        mutating func cleared(risky: Bool, sensitive: Bool, many: ManyItems?,
+        mutating func cleared(risky: Bool, sensitive: Bool, many: ManyItems?, recipient: String? = nil,
                               sensitiveFindings: [SensitiveDataScanner.Finding] = [], mode: ConfirmMode) {
             let needsGuard = risky || sensitive
             asked = true
@@ -1882,6 +1948,7 @@ public actor Pilot {
             explicitOK = explicitOK || (needsGuard && mode == .explicit)
             if needsGuard {
                 self.many = many
+                self.recipient = recipient
                 self.sensitiveFindings = sensitiveFindings
             }
         }
@@ -1906,6 +1973,10 @@ public actor Pilot {
         var approvedMany: ManyItems?
         /// The sensitive findings that OK covers sending: new or changed sensitive data asks again explicitly.
         var approvedSensitive: [SensitiveDataScanner.Finding] = []
+        /// The recipient field value that OK covers sending to: a change meanwhile asks again.
+        var approvedRecipient: String?
+        /// Whether the last OK was explicit (a countdown doesn't cover a control that became explicit on re-locate).
+        var approvedExplicit = false
         /// What a click at `approved`'s point landed on as the Guard was asked (`Landing`). The click goes on that OK only
         /// while it still does, after a re-locate that finds the same control too: never on another control that came
         /// on top there since (Don't Save over Save, in the same app).
@@ -1979,11 +2050,30 @@ public actor Pilot {
             }
             let sensitiveFindings = SensitiveDataScanner.unique(rawFindings)
             let hasSensitive = !sensitiveFindings.isEmpty
-            let risky = flagged || many != nil || hasSensitive
+            let directPayment = SafetyRules.isPaymentControl(label: label, target: target)
+            let payment: Bool
+            if directPayment {
+                payment = true
+            } else if SafetyRules.mayConfirmPayment(step: step, label: label, flagged: flagged) {
+                let windowTitle = await accessibility.focusedWindowTitle()
+                if SafetyRules.isPaymentPage(window: windowTitle, app: app?.name) {
+                    payment = true
+                } else {
+                    let elements = await paymentElements(for: app)
+                    payment = SafetyRules.isPaymentPage(window: windowTitle, elements: elements, app: app?.name)
+                }
+            } else {
+                payment = false
+            }
+            let sends = !payment && (RiskWords.sends(label) || Self.sends(target))
+            let recipient = sends ? await accessibility.recipientFieldValue() : nil
+            let newRecipient = sends ? isNewRecipient(recipient) : false
+            let risky = flagged || many != nil || payment || hasSensitive
+            let explicitly = many != nil || payment || newRecipient || hasSensitive
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart, and what a click there
             /// landed on then (`landed`).
-            var given: (window: String?, owners: [String?], landing: Landing?)?
+            var given: (window: String?, owners: [String?], landing: Landing?, recipient: String?)?
             if risky || isSensitive(app, owners: owners) {
                 let here = await destination(of: located)
                 let window = here.window
@@ -1992,8 +2082,12 @@ public actor Pilot {
                 let owners = [located.owner] + here.owners
                 let found = (role: located.element?.role, label: label, point: located.point, window: window,
                              owners: owners, app: app)
-                if (approved.map({ $0 != found }) ?? true) || (many != nil && many != approvedMany)
-                    || (hasSensitive && sensitiveFindings != approvedSensitive) {
+                let needsExplicit = explicitly || isSensitive(app, owners: owners)
+                if (approved.map({ $0 != found }) ?? true)
+                    || (many != nil && many != approvedMany)
+                    || (hasSensitive && sensitiveFindings != approvedSensitive)
+                    || (sends && recipient != approvedRecipient)
+                    || (needsExplicit && !approvedExplicit) {
                     let landing = await landing(at: located.point)
                     // The card says it deletes, and how many, whatever the control's label says ("Move to Bin").
                     var asked = Self.asFound(step, label: label, owners: owners, app: app)
@@ -2004,16 +2098,18 @@ public actor Pilot {
                     }
                     let preview = Grounding.refineRegion(around: rect, display: located.observation.frame.displayFrame)
                     guard try await approve(asked, risky: risky, app: app, owners: owners,
-                                            explicitly: many != nil || hasSensitive,
+                                            sensitiveContext: hasSensitive, explicitly: explicitly,
                                             explicitOnly: explicitOnly, previewRegion: preview) else {
                         return .declined
                     }
                     approved = found
                     approvedMany = many
                     approvedSensitive = sensitiveFindings
+                    approvedRecipient = recipient
+                    approvedExplicit = confirmMode(sensitive: needsExplicit, explicitOnly: explicitOnly) == .explicit
                     landed = landing
                 }
-                given = (here.window, here.owners, landed)
+                given = (here.window, here.owners, landed, recipient)
             }
 
             // FIRE only on a verdict that still matches the screen, and with an OK only where it was given: the same
@@ -2027,7 +2123,8 @@ public actor Pilot {
             if let given {
                 let now = await destination(of: located)
                 let landing = await landing(at: located.point)
-                elsewhere = (window: now.window, owners: now.owners, landing: landing) != given
+                let currentRecipient = sends ? await ports.accessibility.recipientFieldValue() : nil
+                elsewhere = (window: now.window, owners: now.owners, landing: landing, recipient: currentRecipient) != given
             }
             // So is a delete whose selection the user changed while the Guard asked (a countdown is long): several
             // items, or another number of them, than the OK covers asks again.
@@ -2071,6 +2168,7 @@ public actor Pilot {
             // A click on a control that sends counts as sent whether or not it was judged risky (no label to read, a
             // low risk score): a Stop never says "Nothing sent" after it, and a send planned again keeps its check.
             if risky || Self.sends(target) { firedRisky = true }
+            if sends { rememberApprovedRecipient(recipient) }
             report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                    ground: located.groundTime, act: lastActDuration)
             diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
@@ -2210,7 +2308,10 @@ public actor Pilot {
             let deletes = SafetyRules.deletesSelection(label: label, target: target)
                 || SafetyRules.deletesSelection(label: endLabel, target: target)
             let many = deletes ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
-            let risky = flagged || many != nil
+            let payment = SafetyRules.isPaymentControl(label: label, target: target)
+                || SafetyRules.isPaymentControl(label: endLabel, target: nil)
+            let risky = flagged || many != nil || payment
+            let explicitly = many != nil || payment
             let controls = [ends.start?.role, label, ends.end?.role, endLabel]
             /// Where the OK was given, read as right before the drag (`dragEnds`).
             var given: (window: String?, owners: [String?], controls: [String?])?
@@ -2223,7 +2324,7 @@ public actor Pilot {
                     // It says it deletes, and how many, whatever the ends' labels say (a Trash with none to read).
                     var asked = Self.asFound(step, label: shown, owners: owners, app: app)
                     if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
-                    guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: many != nil,
+                    guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: explicitly,
                                             explicitOnly: explicitOnly) else {
                         return .declined
                     }
@@ -2445,12 +2546,32 @@ public actor Pilot {
         let mailComposeBody = mailBodySnapshot != nil
         let sends = breaksLine && !mailComposeBody
             ? await mightSend(userDirected: userDirected, app: app, owners: owners) : false
+        let payment: Bool
+        if breaksLine, !mailComposeBody, !SendApps.matches(app?.name) {
+            let windowTitle: String?
+            if let existing = given.window ?? place?.window {
+                windowTitle = existing
+            } else {
+                windowTitle = await accessibility.focusedWindowTitle()
+            }
+            if SafetyRules.isPaymentPage(window: windowTitle, app: app?.name) {
+                payment = true
+            } else {
+                let elements = await paymentElements(for: app)
+                payment = SafetyRules.isPaymentPage(window: windowTitle, elements: elements, app: app?.name)
+            }
+        } else {
+            payment = false
+        }
+        let recipient = sends && !payment ? await accessibility.recipientFieldValue() : nil
+        let newRecipient = sends && !payment ? isNewRecipient(recipient) : false
         // Scan text to type locally for sensitive data (cards, IBANs, API keys, secrets, IDs). Any hit forces an
         // explicit Guard card (never a countdown) with a safely masked highlight.
         let textFindings = SafetyRules.sensitiveData(in: text).map(\.finding)
         let sensitiveFindings = SensitiveDataScanner.unique(sends ? textFindings + typedSensitive : textFindings)
         let hasSensitive = !sensitiveFindings.isEmpty
-        let risky = step.risky || sends || hasSensitive
+        let risky = step.risky || sends || payment || hasSensitive
+        let editorTerminal = SafetyRules.isEditorTerminal(field)
         var asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
         if hasSensitive {
             asked = Self.highlightingSensitive(asked, findings: sensitiveFindings)
@@ -2463,7 +2584,8 @@ public actor Pilot {
             field?.frame
         }
         guard try await approve(asked, risky: risky, app: app, owners: owners,
-                                explicitly: SafetyRules.isEditorTerminal(field) || hasSensitive,
+                                sensitiveContext: editorTerminal || hasSensitive,
+                                explicitly: payment || newRecipient || editorTerminal || hasSensitive,
                                 explicitOnly: explicitOnly, previewRegion: previewRegion) else {
             return .declined
         }
@@ -2474,7 +2596,13 @@ public actor Pilot {
             let regionChanged = await eyes.changed(located.box.insetBy(dx: -8, dy: -8),
                                                    since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: app)
-            let elsewhere = await destination(of: located) != given
+            let recipientChanged: Bool
+            if sends && !payment {
+                recipientChanged = await ports.accessibility.recipientFieldValue() != recipient
+            } else {
+                recipientChanged = false
+            }
+            let elsewhere = await destination(of: located) != given || recipientChanged
             if regionChanged || appChanged || elsewhere {
                 report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
                 guard moved < settings.maxRetries else { return .replan("\(step.target ?? "The field") kept moving.") }
@@ -2488,6 +2616,9 @@ public actor Pilot {
             }
         } else if let place, !mailComposeBody, await drifted(from: app, focus: place) {
             return .replan(Self.driftedReason, look: true)
+        } else if sends && !payment, await ports.accessibility.recipientFieldValue() != recipient {
+            guard moved < settings.maxRetries else { return .replan("The recipient changed before typing.") }
+            return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly, moved: moved + 1)
         }
         // Pre-fire re-check when the newline-send guard was skipped for Apple Mail's compose body: focus must still be
         // in that exact same Apple Mail multi-line compose body (same app, owner, element identity, role and place).
@@ -2503,7 +2634,7 @@ public actor Pilot {
         let slow = venue == .foreground && TypingPace.isSlow(app?.bundleID, list: settings.slowTypingApps)
         // What the OK covers, should the focus move part-way: the sensitive apps and editor terminal it was given for.
         let cleared = (apps: ([app?.bundleID] + owners).compactMap { $0 }.filter { isSensitive(nil, owners: [$0]) },
-                       terminal: SafetyRules.isEditorTerminal(field) ? field : nil)
+                       terminal: editorTerminal ? field : nil)
         riskyInFlight = risky
         do {
             try await type(text, into: into, slow: slow, cleared: cleared, mailComposeBody: mailBodySnapshot,
@@ -2520,6 +2651,10 @@ public actor Pilot {
         if risky { firedRisky = true }
         if !textFindings.isEmpty {
             typedSensitive = SensitiveDataScanner.unique(typedSensitive + textFindings)
+        }
+        if sends && !payment { rememberApprovedRecipient(recipient) }
+        if SafetyRules.isRecipientFieldTarget(step.target) || SafetyRules.isRecipientFieldTarget(field?.label) {
+            planTypedRecipient = text
         }
         try await settleAfterAction()
         // Typing is never re-typed. A doneWhen is checked by Jev, as for a click: the field holding the text says
@@ -3288,22 +3423,41 @@ public actor Pilot {
 
     // MARK: - CONFIRM
 
+    private enum ConfirmRace: Sendable {
+        case answered(Bool)
+        case turn(TurnFeed.StepWatch)
+    }
+
     /// `app` is the frontmost app and `owners` the bundle IDs of the apps owning what the step acts on, when known: any
-    /// of them being a sensitive app makes the step sensitive. So does `explicitly` (several items deleted at once, an
-    /// editor's terminal): such a step always needs an explicit OK, whatever the approval mode.
-    private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [], explicitly: Bool = false,
+    /// of them being a sensitive app (or `sensitiveContext`, an editor's terminal or sensitive data) makes the step
+    /// sensitive. `explicitly` (payments, new recipients, several items deleted at once, sensitive data, an editor's
+    /// terminal) forces an explicit OK regardless of the approval mode.
+    ///
+    /// Fast streamed review card (G11): shows the card immediately once grounded, without waiting for the Brain turn's
+    /// trailer. While the turn is still streaming, it watches the turn concurrently:
+    /// - If the rest of the turn amends, drops or fails the step while the card is up, the Guard task is cancelled,
+    ///   `.confirmWithdrawn` is emitted, and the step never runs on that approval.
+    /// - If the user approves before the trailer arrives, it waits for trailer verification before returning; if the
+    ///   step was mutated, dropped or failed before `.end`, `.confirmWithdrawn` is emitted and the step never fires.
+    private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [],
+                         sensitiveContext: Bool = false, explicitly: Bool = false,
                          explicitOnly: Bool, previewRegion: CGRect? = nil) async throws -> Bool {
-        let sensitive = explicitly || isSensitive(app, owners: owners)
+        let sensitive = sensitiveContext || isSensitive(app, owners: owners)
         if sensitive { touchedSensitive = true }
         guard risky || sensitive else { return true }
-        // The Guard sees a step only once its whole turn has arrived: a turn cut off mid-plan re-plans instead.
         if let feed {
-            if !feed.hasEnded { emit(.note(Self.waitingForPlanNote)) }
-            if case .failed(let failure) = try await waitOn(feed, { try await feed.awaitEnd(until: $0) }) {
+            if let stepRef = currentStepRef {
+                switch feed.stepStatus(at: stepRef.index, id: stepRef.id) {
+                case .changed: throw StepChanged()
+                case .dropped: throw StepDropped()
+                case .failed(let failure): throw TurnDied(reason: failure)
+                case .confirmed, nil: break
+                }
+            } else if let failure = feed.failure {
                 throw TurnDied(reason: failure)
             }
         }
-        let mode = confirmMode(sensitive: sensitive, explicitOnly: explicitOnly)
+        let mode = confirmMode(sensitive: sensitive || explicitly, explicitOnly: explicitOnly)
         if venue != .foreground, let preview = await previewFrame(around: previewRegion) {
             emit(.preview(preview))
         }
@@ -3312,14 +3466,92 @@ public actor Pilot {
         inReview = true
         freezeTime()
         let reviewStarted = clockNow()
-        let approved = await ports.guardian.confirm(step, mode: mode)
-        inReview = false
-        let wait = reviewStarted.duration(to: clockNow())
-        unfreezeTime(reschedule: approved)
-        let reviewResult: DiagnosticReviewResult = Task.isCancelled ? .cancelled : (approved ? .approved : .declined)
-        diagnosticsRun?.recordReview(stepKind: step.kind, stepIndex: currentStepIndex, mode: mode, wait: wait,
-                                     result: reviewResult, sensitive: sensitive, appClass: classify(app ?? taskApp))
-        try Task.checkCancellation()
+        func finishReview(reschedule: Bool) -> Duration? {
+            guard inReview else { return nil }
+            inReview = false
+            unfreezeTime(reschedule: reschedule)
+            return reviewStarted.duration(to: clockNow())
+        }
+        defer { _ = finishReview(reschedule: false) }
+        let approved: Bool
+        if let feed, let stepRef = currentStepRef, !feed.hasEnded {
+            let guardian = ports.guardian
+            var answer: Bool?
+            var watchResult: TurnFeed.StepWatch?
+            var measuredWait: Duration?
+            try await withThrowingTaskGroup(of: ConfirmRace.self) { group in
+                group.addTask {
+                    .answered(await guardian.confirm(step, mode: mode))
+                }
+                group.addTask {
+                    .turn(try await self.waitOn(feed, { try await feed.watchStep(at: stepRef.index, id: stepRef.id, until: $0) }))
+                }
+                while let outcome = try await group.next() {
+                    switch outcome {
+                    case .answered(let ok):
+                        answer = ok
+                        if let wait = finishReview(reschedule: ok) { measuredWait = wait }
+                        if !ok {
+                            group.cancelAll()
+                            return
+                        }
+                        if watchResult != nil {
+                            group.cancelAll()
+                            return
+                        }
+                        if !feed.hasEnded { emit(.note(Self.waitingForPlanNote)) }
+                    case .turn(let status):
+                        watchResult = status
+                        switch status {
+                        case .confirmed:
+                            if answer != nil {
+                                group.cancelAll()
+                                return
+                            }
+                        case .changed, .dropped, .failed:
+                            group.cancelAll()
+                            return
+                        }
+                    }
+                }
+            }
+            if let wait = finishReview(reschedule: answer == true) { measuredWait = wait }
+            let reviewResult: DiagnosticReviewResult = Task.isCancelled ? .cancelled
+                : (answer == true ? .approved : (answer == false ? .declined : .cancelled))
+            diagnosticsRun?.recordReview(stepKind: step.kind, stepIndex: currentStepIndex, mode: mode,
+                                         wait: measuredWait ?? reviewStarted.duration(to: clockNow()),
+                                         result: reviewResult, sensitive: sensitive || explicitly,
+                                         appClass: classify(app ?? taskApp))
+            try Task.checkCancellation()
+            if let watchResult {
+                switch watchResult {
+                case .confirmed:
+                    break
+                case .changed:
+                    emit(.confirmWithdrawn)
+                    emit(.state(.acting))
+                    throw StepChanged()
+                case .dropped:
+                    emit(.confirmWithdrawn)
+                    emit(.state(.acting))
+                    throw StepDropped()
+                case .failed(let failure):
+                    emit(.confirmWithdrawn)
+                    emit(.state(.acting))
+                    throw TurnDied(reason: failure)
+                }
+            }
+            approved = answer ?? false
+        } else {
+            approved = await ports.guardian.confirm(step, mode: mode)
+            let measuredWait = finishReview(reschedule: approved) ?? reviewStarted.duration(to: clockNow())
+            let reviewResult: DiagnosticReviewResult = Task.isCancelled ? .cancelled : (approved ? .approved : .declined)
+            diagnosticsRun?.recordReview(stepKind: step.kind, stepIndex: currentStepIndex, mode: mode,
+                                         wait: measuredWait,
+                                         result: reviewResult, sensitive: sensitive || explicitly,
+                                         appClass: classify(app ?? taskApp))
+            try Task.checkCancellation()
+        }
         emit(.state(.acting))
         return approved
     }
@@ -3345,6 +3577,27 @@ public actor Pilot {
             return (try? await eyes.crop(observation.frame.displayFrame)) ?? observation.frame
         }
         return nil
+    }
+
+    private var knownRecipients: Set<String> {
+        approvedRecipients.union(SafetyRules.normalizedRecipients(settings.knownRecipients))
+    }
+
+    private func isNewRecipient(_ screenRecipient: String?) -> Bool {
+        SafetyRules.isNewRecipient(screenRecipient: screenRecipient, typedRecipient: planTypedRecipient,
+                                   known: knownRecipients)
+    }
+
+    private func rememberApprovedRecipient(_ raw: String?) {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+        approvedRecipients.formUnion(SafetyRules.recipients(in: raw))
+    }
+
+    /// Visible elements of the front window for payment-page detection. Skipped in mail/messaging apps (where an
+    /// explicit payment button is already caught by `SafetyRules.isPaymentControl`) to avoid extra AX walks on sends.
+    private func paymentElements(for app: AppInfo?) async -> [UIElement] {
+        guard !SendApps.matches(app?.name) else { return [] }
+        return await accessibility.summary(limit: 120)
     }
 
     /// Whether Return, or a typed line break, may send something with `app` in front: always in a plan the Brain or the
@@ -3436,6 +3689,12 @@ public actor Pilot {
     /// The step's Brain turn died (cut off, bad line, process gone) before the step fired.
     private struct TurnDied: Error { let reason: String }
 
+    /// The rest of the streaming Brain turn replaced this step before it fired: withdraw any review card and re-run.
+    private struct StepChanged: Error {}
+
+    /// The rest of the streaming Brain turn dropped this step before it fired: withdraw any review card and move on.
+    private struct StepDropped: Error {}
+
     /// The user cut an action off part-way (`ActionInterrupted.partial`): part of it happened, so doing it again would
     /// repeat that. The step re-plans once the pause is over (`replan(after:)`).
     private struct PartlyDone: Error { let reason: String }
@@ -3516,7 +3775,18 @@ public actor Pilot {
             }
         }
         if pauseMark != pauseCount { throw Interrupted() }
-        if !begun, let failure = feed?.failure { throw TurnDied(reason: failure) }
+        if !begun, let feed {
+            if let stepRef = currentStepRef {
+                switch feed.stepStatus(at: stepRef.index, id: stepRef.id) {
+                case .changed: throw StepChanged()
+                case .dropped: throw StepDropped()
+                case .failed(let failure): throw TurnDied(reason: failure)
+                case .confirmed, nil: break
+                }
+            } else if let failure = feed.failure {
+                throw TurnDied(reason: failure)
+            }
+        }
         if venue != .foreground, !begun, let cursor = await agentCursor(for: action, hint: cursorHint) {
             emit(.agentCursor(cursor.point, cursor.gesture))
         }
@@ -4162,8 +4432,8 @@ public actor Pilot {
     /// read first, so a step that came in while the Pilot was busy still runs. A one-shot turn sends everything at
     /// once, so its silence means nothing; the harness's process timeout bounds it. A `patient` turn that hasn't sent
     /// anything yet may be thinking, so it gets `thinkingStallFactor` times as long.
-    private func waitOn(_ turn: TurnFeed,
-                        _ read: (ContinuousClock.Instant) async throws -> TurnFeed.Item?) async throws -> TurnFeed.Item {
+    private func waitOn<Result>(_ turn: TurnFeed,
+                                _ read: (ContinuousClock.Instant) async throws -> Result?) async throws -> Result {
         let stall = session is OneShotSession ? nil : Self.stallWindow(settings.turnStallTimeout)
         while true {
             try checkTime()

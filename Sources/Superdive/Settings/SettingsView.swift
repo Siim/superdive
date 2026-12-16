@@ -226,14 +226,14 @@ struct SettingsView: View {
             if case .countdown = settings.pilot.approval { return true }
             return false
         }, set: { countdown in
-            settings.pilot.approval = countdown ? .countdown(seconds: 8) : .explicit
+            settings.pilot.approval = countdown ? .countdown(seconds: ApprovalMode.defaultCountdownSeconds) : .explicit
         })
     }
 
     private var countdownSeconds: Binding<Int> {
         Binding(get: {
             if case .countdown(let seconds) = settings.pilot.approval { return seconds }
-            return 8
+            return ApprovalMode.defaultCountdownSeconds
         }, set: { settings.pilot.approval = .countdown(seconds: $0) })
     }
 
@@ -260,7 +260,7 @@ struct SettingsView: View {
             Text("Staying in control")
         } footer: {
             Text(approvalIsCountdown.wrappedValue
-                 ? "Escape, Cancel or touching the mouse stops the countdown. Steps in a re-plan, deleting several files, Terminal, password managers and System Settings always ask."
+                 ? "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, steps in a re-plan, deleting several files, Terminal, password managers and System Settings always ask."
                  : "Superdive shows what it's about to do and waits for you. Return never approves.")
         }
     }

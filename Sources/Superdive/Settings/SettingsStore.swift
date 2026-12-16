@@ -231,6 +231,7 @@ final class SettingsStore {
         var pilot = fresh
         pilot.approval = self.pilot.approval
         pilot.sensitiveApps = self.pilot.sensitiveApps
+        pilot.knownRecipients = self.pilot.knownRecipients
         pilot.slowTypingApps = self.pilot.slowTypingApps
         pilot.backgroundModeEnabled = self.pilot.backgroundModeEnabled
         pilot.allowPrivateBackgroundClicks = self.pilot.allowPrivateBackgroundClicks

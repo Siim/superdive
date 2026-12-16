@@ -47,6 +47,7 @@ private final class SelectingAccessibility: Accessibility, @unchecked Sendable {
     func pointerLocation() async -> CGPoint? { await base.pointerLocation() }
     func elementUnderPointer(at point: CGPoint) async -> UIElement? { await base.elementUnderPointer(at: point) }
     func selectedText() async -> String? { await base.selectedText() }
+    func recipientFieldValue() async -> String? { await base.recipientFieldValue() }
     func selectedItemCount() async -> Int? { selected.get() }
 }
 
@@ -1632,5 +1633,203 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         _ = await branchRig.run(request)
         let branchReplies = branchRig.events.get().compactMap { if case .reply(let text) = $0 { text } else { nil } }
         #expect(branchReplies == ["Screen shows [redacted API key]"])
+    }
+}
+
+// MARK: - Skydive-style 5 s countdown default, payments, and new recipients (G11)
+
+@Suite struct PilotFastReviewAndCountdownDefaultTests {
+    private static let safari = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 11)
+    private static let mail = AppInfo(name: "Mail", bundleID: "com.apple.mail", pid: 12)
+
+    @Test func defaultApprovalIsFiveSecondCountdownForFirstPlanNonSensitiveRiskyStep() async {
+        #expect(ApprovalMode.defaultCountdownSeconds == 5)
+        #expect(PilotSettings().approval == .countdown(seconds: 5))
+
+        let post = Step(kind: .click, target: "the Post button", risky: true)
+        let defaulted = SafetyRig(plans: [Plan(steps: [post])])
+        #expect(await defaulted.run("post the update and stop") == .done(nil))
+        #expect(defaulted.guardian.modes.get() == [.countdown(.seconds(5))])
+
+        // Setting explicit-always still forces explicit approval on first-plan non-sensitive steps.
+        let explicit = SafetyRig(plans: [Plan(steps: [post])]) { $0.approval = .explicit }
+        #expect(await explicit.run("post the update and stop") == .done(nil))
+        #expect(explicit.guardian.modes.get() == [.explicit])
+    }
+
+    @Test func replanSensitiveAppsAndMultiDeleteForceExplicitWithDefaultCountdown() async {
+        // Re-plan risky step forces explicit OK with default 5 s countdown settings.
+        let replan = SafetyRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            ask.target == "the Missing button" ? .found(obs, x: 0.5, y: 0.5, visible: 0.1) : .found(obs, x: 0.5, y: 0.5, done: nil)
+        }, plans: [
+            Plan(steps: [Step(kind: .click, target: "the Missing button")]),
+            Plan(steps: [Step(kind: .click, target: "the Post button", risky: true)]),
+        ])
+        _ = await replan.run("post the update and tell me when")
+        #expect(replan.guardian.modes.get() == [.explicit])
+
+        // Sensitive apps force explicit OK with default settings.
+        for app in [
+            AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5),
+            AppInfo(name: "1Password", bundleID: "com.1password.1password", pid: 6),
+            AppInfo(name: "System Settings", bundleID: "com.apple.systempreferences", pid: 7),
+            AppInfo(name: "Disk Utility", bundleID: "com.apple.DiskUtility", pid: 8),
+        ] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Continue button")])])
+            rig.eyes.app.set(app)
+            rig.ax.front.set(app)
+            _ = await rig.run("click Continue and finish")
+            #expect(rig.guardian.modes.get() == [.explicit], "\(app.name)")
+        }
+
+        // Multi-item delete stays explicit with default settings.
+        let multiDelete = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+delete")])])
+        multiDelete.eyes.app.set(finder)
+        multiDelete.ax.front.set(finder)
+        multiDelete.access.selected.set(4)
+        _ = await multiDelete.run("delete the selected files and finish")
+        #expect(multiDelete.guardian.modes.get() == [.explicit])
+    }
+
+    @Test func paymentControlsAndPaymentPagesAlwaysForceExplicitApproval() async {
+        // Direct payment buttons always require explicit OK (never count down).
+        for label in ["Pay €24.90", "Place order", "Buy now", "Checkout", "Complete purchase"] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the \(label) button", risky: true)])])
+            rig.eyes.app.set(Self.safari)
+            rig.ax.front.set(Self.safari)
+            rig.ax.elements.set([button(1, label, CGRect(x: 460, y: 480, width: 120, height: 40))])
+            _ = await rig.run("finish the purchase and tell me")
+            #expect(rig.guardian.modes.get() == [.explicit], "\(label)")
+        }
+
+        // Generic "Confirm" button on a payment page (window title "Checkout" or Total + price elements) forces explicit.
+        let byWindow = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Confirm button", risky: true)])])
+        byWindow.eyes.app.set(Self.safari)
+        byWindow.ax.front.set(Self.safari)
+        byWindow.ax.windowTitle.set("Checkout — Acme Store")
+        byWindow.ax.elements.set([button(1, "Confirm", CGRect(x: 460, y: 480, width: 100, height: 40))])
+        _ = await byWindow.run("confirm the order and tell me")
+        #expect(byWindow.guardian.modes.get() == [.explicit])
+
+        let byElements = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Continue button")])])
+        byElements.eyes.app.set(Self.safari)
+        byElements.ax.front.set(Self.safari)
+        byElements.ax.windowTitle.set("Acme Store")
+        byElements.ax.elements.set([
+            UIElement(id: 1, role: "AXStaticText", label: "Order total", frame: CGRect(x: 100, y: 200, width: 120, height: 20)),
+            UIElement(id: 2, role: "AXStaticText", label: "$49.99", frame: CGRect(x: 260, y: 200, width: 80, height: 20)),
+            button(3, "Continue", CGRect(x: 460, y: 480, width: 100, height: 40)),
+        ])
+        _ = await byElements.run("continue on the checkout page and tell me")
+        #expect(byElements.guardian.modes.get() == [.explicit])
+
+        // Pressing Return on a checkout page also forces explicit approval.
+        let returnPay = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])])
+        returnPay.eyes.app.set(Self.safari)
+        returnPay.ax.front.set(Self.safari)
+        returnPay.ax.windowTitle.set("Payment — Acme Store")
+        _ = await returnPay.run("submit the payment form and tell me")
+        #expect(returnPay.guardian.modes.get() == [.explicit])
+
+        // Non-payment controls on a checkout page (e.g. Remove item) don't false-positive as payments.
+        let remove = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Remove button", risky: true)])])
+        remove.eyes.app.set(Self.safari)
+        remove.ax.front.set(Self.safari)
+        remove.ax.windowTitle.set("Checkout — Acme Store")
+        remove.ax.elements.set([button(1, "Remove", CGRect(x: 460, y: 480, width: 100, height: 40))])
+        _ = await remove.run("remove the item from cart and tell me")
+        #expect(remove.guardian.modes.get() == [.countdown(.seconds(5))])
+    }
+
+    @Test func paymentTotalExtractionPrefersTotalOverSubtotal() {
+        let elements = [
+            UIElement(id: 1, role: "AXStaticText", label: "Subtotal", frame: CGRect(x: 100, y: 120, width: 100, height: 20)),
+            UIElement(id: 2, role: "AXStaticText", label: "$39.99", frame: CGRect(x: 260, y: 120, width: 80, height: 20)),
+            UIElement(id: 3, role: "AXStaticText", label: "Shipping", frame: CGRect(x: 100, y: 150, width: 100, height: 20)),
+            UIElement(id: 4, role: "AXStaticText", label: "$10.00", frame: CGRect(x: 260, y: 150, width: 80, height: 20)),
+            UIElement(id: 5, role: "AXStaticText", label: "Total", frame: CGRect(x: 100, y: 190, width: 100, height: 20)),
+            UIElement(id: 6, role: "AXStaticText", label: "$49.99", frame: CGRect(x: 260, y: 190, width: 80, height: 20)),
+        ]
+        #expect(SafetyRules.paymentTotal(target: nil, label: nil, elements: elements) == "$49.99")
+        #expect(SafetyRules.paymentTotal(target: "Pay €24.90", label: nil, elements: elements) == "€24.90")
+        #expect(SafetyRules.paymentTotal(target: nil, label: nil, elements: [
+            UIElement(id: 1, role: "AXStaticText", label: "Total due: £19.50", frame: CGRect(x: 100, y: 100, width: 160, height: 20)),
+        ]) == "£19.50")
+    }
+
+    @Test func newRecipientForcesExplicitWhileApprovedOrKnownRecipientUsesCountdown() async {
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        let rig = SafetyRig(plans: [Plan(steps: [send]), Plan(steps: [send]), Plan(steps: [send])]) {
+            $0.knownRecipients = ["anna@example.com"]
+        }
+        rig.eyes.app.set(Self.mail)
+        rig.ax.front.set(Self.mail)
+        rig.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40))])
+
+        // 1. Unfamiliar recipient -> explicit OK.
+        rig.ax.recipient.set("Bob <bob@example.com>")
+        #expect(await rig.run("email Bob and send it") == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit])
+
+        // 2. Same recipient approved in this session -> now uses default 5 s countdown!
+        #expect(await rig.run("email Bob again and send it") == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5))])
+
+        // 3. After screen lock (`forgetRecentTasks`), Bob is treated as new again -> explicit OK!
+        await rig.pilot.forgetRecentTasks()
+        #expect(await rig.run("email Bob after unlock and send it") == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5)), .explicit])
+
+        // 4. Known recipient from settings -> 5 s countdown.
+        let knownRig = SafetyRig(plans: [Plan(steps: [send])]) { $0.knownRecipients = ["anna@example.com"] }
+        knownRig.eyes.app.set(Self.mail)
+        knownRig.ax.front.set(Self.mail)
+        knownRig.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40))])
+        knownRig.ax.recipient.set("Anna Kask <anna@example.com>")
+        _ = await knownRig.run("email Anna and send it")
+        #expect(knownRig.guardian.modes.get() == [.countdown(.seconds(5))])
+
+        // 5. Display-name spoofing ("Anna <evil@example.com>") or mixed known + stranger -> explicit OK!
+        for spoofed in ["Anna <evil@example.com>", "anna@example.com, stranger@example.com"] {
+            let spoofRig = SafetyRig(plans: [Plan(steps: [send])]) { $0.knownRecipients = ["anna@example.com"] }
+            spoofRig.eyes.app.set(Self.mail)
+            spoofRig.ax.front.set(Self.mail)
+            spoofRig.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40))])
+            spoofRig.ax.recipient.set(spoofed)
+            _ = await spoofRig.run("email Anna and send it")
+            #expect(spoofRig.guardian.modes.get() == [.explicit], "\(spoofed)")
+        }
+
+        // 6. Unverified typed To recipient when Accessibility can't read the field back -> explicit OK!
+        let unverified = SafetyRig(plans: [Plan(steps: [
+            Step(kind: .type, target: "the To field", text: "anna@example.com"),
+            send,
+        ])]) { $0.knownRecipients = ["anna@example.com"] }
+        unverified.eyes.app.set(Self.mail)
+        unverified.ax.front.set(Self.mail)
+        unverified.ax.elements.set([
+            UIElement(id: 1, role: "AXTextField", label: "To", frame: CGRect(x: 460, y: 480, width: 120, height: 24)),
+        ])
+        unverified.ax.recipient.set(nil)
+        _ = await unverified.run("write to Anna and send it")
+        #expect(unverified.guardian.modes.get() == [.explicit])
+
+        // 7. Recipient changing from known to new during a countdown re-asks explicitly before firing!
+        let swapped = SafetyRig(plans: [Plan(steps: [send])]) { $0.knownRecipients = ["anna@example.com"] }
+        swapped.eyes.app.set(Self.mail)
+        swapped.ax.front.set(Self.mail)
+        swapped.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40))])
+        swapped.ax.recipient.set("anna@example.com")
+        let asked = Locked(0)
+        swapped.guardian.onConfirm.set { [ax = swapped.ax, guardian = swapped.guardian] _ in
+            if asked.mutate({ n -> Int in n += 1; return n }) == 1 {
+                ax.recipient.set("stranger@example.com")
+            } else {
+                guardian.answer.set(false)
+            }
+        }
+        #expect(await swapped.run("email Anna and send it") == .stopped("Stopped. Nothing sent."))
+        #expect(swapped.guardian.modes.get() == [.countdown(.seconds(5)), .explicit])
+        #expect(swapped.hands.actions.get().isEmpty)
     }
 }

@@ -187,6 +187,19 @@ private func until(_ condition: () -> Bool) async {
         #expect(!session.calls.contains("answer false"))
     }
 
+    @Test func withdrawingAReviewCardClearsTheReviewAndStopsItsCountdown() {
+        session.confirmMode = .countdown(.seconds(5))
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        apply(.state(.routing), .state(.acting), .confirm(send), .state(.confirming))
+        #expect(hud.review != nil)
+        #expect(hud.countdown != nil)
+        apply(.confirmWithdrawn, .state(.acting))
+        #expect(hud.review == nil)
+        #expect(hud.countdown == nil)
+        #expect(hud.phase == .acting)
+        #expect(session.calls.isEmpty, "withdrawing doesn't send an answer on behalf of the user")
+    }
+
     @Test func resumeWithoutTheFieldResumesAtOnce() {
         apply(.state(.routing), .state(.acting), .state(.paused))
         hud.resume()

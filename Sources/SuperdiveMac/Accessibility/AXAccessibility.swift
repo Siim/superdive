@@ -108,6 +108,11 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
     }
 
+    public func recipientFieldValue() async -> String? {
+        guard let pid = await frontmostApp()?.pid else { return nil }
+        return await Task.detached { RecipientField.read(pid: pid).recipient }.value
+    }
+
     public func focusedWindowTitle() async -> String? {
         await onQueue { self.focusedWindow().flatMap { AX.string(AX.attribute($0, AX.title)) } }
     }

@@ -158,6 +158,9 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
     /// Answers `focusedWindowTitle()`.
     let windowTitle = Locked<String?>(nil)
     func focusedWindowTitle() async -> String? { windowTitle.get() }
+    /// Answers `recipientFieldValue()`.
+    let recipient = Locked<String?>(nil)
+    func recipientFieldValue() async -> String? { recipient.get() }
     /// Answers `focusedWindowFrame()`.
     let windowFrame = Locked<CGRect?>(nil)
     func focusedWindowFrame() async -> CGRect? { windowFrame.get() }
@@ -261,12 +264,15 @@ final class FakeGuard: ActionGuard, @unchecked Sendable {
     let steps = Locked<[Step]>([])
     let onConfirm = Locked<@Sendable (Step) -> Void>({ _ in })
     let waitBeforeConfirm = Locked<(@Sendable (Step) async -> Void)?>(nil)
+    /// Optional async handler for tests that hold a review card open or observe cancellation.
+    let handler = Locked<(@Sendable (Step, ConfirmMode) async -> Bool)?>(nil)
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         modes.mutate { $0.append(mode) }
         steps.mutate { $0.append(step) }
         onConfirm.get()(step)
         if let wait = waitBeforeConfirm.get() { await wait(step) }
+        if let custom = handler.get() { return await custom(step, mode) }
         return answer.get()
     }
 }

@@ -77,6 +77,9 @@ public protocol Accessibility: Sendable {
     /// How many items the focused list, outline, table or icon view has selected (Finder's files), nil when unknown or
     /// when the focus isn't one. A delete there deletes them all.
     func selectedItemCount() async -> Int?
+    /// The value of the focused window's recipient field (To, Recipients), nil when none or unreadable.
+    /// Used to tell whether a send goes to a new recipient (explicit OK, no countdown).
+    func recipientFieldValue() async -> String?
 }
 
 extension Accessibility {
@@ -88,6 +91,7 @@ extension Accessibility {
     public func elementUnderPointer(at point: CGPoint) async -> UIElement? { nil }
     public func selectedText() async -> String? { nil }
     public func selectedItemCount() async -> Int? { nil }
+    public func recipientFieldValue() async -> String? { nil }
 }
 
 /// Jev: fast typed decisions.
