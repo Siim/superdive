@@ -69,11 +69,12 @@ import Testing
         let safety = try read("docs/safety.md")
         let settings = PilotSettings()
         let rows = [
-            "| Steps per task, across re-plans | \(settings.maxSteps) |",
-            "| Time per task, not counting time paused or on a review card | \(settings.timeLimit.components.seconds) s |",
-            "| Re-plans | \(settings.maxReplans) |",
-            "| Brain turns per task (first plan, re-plans and continuations) | \(settings.maxTurns) |",
-            "| Waiting for a loading screen before re-planning | \(settings.loadingCap.components.seconds) s |",
+            "| Steps per task, across re-plans | \(settings.maxSteps) | Advanced thresholds › Step budget |",
+            "| Time per task, not counting time paused or on a review card | \(settings.timeLimit.components.seconds) s | Advanced thresholds › Time limit |",
+            "| Re-plans | \(settings.maxReplans) | Advanced thresholds › Re-plans |",
+            "| Brain turns per task (first plan, re-plans and continuations) | \(settings.maxTurns) | Advanced thresholds › Brain turns |",
+            "| Waiting for a loading screen before re-planning | \(settings.loadingCap.components.seconds) s | Not in Settings |",
+            "| Running task reminder, not counting time paused or on a review card | \(settings.runningReminder.components.seconds) s (5 min) | Not in Settings |",
         ]
         for row in rows {
             #expect(safety.contains(row), "safety.md lacks \(row)")
@@ -81,7 +82,13 @@ import Testing
         #expect(safety.contains("with probability \(String(settings.riskThreshold)) or more"))
         let guide = try read("docs/user-guide.md")
         #expect(guide.contains("the step budget (\(settings.maxSteps)), the time limit "
-            + "(\(settings.timeLimit.components.seconds) s) and the number of re-plans (\(settings.maxReplans))"))
+            + "(\(settings.timeLimit.components.seconds) s), the number of re-plans (\(settings.maxReplans)) "
+            + "and Brain turns (\(settings.maxTurns))"))
+        #expect(guide.contains("\"Stopped after \(settings.maxSteps) steps.\""))
+        let settingsView = try AppSource("Sources/Superdive/Settings/SettingsView.swift")
+        let thresholds = try #require(settingsView.body(of: "struct ThresholdsView: View"))
+        #expect(thresholds.contains("$settings.pilot.maxTurns"))
+        #expect(thresholds.contains("LabeledContent(\"Brain turns\""))
     }
 
     /// Pilot.perform asks in a sensitive app for clicks, scrolls (`targetedScroll`, `fireUnaimed`), keys and typing, but

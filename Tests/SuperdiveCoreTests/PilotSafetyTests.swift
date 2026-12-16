@@ -186,7 +186,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         // maxReplans is 2: three cut-offs in a row, each a re-plan the user caused, still let the task finish.
         let typing = Step(kind: .type, text: "hello there")
         let rig = SafetyRig(plans: [Plan(steps: [typing]), Plan(steps: [typing]), Plan(steps: [typing]),
-                                    Plan(reply: "Typed it.", steps: [])])
+                                    Plan(reply: "Typed it.", steps: [])]) { $0.maxReplans = 2 }
         rig.hands.cuts.set(Array(repeating: ActionInterrupted(partial: true), count: 3))
         rig.resumeEachPause(times: 3)
         let outcome = await rig.run(request)

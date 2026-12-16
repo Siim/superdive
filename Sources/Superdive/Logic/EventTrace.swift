@@ -54,6 +54,7 @@ enum EventTrace {
             if status.limitReached { parts.append("reached") }
             return parts.joined(separator: " ")
         case .note(let note): return "note: \(Step.redacting(typed, in: note))"
+        case .reminder(let message): return "reminder: \(Step.redacting(typed, in: message))"
         case .outcome(let outcome):
             switch outcome {
             case .done(let reply): return "outcome DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")

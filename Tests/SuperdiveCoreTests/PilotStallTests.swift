@@ -473,6 +473,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.maxRetries = 4
         custom.maxReplans = 3
         custom.maxTurns = 7
+        custom.runningReminder = .seconds(301)
         custom.turnStallTimeout = .seconds(45)
         custom.loadingCap = .seconds(9)
         custom.stillLoadingGrace = .milliseconds(1501)
@@ -496,10 +497,14 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         var older = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         older.removeValue(forKey: "turnStallTimeout")
         older.removeValue(forKey: "privateBackgroundClicksEnabled")
+        older.removeValue(forKey: "maxTurns")
+        older.removeValue(forKey: "runningReminder")
         let decoded = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
         var expected = custom
         expected.turnStallTimeout = .seconds(30)
         expected.privateBackgroundClicksEnabled = false
+        expected.maxTurns = 20
+        expected.runningReminder = .seconds(300)
         #expect(decoded == expected)
         #expect(try JSONDecoder().decode(PilotSettings.self, from: Data("{}".utf8)) == PilotSettings())
     }

@@ -327,15 +327,19 @@ struct ThresholdsView: View {
             ThresholdSlider(title: "Ask before steps whose risk is at least", value: $settings.pilot.riskThreshold)
             ThresholdSlider(title: "Skip the Brain when the route is at", value: $settings.pilot.routeThreshold)
             ThresholdSlider(title: "… and “one action only” is at", value: $settings.pilot.singleThreshold)
-            Stepper(value: $settings.pilot.maxSteps, in: 1...50) {
+            Stepper(value: $settings.pilot.maxSteps, in: 1...300, step: 5) {
                 LabeledContent("Step budget", value: "\(settings.pilot.maxSteps)")
             }
-            Stepper(value: timeLimit, in: 30...600, step: 30) {
+            Stepper(value: timeLimit, in: 30...1800, step: 30) {
                 LabeledContent("Time limit", value: "\(timeLimit.wrappedValue) s")
             }
-            Stepper(value: $settings.pilot.maxReplans, in: 0...5) {
+            Stepper(value: $settings.pilot.maxReplans, in: 0...15) {
                 LabeledContent("Re-plans", value: "\(settings.pilot.maxReplans)")
             }
+            Stepper(value: $settings.pilot.maxTurns, in: 1...50) {
+                LabeledContent("Brain turns", value: "\(settings.pilot.maxTurns)")
+            }
+            .help("Brain turns per task, counting the first plan, re-plans and continuations.")
             LabeledContent("Type slowly in") {
                 TextField("Bundle IDs", text: $slowTyping, prompt: Text("com.example.app, …"))
                     .textFieldStyle(.roundedBorder)

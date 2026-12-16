@@ -49,6 +49,11 @@ struct SessionPanel: View {
                 RateLimitBanner(notice: rateLimit) { model.dismissRateLimitNotice() }
                     .transition(.opacity)
             }
+            if let reminder = model.runningReminder {
+                Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
+                ReminderBanner(message: reminder) { model.dismissReminder() }
+                    .transition(.opacity)
+            }
             if let card = model.card {
                 Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
                 HUDCardView(model: model, card: card)
@@ -74,6 +79,7 @@ struct SessionPanel: View {
         .onHover { hovering = $0 }
         .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.86), value: model.card)
         .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.86), value: model.hasBanner)
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.86), value: model.runningReminder)
         .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
@@ -761,6 +767,43 @@ struct SessionReminderBanner: View {
         .background(HUDColor.warn.opacity(0.08))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(message)
+    }
+}
+
+/// Gentle, dismissible notice shown after a task has been actively running past the reminder threshold (5 min).
+/// Never pauses or interrupts the task.
+struct ReminderBanner: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "clock")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(HUDColor.warn)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(HUDColor.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(HUDColor.muted)
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(HUDColor.surface))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss reminder")
+            .accessibilityLabel("Dismiss reminder")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(HUDColor.warn.opacity(0.08))
+        .accessibilityElement(children: .contain)
     }
 }
 

@@ -854,4 +854,42 @@ private func settled() async {
         #expect(await pilot.instructions == nil)
         #expect(await pilot.instructionUpdates == 2)
     }
+
+    @Test func settingsStorePersistsMaxTurnsAndDecodesOlderPayloads() throws {
+        let suite = "superdive.tests.caps.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = SettingsStore(defaults: defaults)
+        #expect(store.pilot.maxSteps == 100)
+        #expect(store.pilot.timeLimit == .seconds(600))
+        #expect(store.pilot.maxReplans == 5)
+        #expect(store.pilot.maxTurns == 20)
+        #expect(store.pilot.runningReminder == .seconds(300))
+
+        store.pilot.maxTurns = 35
+        store.pilot.maxSteps = 150
+        store.pilot.approval = .countdown(seconds: 10)
+        let reloaded = SettingsStore(defaults: defaults)
+        #expect(reloaded.pilot.maxTurns == 35)
+        #expect(reloaded.pilot.maxSteps == 150)
+
+        // Reset restores cap defaults while preserving approval mode and app lists.
+        reloaded.resetThresholds()
+        #expect(reloaded.pilot.maxSteps == 100)
+        #expect(reloaded.pilot.timeLimit == .seconds(600))
+        #expect(reloaded.pilot.maxReplans == 5)
+        #expect(reloaded.pilot.maxTurns == 20)
+        #expect(reloaded.pilot.runningReminder == .seconds(300))
+        #expect(reloaded.pilot.approval == .countdown(seconds: 10))
+
+        // Older saved PilotSettings JSON lacking `maxTurns` and `runningReminder` keeps their defaults.
+        let legacy = Data(#"{"maxSteps":40,"maxReplans":3}"#.utf8)
+        defaults.set(legacy, forKey: SettingsStore.Keys.pilot)
+        let migrated = SettingsStore(defaults: defaults)
+        #expect(migrated.pilot.maxSteps == 40)
+        #expect(migrated.pilot.maxReplans == 3)
+        #expect(migrated.pilot.maxTurns == 20)
+        #expect(migrated.pilot.runningReminder == .seconds(300))
+    }
 }

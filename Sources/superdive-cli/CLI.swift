@@ -381,6 +381,7 @@ enum EventText {
             if status.limitReached { parts.append("limit reached") }
             return "rate limit (\(status.harness.label)): " + (parts.isEmpty ? "updated" : parts.joined(separator: " · "))
         case .note(let note): return "  (\(Step.redacting(typed, in: note)))"
+        case .reminder(let message): return "  (\(Step.redacting(typed, in: message)))"
         case .outcome(let outcome):
             switch outcome {
             case .done(let reply): return "DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")

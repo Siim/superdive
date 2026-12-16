@@ -228,11 +228,13 @@ final class FakeGuard: ActionGuard, @unchecked Sendable {
     let modes = Locked<[ConfirmMode]>([])
     let steps = Locked<[Step]>([])
     let onConfirm = Locked<@Sendable (Step) -> Void>({ _ in })
+    let waitBeforeConfirm = Locked<(@Sendable (Step) async -> Void)?>(nil)
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         modes.mutate { $0.append(mode) }
         steps.mutate { $0.append(step) }
         onConfirm.get()(step)
+        if let wait = waitBeforeConfirm.get() { await wait(step) }
         return answer.get()
     }
 }
@@ -255,6 +257,12 @@ struct PilotRig {
 
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
          configure: (inout PilotSettings) -> Void = { _ in }) {
+        self.init(reflexes: reflexes, plans: plans, brain: brain, now: { .now }, configure: configure)
+    }
+
+    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
+         now: @escaping @Sendable () -> ContinuousClock.Instant,
+         configure: (inout PilotSettings) -> Void = { _ in }) {
         self.reflexes = reflexes
         self.brain = ScriptedBrain(plans)
         var settings = PilotSettings()
@@ -264,7 +272,7 @@ struct PilotRig {
         settings.waitTimeout = .milliseconds(80)
         configure(&settings)
         pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain ?? self.brain, hands: hands,
-                                        guardian: guardian, apps: FakeApps()), settings: settings)
+                                        guardian: guardian, apps: FakeApps()), settings: settings, now: now)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }
