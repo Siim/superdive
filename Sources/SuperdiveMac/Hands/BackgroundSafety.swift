@@ -87,7 +87,8 @@ public final class FrontmostPIDTracker: @unchecked Sendable {
         current = Atomic<Int32>(initialPID ?? 0)
         observer = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) {
             [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier > 0 else { return }
             self?.current.store(app.processIdentifier, ordering: .releasing)
         }
     }

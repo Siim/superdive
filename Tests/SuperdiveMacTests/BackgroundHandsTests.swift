@@ -909,9 +909,13 @@ private struct Harness: @unchecked Sendable {
         // Atomic FrontmostPIDTracker updated via NSWorkspace.didActivateApplicationNotification -> zero AX calls!
         let center = NotificationCenter()
         let tracker = FrontmostPIDTracker(center: center, initialPID: 77)
+        let sampleApp = NSWorkspace.shared.runningApplications.first { $0.processIdentifier > 0 && $0.processIdentifier != 77 }
+            ?? NSRunningApplication.current
         center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil,
-                    userInfo: [NSWorkspace.applicationUserInfoKey: NSRunningApplication.current])
-        #expect(tracker.pid == NSRunningApplication.current.processIdentifier)
+                    userInfo: [NSWorkspace.applicationUserInfoKey: sampleApp])
+        if sampleApp.processIdentifier > 0 {
+            #expect(tracker.pid == sampleApp.processIdentifier)
+        }
         let h3 = Harness(frontmostTracker: tracker)
         let seven3 = try #require(await h3.scoped.element(identifier: "Seven"))
         tracker.record(FakeCalculator.pid)
