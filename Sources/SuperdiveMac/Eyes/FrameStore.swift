@@ -95,8 +95,10 @@ internal final class FrameStore: Sendable {
             state.activeDisplayID = displayID
             state.activeDisplayFrame = displayFrame
             state.latest = nil
-            let seq = state.nextSequence
-            state.history.recordDisplaySwitch(atSequence: seq, newDisplayFrame: displayFrame)
+            // Sequence `nextSequence + 1` ensures `hasChanged(since:)` returns true for every frame handed out before
+            // the switch, while the first frame from the new display receives `nextSequence + 1` and starts clean.
+            let switchSeq = state.nextSequence + 1
+            state.history.recordDisplaySwitch(atSequence: switchSeq, newDisplayFrame: displayFrame)
             state.settleMachine.onDisplaySwitch(at: now)
         }
     }
@@ -136,7 +138,7 @@ internal final class FrameStore: Sendable {
         capturedAt now: ContinuousClock.Instant
     ) {
         let (satisfiedObs, satisfiedSettle) = state.withLock { state -> ([(ObserveWaiter, StoredFrame)], [SettleWaiter]) in
-            guard state.isRunning else { return ([], []) }
+            guard state.isRunning, displayID == state.activeDisplayID else { return ([], []) }
 
             state.nextSequence += 1
             let seq = state.nextSequence

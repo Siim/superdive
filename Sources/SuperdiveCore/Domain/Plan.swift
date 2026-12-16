@@ -64,11 +64,15 @@ public struct Step: Codable, Sendable, Equatable {
     public var stepNumber: Int?
     /// draw: optional seconds before the drawing fades out on its own; nil keeps it until dismissed, cleared or session end.
     public var timeout: Double?
+    /// Optional 1-based display index (from the Displays layout) or display ID to capture for this step.
+    /// Nil follows the frontmost window automatically.
+    public var display: Int?
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
                 at: [Double]? = nil, path: [[Double]]? = nil, shape: DrawingShape? = nil, toTarget: String? = nil,
-                toAt: [Double]? = nil, label: String? = nil, stepNumber: Int? = nil, timeout: Double? = nil) {
+                toAt: [Double]? = nil, label: String? = nil, stepNumber: Int? = nil, timeout: Double? = nil,
+                display: Int? = nil) {
         self.kind = kind
         self.target = target
         self.text = text
@@ -86,11 +90,12 @@ public struct Step: Codable, Sendable, Equatable {
         self.label = label
         self.stepNumber = stepNumber
         self.timeout = timeout
+        self.display = display
     }
 
     enum CodingKeys: String, CodingKey {
         case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path
-        case shape, toTarget, toAt, label, stepNumber, timeout
+        case shape, toTarget, toAt, label, stepNumber, timeout, display
     }
 
     public init(from decoder: any Decoder) throws {
@@ -114,6 +119,7 @@ public struct Step: Codable, Sendable, Equatable {
         label = try container.decodeIfPresent(String.self, forKey: .label)
         stepNumber = (try? container.decodeIfPresent(Int.self, forKey: .stepNumber)) ?? nil
         timeout = (try? container.decodeIfPresent(Double.self, forKey: .timeout)) ?? nil
+        display = (try? container.decodeIfPresent(Int.self, forKey: .display)) ?? nil
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -135,6 +141,7 @@ public struct Step: Codable, Sendable, Equatable {
         try container.encodeIfPresent(label, forKey: .label)
         try container.encodeIfPresent(stepNumber, forKey: .stepNumber)
         try container.encodeIfPresent(timeout, forKey: .timeout)
+        try container.encodeIfPresent(display, forKey: .display)
     }
 
     /// A short human description used in the HUD, the Guard card and Jev's risk question.
@@ -437,6 +444,9 @@ extension Plan {
                 } else {
                     step.path = nil
                 }
+            }
+            if let display = step.display, display <= 0 {
+                step.display = nil
             }
             result.steps.append(step)
         }

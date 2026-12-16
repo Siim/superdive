@@ -23,6 +23,9 @@ private final class FakeCapture: CapturingEyes {
         var lookDelay: Duration = .zero
         /// When the frames looks hand out were captured; nil for `observation`'s.
         var capturedAt: ContinuousClock.Instant?
+        /// Recorded `display` targets passed to `observe(after:detail:display:)` and `switchDisplay(to:)`.
+        var observedDisplays: [Int?] = []
+        var switchedDisplays: [Int?] = []
     }
 
     static let observation = Observation(frame: Frame(sequence: 7, capturedAt: .now, image: Data([1, 2, 3]), format: .jpeg,
@@ -67,8 +70,13 @@ private final class FakeCapture: CapturingEyes {
     }
 
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+        try await observe(after: after, detail: detail, display: nil)
+    }
+
+    func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {
         let (hold, sequence, delay, capturedAt) = state.withLock { state in
             state.looks += 1
+            state.observedDisplays.append(display)
             return (state.running ? state.holdLooks : nil, state.sequence, state.lookDelay, state.capturedAt)
         }
         guard let hold else { throw Self.stopped }
@@ -86,6 +94,14 @@ private final class FakeCapture: CapturingEyes {
             }
             if !running { continuation.resume(throwing: Self.stopped) }
         }
+    }
+
+    func switchDisplay(to display: Int?) async throws {
+        let isRunning = state.withLock { state -> Bool in
+            state.switchedDisplays.append(display)
+            return state.running
+        }
+        guard isRunning else { throw Self.stopped }
     }
 
     func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {}
@@ -378,5 +394,28 @@ private func until(_ condition: () -> Bool) async {
         fake.set { $0.startFailure = .permission("Screen Recording") }
         eyes.resume()
         await #expect(throws: SuperdiveError.permission("Screen Recording")) { try await look.value }
+    }
+
+    @Test func forwardsDisplaySwitchAndTargetedObserveAcrossPauseAndResume() async throws {
+        let fake = FakeCapture()
+        let eyes = TaskEyes(fake)
+        try await eyes.begin()
+
+        try await eyes.switchDisplay(to: 2)
+        #expect(fake.state.withLock { $0.switchedDisplays } == [2])
+
+        // Cut short a targeted observe with a pause; after resume it retries with the same display target.
+        fake.set { $0.holdLooks = true }
+        let look = Task { try await eyes.observe(after: nil, detail: .look, display: 3) }
+        await until { fake.held == 1 }
+        eyes.pause()
+        await eyes.settled()
+        fake.set { $0.holdLooks = false }
+        eyes.resume()
+        #expect(try await look.value == FakeCapture.observation)
+        #expect(fake.state.withLock { $0.observedDisplays } == [3, 3])
+
+        eyes.end()
+        await eyes.settled()
     }
 }

@@ -23,8 +23,26 @@ internal enum DisplayRouter {
         return count
     }
 
-    /// Queries all active displays in global CoreGraphics coordinates (origin top-left of main display, y down).
-    static func activeDisplays() -> [DisplayDescriptor] {
+    /// Reads human-readable display names from `NSScreen.screens`, keyed by `CGDirectDisplayID`.
+    @MainActor
+    static func screenDisplayNames() -> [CGDirectDisplayID: String] {
+        var names: [CGDirectDisplayID: String] = [:]
+        for screen in NSScreen.screens {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                continue
+            }
+            let id = CGDirectDisplayID(number.uint32Value)
+            let trimmed = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                names[id] = trimmed
+            }
+        }
+        return names
+    }
+
+    /// Queries all active displays in global CoreGraphics coordinates (origin top-left of main display, y down),
+    /// including each display's backing scale factor and optional human-readable name.
+    static func activeDisplays(names: [CGDirectDisplayID: String] = [:]) -> [DisplayDescriptor] {
         var count: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &count)
         guard count > 0 else { return [] }
@@ -35,7 +53,20 @@ internal enum DisplayRouter {
 
         let mainID = CGMainDisplayID()
         return ids.prefix(Int(actual)).map { id in
-            DisplayDescriptor(id: id, frame: CGDisplayBounds(id), isMain: id == mainID)
+            let frame = CGDisplayBounds(id)
+            let mode = CGDisplayCopyDisplayMode(id)
+            let scale = EyesGeometry.backingScaleFactor(
+                modePixelWidth: mode?.pixelWidth ?? 0,
+                modePointWidth: mode?.width ?? 0,
+                displayBounds: frame
+            )
+            return DisplayDescriptor(
+                id: id,
+                frame: frame,
+                isMain: id == mainID,
+                scaleFactor: scale,
+                name: names[id]
+            )
         }
     }
 
@@ -66,8 +97,12 @@ internal enum DisplayRouter {
         return descriptors
     }
 
-    /// Resolves the `CGDirectDisplayID` holding the frontmost app's topmost window, falling back to main display.
-    static func targetDisplayID(ownPID: Int32 = ProcessInfo.processInfo.processIdentifier) -> CGDirectDisplayID {
+    /// Resolves the `CGDirectDisplayID` to capture: explicit `target` (1-based index or display ID) when present,
+    /// otherwise the display holding the frontmost app's topmost window, falling back to main display.
+    static func targetDisplayID(
+        target: Int? = nil,
+        ownPID: Int32 = ProcessInfo.processInfo.processIdentifier
+    ) -> CGDirectDisplayID {
         let displays = activeDisplays()
         guard !displays.isEmpty else { return CGMainDisplayID() }
         if displays.count == 1 {
@@ -75,7 +110,8 @@ internal enum DisplayRouter {
         }
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let windows = onScreenWindows()
-        return EyesGeometry.selectDisplay(
+        return EyesGeometry.resolveTargetDisplay(
+            target: target,
             frontmostPID: frontPID,
             ownPID: ownPID,
             windows: windows,
@@ -83,16 +119,23 @@ internal enum DisplayRouter {
         )?.id ?? CGMainDisplayID()
     }
 
-    /// Computes physical pixel dimensions of `display` (handling Retina 2× vs non-Retina 1× accurately).
+    /// Computes physical pixel dimensions of `display` (handling Retina 2× vs non-Retina 1× and portrait rotation accurately).
     static func physicalPixelSize(for display: SCDisplay) -> CGSize {
+        let bounds = globalDisplayFrame(for: display)
         if let mode = CGDisplayCopyDisplayMode(display.displayID) {
             let pw = mode.pixelWidth
             let ph = mode.pixelHeight
             if pw > 0, ph > 0 {
-                return CGSize(width: pw, height: ph)
+                return EyesGeometry.orientedPixelSize(
+                    modePixelSize: CGSize(width: pw, height: ph),
+                    displayBounds: bounds
+                )
             }
         }
-        return CGSize(width: max(2, display.width), height: max(2, display.height))
+        return EyesGeometry.orientedPixelSize(
+            modePixelSize: CGSize(width: max(2, display.width), height: max(2, display.height)),
+            displayBounds: bounds
+        )
     }
 
     /// Global CoreGraphics bounds of `display` (origin top-left of main display, y down).

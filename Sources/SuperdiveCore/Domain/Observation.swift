@@ -9,6 +9,38 @@ public enum ImageFormat: String, Sendable, Equatable {
     public var mimeType: String { self == .jpeg ? "image/jpeg" : "image/png" }
 }
 
+/// One active display in the user's multi-display layout.
+public struct DisplayInfo: Sendable, Equatable, Identifiable {
+    /// CoreGraphics display identifier (`CGDirectDisplayID`).
+    public var id: UInt32
+    /// 1-based display index in stable display order (primary first, then left-to-right, top-to-bottom).
+    public var index: Int
+    /// Human-readable display name (e.g. "Built-in Retina Display", "Studio Display"), or nil when unknown.
+    public var name: String?
+    /// Global CoreGraphics bounds in points (origin at the top-left of the primary display, y down).
+    public var frame: CGRect
+    /// Backing pixel scale factor (e.g. 2.0 for Retina, 1.0 for non-Retina).
+    public var scaleFactor: Double
+    /// True for the primary display (origin 0,0).
+    public var isPrimary: Bool
+    /// True for the display currently captured in `Observation.frame`.
+    public var isCaptured: Bool
+    /// True when the frontmost app's active window sits mostly on this display.
+    public var hasFrontWindow: Bool
+
+    public init(id: UInt32, index: Int, name: String? = nil, frame: CGRect, scaleFactor: Double = 1.0,
+                isPrimary: Bool = false, isCaptured: Bool = false, hasFrontWindow: Bool = false) {
+        self.id = id
+        self.index = index
+        self.name = name
+        self.frame = frame
+        self.scaleFactor = scaleFactor
+        self.isPrimary = isPrimary
+        self.isCaptured = isCaptured
+        self.hasFrontWindow = hasFrontWindow
+    }
+}
+
 /// One captured screen image, ready to send. Pixel coordinates map linearly onto `displayFrame`.
 public struct Frame: Sendable, Equatable {
     /// Increases by one for every frame the eyes deliver.
@@ -21,15 +53,18 @@ public struct Frame: Sendable, Equatable {
     public var pixelSize: CGSize
     /// The captured display in global CoreGraphics points (origin at the top-left of the main display, y down).
     public var displayFrame: CGRect
+    /// CoreGraphics display ID of the captured display, when known.
+    public var displayID: UInt32?
 
     public init(sequence: UInt64, capturedAt: ContinuousClock.Instant, image: Data, format: ImageFormat,
-                pixelSize: CGSize, displayFrame: CGRect) {
+                pixelSize: CGSize, displayFrame: CGRect, displayID: UInt32? = nil) {
         self.sequence = sequence
         self.capturedAt = capturedAt
         self.image = image
         self.format = format
         self.pixelSize = pixelSize
         self.displayFrame = displayFrame
+        self.displayID = displayID
     }
 }
 
@@ -106,10 +141,13 @@ public struct Observation: Sendable, Equatable {
     /// The text currently selected in the focused element (bounded length; never from a password field, during secure
     /// input, or in a sensitive app), for the Brain. Nil when none or unavailable.
     public var selectedText: String?
+    /// Active displays in the user's multi-display layout (primary first, then left-to-right, top-to-bottom).
+    /// Empty when display layout wasn't populated.
+    public var displays: [DisplayInfo]
 
     public init(frame: Frame, app: AppInfo? = nil, elements: [UIElement] = [], window: String? = nil,
                 focus: UIElement? = nil, pointer: CGPoint? = nil, elementUnderPointer: UIElement? = nil,
-                selectedText: String? = nil) {
+                selectedText: String? = nil, displays: [DisplayInfo] = []) {
         self.frame = frame
         self.app = app
         self.elements = elements
@@ -118,5 +156,13 @@ public struct Observation: Sendable, Equatable {
         self.pointer = pointer
         self.elementUnderPointer = elementUnderPointer
         self.selectedText = selectedText
+        self.displays = displays
+    }
+
+    /// The display currently captured in `frame`, matched by `isCaptured`, `frame.displayID`, or `frame.displayFrame`.
+    public var capturedDisplay: DisplayInfo? {
+        displays.first(where: \.isCaptured)
+            ?? frame.displayID.flatMap { id in displays.first(where: { $0.id == id }) }
+            ?? displays.first(where: { $0.frame == frame.displayFrame })
     }
 }

@@ -192,6 +192,14 @@ public final class TaskEyes: Eyes, Sendable {
         try await look({ try await capture.observe(after: after, detail: detail) }, frame: \.frame)
     }
 
+    public func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {
+        try await look({ try await capture.observe(after: after, detail: detail, display: display) }, frame: \.frame)
+    }
+
+    public func switchDisplay(to display: Int?) async throws {
+        try await look({ try await capture.switchDisplay(to: display) }, frame: { _ in nil })
+    }
+
     public func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {
         try await look({ try await capture.settle(after: after, timeout: timeout) }, frame: { _ in nil })
     }
