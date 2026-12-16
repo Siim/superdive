@@ -3,6 +3,7 @@ import Observation
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import enum SuperdiveCore.Outcome
+import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.VoiceMode
 
 /// What a spoken request does to the task (`SpokenRouterHost.runSpoken`).
@@ -46,7 +47,7 @@ protocol SpokenRouterHost: AnyObject {
     /// Stop, as the HUD's Stop button (which calls `SpokenRouter.stopPressed`).
     func stopTask()
     func pauseTask()
-    func runSpoken(_ run: SpokenRun)
+    func runSpoken(_ run: SpokenRun, origin: RequestOrigin)
     /// Something was said to Superdive: the open mic's idle minute starts again.
     func heardAddressed()
     /// Drops what is being said and keeps the open mic listening.
@@ -106,6 +107,7 @@ final class SpokenRouter {
         guard let host else { return }
         // Committed right after Stop: said before it (Ears dropped what was still in flight; this was on its way).
         if spoken.saidBeforeStop(committedAt: now()) { return host.dropUnusedPlanAhead() }
+        let origin = VoiceRouting.origin(for: mode)
         switch VoiceRouting.heard(sentence, mode: mode, taskRunning: host.taskRunning, checking: spoken.checking,
                                   explicit: explicit) {
         case .stopTask:
@@ -120,14 +122,14 @@ final class SpokenRouter {
         case .run(let text):
             // After sentences still being checked, in its turn: one said before it mustn't run after it (it would turn
             // into a correction of this one's task).
-            if spoken.checking { runInTurn(text) } else { run(text) }
+            if spoken.checking { runInTurn(text, origin: origin) } else { run(text, origin: origin) }
         case .check(let text):
             // It may have been the speakers: only what the user sends (or says while they don't play) runs.
             if host.speakersMayEcho {
                 wordsLost()
                 return host.showNotice(VoiceRouting.speakersNotice)
             }
-            check(text)
+            check(text, origin: origin)
         case .ignore:
             host.dropUnusedPlanAhead()
         }
@@ -135,7 +137,7 @@ final class SpokenRouter {
 
     /// Runs a spoken request, with a draft carried from typing in front of it. `wasCorrection`: it was checked while a
     /// task ran. `heardOnItsOwn`: the open mic took it as said to Superdive, with no Talk pressed.
-    private func run(_ text: String, wasCorrection: Bool = false, heardOnItsOwn: Bool = false) {
+    private func run(_ text: String, origin: RequestOrigin, wasCorrection: Bool = false, heardOnItsOwn: Bool = false) {
         guard let host else { return }
         let decision = VoiceRouting.spokenRequest(
             taskRunning: host.taskRunning, paused: host.taskPaused, reviewWaiting: host.reviewWaiting,
@@ -150,21 +152,21 @@ final class SpokenRouter {
         host.heardAddressed()
         lastCommand = now()
         switch decision {
-        case .continueLast: host.runSpoken(.continueLast(words))
-        case .correct: host.runSpoken(.correct(words))
-        case .correctPaused: host.runSpoken(.correctPaused(words))
-        case .newTask, .holdForReview: host.runSpoken(.newTask(words))
+        case .continueLast: host.runSpoken(.continueLast(words), origin: origin)
+        case .correct: host.runSpoken(.correct(words), origin: origin)
+        case .correctPaused: host.runSpoken(.correctPaused(words), origin: origin)
+        case .newTask, .holdForReview: host.runSpoken(.newTask(words), origin: origin)
         }
     }
 
     /// `text` runs once the sentences being checked before it have.
-    private func runInTurn(_ text: String) {
+    private func runInTurn(_ text: String, origin: RequestOrigin) {
         let previous = chain
         let generation = spoken.checkStarted()
         chain = Task { [weak self] in
             await previous?.value
             guard let self, self.spoken.checkFinished(generation) else { return }
-            self.run(text)
+            self.run(text, origin: origin)
         }
     }
 
@@ -172,7 +174,7 @@ final class SpokenRouter {
     /// the words match (and asked again should it have failed). Without a Jev key the sentence runs, and the task says
     /// the key is missing; with one, a sentence Jev couldn't answer for is dropped with a notice. A check cancelled
     /// meanwhile (Stop, mute, the screen locking, typing) runs nothing.
-    private func check(_ text: String) {
+    private func check(_ text: String, origin: RequestOrigin) {
         guard let host else { return }
         let context = context(for: text)
         // Said while a review card waited: never a request, also once the card has been answered meanwhile.
@@ -193,7 +195,7 @@ final class SpokenRouter {
                 self.host?.dropUnusedPlanAhead()
                 self.host?.showNotice(VoiceRouting.reviewWaitingNotice)
             } else if runs {
-                self.run(text, wasCorrection: context.activeTask != nil, heardOnItsOwn: true)
+                self.run(text, origin: origin, wasCorrection: context.activeTask != nil, heardOnItsOwn: true)
             } else {
                 if probability == nil { self.host?.showNotice(VoiceRouting.uncheckedNotice) }
                 self.host?.dropUnusedPlanAhead()
@@ -305,6 +307,12 @@ final class SpokenRouter {
     /// The task ended with `outcome` (nil: it never ran). `stopping`: Stop ended it.
     func taskEnded(_ outcome: Outcome?, stopping: Bool) {
         spoken.taskEnded(at: now(), stopped: !VoiceRouting.endedOnItsOwn(outcome, stopping: stopping))
+    }
+
+    /// Recent-task memory was cleared (lock, sleep, mute, Brain/model/key change, or "Forget recent tasks"): stop
+    /// carrying the last task on.
+    func forgetRecentTasks() {
+        spoken.forgetLastTask()
     }
 
     /// Returns once the sentences being checked have run or been dropped.

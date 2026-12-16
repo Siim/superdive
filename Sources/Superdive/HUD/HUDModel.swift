@@ -294,7 +294,7 @@ final class HUDModel {
 
     /// What the task's state shows, leaving the mic and the text field aside.
     private var taskPhase: HUDPhase {
-        let nothing: HUDPhase = sessionOpen ? .idle : .hidden
+        let nothing: HUDPhase = (sessionOpen || session.notice != nil) ? .idle : .hidden
         guard !dismissed, let state = shownState else { return nothing }
         switch state {
         case .idle: return nothing
@@ -338,7 +338,8 @@ final class HUDModel {
         // At rest: the ring while the open mic listens on through a stop or a plain Done.
         let rest: OrbState = session.micLive ? .listening : .idle
         switch phase {
-        case .idle, .stopped: return rest
+        case .idle: return session.notice == nil ? rest : nil
+        case .stopped: return rest
         case .done: return reply == nil ? rest : nil
         case .listening:
             // A notice (a sentence that went unheard) shows the panel, as on a pause.
@@ -437,7 +438,7 @@ final class HUDModel {
     var stripText: String {
         switch phase {
         case .hidden, .composing: ""
-        case .idle: HUDCopy.controlComputer
+        case .idle: session.notice ?? HUDCopy.controlComputer
         case .listening:
             if isTaskActive { session.partialTranscript.isEmpty ? HUDCopy.correctionPrompt : session.partialTranscript }
             // The open mic's notice (no network for a moment) shows until words come.

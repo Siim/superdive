@@ -32,6 +32,8 @@ enum HUDCopy {
     /// The hover X's tooltip: the X is the only way to minimize the panel.
     static let minimize = "Minimize to the orb"
     static let openSession = "Open Superdive"
+    /// Brief confirmation shown after the user chooses "Forget recent tasks".
+    static let forgotRecentTasks = "Recent tasks forgotten."
 
     /// The paused strip while auto-resume waits for the user to let go.
     static func resuming(in seconds: Int) -> String {

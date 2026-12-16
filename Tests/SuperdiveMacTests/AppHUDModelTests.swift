@@ -96,6 +96,10 @@ final class HUDTestSession: SessionController {
         calls.append("show \(target.app.name)")
     }
     func prewarm() { prewarms += 1 }
+    func forgetRecentTasks(confirm: Bool) {
+        calls.append("forgetRecentTasks \(confirm)")
+        if confirm { notice = HUDCopy.forgotRecentTasks }
+    }
 }
 
 @MainActor
@@ -676,5 +680,26 @@ private func until(_ condition: () -> Bool) async {
         #expect(hud.runningReminder != nil)
         apply(.outcome(.done(nil)), .state(.done))
         #expect(hud.runningReminder == nil)
+    }
+
+    @Test func forgetRecentTasksConfirmationShowsInIdleOrbAndBrieflyFromHidden() {
+        // Hidden panel surfaces briefly for the confirmation, then hides again when it clears.
+        #expect(hud.phase == .hidden)
+        session.forgetRecentTasks(confirm: true)
+        #expect(hud.phase == .idle)
+        #expect(hud.stripText == HUDCopy.forgotRecentTasks)
+        session.notice = nil
+        #expect(hud.phase == .hidden)
+
+        // Open idle panel and minimized orb show the confirmation, then return to their resting state.
+        hud.openSession(minimized: true)
+        #expect(hud.showsOrb)
+        session.forgetRecentTasks(confirm: true)
+        #expect(!hud.showsOrb, "confirmation expands the orb so the user sees it")
+        #expect(hud.stripText == HUDCopy.forgotRecentTasks)
+        session.notice = nil
+        #expect(hud.showsOrb)
+        hud.restore()
+        #expect(hud.stripText == HUDCopy.controlComputer)
     }
 }

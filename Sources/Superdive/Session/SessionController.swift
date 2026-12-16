@@ -44,6 +44,9 @@ protocol SessionController: AnyObject {
     /// Starts a task from typed text or committed speech. While a task runs (or is paused for a
     /// correction) it is a correction: the original request stays as context.
     func submit(_ request: String)
+    /// Starts a task with explicit request provenance (`RequestOrigin`), so typed/PTT/CLI words stay separate from
+    /// open-mic speech in later tasks' recaps.
+    func submit(_ request: String, origin: RequestOrigin)
     /// Opens the mic. Committed speech is submitted by the controller itself.
     func startListening()
     /// Closes the mic once the words still in flight are committed, and submits that sentence. Partial text is never
@@ -92,6 +95,10 @@ protocol SessionController: AnyObject {
     /// A shortcut was pressed: open the Jev connection and warm the Brain's spare on first use, so the first decision
     /// doesn't pay for them.
     func prewarm()
+    /// Clears recent-task memory immediately. `confirm`: show a brief confirmation notice (user-triggered).
+    func forgetRecentTasks(confirm: Bool)
+    /// An API key changed in Setup: clears recent-task memory immediately.
+    func keysChanged()
 }
 
 extension SessionController {
@@ -108,6 +115,8 @@ extension SessionController {
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
     var scribeSeconds: Double { 0 }
+
+    func submit(_ request: String, origin: RequestOrigin) { submit(request) }
 
     func setMicMuted(_ muted: Bool) {
         if muted { stop() } else { startListening() }
@@ -140,4 +149,6 @@ extension SessionController {
 
     func untilActionsFinish() async {}
     func prewarm() {}
+    func forgetRecentTasks(confirm: Bool) {}
+    func keysChanged() {}
 }

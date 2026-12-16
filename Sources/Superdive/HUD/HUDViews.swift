@@ -344,7 +344,10 @@ struct StripLine: View {
         Group {
             switch model.phase {
             case .idle:
-                Text(HUDCopy.controlComputer).font(.system(size: 13, weight: .medium)).foregroundStyle(HUDColor.secondary)
+                Text(model.stripText)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(model.session.notice != nil ? HUDColor.foreground : HUDColor.secondary)
+                    .lineLimit(1).truncationMode(.tail)
             case .acting:
                 HStack(spacing: 5) {
                     if model.planUpdated {

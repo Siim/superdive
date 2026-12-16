@@ -9,11 +9,15 @@ struct SettingsView: View {
     let recordingShortcut: (Bool) -> Void
     /// Why computer audio went off although it was turned on.
     var computerAudioProblem: () -> String? = { nil }
+    /// Clears recent-task memory immediately.
+    var forgetRecentTasks: () -> Void = {}
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
     @State private var newRuleCommand = ""
     @State private var newRuleApp = ""
     @State private var confirmingMemoryReset = false
+    @State private var forgotRecent = false
+    @State private var forgotTask: Task<Void, Never>?
 
     var body: some View {
         Form {
@@ -162,6 +166,25 @@ struct SettingsView: View {
             } else {
                 SuggestedField(title: "Effort", text: brainEffortBinding, suggestions: efforts)
             }
+            LabeledContent("Recent tasks") {
+                HStack(spacing: 8) {
+                    if forgotRecent {
+                        Text(HUDCopy.forgotRecentTasks)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(AppMenuItem.forgetRecentTasks.title) {
+                        forgetRecentTasks()
+                        forgotRecent = true
+                        forgotTask?.cancel()
+                        forgotTask = Task {
+                            try? await Task.sleep(for: .seconds(3))
+                            guard !Task.isCancelled else { return }
+                            forgotRecent = false
+                        }
+                    }
+                }
+            }
         } header: {
             Text("Brain")
         } footer: {
@@ -260,7 +283,7 @@ struct SettingsView: View {
             Text("Staying in control")
         } footer: {
             Text(approvalIsCountdown.wrappedValue
-                 ? "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, steps in a re-plan, deleting several files, Terminal, password managers and System Settings always ask."
+                 ? "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, steps in a re-plan, in a follow-up task with recent-task context, deleting several files, Terminal, password managers and System Settings always ask."
                  : "Superdive shows what it's about to do and waits for you. Return never approves.")
         }
     }

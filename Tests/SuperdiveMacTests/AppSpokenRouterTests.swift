@@ -50,6 +50,7 @@ private final class FakeHost: SpokenRouterHost {
     var wordsShowing = ""
     var addressee: (@Sendable (AddressContext) async -> Double?)?
     var runs: [SpokenRun] = []
+    var origins: [RequestOrigin] = []
     var calls: [String] = []
 
     init(jev: FakeJev?) {
@@ -67,8 +68,9 @@ private final class FakeHost: SpokenRouterHost {
     func dropUnusedPlanAhead() { calls.append("dropPlan") }
     func showNotice(_ message: String) { calls.append("notice \(message)") }
 
-    func runSpoken(_ run: SpokenRun) {
+    func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         runs.append(run)
+        origins.append(origin)
         if case .newTask(let words) = run {
             taskRunning = true
             noTask = false
@@ -332,5 +334,30 @@ private func until(_ condition: () async -> Bool) async {
         await jev.release()
         try? await Task.sleep(for: .milliseconds(30))
         #expect(!host.calls.contains { $0.hasPrefix("prepare") }, "a video never starts capture or the Brain")
+    }
+
+    @Test func voiceProvenanceSeparatesPushToTalkFromOpenMicAndWakePhrase() async {
+        await say("Open Notes.", mode: .pushToTalk)
+        host.taskDone()
+        await say("Open Notes.", mode: .openMic)
+        host.taskDone()
+        await say("Open Notes.", explicit: true, mode: .openMic)
+        host.taskDone()
+        await say("Superdive, open Notes", mode: .wakePhrase)
+        #expect(host.origins == [.pushToTalk, .openMic, .openMic, .openMic])
+        #expect(VoiceRouting.origin(for: .pushToTalk) == .pushToTalk)
+        #expect(VoiceRouting.origin(for: .openMic) == .openMic)
+        #expect(VoiceRouting.origin(for: .wakePhrase) == .openMic)
+    }
+
+    @Test func forgettingRecentTasksStopsContinuationOfTheLastTask() async {
+        await say("Open Notes.")
+        host.taskDone()
+        router.taskEnded(.done("Done."), stopping: false)
+        clock.advance(.seconds(2))
+        router.forgetRecentTasks()
+        await say("And make a new note called groceries.")
+        #expect(host.runs.last == .newTask("And make a new note called groceries."),
+                "forgotten task is never continued")
     }
 }
