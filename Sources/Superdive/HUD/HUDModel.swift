@@ -11,6 +11,7 @@ import enum SuperdiveCore.StepKind
 import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.Usage
 import struct SuperdiveCore.RateLimitStatus
+import enum SuperdiveCore.ScopeGuard
 import enum SuperdiveCore.SensitiveDataScanner
 import enum SuperdiveCore.Venue
 import enum SuperdiveCore.VoiceMode
@@ -237,6 +238,8 @@ final class HUDModel {
     }
     /// A `.state(.planning)` came after the last plan: the next plan starts a new Brain turn.
     @ObservationIgnored private var newTurn = false
+    /// An off-scope warning emitted right before `.confirm` for the step about to be reviewed.
+    @ObservationIgnored private var pendingOffScopeWarning: String?
     /// Bumped each time the text field opens, so a field opened again meanwhile isn't focused twice.
     @ObservationIgnored private var composeGeneration = 0
     /// Bumped on each submission and on stop, so an aborted submission never runs after `endTyping` returns.
@@ -491,9 +494,11 @@ final class HUDModel {
             currentStep = step
             teachLabel = nil
             clearPreview()
+            pendingOffScopeWarning = nil
             if step.kind == .openApp, let app = step.app { appName = app }
         case .stepFinished(let index):
             finished.insert(index)
+            pendingOffScopeWarning = nil
         case .target:
             break
         case .annotation(_, let label):
@@ -522,7 +527,9 @@ final class HUDModel {
             showReview(for: step)
         case .confirmWithdrawn:
             clearReview()
-        case .timing, .usage, .brainUsage, .note:
+        case .note(let text):
+            if text.hasPrefix(ScopeGuard.warningPrefix) { pendingOffScopeWarning = text }
+        case .timing, .usage, .brainUsage:
             break
         case .rateLimit(let status):
             showRateLimit(status)
@@ -546,6 +553,7 @@ final class HUDModel {
         case .outcome(let value):
             outcome = value
             runningReminder = nil
+            pendingOffScopeWarning = nil
             clearReview()
             scheduleAutoHide()
         }
@@ -623,6 +631,7 @@ final class HUDModel {
         // A task opens the session panel, however it was asked for (Setup's Try it, a --run launch).
         sessionOpen = true
         hideTask?.cancel()
+        pendingOffScopeWarning = nil
         clearReview()
         onReset()
     }
@@ -630,8 +639,10 @@ final class HUDModel {
     // MARK: Review
 
     private func showReview(for step: Step) {
+        // Kept until answered, stopped or the step finishes, so a review re-shown after a pause keeps its warning.
         review = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
-                                    app: backgroundTarget?.app.name ?? appName, place: session.reviewPlace)
+                                    app: backgroundTarget?.app.name ?? appName, place: session.reviewPlace,
+                                    warning: pendingOffScopeWarning)
         planExpanded = false
         countdownTask?.cancel()
         countdown = nil
@@ -652,6 +663,7 @@ final class HUDModel {
     /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.
     func answer(_ approved: Bool) {
         guard activeReview != nil else { return }
+        pendingOffScopeWarning = nil
         clearReview()
         session.answerConfirm(approved)
     }
@@ -685,6 +697,7 @@ final class HUDModel {
 
     /// Stop: ends the task, drops what is being dictated, or closes composing. Never submits anything.
     func stop() {
+        pendingOffScopeWarning = nil
         clearReview()
         cancelSubmitting()
         if isComposing { cancelComposing() }

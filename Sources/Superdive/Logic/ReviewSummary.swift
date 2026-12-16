@@ -50,7 +50,8 @@ struct ReviewSummary: Equatable, Sendable {
     /// the recipient field's real value, which names the recipient in place of what the plan typed into it (a typed
     /// "Anna" the app completed to someone else shows as that someone). Without that value, what the plan typed is
     /// only what was typed: its row says so ("To (as typed)"), and the title doesn't name it.
-    static func make(step: Step, plan: Plan?, index: Int?, app: String?, place: ReviewPlace? = nil) -> ReviewSummary {
+    static func make(step: Step, plan: Plan?, index: Int?, app: String?, place: ReviewPlace? = nil,
+                     warning: String? = nil) -> ReviewSummary {
         let earlier: [Step] = {
             guard let plan else { return [] }
             let end = min(index ?? plan.steps.count, plan.steps.count)
@@ -122,6 +123,9 @@ struct ReviewSummary: Equatable, Sendable {
         rows.append(Row(label: "Action", value: displayStep.summary))
         if let destination = place?.line(app: app) {
             rows.insert(Row(label: "In", value: destination), at: 0)
+        }
+        if let warning, !warning.isEmpty {
+            rows.insert(Row(label: "Warning", value: warning), at: 0)
         }
 
         let title: String
