@@ -6,7 +6,7 @@ import SuperdiveCore
 
 /// A fake Accessibility tree. Its elements are application elements for pids no process has, which AX creates without
 /// messaging anything, so they are real, distinct, hashable `AXUIElement`s.
-final class FakeAXTree: AXReader, @unchecked Sendable {
+final class FakeAXTree: AXReader, AXWriter, @unchecked Sendable {
     struct Node {
         var attributes: [String: AnyObject] = [:]
         var children: [AXUIElement] = []
@@ -14,12 +14,28 @@ final class FakeAXTree: AXReader, @unchecked Sendable {
         var windowID: UInt32?
     }
 
+    struct ActionRecord: @unchecked Sendable {
+        var element: AXUIElement
+        var action: String
+    }
+
+    struct WriteRecord: @unchecked Sendable {
+        var element: AXUIElement
+        var attribute: String
+        var value: AnyObject
+    }
+
     private let lock = NSLock()
     private var nodes: [AXUIElement: Node] = [:]
     private var nextPID: pid_t = 2_000_000
     private var callLog: [String] = []
     private var valueLog: [[String]] = []
+    private var actionLog: [ActionRecord] = []
+    private var writeLog: [WriteRecord] = []
     private var hitTester: ((CGPoint) -> AXUIElement?)?
+    private var actionHook: ((AXUIElement, String) -> AXError?)?
+    private var writeHook: ((AXUIElement, String, AnyObject) -> AXError?)?
+    private var ownElements: Set<AXUIElement> = []
     var focusedApplication: pid_t?
     /// Whether `windowID(of:)` answers (the private function exists) or returns nil (frame matching must do).
     var privateWindowIDs = true
@@ -36,9 +52,38 @@ final class FakeAXTree: AXReader, @unchecked Sendable {
 
     var calls: [String] { lock.withLock { callLog } }
     func count(_ name: String) -> Int { calls.filter { $0 == name }.count }
-    func resetCalls() { lock.withLock { callLog = []; valueLog = [] } }
+    func resetCalls() {
+        lock.withLock {
+            callLog = []
+            valueLog = []
+            actionLog = []
+            writeLog = []
+        }
+    }
     /// The attributes each `values` call asked for, in order.
     var valueReads: [[String]] { lock.withLock { valueLog } }
+    /// Every AX action performed through `AXWriter`.
+    var performedActions: [ActionRecord] { lock.withLock { actionLog } }
+    /// Every AX attribute written through `AXWriter`.
+    var writtenAttributes: [WriteRecord] { lock.withLock { writeLog } }
+
+    /// Optional hook for `performAction`: return non-nil to override the default `.success`.
+    var onAction: ((AXUIElement, String) -> AXError?)? {
+        get { lock.withLock { actionHook } }
+        set { lock.withLock { actionHook = newValue } }
+    }
+
+    /// Optional hook for `setAttribute`: return non-nil to override the default attribute mutation.
+    var onSetAttribute: ((AXUIElement, String, AnyObject) -> AXError?)? {
+        get { lock.withLock { writeHook } }
+        set { lock.withLock { writeHook = newValue } }
+    }
+
+    /// Elements simulated as belonging to Superdive's own process (`AXWriter.isOwnProcess`).
+    var ownProcessElements: Set<AXUIElement> {
+        get { lock.withLock { ownElements } }
+        set { lock.withLock { ownElements = newValue } }
+    }
 
     /// What the app's own hit test answers at a point; nil (the default) answers nothing, as a covered window's may not.
     var hitTest: ((CGPoint) -> AXUIElement?)? {
@@ -173,6 +218,50 @@ final class FakeAXTree: AXReader, @unchecked Sendable {
     func element(in app: AXUIElement, at point: CGPoint) -> AXUIElement? {
         log("appHitTest")
         return hitTest?(point)
+    }
+
+    // MARK: AXWriter
+
+    func isOwnProcess(_ element: AXUIElement) -> Bool {
+        lock.withLock { ownElements.contains(element) }
+    }
+
+    func performAction(_ element: AXUIElement, _ action: String) -> AXError {
+        log("action:\(action)")
+        let hook = lock.withLock { () -> ((AXUIElement, String) -> AXError?)? in
+            actionLog.append(ActionRecord(element: element, action: action))
+            return actionHook
+        }
+        if let override = hook?(element, action) { return override }
+        return .success
+    }
+
+    func setAttribute(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef) -> AXError {
+        let obj = value as AnyObject
+        log("set:\(attribute)")
+        let hook = lock.withLock { () -> ((AXUIElement, String, AnyObject) -> AXError?)? in
+            writeLog.append(WriteRecord(element: element, attribute: attribute, value: obj))
+            return writeHook
+        }
+        if let override = hook?(element, attribute, obj) { return override }
+        lock.withLock {
+            nodes[element]?.attributes[attribute] = obj
+            if attribute == AX.focused, AX.bool(obj) == true {
+                nodes[app]?.attributes[AX.focusedUIElement] = element
+            } else if attribute == AX.selectedText, let replacement = obj as? String {
+                let current = (nodes[element]?.attributes[AX.value] as? String) ?? ""
+                if let range = AX.range(nodes[element]?.attributes[AX.selectedTextRange]) {
+                    let utf16 = Array(current.utf16)
+                    let start = min(max(0, range.location), utf16.count)
+                    let end = min(max(start, range.location + range.length), utf16.count)
+                    let updated = Array(utf16[..<start]) + Array(replacement.utf16) + Array(utf16[end...])
+                    nodes[element]?.attributes[AX.value] = String(decoding: updated, as: UTF16.self) as NSString
+                } else {
+                    nodes[element]?.attributes[AX.value] = (current + replacement) as NSString
+                }
+            }
+        }
+        return .success
     }
 }
 
