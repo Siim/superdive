@@ -8,6 +8,7 @@ public enum Command: Sendable, Equatable {
     case keys(KeyChord)
     case scroll(ScrollDirection)
     case point(String)
+    case clearDrawings
 
     /// The single step this command runs as.
     public var step: Step {
@@ -18,6 +19,7 @@ public enum Command: Sendable, Equatable {
         case .keys(let chord): Step(kind: .key, keys: chord.description)
         case .scroll(let direction): Step(kind: .scroll, direction: direction)
         case .point(let target): Step(kind: .point, target: target, text: target)
+        case .clearDrawings: Step(kind: .clearDrawings)
         }
     }
 }
@@ -48,6 +50,7 @@ public enum Grammar {
             return target(rest).map { .click(target: $0, kind: .click) }
         }
         if let scroll = scrollDirection(text) { return .scroll(scroll) }
+        if isClearDrawings(text) { return .clearDrawings }
         if let rest = strip(text, prefixes: ["open ", "launch ", "start ", "switch to ", "go to ", "bring up "]) {
             var name = rest
             for prefix in ["the app ", "the "] where name.hasPrefix(prefix) { name.removeFirst(prefix.count) }
@@ -187,6 +190,21 @@ public enum Grammar {
         ]
         let trimmed = text.replacingOccurrences(of: " of the page", with: "")
         return table.first { $0.0 == trimmed }?.1
+    }
+
+    static func isClearDrawings(_ text: String) -> Bool {
+        let phrases: Set<String> = [
+            "clear the drawings", "clear drawings", "clear all drawings", "clear all the drawings",
+            "clear the drawing", "clear drawing", "clear the screen drawings", "clear screen drawings",
+            "clear the overlay", "clear overlay", "clear annotations", "clear the annotations",
+            "remove drawings", "remove the drawings", "remove all drawings", "remove all the drawings",
+            "remove the drawing", "remove drawing",
+            "hide drawings", "hide the drawings", "hide all drawings", "hide all the drawings",
+            "hide the drawing", "hide drawing",
+            "erase drawings", "erase the drawings", "erase all drawings", "erase all the drawings",
+            "dismiss drawings", "dismiss the drawings", "dismiss all drawings",
+        ]
+        return phrases.contains(text)
     }
 
     static func unquote(_ text: String) -> String {

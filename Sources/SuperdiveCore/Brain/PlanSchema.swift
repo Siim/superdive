@@ -23,7 +23,7 @@ public enum PlanSchema {
             "target": nullableString(
                 "Literal visual description of the one control or field, with its label text, colour and region. "
                 + "Required for click, double_click, right_click and point; for drag, the area the whole path stays "
-                + "inside; for type, the field to click first."),
+                + "inside; for type, the field to click first; for draw, the control to anchor (or start of an arrow)."),
             "text": nullableString("type: the exact final text. say: the answer. point: a short label."),
             "keys": nullableString("key: one chord such as \"cmd+n\" or \"return\"."),
             "app": nullableString("open_app: the app's name."),
@@ -35,12 +35,31 @@ public enum PlanSchema {
             "risky": ["type": "boolean", "description": "True for sending, submitting, deleting, paying or posting."],
             "at": [
                 "type": ["array", "null"], "minItems": 2, "maxItems": 4, "items": ["type": "number"],
-                "description": "Where target is in the attached screenshot, in its pixels: [x,y] or [left,top,right,bottom].",
+                "description": "Where target (or a draw anchor) is in the attached screenshot, in its pixels: [x,y] or [left,top,right,bottom].",
             ] as [String: Any],
             "path": [
                 "type": ["array", "null"], "minItems": 2, "maxItems": 32,
-                "description": "drag: 2 to 32 [x,y] points in the attached screenshot's pixels.",
+                "description": "drag or draw(path/arrow): 2 to 32 [x,y] points in the attached screenshot's pixels.",
                 "items": ["type": "array", "minItems": 2, "maxItems": 2, "items": ["type": "number"]] as [String: Any],
+            ] as [String: Any],
+            "shape": [
+                "type": ["string", "null"],
+                "enum": DrawingShape.allCases.map(\.rawValue as (DrawingShape) -> Any) + [NSNull()],
+                "description": "draw: overlay shape (circle, box, arrow, path or text), or null.",
+            ] as [String: Any],
+            "toTarget": nullableString("draw(arrow): literal visual description of the destination control, or null."),
+            "toAt": [
+                "type": ["array", "null"], "minItems": 2, "maxItems": 4, "items": ["type": "number"],
+                "description": "draw(arrow): where toTarget (or the arrow tip) is in screenshot pixels: [x,y] or [left,top,right,bottom].",
+            ] as [String: Any],
+            "label": nullableString("draw: short callout caption next to the shape, or the text of a floating text callout."),
+            "stepNumber": [
+                "type": ["integer", "null"],
+                "description": "draw: 1-based step badge number (1, 2, 3...) for numbered teach lessons, or null.",
+            ] as [String: Any],
+            "timeout": [
+                "type": ["number", "null"],
+                "description": "draw: optional positive seconds before the drawing fades out on its own, or null to keep it.",
             ] as [String: Any],
         ]
         if !nested {

@@ -113,4 +113,81 @@ import Testing
                      Step.redacting([decomposed], in: "Sent to \(composed).")]
         #expect(lines.allSatisfy { $0 == "Sent to <10 characters>." }, "\(lines.map { Array($0.unicodeScalars) })")
     }
+
+    @Test func drawStepDecodesValidatesAndRoundTripsAllShapes() throws {
+        let json = #"""
+        {"reply":"Showing you","steps":[
+          {"kind":"draw","shape":"circle","target":"the File menu","label":"Start here","stepNumber":1,"timeout":15},
+          {"kind":"draw","shape":"box","at":[0.1,0.2,0.4,0.5],"label":"Toolbar"},
+          {"kind":"draw","shape":"arrow","target":"the File menu","toTarget":"the Save button","label":"Save here"},
+          {"kind":"draw","shape":"arrow","at":[0.1,0.1],"toAt":[0.8,0.6]},
+          {"kind":"draw","shape":"path","path":[[0.1,0.2],[0.3,0.4],[0.5,0.25]]},
+          {"kind":"draw","shape":"text","at":[0.5,0.5],"label":"Check this box"},
+          {"kind":"clear_drawings"}
+        ]}
+        """#
+        let plan = try JSONDecoder().decode(Plan.self, from: Data(json.utf8)).validated(maxSteps: 25)
+        #expect(plan.steps.count == 7)
+        #expect(plan.steps[0] == Step(kind: .draw, target: "the File menu", shape: .circle, label: "Start here",
+                                      stepNumber: 1, timeout: 15))
+        #expect(plan.steps[1] == Step(kind: .draw, at: [0.1, 0.2, 0.4, 0.5], shape: .box, label: "Toolbar"))
+        #expect(plan.steps[2] == Step(kind: .draw, target: "the File menu", shape: .arrow,
+                                      toTarget: "the Save button", label: "Save here"))
+        #expect(plan.steps[3] == Step(kind: .draw, at: [0.1, 0.1], shape: .arrow, toAt: [0.8, 0.6]))
+        #expect(plan.steps[4] == Step(kind: .draw, path: [[0.1, 0.2], [0.3, 0.4], [0.5, 0.25]], shape: .path))
+        #expect(plan.steps[5] == Step(kind: .draw, at: [0.5, 0.5], shape: .text, label: "Check this box"))
+        #expect(plan.steps[6] == Step(kind: .clearDrawings))
+        #expect(plan.steps[6].summary == "Clear drawings")
+
+        // Round-trips cleanly without polluting non-draw steps with draw keys.
+        let encoded = try JSONEncoder().encode(plan)
+        #expect(try JSONDecoder().decode(Plan.self, from: encoded) == plan)
+        let click = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Step(kind: .click, target: "OK"))) as? [String: Any]
+        for key in ["shape", "toTarget", "toAt", "label", "stepNumber", "timeout"] {
+            #expect(click?[key] == nil, "\(key)")
+        }
+    }
+
+    @Test func drawStepValidationRejectsMissingFieldsAndBadCoordinates() throws {
+        func validated(_ step: Step) throws -> Step { try Plan(steps: [step]).validated(maxSteps: 25).steps[0] }
+        #expect(throws: PlanError.missingField(step: 0, field: "shape")) { try validated(Step(kind: .draw, target: "Save")) }
+        #expect(throws: PlanError.missingField(step: 0, field: "target")) { try validated(Step(kind: .draw, shape: .circle)) }
+        #expect(throws: PlanError.missingField(step: 0, field: "target")) { try validated(Step(kind: .draw, shape: .box)) }
+        #expect(throws: PlanError.missingField(step: 0, field: "target")) {
+            try validated(Step(kind: .draw, shape: .arrow, toTarget: "Save"))
+        }
+        #expect(throws: PlanError.missingField(step: 0, field: "toTarget")) {
+            try validated(Step(kind: .draw, target: "File", shape: .arrow))
+        }
+        #expect(throws: PlanError.missingField(step: 0, field: "path")) { try validated(Step(kind: .draw, shape: .path)) }
+        #expect(throws: PlanError.badCoordinates(step: 0, field: "path")) {
+            try validated(Step(kind: .draw, path: [[0.5, 0.5]], shape: .path))
+        }
+        #expect(throws: PlanError.missingField(step: 0, field: "label")) {
+            try validated(Step(kind: .draw, at: [0.5, 0.5], shape: .text))
+        }
+        #expect(throws: PlanError.missingField(step: 0, field: "target")) {
+            try validated(Step(kind: .draw, shape: .text, label: "Hello"))
+        }
+        #expect(throws: PlanError.badCoordinates(step: 0, field: "at")) {
+            try validated(Step(kind: .draw, at: [2.0, 0.5], shape: .circle))
+        }
+        #expect(throws: PlanError.badCoordinates(step: 0, field: "toAt")) {
+            try validated(Step(kind: .draw, at: [0.2, 0.2], shape: .arrow, toAt: [0.8, 0.5, 0.3, 0.9]))
+        }
+
+        // Non-positive stepNumber or timeout is dropped cleanly.
+        let cleaned = try validated(Step(kind: .draw, target: "Save", shape: .circle, stepNumber: 0, timeout: -5))
+        #expect(cleaned.stepNumber == nil && cleaned.timeout == nil)
+    }
+
+    @Test func drawRedactedSummaryHidesLabelsAndTypedWords() {
+        let step = Step(kind: .draw, target: "the row reading 4921", shape: .arrow, toTarget: "the 4921 Save button",
+                        label: "Start here 4921", stepNumber: 1)
+        let redacted = step.redactedSummary(typed: ["4921"])
+        #expect(!redacted.contains("Start here"))
+        #expect(!redacted.contains("4921"))
+        #expect(redacted.contains("<15 characters>"))
+        #expect(redacted.contains("<4 characters>"))
+    }
 }

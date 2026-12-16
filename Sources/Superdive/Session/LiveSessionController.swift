@@ -253,13 +253,15 @@ final class LiveSessionController: SessionController {
         trackUserApp()
     }
 
-    /// Wires takeover to the HUD and follows the computer-audio toggle. Warming Jev, menu-bar extras and the Brain's
-    /// warm spare waits for first use (`prewarm()`, `readyToPlanAhead()`, or the first task) so a fresh launch spawns
-    /// no child CLI processes before Setup or the user's first interaction.
-    func start(hudFrame: HUDFrameBox) {
+    /// Wires takeover to the HUD (and active overlay dismiss button) and follows the computer-audio toggle. Warming Jev,
+    /// menu-bar extras and the Brain's warm spare waits for first use (`prewarm()`, `readyToPlanAhead()`, or the first
+    /// task) so a fresh launch spawns no child CLI processes before Setup or the user's first interaction.
+    func start(hudFrame: HUDFrameBox, overlayDismissFrame: HUDFrameBox? = nil) {
         self.hudFrame = hudFrame
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        monitor.isExcluded = { [hudFrame] point in hudFrame.contains(point) }
+        monitor.isExcluded = { [hudFrame, overlayDismissFrame] point in
+            hudFrame.contains(point) || (overlayDismissFrame?.contains(point) ?? false)
+        }
         monitor.isHUDFocused = { [hudFrame] in
             hudFrame.isFocused || NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID
         }

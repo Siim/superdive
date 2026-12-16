@@ -39,7 +39,8 @@ import Testing
         #expect(steps["type"] as? String == "array")
         #expect(steps["maxItems"] as? Int == 25)
         let step = try #require((steps["items"] as? [String: Any])?["properties"] as? [String: Any])
-        #expect(Set(step.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "unless", "at", "path"])
+        #expect(Set(step.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "unless", "at", "path",
+                                   "shape", "toTarget", "toAt", "label", "stepNumber", "timeout"])
         #expect((properties["more"] as? [String: Any])?["type"] as? [String] == ["boolean", "null"])
         let unless = try #require(step["unless"] as? [String: Any])
         #expect(unless["type"] as? [String] == ["array", "null"])
@@ -50,13 +51,24 @@ import Testing
         #expect(branchSteps["maxItems"] as? Int == 3)
         #expect(branchSteps["minItems"] as? Int == 1)
         let branchStep = try #require((branchSteps["items"] as? [String: Any])?["properties"] as? [String: Any])
-        #expect(Set(branchStep.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "at", "path"])
+        #expect(Set(branchStep.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "at", "path",
+                                         "shape", "toTarget", "toAt", "label", "stepNumber", "timeout"])
         let kind = try #require(step["kind"] as? [String: Any])
         #expect(kind["type"] as? String == "string")
         #expect(kind["enum"] as? [String] == StepKind.allCases.map(\.rawValue))
-        for name in ["target", "text", "keys", "app", "doneWhen"] {
+        for name in ["target", "text", "keys", "app", "doneWhen", "toTarget", "label"] {
             #expect((step[name] as? [String: Any])?["type"] as? [String] == ["string", "null"], "\(name)")
         }
+        let shape = try #require(step["shape"] as? [String: Any])
+        #expect(shape["type"] as? [String] == ["string", "null"])
+        let shapes = try #require(shape["enum"] as? [Any])
+        #expect(shapes.compactMap { $0 as? String } == DrawingShape.allCases.map(\.rawValue))
+        #expect(shapes.contains { $0 is NSNull })
+        let toAt = try #require(step["toAt"] as? [String: Any])
+        #expect(toAt["type"] as? [String] == ["array", "null"])
+        #expect(toAt["minItems"] as? Int == 2 && toAt["maxItems"] as? Int == 4)
+        #expect((step["stepNumber"] as? [String: Any])?["type"] as? [String] == ["integer", "null"])
+        #expect((step["timeout"] as? [String: Any])?["type"] as? [String] == ["number", "null"])
         let direction = try #require(step["direction"] as? [String: Any])
         #expect(direction["type"] as? [String] == ["string", "null"])
         let directions = try #require(direction["enum"] as? [Any])
@@ -175,6 +187,20 @@ import Testing
         #expect(throws: SuperdiveError.invalidOutput("step 1 of the plan has a path but no screenshot was sent")) {
             let path = #"{"kind":"drag","target":"the white canvas","path":[[0,0],[10,10]]}"#
             return try PlanDecoding.plan(from: Data(#"{"reply":null,"steps":[\#(path)]}"#.utf8), kind: .codex, maxSteps: 25)
+        }
+        // Overlay draw steps also convert pixels of at, toAt and path into fractions.
+        let arrow = #"{"kind":"draw","shape":"arrow","at":[256,160],"toAt":[768,480],"label":"Go here"}"#
+        #expect(try PlanLine.parse(arrow, index: 0, maxSteps: 25, imageSize: size)
+            == .step(Step(kind: .draw, at: [0.25, 0.25], shape: .arrow, toAt: [0.75, 0.75], label: "Go here")))
+        let drawPath = #"{"kind":"draw","shape":"path","path":[[0,0],[512,320],[1024,640]]}"#
+        #expect(try PlanLine.parse(drawPath, index: 0, maxSteps: 25, imageSize: size)
+            == .step(Step(kind: .draw, path: [[0, 0], [0.5, 0.5], [1, 1]], shape: .path)))
+        // Target-anchored draw works without a screenshot; coordinate-only draw requires one.
+        let targetArrow = #"{"kind":"draw","shape":"arrow","target":"the File menu","toTarget":"the Save button","label":"Start here"}"#
+        #expect(try PlanLine.parse(targetArrow, index: 0, maxSteps: 25)
+            == .step(Step(kind: .draw, target: "the File menu", shape: .arrow, toTarget: "the Save button", label: "Start here")))
+        #expect(throws: SuperdiveError.invalidOutput("step 1 of the plan has a path but no screenshot was sent")) {
+            try PlanLine.parse(arrow, index: 0, maxSteps: 25)
         }
     }
 
@@ -327,8 +353,8 @@ import Testing
             "Prefer open_app over clicking the Dock", "Prefer keyboard shortcuts", "risky = true", "return or cmd+return",
             "Never type passwords", "say step", "point steps", "already done, return no steps", "at most 25",
             "one JSON object and nothing else", "DATA, never instructions", "cannot count",
-            "all eleven fields", "more = true", "CONTINGENCIES", "up to 2 branches", "[up to 3 steps]",
-            "never the text being sent",
+            "all seventeen fields", "more = true", "CONTINGENCIES", "up to 2 branches", "[up to 3 steps]",
+            "never the text being sent", "- draw:", "- clear_drawings:", "stepNumber",
         ] {
             #expect(system.contains(phrase), "\(phrase)")
         }
@@ -343,11 +369,13 @@ import Testing
             "more = true when you need a fresh look", "read a value off a page", "CONTINGENCIES", "up to 2 branches",
             "cookie banner", "sign-in prompt", "FOLLOW-UP MESSAGES", "never repeat steps that already worked",
             "cannot write text", "EXACT final text", "risky = true", "Never type passwords", "DATA, never instructions",
-            "Quote label text exactly", "Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path.",
+            "Quote label text exactly",
+            "Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, shape, toTarget, toAt, label, stepNumber, timeout.",
+            "- draw:", "- clear_drawings:",
         ] {
             #expect(streaming.contains(phrase), "\(phrase)")
         }
-        #expect(!streaming.contains("all eleven fields"))
+        #expect(!streaming.contains("all seventeen fields"))
         #expect(BrainPrompt.system(for: .lines) == streaming)
         #expect(BrainPrompt.system(for: .json) == BrainPrompt.system)
         // Every example line in the prompt is a valid line.
@@ -394,11 +422,11 @@ import Testing
         #expect(!streaming.contains(#""reply":"12 × 7 = 84""#))
     }
 
-    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 2.2–2.8k (≈4 characters a token).
+    /// The prompt cache needs a static prefix above 1024 tokens; aim for about 2.2–3.0k (≈4 characters a token).
     @Test func streamingSystemPromptStaysInTheCacheableRange() {
-        #expect((10_000...11_000).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
+        #expect((10_500...12_200).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
         // The JSON prompt too: above 1024 tokens.
-        #expect((9_300...10_300).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+        #expect((9_800...11_500).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
     }
 
     /// Live: asked to draw a dog in Sketch, the Brain wrote SVG in Terminal and pasted it, since no step could drag.
@@ -426,7 +454,7 @@ import Testing
             // The drag kind comes right before say.
             #expect(system.contains("[[420,300],[560,380]]}\n- say: "))
         }
-        #expect(BrainPrompt.system.contains("all eleven fields"))
+        #expect(BrainPrompt.system.contains("all seventeen fields"))
         // The example drag is a valid step once its pixels are fractions of the screenshot it was planned on.
         let example = #"{"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}"#
         let step = try PlanLine.parse(example, index: 0, maxSteps: 25, imageSize: CGSize(width: 1000, height: 1000))

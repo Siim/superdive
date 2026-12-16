@@ -4,6 +4,7 @@ import Testing
 import struct SuperdiveCore.AppInfo
 import enum SuperdiveCore.ApprovalMode
 import struct SuperdiveCore.Frame
+import struct SuperdiveCore.OverlayDrawing
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
@@ -74,6 +75,19 @@ import struct SuperdiveCore.Usage
 
     @Test func reminderEventLogsWithoutText() {
         #expect(FeedbackLog.line(.reminder("Still working (5 min) — Stop anytime")) == "reminder")
+    }
+
+    @Test func drawingEventsRedactLabelsAndCoordinatesInFeedbackLog() {
+        let circle = OverlayDrawing(shape: .circle, geometry: .rect(CGRect(x: 42, y: 42, width: 42, height: 42)),
+                                    label: "Anna's secret hunter2", stepNumber: 2)
+        let arrow = OverlayDrawing(shape: .arrow,
+                                   geometry: .arrow(from: CGRect(x: 10, y: 10, width: 20, height: 20),
+                                                    to: CGRect(x: 80, y: 90, width: 30, height: 30)),
+                                   label: "Start here Anna")
+        let lines = [PilotEvent.drawing(circle), .drawing(arrow), .clearDrawings].map(FeedbackLog.line)
+        #expect(lines == ["drawing circle #2", "drawing arrow", "clear drawings"])
+        let joined = lines.joined(separator: "\n")
+        for word in Self.personal { #expect(!joined.contains(word), "\(word)") }
     }
 
     @Test func timingsKeepTheirNumbers() {

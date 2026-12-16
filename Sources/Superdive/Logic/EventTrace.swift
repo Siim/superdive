@@ -29,6 +29,12 @@ enum EventTrace {
             return "target \(label.map { Step.redacting(typed, in: $0) } ?? "-") \(describe(rect))"
         case .annotation(let rect, let label):
             return "annotation \"\(Step.redacting(typed, in: label))\" \(describe(rect))"
+        case .drawing(let drawing):
+            let badge = drawing.stepNumber.map { " #\($0)" } ?? ""
+            let caption = drawing.label.map { " \"\(Step.redacted($0))\"" } ?? ""
+            return "drawing \(drawing.shape.rawValue)\(badge)\(caption) \(describe(drawing.bounds))"
+        case .clearDrawings:
+            return "clear drawings"
         case .reply(let text): return "reply: \(Step.redacting(typed, in: text))"
         case .confirm(let step): return "confirm: \(step.redactedSummary(typed: typed))"
         case .timing(let timing):

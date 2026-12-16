@@ -266,6 +266,13 @@ public enum BaselineRunner {
             trace.annotations.append(step.text ?? target)
             return .executed(acted: false)
 
+        case .draw:
+            trace.annotations.append(step.label ?? step.text ?? step.target ?? step.shape?.rawValue ?? "drawing")
+            return .executed(acted: false)
+
+        case .clearDrawings:
+            return .executed(acted: false)
+
         case .click, .doubleClick, .rightClick:
             guard let target = step.target else { return .retry("Missing click target.") }
             guard let located = await locateWithoutJev(step, target: target, observation: observation,
