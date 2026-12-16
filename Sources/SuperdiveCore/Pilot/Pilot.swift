@@ -11,9 +11,12 @@ public struct PilotPorts: Sendable {
     public var guardian: any ActionGuard
     public var apps: any AppCatalog
     public var overhearing: (any Overhearing)?
+    /// Background venue stage. Nil keeps background mode off and leaves foreground behaviour unchanged.
+    public var stage: (any Stage)?
 
     public init(eyes: any Eyes, accessibility: any Accessibility, reflexes: any Reflexes, brain: any Brain,
-                hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog, overhearing: (any Overhearing)? = nil) {
+                hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog,
+                overhearing: (any Overhearing)? = nil, stage: (any Stage)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
         self.reflexes = reflexes
@@ -22,6 +25,7 @@ public struct PilotPorts: Sendable {
         self.guardian = guardian
         self.apps = apps
         self.overhearing = overhearing
+        self.stage = stage
     }
 }
 
@@ -155,6 +159,24 @@ public actor Pilot {
     /// against `maxReplans`.
     private var replanByUser = false
 
+    // Background mode (docs/background-mode.md, BG7).
+    /// Where this task runs right now: `.foreground` (today) or `.background(TargetWindow)`.
+    private var venue: Venue = .foreground
+    /// Venue-scoped Eyes, Accessibility and Hands from `stage.ports(for:)`; nil uses `ports` directly.
+    private var venuePorts: VenuePorts?
+    /// Class of the background target app, used by `BackgroundPolicy`.
+    private var venueAppClass: AppClass = .appKit
+    /// Reasons the user already declined to bring the background app forward for: never asked twice.
+    private var declinedForegroundReasons: Set<String> = []
+    /// Whether this task already used its one re-plan after the user declined bringing the background app forward.
+    private var foregroundDeclined = false
+    /// Set by `resume()`, cleared once checked: a fast pause/resume still notices a background target brought forward.
+    private var resumedFromPause = false
+
+    private var eyes: any Eyes { venuePorts?.eyes ?? ports.eyes }
+    private var accessibility: any Accessibility { venuePorts?.accessibility ?? ports.accessibility }
+    private var hands: any Hands { venuePorts?.hands ?? ports.hands }
+
     /// What the Pilot knew of the screen when it went stale.
     private struct Known {
         var inTheWay: Bool?
@@ -204,10 +226,12 @@ public actor Pilot {
     /// Speculation older than this is never adopted.
     static let speculationMaxAge: Duration = .seconds(10)
 
-    public init(ports: PilotPorts, settings: PilotSettings = PilotSettings()) {
+    public init(ports: PilotPorts, settings: PilotSettings = PilotSettings(), backgroundMode: Bool? = nil) {
         (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
         self.ports = ports
-        self.settings = settings
+        var resolved = settings
+        if let backgroundMode { resolved.backgroundMode = backgroundMode }
+        self.settings = resolved
     }
 
     deinit { sink.finish() }
@@ -283,6 +307,7 @@ public actor Pilot {
     public func pause() {
         guard current != nil, !paused else { return }
         paused = true
+        resumedFromPause = false
         markStale()
         pausedSince = .now
         emit(.state(.paused))
@@ -292,6 +317,7 @@ public actor Pilot {
     public func resume() {
         guard paused else { return }
         paused = false
+        resumedFromPause = true
         if let since = pausedSince { excluded += since.duration(to: .now) }
         pausedSince = nil
         releaseWaiters()
@@ -302,6 +328,7 @@ public actor Pilot {
     /// every later task's time as a fixed negative amount, which turns the time limit off.
     private func endPause() {
         paused = false
+        resumedFromPause = false
         pausedSince = nil
         releaseWaiters()
     }
@@ -336,7 +363,7 @@ public actor Pilot {
         guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
-        guard let (observation, place) = await brainObservation(after: nil, detail: .look) else { return }
+        guard let (observation, place) = try? await brainObservation(after: nil, detail: .look) else { return }
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
@@ -497,6 +524,12 @@ public actor Pilot {
         riskyInFlight = false
         selectedAll = false
         replanByUser = false
+        venue = .foreground
+        venuePorts = nil
+        venueAppClass = .appKit
+        declinedForegroundReasons = []
+        foregroundDeclined = false
+        resumedFromPause = false
         taskEffort = nil
         executed = 0
         history = []
@@ -511,6 +544,12 @@ public actor Pilot {
         let outcome = await plan(request)
         await endConversation()
         remember(asked, outcome: outcome, task: task)
+        // Leave no background venue ports active after the task ends.
+        if venue != .foreground, let stage = ports.stage {
+            _ = stage.ports(for: .foreground)
+        }
+        venue = .foreground
+        venuePorts = nil
         return outcome
     }
 
@@ -519,6 +558,9 @@ public actor Pilot {
             emit(.state(.routing))
             let apps = await ports.apps.appNames()
             let (task, deep) = Self.deepRequest(request)
+            if settings.backgroundMode, let stage = ports.stage {
+                await chooseInitialVenue(for: request, apps: apps, stage: stage)
+            }
             let first: TurnFeed
             let userDirected: Bool
             if let command = Grammar.parse(request, apps: apps) {
@@ -526,7 +568,9 @@ public actor Pilot {
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
-            } else if !Grammar.isCompound(Grammar.normalize(request)), let routed = await routed(request, apps: apps) {
+            } else if !Grammar.isCompound(Grammar.normalize(request)),
+                      let routedResult = await routeRequest(request, apps: apps),
+                      let routed = routedResult.plan {
                 // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
                 await discardSpeculation()
                 first = TurnFeed.finished(routed, emit: emitter)
@@ -535,9 +579,10 @@ public actor Pilot {
                 userDirected = false
             } else {
                 taskEffort = deep ? settings.deepEffort : nil
-                if let adopted = await adoptSpeculation(for: request) {
+                if venue == .foreground, let adopted = await adoptSpeculation(for: request) {
                     first = adopted
                 } else {
+                    if venue != .foreground { await discardSpeculation() }
                     first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort)
                 }
                 userDirected = false
@@ -575,27 +620,116 @@ public actor Pilot {
         .stopped(firedRisky ? "Stopped." : "Stopped. Nothing sent.")
     }
 
-    private func routed(_ request: String, apps: [String]) async -> Plan? {
+    /// Routes `request` via Jev. When the Router returns a high-confidence app choice for a non-open/non-teach task
+    /// while background mode is on and no background venue was picked from the request's wording, enters that app's
+    /// background venue if eligible before falling through to the Brain.
+    private func routeRequest(_ request: String, apps: [String]) async -> (plan: Plan?, route: Route)? {
         let asked = ContinuousClock.now
         guard let route = try? await ports.reflexes.route(request, apps: apps) else { return nil }
         usage = usage + route.usage
         report(.route, reflex: asked.duration(to: .now))
         emit(.route(route))
-        guard route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold else { return nil }
-        switch route.intent {
-        case .openApp:
-            guard let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold else { return nil }
-            return Plan(steps: [Step(kind: .openApp, app: app)])
-        case .scroll:
-            guard let direction = route.direction else { return nil }
-            return Plan(steps: [Step(kind: .scroll, direction: direction)])
-        case .pressKeys:
-            guard let keys = route.keys, (route.keysProbability ?? 0) >= settings.routeThreshold,
-                  let chord = KeyChord(parsing: keys) else { return nil }
-            return Plan(steps: [Step(kind: .key, keys: chord.description)])
-        default:
-            return nil
+        if route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold {
+            switch route.intent {
+            case .openApp:
+                if let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold {
+                    return (Plan(steps: [Step(kind: .openApp, app: app)]), route)
+                }
+            case .scroll:
+                if let direction = route.direction {
+                    return (Plan(steps: [Step(kind: .scroll, direction: direction)]), route)
+                }
+            case .pressKeys:
+                if let keys = route.keys, (route.keysProbability ?? 0) >= settings.routeThreshold,
+                   let chord = KeyChord(parsing: keys) {
+                    return (Plan(steps: [Step(kind: .key, keys: chord.description)]), route)
+                }
+            default:
+                break
+            }
         }
+        if venue == .foreground, settings.backgroundMode, let stage = ports.stage,
+           route.intent != .openApp, route.intent != .point,
+           !Grammar.isTeachRequest(request), !Grammar.refersToUserScreen(request),
+           let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold,
+           let chosen = await resolveBackgroundVenue(appName: app, stage: stage) {
+            await discardSpeculation()
+            await enterBackground(chosen.target, appClass: chosen.appClass, stage: stage)
+        }
+        return (nil, route)
+    }
+
+    // MARK: - Background venue
+
+    /// Chooses `.background(target)` or `.foreground` for `request` when background mode is on and a `Stage` is wired.
+    private func chooseInitialVenue(for request: String, apps: [String], stage: any Stage) async {
+        if let appName = Grammar.namedApp(in: request, apps: apps),
+           let chosen = await resolveBackgroundVenue(appName: appName, stage: stage) {
+            await discardSpeculation()
+            await enterBackground(chosen.target, appClass: chosen.appClass, stage: stage)
+            return
+        }
+        venue = .foreground
+        venuePorts = stage.ports(for: .foreground)
+        venueAppClass = .appKit
+        emit(.venue(.foreground))
+    }
+
+    /// Resolves `appName` to an eligible background target window, or nil when the task must stay in front:
+    /// no running window, user is in that app (`stage.userPIDs()`), sensitive app, `alwaysInFrontApps`,
+    /// game/opaque/sensitive class, or an unmeasured class.
+    private func resolveBackgroundVenue(appName: String, stage: any Stage) async -> (target: TargetWindow, appClass: AppClass)? {
+        let userPIDs = await stage.userPIDs()
+        let candidate = await ports.apps.runningApp(named: appName) ?? AppInfo(name: appName)
+        if candidate.pid != 0, userPIDs.contains(candidate.pid) { return nil }
+        if isSensitive(candidate, owners: []) || isAlwaysInFront(candidate) { return nil }
+        guard let target = await stage.target(in: candidate) else { return nil }
+        if target.app.pid != 0, userPIDs.contains(target.app.pid) { return nil }
+        if isSensitive(target.app, owners: []) || isAlwaysInFront(target.app) { return nil }
+        let appClass = await stage.appClass(of: target.app)
+        if AppClass.frontOnly.contains(appClass) || AppClass.unmeasured.contains(appClass) { return nil }
+        return (target, appClass)
+    }
+
+    private func isAlwaysInFront(_ app: AppInfo?) -> Bool {
+        guard let app else { return false }
+        return settings.alwaysInFrontApps.contains { entry in
+            if let bundleID = app.bundleID, bundleID == entry || bundleID.hasPrefix(entry + ".") { return true }
+            return entry.caseInsensitiveCompare(app.name) == .orderedSame
+        }
+    }
+
+    private func enterBackground(_ target: TargetWindow, appClass: AppClass, stage: any Stage) async {
+        venue = .background(target)
+        venuePorts = stage.ports(for: .background(target))
+        venueAppClass = appClass
+        taskApp = target.app
+        focus = nil
+        inTheWay = nil
+        unsettled = false
+        focusDoubt = nil
+        known = nil
+        turnLook = nil
+        emit(.venue(.background(target)))
+        await notePlace()
+    }
+
+    /// Leaves background mode permanently for the rest of this task (either after the user approved `allowForeground`
+    /// and `bringForward` succeeded, or after Resume with the target already brought in front by the user).
+    private func switchToForeground(stage: any Stage) {
+        let previousTarget = venue.target
+        venue = .foreground
+        venuePorts = stage.ports(for: .foreground)
+        venueAppClass = .appKit
+        turnLook = nil
+        if let app = previousTarget?.app { taskApp = app }
+        focus = nil
+        inTheWay = nil
+        unsettled = false
+        focusDoubt = nil
+        known = nil
+        emit(.venue(.foreground))
+        markStale()
     }
 
     /// The screen as the Brain sees it: a frame after the last action, the frontmost app, a capped AX summary, and where
@@ -604,11 +738,29 @@ public actor Pilot {
     /// the focus. `place` is that same reading, for the check before typing at the focus (`plannedOn`, `decidedFocus`):
     /// the Brain and the check never go by two readings the focus moved between.
     private func brainObservation(after: ContinuousClock.Instant?,
-                                  detail: FrameDetail) async -> (observation: Observation, place: Focus)? {
-        guard var observation = try? await ports.eyes.observe(after: after, detail: detail) else { return nil }
-        let accessibility = ports.accessibility
+                                  detail: FrameDetail,
+                                  propagateWindowClosed: Bool = false) async throws -> (observation: Observation, place: Focus)? {
+        var observation: Observation
+        do {
+            observation = try await eyes.observe(after: after, detail: detail)
+        } catch let error as SuperdiveError {
+            if propagateWindowClosed, case .refused(let message) = error,
+               message.localizedCaseInsensitiveContains("closed") {
+                throw error
+            }
+            return nil
+        } catch {
+            return nil
+        }
+        let accessibility = self.accessibility
         observation.elements = await accessibility.summary(limit: 120)
-        if observation.app == nil { observation.app = await accessibility.frontmostApp() }
+        if observation.app == nil {
+            if case .background(let target) = venue {
+                observation.app = target.app
+            } else {
+                observation.app = await accessibility.frontmostApp()
+            }
+        }
         let reading = await readPlace()
         observation.window = reading.focus.window
         observation.focus = reading.element
@@ -624,11 +776,12 @@ public actor Pilot {
         }
         emit(.state(.planning))
         let mark = markNow
-        let looked = await brainObservation(after: lastAction, detail: detail)
+        let looked = try await brainObservation(after: lastAction, detail: detail,
+                                                propagateWindowClosed: venue != .foreground)
         let observation = looked?.observation
         // The turn's steps are decided on this look. Its window frame is read alongside, off the request's path.
         turnLook = nil
-        let accessibility = ports.accessibility
+        let accessibility = self.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         if let looked { plannedOn(looked.observation, place: looked.place, mark: mark) }
         let heard = await ports.overhearing?.recentTranscript()
@@ -648,7 +801,8 @@ public actor Pilot {
         }
         turns += 1
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
-                                   heard: heard, effort: effort, instructions: instructions, recent: recentTasks())
+                                   heard: heard, effort: effort, instructions: instructions, recent: recentTasks(),
+                                   venue: venue)
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)
@@ -739,6 +893,8 @@ public actor Pilot {
                     continue
                 case .declined:
                     return stopped()
+                case .failed(let message):
+                    return .failed(message)
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     history.append("Problem at \"\(step.summary)\": \(reason)")
                     replan = (reason, look)
@@ -817,8 +973,8 @@ public actor Pilot {
     /// One look on a fresh screen at whether `condition` holds: no waiting, no re-fire.
     private func holdsNow(_ condition: String) async throws -> Bool {
         try await waitIfPaused()
-        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        if let lastAction { try await eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        let observation = try await observe(after: lastAction, detail: .glance)
         let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
         usage = usage + verdict.usage
         return (verdict.done ?? 0) >= settings.doneThreshold
@@ -840,6 +996,8 @@ public actor Pilot {
 
     private enum StepResult: Equatable {
         case done, skipped, declined
+        /// The task cannot proceed and ends cleanly with this message (e.g. background step declined twice).
+        case failed(String)
         /// Ask the Brain again. `look` re-plans on a sharper screenshot (the target couldn't be found).
         case replan(String, look: Bool = false)
         /// Something in the way: a dialog, an error, or the target missing (`missing`). Contingencies may clear it.
@@ -875,6 +1033,8 @@ public actor Pilot {
                     history.append("Already true, skipped: \(branchStep.summary)")
                 case .declined:
                     return .declined
+                case .failed(let message):
+                    return .failed(message)
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     return .replan(reason, look: look)
                 }
@@ -904,7 +1064,7 @@ public actor Pilot {
         // a drag's area scrolled for: its path is placed on the turn's screenshot, which a scroll would leave behind.
         var scrolls = 0
         let place = LabelMatch(step.target ?? "")
-        let scrolling = !place.mentionsMenuBar && !place.mentionsStatusBar && step.kind != .drag
+        let scrolling = venue == .foreground && !place.mentionsMenuBar && !place.mentionsStatusBar && step.kind != .drag
         while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
@@ -916,7 +1076,7 @@ public actor Pilot {
                 // over one's window, only with the user's OK, as for any action there.
                 let point = await scrollPoint(preferPointer: false)
                 guard try await approve(Step(kind: .scroll, direction: .down), risky: false,
-                                        app: await ports.accessibility.frontmostApp(),
+                                        app: await accessibility.frontmostApp(),
                                         owners: await scrollOwners(.down, at: point), explicitOnly: explicitOnly) else {
                     return .declined
                 }
@@ -940,10 +1100,18 @@ public actor Pilot {
         return result
     }
 
+    private enum ForegroundResolution {
+        case switchedToForeground
+        case stop(StepResult)
+    }
+
     /// One pass through the per-step machine. A Brain turn that died before this step fired turns into a re-plan, and
-    /// so does an action the user cut off part-way (`PartlyDone`). A pass that finished, or that fired whatever came of
-    /// it (an outcome the screen didn't show), counts once against `maxSteps`. A pass blocked before it acted doesn't,
-    /// so a step retried after one counts once.
+    /// so does an action the user cut off part-way (`PartlyDone`). A step needing foreground asks `allowForeground`
+    /// (default false): OK brings the target forward and retries the step in front; decline re-plans once and fails
+    /// cleanly if declined again or the same reason repeats. `OutcomeUnknown` never fires again and re-plans with
+    /// "fired, outcome unknown". A pass that finished, or that fired whatever came of it (an outcome the screen didn't
+    /// show), counts once against `maxSteps`. A pass blocked before it acted doesn't, so a step retried after one
+    /// counts once.
     private func attempt(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         stepInFlight = step
         defer {
@@ -952,15 +1120,67 @@ public actor Pilot {
         }
         let before = lastAction
         let result: StepResult
-        do {
-            result = try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly)
-        } catch let died as TurnDied {
-            result = .replan(died.reason)
-        } catch let cut as PartlyDone {
-            result = try await replan(after: cut)
+        while true {
+            do {
+                result = try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly)
+                break
+            } catch let need as NeedsForeground {
+                switch try await handleNeedsForeground(step: step, reason: need.reason) {
+                case .switchedToForeground:
+                    continue
+                case .stop(let stepResult):
+                    result = stepResult
+                }
+                break
+            } catch let unknown as OutcomeUnknown {
+                result = .replan("Did \"\(step.summary)\" (\(unknown.technique.rawValue)): fired, outcome unknown.", look: true)
+                break
+            } catch let died as TurnDied {
+                result = .replan(died.reason)
+                break
+            } catch let cut as PartlyDone {
+                result = try await replan(after: cut)
+                break
+            }
         }
         if result == .done || lastAction != before { executed += 1 }
         return result
+    }
+
+    /// Asks `guardian.allowForeground` when a background step needs its app in front.
+    /// - Same reason already declined -> never asks again; fails cleanly with "That needs <App> in front."
+    /// - Approved -> activates the target, switches venue to `.foreground` for the rest of the task, and retries.
+    /// - Declined -> re-plans ONCE with a background-alternative hint; a second decline fails cleanly.
+    private func handleNeedsForeground(step: Step, reason: String) async throws -> ForegroundResolution {
+        guard case .background(let target) = venue, let stage = ports.stage else {
+            return .stop(.failed("That needs the app in front."))
+        }
+        if let failure = feed?.failure { throw TurnDied(reason: failure) }
+        if declinedForegroundReasons.contains(reason) {
+            return .stop(.failed("That needs \(target.app.name) in front."))
+        }
+        emit(.note("Needs \(target.app.name) in front: \(reason)"))
+        emit(.state(.confirming))
+        let started = ContinuousClock.now
+        let allowed = await ports.guardian.allowForeground(step, app: target.app.name, reason: reason)
+        excluded += started.duration(to: .now)
+        try Task.checkCancellation()
+        emit(.state(.acting))
+        if allowed {
+            guard await stage.bringForward(target) else {
+                return .stop(.failed("\(target.app.name) didn't come to the front."))
+            }
+            switchToForeground(stage: stage)
+            return .switchedToForeground
+        }
+        declinedForegroundReasons.insert(reason)
+        if foregroundDeclined {
+            return .stop(.failed("That needs \(target.app.name) in front."))
+        }
+        foregroundDeclined = true
+        return .stop(.replan(
+            "user declined bringing \(target.app.name) to the front: \(reason); try a background-capable alternative",
+            look: true))
     }
 
     /// An action cut off part-way re-plans on a fresh look at the screen as the user leaves it: it waits out the
@@ -978,8 +1198,8 @@ public actor Pilot {
         try checkTime()
         let mark = pauseCount
         let start = ContinuousClock.now
-        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        if let lastAction { try await eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        let observation = try await observe(after: lastAction, detail: .glance)
         saw(observation.app, mark: mark)
         let observed = ContinuousClock.now
         let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
@@ -1006,6 +1226,26 @@ public actor Pilot {
     }
 
     private func perform(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        if case .background(let target) = venue {
+            switch step.kind {
+            case .scroll, .drag, .rightClick, .doubleClick, .point:
+                if case .foreground(let reason) = BackgroundPolicy.decide(
+                    .init(kind: step.kind, appClass: venueAppClass, keyWindow: true)) {
+                    throw NeedsForeground(reason: reason)
+                }
+            case .openApp:
+                if let app = step.app, Self.sameApp(app, target.app.name) {
+                    if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+                    return .done
+                }
+                if case .foreground(let reason) = BackgroundPolicy.decide(
+                    .init(kind: .openApp, appClass: venueAppClass, keyWindow: true)) {
+                    throw NeedsForeground(reason: reason)
+                }
+            default:
+                break
+            }
+        }
         switch step.kind {
         case .say:
             // Shown once its plan or contingency ends, and only when the last step that acted was seen to work.
@@ -1020,7 +1260,7 @@ public actor Pilot {
                let result = try await targetedScroll(step, target: target, explicitOnly: explicitOnly) { return result }
             if let problem = try await readyUnaimed(focusMatters: false) { return problem }
             let mark = checkMark
-            let front = await ports.accessibility.frontmostApp()
+            let front = await accessibility.frontmostApp()
             // A risky step, or a sensitive app's window or focus where it lands, needs an OK first (`fireUnaimed`).
             if let problem = try await fireUnaimed(.scroll(step.direction ?? .down, at: nil), step: step, mark: mark,
                                                    app: front, focusMatters: false, preferPointer: step.target == nil,
@@ -1034,7 +1274,7 @@ public actor Pilot {
             if let problem = try await readyUnaimed(focusMatters: false) { return problem }
             let mark = checkMark
             let app = step.app ?? ""
-            let front = await ports.accessibility.frontmostApp()
+            let front = await accessibility.frontmostApp()
             guard try await approve(step, risky: step.risky, app: front, explicitOnly: explicitOnly) else { return .declined }
             if let problem = try await fireUnaimed(.openApp(app), step: step, mark: mark, app: front,
                                                    focusMatters: false, explicitOnly: explicitOnly) {
@@ -1043,7 +1283,7 @@ public actor Pilot {
             if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
             // The task goes on in the app it opened (`settleAfterAction` notes it).
             try await settleAfterAction()
-            if let now = await ports.accessibility.frontmostApp(), Self.sameApp(now.name, app) { return .done }
+            if let now = await accessibility.frontmostApp(), Self.sameApp(now.name, app) { return .done }
             return .replan("\(app) didn't come to the front.")
         case .key:
             return try await keyStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
@@ -1072,10 +1312,13 @@ public actor Pilot {
         let place = await decidedFocus()
         var clearance = Clearance()
         while true {
-            let front = await ports.accessibility.frontmostApp()
+            let front = await accessibility.frontmostApp()
             // The focus now, read in a sensitive app too: a password prompt over System Settings has the focus while
             // System Settings stays in front.
-            let focused = await ports.accessibility.focusedElement()
+            let focused = await accessibility.focusedElement()
+            if case .background = venue {
+                try checkBackgroundKeyPolicy(chord: chord, focused: focused)
+            }
             let focus = focused?.ownerBundleID
             // Return or Space on a password or permission prompt would answer it: that is the user's alone.
             if SafetyRules.isSystemPrompt([front?.bundleID, focus]) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
@@ -1104,7 +1347,7 @@ public actor Pilot {
             let sensitive = explicitly || isSensitive(front, owners: [place.owner])
             if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many) {
                 guard try await approve(step, risky: risky, app: front, owners: [place.owner], explicitly: explicitly,
-                                        explicitOnly: explicitOnly) else { return .declined }
+                                        explicitOnly: explicitOnly, previewRegion: focused?.frame) else { return .declined }
                 clearance.cleared(risky: risky, sensitive: sensitive, many: many,
                                   mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly))
                 // The OK may take long (a countdown): a delete is judged again on the selection as it is right before
@@ -1114,7 +1357,7 @@ public actor Pilot {
             if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
             riskyInFlight = risky
             do {
-                try await fire(.keys(chord), pauseMark: mark)
+                try await fire(.keys(chord), pauseMark: mark, cursorHint: focused?.frame)
             } catch is Interrupted {
                 // Paused or held before the key went down: the screen is checked again (the same app still in front,
                 // the focus where it was), then the chord is judged again.
@@ -1128,6 +1371,22 @@ public actor Pilot {
             if risky { firedRisky = true }
             return try await verifyDone(step, refire: nil)
         }
+    }
+
+    /// Checks `BackgroundPolicy` for a key chord in background mode. Commands that need a real menu lookup (`cmd+b`)
+    /// pass here so `BackgroundHands` checks the app's menu bar and throws `NeedsForeground` if disabled or absent.
+    private func checkBackgroundKeyPolicy(chord: KeyChord, focused: UIElement?) throws {
+        let shape = focused.map { ElementShape.of($0) }
+        var commandItem: MenuCommand?
+        if chord.modifiers.contains(.command), EditCommand(chord) == nil,
+           !BackgroundPolicy.appAndWindowChords.contains(chord),
+           !(chord.modifiers == [.command] && BackgroundPolicy.documentCommandKeys.contains(chord.key)) {
+            let title = MenuCommand.newWindowKeyEquivalents.contains(chord) ? "New" : chord.description
+            commandItem = MenuCommand(path: ["Menu", title], enabled: true, barIndex: 2, keyEquivalent: chord)
+        }
+        let decision = BackgroundPolicy.decide(.init(kind: .key, appClass: venueAppClass, target: .focus(shape),
+                                                     keys: chord, commandItem: commandItem, keyWindow: true))
+        if case .foreground(let reason) = decision { throw NeedsForeground(reason: reason) }
     }
 
     /// What the Guard has cleared of a step that is judged again before it fires (a click's target found again, a key
@@ -1158,6 +1417,11 @@ public actor Pilot {
 
     private func targetStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
         guard let target = step.target else { return .replan("The step had no target.") }
+        if case .background(let window) = venue, step.kind == .click, let path = MenuPath.parse(target),
+           let result = try await backgroundMenuCommand(step, target: target, path: path, window: window,
+                                                        explicitOnly: explicitOnly) {
+            return result
+        }
         /// What the Guard's last OK for this step covers: the control found (role, label and where the click goes), the
         /// focused window's title (the conversation or document it acts in, `Focus.steadyTitle`), the apps owning it and
         /// the window the click lands in (`owners(of:)`), and the app in front. A re-locate (the screen or the app
@@ -1197,6 +1461,12 @@ public actor Pilot {
             }
 
             let label = located.element?.label ?? located.pointLabel
+            if case .background = venue, let element = located.element {
+                let shape = ElementShape.of(element)
+                let decision = BackgroundPolicy.decide(.init(kind: step.kind, appClass: venueAppClass,
+                                                             target: .element(shape), postedClicks: true, keyWindow: true))
+                if case .foreground(let reason) = decision { throw NeedsForeground(reason: reason) }
+            }
             let flagged = step.risky || RiskWords.isRisky(label)
                 || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
@@ -1229,8 +1499,9 @@ public actor Pilot {
                     // The card says it deletes, and how many, whatever the control's label says ("Move to Bin").
                     var asked = Self.asFound(step, label: label, owners: owners, app: app)
                     if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
+                    let preview = Grounding.refineRegion(around: rect, display: located.observation.frame.displayFrame)
                     guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: many != nil,
-                                            explicitOnly: explicitOnly) else {
+                                            explicitOnly: explicitOnly, previewRegion: preview) else {
                         return .declined
                     }
                     approved = found
@@ -1244,8 +1515,8 @@ public actor Pilot {
             // pixels in another conversation, under another app's window, or under another control that came on top at
             // the point (Don't Save over Save, in the same app and maybe outside the region watched), find the target
             // again (and ask again).
-            let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
-                                                         since: located.observation.frame.sequence)
+            let regionChanged = await eyes.changed(located.box.insetBy(dx: -8, dy: -8),
+                                                   since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: located.observation.app)
             var elsewhere = false
             if let given {
@@ -1266,10 +1537,14 @@ public actor Pilot {
                 continue
             }
             emit(.target(rect, label: label ?? target))
-            let action = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: false)
+            let action = venue != .foreground
+                ? Self.backgroundClickAction(step.kind, point: located.point, element: located.element, refire: false)
+                : Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: false)
             // A click that shows no effect may go once more by the other method (`Refire`), when there is one: the
             // same actuation twice would be a second click. The focus is read first, to tell whether the click moved it.
-            let other = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: true)
+            let other = venue != .foreground
+                ? Self.backgroundClickAction(step.kind, point: located.point, element: located.element, refire: true)
+                : Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: true)
             let before = !risky && step.doneWhen != nil && other != action ? await readFocus() : nil
             // A send counts as fired once any part of it lands (a double-click cut off after its first click), as it
             // does once it is done below.
@@ -1287,6 +1562,53 @@ public actor Pilot {
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
             return try await verifyDone(step, refire: refire)
         }
+    }
+
+    /// Background menu command named by its path ("View > RPN Mode"): found through `ScopedAccessibility.labelled`
+    /// without opening any menu, validated by `BackgroundPolicy`, and pressed via AXPress (never re-fired). Returns nil
+    /// when no menu item matches so normal visual grounding runs.
+    private func backgroundMenuCommand(_ step: Step, target: String, path: [String], window: TargetWindow,
+                                       explicitOnly: Bool) async throws -> StepResult? {
+        let candidates = await accessibility.labelled(target, near: nil)
+        guard let item = candidates.first(where: { $0.role == "AXMenuItem" }) else { return nil }
+        let top = path[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let barIndex: Int = if top.caseInsensitiveCompare("Apple") == .orderedSame {
+            0
+        } else if Self.sameApp(top, window.app.name) {
+            1
+        } else {
+            2
+        }
+        let command = MenuCommand(path: path, enabled: item.isEnabled, barIndex: barIndex,
+                                  inWindowMenu: MenuCommand.isWindowMenu(title: top, keyEquivalents: []),
+                                  inHelpMenu: MenuCommand.isHelpMenu(title: top, isLast: false, holdsSearchField: false))
+        if case .foreground(let reason) = BackgroundPolicy.decide(
+            .init(kind: .click, appClass: venueAppClass, target: .menuCommand(command), keyWindow: true)) {
+            throw NeedsForeground(reason: reason)
+        }
+        let apps = [window.app.bundleID, item.ownerBundleID]
+        if SafetyRules.isSystemPrompt(apps) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+        if let refusal = SafetyRules.refusal(control: item.label, target: target, apps: apps) {
+            throw SuperdiveError.refused(refusal)
+        }
+        let risky = step.risky || RiskWords.isRisky(item.label)
+        if risky || isSensitive(window.app, owners: [item.ownerBundleID]) {
+            guard try await approve(Self.asFound(step, label: item.label, owners: [item.ownerBundleID], app: window.app),
+                                    risky: risky, app: window.app, owners: [item.ownerBundleID],
+                                    explicitOnly: explicitOnly) else {
+                return .declined
+            }
+        }
+        riskyInFlight = risky || Self.sends(target)
+        do {
+            try await fire(.press(item, clickIfFails: false), pauseMark: checkMark)
+        } catch is Interrupted {
+            return .replan("The screen changed before running \(target).", look: true)
+        }
+        if risky || Self.sends(target) { firedRisky = true }
+        report(.click, act: lastActDuration)
+        // Menu commands are never re-fired.
+        return try await verifyDone(step, refire: nil)
     }
 
     /// A drag through the step's path, placed on the screenshot its turn was planned on (`turnLook`): the path is
@@ -1329,7 +1651,7 @@ public actor Pilot {
                 timed()
                 return .replan("The drag was planned on another display, so nothing was dragged.", look: true)
             }
-            if let then = look.window, let now = await ports.accessibility.focusedWindowFrame(),
+            if let then = look.window, let now = await accessibility.focusedWindowFrame(),
                Self.windowMoved(then, now) {
                 timed()
                 return .replan("The window moved since the plan, so nothing was dragged.", look: true)
@@ -1397,8 +1719,8 @@ public actor Pilot {
 
             // FIRE only while the pixels under the path (never the whole canvas: drawing changes it), the app in front
             // and both ends (their controls, windows and apps) are as they were found.
-            let regionChanged = await ports.eyes.changed(bounds.insetBy(dx: -8, dy: -8),
-                                                         since: located.observation.frame.sequence)
+            let regionChanged = await eyes.changed(bounds.insetBy(dx: -8, dy: -8),
+                                                   since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: app)
             var elsewhere = false
             if let given {
@@ -1435,7 +1757,7 @@ public actor Pilot {
     /// top there.
     private func dragEnds(_ start: CGPoint, _ end: CGPoint)
         async -> (window: String?, start: UIElement?, end: UIElement?, owners: [String?]) {
-        let accessibility = ports.accessibility
+        let accessibility = self.accessibility
         let first = await accessibility.actionableElement(at: start)
         let last = await accessibility.actionableElement(at: end)
         let owners = [first?.ownerBundleID, await accessibility.windowOwner(at: start),
@@ -1523,7 +1845,7 @@ public actor Pilot {
                 // Grounding may not take a field too large for Jev's box (an editor's terminal pane), but the click
                 // lands on what a hit-test at the point finds: that is what the text goes into, and what is judged.
                 field = if let element = found.element { element } else {
-                    await ports.accessibility.actionableElement(at: found.point)
+                    await accessibility.actionableElement(at: found.point)
                 }
                 given = await destination(of: found)
                 owners = await self.owners(of: found)
@@ -1534,7 +1856,7 @@ public actor Pilot {
                     return .replan(Self.driftedReason, look: true)
                 }
                 pauseMark = found.pauseMark
-                if let seen = found.observation.app { app = seen } else { app = await ports.accessibility.frontmostApp() }
+                if let seen = found.observation.app { app = seen } else { app = await accessibility.frontmostApp() }
                 emit(.target(found.element?.frame ?? found.box, label: found.element?.label ?? target))
             }
         } else {
@@ -1543,8 +1865,8 @@ public actor Pilot {
             // (`decidedFocus`): another field, conversation or app since, while the Brain planned, re-plans (`drifted`).
             if let problem = try await readyUnaimed(focusMatters: true) { return problem }
             pauseMark = checkMark
-            app = await ports.accessibility.frontmostApp()
-            field = await ports.accessibility.focusedElement()
+            app = await accessibility.frontmostApp()
+            field = await accessibility.focusedElement()
             place = await decidedFocus()
             owners = [field?.ownerBundleID]
         }
@@ -1553,22 +1875,39 @@ public actor Pilot {
         if let refusal = SafetyRules.refusal(typing: text, into: field, apps: [app?.bundleID] + owners) {
             throw SuperdiveError.refused(refusal)
         }
+        if case .background = venue {
+            let targetShape: BackgroundPolicy.Target = if located != nil {
+                field.map { .element(ElementShape.of($0)) } ?? .none
+            } else {
+                .focus(field.map { ElementShape.of($0) })
+            }
+            let decision = BackgroundPolicy.decide(.init(kind: .type, appClass: venueAppClass, target: targetShape,
+                                                         keyWindow: true))
+            if case .foreground(let reason) = decision { throw NeedsForeground(reason: reason) }
+        }
         // A typed newline sends in chat apps, as Return does (`mightSend`).
         // Any line break (\n, \r, \r\n, U+2028 …) becomes a Return press.
         let breaksLine = text.contains(where: \.isNewline)
         let sends = breaksLine ? await mightSend(userDirected: userDirected, app: app, owners: owners) : false
         let risky = step.risky || sends
         let asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
+        let previewRegion: CGRect? = if let located {
+            Grounding.refineRegion(around: located.element?.frame ?? located.box,
+                                   display: located.observation.frame.displayFrame)
+        } else {
+            field?.frame
+        }
         guard try await approve(asked, risky: risky, app: app, owners: owners,
-                                explicitly: SafetyRules.isEditorTerminal(field), explicitOnly: explicitOnly) else {
+                                explicitly: SafetyRules.isEditorTerminal(field), explicitOnly: explicitOnly,
+                                previewRegion: previewRegion) else {
             return .declined
         }
         // Waiting for the plan and the OK may take long. Another app in front, the target's region changed, or the same
         // field's pixels in another conversation or under another app's window (`destination(of:)`) since it was found,
         // finds it again; typing at the focus re-plans when the app or the focus changed (`drifted`).
         if let located {
-            let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
-                                                         since: located.observation.frame.sequence)
+            let regionChanged = await eyes.changed(located.box.insetBy(dx: -8, dy: -8),
+                                                   since: located.observation.frame.sequence)
             let appChanged = await frontmostChanged(from: app)
             let elsewhere = await destination(of: located) != given
             if regionChanged || appChanged || elsewhere {
@@ -1585,14 +1924,16 @@ public actor Pilot {
         } else if let place, await drifted(from: app, focus: place) {
             return .replan(Self.driftedReason, look: true)
         }
-        // An app on the user's slow-typing list gets one character at a time.
-        let slow = TypingPace.isSlow(app?.bundleID, list: settings.slowTypingApps)
+        // An app on the user's slow-typing list gets one character at a time (foreground only; background hands pace
+        // their own posted keys).
+        let slow = venue == .foreground && TypingPace.isSlow(app?.bundleID, list: settings.slowTypingApps)
         // What the OK covers, should the focus move part-way: the sensitive apps and editor terminal it was given for.
         let cleared = (apps: ([app?.bundleID] + owners).compactMap { $0 }.filter { isSensitive(nil, owners: [$0]) },
                        terminal: SafetyRules.isEditorTerminal(field) ? field : nil)
         riskyInFlight = risky
         do {
-            try await type(text, into: into, slow: slow, cleared: cleared, pauseMark: pauseMark)
+            try await type(text, into: into, slow: slow, cleared: cleared, pauseMark: pauseMark,
+                           cursorHint: field?.frame ?? located?.box)
         } catch is Interrupted {
             // Paused or held before typing: a target is found again; typing at the focus checks the screen and the
             // focus again first (`readyUnaimed`), then reads the focus again.
@@ -1606,7 +1947,7 @@ public actor Pilot {
         // nothing of what it did (Calculator in RPN mode shows 127 for "12*7="). Without one, the field's real value
         // is checked, never pixels.
         guard let doneWhen = step.doneWhen else {
-            if !breaksLine, let value = await ports.accessibility.focusedValue(),
+            if !breaksLine, let value = await accessibility.focusedValue(),
                !Self.squash(value).contains(Self.squash(text)) {
                 return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).")
             }
@@ -1619,26 +1960,18 @@ public actor Pilot {
         return .done
     }
 
-    /// Types `text` at the focus, or into `into` (clicked first): in one action, or for an app that drops fast input
-    /// (`slow`) one character at a time, `TypingPace.slowGap` apart. Paused part-way through slow typing, what was typed
-    /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in, the
-    /// rest is one action under way, as fast typing is one event: a Brain turn that dies meanwhile doesn't cut it off
-    /// (`fire`). The focus is read between characters: moved into a password field, a macOS prompt, or an editor's
-    /// terminal or a sensitive app the step's OK didn't cover (`cleared`: an OK for Terminal isn't one for 1Password,
-    /// nor one for VS Code's "Terminal 1" one for its "Terminal 2"), the rest isn't typed and the step re-plans.
-    /// Another field of the same kind (a code form moving on to its next box) takes the rest.
     private func type(_ text: String, into: CGPoint?, slow: Bool, cleared: (apps: [String], terminal: UIElement?),
-                      pauseMark: Int) async throws {
-        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark) }
+                      pauseMark: Int, cursorHint: CGRect? = nil) async throws {
+        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark, cursorHint: cursorHint) }
         let started = ContinuousClock.now
         var typed = 0
         for character in text {
             if typed > 0 {
                 try await Task.sleep(for: TypingPace.slowGap)
-                let focus = await ports.accessibility.focusedElement()
+                let focus = await accessibility.focusedElement()
                 // A focus that can't be read (the live port hides a password field's) goes by the app in front.
                 let owner = if let owner = focus?.ownerBundleID { owner } else {
-                    await ports.accessibility.frontmostApp()?.bundleID
+                    await accessibility.frontmostApp()?.bundleID
                 }
                 let otherTerminal = SafetyRules.isEditorTerminal(focus, owner: owner)
                     && (focus?.label != cleared.terminal?.label || owner != cleared.terminal?.ownerBundleID)
@@ -1649,7 +1982,7 @@ public actor Pilot {
             }
             do {
                 try await fire(.type(String(character), into: typed == 0 ? into : nil), pauseMark: pauseMark,
-                               begun: typed > 0)
+                               begun: typed > 0, cursorHint: cursorHint)
             } catch is Interrupted where typed > 0 {
                 throw PartlyDone(reason: Self.cutOffReason(stepInFlight))
             }
@@ -1699,8 +2032,8 @@ public actor Pilot {
     /// nothing there, or found a control of the app in front under another app's open menu or panel, or found it at
     /// the box while the click snapped to its centre lands on another app's control on top there.
     private func owners(of located: Located) async -> [String?] {
-        [located.owner, await ports.accessibility.actionableElement(at: located.point)?.ownerBundleID,
-         await ports.accessibility.windowOwner(at: located.point)]
+        [located.owner, await accessibility.actionableElement(at: located.point)?.ownerBundleID,
+         await accessibility.windowOwner(at: located.point)]
     }
 
     /// Where a step aimed at `located` acts beyond the control, read again right before it acts: the focused window's
@@ -1708,9 +2041,9 @@ public actor Pilot {
     /// `owners(of:)` but with the control's owner from a fresh hit-test at the point, never the look's. A chat's Send
     /// button or message field keeps its pixels in another conversation, or as another app's control.
     private func destination(of located: Located) async -> (window: String?, owners: [String?]) {
-        let hit = await ports.accessibility.actionableElement(at: located.point)
-        return (Focus.steadyTitle(await ports.accessibility.focusedWindowTitle()),
-                [hit?.ownerBundleID, await ports.accessibility.windowOwner(at: located.point)])
+        let hit = await accessibility.actionableElement(at: located.point)
+        return (Focus.steadyTitle(await accessibility.focusedWindowTitle()),
+                [hit?.ownerBundleID, await accessibility.windowOwner(at: located.point)])
     }
 
     /// What a click at a point lands on, as a hit-test there finds it: its role, label and frame. Each hit-test hands out
@@ -1722,7 +2055,7 @@ public actor Pilot {
     }
 
     private func landing(at point: CGPoint) async -> Landing? {
-        await ports.accessibility.actionableElement(at: point).map { Landing(role: $0.role, label: $0.label, frame: $0.frame) }
+        await accessibility.actionableElement(at: point).map { Landing(role: $0.role, label: $0.label, frame: $0.frame) }
     }
 
     /// `step` as the Guard is asked about it: aimed at the control found, by its real label (the plan's words may name
@@ -1746,7 +2079,7 @@ public actor Pilot {
     /// hit-test at the point finds now, when either isn't a field (`editableRoles`). The hit counts however grounding
     /// went, even one it didn't take (a Send bar too large for the box): the click lands on it all the same.
     private func notAField(_ element: UIElement?, at point: CGPoint) async -> UIElement? {
-        let hit = await ports.accessibility.actionableElement(at: point)
+        let hit = await accessibility.actionableElement(at: point)
         return [element, hit].compactMap { $0 }.first { !Self.editableRoles.contains($0.role) }
     }
 
@@ -1766,14 +2099,14 @@ public actor Pilot {
         /// For a target not placed in the menu bar: whether the lookup by label made on a miss has run (once per
         /// locate), and whether it found the menu-bar item meant where a click wouldn't land on it.
         var lookedUp = false, coveredInMenuBar = false
-        let accessibility = ports.accessibility
         while true {
             try await waitIfPaused()
             try checkTime()
+            let accessibility = self.accessibility
             let mark = pauseCount
             let start = ContinuousClock.now
-            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .look)
+            if let lastAction { try await eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            let observation = try await observe(after: lastAction, detail: .look)
             let observed = ContinuousClock.now
             let display = observation.frame.displayFrame
             // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
@@ -1856,7 +2189,7 @@ public actor Pilot {
                 // Jev calls a blank or half-drawn page loading, and an empty canvas is one. Pixels that haven't moved
                 // since it first said so (a spinner or a page still drawing moves them) make a screen that is ready.
                 let isStill = since.duration(to: answered) >= settings.stillLoadingGrace
-                    ? !(await ports.eyes.changed(nil, since: from)) : false
+                    ? !(await eyes.changed(nil, since: from)) : false
                 guard isStill else {
                     if since.duration(to: answered) > settings.loadingCap {
                         return .result(.replan("\(observation.app?.name ?? "The app") kept loading."))
@@ -1965,7 +2298,7 @@ public actor Pilot {
             /// that box would be no better a guess (a neighbouring row's identical button), so none stands in for what
             /// the box found, and nothing found under it re-plans as before.
             let ambiguous = verdict.targetCount == .several && (verdict.targetConfidence ?? 0) < 0.8
-            let centreHit = await ports.accessibility.actionableElement(at: point)
+            let centreHit = await accessibility.actionableElement(at: point)
             /// What a click at `point` lands on, from the hit-tests there even when they aren't accepted: with no element
             /// the click still goes to `point`, so a sensitive app's window there needs an explicit OK, and the opposite
             /// control there never stands in (`located`).
@@ -2009,7 +2342,7 @@ public actor Pilot {
                       let refined = try await refine(target, around: boxRect, in: observation) {
                 point = refined
                 byRefine = true
-                let refinedHit = await ports.accessibility.actionableElement(at: refined)
+                let refinedHit = await accessibility.actionableElement(at: refined)
                 if let refinedHit { pointHit = refinedHit }
                 if let found = refinedHit, found.frame.contains(refined),
                    Grounding.accepts(found, for: CGRect(origin: refined, size: .zero).insetBy(dx: -12, dy: -12),
@@ -2024,7 +2357,7 @@ public actor Pilot {
             // description: "Show Format Bar" is likely "the Format Bar button", labelled at more length. Menu-bar
             // targets reuse the lookup made while Jev answered; others make one now.
             if !byLabel, let hit = element, let hitLabel = hit.label, !hitLabel.isEmpty, !Grounding.label(hitLabel, fits: target) {
-                let nearby = await ports.accessibility.summary(limit: 250)
+                let nearby = await accessibility.summary(limit: 250)
                 if let corrected = Grounding.labelCorrection(for: hit, target: target, box: boxRect, nearby: nearby) {
                     // Taken only when a click at its centre lands on it (`landing`), as anything found by label: a
                     // smaller control there (Don't Save over Save) would be clicked instead. Nor is the hit clicked: a
@@ -2068,7 +2401,7 @@ public actor Pilot {
             // Lookalike controls: Jev picks among the real candidates, and the pick must contain the box centre. Not
             // among the opposite control's (`located` re-plans on it).
             if let chosen = element, !byLabel, opposite(chosen) == nil {
-                let twins = await ports.accessibility.lookalikes(of: chosen)
+                let twins = await accessibility.lookalikes(of: chosen)
                 if !twins.isEmpty {
                     let candidates = [chosen] + twins
                     let display = observation.frame.displayFrame
@@ -2102,7 +2435,7 @@ public actor Pilot {
     private func brainSpot(_ at: [Double], on observation: Observation) async -> CGRect? {
         guard let look = turnLook, look.frame.displayFrame == observation.frame.displayFrame,
               let spot = Grounding.rect(fractions: at, in: look.frame),
-              !(await ports.eyes.changed(spot.insetBy(dx: -8, dy: -8), since: look.frame.sequence)) else { return nil }
+              !(await eyes.changed(spot.insetBy(dx: -8, dy: -8), since: look.frame.sequence)) else { return nil }
         return spot
     }
 
@@ -2121,7 +2454,7 @@ public actor Pilot {
     /// control around it when `item` is its label (`Grounding.lands`). That control's label is what RiskWords read.
     /// Nil when something else is there, so the item is never clicked blind.
     private func landing(on item: UIElement, target: String) async -> UIElement? {
-        guard let hit = await ports.accessibility.actionableElement(at: item.frame.center),
+        guard let hit = await accessibility.actionableElement(at: item.frame.center),
               Grounding.lands(hit, on: item, target: target) else { return nil }
         // The click lands on `hit`: keep its label when it has one, so the risk check reads the control actually
         // pressed. Same-frame hits without a label (an image filling its button) keep the looked-up item.
@@ -2132,7 +2465,7 @@ public actor Pilot {
     private func probe(_ box: CGRect, target: String, display: CGRect) async -> UIElement? {
         var found: [UIElement] = []
         for point in Grounding.probes(in: box) {
-            if let element = await ports.accessibility.actionableElement(at: point),
+            if let element = await accessibility.actionableElement(at: point),
                Grounding.accepts(element, for: CGRect(origin: point, size: .zero).insetBy(dx: -box.width / 4, dy: -box.height / 4),
                                  display: display),
                !found.contains(element) {
@@ -2145,7 +2478,7 @@ public actor Pilot {
     /// Second Box question on a sharper crop; accepted only when it agrees with the first box.
     private func refine(_ target: String, around box: CGRect, in observation: Observation) async throws -> CGPoint? {
         let region = Grounding.refineRegion(around: box, display: observation.frame.displayFrame)
-        guard let crop = try? await ports.eyes.crop(region) else { return nil }
+        guard let crop = try? await eyes.crop(region) else { return nil }
         let verdict = try await ports.reflexes.verdict(ReflexAsk(target: target, screen: false),
                                                        in: Observation(frame: crop, app: observation.app))
         usage = usage + verdict.usage
@@ -2171,7 +2504,7 @@ public actor Pilot {
         guard await !frontmostChanged(from: refire.located.observation.app),
               await readFocus().isSamePlace(as: refire.focus),
               let element = refire.located.element,
-              let hit = await ports.accessibility.actionableElement(at: refire.located.point) else { return false }
+              let hit = await accessibility.actionableElement(at: refire.located.point) else { return false }
         return hit.role == element.role && hit.label == element.label && hit.frame == element.frame
     }
 
@@ -2190,8 +2523,8 @@ public actor Pilot {
             try checkTime()
             let mark = pauseCount
             let start = ContinuousClock.now
-            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            if let lastAction { try await eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            let observation = try await observe(after: lastAction, detail: .glance)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
@@ -2212,7 +2545,7 @@ public actor Pilot {
             // since the target was found, nor once the app, the focus or the control there changed (`stands`): the user
             // may have changed the screen, so what was found no longer stands.
             if let refire, !refired, refire.located.pauseMark == pauseCount,
-               !(await ports.eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)),
+               !(await eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)),
                await stands(refire) {
                 refired = true
                 do {
@@ -2240,7 +2573,7 @@ public actor Pilot {
             try await waitIfPaused()
             let mark = pauseCount
             let start = ContinuousClock.now
-            let observation = try await ports.eyes.observe(after: nil, detail: .glance)
+            let observation = try await observe(after: nil, detail: .glance)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
@@ -2253,7 +2586,7 @@ public actor Pilot {
                 await notePlace()
                 return .done
             }
-            try await ports.eyes.settle(after: observation.frame.capturedAt, timeout: .milliseconds(400))
+            try await eyes.settle(after: observation.frame.capturedAt, timeout: .milliseconds(400))
         }
         doneCheckFailed = true
         failedCondition = condition
@@ -2266,7 +2599,7 @@ public actor Pilot {
     /// of them being a sensitive app makes the step sensitive. So does `explicitly` (several items deleted at once, an
     /// editor's terminal): such a step always needs an explicit OK, whatever the approval mode.
     private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [], explicitly: Bool = false,
-                         explicitOnly: Bool) async throws -> Bool {
+                         explicitOnly: Bool, previewRegion: CGRect? = nil) async throws -> Bool {
         let sensitive = explicitly || isSensitive(app, owners: owners)
         if sensitive { touchedSensitive = true }
         guard risky || sensitive else { return true }
@@ -2278,6 +2611,9 @@ public actor Pilot {
             }
         }
         let mode = confirmMode(sensitive: sensitive, explicitOnly: explicitOnly)
+        if venue != .foreground, let preview = await previewFrame(around: previewRegion) {
+            emit(.preview(preview))
+        }
         emit(.confirm(step))
         emit(.state(.confirming))
         let started = ContinuousClock.now
@@ -2286,6 +2622,29 @@ public actor Pilot {
         try Task.checkCancellation()
         emit(.state(.acting))
         return approved
+    }
+
+    /// A crop of the background target window around `region` for the review card (the user may not see the covered
+    /// window). Falls back to the focused window frame or a fresh window glance when no target region is known.
+    private func previewFrame(around region: CGRect?) async -> Frame? {
+        if let region, region.width > 0, region.height > 0 {
+            let cropRegion: CGRect
+            if let window = await accessibility.focusedWindowFrame(), window.width > 0, window.height > 0,
+               window.intersects(region) {
+                cropRegion = Grounding.refineRegion(around: region, display: window)
+            } else {
+                cropRegion = region
+            }
+            if let frame = try? await eyes.crop(cropRegion) { return frame }
+        }
+        if let window = await accessibility.focusedWindowFrame(), window.width > 0, window.height > 0,
+           let frame = try? await eyes.crop(window) {
+            return frame
+        }
+        if let observation = try? await eyes.observe(after: nil, detail: .glance) {
+            return (try? await eyes.crop(observation.frame.displayFrame)) ?? observation.frame
+        }
+        return nil
     }
 
     /// Whether Return, or a typed line break, may send something with `app` in front: always in a plan the Brain or the
@@ -2297,7 +2656,7 @@ public actor Pilot {
     private func mightSend(userDirected: Bool, app: AppInfo?, owners: [String?]) async -> Bool {
         guard userDirected else { return true }
         if SendApps.matches(app?.name) || owners.contains(where: SendApps.matches) { return true }
-        let title = await ports.accessibility.focusedWindowTitle()
+        let title = await accessibility.focusedWindowTitle()
         return SendApps.isBrowser(app?.name) ? SendApps.matches(title) : SendApps.names(title)
     }
 
@@ -2326,9 +2685,10 @@ public actor Pilot {
         return SendApps.isBrowser(front.name)
     }
 
-    /// How the Guard asks: a sensitive step, or any risky step from the second plan on, needs an explicit OK.
+    /// How the Guard asks: a sensitive step, any risky step in background mode (the user may not see the covered
+    /// window), or any risky step from the second plan on, needs an explicit OK.
     private func confirmMode(sensitive: Bool, explicitOnly: Bool) -> ConfirmMode {
-        if explicitOnly || sensitive { return .explicit }
+        if explicitOnly || sensitive || venue != .foreground { return .explicit }
         switch settings.approval {
         case .explicit: return .explicit
         case .countdown(let seconds): return .countdown(.seconds(seconds))
@@ -2361,7 +2721,7 @@ public actor Pilot {
     /// or, for a delete already flagged (`unreadMayBeMany`: Move to Trash), it is Finder and the selection can't be read
     /// (some of its views don't say), so it may be many files. Nil when it takes one item at most.
     private func manyItemsSelected(in app: AppInfo?, unreadMayBeMany: Bool) async -> ManyItems? {
-        guard let count = await ports.accessibility.selectedItemCount() else {
+        guard let count = await accessibility.selectedItemCount() else {
             return unreadMayBeMany && app?.bundleID == SafetyRules.finder ? ManyItems(count: nil) : nil
         }
         guard count > 1 else { return nil }
@@ -2397,19 +2757,53 @@ public actor Pilot {
     ///
     /// `begun`: the action continues one under way (slow typing's next character), which a Brain turn that died since
     /// doesn't cut off: only the steps after it are dropped.
-    private func fire(_ action: Action, pauseMark: Int, begun: Bool = false) async throws {
+    private func fire(_ action: Action, pauseMark: Int, begun: Bool = false, cursorHint: CGRect? = nil) async throws {
         repeat {
-            if ports.accessibility.isSecureInputActive(), !paused {
+            if accessibility.isSecureInputActive(), !paused {
                 pause()
                 emit(.note("Paused while a password field has secure input."))
             }
             try await waitIfPaused()
-        } while ports.accessibility.isSecureInputActive() && current != nil
+        } while accessibility.isSecureInputActive() && current != nil
+        if case .background(let target) = venue, let stage = ports.stage, target.app.pid != 0 {
+            let userPIDs = await stage.userPIDs()
+            if userPIDs.contains(target.app.pid) {
+                if resumedFromPause {
+                    // The user already resumed after bringing the target forward: run the rest in front.
+                    resumedFromPause = false
+                    switchToForeground(stage: stage)
+                    throw Interrupted()
+                }
+                if !paused {
+                    pause()
+                    emit(.note("\(target.app.name) came to the front."))
+                }
+                try await waitIfPaused()
+            }
+        }
         if pauseMark != pauseCount { throw Interrupted() }
         if !begun, let failure = feed?.failure { throw TurnDied(reason: failure) }
+        if venue != .foreground, !begun, let cursor = await agentCursor(for: action, hint: cursorHint) {
+            emit(.agentCursor(cursor.point, cursor.gesture))
+        }
         let started = ContinuousClock.now
         do {
-            try await ports.hands.perform(action)
+            try await hands.perform(action)
+        } catch let need as NeedsForeground {
+            // Nothing happened: bubble up to ask `allowForeground`.
+            throw need
+        } catch let unknown as OutcomeUnknown {
+            // Fired already; never fire again. Record epoch and risky state before re-planning.
+            let finished = ContinuousClock.now
+            lastAction = finished
+            lastActDuration = started.duration(to: finished)
+            if riskyInFlight { firedRisky = true }
+            inTheWay = nil
+            focus = nil
+            unsettled = true
+            if case .scroll = action {} else { focusDoubt = nil }
+            selectedAll = false
+            throw unknown
         } catch is ActionHeld {
             // Nothing happened. What the step was decided on is stale, as after a pause: it looks again first.
             markStale()
@@ -2456,6 +2850,58 @@ public actor Pilot {
         case .keys(let chord): selectedAll = SafetyRules.isSelectAll(chord)
         case .scroll: break
         default: selectedAll = false
+        }
+    }
+
+    /// Placement of the drawn agent cursor before a background action: element centre for a press, field leading edge
+    /// for typing, and window title area for a menu command.
+    private func agentCursor(for action: Action, hint: CGRect?) async -> (point: CGPoint, gesture: AgentGesture)? {
+        func leadingEdge(of rect: CGRect) -> CGPoint {
+            CGPoint(x: rect.minX + min(12, rect.width / 4), y: rect.midY)
+        }
+        func titleArea() async -> CGPoint? {
+            guard let frame = await accessibility.focusedWindowFrame(), frame.width > 0, frame.height > 0 else {
+                return nil
+            }
+            return CGPoint(x: frame.midX, y: frame.minY + min(14, frame.height / 4))
+        }
+        switch action {
+        case .press(let element, _):
+            if element.role == "AXMenuItem" || element.frame.isEmpty {
+                let point = await titleArea() ?? element.frame.center
+                return (point, .menu)
+            }
+            return (element.frame.center, .press)
+        case .click(let point, _, _):
+            return (point, .press)
+        case .type(_, let into):
+            if let hint, hint.width > 0, hint.height > 0 { return (leadingEdge(of: hint), .type) }
+            if let into { return (into, .type) }
+            if let focused = await accessibility.focusedElement()?.frame, focused.width > 0, focused.height > 0 {
+                return (leadingEdge(of: focused), .type)
+            }
+            if let window = await accessibility.focusedWindowFrame(), window.width > 0, window.height > 0 {
+                return (window.center, .type)
+            }
+            return nil
+        case .keys(let chord):
+            if chord.modifiers.contains(.command), EditCommand(chord) == nil {
+                if let point = await titleArea() { return (point, .menu) }
+            }
+            if let hint, hint.width > 0, hint.height > 0 { return (leadingEdge(of: hint), .type) }
+            if let focused = await accessibility.focusedElement()?.frame, focused.width > 0, focused.height > 0 {
+                return (leadingEdge(of: focused), .type)
+            }
+            if let window = await accessibility.focusedWindowFrame(), window.width > 0, window.height > 0 {
+                return (window.center, .type)
+            }
+            return nil
+        case .scroll(_, let point):
+            return point.map { ($0, .move) }
+        case .drag(let points):
+            return points.first.map { ($0, .press) }
+        case .openApp:
+            return nil
         }
     }
 
@@ -2527,7 +2973,7 @@ public actor Pilot {
     /// pointer while it is over that window and the window on top there is the front app's (the pane the user points
     /// at); otherwise the window's middle. Nil, under the pointer, only when the window isn't known.
     private func scrollPoint(preferPointer: Bool) async -> CGPoint? {
-        let accessibility = ports.accessibility
+        let accessibility = self.accessibility
         guard let window = await accessibility.focusedWindowFrame(), window.width >= 1, window.height >= 1 else {
             return nil
         }
@@ -2546,7 +2992,7 @@ public actor Pilot {
     /// and for a scroll to the top or bottom, which presses Home/End (and maybe cmd+arrow), the one with the keyboard
     /// focus.
     private func scrollOwners(_ direction: ScrollDirection, at point: CGPoint?) async -> [String?] {
-        let accessibility = ports.accessibility
+        let accessibility = self.accessibility
         var owners: [String?] = []
         var spot = point
         if spot == nil { spot = await accessibility.pointerLocation() }
@@ -2616,7 +3062,7 @@ public actor Pilot {
     private func notePlace() async {
         let mark = pauseCount
         guard isCurrent(mark) else { return }
-        let app = await ports.accessibility.frontmostApp()
+        let app = await accessibility.frontmostApp()
         let place = await readFocus()
         guard isCurrent(mark) else { return }
         if let app { taskApp = app }
@@ -2630,9 +3076,9 @@ public actor Pilot {
 
     /// `readFocus`, with the focused element itself.
     private func readPlace() async -> (focus: Focus, element: UIElement?) {
-        let element = await ports.accessibility.focusedElement()
-        let window = await ports.accessibility.focusedWindowTitle()
-        let front = await ports.accessibility.frontmostApp()
+        let element = await accessibility.focusedElement()
+        let window = await accessibility.focusedWindowTitle()
+        let front = await accessibility.frontmostApp()
         return (Focus(element: element, window: window, pid: front?.pid, app: front?.ownerBundleID ?? front?.bundleID),
                 element)
     }
@@ -2740,8 +3186,8 @@ public actor Pilot {
             try checkTime()
             let mark = pauseCount
             let start = ContinuousClock.now
-            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            if let lastAction { try await eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            let observation = try await observe(after: lastAction, detail: .glance)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(screen: true), in: observation)
             let answered = ContinuousClock.now
@@ -2793,8 +3239,26 @@ public actor Pilot {
     /// Waits for the screen to settle after the last action, then notes where the task is (`notePlace`): the action may
     /// have opened another app or moved the focus.
     private func settleAfterAction() async throws {
-        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        if let lastAction { try await eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
         await notePlace()
+    }
+
+    /// Venue-scoped observation. In background mode, defaults `observation.app` to the target app and turns a
+    /// minimized-window refusal into `NeedsForeground` so the Pilot asks to bring the app forward.
+    private func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+        do {
+            var observation = try await eyes.observe(after: after, detail: detail)
+            if case .background(let target) = venue, observation.app == nil {
+                observation.app = target.app
+            }
+            return observation
+        } catch let error as SuperdiveError {
+            if case .background(let target) = venue, case .refused(let message) = error,
+               message.localizedCaseInsensitiveContains("minimized") {
+                throw NeedsForeground(reason: "\(target.app.name)'s window is minimized")
+            }
+            throw error
+        }
     }
 
     // MARK: - Helpers
@@ -2864,11 +3328,20 @@ public actor Pilot {
         // A stopped task never waits on a pause: nothing would end it (`stop` releases only the waiters it finds), not
         // even a step Stop just woke when a late pause lands before it runs again.
         try Task.checkCancellation()
+        var wasPaused = false
         while paused {
+            wasPaused = true
             await withCheckedContinuation { waiters.append($0) }
             try Task.checkCancellation()
         }
         try Task.checkCancellation()
+        if wasPaused || resumedFromPause {
+            resumedFromPause = false
+            if case .background(let target) = venue, let stage = ports.stage, target.app.pid != 0,
+               (await stage.userPIDs()).contains(target.app.pid) {
+                switchToForeground(stage: stage)
+            }
+        }
     }
 
     private func releaseWaiters() {
@@ -2878,7 +3351,10 @@ public actor Pilot {
     }
 
     private func frontmostChanged(from app: AppInfo?) async -> Bool {
-        guard let pid = app?.pid, pid != 0, let front = await ports.accessibility.frontmostApp() else { return false }
+        guard let pid = app?.pid, pid != 0 else { return false }
+        guard let front = await accessibility.frontmostApp() else {
+            return venue != .foreground
+        }
         return front.pid != pid
     }
 
@@ -2930,6 +3406,18 @@ public actor Pilot {
             }
             return .click(at: point, button: .left, count: 1)
         }
+    }
+
+    /// Background click actuation order (docs/background-mode.md): AXPress first (native and Safari web buttons),
+    /// with posted click as the single re-fire alternative on native controls only (never web content).
+    static func backgroundClickAction(_ kind: StepKind, point: CGPoint, element: UIElement?, refire: Bool) -> Action {
+        if let element, element.actions.contains("AXPress") {
+            if refire, !element.inWebArea {
+                return .click(at: point, button: .left, count: 1)
+            }
+            return .press(element, clickIfFails: false)
+        }
+        return .click(at: point, button: .left, count: 1)
     }
 
     /// "think hard: …" / "carefully, …" asks for a deeper Brain. Returns the task without the prefix.

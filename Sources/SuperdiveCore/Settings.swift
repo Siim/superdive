@@ -71,6 +71,11 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
+    /// Work in a covered background window when the request names an app the user isn't in (`docs/background-mode.md`).
+    /// Off by default: foreground behaviour stays unchanged unless turned on.
+    public var backgroundMode: Bool = false
+    /// Bundle IDs (or app names) that always run in front even when `backgroundMode` is on.
+    public var alwaysInFrontApps: [String] = []
 
     public init() {}
 }
@@ -108,6 +113,8 @@ extension PilotSettings {
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
+        try read(.backgroundMode, &backgroundMode)
+        try read(.alwaysInFrontApps, &alwaysInFrontApps)
     }
 }
 

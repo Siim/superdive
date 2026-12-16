@@ -32,7 +32,8 @@ struct CLI {
 
           point "<thing>" [--repeat N]       Find a target on the live screen and show the control it snaps to
           run "<request>" [--brain claude-code|codex|antigravity|none] [--model M] [--effort E] [--cursor instant|fast|slow]
-              [--takeover off]               Do a task end to end; asks y/N before risky steps
+              [--background] [--takeover off]
+                                             Do a task end to end; asks y/N before risky steps
           listen [--brain …] [--language en|auto] [--audio-file f]
                                              The open mic: each committed sentence runs as a task; say "stop" to stop it
           bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
@@ -45,26 +46,49 @@ struct CLI {
     }
 }
 
-/// `--flag value` options plus the remaining words.
+/// `--flag value` options, boolean switches (`--background`), plus the remaining words.
 struct Options {
+    static let booleanFlags: Set<String> = ["background"]
+
     var flags: [String: String] = [:]
+    var switches: Set<String> = []
     var words: [String] = []
 
-    init(_ arguments: [String]) {
+    init(_ arguments: [String], switches booleanFlags: Set<String> = Options.booleanFlags) {
         var index = 0
         while index < arguments.count {
             let argument = arguments[index]
-            if argument.hasPrefix("--"), index + 1 < arguments.count {
-                flags[String(argument.dropFirst(2))] = arguments[index + 1]
-                index += 2
-            } else {
-                words.append(argument)
-                index += 1
+            if argument.hasPrefix("--") {
+                let raw = String(argument.dropFirst(2))
+                if let eq = raw.firstIndex(of: "=") {
+                    let name = String(raw[..<eq])
+                    let value = String(raw[raw.index(after: eq)...])
+                    if booleanFlags.contains(name) {
+                        if !["false", "0", "no", "off"].contains(value.lowercased()) { switches.insert(name) }
+                    } else {
+                        flags[name] = value
+                    }
+                    index += 1
+                    continue
+                }
+                if booleanFlags.contains(raw) {
+                    switches.insert(raw)
+                    index += 1
+                    continue
+                }
+                if index + 1 < arguments.count {
+                    flags[raw] = arguments[index + 1]
+                    index += 2
+                    continue
+                }
             }
+            words.append(argument)
+            index += 1
         }
     }
 
     var text: String { words.joined(separator: " ") }
+    var background: Bool { switches.contains("background") }
     func int(_ name: String, default value: Int) -> Int { flags[name].flatMap(Int.init) ?? value }
 }
 
@@ -250,6 +274,23 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         if case .countdown = mode { return answer != "n" && answer != "no" }
         return answer == "y" || answer == "yes"
     }
+
+    /// The bring-forward prompt for a background step that needs its app in front.
+    func foregroundQuestion(app: String, reason: String) -> String {
+        let shownApp = interactive ? app : Step.redacted(app)
+        let shownReason = interactive ? reason : Step.redacted(reason)
+        return "\n  ⚠︎ This step needs \(shownApp) in front: \(shownReason).\n    Bring forward? [y/N] "
+    }
+
+    func allowForeground(_ step: Step, app: String, reason: String) async -> Bool {
+        monitor.passive = true
+        defer { monitor.passive = false }
+        print(foregroundQuestion(app: app, reason: reason), terminator: "")
+        fflush(stdout)
+        let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
+        if Task.isCancelled { return false }
+        return answer == "y" || answer == "yes"
+    }
 }
 
 enum RunCommand {
@@ -274,7 +315,11 @@ enum RunCommand {
 
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
-        let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor))
+        var pilotSettings = PilotSettings()
+        pilotSettings.backgroundMode = options.background
+        let stage: (any Stage)? = options.background ? services.stage(sensitiveApps: pilotSettings.sensitiveApps) : nil
+        let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor),
+                                   settings: pilotSettings, stage: stage)
 
         let start = ContinuousClock.now
         let printer = Task {

@@ -168,6 +168,138 @@ public enum Grammar {
         }
         return nil
     }
+
+    // MARK: - Background venue helpers
+
+    /// The app from `apps` that `request` explicitly names to act inside ("in Calculator compute 12 times 7",
+    /// "compute 12 times 7 in Calculator", "open Calculator and compute 12 times 7"), or nil when the request is
+    /// about the user's current screen ("this"), is a single open-app/type/teach command, or names no known app.
+    public static func namedApp(in request: String, apps: [String]) -> String? {
+        guard !apps.isEmpty else { return nil }
+        let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !original.isEmpty, typedText(original) == nil else { return nil }
+        let stripped = stripDeepPrefix(original)
+        let unquoted = stripQuoted(stripped)
+        let text = normalize(unquoted)
+        guard !text.isEmpty, !isTeachRequest(text), !refersToUserScreen(text) else { return nil }
+        // A bare "open Calculator" literally asks to open/bring up the app in front.
+        if case .openApp = parse(stripped, apps: apps) { return nil }
+
+        // Longest cleaned app names first so "Safari Technology Preview" beats "Safari".
+        let candidates = apps.map { (name: $0, clean: AppMatcher.clean($0)) }
+            .filter { !$0.clean.isEmpty }
+            .sorted { $0.clean.count > $1.clean.count }
+
+        // 1. Leading preposition: "in <App> …", "in the <App> app …", "inside <App> …", "on <App> …", "using <App> …".
+        let leadingPrepositions = ["in the ", "in ", "inside the ", "inside ", "on ", "using "]
+        for prefix in leadingPrepositions where text.hasPrefix(prefix) {
+            let requiresAppSuffix = prefix.hasSuffix("the ")
+            let rest = String(text.dropFirst(prefix.count))
+            if let match = matchLeadingApp(rest, candidates: candidates, requiresAppWord: requiresAppSuffix,
+                                           separators: [" ", ", ", "; ", ": "]) {
+                return match
+            }
+        }
+
+        // 2. Compound launch/switch: "open <App> and …", "use <App> to …", "switch to <App>, …".
+        let leadingVerbs = ["open the ", "open ", "launch the ", "launch ", "start the ", "start ",
+                            "switch to the ", "switch to ", "go to the ", "go to ", "use the ", "use "]
+        for prefix in leadingVerbs where text.hasPrefix(prefix) {
+            let rest = String(text.dropFirst(prefix.count))
+            if let match = matchLeadingApp(rest, candidates: candidates, requiresAppWord: false,
+                                           separators: [" and ", " then ", " to ", ", ", "; "]) {
+                return match
+            }
+        }
+
+        // 3. Trailing preposition: "… in <App>", "… in the <App> app", "… on <App>", "… using <App>".
+        for candidate in candidates {
+            let name = candidate.clean
+            let suffixes = [
+                " in the \(name) app", " in the \(name) application", " inside the \(name) app",
+                " in \(name) app", " in \(name) application",
+                " in \(name)", " inside \(name)", " on \(name)", " using \(name)",
+            ]
+            if suffixes.contains(where: { text.hasSuffix($0) }) { return candidate.name }
+        }
+
+        return nil
+    }
+
+    /// Whether `request` asks Superdive to point or teach ("where is …", "how do I …", "show me …", "teach me …").
+    /// Teach and point mode always run in front because the user is the one acting.
+    public static func isTeachRequest(_ request: String) -> Bool {
+        let text = normalize(stripDeepPrefix(request))
+        let prefixes = ["where is ", "where's ", "where are ", "how do i ", "show me ", "teach me ",
+                        "point at ", "point to "]
+        return prefixes.contains { text.hasPrefix($0) }
+    }
+
+    /// Whether `request` refers to the user's current screen ("this", "this window", "this page") outside quoted text.
+    public static func refersToUserScreen(_ request: String) -> Bool {
+        let text = normalize(stripQuoted(stripDeepPrefix(request)))
+        let words = text.split { !$0.isLetter && !$0.isNumber && $0 != "'" }
+        return words.contains("this")
+    }
+
+    private static func matchLeadingApp(_ rest: String, candidates: [(name: String, clean: String)],
+                                        requiresAppWord: Bool, separators: [String]) -> String? {
+        for candidate in candidates {
+            let name = candidate.clean
+            guard rest.hasPrefix(name) else { continue }
+            var tail = String(rest.dropFirst(name.count))
+            var hadAppWord = false
+            for word in [" app", " application"] where tail.hasPrefix(word) {
+                tail = String(tail.dropFirst(word.count))
+                hadAppWord = true
+                break
+            }
+            if requiresAppWord, !hadAppWord { continue }
+            // Must have something after the app name, separated cleanly.
+            for separator in separators where tail.hasPrefix(separator) {
+                let remaining = tail.dropFirst(separator.count).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remaining.isEmpty { return candidate.name }
+            }
+        }
+        return nil
+    }
+
+    private static func stripDeepPrefix(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        for prefix in ["think hard about ", "think hard:", "think hard,", "think hard ", "think carefully:", "think carefully,",
+                       "think carefully ", "carefully:", "carefully,", "carefully "] where lower.hasPrefix(prefix) {
+            let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            return rest.isEmpty ? trimmed : rest
+        }
+        return trimmed
+    }
+
+    /// Removes quoted spans so app names or "this" inside text to type don't affect venue detection.
+    private static func stripQuoted(_ text: String) -> String {
+        var result = ""
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            let closing: Character? = switch ch {
+            case "\"": "\""
+            case "“": "”"
+            case "«": "»"
+            case "'" where i == 0 || chars[i - 1].isWhitespace: "'"
+            case "‘" where i == 0 || chars[i - 1].isWhitespace: "’"
+            default: nil
+            }
+            if let closing, let end = chars[(i + 1)...].firstIndex(of: closing) {
+                result.append(" ")
+                i = end + 1
+            } else {
+                result.append(ch)
+                i += 1
+            }
+        }
+        return result
+    }
 }
 
 /// Fuzzy app-name matching for `open <app>`: exact, then prefix, then whole-word; nil when ambiguous.
