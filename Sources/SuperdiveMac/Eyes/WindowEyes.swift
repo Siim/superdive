@@ -211,6 +211,24 @@ public final class WindowEyes: CapturingEyes, Sendable {
         }
     }
 
+    /// Takes a fresh luma-grid capture newer than `after` (skipping JPEG encoding) and returns its sequence number,
+    /// or `nil` when capture is stopped or fails. Used as a pre-click baseline for swallowed-click detection (BG6).
+    func captureSequence(after: ContinuousClock.Instant? = .now) async -> UInt64? {
+        (try? await shot(after: after))?.sequence
+    }
+
+    /// Takes one fresh capture newer than `after` and reports whether `region` (global points; nil: anywhere in the
+    /// window) changed strictly after `sequence`. Unlike `changed(_:since:)` (which conservatively returns `true`
+    /// when capture stops or fails), returns `false` when capture fails or stopped so a swallowed click is never
+    /// mistaken for success.
+    func observedChange(in region: CGRect?, since sequence: UInt64, after: ContinuousClock.Instant = .now) async -> Bool {
+        guard let stored = try? await shot(after: after) else { return false }
+        return state.withLock { state in
+            guard state.running, stored.sequence > sequence, sequence > state.stoppedAfter else { return false }
+            return state.history.hasChanged(in: region, since: sequence)
+        }
+    }
+
     /// The pixels a look newer than `after` works from, before encoding, and the window frame they map onto, exactly as
     /// `observe`, `crop` and grounding see them: for `superdive bgcheck`, which measures this path, not a capture of its
     /// own.
