@@ -151,6 +151,7 @@ final class SettingsStore {
         pilot.approval = self.pilot.approval
         pilot.sensitiveApps = self.pilot.sensitiveApps
         pilot.slowTypingApps = self.pilot.slowTypingApps
+        pilot.keepFocus = self.pilot.keepFocus
         self.pilot = pilot
     }
 

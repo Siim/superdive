@@ -79,6 +79,12 @@ protocol SessionController: AnyObject {
     /// Returns once no action of the Pilot's is in flight (it is paused first), so the HUD can take the keyboard
     /// without catching the end of the Pilot's typing. At once when no task runs.
     func untilActionsFinish() async
+    /// Returns once no keyboard action (`.type`/`.keys`) of the Pilot's is in flight, without pausing non-keyboard
+    /// steps (`KeepFocusMode.automatic`). At once when no task runs.
+    func untilKeyboardActionsFinish() async
+    /// Notifies the session when the HUD text field takes or yields keyboard focus so `TakeoverMonitor`, `TaskHands`,
+    /// and `Pilot` keep keystrokes from crossing between the HUD and the target app.
+    func setHUDFocused(_ focused: Bool)
     /// A shortcut was pressed: open the Jev connection now, so the first decision doesn't pay for it.
     func prewarm()
 }
@@ -119,5 +125,7 @@ extension SessionController {
     }
 
     func untilActionsFinish() async {}
+    func untilKeyboardActionsFinish() async {}
+    func setHUDFocused(_ focused: Bool) {}
     func prewarm() {}
 }

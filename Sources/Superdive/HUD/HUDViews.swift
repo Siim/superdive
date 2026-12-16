@@ -550,7 +550,7 @@ struct PlanRow: View {
     }
 }
 
-/// Mic plus "Type a correction…". Using either pauses the task.
+/// Mic plus "Type a correction…". Under Keep focus in Superdive (Automatic), typing steers without pausing.
 struct CorrectionBar: View {
     let model: HUDModel
 
@@ -584,7 +584,9 @@ struct CorrectionBar: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Type a correction. Pauses the task.")
+                    .accessibilityLabel(model.keepsFocusWithoutPausing
+                                        ? "Type a correction. Steers the task without pausing."
+                                        : "Type a correction. Pauses the task.")
                 }
             }
             .padding(.horizontal, 10)

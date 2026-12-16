@@ -8,6 +8,32 @@ public enum ApprovalMode: Sendable, Equatable, Codable {
     case countdown(seconds: Int)
 }
 
+/// How Superdive handles keyboard focus when the user opens the HUD correction field during a running task.
+///
+/// Strategy (see `docs/background-mode.md` for macOS delivery measurements):
+/// - `postToPid` key events inherit the user's real held modifiers (e.g. Shift while typing in the HUD) and
+///   cannot deliver `⌘` key equivalents to a non-key window.
+/// - Setting `AXValue`/`AXSelectedText` skips `NSDocument` dirty state and Undo registration in native apps,
+///   and clicking a field steals key focus away from the HUD panel.
+/// - Under `.automatic`, Superdive therefore keeps the task running without pausing while the HUD field holds
+///   focus, lets non-keyboard steps (`observe`, `plan`, `open_app`, `click`, `scroll`, `wait`, `point`, `drag`,
+///   `say`) continue, and holds only `type`/`key` steps until the correction submits (re-planning cleanly and
+///   dropping stale held steps) or the HUD yields focus (verifying focus and flushing).
+/// - Under `.off`, opening the HUD correction field pauses the task immediately as before.
+public enum KeepFocusMode: String, Sendable, Equatable, Codable, CaseIterable {
+    /// Keep the task running while typing in the HUD; hold only `type`/`key` steps until focus yields or steer submits.
+    case automatic
+    /// Pause the task whenever the HUD correction field opens.
+    case off
+
+    public var label: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .off: "Off"
+        }
+    }
+}
+
 /// Thresholds and limits for the Pilot. Every value is a user setting.
 public struct PilotSettings: Sendable, Equatable, Codable {
     /// Act only when `targetVisible` is at least this.
@@ -71,6 +97,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
+    /// Whether opening the HUD correction field during a running task keeps keyboard focus in Superdive without
+    /// pausing (`.automatic`, holding `type`/`key` steps while non-keyboard steps continue) or pauses the task (`.off`).
+    public var keepFocus: KeepFocusMode = .automatic
 
     public init() {}
 }
@@ -108,6 +137,10 @@ extension PilotSettings {
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
+        // Missing keys (older saved settings) and unknown future modes fall back to the default (`.automatic`).
+        if let found = (try? saved.decodeIfPresent(KeepFocusMode.self, forKey: .keepFocus)) ?? nil {
+            keepFocus = found
+        }
     }
 }
 

@@ -30,7 +30,15 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private let secureFocus: (@Sendable () async -> Bool)?
     private let unaimedScroll: (@Sendable () async -> CGPoint?)?
     private let scrollPaneAt: (@Sendable (CGPoint) async -> ScrollPane?)?
+    private let hudFocusedCheck = Mutex<(@Sendable () -> Bool)?>(nil)
     private let lastPost = Mutex<ContinuousClock.Instant?>(nil)
+
+    /// Returns true while the HUD text field holds keyboard focus (`KeepFocusMode.automatic`), so `scroll(.top/.bottom)`
+    /// uses wheel gestures instead of posting `Home`/`End`/`cmd+arrow` key events into the HUD.
+    public var isHUDFocused: (@Sendable () -> Bool)? {
+        get { hudFocusedCheck.withLock { $0 } }
+        set { hudFocusedCheck.withLock { $0 = newValue } }
+    }
 
     /// How visibly the pointer travels.
     public var speed: CursorSpeed {
@@ -404,10 +412,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         case .top, .bottom:
             let toTop = direction == .top
             let pane = await scrollPane(at: location)
-            if let pane, !pane.holdsFocus {
-                // The keyboard focus is in another pane (the step named this one): keys would scroll that one, and
-                // cmd+arrow there may open the selected file (cmd+down in Finder) or leave the folder (cmd+up).
-                return try await wheelToEnd(toTop, at: location, from: pane.position, stroke: stroke)
+            if isHUDFocused?() == true || (pane != nil && !pane!.holdsFocus) {
+                // While the HUD field holds focus (or the keyboard focus is in another pane), keys would land in the
+                // HUD or scroll the wrong pane (and cmd+arrow in Finder may open a file or leave the folder).
+                return try await wheelToEnd(toTop, at: location, from: pane?.position, stroke: stroke)
             }
             try await press(KeyChord(key: toTop ? "home" : "end"), stroke: stroke)
             try await Task.sleep(for: .milliseconds(120))

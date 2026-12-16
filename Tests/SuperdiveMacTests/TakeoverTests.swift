@@ -351,6 +351,51 @@ import Testing
         #expect(filter.handle(move(600, 300, at: 7)) == .takeover)
         #expect(filter.lastUserInput == 7)
     }
+
+    @Test func typingInHUDDoesNotTriggerTakeoverWhileDoubleEscapeAndOutsideMouseStillDo() {
+        let hud = CGRect(x: 500, y: 20, width: 400, height: 120)
+        var filter = TakeoverFilter(excludedRects: [hud])
+        filter.reset(anchor: CGPoint(x: 600, y: 60))
+        filter.hudFocused = true
+
+        // Typing letters, Return, and modifiers in the HUD must not trigger takeover.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.0, flags: [.maskShift])) == .ignore)
+        #expect(filter.handle(key(0, at: 1.1)) == .ignore, "letter key in HUD")
+        #expect(filter.handle(key(36, at: 1.2)) == .ignore, "Return in HUD")
+        #expect(filter.lastUserInput == 1.2, "still timed as user input for AutoResume")
+
+        // Mouse over HUD stays ignored; mouse outside HUD still triggers takeover.
+        #expect(filter.handle(move(620, 60, at: 1.3)) == .ignore)
+        #expect(filter.handle(move(100, 300, at: 1.4)) == .takeover)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 100, y: 300), time: 1.5)) == .takeover)
+
+        // Double-Escape still stops immediately even while HUD holds focus.
+        #expect(filter.handle(key(escape, at: 2.0)) == .ignore)
+        #expect(filter.handle(key(escape, at: 2.3)) == .doubleEscape)
+
+        // A waiting review card takes precedence over hudFocused.
+        filter.reviewing = true
+        #expect(filter.handle(key(48, at: 3.0)) == .leftReview)
+    }
+
+    @Test func ignoredTypeShortcutDoesNotTriggerTakeoverWhileOtherKeysStillDo() {
+        var filter = TakeoverFilter()
+        filter.ignoredShortcut = .init(keyCode: 49, modifiers: [.maskAlternate, .maskShift]) // ⌥⇧Space
+
+        // Holding ⌥ then ⌥⇧ then pressing Space opens the HUD without triggering takeover.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.0, flags: [.maskAlternate])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.05, flags: [.maskAlternate, .maskShift])) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 1.1,
+                                    flags: [.maskAlternate, .maskShift])) == .ignore)
+
+        // Unrelated modifiers, bare Shift, empty flags, and non-matching keys still trigger takeover immediately.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.0, flags: [.maskCommand])) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, flags: [.maskShift])) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.2, flags: [])) == .takeover)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 2.3, flags: [])) == .takeover)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 2.4,
+                                    flags: [.maskAlternate, .maskShift])) == .takeover)
+    }
 }
 
 @Suite struct TakeoverMonitorBrakeTests {

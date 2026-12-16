@@ -4,6 +4,7 @@ import Observation
 import Testing
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.KeepFocusMode
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Plan
@@ -36,15 +37,33 @@ final class HUDTestSession: SessionController {
     @ObservationIgnored var calls: [String] = []
     /// While true, an action of the Pilot's is in flight: `untilActionsFinish` waits.
     @ObservationIgnored var acting = false
+    /// While true, a keyboard action (`.type`/`.keys`) is in flight: `untilKeyboardActionsFinish` waits.
+    @ObservationIgnored var keyboardActing = false
     @ObservationIgnored var waitedForActions = 0
+    @ObservationIgnored var waitedForKeyboardActions = 0
+    /// HUD focus notifications received (`setHUDFocused`), kept separate from `calls`.
+    @ObservationIgnored var hudFocusHistory: [Bool] = []
+    /// Optional ordered log capturing `calls` + `hudFocused` transitions together for sequencing assertions.
+    @ObservationIgnored var timeline: [String] = []
     /// Times the HUD asked for the Jev connection to open ahead (kept out of `calls`).
     @ObservationIgnored var prewarms = 0
 
-    func submit(_ request: String) { calls.append("submit \(request)") }
+    func submit(_ request: String) {
+        calls.append("submit \(request)")
+        timeline.append("submit \(request)")
+    }
     func retry() { calls.append("retry") }
     func untilActionsFinish() async {
         waitedForActions += 1
         while acting { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+    func untilKeyboardActionsFinish() async {
+        waitedForKeyboardActions += 1
+        while keyboardActing { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+    func setHUDFocused(_ focused: Bool) {
+        hudFocusHistory.append(focused)
+        timeline.append("hudFocused \(focused)")
     }
     /// Voice can't start (no ElevenLabs key): the mic stays off.
     @ObservationIgnored var startFails = false
@@ -89,6 +108,7 @@ private func until(_ condition: () -> Bool) async {
 @MainActor
 @Suite struct AppHUDModelTests {
     let session = HUDTestSession()
+    let store: SettingsStore
     let hud: HUDModel
 
     let file = Step(kind: .point, target: "the File menu", text: "Click File", doneWhen: "the File menu is open")
@@ -98,9 +118,13 @@ private func until(_ condition: () -> Bool) async {
     let title = Step(kind: .type, text: "Groceries")
 
     init() {
-        // Settings are only read here (the debug strip's switch), never written.
-        hud = HUDModel(session: session, settings: SettingsStore())
-        hud.endTyping = { [session] restore in session.calls.append("endTyping \(restore)") }
+        let suite = UserDefaults(suiteName: "superdive.tests.hudmodel.\(UUID().uuidString)")!
+        store = SettingsStore(defaults: suite)
+        hud = HUDModel(session: session, settings: store)
+        hud.endTyping = { [session] restore in
+            session.calls.append("endTyping \(restore)")
+            session.timeline.append("endTyping \(restore)")
+        }
     }
 
     func apply(_ events: PilotEvent...) {
@@ -108,6 +132,7 @@ private func until(_ condition: () -> Bool) async {
     }
 
     @Test func resumeWithTheCorrectionFieldOpenClosesItBeforeThePilotGoesOn() async {
+        store.pilot.keepFocus = .off
         apply(.state(.routing), .state(.acting))
         hud.beginComposing()
         apply(.state(.paused))
@@ -119,6 +144,7 @@ private func until(_ condition: () -> Bool) async {
         await until { session.calls.contains("resume") }
         #expect(session.calls == ["pause", "endTyping true", "resume"],
                 "the keyboard goes back to the user's app before the Pilot can type")
+        #expect(session.hudFocusHistory == [true, false])
     }
 
     @Test func thePausedStripShowsTheSessionsNotice() {
@@ -260,30 +286,113 @@ private func until(_ condition: () -> Bool) async {
         #expect(hud.phase == .failed)
     }
 
-    @Test func theCorrectionFieldTakesTheKeyboardOnlyOnceThePilotsActionIsDone() async throws {
+    @Test func theCorrectionFieldTakesTheKeyboardOnlyOnceThePilotsKeyboardActionIsDoneWithoutPausing() async throws {
+        var typing = 0
+        hud.beginTyping = { typing += 1 }
+        apply(.state(.routing), .state(.acting))
+        // A non-keyboard action may still be running, while an in-flight keyboard burst holds focus briefly.
+        session.acting = true
+        session.keyboardActing = true
+        hud.beginComposing()
+        #expect(hud.isComposing, "the field shows at once")
+        #expect(session.calls.isEmpty, "Keep focus in Superdive (Automatic) does not pause the running task")
+        #expect(session.hudFocusHistory == [true])
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(typing == 0, "waits for an in-flight keyboard burst to finish landing in the target app")
+        session.keyboardActing = false
+        await until { typing == 1 }
+        #expect(typing == 1, "takes keyboard focus once keyboard burst ends even while non-keyboard action continues")
+        #expect(session.waitedForKeyboardActions == 1)
+        #expect(session.waitedForActions == 0)
+    }
+
+    @Test func underKeepFocusOffBeginComposingPausesAndWaitsForAllActions() async throws {
+        store.pilot.keepFocus = .off
         var typing = 0
         hud.beginTyping = { typing += 1 }
         apply(.state(.routing), .state(.acting))
         session.acting = true
         hud.beginComposing()
-        #expect(hud.isComposing, "the field shows at once")
+        #expect(hud.isComposing)
         #expect(session.calls == ["pause"])
+        #expect(session.hudFocusHistory == [true])
         try await Task.sleep(for: .milliseconds(60))
-        #expect(typing == 0, "the Pilot is still typing into the user's app")
+        #expect(typing == 0)
         session.acting = false
         await until { typing == 1 }
         #expect(typing == 1)
         #expect(session.waitedForActions == 1)
+        #expect(session.waitedForKeyboardActions == 0)
+    }
+
+    @Test func liveSteerSubmitsWhileHUDFocusStillHoldsThenRestoresTargetApp() async {
+        apply(.state(.routing), .state(.acting))
+        hud.beginComposing()
+        hud.draft = "use Safari instead"
+        hud.submitDraft()
+        #expect(!hud.isComposing)
+        #expect(hud.draft.isEmpty)
+        await until { session.hudFocusHistory == [true, false] }
+        #expect(!session.calls.contains("pause"), "live steering never pauses the task")
+        #expect(session.timeline == ["hudFocused true", "submit use Safari instead", "endTyping true", "hudFocused false"],
+                "steer is queued while HUD focus still holds stale keyboard steps back, then target app regains focus")
+    }
+
+    @Test func cancellingLiveSteerFieldReleasesHUDFocusAfterEndingTyping() async {
+        apply(.state(.routing), .state(.acting))
+        hud.beginComposing()
+        hud.draft = "never mind"
+        hud.cancelComposing()
+        #expect(!hud.isComposing)
+        #expect(hud.draft.isEmpty)
+        await until { session.hudFocusHistory == [true, false] }
+        #expect(!session.calls.contains("pause"))
+        #expect(session.timeline == ["hudFocused true", "endTyping true", "hudFocused false"])
+    }
+
+    @Test func reviewCardAppearingDuringLiveComposingReleasesFocusAndKeepsDraft() async {
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        apply(.state(.routing), .state(.acting))
+        hud.beginComposing()
+        hud.draft = "half written correction"
+        apply(.confirm(send), .state(.confirming))
+        #expect(!hud.isComposing)
+        #expect(hud.phase == .needsYou)
+        #expect(hud.draft == "half written correction", "draft stays ready when the user returns to the field")
+        await until { session.hudFocusHistory == [true, false] }
+        #expect(session.timeline == ["hudFocused true", "endTyping true", "hudFocused false"])
+    }
+
+    @Test func keepFocusSettingPersistsDefaultsAndSurvivesResetThresholds() throws {
+        let suiteName = "superdive.tests.keepfocus.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initial = SettingsStore(defaults: defaults)
+        #expect(initial.pilot.keepFocus == .automatic, "Automatic is the default")
+
+        initial.pilot.keepFocus = .off
+        let reloaded = SettingsStore(defaults: defaults)
+        #expect(reloaded.pilot.keepFocus == .off, "persists across launches")
+
+        reloaded.resetThresholds()
+        #expect(reloaded.pilot.keepFocus == .off, "resetting advanced thresholds keeps Keep focus in Superdive")
+
+        // Older saved UserDefaults lacking `keepFocus` decode cleanly with `.automatic`.
+        defaults.set(Data("{\"maxSteps\":19}".utf8), forKey: SettingsStore.Keys.pilot)
+        let upgraded = SettingsStore(defaults: defaults)
+        #expect(upgraded.pilot.maxSteps == 19)
+        #expect(upgraded.pilot.keepFocus == .automatic)
     }
 
     @Test func aFieldClosedMeanwhileIsntFocused() async throws {
         var typing = 0
         hud.beginTyping = { typing += 1 }
         apply(.state(.routing), .state(.acting))
-        session.acting = true
+        session.keyboardActing = true
         hud.beginComposing()
         hud.cancelComposing()
-        session.acting = false
+        session.keyboardActing = false
         try await Task.sleep(for: .milliseconds(60))
         #expect(typing == 0)
     }

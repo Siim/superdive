@@ -88,6 +88,7 @@ struct FeedbackReport: Equatable {
             "brain: \(service.brain.rawValue), model \(model), effort \(effort)",
             "jev: \(suggested(service.jevModel, [ServiceSettings().jevModel])), \(service.framesPerSecond) fps",
             "approval: \(approval)",
+            "keep focus: \(pilot.keepFocus.rawValue)",
             "cursor: \(app.cursorSpeed.rawValue)",
             "computer audio: \(onOff(app.listenToComputerAudio))",
             "show in Dock: \(onOff(app.showInDock))",

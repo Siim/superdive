@@ -80,6 +80,8 @@ final class AppModel {
             live.onNeedsSetup = { [weak self] in self?.showSetup() }
             // The Pilot's clicks never land on the HUD: it moves off the point first.
             live.moveHUDAside = { [weak hudController] point in hudController?.moveAside(from: point) }
+            // Keep key focus in the non-activating HUD panel after non-keyboard steps during live steering.
+            live.keepHUDKey = { [weak hudController] in hudController?.keepHUDKey() }
             // The Takeover tap reads the HUD's frame on its own thread, so clicks on Stop or Resume never pause.
             live.start(hudFrame: hudController.frameBox)
         }

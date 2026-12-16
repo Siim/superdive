@@ -2,6 +2,7 @@ import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Step
+import enum SuperdiveCore.TaskCorrection
 
 /// Decides which Pilot events reach the HUD, and how.
 ///
@@ -106,22 +107,15 @@ struct SessionRelay {
 /// with the correction appended.
 enum Correction {
     /// At most this many done steps are listed, the newest ones.
-    static let doneLimit = 15
+    static let doneLimit = TaskCorrection.doneLimit
 
     static func request(original: String, corrections: [String], done: [String] = []) -> String {
-        guard !corrections.isEmpty else { return original }
-        var lines = ["Task: \(original)"]
-        if !done.isEmpty {
-            lines.append("Already done (don't do these again unless a correction asks): "
-                + done.suffix(doneLimit).joined(separator: "; "))
-        }
-        lines += corrections.map { "Correction (follow this where it differs from the task): \($0)" }
-        return lines.joined(separator: "\n")
+        TaskCorrection.request(original: original, corrections: corrections, done: done)
     }
 
     /// What the user asked, in their words only, as the next tasks hear of it (`Pilot.run`'s `asked`): never the done
     /// steps `request` lists, which may quote what was typed.
     static func asked(original: String, corrections: [String]) -> String {
-        corrections.isEmpty ? original : original + " (then: " + corrections.joined(separator: "; ") + ")"
+        TaskCorrection.asked(original: original, corrections: corrections)
     }
 }

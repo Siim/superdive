@@ -133,4 +133,44 @@ private func until(_ condition: () -> Bool) async {
         let first = CGPoint(x: 200, y: 300), last = CGPoint(x: 600, y: 700)
         #expect(TaskHands.point(of: .drag([first, last]), pointer: .zero) == first)
     }
+
+    @Test func idleKeyboardWaitsOnlyForKeyboardActionsNotClicks() async {
+        let fake = FakeHands()
+        let hands = TaskHands(fake)
+        fake.hold()
+        let clicking = Task { try await hands.perform(.click(at: CGPoint(x: 20, y: 20), button: .left, count: 1)) }
+        await until { hands.isActing }
+        #expect(hands.isActing)
+        #expect(!hands.isKeyboardActing)
+        #expect(await hands.idleKeyboard(timeout: .milliseconds(50)),
+                "non-keyboard actions do not block the HUD from focusing")
+        fake.release()
+        try? await clicking.value
+
+        fake.hold()
+        let typing = Task { try await hands.perform(.type("hi", into: nil)) }
+        await until { hands.isKeyboardActing }
+        #expect(await hands.idleKeyboard(timeout: .milliseconds(30)) == false,
+                "in-flight typing blocks idleKeyboard until it lands")
+        fake.release()
+        try? await typing.value
+        #expect(await hands.idleKeyboard())
+        #expect(!hands.isKeyboardActing)
+    }
+
+    @Test func afterActionRunsAfterCompletedActionsAndNotHeldOnes() async {
+        let fake = FakeHands()
+        let completed = Mutex<[Action]>([])
+        let hold = Mutex(true)
+        let hands = TaskHands(fake, beforeAction: { _ in !hold.withLock { $0 } },
+                              afterAction: { action in completed.withLock { $0.append(action) } })
+        await #expect(throws: ActionHeld()) {
+            try await hands.perform(.type("held", into: nil))
+        }
+        #expect(completed.withLock { $0 }.isEmpty)
+        hold.withLock { $0 = false }
+        let click = Action.click(at: CGPoint(x: 10, y: 10), button: .left, count: 1)
+        try? await hands.perform(click)
+        #expect(completed.withLock { $0 } == [click])
+    }
 }

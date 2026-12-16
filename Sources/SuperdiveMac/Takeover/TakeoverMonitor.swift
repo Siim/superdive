@@ -113,6 +113,18 @@ public final class TakeoverMonitor: Sendable {
         set { state.withLock { $0.filter.reviewing = newValue } }
     }
 
+    /// The HUD text field holds keyboard focus (`TakeoverFilter.hudFocused`): HUD typing does not trigger takeover.
+    public var hudFocused: Bool {
+        get { state.withLock { $0.filter.hudFocused } }
+        set { state.withLock { $0.filter.hudFocused = newValue } }
+    }
+
+    /// A global shortcut (the Type shortcut under `KeepFocusMode.automatic`) ignored instead of triggering takeover.
+    public var ignoredShortcut: TakeoverFilter.ShortcutMatch? {
+        get { state.withLock { $0.filter.ignoredShortcut } }
+        set { state.withLock { $0.filter.ignoredShortcut = newValue } }
+    }
+
     /// For at most `duration` from now, the pointer's one continuous trip back to the user's work after Approve or
     /// Resume on the HUD is not a takeover. Clicks, scrolls and keys still are, and so is any move once the pointer has
     /// rested (`TakeoverFilter.tripGap`).
@@ -227,7 +239,7 @@ public final class TakeoverMonitor: Sendable {
             let input = TakeoverFilter.Input(
                 kind: kind, location: location, time: Double(event.timestamp) / 1e9,
                 isSynthetic: event.getIntegerValueField(.eventSourceUserData) == SuperdiveEventTag, isExcluded: excluded,
-                inPointerGrace: state.pointerGraceUntil.map { now < $0 } ?? false)
+                inPointerGrace: state.pointerGraceUntil.map { now < $0 } ?? false, flags: event.flags)
             let passiveBefore = state.filter.lastPassiveInput
             let inputBefore = state.filter.lastUserInput
             let decision = state.filter.handle(input)

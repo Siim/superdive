@@ -301,12 +301,15 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     func focusedAppElement() -> AXUIElement? {
-        if let app = AX.element(AX.attribute(systemWide, AX.focusedApplication)), let pid = AX.pid(app) {
-            guard pid != AX.ownPID else { return nil }
+        if let app = AX.element(AX.attribute(systemWide, AX.focusedApplication)), let pid = AX.pid(app),
+           pid != AX.ownPID {
             prepare(pid)
             AXUIElementSetMessagingTimeout(app, messagingTimeout)
             return app
         }
+        // When Superdive's non-activating HUD panel holds key focus (`KeepFocusMode.automatic`),
+        // `AXFocusedApplication` is Superdive while `NSWorkspace.shared.frontmostApplication` remains the
+        // target app. Fall through to the frontmost app (still returning nil if Superdive itself is frontmost).
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               pid != AX.ownPID else { return nil }
         prepare(pid)
@@ -324,7 +327,10 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     private func frontmostAppOnQueue() -> AppInfo? {
         var pid: pid_t?
-        if let app = AX.element(AX.attribute(systemWide, AX.focusedApplication)) { pid = AX.pid(app) }
+        if let app = AX.element(AX.attribute(systemWide, AX.focusedApplication)),
+           let focused = AX.pid(app), focused != AX.ownPID {
+            pid = focused
+        }
         let running = pid.flatMap { NSRunningApplication(processIdentifier: $0) } ?? NSWorkspace.shared.frontmostApplication
         guard let running else { return nil }
         let name = running.localizedName ?? running.bundleURL?.deletingPathExtension().lastPathComponent ?? "App"

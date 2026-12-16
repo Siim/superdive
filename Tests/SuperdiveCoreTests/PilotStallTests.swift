@@ -484,6 +484,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.deepEffort = "max"
         custom.sensitiveApps = ["com.example.vault"]
         custom.slowTypingApps = ["com.example.slow"]
+        custom.keepFocus = .off
         // Every setting differs from its default, so a key the decoder forgets shows up as a mismatch.
         for (changed, original) in zip(Mirror(reflecting: custom).children, Mirror(reflecting: PilotSettings()).children) {
             #expect(String(describing: changed.value) != String(describing: original.value),
@@ -494,10 +495,20 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
 
         var older = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         older.removeValue(forKey: "turnStallTimeout")
+        older.removeValue(forKey: "keepFocus")
         let decoded = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
         var expected = custom
         expected.turnStallTimeout = .seconds(30)
+        expected.keepFocus = .automatic
         #expect(decoded == expected)
         #expect(try JSONDecoder().decode(PilotSettings.self, from: Data("{}".utf8)) == PilotSettings())
+
+        // An unknown future value for `keepFocus` falls back to `.automatic` without losing other settings.
+        var future = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        future["keepFocus"] = "always"
+        let decodedFuture = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: future))
+        var expectedFuture = custom
+        expectedFuture.keepFocus = .automatic
+        #expect(decodedFuture == expectedFuture)
     }
 }

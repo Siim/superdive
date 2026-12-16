@@ -131,6 +131,11 @@ struct SettingsView: View {
                 ForEach(CursorSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
+            Picker("Keep focus in Superdive", selection: $settings.pilot.keepFocus) {
+                ForEach(KeepFocusMode.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .help("Automatic: type a correction while a task runs without pausing. Non-typing steps keep going while typing and key steps wait until you send or close the field. Off: opening the correction field pauses the task.")
             Toggle("Go on by itself after I let go of the mouse", isOn: $settings.app.autoResume)
                 .help("Off: after you take over, Superdive waits for Resume. On: once you let go of the mouse and keyboard, the HUD counts down and Superdive looks at the screen again and goes on. Touching the mouse or keyboard during the countdown cancels it, and Superdive waits for Resume.")
             if settings.app.autoResume {

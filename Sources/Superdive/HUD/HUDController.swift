@@ -335,6 +335,13 @@ final class HUDController {
         panel.makeKeyAndOrderFront(nil)
     }
 
+    /// Re-asserts key focus on the non-activating HUD panel after a non-keyboard step (`open_app`, `click`) while the
+    /// user is typing a live steering correction under `KeepFocusMode.automatic`, so their typing stays in the HUD.
+    func keepHUDKey() {
+        guard visible, model.isComposing, model.keepsFocusWithoutPausing, panel.allowsKey, !panel.isKeyWindow else { return }
+        panel.makeKeyAndOrderFront(nil)
+    }
+
     /// Gives the keyboard back. With `restore`, the app the user was in comes back to the front
     /// (with its focused field) before anything is submitted.
     private func endTyping(restore: Bool) async {
