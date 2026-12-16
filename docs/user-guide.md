@@ -120,7 +120,7 @@ The HUD is a small panel at the top of the screen, in the centre until you drag 
 
 While Superdive acts, an outline shows the control it is about to use.
 
-To get the HUD out of the way, hover over it and click its **X**: it shrinks to a small orb. Neither shortcut minimizes it.
+To get the HUD out of the way, hover over it and click its **X**: it shrinks to a small orb. Neither shortcut minimizes it. After 5 minutes of active running time (not counting time paused or on a review card), the HUD shows a dismissible reminder while the task keeps going.
 
 ## Review cards
 
@@ -168,7 +168,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Listening | Voice: open mic (the default), push to talk or wake phrase; the language; listen to computer audio, so you can say "reply to what she just said". What the computer says is kept in memory for 5 minutes only. |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |
-| Advanced thresholds | How sure Jev must be before acting, the step budget (25), the time limit (180 s) and the number of re-plans (2) |
+| Advanced thresholds | How sure Jev must be before acting, the step budget (100), the time limit (600 s), the number of re-plans (5) and Brain turns (20) |
 | Debug strip | Shows each decision's observe, Jev and act times, the Brain's wait for its first step, and the task's Jev tokens |
 
 ## What Superdive is sensing
@@ -191,6 +191,6 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "… is a macOS shortcut." when picking a shortcut | Pick other keys, or turn that shortcut off in System Settings › Keyboard › Keyboard Shortcuts. |
 | "… is a menu shortcut in apps." when picking a shortcut | Add ⌃ or ⌥ to it, so it doesn't take a menu command such as paste from every app. |
 | "Couldn't find …" | Describe the control as it looks on screen, for example "the blue Send button". |
-| "Stopped after 25 steps." or "Took longer than the time limit." | Split the task, or raise the step budget or time limit in Advanced thresholds. Time spent paused or on a review card doesn't count. |
+| "Stopped after 100 steps." or "Took longer than the time limit." | Split the task, or raise the step budget or time limit in Advanced thresholds. Time spent paused or on a review card doesn't count. |
 
 The `superdive` command-line tool runs the same engine without the HUD, which helps when something only fails in the app: `superdive run "<request>"`, `superdive point "<thing>"`, `superdive listen` and `superdive bench`. It reads the same keys as the app.

@@ -167,6 +167,7 @@ struct FeedbackLog: Equatable {
             if status.limitReached { parts.append("reached") }
             return parts.joined(separator: " ")
         case .note: return "note"
+        case .reminder: return "reminder"
         case .outcome(let outcome):
             switch outcome {
             case .done: return "outcome done"

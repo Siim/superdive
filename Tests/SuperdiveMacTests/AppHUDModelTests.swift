@@ -594,4 +594,45 @@ private func until(_ condition: () -> Bool) async {
         #expect(coordinator.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
         #expect(!hud.isComposing)
     }
+
+    @Test func runningReminderShowsWithoutPausingAndCanBeDismissed() {
+        apply(.state(.routing), .state(.acting))
+        #expect(hud.phase == .acting)
+        #expect(hud.runningReminder == nil)
+        #expect(hud.isRounded)
+
+        let message = "Still working (5 min) — Stop anytime"
+        apply(.reminder(message))
+        #expect(hud.runningReminder == message)
+        #expect(hud.phase == .acting)
+        #expect(!hud.isRounded)
+        #expect(session.calls.isEmpty, "the reminder never pauses or stops the task")
+
+        hud.dismissReminder()
+        #expect(hud.runningReminder == nil)
+        #expect(hud.phase == .acting)
+        #expect(hud.isRounded)
+        #expect(session.calls.isEmpty)
+    }
+
+    @Test func runningReminderSurfacesMinimizedOrbAndReturnsWhenDismissed() {
+        apply(.state(.routing), .state(.acting))
+        hud.minimize()
+        #expect(hud.showsOrb)
+
+        apply(.reminder("Still working (5 min) — Stop anytime"))
+        #expect(!hud.showsOrb, "the reminder unfolds the minimized panel so the user sees it")
+        #expect(hud.canMinimize)
+
+        hud.dismissReminder()
+        #expect(hud.runningReminder == nil)
+        #expect(hud.showsOrb, "dismissing returns to the orb the user chose")
+    }
+
+    @Test func runningReminderClearsWhenTheTaskEnds() {
+        apply(.state(.routing), .state(.acting), .reminder("Still working (5 min) — Stop anytime"))
+        #expect(hud.runningReminder != nil)
+        apply(.outcome(.done(nil)), .state(.done))
+        #expect(hud.runningReminder == nil)
+    }
 }
