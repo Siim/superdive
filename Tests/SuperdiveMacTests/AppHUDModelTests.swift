@@ -1,6 +1,8 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Observation
+import SwiftUI
 import Testing
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.ConfirmMode
@@ -39,6 +41,12 @@ final class HUDTestSession: SessionController {
     @ObservationIgnored var waitedForActions = 0
     /// Times the HUD asked for the Jev connection to open ahead (kept out of `calls`).
     @ObservationIgnored var prewarms = 0
+    /// Whether the HUD told the session it is composing or submitting (kept out of `calls`).
+    var composing = false
+    /// Set by the HUD: the test fires this to mimic a global double-Escape from `TakeoverMonitor`.
+    @ObservationIgnored var onStop: (() -> Void)?
+
+    func setComposing(_ composing: Bool) { self.composing = composing }
 
     func submit(_ request: String) { calls.append("submit \(request)") }
     func retry() { calls.append("retry") }
@@ -340,5 +348,249 @@ private func until(_ condition: () -> Bool) async {
         #expect(hud.phase == .hidden)
         session.hasTask = false
         #expect(hud.phase == .hidden)
+    }
+
+    // MARK: Composing double-Escape (G3, #22)
+
+    @Test func nonEmptyDraftSingleEscapeClearsDraftArmsWithoutStopping() {
+        let t0 = ContinuousClock.now
+        hud.beginComposing()
+        hud.draft = "open Notes and list groceries"
+        #expect(hud.phase == .composing)
+        #expect(session.composing, "StopWatch is armed while composing")
+        #expect(!hud.isEscapeArmed)
+
+        let first = hud.escapeComposing(at: t0)
+        #expect(first == .clearedDraft)
+        #expect(hud.draft.isEmpty, "first Escape clears the draft")
+        #expect(hud.isComposing, "does not close composing on a single Escape")
+        #expect(hud.phase == .composing)
+        #expect(hud.isEscapeArmed, "arms the 1.0 s double-Escape window")
+        #expect(hud.isEscapeArmed(at: t0 + .seconds(1)))
+        #expect(!hud.isEscapeArmed(at: t0 + .milliseconds(1001)))
+        #expect(session.composing, "StopWatch stays armed")
+        #expect(!session.calls.contains("stop"))
+        #expect(!session.calls.contains("endTyping true"))
+    }
+
+    @Test func nonEmptyDraftDoubleEscapeWithinOneSecondClearsThenClosesComposing() async {
+        let t0 = ContinuousClock.now
+        hud.beginComposing()
+        hud.draft = "open Safari"
+        #expect(session.composing)
+
+        #expect(hud.escapeComposing(at: t0) == .clearedDraft)
+        #expect(hud.draft.isEmpty)
+        #expect(hud.isComposing)
+
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(400)) == .stop)
+        #expect(!hud.isComposing, "second Escape within 1.0 s closes composing")
+        #expect(hud.draft.isEmpty)
+        #expect(hud.phase == .idle)
+        #expect(!hud.isEscapeArmed)
+        #expect(!session.composing, "StopWatch disarms once composing closes")
+        await until { session.calls.contains("endTyping true") }
+        #expect(session.calls.contains("endTyping true"), "keyboard returns to the user's app")
+    }
+
+    @Test func nonEmptyDraftEscapeWaitOverOneSecondEscapeDoesNotStop() async {
+        let t0 = ContinuousClock.now
+        hud.beginComposing()
+        hud.draft = "open Safari"
+
+        #expect(hud.escapeComposing(at: t0) == .clearedDraft)
+        #expect(hud.draft.isEmpty)
+        #expect(hud.isComposing)
+
+        // More than 1.0 s later: does not stop; re-arms instead.
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(1001)) == .armed)
+        #expect(hud.isComposing)
+        #expect(hud.phase == .composing)
+        #expect(hud.isEscapeArmed)
+        #expect(session.composing)
+        #expect(!session.calls.contains("stop"))
+
+        // A follow-up Escape within 1.0 s of the re-armed press closes composing cleanly.
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(1400)) == .stop)
+        #expect(!hud.isComposing)
+        #expect(hud.phase == .idle)
+        #expect(!session.composing)
+        await until { session.calls.contains("endTyping true") }
+        #expect(session.calls.contains("endTyping true"))
+    }
+
+    @Test func emptyComposingFieldDoubleEscapeWithinOneSecondClosesCleanly() async {
+        let t0 = ContinuousClock.now
+        hud.beginComposing()
+        #expect(hud.draft.isEmpty)
+        #expect(hud.phase == .composing)
+        #expect(session.composing)
+
+        // First Escape arms without closing, matching listening/planning/acting/reviewing/paused.
+        #expect(hud.escapeComposing(at: t0) == .armed)
+        #expect(hud.isComposing)
+        #expect(hud.isEscapeArmed)
+        #expect(session.composing)
+
+        // Second Escape within 1.0 s closes composing cleanly.
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(500)) == .stop)
+        #expect(!hud.isComposing)
+        #expect(hud.phase == .idle)
+        #expect(!hud.isEscapeArmed)
+        #expect(!session.composing)
+        await until { session.calls.contains("endTyping true") }
+        #expect(session.calls.contains("endTyping true"))
+    }
+
+    @Test func typingOrActivityBetweenEscapesDisarmsDoubleEscape() {
+        let t0 = ContinuousClock.now
+        hud.beginComposing()
+        hud.draft = "first draft"
+        #expect(hud.escapeComposing(at: t0) == .clearedDraft)
+        #expect(hud.isEscapeArmed)
+
+        // Typing a new character disarms the pending Escape, so Escape clears the new draft instead of closing.
+        hud.draft = "second draft"
+        #expect(!hud.isEscapeArmed)
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(300)) == .clearedDraft)
+        #expect(hud.draft.isEmpty)
+        #expect(hud.isComposing)
+
+        // A non-Escape key in an empty field (arrows, backspace) also breaks the pair.
+        hud.disarmEscape()
+        #expect(!hud.isEscapeArmed)
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(600)) == .armed)
+        #expect(hud.isComposing)
+    }
+
+    @Test func correctionDuringRunningTaskDoubleEscapeStopsTaskCleanly() async {
+        let t0 = ContinuousClock.now
+        apply(.state(.routing), .state(.acting))
+        session.hasTask = true
+        hud.beginComposing()
+        apply(.state(.paused))
+        hud.draft = "use Mail instead"
+        #expect(hud.isComposing)
+        #expect(hud.phase == .paused)
+
+        // First Escape clears the draft and arms without stopping the task.
+        #expect(hud.escapeComposing(at: t0) == .clearedDraft)
+        #expect(hud.draft.isEmpty)
+        #expect(hud.isComposing)
+        #expect(hud.isEscapeArmed)
+        #expect(!session.calls.contains("stop"))
+
+        // Second Escape within 1.0 s closes composing and stops the task cleanly.
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(350)) == .stop)
+        #expect(!hud.isComposing)
+        #expect(hud.draft.isEmpty)
+        #expect(!hud.isEscapeArmed)
+        #expect(!session.composing)
+        #expect(session.calls.contains("stop"))
+        await until { session.calls.contains("endTyping true") }
+        #expect(session.calls.contains("endTyping true"))
+    }
+
+    @Test func correctionWithEmptyFieldAndSlowEscapesDoesNotStopTask() async {
+        let t0 = ContinuousClock.now
+        apply(.state(.routing), .state(.acting))
+        session.hasTask = true
+        hud.beginComposing()
+        apply(.state(.paused))
+
+        #expect(hud.escapeComposing(at: t0) == .armed)
+        #expect(!session.calls.contains("stop"))
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(1200)) == .armed, "too slow to stop")
+        #expect(!session.calls.contains("stop"))
+        #expect(hud.isComposing)
+
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(1600)) == .stop)
+        #expect(!hud.isComposing)
+        #expect(session.calls.contains("stop"))
+        await until { session.calls.contains("endTyping true") }
+        #expect(session.calls.contains("endTyping true"))
+    }
+
+    @Test func globalDoubleEscapeFromSessionClosesUnfocusedComposing() async {
+        hud.beginComposing()
+        hud.draft = "draft while another app has focus"
+        #expect(hud.isComposing)
+        #expect(session.composing)
+
+        // Mimics TakeoverMonitor.onDoubleEscape -> LiveSessionController.stop() -> onStop().
+        session.onStop?()
+        #expect(!hud.isComposing)
+        #expect(hud.draft.isEmpty)
+        #expect(hud.phase == .idle)
+        #expect(!session.composing)
+        await until { session.calls.contains("endTyping true") }
+        #expect(session.calls.contains("endTyping true"))
+    }
+
+    @Test func doubleEscapeWhileSubmittingAbortsBeforeSessionSubmitRuns() async throws {
+        var releaseEndTyping = false
+        hud.endTyping = { _ in
+            while !releaseEndTyping { try? await Task.sleep(for: .milliseconds(5)) }
+        }
+        hud.beginComposing()
+        hud.draft = "open Notes"
+        hud.submitDraft()
+        #expect(!hud.isComposing)
+        #expect(hud.phase == .planning)
+        #expect(session.composing, "StopWatch stays armed during endTyping handoff")
+
+        // Global double-Escape arrives while the previous app is being restored.
+        session.onStop?()
+        #expect(!session.composing)
+        releaseEndTyping = true
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!session.calls.contains("submit open Notes"), "aborted submission never starts a task")
+    }
+
+    @Test func commandFieldEscapeClearsFieldEditorImmediatelyAndSupportsDoubleEscape() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 40), styleMask: .borderless,
+                              backing: .buffered, defer: true)
+        let t0 = ContinuousClock.now
+        var now = t0
+        hud.beginComposing()
+        hud.draft = "open Calendar"
+
+        let command = CommandField(
+            text: Binding(get: { self.hud.draft }, set: { self.hud.draft = $0 }),
+            placeholder: "What should I do?",
+            accessibilityLabel: "Request",
+            focusToken: 0,
+            onSubmit: { self.hud.submitDraft() },
+            onCancel: { self.hud.escapeComposing(at: now) },
+            onActivity: { self.hud.disarmEscape() }
+        )
+        let coordinator = command.makeCoordinator()
+        let field = GrowingTextField()
+        field.stringValue = hud.draft
+        field.delegate = coordinator
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        let editor = try #require(field.currentEditor() as? NSTextView)
+
+        // First Escape: clears both HUDModel.draft and the active field editor, arms double-Escape.
+        #expect(coordinator.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        #expect(hud.draft.isEmpty)
+        #expect(editor.string.isEmpty)
+        #expect(hud.isComposing)
+        #expect(hud.isEscapeArmed)
+
+        // A non-Escape command (e.g. Left Arrow) disarms the Escape pair.
+        now = t0 + .milliseconds(200)
+        #expect(!coordinator.control(field, textView: editor, doCommandBy: #selector(NSResponder.moveLeft(_:))))
+        #expect(!hud.isEscapeArmed)
+
+        // Next two Escapes within 1.0 s close composing.
+        now = t0 + .milliseconds(400)
+        #expect(coordinator.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        #expect(hud.isComposing && hud.isEscapeArmed)
+        now = t0 + .milliseconds(900)
+        #expect(coordinator.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        #expect(!hud.isComposing)
     }
 }

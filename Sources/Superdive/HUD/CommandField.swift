@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The HUD's text field. Return submits, Shift-Return adds a newline, Escape cancels.
+/// The HUD's text field. Return submits, Shift-Return adds a newline, Escape clears the draft and Escape twice stops.
 /// AppKit-backed because SwiftUI's TextField can't tell Return from Shift-Return reliably on macOS.
 struct CommandField: NSViewRepresentable {
     @Binding var text: String
@@ -11,6 +11,8 @@ struct CommandField: NSViewRepresentable {
     var focusToken: Int
     var onSubmit: () -> Void
     var onCancel: () -> Void
+    /// Any non-Escape editing or command key in the field breaks a pending first Escape.
+    var onActivity: (() -> Void)? = nil
     /// Command-D: switch to voice, keeping the text.
     var onToggleVoice: (() -> Void)? = nil
 
@@ -37,7 +39,10 @@ struct CommandField: NSViewRepresentable {
 
     func updateNSView(_ field: GrowingTextField, context: Context) {
         context.coordinator.parent = self
-        if field.stringValue != text { field.stringValue = text }
+        if field.stringValue != text {
+            field.stringValue = text
+            field.invalidateIntrinsicContentSize()
+        }
         apply(field)
         if context.coordinator.focusToken != focusToken {
             context.coordinator.focusToken = focusToken
@@ -56,8 +61,9 @@ struct CommandField: NSViewRepresentable {
             .font: NSFont.systemFont(ofSize: 13),
         ])
         field.setAccessibilityLabel(accessibilityLabel)
-        field.setAccessibilityHelp(onToggleVoice == nil ? "Return sends. Shift-Return adds a line. Escape cancels."
-                                   : "Return sends. Shift-Return adds a line. Command-D switches to voice. Escape cancels.")
+        field.setAccessibilityHelp(onToggleVoice == nil
+            ? "Return sends. Shift-Return adds a line. Escape clears. Escape twice stops."
+            : "Return sends. Shift-Return adds a line. Command-D switches to voice. Escape clears. Escape twice stops.")
     }
 
     @MainActor
@@ -70,12 +76,14 @@ struct CommandField: NSViewRepresentable {
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             parent.text = field.stringValue
+            parent.onActivity?()
             field.invalidateIntrinsicContentSize()
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
             switch selector {
             case #selector(NSResponder.insertNewline(_:)):
+                parent.onActivity?()
                 if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
                     textView.insertNewlineIgnoringFieldEditor(nil)
                     parent.text = textView.string
@@ -86,14 +94,23 @@ struct CommandField: NSViewRepresentable {
                 }
                 return true
             case #selector(NSResponder.insertLineBreak(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+                parent.onActivity?()
                 textView.insertNewlineIgnoringFieldEditor(nil)
                 parent.text = textView.string
                 control.invalidateIntrinsicContentSize()
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
+                // Holding Escape autorepeats cancelOperation; only distinct presses count, matching TakeoverFilter.
+                if NSApp.currentEvent?.isARepeat == true { return true }
+                if parent.text != textView.string { parent.text = textView.string }
                 parent.onCancel()
+                if textView.string != parent.text {
+                    textView.string = parent.text
+                    control.invalidateIntrinsicContentSize()
+                }
                 return true
             default:
+                parent.onActivity?()
                 return false
             }
         }

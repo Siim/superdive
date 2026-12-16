@@ -150,8 +150,19 @@ final class HUDModel {
     @ObservationIgnored var expandsPlanByDefault = false
     /// Off for held demo scenes, so a Stopped or Done HUD stays up long enough to be looked at.
     @ObservationIgnored var autoHides = true
-    var draft = ""
-    private(set) var isComposing = false
+    var draft = "" {
+        didSet {
+            if draft != oldValue { composeEscape.disarm() }
+        }
+    }
+    private(set) var isComposing = false {
+        didSet {
+            if isComposing != oldValue {
+                composeEscape.disarm()
+                syncComposing()
+            }
+        }
+    }
     private(set) var dismissed = true
     /// The session panel is open: from the first Talk, Type, Dock click or task until the user closes it (the orb's
     /// Close). While open the panel never hides; with nothing going on it shows the idle bar.
@@ -187,17 +198,26 @@ final class HUDModel {
     /// a request is on its way to the Pilot and the HUD shows Planning.
     private var tasksSeen = 0
     /// A typed request is on its way: the user's app comes back first, then it goes to the session.
-    private var submitting = false
+    private var submitting = false {
+        didSet {
+            if submitting != oldValue { syncComposing() }
+        }
+    }
     /// A `.state(.planning)` came after the last plan: the next plan starts a new Brain turn.
     @ObservationIgnored private var newTurn = false
     /// Bumped each time the text field opens, so a field opened again meanwhile isn't focused twice.
     @ObservationIgnored private var composeGeneration = 0
+    /// Bumped on each submission and on stop, so an aborted submission never runs after `endTyping` returns.
+    @ObservationIgnored private var submitGeneration = 0
+    /// Double-Escape state while the HUD's text field is open (1.0 s window, matching `TakeoverFilter`).
+    @ObservationIgnored private var composeEscape = ComposeEscape()
 
     init(session: any SessionController, settings: SettingsStore) {
         self.session = session
         self.settings = settings
         observeChanges { [weak self] in self?.announcePhase() }
         session.onDraftReturned = { [weak self] in self?.draftReturned($0) }
+        session.onStop = { [weak self] in self?.sessionStopped() }
     }
 
     // MARK: Derived
@@ -543,9 +563,11 @@ final class HUDModel {
 
     // MARK: Buttons
 
-    /// Stop: ends the task, or drops what is being dictated. Never submits anything.
+    /// Stop: ends the task, drops what is being dictated, or closes composing. Never submits anything.
     func stop() {
         clearReview()
+        cancelSubmitting()
+        if isComposing { cancelComposing() }
         session.stop()
     }
 
@@ -817,6 +839,37 @@ final class HUDModel {
         }
     }
 
+    /// Whether a first Escape in the HUD field has armed the 1.0 s double-Escape window.
+    var isEscapeArmed: Bool { composeEscape.isArmed }
+
+    func isEscapeArmed(at now: ContinuousClock.Instant) -> Bool {
+        composeEscape.isArmed(at: now)
+    }
+
+    /// Any non-Escape key in the HUD field breaks a pending Escape pair.
+    func disarmEscape() {
+        composeEscape.disarm()
+    }
+
+    /// Escape in the HUD's text field (G3, #22): a non-empty draft clears first and arms the 1.0 s double-Escape
+    /// window; an empty field arms the window; a second Escape within 1.0 s stops the task (if any) and closes
+    /// composing cleanly.
+    @discardableResult
+    func escapeComposing(at now: ContinuousClock.Instant = .now) -> ComposeEscape.Outcome? {
+        guard isComposing else { return nil }
+        let hadDraft = !draft.isEmpty
+        if hadDraft { draft = "" }
+        let outcome = composeEscape.press(hasDraft: hadDraft, at: now)
+        if outcome == .stop {
+            if isTaskActive || session.hasTask || session.micLive || session.checkingSentences {
+                stop()
+            } else {
+                cancelComposing()
+            }
+        }
+        return outcome
+    }
+
     func cancelComposing() {
         guard isComposing else { return }
         isComposing = false
@@ -829,14 +882,32 @@ final class HUDModel {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         draft = ""
-        isComposing = false
         lastRequest = isTaskActive ? (request ?? text) : text
+        submitGeneration += 1
+        let generation = submitGeneration
         submitting = !isTaskActive
+        isComposing = false
         Task {
             await endTyping(true)
+            guard generation == submitGeneration else { return }
             session.submit(text)
             submitting = false
         }
+    }
+
+    private func syncComposing() {
+        session.setComposing(isComposing || submitting)
+    }
+
+    private func cancelSubmitting() {
+        submitGeneration += 1
+        submitting = false
+    }
+
+    /// The session stopped (e.g. Escape twice from the event tap): close an open compose field or pending submission.
+    private func sessionStopped() {
+        cancelSubmitting()
+        if isComposing { cancelComposing() }
     }
 
     // MARK: Timers and announcements

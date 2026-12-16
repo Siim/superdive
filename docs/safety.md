@@ -12,7 +12,7 @@ Superdive will:
 - Act in the foreground, with the visible pointer and keyboard, one action at a time. When a step says what should show, the screen is checked for it before the next one. A typing step that doesn't say what should show has the field's value checked for the text instead, where it can be read and the text has no line break. The few actions it may try once more are under [Limits](#limits).
 - Pause the moment you move the mouse, click, scroll or press any key but a single Escape, and stay paused until you press Resume (or, with "Go on by itself after I let go of the mouse" on, until its countdown ends). One Escape only arms the stop: a second within 1.0 seconds stops the task.
 - Look at the screen again before it continues after a pause, and bring back the app the task was working in first.
-- Stop when you press Stop or press Escape twice, at any moment, also while it is listening. The Talk and Type shortcuts never stop a task: Talk mutes or unmutes the open mic (with push to talk it starts listening or sends), and Type opens the text field.
+- Stop when you press Stop or press Escape twice, at any moment, also while it is listening or while you are typing in the HUD. The Talk and Type shortcuts never stop a task: Talk mutes or unmutes the open mic (with push to talk it starts listening or sends), and Type opens the text field.
 - End every task with Done, Couldn't finish (with the reason) or Stopped. "Stopped. Nothing sent." is only shown when nothing risky went ahead.
 
 Superdive won't:
@@ -83,7 +83,7 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 ## Taking over and stopping
 
 - Any mouse movement beyond a few points, click, scroll or key press of your own, except a single Escape, pauses the task at once ("You're in control."). Superdive's own synthetic events don't count, and neither do clicks and moves over the HUD, so Stop and Resume always work.
-- One Escape on its own doesn't pause the task: it only arms the stop (and declines a waiting review card). Escape twice within 1.0 seconds stops the task, straight from the event tap, at any moment: while a review card waits, and while Superdive is listening.
+- One Escape on its own doesn't pause the task: it only arms the stop (and declines a waiting review card, or clears a non-empty draft in the HUD field). Escape twice within 1.0 seconds stops the task, straight from the event tap, at any moment: while a review card waits, while Superdive is listening, and while you are typing in the HUD.
 - The HUD's Stop button works at any moment too. Stopping a running task leaves the open mic on and drops what you were saying. The Talk and Type shortcuts never stop anything. With push to talk, pressing Talk again sends what you said; muting the open mic drops what you were still saying.
 - After Resume or an answered review, the one continuous trip of the pointer back to your work doesn't pause the task. Once the pointer has rested, the next move does.
 - In teach mode, during your turn, your clicks and keys are yours and don't pause anything. Anything Superdive decided before your input is thrown away and it looks at the screen again.

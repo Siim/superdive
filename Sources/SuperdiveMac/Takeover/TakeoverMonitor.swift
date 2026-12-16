@@ -8,7 +8,7 @@ import Synchronization
 /// Events tagged with `SuperdiveEventTag`, pointer jitter up to 3 pt and mouse events inside `excludedRects` or where
 /// `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape presses within 1 s call
 /// `onDoubleEscape` instead (the first Escape alone calls nothing). While `escapeOnly` (no task runs: the user is talking
-/// a request in), only the double Escape counts and nothing else is watched for. While `passive`, only the double
+/// or typing a request in), only the double Escape counts and nothing else is watched for. While `passive`, only the double
 /// Escape counts, and
 /// a click, scroll or key that would have been a takeover is timed (`passiveInputAt`); while `pointerFree`, pointer
 /// moves are the user's (a click, scroll or key is a takeover then); while `reviewing`, pointer travel is the user's and

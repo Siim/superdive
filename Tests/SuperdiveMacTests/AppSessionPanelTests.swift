@@ -552,6 +552,24 @@ private func settled() async {
         #expect(hud.showsOrb)
     }
 
+    @Test func doubleEscapeWhileComposingFromTheOrbReturnsToTheOrb() {
+        let t0 = ContinuousClock.now
+        hud.openSession(minimized: true)
+        hud.beginComposing()
+        hud.draft = "check my calendar"
+        #expect(hud.phase == .composing)
+        #expect(!hud.showsOrb)
+        // First Escape clears the draft and keeps the panel open.
+        #expect(hud.escapeComposing(at: t0) == .clearedDraft)
+        #expect(hud.draft.isEmpty)
+        #expect(!hud.showsOrb)
+        // Second Escape within 1.0 s closes composing and returns cleanly to the orb.
+        #expect(hud.escapeComposing(at: t0 + .milliseconds(500)) == .stop)
+        #expect(!hud.isComposing)
+        #expect(hud.showsOrb)
+        #expect(hud.orbState == .idle)
+    }
+
     @Test func minimizingClosesAnOpenField() async {
         hud.beginComposing()
         hud.minimize()
