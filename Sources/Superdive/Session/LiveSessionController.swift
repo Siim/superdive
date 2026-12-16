@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import os
 import SuperdiveMac
+import Synchronization
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.Action
 import protocol SuperdiveCore.ActionGuard
@@ -20,6 +21,7 @@ import class SuperdiveCore.DiagnosticLog
 import enum SuperdiveCore.DiagnosticSessionKind
 import protocol SuperdiveCore.DiagnosticSink
 import protocol SuperdiveCore.HarnessBrain
+import enum SuperdiveCore.KeepFocusMode
 import enum SuperdiveCore.MemoryCommand
 import protocol SuperdiveCore.MemoryStoring
 import struct SuperdiveCore.OnScreenTextStyle
@@ -141,6 +143,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored var onStop: (() -> Void)?
     /// Moves the HUD off a point (global, y down) the Pilot is about to click.
     @ObservationIgnored var moveHUDAside: (CGPoint) -> Void = { _ in }
+    /// Re-asserts key focus on the HUD panel after non-keyboard steps while composing under `KeepFocusMode.automatic`.
+    @ObservationIgnored var keepHUDKey: () -> Void = {}
 
     @ObservationIgnored private let listener: Listener
     @ObservationIgnored private let settings: SettingsStore
@@ -214,6 +218,25 @@ final class LiveSessionController: SessionController {
     /// When `stop()` last ran, so a tap-thread `onDoubleEscape` hop for the same second Escape the HUD field just
     /// handled doesn't call `stop()` twice (which would close the open mic).
     @ObservationIgnored private var lastStopAt: ContinuousClock.Instant?
+    /// Thread-safe mirror of whether the HUD text field currently holds keyboard focus (`setHUDFocused`), read both
+    /// on the MainActor (`beforeAction`, `afterAction`, `updateMonitor`) and off-actor by `CGEventHands.isHUDFocused`.
+    private final class HUDFocusBox: Sendable {
+        private let storage = Mutex(false)
+        var value: Bool {
+            get { storage.withLock { $0 } }
+            set { storage.withLock { $0 = newValue } }
+        }
+    }
+    @ObservationIgnored private let hudFocusBox = HUDFocusBox()
+    private var hudFocusHeld: Bool {
+        get { hudFocusBox.value }
+        set { hudFocusBox.value = newValue }
+    }
+    /// Bumped on every `setHUDFocused` transition so a stale release task cannot undo a subsequent open.
+    @ObservationIgnored private var hudFocusGeneration = 0
+    /// In-flight live steer delivery to `Pilot`: `setHUDFocused(false)` awaits it first so held stale keyboard steps
+    /// abort for the steer rather than firing before it arrives.
+    @ObservationIgnored private var pendingSteerTask: Task<Void, Never>?
     /// The task paused because the Mac locked: it goes on only when the user presses Resume, never by itself.
     @ObservationIgnored private var pausedByLock = false
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
@@ -327,6 +350,17 @@ final class LiveSessionController: SessionController {
             lastWarmConfig = next
             self.invalidateWarmSession()
         }
+        // Keep TakeoverMonitor and any live Pilot synced with `Keep focus in Superdive` and the Type shortcut.
+        observeChanges { [weak self] in
+            guard let self else { return }
+            _ = self.settings.pilot.keepFocus
+            _ = self.settings.app.typeShortcut
+            self.updateMonitor()
+            if let pilot = self.engine?.pilot {
+                let updated = self.settings.pilot
+                Task { await pilot.update(updated) }
+            }
+        }
         screenLock.start()
         recentLifecycle.start()
     }
@@ -346,7 +380,11 @@ final class LiveSessionController: SessionController {
             return
         }
         if runner != nil, !stopping, request != nil {
-            correct(text, origin: origin, staysPaused: false)
+            if !watch.paused, !pausePending, review == nil, countdownReview == nil {
+                steer(text, origin: origin)
+            } else {
+                correct(text, origin: origin, staysPaused: false)
+            }
         } else {
             startTask(text, corrections: [], origin: origin, replacing: runner, sessionKind: resolvedSessionKind)
         }
@@ -382,6 +420,33 @@ final class LiveSessionController: SessionController {
         let command = match.command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty, Grammar.parseStandingRule(command) == nil else { return }
         startTask(command, corrections: [], origin: .openMic, replacing: nil, sessionKind: .appVoice)
+    }
+
+    /// Applies `text` as a live steering correction at the next step boundary without pausing the task or restarting
+    /// the runner. Falls back to `correct(text, origin: origin, staysPaused: false)` if `Pilot.steer` returns false
+    /// (e.g. task still in `prepare()`, paused, or waiting on a review card).
+    private func steer(_ text: String, origin: RequestOrigin) {
+        guard let engine, runner != nil, !stopping, request != nil else {
+            return correct(text, origin: origin, staysPaused: false)
+        }
+        let currentRunner = runner
+        let pilot = engine.pilot
+        let index = corrections.count
+        corrections.append(text)
+        taskOrigin = taskOrigin.combined(with: origin)
+        resetAutoResume()
+        clearNotice()
+        let prior = pendingSteerTask
+        pendingSteerTask = Task {
+            await prior?.value
+            let steered = await pilot.steer(text, origin: origin)
+            guard !steered else { return }
+            guard self.runner == currentRunner, !self.stopping else { return }
+            if self.corrections.count > index, self.corrections[index] == text {
+                self.corrections.remove(at: index)
+            }
+            self.correct(text, origin: origin, staysPaused: false)
+        }
     }
 
     /// Restarts the running task with `text` as its newest correction. `staysPaused`: the user has paused the task (took
@@ -634,6 +699,41 @@ final class LiveSessionController: SessionController {
         // An action that got past the Pilot's pause check is on its way to Hands: give it a moment to arrive.
         try? await Task.sleep(for: .milliseconds(20))
         await engine.hands.idle()
+    }
+
+    func untilKeyboardActionsFinish() async {
+        guard runner != nil, let engine else { return }
+        // Ensure Pilot sees HUD focus before waiting so no new keyboard step starts while an in-flight burst finishes.
+        if hudFocusHeld { await engine.pilot.setHUDFocused(true) }
+        try? await Task.sleep(for: .milliseconds(20))
+        await engine.hands.idleKeyboard()
+    }
+
+    func setHUDFocused(_ focused: Bool) {
+        hudFocusGeneration += 1
+        let generation = hudFocusGeneration
+        if focused {
+            hudFocusHeld = true
+            correcting = true
+            cancelAutoResume()
+            updateMonitor()
+            if let pilot = engine?.pilot {
+                Task { await pilot.setHUDFocused(true) }
+            }
+        } else {
+            // Wait for any just-submitted live steer to land on Pilot before releasing keyboard focus hold, so held
+            // stale `type`/`key` steps abort for the steering re-plan instead of firing before it arrives.
+            let steer = pendingSteerTask
+            let pilot = engine?.pilot
+            Task {
+                await steer?.value
+                guard generation == self.hudFocusGeneration else { return }
+                self.hudFocusHeld = false
+                self.correcting = false
+                self.updateMonitor()
+                if let pilot { await pilot.setHUDFocused(false) }
+            }
+        }
     }
 
     func prewarm() {
@@ -976,6 +1076,10 @@ final class LiveSessionController: SessionController {
         resetAutoResume()
         correcting = false
         pausedByLock = false
+        hudFocusGeneration += 1
+        hudFocusHeld = false
+        pendingSteerTask = nil
+        if let pilot = engine?.pilot { Task { await pilot.setHUDFocused(false) } }
         // Takeover goes; Escape twice stays while the user is talking.
         syncStopWatch()
         // For the live takeover and stop checks: how long synthetic input went on after each (Console: subsystem
@@ -1277,17 +1381,42 @@ final class LiveSessionController: SessionController {
         monitor.passive = watch.teaching
         monitor.pointerFree = watch.pointerFree
         monitor.reviewing = reviewing != nil
+        monitor.hudFocused = hudFocusHeld
+        monitor.ignoredShortcut = settings.pilot.keepFocus == .automatic
+            ? Self.shortcutMatch(for: settings.app.typeShortcut) : nil
+    }
+
+    private static func shortcutMatch(for shortcut: Shortcut) -> TakeoverFilter.ShortcutMatch {
+        var flags: CGEventFlags = []
+        if shortcut.modifiers & Shortcut.Modifier.command != 0 { flags.insert(.maskCommand) }
+        if shortcut.modifiers & Shortcut.Modifier.shift != 0 { flags.insert(.maskShift) }
+        if shortcut.modifiers & Shortcut.Modifier.option != 0 { flags.insert(.maskAlternate) }
+        if shortcut.modifiers & Shortcut.Modifier.control != 0 { flags.insert(.maskControl) }
+        return TakeoverFilter.ShortcutMatch(keyCode: Int64(shortcut.keyCode), modifiers: flags)
+    }
+
+    private static func isKeyboardAction(_ action: Action) -> Bool {
+        switch action {
+        case .type, .keys: true
+        default: false
+        }
     }
 
     /// Right before each of the Pilot's actions. A click, scroll or key the user gave during their turn in a teach or
     /// point step didn't pause the task (takeover was passive); an action the Pilot decided on a look at the screen taken
     /// before that input would be blind to it, so it is held back (false), and the Pilot looks at the screen again before
-    /// it tries again (`ActionHeld`). That costs a look, not a pause: the user only did their turn. Otherwise the HUD
-    /// moves out of the way and the action goes ahead.
+    /// it tries again (`ActionHeld`). That costs a look, not a pause: the user only did their turn. Under
+    /// `KeepFocusMode.automatic`, any `.type`/`.keys` action arriving while the HUD field holds focus is also held back
+    /// after syncing `Pilot.setHUDFocused(true)` so keystrokes never cross into the HUD. Otherwise the HUD moves out of
+    /// the way and the action goes ahead.
     private func beforeAction(_ action: Action) async -> Bool {
         // Locked since the last look (the notification may come late): the brake stops the action before its first
         // event, and the task pauses.
         if ScreenLock.isLocked() { screenLocked() }
+        if hudFocusHeld, settings.pilot.keepFocus == .automatic, Self.isKeyboardAction(action) {
+            if let pilot = engine?.pilot { await pilot.setHUDFocused(true) }
+            return false
+        }
         if let engine, TakeoverMonitor.isBlind(to: monitor.passiveInputAt, lastLook: engine.eyes.lastLook) {
             // The look the Pilot takes now covers it.
             monitor.clearPassiveInput()
@@ -1295,6 +1424,13 @@ final class LiveSessionController: SessionController {
         }
         if watch.venue == .foreground { await clearHUD(for: action) }
         return true
+    }
+
+    /// Right after each of the Pilot's actions finishes: if a non-keyboard step (`open_app`, `click`) ran while the
+    /// HUD field holds focus under `KeepFocusMode.automatic`, return key status to the non-activating HUD panel.
+    private func afterAction(_ action: Action) async {
+        guard hudFocusHeld, settings.pilot.keepFocus == .automatic, !Self.isKeyboardAction(action) else { return }
+        keepHUDKey()
     }
 
     /// The Pilot is about to put the pointer down where `action` acts: when the HUD is there, it moves off first. The HUD
@@ -1566,12 +1702,15 @@ final class LiveSessionController: SessionController {
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
              makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring,
-             beforeAction: @escaping @Sendable (Action) async -> Bool) {
+             isHUDFocused: @escaping @Sendable () -> Bool,
+             beforeAction: @escaping @Sendable (Action) async -> Bool,
+             afterAction: @escaping @Sendable (Action) async -> Void) {
             self.config = config
             services = Services(service: config.service, jevKey: config.jevKey, actionSpeed: config.actionSpeed,
                                 jevTransport: jevTransport)
+            services.hands.isHUDFocused = isHUDFocused
             eyes = TaskEyes(services.eyes)
-            hands = TaskHands(services.hands, beforeAction: beforeAction)
+            hands = TaskHands(services.hands, beforeAction: beforeAction, afterAction: afterAction)
             brain = makeBrain(config.brainOff ? nil : config.service)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics)
@@ -1601,10 +1740,13 @@ final class LiveSessionController: SessionController {
         let config = Engine.Config(service: service, actionSpeed: settings.app.actionSpeed, jevKey: jevKey, brainOff: brainOff)
         if let engine, engine.config == config { return engine }
         engine?.retire()
+        let hudFocusBox = self.hudFocusBox
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
                            makeBrain: makeBrain, jevTransport: jevTransport,
                            diagnostics: diagnostics, memory: settings.memoryStore,
-                           beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true })
+                           isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
+                           beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true },
+                           afterAction: { [weak self] action in await self?.afterAction(action) })
         // Only the stream: holding the Pilot here would keep it, and so this loop, alive for good.
         let events = fresh.pilot.events
         Task { [weak self] in
@@ -1724,9 +1866,18 @@ extension LiveSessionController: SpokenRouterHost {
         switch run {
         case .newTask(let words):
             submit(words, origin: origin, sessionKind: .appVoice)
-        case .correct(let words), .correctPaused(let words):
+        case .correct(let words):
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { correct(trimmed, origin: origin, staysPaused: run == .correctPaused(words)) }
+            if !trimmed.isEmpty {
+                if !watch.paused, !pausePending, review == nil, countdownReview == nil {
+                    steer(trimmed, origin: origin)
+                } else {
+                    correct(trimmed, origin: origin, staysPaused: false)
+                }
+            }
+        case .correctPaused(let words):
+            let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { correct(trimmed, origin: origin, staysPaused: true) }
         case .continueLast(let words):
             let followUp = Correction.continuation(words)
             guard !followUp.isEmpty else { break }

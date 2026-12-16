@@ -92,6 +92,7 @@ struct FeedbackReport: Equatable {
             "jev: \(suggested(service.jevModel, [ServiceSettings().jevModel])), \(service.framesPerSecond) fps",
             "speed preset: \(service.speedPreset.rawValue)",
             "approval: \(approval)",
+            "keep focus: \(pilot.keepFocus.rawValue)",
             "action speed: \(app.actionSpeed.rawValue)",
             "computer audio: \(onOff(app.listenToComputerAudio))",
             "sound triggers: \(onOff(soundTriggers.soundTriggersEnabled)) (\(soundTriggers.standingRules.count) rules)",

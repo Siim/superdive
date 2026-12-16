@@ -61,10 +61,12 @@ public struct TakeoverFilter: Sendable {
         public var frontPID: Int32?
         /// Background mode (BG8): whether Superdive's own HUD currently has keyboard focus (so Escape twice stops).
         public var hudFocused: Bool
+        /// Modifier flags on keyboard events (`keyDown`, `flagsChanged`). Empty for mouse events or synthetic defaults.
+        public var flags: CGEventFlags
 
         public init(kind: Kind, location: CGPoint = .zero, time: Double, isSynthetic: Bool = false,
                     isExcluded: Bool = false, inPointerGrace: Bool = false, windowPID: Int32? = nil,
-                    frontPID: Int32? = nil, hudFocused: Bool = false) {
+                    frontPID: Int32? = nil, hudFocused: Bool = false, flags: CGEventFlags = []) {
             self.kind = kind
             self.location = location
             self.time = time
@@ -74,6 +76,34 @@ public struct TakeoverFilter: Sendable {
             self.windowPID = windowPID
             self.frontPID = frontPID
             self.hudFocused = hudFocused
+            self.flags = flags
+        }
+    }
+
+    /// A global shortcut chord (such as the Type shortcut `⌥⇧Space`) that opens Superdive's HUD without counting as
+    /// a takeover when `KeepFocusMode.automatic` is active.
+    public struct ShortcutMatch: Sendable, Equatable {
+        public static let modifierMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+        public static let nonShiftMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
+
+        public var keyCode: Int64
+        public var modifiers: CGEventFlags
+
+        public init(keyCode: Int64, modifiers: CGEventFlags) {
+            self.keyCode = keyCode
+            self.modifiers = modifiers.intersection(Self.modifierMask)
+        }
+
+        public func matchesKey(keyCode: Int64, flags: CGEventFlags) -> Bool {
+            keyCode == self.keyCode && flags.intersection(Self.modifierMask) == modifiers
+        }
+
+        /// True while holding a non-Shift modifier prefix of this shortcut (e.g. `⌥` or `⌥⇧` on the way to `⌥⇧Space`).
+        /// Bare Shift, empty flags, or unrelated modifiers such as `⌘` never match and still trigger takeover.
+        public func matchesModifierPrefix(_ flags: CGEventFlags) -> Bool {
+            let active = flags.intersection(Self.modifierMask)
+            guard !active.isEmpty, active.isSubset(of: modifiers) else { return false }
+            return !active.intersection(Self.nonShiftMask).isEmpty
         }
     }
 
@@ -113,6 +143,13 @@ public struct TakeoverFilter: Sendable {
     /// and a modifier key alone is nothing, but a click or scroll outside the HUD, or any key but Escape, is
     /// `.leftReview`. Escape twice still stops. Takes precedence over `passive`.
     public var reviewing = false
+    /// The HUD text field holds keyboard focus during a running task (`KeepFocusMode.automatic`): typing and modifier
+    /// keys in the HUD are ignored instead of triggering takeover, while Escape twice still stops and mouse input
+    /// outside the HUD still triggers takeover. Ignored while `reviewing`.
+    public var hudFocused = false
+    /// A global shortcut (the Type shortcut under `KeepFocusMode.automatic`) whose non-Shift modifier prefix and
+    /// triggering keyDown are ignored instead of triggering takeover before the HUD opens. Ignored while `reviewing`.
+    public var ignoredShortcut: ShortcutMatch?
 
     /// In the pointer grace, moves further apart than this many seconds end the trip back from the HUD: the pointer
     /// rested, so the next move is a new gesture and a takeover.
@@ -175,19 +212,32 @@ public struct TakeoverFilter: Sendable {
         if case .background(let targetPID, _) = scope {
             let onTarget = targetPID > 0 && input.frontPID == targetPID
             guard keyCode == Int64(KeyCodes.escape) else {
+                if !escapeOnly, !reviewing,
+                   hudFocused || input.hudFocused
+                       || ignoredShortcut?.matchesKey(keyCode: keyCode, flags: input.flags) == true {
+                    firstEscapeAt = nil
+                    return .ignore
+                }
                 if onTarget { return takeover(at: input.time, changesScreen: true) }
                 // Typing in the focused HUD disarms a pending first Escape without taking over.
                 if input.hudFocused { firstEscapeAt = nil }
                 return .ignore
             }
             // Background mode (BG8): Escape twice stops only while the target app is frontmost or the HUD has focus.
-            guard onTarget || input.hudFocused else {
+            guard onTarget || input.hudFocused || hudFocused else {
                 firstEscapeAt = nil
                 return .ignore
             }
             return handleEscape(at: input.time, isRepeat: isRepeat)
         }
-        guard keyCode == Int64(KeyCodes.escape) else { return takeover(at: input.time, changesScreen: true) }
+        guard keyCode == Int64(KeyCodes.escape) else {
+            if !escapeOnly, !reviewing,
+               hudFocused || ignoredShortcut?.matchesKey(keyCode: keyCode, flags: input.flags) == true {
+                firstEscapeAt = nil
+                return .ignore
+            }
+            return takeover(at: input.time, changesScreen: true)
+        }
         return handleEscape(at: input.time, isRepeat: isRepeat)
     }
 
@@ -209,6 +259,10 @@ public struct TakeoverFilter: Sendable {
         }
         // A modifier alone (reaching for a shortcut) leaves no review; the key it goes with does.
         if reviewing {
+            firstEscapeAt = nil
+            return .ignore
+        }
+        if !escapeOnly, hudFocused || ignoredShortcut?.matchesModifierPrefix(input.flags) == true {
             firstEscapeAt = nil
             return .ignore
         }

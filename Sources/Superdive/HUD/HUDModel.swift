@@ -246,6 +246,8 @@ final class HUDModel {
     @ObservationIgnored private var submitGeneration = 0
     /// Double-Escape state while the HUD's text field is open (1.0 s window, matching `TakeoverFilter`).
     @ObservationIgnored private var composeEscape = ComposeEscape()
+    /// Whether this HUD notified `session.setHUDFocused(true)` for the currently open correction field.
+    @ObservationIgnored private var sessionKnowsHUDFocus = false
 
     init(session: any SessionController, settings: SettingsStore,
          reminderThreshold: Duration = SessionReminderTracker.defaultThreshold,
@@ -291,6 +293,11 @@ final class HUDModel {
 
     /// The open mic is the voice mode, whether or not it is live now.
     var openMic: Bool { session.micLive ? session.micStaysOpen : settings.app.voiceMode.staysOpen }
+
+    /// Under Settings › Keep focus in Superdive (Automatic), opening the correction field while a task runs keeps the
+    /// task going without pausing (holding only `type`/`key` steps until submit or focus yield). Under Off, opening
+    /// the field pauses the task as before.
+    var keepsFocusWithoutPausing: Bool { settings.pilot.keepFocus == .automatic }
 
     /// What the task's state shows, leaving the mic and the text field aside.
     private var taskPhase: HUDPhase {
@@ -640,6 +647,18 @@ final class HUDModel {
     // MARK: Review
 
     private func showReview(for step: Step) {
+        if isComposing {
+            // A review card replaces the correction field: hand focus back without discarding the user's draft.
+            isComposing = false
+            composeGeneration += 1
+            let generation = composeGeneration
+            let releaseFocus = sessionKnowsHUDFocus
+            sessionKnowsHUDFocus = false
+            Task {
+                await endTyping(true)
+                if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
+            }
+        }
         // Kept until answered, stopped or the step finishes, so a review re-shown after a pause keeps its warning.
         review = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
                                     app: backgroundTarget?.app.name ?? appName, place: session.reviewPlace,
@@ -711,8 +730,13 @@ final class HUDModel {
         guard isComposing else { return session.resume() }
         isComposing = false
         draft = ""
+        composeGeneration += 1
+        let generation = composeGeneration
+        let releaseFocus = sessionKnowsHUDFocus
+        sessionKnowsHUDFocus = false
         Task {
             await endTyping(true)
+            if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
             session.resume()
         }
     }
@@ -1022,8 +1046,15 @@ final class HUDModel {
         let carried = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         draft = ""
         isComposing = false
+        composeGeneration += 1
+        let generation = composeGeneration
+        let releaseFocus = sessionKnowsHUDFocus
+        sessionKnowsHUDFocus = false
         session.carryDraftIntoVoice(carried)
-        Task { await endTyping(true) }
+        Task {
+            await endTyping(true)
+            if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
+        }
         if !session.micLive {
             if !isTaskActive, !dismissed { dismiss() }
             session.startListening()
@@ -1050,7 +1081,9 @@ final class HUDModel {
         if session.micLive {
             draft = VoiceRouting.join(draft, session.takeSpokenDraft())
         }
-        if [.routing, .acting, .waiting, .planning].contains(pilotState) { session.pause() }
+        let runningUnpaused = [.routing, .acting, .waiting, .planning].contains(pilotState)
+        let liveSteer = keepsFocusWithoutPausing && (runningUnpaused || (session.hasTask && !isTaskActive))
+        if runningUnpaused, !keepsFocusWithoutPausing { session.pause() }
         if !isTaskActive, !dismissed { dismiss() }
         sessionOpen = true
         // The idle bar's keyboard goes straight here: the Jev connection opens now, as for the shortcut.
@@ -1063,9 +1096,23 @@ final class HUDModel {
             focusToken += 1
             return
         }
-        // Pausing stops the Pilot's typing before its next posted event (the brake): the field takes the keyboard only
-        // once it has stopped, so none of it can land here (and a typed Return can't submit it).
         let generation = composeGeneration
+        sessionKnowsHUDFocus = true
+        session.setHUDFocused(true)
+        if liveSteer {
+            // Keep focus in Superdive (Automatic): the task stays running without pausing. Wait only for any
+            // keyboard burst already in flight to finish landing in the target app before focusing the HUD field.
+            Task {
+                await session.untilKeyboardActionsFinish()
+                guard isComposing, generation == composeGeneration else { return }
+                beginTyping()
+                focusToken += 1
+            }
+            return
+        }
+        // Off (or already paused): pausing stops the Pilot's typing before its next posted event (the brake): the
+        // field takes the keyboard only once it has stopped, so none of it can land here (and a typed Return can't
+        // submit it).
         Task {
             await session.untilActionsFinish()
             guard isComposing, generation == composeGeneration else { return }
@@ -1109,22 +1156,46 @@ final class HUDModel {
         guard isComposing else { return }
         isComposing = false
         draft = ""
-        Task { await endTyping(true) }
+        composeGeneration += 1
+        let generation = composeGeneration
+        let releaseFocus = sessionKnowsHUDFocus
+        sessionKnowsHUDFocus = false
+        Task {
+            await endTyping(true)
+            if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
+        }
     }
 
-    /// Return in the field. The previous app comes back first, then the request goes to the controller.
+    /// Return in the field. For a new request or a paused task, the previous app comes back first, then the request
+    /// goes to the controller. For a live steering correction under `KeepFocusMode.automatic`, the correction is
+    /// queued while HUD focus still holds stale keyboard steps back, then focus returns to the user's app.
     func submitDraft() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        let active = isTaskActive || session.hasTask
+        let liveSteer = keepsFocusWithoutPausing && active && pilotState != .paused
         draft = ""
         lastRequest = isTaskActive ? (request ?? text) : text
         submitGeneration += 1
-        let generation = submitGeneration
-        submitting = !isTaskActive
+        let submitGen = submitGeneration
         isComposing = false
+        composeGeneration += 1
+        let composeGen = composeGeneration
+        let releaseFocus = sessionKnowsHUDFocus
+        sessionKnowsHUDFocus = false
+        submitting = !active
+        if liveSteer {
+            session.submit(text)
+            Task {
+                await endTyping(true)
+                if releaseFocus, composeGen == composeGeneration { session.setHUDFocused(false) }
+            }
+            return
+        }
         Task {
             await endTyping(true)
-            guard generation == submitGeneration else { return }
+            if releaseFocus, composeGen == composeGeneration { session.setHUDFocused(false) }
+            guard submitGen == submitGeneration else { return }
             session.submit(text)
             submitting = false
         }

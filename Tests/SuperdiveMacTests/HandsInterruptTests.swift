@@ -548,6 +548,20 @@ private final class TaskSlot: Sendable {
         #expect(point(CGPoint(x: 1500, y: 900), front: 40, in: halfOff) == CGPoint(x: 200, y: 400), "its part on screen")
         #expect(point(CGPoint(x: 1500, y: 900), front: 30) == nil, "no window of its own: nowhere")
     }
+
+    @Test func scrollTopAndBottomUseWheelInsteadOfKeysWhileHUDHasFocus() async throws {
+        let list = CGPoint(x: 600, y: 400)
+        let poster = RecordingPoster(pointer: list)
+        let positions = Mutex<[Double]>([0.3, 1.0])
+        let instance = hands(poster) { _ in
+            ScrollPane(position: positions.withLock { $0.isEmpty ? 1 : $0.removeFirst() }, holdsFocus: true)
+        }
+        instance.isHUDFocused = { true }
+        try await instance.perform(.scroll(.bottom, at: list))
+        #expect(poster.events.filter { keyTypes.contains($0.type) }.isEmpty,
+                "Home/End/cmd+arrow must never be posted into the HUD while it holds focus")
+        #expect(poster.count(of: .scrollWheel) > 0, "scrolls the pane by wheel instead")
+    }
 }
 
 /// Deterministic virtual clock for post-click focus polling tests: advances only on `sleep` (or simulated AX read time),
