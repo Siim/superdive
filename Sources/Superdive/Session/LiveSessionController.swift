@@ -137,6 +137,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var stopping = false
     /// The task's corrections, newest last. Kept after the task ends, so Try again reruns it as it last ran.
     @ObservationIgnored private var corrections: [String] = []
+    /// True when the current task started from an open-mic `.continueLast` follow-up (risky steps always explicit).
+    @ObservationIgnored private var isContinuationTask = false
     /// Paused, teach and point steps, and reviews to leave out.
     @ObservationIgnored private var watch = TaskWatch()
     /// The explicit review whose card the HUD shows (or will show again), while it waits.
@@ -210,7 +212,7 @@ final class LiveSessionController: SessionController {
             self?.listeningEnded()
             if let problem { self?.voiceFailed(problem) }
         }
-        listener.onSystemStop = { [weak self] in self?.voice.cutOff() }
+        listener.onSystemStop = { [weak self] in self?.systemStopped() }
         listener.onProblem = { [weak self] problem in self?.voiceFailed(problem) }
         gate.onResolve = { [weak self] number in
             Task { @MainActor in self?.reviewEnded(number) }
@@ -236,6 +238,15 @@ final class LiveSessionController: SessionController {
             guard let self else { return }
             _ = self.listener.micLive
             self.syncStopWatch()
+        }
+        // Any Brain harness, model, effort or custom-instructions change immediately closes a carried warm session.
+        var lastWarmConfig = currentWarmConfig()
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let next = self.currentWarmConfig()
+            guard next != lastWarmConfig else { return }
+            lastWarmConfig = next
+            self.invalidateWarmSession()
         }
         screenLock.start()
         warm(currentEngine(jevKey: keys.key(.jev)))
@@ -309,6 +320,7 @@ final class LiveSessionController: SessionController {
         if muted {
             voice.cutOff()
             if listener.stop() { listeningEnded() }
+            invalidateWarmSession()
         } else {
             startListening()
         }
@@ -345,7 +357,10 @@ final class LiveSessionController: SessionController {
         endReview()
         resetAutoResume()
         clearNotice()
-        guard let runner else { return }
+        guard let runner else {
+            invalidateWarmSession()
+            return
+        }
         // For the live check that Stop ends input at once (the Stop button, Escape twice).
         engine?.services.brake.stopped()
         // Over for the user: Talk now listens for a new request, and a request is a new task.
@@ -473,6 +488,32 @@ final class LiveSessionController: SessionController {
         Task { await jev.prewarm() }
     }
 
+    func forgetRecentTasks() {
+        guard let pilot = engine?.pilot else { return }
+        Task { await pilot.forgetRecentTasks() }
+    }
+
+    /// Immediately closes and discards any carried warm Brain session (sleep, mute, harness/model/key/instructions change).
+    func invalidateWarmSession() {
+        guard let pilot = engine?.pilot else { return }
+        Task { await pilot.clearWarmSession() }
+    }
+
+    /// Retires the active engine on app termination so no warm Brain subprocess is left behind.
+    func shutdown() {
+        engine?.retire()
+        engine = nil
+    }
+
+    private func systemStopped() {
+        voice.cutOff()
+        invalidateWarmSession()
+    }
+
+    private func currentWarmConfig() -> WarmSessionConfig {
+        WarmSessionConfig(service: settings.service, instructions: settings.app.brainInstructions)
+    }
+
     /// The longest the pointer's trip back from the HUD after Approve or Resume can last without counting as a takeover.
     static let pointerGrace: Duration = .seconds(1)
     /// Where the takeover and stop measurements go (`ActionBrake.measurements`).
@@ -507,6 +548,7 @@ final class LiveSessionController: SessionController {
                            done: [String] = []) {
         request = original
         self.corrections = corrections
+        isContinuationTask = false
         tasksStarted += 1
         relay.taskStarted(done: done)
         begin(Correction.request(original: original, corrections: corrections, done: done),
@@ -514,10 +556,21 @@ final class LiveSessionController: SessionController {
               correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request)
     }
 
+    /// Continues the finished task with an open-mic `.continueLast` follow-up: sends only the follow-up text (never
+    /// duplicating the original request verbatim), relying on the carried warm Brain session or recent-task recap.
+    private func continueTask(_ followUp: String) {
+        request = followUp
+        corrections = []
+        isContinuationTask = true
+        tasksStarted += 1
+        relay.taskStarted()
+        begin(followUp, asked: followUp, replacing: nil, correcting: false, pointOnly: false, isContinuation: true)
+    }
+
     /// `staysPaused`: a correction of a paused task (`correct`).
     /// `asked`: the user's own words for it, as the next tasks hear of it (`Correction.asked`).
     private func begin(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
-                       pointOnly: Bool, staysPaused: Bool = false) {
+                       pointOnly: Bool, staysPaused: Bool = false, isContinuation: Bool = false) {
         // At once, not when the new runner first gets to run: a previous runner about to start its run sees it and
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
@@ -527,14 +580,14 @@ final class LiveSessionController: SessionController {
         stopping = false
         runner = Task {
             await drive(text, asked: asked, replacing: previous, correcting: correcting, pointOnly: pointOnly,
-                        staysPaused: staysPaused, id: id)
+                        staysPaused: staysPaused, isContinuation: isContinuation, id: id)
         }
         // Escape twice stops it while it plans and capture starts, before `prepare` turns takeover on.
         syncStopWatch()
     }
 
     private func drive(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
-                       pointOnly: Bool, staysPaused: Bool, id: Int) async {
+                       pointOnly: Bool, staysPaused: Bool, isContinuation: Bool, id: Int) async {
         if let previous { await halt(previous) }
         await dropPlanAhead?.value
         var ran = false
@@ -550,13 +603,15 @@ final class LiveSessionController: SessionController {
             let pilot = engine.pilot
             // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
             let task = tasksStarted
-            async let outcome = pilot.run(text, asked: asked, task: task)
+            async let outcome = pilot.run(text, asked: asked, task: task, isContinuation: isContinuation)
             await pauseIfTakenOver(pilot)
             ended = await outcome
         }
         // A plan made ahead for a request that never ran goes too. No other run can be under way: a newer runner
         // waits for this one to end first.
-        if !ran { await engine?.pilot.stop() }
+        if !ran {
+            if Task.isCancelled { await engine?.pilot.stop() } else { await engine?.pilot.discardSpeculation() }
+        }
         guard id == runnerID else { return }
         if !ran, Task.isCancelled {
             // Stopped before the Pilot started. A correction's HUD still shows the replaced run, which may have acted.
@@ -1008,7 +1063,8 @@ final class LiveSessionController: SessionController {
                 passes = false
             } else {
                 reviewPlace = place
-                let shown = ReviewGate.shownMode(mode, paused: watch.paused, corrected: !corrections.isEmpty)
+                let shown = ReviewGate.shownMode(mode, paused: watch.paused,
+                                                 corrected: !corrections.isEmpty || isContinuationTask)
                 confirmMode = shown
                 let asked = ShownReview(number: number, step: step, app: front)
                 review = shown == .explicit ? asked : nil
@@ -1139,11 +1195,12 @@ final class LiveSessionController: SessionController {
         abandonPlanAhead()
     }
 
-    /// No request took up the plan made ahead: it goes, and so does the capture started for it.
+    /// No request took up the plan made ahead: it goes, and so does the capture started for it, without discarding a
+    /// carried warm Brain session.
     private func abandonPlanAhead() {
         guard let engine else { return }
         let pilot = engine.pilot
-        dropPlanAhead = Task { await pilot.stop() }
+        dropPlanAhead = Task { await pilot.discardSpeculation() }
         engine.eyes.end()
         screenObserved = false
     }
@@ -1339,10 +1396,11 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { correct(trimmed, staysPaused: run == .correctPaused(words)) }
         case .continueLast(let words):
-            guard let original = request else { break }
+            let followUp = Correction.continuation(words)
+            guard !followUp.isEmpty else { break }
             // Marked as a correction, so a trace keeps hiding the texts the task it carries on typed.
-            continuation.yield(.note(TypedTexts.correctionNote(words)))
-            startTask(original, corrections: corrections + [words], replacing: nil, done: relay.done)
+            continuation.yield(.note(TypedTexts.correctionNote(followUp)))
+            continueTask(followUp)
         }
         if plannedAhead, runner == nil { abandonPlanAhead() }
     }

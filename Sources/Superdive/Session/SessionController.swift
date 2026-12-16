@@ -81,6 +81,8 @@ protocol SessionController: AnyObject {
     func untilActionsFinish() async
     /// A shortcut was pressed: open the Jev connection now, so the first decision doesn't pay for it.
     func prewarm()
+    /// Forgets recent task memory and closes any carried warm Brain session.
+    func forgetRecentTasks()
 }
 
 extension SessionController {
@@ -120,4 +122,5 @@ extension SessionController {
 
     func untilActionsFinish() async {}
     func prewarm() {}
+    func forgetRecentTasks() {}
 }

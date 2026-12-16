@@ -99,9 +99,13 @@ public struct BrainRequest: Sendable, Equatable {
     /// The tasks that ended in the last minutes, oldest first (`Pilot.recentTasks`): what "it", "that" or "again" in the
     /// task may refer to. Context only, never what to do; a session's first message carries them.
     public var recent: [TaskRecap]
+    /// True on the first turn of a new user follow-up task running on a carried warm session from the previous `.done`
+    /// task. Keeps the prior conversation context warm while always framing the turn with the new `Task:` line.
+    public var isFollowUpTask: Bool
 
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = []) {
+                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = [],
+                isFollowUpTask: Bool = false) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -110,6 +114,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.effort = effort
         self.instructions = instructions
         self.recent = recent
+        self.isFollowUpTask = isFollowUpTask
     }
 }
 
@@ -142,16 +147,37 @@ public struct TaskRecap: Sendable, Equatable {
     }
 }
 
+/// Identifies a Brain's harness, model and default effort for warm session carry-over compatibility.
+public struct BrainSessionFingerprint: Sendable, Equatable {
+    public var harness: HarnessKind?
+    public var brainType: String
+    public var model: String?
+    public var effort: String?
+
+    public init(harness: HarnessKind? = nil, brainType: String = "", model: String? = nil, effort: String? = nil) {
+        self.harness = harness
+        self.brainType = brainType
+        self.model = model
+        self.effort = effort
+    }
+}
+
 /// The frontier model behind a harness (Claude Code, Codex, Antigravity).
 public protocol Brain: Sendable {
     func plan(_ request: BrainRequest) async throws -> Plan
     /// A session for one task. Harnesses that stream (Claude Code) return steps as they are written and keep
     /// context across turns; the default wraps `plan` in one burst per turn.
     func open() async -> any BrainSession
+    /// Compatibility identity for reusing a warm `BrainSession` across consecutive `.done` tasks.
+    var sessionFingerprint: BrainSessionFingerprint { get }
 }
 
 extension Brain {
     public func open() async -> any BrainSession { OneShotSession(brain: self) }
+    public var sessionFingerprint: BrainSessionFingerprint {
+        BrainSessionFingerprint(harness: (self as? any HarnessBrain)?.kind,
+                                brainType: String(reflecting: type(of: self)))
+    }
 }
 
 /// Synthetic input.

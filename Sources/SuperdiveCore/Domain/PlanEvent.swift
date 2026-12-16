@@ -35,10 +35,14 @@ public protocol BrainSession: Sendable {
     /// Whether the session can take another turn. False once it is closed or broken between turns (its process
     /// died): a turn on it would fail at once, so the caller opens a fresh session instead. True by default.
     var isOpen: Bool { get async }
+    /// Whether this session keeps conversation context across turns and can be carried warm into a follow-up task.
+    /// False for stateless one-shot wrappers (`OneShotSession`) and failed sessions. True by default.
+    var supportsWarmCarryOver: Bool { get }
 }
 
 extension BrainSession {
     public var isOpen: Bool { get async { true } }
+    public var supportsWarmCarryOver: Bool { true }
 }
 
 /// Wraps a one-shot `Brain.plan` as a session whose turns arrive in one burst.
@@ -46,6 +50,8 @@ public struct OneShotSession: BrainSession {
     public let brain: any Brain
 
     public init(brain: any Brain) { self.brain = brain }
+
+    public var supportsWarmCarryOver: Bool { false }
 
     public func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
         AsyncThrowingStream { continuation in

@@ -150,7 +150,8 @@ struct FeedbackLog: Equatable {
         case .timing(let timing):
             if timing.kind == .brain {
                 func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }
-                return "timing brain first step \(shown(timing.firstStep)), end \(shown(timing.turn))"
+                let tag = timing.carriedSession.map { $0 ? " (warm)" : " (cold)" } ?? ""
+                return "timing brain\(tag) first step \(shown(timing.firstStep)), end \(shown(timing.turn))"
             }
             return "timing \(timing.kind.rawValue) observe \(ms(timing.observe)), decide \(ms(timing.reflex)), "
                 + "ground \(ms(timing.ground)), act \(ms(timing.act)) ms"

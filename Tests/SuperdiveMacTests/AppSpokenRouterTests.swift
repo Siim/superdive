@@ -160,6 +160,10 @@ private func until(_ condition: () async -> Bool) async {
         clock.advance(.seconds(2))
         await say("And make a new note called groceries.")
         #expect(host.runs == [.newTask("Open Notes."), .continueLast("And make a new note called groceries.")])
+        if case .continueLast(let words) = host.runs.last {
+            #expect(Correction.continuation(words) == "And make a new note called groceries.",
+                    "continuation sends only the follow-up words, never duplicating the original request")
+        }
 
         // Said while the first half still runs, it is a correction of it.
         let other = FakeHost(jev: jev)

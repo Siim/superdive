@@ -245,6 +245,7 @@ struct PilotRig {
     let events = Locked<[PilotEvent]>([])
 
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
+         warmPool: WarmBrainSessionPool = WarmBrainSessionPool(),
          configure: (inout PilotSettings) -> Void = { _ in }) {
         self.reflexes = reflexes
         self.brain = ScriptedBrain(plans)
@@ -255,14 +256,14 @@ struct PilotRig {
         settings.waitTimeout = .milliseconds(80)
         configure(&settings)
         pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain ?? self.brain, hands: hands,
-                                        guardian: guardian, apps: FakeApps()), settings: settings)
+                                        guardian: guardian, apps: FakeApps()), settings: settings, warmPool: warmPool)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }
     }
 
-    func run(_ request: String) async -> Outcome {
-        let outcome = await pilot.run(request)
+    func run(_ request: String, isContinuation: Bool = false) async -> Outcome {
+        let outcome = await pilot.run(request, isContinuation: isContinuation)
         try? await Task.sleep(for: .milliseconds(10))
         return outcome
     }

@@ -193,4 +193,14 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
         #expect(await asking.value == false)
         #expect(!monitor.passive)
     }
+
+    @Test func brainTimingLinesMarkWarmAndColdSessions() {
+        var typed = TypedTexts()
+        let warm = EventText.line(.timing(Timing(.brain, firstStep: .milliseconds(410), turn: .milliseconds(890),
+                                                 carriedSession: true)), typed: &typed)
+        let cold = EventText.line(.timing(Timing(.brain, firstStep: .milliseconds(2_300), turn: .milliseconds(3_100),
+                                                 carriedSession: false)), typed: &typed)
+        #expect(warm == "  brain (warm): first step 410 ms · end 890 ms")
+        #expect(cold == "  brain (cold): first step 2300 ms · end 3100 ms")
+    }
 }

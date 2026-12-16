@@ -203,7 +203,12 @@ public actor CodexSession: BrainSession {
     }
 
     /// Whether the session can take another turn.
-    public var isOpen: Bool { !closed && failure == nil }
+    public var isOpen: Bool {
+        get async {
+            guard !closed && failure == nil && !serverGone else { return false }
+            return await server.isRunning
+        }
+    }
 
     /// Whether the thread is running a turn, including a dropped one being absorbed.
     var isTurnRunning: Bool { current != nil }
@@ -391,10 +396,11 @@ public actor CodexSession: BrainSession {
     private func outgoing(for request: BrainRequest) -> Outgoing {
         let first = sentTask == nil
         let history = request.history
-        let newHistory = history.count >= sentHistoryCount ? Array(history.dropFirst(sentHistoryCount)) : history
+        let newHistory = (request.isFollowUpTask || history.count < sentHistoryCount)
+            ? history : Array(history.dropFirst(sentHistoryCount))
         let heard = request.heard?.trimmingCharacters(in: .whitespacesAndNewlines)
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
-        let taskChanged = sentTask != nil && sentTask != request.task
+        let taskChanged = request.isFollowUpTask || (sentTask != nil && sentTask != request.task)
         let image = request.observation.map { BrainImage.fitted($0.frame, maxSide: imageMaxSide) }
         let prompt = first
             ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)

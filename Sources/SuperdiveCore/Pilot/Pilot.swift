@@ -167,6 +167,18 @@ public actor Pilot {
 
     // The task's Brain conversation.
     private var session: (any BrainSession)?
+    /// Carried warm session slot (120 s idle TTL by default) for `.done` follow-up reuse.
+    private let warmPool: WarmBrainSessionPool
+    /// Bumped on every invalidation (lock, sleep, mute, settings/instructions change, stop, forget): a session opened
+    /// before an invalidation is never parked into `warmPool` when its task ends.
+    private var warmGeneration = 0
+    /// `warmGeneration` when the active `session` was opened or adopted.
+    private var sessionGeneration = 0
+    /// True while `session` is a warm session carried over from a prior finished task (cleared if closed and reopened).
+    private var sessionIsCarried = false
+    /// True when this task adopted a carried warm session or ran as an open-mic continuation: risky steps always
+    /// require an explicit OK (never countdown mode).
+    private var forceExplicitApproval = false
     /// The turn whose steps are running. FIRE refuses to act once it has died.
     private var feed: TurnFeed?
     /// Brain turns this task: first plan, re-plans and continuations.
@@ -204,10 +216,12 @@ public actor Pilot {
     /// Speculation older than this is never adopted.
     static let speculationMaxAge: Duration = .seconds(10)
 
-    public init(ports: PilotPorts, settings: PilotSettings = PilotSettings()) {
+    public init(ports: PilotPorts, settings: PilotSettings = PilotSettings(),
+                warmPool: WarmBrainSessionPool = WarmBrainSessionPool()) {
         (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
         self.ports = ports
         self.settings = settings
+        self.warmPool = warmPool
     }
 
     deinit { sink.finish() }
@@ -215,11 +229,26 @@ public actor Pilot {
     public func update(_ settings: PilotSettings) { self.settings = settings }
 
     /// The user's custom instructions (Settings), sent with every Brain request; nil or blank sends none.
+    /// Changing them immediately closes any carried warm Brain session (which only sent the old instructions on turn 1).
     public private(set) var instructions: String?
 
-    public func update(instructions: String?) {
+    public func update(instructions: String?) async {
         let trimmed = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.instructions = trimmed?.isEmpty == false ? trimmed : nil
+        let normalized = trimmed?.isEmpty == false ? trimmed : nil
+        guard normalized != self.instructions else { return }
+        self.instructions = normalized
+        await clearWarmSession()
+    }
+
+    /// Whether an unexpired warm Brain session is currently held for a follow-up task.
+    public var hasWarmSession: Bool {
+        get async { await warmPool.hasSession }
+    }
+
+    /// Immediately closes and discards any carried warm Brain session.
+    public func clearWarmSession() async {
+        warmGeneration += 1
+        await warmPool.clear()
     }
 
     public var isRunning: Bool { current != nil }
@@ -228,8 +257,11 @@ public actor Pilot {
     /// Runs one request to its outcome. A request already running is stopped first. `asked` is what the user asked, in
     /// their words, as the next tasks hear of it (`recentTasks`), when `request` adds more (a correction's "Already
     /// done" steps). `task` names the user's task the run is for: a task's runs (its corrections') are kept as one.
+    /// `isContinuation`: an open-mic `.continueLast` follow-up that continues cleanly on the warm session or recap
+    /// without duplicating the original request.
     @discardableResult
-    public func run(_ request: String, asked: String? = nil, task: Int? = nil) async -> Outcome {
+    public func run(_ request: String, asked: String? = nil, task: Int? = nil,
+                    isContinuation: Bool = false) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
         // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
@@ -250,7 +282,9 @@ public actor Pilot {
             running = current == previous ? nil : current
         }
         let userTask = task
-        let task = Task { await self.drive(request, asked: asked ?? request, task: userTask) }
+        let task = Task {
+            await self.drive(request, asked: asked ?? request, task: userTask, isContinuation: isContinuation)
+        }
         current = task
         let outcome = await task.value
         // A newer `run` stopped this task and owns the Pilot from here on.
@@ -270,12 +304,17 @@ public actor Pilot {
         return outcome
     }
 
-    /// Stops the running task from any state, and drops any speculation. The task's Brain session is closed.
+    /// Stops the running task from any state, drops any speculation, and closes any carried warm Brain session.
+    /// The task's Brain session is closed.
     public func stop() {
+        warmGeneration += 1
         current?.cancel()
         endPause()
         if let dropped = takeSpeculation() {
             Task { await dropped.session.close() }
+        }
+        if let warm = warmPool.evict() {
+            Task { await warm.close() }
         }
     }
 
@@ -376,7 +415,8 @@ public actor Pilot {
         return taken
     }
 
-    private func discardSpeculation() async {
+    /// Drops any buffered speculative turn without closing a carried warm Brain session.
+    public func discardSpeculation() async {
         if let dropped = takeSpeculation() { await dropped.session.close() }
     }
 
@@ -400,7 +440,11 @@ public actor Pilot {
             await candidate.session.close()
             return nil
         }
+        // Speculation ran on its own fresh session: discard any unused warm session from a prior task.
+        await warmPool.clear()
         session = candidate.session
+        sessionIsCarried = false
+        sessionGeneration = warmGeneration
         turns = 1
         feed = candidate.feed
         turnLook = candidate.look
@@ -430,11 +474,12 @@ public actor Pilot {
         }
     }
 
-    /// Forgets every ended task, and a turn planned ahead that heard of them (the screen locked: whoever unlocks
-    /// starts afresh).
+    /// Forgets every ended task, drops a turn planned ahead that heard of them, and closes any carried warm Brain
+    /// session (the screen locked, or the user asked to forget recent tasks: whoever acts next starts afresh).
     public func forgetRecentTasks() async {
         recent.removeAll()
         await discardSpeculation()
+        await clearWarmSession()
     }
 
     /// Keeps the `task` the user `asked` for, whose run just ended with `outcome`, for the next tasks' Brain. A task
@@ -468,7 +513,7 @@ public actor Pilot {
 
     // MARK: - Task
 
-    private func drive(_ request: String, asked: String, task: Int?) async -> Outcome {
+    private func drive(_ request: String, asked: String, task: Int?, isContinuation: Bool) async -> Outcome {
         startedAt = .now
         excluded = .zero
         // Only a pause begun for this task (after `run`, before it started) carries in, and only from its start.
@@ -501,6 +546,9 @@ public actor Pilot {
         executed = 0
         history = []
         turns = 0
+        sessionIsCarried = false
+        forceExplicitApproval = isContinuation
+        sessionGeneration = warmGeneration
         locateAsk = false
         locateAsks = 0
         askedToLocate = []
@@ -508,25 +556,26 @@ public actor Pilot {
         turnLook = nil
         // Where the user is as they ask: where a command the Grammar or the Router plans goes.
         await notePlace()
-        let outcome = await plan(request)
-        await endConversation()
+        let outcome = await plan(request, isContinuation: isContinuation)
+        await finishConversation(outcome: outcome)
         remember(asked, outcome: outcome, task: task)
         return outcome
     }
 
-    private func plan(_ request: String) async -> Outcome {
+    private func plan(_ request: String, isContinuation: Bool) async -> Outcome {
         do {
             emit(.state(.routing))
             let apps = await ports.apps.appNames()
             let (task, deep) = Self.deepRequest(request)
             let first: TurnFeed
             let userDirected: Bool
-            if let command = Grammar.parse(request, apps: apps) {
+            if !isContinuation, let command = Grammar.parse(request, apps: apps) {
                 await discardSpeculation()
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
-            } else if !Grammar.isCompound(Grammar.normalize(request)), let routed = await routed(request, apps: apps) {
+            } else if !isContinuation, !Grammar.isCompound(Grammar.normalize(request)),
+                      let routed = await routed(request, apps: apps) {
                 // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
                 await discardSpeculation()
                 first = TurnFeed.finished(routed, emit: emitter)
@@ -535,10 +584,12 @@ public actor Pilot {
                 userDirected = false
             } else {
                 taskEffort = deep ? settings.deepEffort : nil
-                if let adopted = await adoptSpeculation(for: request) {
+                if !isContinuation, let adopted = await adoptSpeculation(for: request) {
                     first = adopted
                 } else {
-                    first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort)
+                    await discardSpeculation()
+                    first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort,
+                                                allowWarmCarryOver: true)
                 }
                 userDirected = false
             }
@@ -556,19 +607,54 @@ public actor Pilot {
         }
     }
 
-    /// Cancels the turn being read and closes the task's Brain session.
-    private func endConversation() async {
+    /// Cancels the turn being read and either parks the Brain session warm (for a clean, non-sensitive `.done` task)
+    /// or closes it and clears the warm pool.
+    private func finishConversation(outcome: Outcome) async {
+        let lastFeedFailed = feed?.failure != nil
+        let lastFeedEnded = feed?.hasEnded ?? false
         feed?.cancel()
         feed = nil
-        await closeSession()
+        let currentSession = session
+        session = nil
+        sessionIsCarried = false
+        guard case .done = outcome, !touchedSensitive, !Task.isCancelled, sessionGeneration == warmGeneration,
+              let currentSession, currentSession.supportsWarmCarryOver, !lastFeedFailed, lastFeedEnded else {
+            if let currentSession { await currentSession.close() }
+            await warmPool.clear()
+            return
+        }
+        guard await currentSession.isOpen else {
+            await currentSession.close()
+            await warmPool.clear()
+            return
+        }
+        // Check if the frontmost app became sensitive as the task finished before keeping the session warm.
+        if isSensitive(await ports.accessibility.frontmostApp(), owners: []) {
+            touchedSensitive = true
+            await currentSession.close()
+            await warmPool.clear()
+            return
+        }
+        // Re-check invalidation across the awaits above (e.g. a lock or instructions change arrived right now).
+        guard sessionGeneration == warmGeneration, !Task.isCancelled else {
+            await currentSession.close()
+            await warmPool.clear()
+            return
+        }
+        await warmPool.store(currentSession, key: warmSessionKey(effort: taskEffort))
     }
 
     /// Closes the task's Brain session, if one is open. The next turn opens a fresh one.
     private func closeSession() async {
+        sessionIsCarried = false
         if let open = session {
             session = nil
             await open.close()
         }
+    }
+
+    private func warmSessionKey(effort: String?) -> WarmBrainSessionKey {
+        WarmBrainSessionKey(brain: ports.brain.sessionFingerprint, taskEffort: effort, instructions: instructions)
     }
 
     private func stopped() -> Outcome {
@@ -615,10 +701,12 @@ public actor Pilot {
         return (observation, reading.focus)
     }
 
-    /// Starts the next Brain turn on the task's session (opening one for the first turn, after a dead turn closed the
-    /// last, or when the last broke between turns) and starts reading it. The turn gets the whole history: the
-    /// session sends what it hasn't sent.
-    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?) async throws -> TurnFeed {
+    /// Starts the next Brain turn on the task's session (adopting a compatible carried warm session when
+    /// `allowWarmCarryOver` is true, otherwise opening one for the first turn, after a dead turn closed the last, or
+    /// when the last broke between turns) and starts reading it. The turn gets the whole history: the session sends
+    /// what it hasn't sent.
+    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?,
+                           allowWarmCarryOver: Bool = false) async throws -> TurnFeed {
         guard turns < settings.maxTurns else {
             throw LimitReached(message: "Stopped after \(settings.maxTurns) Brain turns.")
         }
@@ -639,19 +727,47 @@ public actor Pilot {
             await closeSession()
         }
         let conversation: any BrainSession
+        var followUpTask = false
         if let session {
             conversation = session
         } else {
-            conversation = await ports.brain.open()
-            session = conversation
-            try Task.checkCancellation()
+            var adopted: (any BrainSession)?
+            if allowWarmCarryOver, !touchedSensitive {
+                let takeGeneration = warmGeneration
+                if let warm = await warmPool.take(matching: warmSessionKey(effort: effort)) {
+                    if takeGeneration == warmGeneration {
+                        adopted = warm
+                    } else {
+                        await warm.close()
+                    }
+                }
+            } else {
+                await warmPool.clear()
+            }
+            if let adopted {
+                conversation = adopted
+                session = adopted
+                sessionIsCarried = true
+                forceExplicitApproval = true
+                sessionGeneration = warmGeneration
+                followUpTask = true
+                try Task.checkCancellation()
+                emit(.note("Continuing warm Brain session"))
+            } else {
+                conversation = await ports.brain.open()
+                session = conversation
+                sessionIsCarried = false
+                sessionGeneration = warmGeneration
+                try Task.checkCancellation()
+            }
         }
         turns += 1
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
-                                   heard: heard, effort: effort, instructions: instructions, recent: recentTasks())
+                                   heard: heard, effort: effort, instructions: instructions, recent: recentTasks(),
+                                   isFollowUpTask: followUpTask)
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
-                                      patient: effort != nil, emit: emitter)
+                                      patient: effort != nil, carriedSession: sessionIsCarried, emit: emitter)
         feed = next
         if let observation { turnLook = TurnLook(frame: observation.frame, window: await windowFrame) }
         return next
@@ -666,6 +782,8 @@ public actor Pilot {
         /// Plans this task (the Grammar or Router plan counts). Risky steps from the second plan on need an explicit OK.
         var plans = 1
         var index = 0, replans = 0
+        /// At most one transparent fallback from a broken carried warm session to a fresh session with recap.
+        var carriedFallbackUsed = false
         var reply: String?
         var turnSaid: String?
         /// Whether the last step that acted was seen to work on screen (`confirms`). Each turn starts from a screen
@@ -700,6 +818,22 @@ public actor Pilot {
                 verified = unmet == nil
                 continue
             case .failed(let reason):
+                // A carried warm session that died before any step executed falls back transparently to a fresh
+                // session with recap, without spending a re-plan or polluting history.
+                if sessionIsCarried, index == 0, executed == 0, !carriedFallbackUsed {
+                    carriedFallbackUsed = true
+                    current.cancel()
+                    await closeSession()
+                    turns = max(0, turns - 1)
+                    emit(.note("Warm session ended (\(reason)); starting fresh"))
+                    current = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort,
+                                                  allowWarmCarryOver: false)
+                    userDirected = false
+                    index = 0
+                    turnSaid = nil
+                    verified = true
+                    continue
+                }
                 // The turn died: nothing it sent that hasn't run yet will run.
                 history.append("The plan broke off: \(reason)")
                 replan = (reason, false)
@@ -710,7 +844,8 @@ public actor Pilot {
                 emit(.state(.acting))
                 doneCheckFailed = false
                 failedCondition = nil
-                switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
+                switch try await runStep(step, userDirected: userDirected,
+                                         explicitOnly: plans > 1 || forceExplicitApproval) {
                 case .done:
                     emit(.stepFinished(index: index))
                     history.append("Done: \(step.summary)")
@@ -740,6 +875,22 @@ public actor Pilot {
                 case .declined:
                     return stopped()
                 case .replan(let reason, let look), .blocked(let reason, let look):
+                    // A carried warm session whose turn died before any step fired (e.g. while waiting for a risky
+                    // step's trailer) falls back cleanly to a fresh session with recap.
+                    if current.failure != nil, sessionIsCarried, index == 0, executed == 0, !carriedFallbackUsed {
+                        carriedFallbackUsed = true
+                        current.cancel()
+                        await closeSession()
+                        turns = max(0, turns - 1)
+                        emit(.note("Warm session ended (\(reason)); starting fresh"))
+                        current = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort,
+                                                      allowWarmCarryOver: false)
+                        userDirected = false
+                        index = 0
+                        turnSaid = nil
+                        verified = true
+                        continue
+                    }
                     history.append("Problem at \"\(step.summary)\": \(reason)")
                     replan = (reason, look)
                     if doneCheckFailed {

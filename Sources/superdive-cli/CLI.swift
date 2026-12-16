@@ -301,6 +301,7 @@ enum RunCommand {
         }
         // Nothing acts on a locked Mac: the action in flight stops and the task pauses until Enter.
         let lockWatch = ScreenLockWatch.start {
+            await pilot.forgetRecentTasks()
             brake.engage()
             await pilot.pause()
             print(ScreenLock.pausedMessage)
@@ -360,7 +361,8 @@ enum EventText {
         case .confirm: return nil
         case .timing(let timing):
             if timing.kind == .brain {
-                return "  brain: first step \(timing.firstStep.map { f(ms($0)) } ?? "–") ms · end \(timing.turn.map { f(ms($0)) } ?? "–") ms"
+                let tag = timing.carriedSession.map { $0 ? " (warm)" : " (cold)" } ?? ""
+                return "  brain\(tag): first step \(timing.firstStep.map { f(ms($0)) } ?? "–") ms · end \(timing.turn.map { f(ms($0)) } ?? "–") ms"
             }
             return "  \(timing.kind.rawValue): observe \(f(ms(timing.observe), 1)) ms · jev \(f(ms(timing.reflex))) ms · ground \(f(ms(timing.ground), 1)) ms · act \(f(ms(timing.act), 1)) ms"
         case .usage(let usage): return "jev usage: \(usage.input) in / \(usage.output) out tokens"

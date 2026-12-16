@@ -99,8 +99,10 @@ enum TurnDeath: String, CaseIterable, Sendable {
 
         let sessions = brain.sessions.get()
         #expect(sessions.count == 2)
-        // The dead turn's session was closed before the fresh one opened, not left running until the task ended.
+        // The dead turn's session was closed before the fresh one opened; the clean `.done` session stays warm until cleared.
         #expect(brain.closedAtOpen.get() == [[], [true]])
+        #expect(sessions.map(\.isClosed) == [true, false])
+        await rig.pilot.clearWarmSession()
         #expect(sessions.map(\.isClosed) == [true, true])
         #expect(sessions.map { $0.requests.get().count } == [2, 1])
         // The fresh session gets everything, including what the old one already sent.
@@ -127,6 +129,8 @@ enum TurnDeath: String, CaseIterable, Sendable {
         #expect(rig.hands.actions.get().isEmpty)
         #expect(brain.opened == 2)
         #expect(brain.closedAtOpen.get() == [[], [true]])
+        #expect(brain.sessions.get().map(\.isClosed) == [true, false])
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 2)
     }
 
@@ -142,6 +146,9 @@ enum TurnDeath: String, CaseIterable, Sendable {
         #expect(await run(rig) == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+n")])
         #expect(brain.opened == 1)
+        #expect(await rig.pilot.hasWarmSession)
+        #expect(brain.closed == 0)
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 1)
         #expect(brain.sessions.get().first?.cancelledTurns.get() == 1)
         #expect(brain.sessions.get().first?.requests.get().count == 2)

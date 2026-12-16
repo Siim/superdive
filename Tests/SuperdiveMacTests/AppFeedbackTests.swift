@@ -76,6 +76,12 @@ import struct SuperdiveCore.Usage
         let line = FeedbackLog.line(.timing(Timing(.click, observe: .milliseconds(41), reflex: .milliseconds(286),
                                                    ground: .milliseconds(3), act: .milliseconds(18))))
         #expect(line == "timing click observe 41, decide 286, ground 3, act 18 ms")
+        let warm = FeedbackLog.line(.timing(Timing(.brain, firstStep: .milliseconds(380), turn: .milliseconds(820),
+                                                   carriedSession: true)))
+        #expect(warm == "timing brain (warm) first step 380 ms, end 820 ms")
+        let cold = FeedbackLog.line(.timing(Timing(.brain, firstStep: .milliseconds(2_100), turn: .milliseconds(2_900),
+                                                   carriedSession: false)))
+        #expect(cold == "timing brain (cold) first step 2100 ms, end 2900 ms")
     }
 
     @Test func theLogKeepsOnlyTheLast80Events() {

@@ -1,6 +1,8 @@
+import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
+import struct SuperdiveCore.ServiceSettings
 import struct SuperdiveCore.Step
 
 /// Decides which Pilot events reach the HUD, and how.
@@ -123,5 +125,31 @@ enum Correction {
     /// steps `request` lists, which may quote what was typed.
     static func asked(original: String, corrections: [String]) -> String {
         corrections.isEmpty ? original : original + " (then: " + corrections.joined(separator: "; ") + ")"
+    }
+
+    /// The request an open-mic `.continueLast` follow-up runs as: the clean follow-up text itself (never re-running
+    /// the original request verbatim). Context comes from the carried warm Brain session or the recent-task recap.
+    static func continuation(_ followUp: String) -> String {
+        followUp.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Configuration fingerprint that an idle carried warm Brain session depends on.
+/// Any change (harness, model, effort, custom instructions, or API keys) immediately invalidates the warm session.
+struct WarmSessionConfig: Equatable, Sendable {
+    var brain: HarnessKind
+    var model: String
+    var effort: String
+    var instructions: String?
+    var jevKey: String?
+    var elevenLabsKey: String?
+
+    init(service: ServiceSettings, instructions: String?, jevKey: String? = nil, elevenLabsKey: String? = nil) {
+        brain = service.brain
+        model = service.brainModel
+        effort = service.brainEffort
+        self.instructions = instructions
+        self.jevKey = jevKey
+        self.elevenLabsKey = elevenLabsKey
     }
 }

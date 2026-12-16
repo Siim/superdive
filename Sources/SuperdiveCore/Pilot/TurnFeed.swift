@@ -39,6 +39,8 @@ final class TurnFeed: Sendable {
         let startedAt = ContinuousClock.now
         var firstStepAt: ContinuousClock.Instant?
         var endedAt: ContinuousClock.Instant?
+        /// True when this turn ran on a carried warm session from a prior finished task.
+        let carriedSession: Bool
         /// The turn has sent something.
         var heard = false
         /// Bumped on every change; a waiter only sleeps if nothing changed since it last looked.
@@ -53,7 +55,7 @@ final class TurnFeed: Sendable {
         /// The turn's times so far, as a Brain decision.
         var timing: Timing {
             Timing(.brain, firstStep: firstStepAt.map { startedAt.duration(to: $0) },
-                   turn: endedAt.map { startedAt.duration(to: $0) })
+                   turn: endedAt.map { startedAt.duration(to: $0) }, carriedSession: carriedSession)
         }
 
         /// Marks a change and hands back the waiters to wake (outside the lock).
@@ -73,8 +75,9 @@ final class TurnFeed: Sendable {
     /// before the first step may be thinking: a streamed turn can't say it is still thinking.
     let patient: Bool
 
-    private init(live: Bool, maxSteps: Int, patient: Bool, emit: @escaping @Sendable (PilotEvent) -> Void) {
-        state = Mutex(State(live: live))
+    private init(live: Bool, maxSteps: Int, patient: Bool, carriedSession: Bool = false,
+                 emit: @escaping @Sendable (PilotEvent) -> Void) {
+        state = Mutex(State(live: live, carriedSession: carriedSession))
         self.maxSteps = maxSteps
         self.patient = patient
         self.emit = emit
@@ -82,8 +85,9 @@ final class TurnFeed: Sendable {
 
     /// Starts consuming `stream` in the background.
     static func streaming(_ stream: AsyncThrowingStream<PlanEvent, any Error>, live: Bool, maxSteps: Int,
-                          patient: Bool = false, emit: @escaping @Sendable (PilotEvent) -> Void) -> TurnFeed {
-        let feed = TurnFeed(live: live, maxSteps: maxSteps, patient: patient, emit: emit)
+                          patient: Bool = false, carriedSession: Bool = false,
+                          emit: @escaping @Sendable (PilotEvent) -> Void) -> TurnFeed {
+        let feed = TurnFeed(live: live, maxSteps: maxSteps, patient: patient, carriedSession: carriedSession, emit: emit)
         let task = Task { [feed] in
             do {
                 for try await event in stream {

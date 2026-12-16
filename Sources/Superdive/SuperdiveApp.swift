@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        AppModel.shared.shutdown()
+    }
+
     /// A click on the Dock icon (Show in Dock) starts a session; opened again any other way, the panel comes back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         !AppModel.shared.reopened()
@@ -65,6 +69,7 @@ struct MenuContent: View {
             if app.session.computerAudioOn { Text("Computer audio is on") }
         }
         Divider()
+        Button("Forget recent tasks") { app.session.forgetRecentTasks() }
         Button(AppMenuItem.settings.title) { app.showSettings() }
             .keyboardShortcut(",")
         Button("Setup…") { app.showSetup() }

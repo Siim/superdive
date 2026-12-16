@@ -9,6 +9,9 @@ import Foundation
 public actor AntigravityBrain: HarnessBrain {
     public nonisolated let kind = HarnessKind.antigravity
     public nonisolated let model: String
+    public nonisolated var sessionFingerprint: BrainSessionFingerprint {
+        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model)
+    }
 
     private let runner: any ProcessRunner
     private let home: URL

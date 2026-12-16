@@ -16,6 +16,10 @@ struct TaskStats: Equatable {
     private(set) var decisions = 0
     /// How long the last Brain turn kept the user waiting for its first step.
     private(set) var brain: Duration?
+    /// Whether the last Brain turn ran on a carried warm session (`true`) or a fresh cold session (`false`).
+    private(set) var brainCarriedSession: Bool?
+    /// The last Brain turn's time to first step as reported by the turn itself.
+    private(set) var brainFirstStep: Duration?
     /// How long the last finished step took, from starting it to its check passing.
     private(set) var step: Duration?
     /// The Jev tokens of the task's runs that ended: the Pilot reports each run's total as it ends, and a corrected
@@ -55,6 +59,10 @@ struct TaskStats: Equatable {
         case .timing(let timing):
             decision = timing
             decisions += 1
+            if timing.kind == .brain {
+                if let carried = timing.carriedSession { brainCarriedSession = carried }
+                if let first = timing.firstStep { brainFirstStep = first }
+            }
             if let spent = timing.usage { running = spent }
         case .usage(let spent):
             // The run's total, which its decisions' running count was part of.

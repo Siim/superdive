@@ -274,6 +274,19 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         #expect(heard.systemStops == 2)
     }
 
+    @Test func lockingOrSleepingNotifiesSystemStopEvenWhenMicIsClosed() {
+        #expect(!listener.micLive)
+        listener.system(.screenLocked)
+        listener.system(.willSleep)
+        listener.system(.screensDidSleep)
+        #expect(heard.systemStops == 3)
+        #expect(heard.ends == 0)
+        // Unlock and wake never trigger a system stop.
+        listener.system(.screenUnlocked)
+        listener.system(.didWake)
+        #expect(heard.systemStops == 3)
+    }
+
     @Test func whatStopListeningAndSendCommitsIsExplicit() async throws {
         let socket = try await openAndConnect()
         await socket.answerCommits(with: "What time is dinner?")

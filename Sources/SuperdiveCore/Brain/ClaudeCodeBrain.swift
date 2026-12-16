@@ -14,6 +14,9 @@ public actor ClaudeCodeBrain: HarnessBrain {
     public nonisolated let kind = HarnessKind.claudeCode
     public nonisolated let model: String
     public nonisolated let effort: String
+    public nonisolated var sessionFingerprint: BrainSessionFingerprint {
+        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort)
+    }
     /// Whether the most recent plan or session ran on a warm spare.
     public private(set) var lastPlanUsedWarmSpare = false
 

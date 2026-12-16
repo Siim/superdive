@@ -77,6 +77,7 @@ final class AppModel {
         hud.onReset = { [weak self] in self?.overlay.clear() }
         overlay.onTarget = { [weak hudController] rect in hudController?.avoid(target: rect) }
         if let live = session as? LiveSessionController {
+            keys.onKeyChanged = { [weak live] in live?.invalidateWarmSession() }
             live.onNeedsSetup = { [weak self] in self?.showSetup() }
             // The Pilot's clicks never land on the HUD: it moves off the point first.
             live.moveHUDAside = { [weak hudController] point in hudController?.moveAside(from: point) }
@@ -132,6 +133,11 @@ final class AppModel {
             showSetup()
         }
         if let request = options.run { session.submit(request) }
+    }
+
+    /// Shuts down any live engine and warm Brain subprocesses as the app quits.
+    func shutdown() {
+        (session as? LiveSessionController)?.shutdown()
     }
 
     /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes (`EventTrace.sensors`).

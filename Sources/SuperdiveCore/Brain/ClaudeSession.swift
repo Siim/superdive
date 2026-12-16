@@ -157,7 +157,7 @@ public actor ClaudeSession: BrainSession {
     }
 
     /// Whether the session can take another turn.
-    public var isOpen: Bool { !closed && failure == nil }
+    public var isOpen: Bool { !closed && failure == nil && process.isRunning }
 
     /// Turns whose message was written and whose result hasn't been read, including dropped ones being absorbed.
     var unansweredTurns: Int { queue.count }
@@ -284,10 +284,11 @@ public actor ClaudeSession: BrainSession {
     private func message(for request: BrainRequest) throws -> (data: Data, imageSize: CGSize?) {
         let first = turnsSent == 0
         let history = request.history
-        let newHistory = history.count >= sentHistoryCount ? Array(history.dropFirst(sentHistoryCount)) : history
+        let newHistory = (request.isFollowUpTask || history.count < sentHistoryCount)
+            ? history : Array(history.dropFirst(sentHistoryCount))
         let heard = request.heard?.trimmingCharacters(in: .whitespacesAndNewlines)
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
-        let taskChanged = sentTask != nil && sentTask != request.task
+        let taskChanged = request.isFollowUpTask || (sentTask != nil && sentTask != request.task)
         var image: (data: Data, format: ImageFormat, size: CGSize)?
         if let frame = request.observation?.frame {
             image = first
@@ -466,6 +467,9 @@ public actor ClaudeSession: BrainSession {
 /// The session `open()` returns when the process can't start: every turn fails with the same error.
 struct FailedBrainSession: BrainSession {
     let error: SuperdiveError
+
+    var isOpen: Bool { get async { false } }
+    var supportsWarmCarryOver: Bool { false }
 
     func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
         AsyncThrowingStream { $0.finish(throwing: error) }

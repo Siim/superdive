@@ -185,9 +185,10 @@ public enum BrainPrompt {
     static let followUps = """
 
 
-    FOLLOW-UP MESSAGES are about the same task. Each has a re-plan reason or "Continue", the new history lines and \
-    usually a fresh screenshot. Plan only the remaining steps from that screen, in the same format, and never \
-    repeat steps that already worked.
+    FOLLOW-UP MESSAGES are about the same task, or a new follow-up task from the user after the previous task finished. \
+    Each has a re-plan reason, "Continue" or a new Task line, the new history lines and usually a fresh screenshot. Plan \
+    only the remaining or newly requested steps from that screen, in the same format, and never repeat steps that \
+    already worked.
     """
 
     /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it, and
@@ -217,8 +218,13 @@ public enum BrainPrompt {
                                 screenshotAttached: Bool, imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
         if taskChanged { sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters)) }
-        sections.append(reasonSection(request.replanReason)
-            ?? "Continue: the steps from your last answer ran. Plan the next steps from the current screen.")
+        if let reason = reasonSection(request.replanReason) {
+            sections.append(reason)
+        } else if request.isFollowUpTask {
+            sections.append("New follow-up task from the user (the previous task finished). Plan the steps for this task from the current screen.")
+        } else {
+            sections.append("Continue: the steps from your last answer ran. Plan the next steps from the current screen.")
+        }
         sections += screenSections(request.observation, missing: "No new observation of the screen is available.")
         if !newHistory.isEmpty {
             sections.append(historySection(newHistory, title: "New history since your last answer (oldest first"))

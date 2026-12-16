@@ -41,6 +41,8 @@ final class KeyCenter {
     @ObservationIgnored private let store: KeyStore
     /// Bumped on every save and test, so a slow result for an older key can't overwrite a newer one.
     @ObservationIgnored private var generation: [KeyKind: Int] = [:]
+    /// Called whenever a key is saved so live sessions can immediately discard any carried warm Brain session.
+    @ObservationIgnored var onKeyChanged: (() -> Void)?
 
     init(store: KeyStore = KeyStore()) {
         self.store = store
@@ -74,6 +76,7 @@ final class KeyCenter {
         case .success(let key):
             do {
                 try store.save(key, for: kind)
+                onKeyChanged?()
                 update(kind) {
                     $0.masked = KeyFormat.masked(key)
                     $0.message = "Saved in your Keychain."
