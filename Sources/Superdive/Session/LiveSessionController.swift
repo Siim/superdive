@@ -7,6 +7,7 @@ import enum SuperdiveCore.Action
 import protocol SuperdiveCore.ActionGuard
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
+import protocol SuperdiveCore.HTTPTransport
 import struct SuperdiveCore.JevClient
 import struct SuperdiveCore.JevReflexes
 import class SuperdiveCore.URLSessionTransport
@@ -124,6 +125,9 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let keys: KeyStore
     @ObservationIgnored private let brainOption: LaunchOptions.Brain?
+    @ObservationIgnored private let makeBrain: (ServiceSettings?) -> any Brain
+    @ObservationIgnored private let jevTransport: any HTTPTransport
+    @ObservationIgnored private let warmUpServices: @Sendable (Services) async -> Void
     @ObservationIgnored private let gate = ReviewGate()
     @ObservationIgnored private let monitor = TakeoverMonitor()
     @ObservationIgnored private var hudFrame: HUDFrameBox?
@@ -185,10 +189,16 @@ final class LiveSessionController: SessionController {
     }
 
     /// `audioFile` (`--audio-file`) stands in for the microphone.
-    init(settings: SettingsStore, keys: KeyStore = KeyStore(), brain: LaunchOptions.Brain? = nil, audioFile: URL? = nil) {
+    init(settings: SettingsStore, keys: KeyStore = KeyStore(), brain: LaunchOptions.Brain? = nil, audioFile: URL? = nil,
+         makeBrain: @escaping (ServiceSettings?) -> any Brain = BrainChoice.make,
+         jevTransport: any HTTPTransport = URLSessionTransport(),
+         warmUpServices: @escaping @Sendable (Services) async -> Void = { _ = await $0.warmUp() }) {
         self.settings = settings
         self.keys = keys
         brainOption = brain
+        self.makeBrain = makeBrain
+        self.jevTransport = jevTransport
+        self.warmUpServices = warmUpServices
         let ears = audioFile.map { Ears.live(keys: keys, settings: settings.service, microphone: FileAudioSource(url: $0)) }
             ?? Ears.live(keys: keys, settings: settings.service)
         listener = Listener(ears: ears, keys: keys, settings: settings)
@@ -220,12 +230,14 @@ final class LiveSessionController: SessionController {
         trackUserApp()
     }
 
-    /// Wires takeover to the HUD, follows the computer-audio toggle and pays the first-call costs (Jev connection,
-    /// menu-bar extras, the Brain's warm spare).
+    /// Wires takeover to the HUD and follows the computer-audio toggle. Warming Jev, menu-bar extras and the Brain's
+    /// warm spare waits for first use (`prewarm()`, `readyToPlanAhead()`, or the first task) so a fresh launch spawns
+    /// no child CLI processes before Setup or the user's first interaction.
     func start(hudFrame: HUDFrameBox) {
         self.hudFrame = hudFrame
         monitor.isExcluded = { [hudFrame] point in hudFrame.contains(point) }
         monitor.onLeftReview = { [weak self] in Task { @MainActor in self?.leftReview() } }
+        monitor.onDoubleEscape = { [weak self] in Task { @MainActor in self?.stop() } }
         observeChanges { [weak self] in
             guard let self else { return }
             _ = self.settings.app.listenToComputerAudio
@@ -238,7 +250,6 @@ final class LiveSessionController: SessionController {
             self.syncStopWatch()
         }
         screenLock.start()
-        warm(currentEngine(jevKey: keys.key(.jev)))
     }
 
     // MARK: SessionController
@@ -465,8 +476,21 @@ final class LiveSessionController: SessionController {
     }
 
     func prewarm() {
-        guard let engine else { return }
         let now = ContinuousClock.now
+        if runner == nil {
+            guard let jevKey = keys.key(.jev) else { return }
+            let engine = currentEngine(jevKey: jevKey)
+            if !engine.warmed {
+                warm(engine)
+                return
+            }
+            if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
+            lastPrewarm = now
+            let jev = engine.services.jev
+            Task { await jev.prewarm() }
+            return
+        }
+        guard let engine else { return }
         if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
         lastPrewarm = now
         let jev = engine.services.jev
@@ -1097,7 +1121,7 @@ final class LiveSessionController: SessionController {
             reflexes = engine.services.reflexes
         } else if let key = keys.key(.jev) {
             reflexes = JevReflexes(client: JevClient(apiKey: key, model: settings.service.jevModel,
-                                                     transport: URLSessionTransport()))
+                                                     transport: jevTransport))
         } else {
             return nil
         }
@@ -1109,6 +1133,7 @@ final class LiveSessionController: SessionController {
     private func readyToPlanAhead() {
         guard runner == nil, let jevKey = keys.key(.jev) else { return }
         let engine = currentEngine(jevKey: jevKey)
+        if !engine.warmed { warm(engine) }
         let pilot = engine.pilot, setup = settings.pilotSetup
         Task { await setup.apply(to: pilot) }
     }
@@ -1182,14 +1207,17 @@ final class LiveSessionController: SessionController {
         let hands: TaskHands
         let brain: any Brain
         let pilot: Pilot
+        var warmed = false
 
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
+             makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              beforeAction: @escaping @Sendable (Action) async -> Bool) {
             self.config = config
-            services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor)
+            services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor,
+                                jevTransport: jevTransport)
             eyes = TaskEyes(services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction)
-            brain = BrainChoice.make(config.brainOff ? nil : config.service)
+            brain = makeBrain(config.brainOff ? nil : config.service)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    eyes: eyes, hands: hands)
         }
@@ -1219,6 +1247,7 @@ final class LiveSessionController: SessionController {
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
+                           makeBrain: makeBrain, jevTransport: jevTransport,
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true })
         // Only the stream: holding the Pilot here would keep it, and so this loop, alive for good.
         let events = fresh.pilot.events
@@ -1242,17 +1271,18 @@ final class LiveSessionController: SessionController {
             Task { await pilot.stop() }
             Task { @MainActor in self?.stop() }
         }
-        if engine != nil { warm(fresh) }
         engine = fresh
         return fresh
     }
 
     private func warm(_ engine: Engine) {
+        engine.warmed = true
         lastPrewarm = .now
-        let services = engine.services, brain = engine.brain
+        let services = engine.services, brain = engine.brain, warmUpServices = warmUpServices
         Task {
-            await services.warmUp()
+            async let servicesReady: Void = warmUpServices(services)
             await (brain as? any HarnessBrain)?.prewarm()
+            await servicesReady
         }
     }
 
