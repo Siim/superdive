@@ -140,3 +140,34 @@ public enum HarnessKind: String, Sendable, Equatable, Codable, CaseIterable {
         }
     }
 }
+
+/// Opt-in settings for on-device sound triggers and standing rules (G33). Off by default.
+public struct SoundTriggerSettings: Sendable, Equatable, Codable {
+    public var soundTriggersEnabled: Bool = false
+    public var standingRules: [StandingRule] = []
+
+    public init(soundTriggersEnabled: Bool = false, standingRules: [StandingRule] = []) {
+        self.soundTriggersEnabled = soundTriggersEnabled
+        self.standingRules = standingRules
+    }
+
+    public init(from decoder: any Decoder) throws {
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        if let enabled = try saved.decodeIfPresent(Bool.self, forKey: .soundTriggersEnabled) {
+            soundTriggersEnabled = enabled
+        }
+        if let decoded = try? saved.decodeIfPresent([LossyStandingRule].self, forKey: .standingRules) {
+            standingRules = decoded.compactMap(\.rule)
+        }
+    }
+}
+
+/// Decodes an array element without letting one unknown `SoundKind` from a newer build drop the rest of the rules.
+private struct LossyStandingRule: Decodable {
+    let rule: StandingRule?
+
+    init(from decoder: any Decoder) throws {
+        rule = try? StandingRule(from: decoder)
+    }
+}

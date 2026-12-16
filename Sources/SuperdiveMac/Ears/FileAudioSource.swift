@@ -5,9 +5,10 @@ import SuperdiveCore
 /// Plays an audio file into Ears as if it were the microphone: the file at its own rate, in tap-sized buffers at
 /// real-time pace, through the same speech gate the microphone uses (so a `say` recording measures the open mic without
 /// speakers). For demos and end-to-end checks without speakers or a mic.
-public actor FileAudioSource: AudioCaptureSource {
+public actor FileAudioSource: SoundAnalyzingAudioSource {
     private let url: URL
     private let gate: SpeechGateConfig?
+    private let soundClassifier = SoundAnalysisClassifier()
     private let leadIn: Duration
     private let trailing: Duration
     private let buffer: Duration
@@ -28,10 +29,16 @@ public actor FileAudioSource: AudioCaptureSource {
         self.buffer = buffer
     }
 
+    public nonisolated var isSoundAnalysisEnabled: Bool { soundClassifier.isEnabled }
+
+    public func setSoundAnalysisEnabled(_ enabled: Bool) {
+        soundClassifier.setEnabled(enabled)
+    }
+
     public func start() async throws -> AudioCapture {
         stop()
         let audio = try Self.read(url)
-        let (pipeline, capture) = AudioPipeline.make(gate: gate)
+        let (pipeline, capture) = AudioPipeline.make(gate: gate, soundClassifier: soundClassifier)
         self.pipeline = pipeline
         let pieces = Self.pieces(audio, leadIn: leadIn, trailing: trailing, every: buffer)
         let step = buffer, pace = pace

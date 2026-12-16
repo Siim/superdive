@@ -15,13 +15,17 @@ public struct AudioCapture: Sendable {
     public let voice: AsyncStream<VoiceActivity>
     /// Where the gate's onsets and openings fall among `chunks`, which `voice` alone can't tell a reader that is behind.
     public let marks: CaptureMarks
+    /// Non-speech sounds detected on-device by `SoundAnalysis` when opted in. Finished at once when unused.
+    public let sounds: AsyncStream<SoundDetection>
 
     public init(chunks: AsyncStream<Data>, levels: AsyncStream<Float>,
-                voice: AsyncStream<VoiceActivity> = AsyncStream { $0.finish() }, marks: CaptureMarks = CaptureMarks()) {
+                voice: AsyncStream<VoiceActivity> = AsyncStream { $0.finish() }, marks: CaptureMarks = CaptureMarks(),
+                sounds: AsyncStream<SoundDetection> = AsyncStream { $0.finish() }) {
         self.chunks = chunks
         self.levels = levels
         self.voice = voice
         self.marks = marks
+        self.sounds = sounds
     }
 }
 
@@ -188,29 +192,43 @@ final class AudioPipeline: Sendable {
     private let chunks: AsyncStream<Data>.Continuation
     private let levels: AsyncStream<Float>.Continuation
     private let voice: AsyncStream<VoiceActivity>.Continuation
+    private let sounds: AsyncStream<SoundDetection>.Continuation
     private let marks: CaptureMarks
+    private let soundClassifier: SoundAnalysisClassifier?
 
     /// Up to about 20 s of chunks wait for a slow reader before the oldest are dropped.
     static let chunkBufferLimit = 500
 
     private init(gate: SpeechGateConfig?, chunks: AsyncStream<Data>.Continuation, levels: AsyncStream<Float>.Continuation,
-                 voice: AsyncStream<VoiceActivity>.Continuation, marks: CaptureMarks) {
+                 voice: AsyncStream<VoiceActivity>.Continuation, sounds: AsyncStream<SoundDetection>.Continuation,
+                 marks: CaptureMarks, soundClassifier: SoundAnalysisClassifier?) {
         state = Mutex(State(gate: gate.map { SpeechGate<MonoBuffer>(config: $0) }))
         self.chunks = chunks
         self.levels = levels
         self.voice = voice
+        self.sounds = sounds
         self.marks = marks
+        self.soundClassifier = soundClassifier
     }
 
     /// `gate`: pass only speech (the open mic). Nil passes everything (the computer's audio).
-    static func make(gate: SpeechGateConfig? = nil) -> (AudioPipeline, AudioCapture) {
+    static func make(gate: SpeechGateConfig? = nil,
+                     soundClassifier: SoundAnalysisClassifier? = nil) -> (AudioPipeline, AudioCapture) {
         let (chunkStream, chunks) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(chunkBufferLimit))
         let (levelStream, levels) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
         let (voiceStream, voice) = AsyncStream.makeStream(of: VoiceActivity.self, bufferingPolicy: .bufferingNewest(64))
+        let (soundStream, sounds) = AsyncStream.makeStream(of: SoundDetection.self, bufferingPolicy: .bufferingNewest(32))
         if gate == nil { voice.finish() }
+        if let soundClassifier {
+            soundClassifier.attach(sink: sounds)
+        } else {
+            sounds.finish()
+        }
         let marks = CaptureMarks()
-        return (AudioPipeline(gate: gate, chunks: chunks, levels: levels, voice: voice, marks: marks),
-                AudioCapture(chunks: chunkStream, levels: levelStream, voice: voiceStream, marks: marks))
+        return (AudioPipeline(gate: gate, chunks: chunks, levels: levels, voice: voice, sounds: sounds,
+                              marks: marks, soundClassifier: soundClassifier),
+                AudioCapture(chunks: chunkStream, levels: levelStream, voice: voiceStream, marks: marks,
+                             sounds: soundStream))
     }
 
     var isGated: Bool { state.withLock { $0.gate != nil } }
@@ -221,16 +239,20 @@ final class AudioPipeline: Sendable {
 
     /// One buffer whose last sample was captured at `end`.
     func process(_ buffer: AVAudioPCMBuffer, end: ContinuousClock.Instant = .now) {
+        let wantsSound = soundClassifier?.isEnabled == true
         var level: Float?
         var activity: [VoiceActivity] = []
+        var soundMono: MonoBuffer?
         let ready: [Data] = state.withLock { state in
             guard !state.finished else { return [] }
             guard state.gate != nil else {
+                if wantsSound { soundMono = Self.mono(buffer, firstChannelOnly: state.firstChannelOnly) }
                 let ready = state.chunker.append(state.resampler.convert(buffer))
                 marks.note(chunks: ready.count)
                 return ready
             }
             guard let mono = Self.mono(buffer, firstChannelOnly: state.firstChannelOnly) else { return [] }
+            if wantsSound { soundMono = mono }
             level = AudioLevel.rms(mono.samples)
             let output = mono.samples.withUnsafeBufferPointer {
                 state.gate!.feed($0, sampleRate: mono.sampleRate, payload: mono, end: end)
@@ -253,6 +275,9 @@ final class AudioPipeline: Sendable {
             marks.note(onset: onset, stop: stop, opening: output.activity.contains(.gateOpened), chunks: out.count)
             return out
         }
+        if let soundMono, let soundClassifier, soundClassifier.isEnabled, let pcm = Self.buffer(soundMono) {
+            soundClassifier.analyze(pcm)
+        }
         for event in activity { voice.yield(event) }
         if let level { levels.yield(level) }
         for chunk in ready {
@@ -272,9 +297,11 @@ final class AudioPipeline: Sendable {
             $0.finished = true
             $0.gate?.reset()
         }
+        soundClassifier?.endSession()
         chunks.finish()
         levels.finish()
         voice.finish()
+        sounds.finish()
     }
 
     /// `buffer` folded to mono Float32: the channels averaged, or only the first.
