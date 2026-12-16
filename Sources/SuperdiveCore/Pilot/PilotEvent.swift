@@ -29,6 +29,8 @@ public struct Timing: Sendable, Equatable {
         case look
         /// The Router.
         case route
+        /// Quick Jev follow-up classification.
+        case followUp = "followup"
         /// A Brain turn.
         case brain
     }

@@ -33,11 +33,28 @@ public enum SafetyRules {
 
     private static let parsedChords: [String: [KeyChord]] = riskyChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
 
+    /// Key chords that send a message or email, by app (`anyApp`: everywhere).
+    static let sendChords: [String: [String]] = [
+        anyApp: ["cmd+return"],
+        "com.apple.mail": ["cmd+shift+d"],
+    ]
+
+    private static let parsedSendChords: [String: [KeyChord]] = sendChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
+
     /// Whether `chord` deletes or sends in the app with `bundleID` (a helper inside it counts as that app).
     public static func isRisky(_ chord: KeyChord, app bundleID: String?) -> Bool {
         if parsedChords[anyApp]?.contains(chord) == true { return true }
         guard let bundleID else { return false }
         return parsedChords.contains { app, chords in
+            app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
+        }
+    }
+
+    /// Whether `chord` is a send shortcut in the app with `bundleID` (a helper inside it counts as that app).
+    public static func isSend(_ chord: KeyChord, app bundleID: String?) -> Bool {
+        if parsedSendChords[anyApp]?.contains(chord) == true { return true }
+        guard let bundleID else { return false }
+        return parsedSendChords.contains { app, chords in
             app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
         }
     }
