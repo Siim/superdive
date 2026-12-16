@@ -46,10 +46,13 @@ public struct Step: Codable, Sendable, Equatable {
     public var at: [Double]?
     /// drag: the points to drag through, as [x, y] fractions of the turn's screenshot.
     public var path: [[Double]]?
+    /// Sensitive data findings attached by the Pilot when presenting a step for review; never holds raw secrets.
+    public var sensitiveFindings: [SensitiveDataScanner.Finding]
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
-                at: [Double]? = nil, path: [[Double]]? = nil) {
+                at: [Double]? = nil, path: [[Double]]? = nil,
+                sensitiveFindings: [SensitiveDataScanner.Finding] = []) {
         self.kind = kind
         self.target = target
         self.text = text
@@ -61,9 +64,12 @@ public struct Step: Codable, Sendable, Equatable {
         self.unless = unless
         self.at = at
         self.path = path
+        self.sensitiveFindings = sensitiveFindings
     }
 
-    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path }
+    enum CodingKeys: String, CodingKey {
+        case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, sensitiveFindings
+    }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -80,6 +86,7 @@ public struct Step: Codable, Sendable, Equatable {
         // without one (missingField), rather than making the whole step unreadable.
         at = (try? container.decodeIfPresent([Double].self, forKey: .at)) ?? nil
         path = (try? container.decodeIfPresent([[Double]].self, forKey: .path)) ?? nil
+        sensitiveFindings = try container.decodeIfPresent([SensitiveDataScanner.Finding].self, forKey: .sensitiveFindings) ?? []
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -95,11 +102,12 @@ public struct Step: Codable, Sendable, Equatable {
         if !unless.isEmpty { try container.encode(unless, forKey: .unless) }
         try container.encodeIfPresent(at, forKey: .at)
         try container.encodeIfPresent(path, forKey: .path)
+        if !sensitiveFindings.isEmpty { try container.encode(sensitiveFindings, forKey: .sensitiveFindings) }
     }
 
     /// A short human description used in the HUD, the Guard card and Jev's risk question.
     public var summary: String {
-        switch kind {
+        let base: String = switch kind {
         case .openApp: "Open \(app ?? "app")"
         case .click: "Click \(target ?? "")"
         case .doubleClick: "Double-click \(target ?? "")"
@@ -112,6 +120,8 @@ public struct Step: Codable, Sendable, Equatable {
         case .drag: "Drag in \(target ?? "") (\(path?.count ?? 0) points)"
         case .say: text ?? ""
         }
+        guard !sensitiveFindings.isEmpty else { return base }
+        return "\(base) [Sensitive: \(SensitiveDataScanner.summary(of: sensitiveFindings))]"
     }
 
     /// The step with `at` and `path` turned from pixels of the screenshot the Brain was sent (`image`) into fractions
@@ -137,22 +147,24 @@ public struct Step: Codable, Sendable, Equatable {
         return step
     }
 
-    /// `summary` for traces and logs: the text a typing step types shows as its length only (`redacted`).
+    /// `summary` for traces and logs: the text a typing step types shows as its length only (`redacted`), and any
+    /// remaining sensitive data in other fields is masked (`SensitiveDataScanner.redact(in:)`).
     public var redactedSummary: String {
-        guard kind == .type else { return summary }
+        guard kind == .type else { return SensitiveDataScanner.redact(in: summary) }
         var redacted = self
         redacted.text = Self.redacted(text ?? "")
-        return redacted.summary
+        return SensitiveDataScanner.redact(in: redacted.summary)
     }
 
     /// `redactedSummary` for a step of a task that types `typed` (`Plan.typedTexts`): each of those that the step's own
-    /// words quote (a done condition, a target, a said line) shows as its length only too (`redacting`).
+    /// words quote (a done condition, a target, a said line) shows as its length only too (`redacting`), and any
+    /// sensitive data read from screen is masked (`SensitiveDataScanner.redact(in:)`).
     public func redactedSummary(typed: some Collection<String>) -> String {
         var redacted = self
-        redacted.target = target.map { Self.redacting(typed, in: $0) }
-        redacted.app = app.map { Self.redacting(typed, in: $0) }
-        redacted.doneWhen = doneWhen.map { Self.redacting(typed, in: $0) }
-        if kind != .type { redacted.text = text.map { Self.redacting(typed, in: $0) } }
+        redacted.target = target.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        redacted.app = app.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        redacted.doneWhen = doneWhen.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        if kind != .type { redacted.text = text.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) } }
         return redacted.redactedSummary
     }
 

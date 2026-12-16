@@ -12,8 +12,13 @@ enum EventTrace {
         FileHandle.standardError.write(Data((String(format: "[trace %7.0f ms] ", ms) + line + "\n").utf8))
     }
 
+    private static func clean(_ text: String, typed: Set<String>) -> String {
+        SensitiveDataScanner.redact(in: Step.redacting(typed, in: text))
+    }
+
     /// `tracker` follows the texts the task so far types (`TypedTexts`), which every line shows as their length only,
     /// wherever it quotes one: a step's done condition or target, a failure reason, a note, the reply, a label.
+    /// Any remaining sensitive data read from screen is masked (`SensitiveDataScanner.redact(in:)`).
     static func line(_ event: PilotEvent, typed tracker: inout TypedTexts) -> String {
         tracker.follow(event)
         let typed = tracker.texts
@@ -26,10 +31,10 @@ enum EventTrace {
         case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: typed))"
         case .stepFinished(let index): return "step \(index + 1) finished"
         case .target(let rect, let label):
-            return "target \(label.map { Step.redacting(typed, in: $0) } ?? "-") \(describe(rect))"
+            return "target \(label.map { clean($0, typed: typed) } ?? "-") \(describe(rect))"
         case .annotation(let rect, let label):
-            return "annotation \"\(Step.redacting(typed, in: label))\" \(describe(rect))"
-        case .reply(let text): return "reply: \(Step.redacting(typed, in: text))"
+            return "annotation \"\(clean(label, typed: typed))\" \(describe(rect))"
+        case .reply(let text): return "reply: \(clean(text, typed: typed))"
         case .confirm(let step): return "confirm: \(step.redactedSummary(typed: typed))"
         case .timing(let timing):
             if timing.kind == .brain {
@@ -40,12 +45,12 @@ enum EventTrace {
                 + "ground \(ms(timing.ground)) ms, act \(ms(timing.act)) ms"
                 + (timing.usage.map { ", jev \($0.input) in / \($0.output) out" } ?? "")
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
-        case .note(let note): return "note: \(Step.redacting(typed, in: note))"
+        case .note(let note): return "note: \(clean(note, typed: typed))"
         case .outcome(let outcome):
             switch outcome {
-            case .done(let reply): return "outcome DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")
-            case .failed(let message): return "outcome FAILED: \(Step.redacting(typed, in: message))"
-            case .stopped(let message): return "outcome STOPPED: \(message)"
+            case .done(let reply): return "outcome DONE" + (reply.map { ": \(clean($0, typed: typed))" } ?? "")
+            case .failed(let message): return "outcome FAILED: \(clean(message, typed: typed))"
+            case .stopped(let message): return "outcome STOPPED: \(clean(message, typed: typed))"
             }
         case .venue(.foreground): return "venue front"
         case .venue(.background(let target)): return "venue background \(target.app.name) window \(target.windowID)"

@@ -224,7 +224,7 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         self.interactive = interactive
     }
 
-    /// The question about `step`, which names it as the type's doc says.
+    /// The question about `step`, which names it as the type's doc says. Raw secrets are always masked.
     func question(_ step: Step, mode: ConfirmMode) -> String {
         var shown = step
         if !interactive {
@@ -232,6 +232,9 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
             shown.text = step.text.map(Step.redacted)
             shown.app = step.app.map(Step.redacted)
             shown.doneWhen = step.doneWhen.map(Step.redacted)
+        } else {
+            shown.text = step.text.map(SensitiveDataScanner.redact(in:))
+            shown.target = step.target.map(SensitiveDataScanner.redact(in:))
         }
         switch mode {
         case .explicit: return "\n  ⚠︎ Needs you: \(shown.summary)\n    Allow? [y/N] "
@@ -343,6 +346,10 @@ enum RunCommand {
 /// every line shows as their length only, as `--trace` does, wherever it quotes one: a step's done condition or target,
 /// a failure reason, a note, the reply, a label.
 enum EventText {
+    private static func clean(_ text: String, typed: Set<String>) -> String {
+        SensitiveDataScanner.redact(in: Step.redacting(typed, in: text))
+    }
+
     static func line(_ event: PilotEvent, typed tracker: inout TypedTexts) -> String? {
         tracker.follow(event)
         let typed = tracker.texts
@@ -354,9 +361,9 @@ enum EventText {
                 .joined(separator: "  ")
         case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: typed))"
         case .stepFinished(let index): return "  ✓ step \(index + 1)"
-        case .target(let rect, let label): return "  target \(Step.redacting(typed, in: label ?? "")) \(describe(rect))"
-        case .annotation(let rect, let label): return "  ◎ \(Step.redacting(typed, in: label)) \(describe(rect))"
-        case .reply(let text): return "» \(Step.redacting(typed, in: text))"
+        case .target(let rect, let label): return "  target \(clean(label ?? "", typed: typed)) \(describe(rect))"
+        case .annotation(let rect, let label): return "  ◎ \(clean(label, typed: typed)) \(describe(rect))"
+        case .reply(let text): return "» \(clean(text, typed: typed))"
         case .confirm: return nil
         case .timing(let timing):
             if timing.kind == .brain {
@@ -364,12 +371,12 @@ enum EventText {
             }
             return "  \(timing.kind.rawValue): observe \(f(ms(timing.observe), 1)) ms · jev \(f(ms(timing.reflex))) ms · ground \(f(ms(timing.ground), 1)) ms · act \(f(ms(timing.act), 1)) ms"
         case .usage(let usage): return "jev usage: \(usage.input) in / \(usage.output) out tokens"
-        case .note(let note): return "  (\(Step.redacting(typed, in: note)))"
+        case .note(let note): return "  (\(clean(note, typed: typed)))"
         case .outcome(let outcome):
             switch outcome {
-            case .done(let reply): return "DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")
-            case .failed(let message): return "FAILED: \(Step.redacting(typed, in: message))"
-            case .stopped(let message): return "STOPPED: \(message)"
+            case .done(let reply): return "DONE" + (reply.map { ": \(clean($0, typed: typed))" } ?? "")
+            case .failed(let message): return "FAILED: \(clean(message, typed: typed))"
+            case .stopped(let message): return "STOPPED: \(clean(message, typed: typed))"
             }
         case .venue(.foreground): return "venue: in front"
         case .venue(.background(let target)): return "venue: \(target.app.name) in the background (window \(target.windowID))"

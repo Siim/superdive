@@ -193,4 +193,36 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
         #expect(await asking.value == false)
         #expect(!monitor.passive)
     }
+
+    @Test func traceCLIAndTerminalGuardNeverLeakRawSensitiveData() {
+        let rawCard = "4111 1111 1111 1111"
+        let rawKey = ["sk-", "ant-", "api03-1234567890abcdef1234567890"].joined()
+        let finding = SensitiveDataScanner.Finding(category: .cardNumber, maskedSnippet: "•••• 1111",
+                                                   redactionTag: "[redacted card ••••1111]")
+        let confirmStep = Step(kind: .type, target: "the message body",
+                               text: "card [redacted card ••••1111]", sensitiveFindings: [finding])
+        let events: [PilotEvent] = [
+            .plan(Plan(steps: [Step(kind: .say, text: "Found key \(rawKey)")])),
+            .confirm(confirmStep),
+            .reply("Card \(rawCard) and key \(rawKey)"),
+            .note("Saw \(rawKey) on screen"),
+            .outcome(.done("Card \(rawCard)")),
+            .outcome(.failed("Failed near \(rawKey)")),
+        ]
+        var traced = TypedTexts(), printed = TypedTexts()
+        let lines = events.map { EventTrace.line($0, typed: &traced) } + events.compactMap { EventText.line($0, typed: &printed) }
+        for line in lines {
+            #expect(!line.contains(rawCard), "raw card leaked: \(line)")
+            #expect(!line.contains(rawKey), "raw key leaked: \(line)")
+        }
+        #expect(lines.contains { $0.contains("[Sensitive: Card number (•••• 1111)]") }, "\(lines)")
+        #expect(lines.contains("reply: Card [redacted card ••••1111] and key [redacted API key]"))
+        #expect(lines.contains("» Card [redacted card ••••1111] and key [redacted API key]"))
+
+        let terminal = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: true)
+        let question = terminal.question(Step(kind: .type, text: "card \(rawCard)", sensitiveFindings: [finding]),
+                                         mode: .explicit)
+        #expect(!question.contains(rawCard), "\(question)")
+        #expect(question.contains("Card number (•••• 1111)"), "\(question)")
+    }
 }

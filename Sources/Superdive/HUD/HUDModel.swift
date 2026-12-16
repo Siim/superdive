@@ -8,6 +8,7 @@ import enum SuperdiveCore.StepKind
 import enum SuperdiveCore.Outcome
 import struct SuperdiveCore.Usage
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.SensitiveDataScanner
 import enum SuperdiveCore.VoiceMode
 
 /// What the HUD is showing.
@@ -415,7 +416,7 @@ final class HUDModel {
                 teachLabel = label
             }
         case .reply(let text):
-            reply = text
+            reply = SensitiveDataScanner.redact(in: text)
         case .confirm(let step):
             showReview(for: step)
         case .timing, .usage, .note:
@@ -508,7 +509,7 @@ final class HUDModel {
         planExpanded = false
         countdownTask?.cancel()
         countdown = nil
-        if case .countdown(let duration) = session.confirmMode {
+        if case .countdown(let duration) = session.confirmMode, review?.sensitiveFindings.isEmpty ?? true {
             let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             countdown = (Date().addingTimeInterval(seconds), seconds)
             countdownTask = Task { [weak self] in
