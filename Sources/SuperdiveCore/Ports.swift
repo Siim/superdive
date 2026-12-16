@@ -27,6 +27,9 @@ public protocol Eyes: Sendable {
     func crop(_ region: CGRect) async throws -> Frame
     /// Whether anything inside `region` (global points; nil means anywhere) changed in frames after `sequence`.
     func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool
+    /// Bounding box in global CoreGraphics points (y down) enclosing all display regions that changed after `sequence`,
+    /// or nil when nothing changed or dirty-rect history is unavailable.
+    func dirtyRect(since sequence: UInt64) async -> CGRect?
 }
 
 extension Eyes {
@@ -36,6 +39,8 @@ extension Eyes {
         try await switchDisplay(to: display)
         return try await observe(after: after, detail: detail)
     }
+
+    public func dirtyRect(since sequence: UInt64) async -> CGRect? { nil }
 }
 
 /// Accessibility reads, bounded by short messaging timeouts. Implemented in SuperdiveMac.

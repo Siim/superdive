@@ -53,8 +53,16 @@ public enum ScribeCodec {
         for term in keyterms(config.keyterms) {
             items.append(("keyterms", term))
         }
+        var query = ""
+        query.reserveCapacity(items.count * 24)
+        for index in items.indices {
+            if index > 0 { query.append("&") }
+            query.append(encode(items[index].0))
+            query.append("=")
+            query.append(encode(items[index].1))
+        }
         var components = URLComponents(url: config.endpoint, resolvingAgainstBaseURL: false)!
-        components.percentEncodedQuery = items.map { "\(encode($0.0))=\(encode($0.1))" }.joined(separator: "&")
+        components.percentEncodedQuery = query
         return components.url!
     }
 
@@ -75,23 +83,64 @@ public enum ScribeCodec {
         return kept
     }
 
+    @inline(__always)
+    private static func isForbiddenKeytermCharacter(_ ch: Character) -> Bool {
+        switch ch {
+        case "<", ">", "{", "}", "[", "]", "\\": true
+        default: false
+        }
+    }
+
     /// Cleans `terms` and keeps as many as fit Scribe's limits, in order: whitespace collapsed, forbidden characters
     /// removed, case-insensitive duplicates and terms too long or with too many words dropped.
     public static func keyterms(_ terms: [String]) -> [String] {
+        let initialCap = min(terms.count, maxKeyterms)
         var kept: [String] = []
-        var seen = Set<String>()
+        kept.reserveCapacity(initialCap)
+        var seen = Set<String>(minimumCapacity: initialCap)
         var total = 0
+        var term = ""
         for raw in terms {
             guard kept.count < maxKeyterms else { break }
-            let words = String(raw.filter { !forbiddenKeytermCharacters.contains($0) })
-                .split(whereSeparator: \.isWhitespace)
-            let term = words.joined(separator: " ")
-            guard !term.isEmpty, term.count <= maxKeytermLength, words.count <= maxKeytermWords,
-                  total + term.count <= maxKeytermCharactersTotal,
+            term.removeAll(keepingCapacity: true)
+            var wordCount = 0
+            var charCount = 0
+            var inWord = false
+            var exceeded = false
+            for ch in raw {
+                if isForbiddenKeytermCharacter(ch) { continue }
+                if ch.isWhitespace {
+                    inWord = false
+                } else {
+                    if !inWord {
+                        wordCount += 1
+                        if wordCount > maxKeytermWords {
+                            exceeded = true
+                            break
+                        }
+                        if wordCount > 1 {
+                            charCount += 1
+                            if charCount > maxKeytermLength {
+                                exceeded = true
+                                break
+                            }
+                            term.append(" ")
+                        }
+                        inWord = true
+                    }
+                    charCount += 1
+                    if charCount > maxKeytermLength {
+                        exceeded = true
+                        break
+                    }
+                    term.append(ch)
+                }
+            }
+            guard !exceeded, charCount > 0, total + charCount <= maxKeytermCharactersTotal,
                   seen.insert(term.lowercased()).inserted
             else { continue }
             kept.append(term)
-            total += term.count
+            total += charCount
         }
         return kept
     }
@@ -147,84 +196,252 @@ public enum ScribeCodec {
 
     // MARK: Client messages
 
+    private static let audioChunkPrefixUTF8: [UInt8] = Array("{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"".utf8)
+    private static let audioChunkSuffixFalseUTF8: [UInt8] = Array("\",\"commit\":false,\"sample_rate\":\(ScribeConfig.sampleRate)}".utf8)
+    private static let audioChunkSuffixTrueUTF8: [UInt8] = Array("\",\"commit\":true,\"sample_rate\":\(ScribeConfig.sampleRate)}".utf8)
+    private static let emptyAudioChunkJSON = "{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"\",\"commit\":false,\"sample_rate\":\(ScribeConfig.sampleRate)}"
+    private static let commitChunkJSON = "{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"\",\"commit\":true,\"sample_rate\":\(ScribeConfig.sampleRate)}"
+    private static let base64Table: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+
     /// One `input_audio_chunk` carrying 16 kHz mono Int16 little-endian PCM.
     public static func audioChunk(_ pcm: Data, commit: Bool = false) -> String {
-        #"{"message_type":"input_audio_chunk","audio_base_64":"\#(pcm.base64EncodedString())","commit":\#(commit),"sample_rate":\#(ScribeConfig.sampleRate)}"#
+        let count = pcm.count
+        guard count > 0 else { return commit ? commitChunkJSON : emptyAudioChunkJSON }
+
+        let prefix = audioChunkPrefixUTF8
+        let suffix = commit ? audioChunkSuffixTrueUTF8 : audioChunkSuffixFalseUTF8
+        let base64Length = ((count + 2) / 3) * 4
+        let totalLength = prefix.count + base64Length + suffix.count
+
+        // Single exact-sized allocation: writes the JSON envelope and RFC 4648 Base64 directly into the UTF-8 buffer.
+        return String(unsafeUninitializedCapacity: totalLength) { dst in
+            let dstBase = dst.baseAddress!
+            prefix.withUnsafeBufferPointer { src in
+                UnsafeMutableRawPointer(dstBase).copyMemory(from: src.baseAddress!, byteCount: src.count)
+            }
+
+            var outIndex = prefix.count
+            pcm.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                base64Table.withUnsafeBufferPointer { tableBuf in
+                    let table = tableBuf.baseAddress!
+                    let fullEnd = (count / 3) * 3
+                    var i = 0
+                    while i < fullEnd {
+                        let b0 = Int(src.load(fromByteOffset: i, as: UInt8.self))
+                        let b1 = Int(src.load(fromByteOffset: i &+ 1, as: UInt8.self))
+                        let b2 = Int(src.load(fromByteOffset: i &+ 2, as: UInt8.self))
+                        let triple = (b0 << 16) | (b1 << 8) | b2
+                        dstBase[outIndex] = table[(triple >> 18) & 0x3F]
+                        dstBase[outIndex &+ 1] = table[(triple >> 12) & 0x3F]
+                        dstBase[outIndex &+ 2] = table[(triple >> 6) & 0x3F]
+                        dstBase[outIndex &+ 3] = table[triple & 0x3F]
+                        i &+= 3
+                        outIndex &+= 4
+                    }
+                    let rem = count - fullEnd
+                    if rem == 1 {
+                        let b0 = Int(src.load(fromByteOffset: i, as: UInt8.self))
+                        dstBase[outIndex] = table[b0 >> 2]
+                        dstBase[outIndex &+ 1] = table[(b0 & 0x03) << 4]
+                        dstBase[outIndex &+ 2] = 0x3D // '='
+                        dstBase[outIndex &+ 3] = 0x3D // '='
+                        outIndex &+= 4
+                    } else if rem == 2 {
+                        let b0 = Int(src.load(fromByteOffset: i, as: UInt8.self))
+                        let b1 = Int(src.load(fromByteOffset: i &+ 1, as: UInt8.self))
+                        dstBase[outIndex] = table[b0 >> 2]
+                        dstBase[outIndex &+ 1] = table[((b0 & 0x03) << 4) | (b1 >> 4)]
+                        dstBase[outIndex &+ 2] = table[(b1 & 0x0F) << 2]
+                        dstBase[outIndex &+ 3] = 0x3D // '='
+                        outIndex &+= 4
+                    }
+                }
+            }
+
+            suffix.withUnsafeBufferPointer { src in
+                UnsafeMutableRawPointer(dstBase.advanced(by: outIndex)).copyMemory(from: src.baseAddress!, byteCount: src.count)
+            }
+            return outIndex + suffix.count
+        }
     }
 
     /// An empty `input_audio_chunk` that commits the current segment.
     public static func commitChunk() -> String {
-        audioChunk(Data(), commit: true)
+        commitChunkJSON
     }
 
     /// Replaces the session's keyterms. Answered by `keyterms_updated` or `keyterms_update_rejected`.
     public static func updateKeyterms(_ terms: [String]) -> String {
-        struct Message: Encodable {
-            let message_type = "update_keyterms"
-            let keyterms: [String]
+        let cleaned = keyterms(terms)
+        let totalUTF8 = cleaned.reduce(0) { $0 + $1.utf8.count }
+        var out = ""
+        out.reserveCapacity(46 + totalUTF8 + cleaned.count * 3)
+        out.append(#"{"message_type":"update_keyterms","keyterms":["#)
+        for index in cleaned.indices {
+            if index > 0 { out.append(",") }
+            out.append("\"")
+            appendJSONEscaped(cleaned[index], to: &out)
+            out.append("\"")
         }
-        let data = try! JSONEncoder().encode(Message(keyterms: keyterms(terms)))
-        return String(decoding: data, as: UTF8.self)
+        out.append("]}")
+        return out
+    }
+
+    private static let hexDigits: [Unicode.Scalar] = Array("0123456789abcdef".unicodeScalars)
+
+    private static func appendJSONEscaped(_ string: String, to out: inout String) {
+        let needsEscape = string.utf8.contains { $0 == 0x22 || $0 == 0x5C || $0 < 0x20 }
+        if !needsEscape {
+            out.append(string)
+            return
+        }
+        for scalar in string.unicodeScalars {
+            switch scalar.value {
+            case 0x22: out.append("\\\"")
+            case 0x5C: out.append("\\\\")
+            case 0x08: out.append("\\b")
+            case 0x0C: out.append("\\f")
+            case 0x0A: out.append("\\n")
+            case 0x0D: out.append("\\r")
+            case 0x09: out.append("\\t")
+            case 0x00..<0x20:
+                let v = Int(scalar.value)
+                out.append("\\u00")
+                out.unicodeScalars.append(hexDigits[v >> 4])
+                out.unicodeScalars.append(hexDigits[v & 0xF])
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
     }
 
     // MARK: Server messages
 
-    private struct Incoming: Decodable {
-        var message_type: String?
-        var text: String?
-        var error: String?
-        var warning: String?
-        var reason: String?
-        var detail: String?
-        var words: [ScribeWord]?
-        var turn_probability: Double?
+    /// Decodes only the fields required by `message_type`, skipping unused keys and arrays on ignored message types.
+    private struct DecodedPayload: Decodable {
+        let event: TranscriptEvent?
+        let turnProbability: Double?
+
+        private enum CodingKeys: String, CodingKey {
+            case messageType = "message_type"
+            case text
+            case error
+            case warning
+            case reason
+            case detail
+            case words
+            case turnProbability = "turn_probability"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            guard let type = try container.decodeIfPresent(String.self, forKey: .messageType) else {
+                event = nil
+                turnProbability = nil
+                return
+            }
+            switch type {
+            case "partial_transcript":
+                event = .partial(try container.decodeIfPresent(String.self, forKey: .text) ?? "")
+                turnProbability = try container.decodeIfPresent(Double.self, forKey: .turnProbability)
+            case "committed_transcript":
+                event = .committed(try container.decodeIfPresent(String.self, forKey: .text) ?? "")
+                turnProbability = nil
+            case "session_started":
+                event = .started
+                turnProbability = nil
+            case "committed_transcript_with_timestamps":
+                let text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+                let words = try container.decodeIfPresent([ScribeWord].self, forKey: .words) ?? []
+                event = .committedWords(text, words)
+                turnProbability = nil
+            case "warning":
+                event = .warning(try container.decodeIfPresent(String.self, forKey: .warning) ?? "")
+                turnProbability = nil
+            case "keyterms_update_rejected":
+                let reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? "unknown"
+                let detail = try container.decodeIfPresent(String.self, forKey: .detail) ?? ""
+                event = .warning("Keyterms rejected (\(reason)): \(detail)")
+                turnProbability = nil
+            default:
+                if let kind = ScribeErrorKind(rawValue: type), kind != .connection {
+                    event = .error(kind, try container.decodeIfPresent(String.self, forKey: .error) ?? "")
+                } else {
+                    event = nil
+                }
+                turnProbability = nil
+            }
+        }
     }
 
-    /// Decodes one server message. Returns nil for message types Superdive does not use, unknown types and
-    /// malformed text, so a protocol addition never breaks a session.
-    public static func decode(_ text: String) -> TranscriptEvent? {
-        decode(Data(text.utf8))
+    private static func startsWithJSONObject(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        for b in bytes {
+            switch b {
+            case 0x20, 0x09, 0x0A, 0x0D: continue
+            case 0x7B: return true // '{'
+            default: return false
+            }
+        }
+        return false
     }
 
-    public static func decode(_ data: Data) -> TranscriptEvent? {
-        decodeAll(data).first
+    private static func decodePayload(_ data: Data) -> DecodedPayload? {
+        guard !data.isEmpty else { return nil }
+        let isObject = data.withUnsafeBytes { raw -> Bool in
+            for b in raw {
+                switch b {
+                case 0x20, 0x09, 0x0A, 0x0D: continue
+                case 0x7B: return true
+                default: return false
+                }
+            }
+            return false
+        }
+        guard isObject else { return nil }
+        return try? JSONDecoder().decode(DecodedPayload.self, from: data)
     }
 
-    /// Every event in one server message: a partial transcript with a `turn_probability` is `.partial` then `.turn`.
-    public static func decodeAll(_ text: String) -> [TranscriptEvent] {
-        decodeAll(Data(text.utf8))
+    private static func decodePayload(_ text: String) -> DecodedPayload? {
+        guard !text.isEmpty else { return nil }
+        var decoded: DecodedPayload?
+        let usedContiguous = text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            guard startsWithJSONObject(buf), let base = buf.baseAddress else { return true }
+            let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: buf.count, deallocator: .none)
+            decoded = try? JSONDecoder().decode(DecodedPayload.self, from: view)
+            return true
+        }
+        if usedContiguous == true {
+            return decoded
+        }
+        return decodePayload(Data(text.utf8))
     }
 
-    public static func decodeAll(_ data: Data) -> [TranscriptEvent] {
-        guard let message = try? JSONDecoder().decode(Incoming.self, from: data) else { return [] }
-        guard let event = event(message) else { return [] }
-        if case .partial = event, let probability = message.turn_probability, probability.isFinite {
+    private static func events(from payload: DecodedPayload?) -> [TranscriptEvent] {
+        guard let payload, let event = payload.event else { return [] }
+        if case .partial = event, let probability = payload.turnProbability, probability.isFinite {
             return [event, .turn(min(1, max(0, probability)))]
         }
         return [event]
     }
 
-    private static func event(_ message: Incoming) -> TranscriptEvent? {
-        guard let type = message.message_type else { return nil }
-        switch type {
-        case "session_started":
-            return .started
-        case "partial_transcript":
-            return .partial(message.text ?? "")
-        case "committed_transcript":
-            return .committed(message.text ?? "")
-        case "committed_transcript_with_timestamps":
-            return .committedWords(message.text ?? "", message.words ?? [])
-        case "warning":
-            return .warning(message.warning ?? "")
-        case "keyterms_update_rejected":
-            return .warning("Keyterms rejected (\(message.reason ?? "unknown")): \(message.detail ?? "")")
-        default:
-            if let kind = ScribeErrorKind(rawValue: type), kind != .connection {
-                return .error(kind, message.error ?? "")
-            }
-            return nil
-        }
+    /// Decodes one server message. Returns nil for message types Superdive does not use, unknown types and
+    /// malformed text, so a protocol addition never breaks a session.
+    public static func decode(_ text: String) -> TranscriptEvent? {
+        decodePayload(text)?.event
+    }
+
+    public static func decode(_ data: Data) -> TranscriptEvent? {
+        decodePayload(data)?.event
+    }
+
+    /// Every event in one server message: a partial transcript with a `turn_probability` is `.partial` then `.turn`.
+    public static func decodeAll(_ text: String) -> [TranscriptEvent] {
+        events(from: decodePayload(text))
+    }
+
+    public static func decodeAll(_ data: Data) -> [TranscriptEvent] {
+        events(from: decodePayload(data))
     }
 
     // MARK: Errors
@@ -246,6 +463,9 @@ public enum ScribeCodec {
     }
 
     static func clip(_ text: String, to limit: Int) -> String {
+        if !text.contains(where: \.isNewline) {
+            return text.count <= limit ? text : String(text.prefix(limit - 1)) + "…"
+        }
         let flat = text.split(whereSeparator: \.isNewline).joined(separator: " ")
         return flat.count <= limit ? flat : String(flat.prefix(limit - 1)) + "…"
     }

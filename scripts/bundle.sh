@@ -35,6 +35,15 @@ cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$APP/Contents/Info.plist" 2>/dev/null \
     || /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon" "$APP/Contents/Info.plist"
 
+# MLX Apple Silicon Metal shader library (content-hashed cache in .build/mlx-metallib-cache/).
+# MLX searches colocated `mlx.metallib` beside the executable first (`device.cpp:load_default_library`).
+# Inside Superdive.app we place the real metallib in Contents/Resources/ and symlink Contents/MacOS/mlx.metallib
+# -> ../Resources/mlx.metallib so codesign seals both cleanly in CodeResources (without nested-code errors or
+# xattrs on a non-Mach-O file in Contents/MacOS/) and avoids duplicating 4.4 MB inside the app bundle.
+scripts/build-mlx-metallib.sh "dist/mlx.metallib"
+cp "dist/mlx.metallib" "$APP/Contents/Resources/mlx.metallib"
+ln -s "../Resources/mlx.metallib" "$APP/Contents/MacOS/mlx.metallib"
+
 # Sign with a stable identity, so macOS keeps the privacy permissions across rebuilds: an ad-hoc signature changes with
 # every build, and macOS then forgets Screen Recording and Accessibility. Developer ID first (the one the shipped apps
 # use; its requirement names the team, so grants survive certificate renewals too), then Apple Development.
@@ -58,7 +67,7 @@ else
         --sign "$IDENTITY" "$APP" >/dev/null
     echo "Signed with $(codesign -dvv "$APP" 2>&1 | awk -F= '/^Authority=/ {print $2; exit}')"
 fi
-codesign --verify --strict "$APP"
+codesign --verify --deep --strict "$APP"
 
 # The test app `superdive bgcheck` launches without activation (LaunchServices launches only bundles).
 FIXTURE="dist/BackgroundFixture.app"
@@ -84,4 +93,4 @@ if [[ "$NOTARIZE" == true ]]; then
     ditto -c -k --keepParent "$APP" "$ZIP"
     echo "Notarized and stapled: $APP, $ZIP"
 fi
-echo "Built $APP, $FIXTURE and dist/superdive"
+echo "Built $APP, $FIXTURE, dist/superdive and dist/mlx.metallib"

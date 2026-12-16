@@ -412,6 +412,8 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Whether opening the HUD correction field during a running task keeps keyboard focus in Superdive without
     /// pausing (`.automatic`, holding `type`/`key` steps while non-keyboard steps continue) or pauses the task (`.off`).
     public var keepFocus: KeepFocusMode = .automatic
+    /// Tier 0 Apple Vision OCR fast-path grounding for unambiguous labeled non-risky clicks (~25 ms, zero VLM/Jev call).
+    public var visionOCREnabled: Bool = true
 
     /// Alias for `backgroundModeEnabled`.
     public var backgroundMode: Bool {
@@ -495,6 +497,7 @@ extension PilotSettings {
         if let found = (try? saved.decodeIfPresent(KeepFocusMode.self, forKey: .keepFocus)) ?? nil {
             keepFocus = found
         }
+        try read(.visionOCREnabled, &visionOCREnabled)
         if let legacy = try? decoder.container(keyedBy: LegacyCodingKeys.self) {
             if !saved.contains(.backgroundModeEnabled),
                let value = try legacy.decodeIfPresent(Bool.self, forKey: .backgroundMode) {
@@ -533,6 +536,8 @@ public struct ServiceSettings: Sendable, Equatable, Codable {
     /// Custom quiet window required before reporting the screen settled (used when `speedPreset == .custom`).
     public var settleQuietDuration: Duration = SpeedPreset.defaultSettleQuietDuration
     public var framesPerSecond: Int = 60
+    /// Local-first Apple Silicon Vision, OCR, Ollama, and Tier 1.5 fast planner settings.
+    public var localVision = LocalVisionSettings()
 
     public init() {}
 }
@@ -568,6 +573,9 @@ extension ServiceSettings {
         try read(.glancePixels, &glancePixels)
         try read(.settleQuietDuration, &settleQuietDuration)
         try read(.framesPerSecond, &framesPerSecond)
+        if let decodedLocalVision = (try? saved.decodeIfPresent(LocalVisionSettings.self, forKey: .localVision)) ?? nil {
+            localVision = decodedLocalVision
+        }
 
         if saved.contains(.speedPreset) {
             // An unknown preset from a newer build falls back to `.default` rather than dropping every setting.
@@ -667,6 +675,7 @@ extension ServiceSettings {
         case .custom:
             break
         }
+        effective.visionOCREnabled = localVision.visionOCREnabled
         return effective
     }
 }

@@ -5,6 +5,10 @@ import Synchronization
 
 /// The real adapters, wired once and shared by the app and the CLI.
 public final class Services: Sendable {
+    /// Process-wide MLX model manager shared across `AppModel`, `LiveSessionController`, and `Services` so loaded GPU
+    /// weights stay warm across tasks and Settings/onboarding share live download state.
+    public static let sharedMLXManager = MLXModelManager()
+
     public let eyes: ScreenCaptureEyes
     public let accessibility: AXAccessibility
     public let hands: CGEventHands
@@ -13,8 +17,14 @@ public final class Services: Sendable {
     public let brake: ActionBrake
     public let apps: InstalledApps
     public let jev: JevClient
-    public let reflexes: JevReflexes
+    public let jevReflexes: JevReflexes
+    public let ocr: AppleVisionOCR
+    public let mlxManager: MLXModelManager
+    public let mlxVisionEngine: MLXVisionEngine
+    public let ollamaVisionEngine: OllamaVisionEngine
+    public let reflexes: any Reflexes
     public let service: ServiceSettings
+    private let hasJevKeyValue: Bool
     /// Session-scoped self-test cache for opt-in BG6 simulated native background clicks (runs lazily on first attempt).
     private let backgroundClickSelfTest: SimulatedBackgroundClickSelfTest
 
@@ -28,8 +38,13 @@ public final class Services: Sendable {
 
     public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, actionSpeed: ActionSpeed = .balanced,
                 jevTransport: any HTTPTransport = URLSessionTransport(),
+                mlxManager: MLXModelManager = Services.sharedMLXManager,
                 onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.service = service
+        self.mlxManager = mlxManager
+        let trimmedJevKey = jevKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasKey = trimmedJevKey?.isEmpty == false
+        self.hasJevKeyValue = hasKey
         eyes = ScreenCaptureEyes(settings: service)
         accessibility = .shared
         apps = .shared
@@ -38,16 +53,40 @@ public final class Services: Sendable {
         hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake,
                              onSyntheticPointer: onSyntheticPointer)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: jevTransport)
-        reflexes = JevReflexes(client: jev)
+        let jevRef = JevReflexes(client: jev)
+        self.jevReflexes = jevRef
+        ocr = AppleVisionOCR()
+        let localVision = service.localVision
+        let mlxEngine = MLXVisionEngine(manager: mlxManager)
+        let ollamaEngine = OllamaVisionEngine(
+            baseURLProvider: { localVision.normalizedOllamaURL ?? OllamaVisionEngine.defaultBaseURL },
+            transport: OllamaURLSessionTransport()
+        )
+        self.mlxVisionEngine = mlxEngine
+        self.ollamaVisionEngine = ollamaEngine
+        let mlxReflexes = LocalVisionReflexes(engine: mlxEngine, settings: localVision)
+        let ollamaReflexes = LocalVisionReflexes(engine: ollamaEngine, settings: localVision)
+        self.reflexes = ResilientReflexes(
+            settingsProvider: { localVision },
+            localMLX: mlxReflexes,
+            localMLXReady: { [mlxManager] in
+                let required = localVision.requiredMLXModelIDs
+                return !required.isEmpty && required.allSatisfy { mlxManager.isModelDownloaded($0) }
+            },
+            ollama: ollamaReflexes,
+            jev: jevRef,
+            hasJevKey: { hasKey }
+        )
         backgroundClickSelfTest = SimulatedBackgroundClickSelfTest(poster: LivePrivateClickPoster(),
                                                                    runner: FixtureSelfTestRunner())
     }
 
     public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed,
                             jevTransport: any HTTPTransport = URLSessionTransport(),
+                            mlxManager: MLXModelManager = Services.sharedMLXManager,
                             onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.init(service: service, jevKey: jevKey, actionSpeed: ActionSpeed(cursorSpeed: cursor),
-                  jevTransport: jevTransport, onSyntheticPointer: onSyntheticPointer)
+                  jevTransport: jevTransport, mlxManager: mlxManager, onSyntheticPointer: onSyntheticPointer)
     }
 
     /// Cached `AppClassifier.appClass` lookup so diagnostic logging doesn't re-read app Info.plists on every event.
@@ -62,14 +101,75 @@ public final class Services: Sendable {
         return classified
     }
 
-    /// Pays the first-call costs up front, in parallel: the Jev connection and the first walk of the apps
-    /// that own menu-bar status items (70–190 ms cold). Returns whether Jev answered.
+    /// Pays the first-call costs up front, in parallel: warming the active vision backend (GPU weights if already
+    /// downloaded for MLX, Ollama ping, or Jev TLS) and the first walk of the apps that own menu-bar status items
+    /// (70–190 ms cold). Never downloads models automatically.
     @discardableResult
     public func warmUp() async -> Bool {
         async let extras: Void = accessibility.prepareMenuBarExtras()
-        let jevReady = await jev.prewarm()
+        let visionReady: Bool
+        switch service.localVision.backend {
+        case .localMLX:
+            let required = service.localVision.requiredMLXModelIDs
+            let downloaded = required.filter { mlxManager.isModelDownloaded($0) }
+            if !downloaded.isEmpty {
+                var allWarmed = true
+                for modelID in downloaded {
+                    do {
+                        try await mlxManager.warmUp(modelID: modelID)
+                    } catch {
+                        allWarmed = false
+                    }
+                }
+                visionReady = allWarmed
+            } else if hasJevKeyValue {
+                visionReady = await jev.prewarm()
+            } else {
+                visionReady = false
+            }
+        case .ollama:
+            visionReady = await ollamaVisionEngine.isModelReady(service.localVision.ollamaModel)
+        case .jev:
+            visionReady = await jev.prewarm()
+        }
         await extras
-        return jevReady
+        return visionReady
+    }
+
+    /// Wraps `brain` in Tier 1.5 `HybridLocalFastBrain` when local fast planning is enabled and a local vision backend
+    /// is selected (leaving `NoBrain` untouched).
+    public func wrapFastPlanner(
+        around brain: any Brain,
+        sensitiveApps: @escaping @Sendable () -> [String] = { PilotSettings.builtInSensitiveApps }
+    ) -> any Brain {
+        let localVision = service.localVision
+        guard localVision.fastPlannerEnabled, !(brain is NoBrain) else { return brain }
+        switch localVision.backend {
+        case .localMLX:
+            return HybridLocalFastBrain(
+                fallback: brain,
+                engine: mlxVisionEngine,
+                settingsProvider: { localVision },
+                sensitiveAppsProvider: sensitiveApps
+            )
+        case .ollama:
+            return HybridLocalFastBrain(
+                fallback: brain,
+                engine: ollamaVisionEngine,
+                settingsProvider: { localVision },
+                sensitiveAppsProvider: sensitiveApps
+            )
+        case .jev:
+            return brain
+        }
+    }
+
+    /// Unwraps the underlying `HarnessBrain` from a `HybridLocalFastBrain` wrapper (for prewarm/shutdown lifecycle).
+    public static func underlyingHarnessBrain(of brain: any Brain) -> (any HarnessBrain)? {
+        if let hybrid = brain as? HybridLocalFastBrain {
+            return hybrid.fallback as? any HarnessBrain
+        }
+        return brain as? any HarnessBrain
     }
 
     /// A Pilot over these adapters with the given Brain and review gate. `eyes` replaces `self.eyes`, e.g. with
@@ -81,7 +181,8 @@ public final class Services: Sendable {
                       diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
-                                memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage),
+                                memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
+                                ocr: service.localVision.visionOCREnabled ? ocr : nil),
               settings: service.effectivePilotSettings(from: settings))
     }
 

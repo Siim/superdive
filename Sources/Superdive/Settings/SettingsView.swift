@@ -12,12 +12,21 @@ struct SettingsView: View {
     var computerAudioProblem: () -> String? = { nil }
     /// Clears recent-task memory immediately.
     var forgetRecentTasks: () -> Void = {}
-    /// Speaks a short sample phrase using the current ElevenLabs voice reply settings.
-    var onTestVoice: () -> Void = {}
+    /// Speaks a short sample phrase using the current ElevenLabs voice reply settings for the given language code (or primary).
+    var onTestVoice: (String?) -> Void = { _ in }
     /// Live observable state for the opt-in Mac Remote Relay (`CarPlay & iPhone Remote`).
     var remoteRelayState = RemoteRelayViewState()
     var onRegenerateRemoteQR: @MainActor () async -> Void = {}
     var onRevokeRemoteDevices: @MainActor () async -> Void = {}
+    /// Live observable state and callbacks for Local Vision & Reflexes (`MLX`, `Ollama`, `Jev`, `OCR`).
+    var localVisionState = LocalVisionUIState()
+    var onDownloadVisionModel: @MainActor (String) -> Void = { _ in }
+    var onDownloadActiveVisionProfile: @MainActor () -> Void = {}
+    var onCancelVisionDownloads: @MainActor () -> Void = {}
+    var onDeleteVisionModel: @MainActor (String) -> Void = { _ in }
+    var onWarmUpVision: @MainActor () -> Void = {}
+    var onDetectOllama: @MainActor () -> Void = {}
+    var onOpenVisionDownloadAssistant: @MainActor () -> Void = {}
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
     @State private var newRuleCommand = ""
@@ -361,13 +370,19 @@ struct SettingsView: View {
     }
 
     private var jevSection: some View {
-        Section("Jev") {
-            SuggestedField(title: "Model", text: $settings.service.jevModel, suggestions: ["jev-1.14.0"])
-                .help("Pinned, so an alias update can't change behaviour silently")
-            Stepper(value: $settings.service.framesPerSecond, in: 5...60, step: 1) {
-                LabeledContent("Screen frames per second", value: "\(settings.service.framesPerSecond)")
-            }
-        }
+        LocalVisionSettingsSection(
+            localVision: $settings.service.localVision,
+            jevModel: $settings.service.jevModel,
+            framesPerSecond: $settings.service.framesPerSecond,
+            visionState: localVisionState,
+            onDownloadModel: onDownloadVisionModel,
+            onDownloadActiveProfile: onDownloadActiveVisionProfile,
+            onCancelDownloads: onCancelVisionDownloads,
+            onDeleteModel: onDeleteVisionModel,
+            onWarmUp: onWarmUpVision,
+            onDetectOllama: onDetectOllama,
+            onOpenDownloadAssistant: onOpenVisionDownloadAssistant
+        )
     }
 
     // MARK: Control
@@ -506,28 +521,52 @@ struct SettingsView: View {
             }
             .help("Eleven v4 Turbo is the default with 90+ languages including Estonian and low latency.")
 
-            Picker("Voice", selection: $settings.app.voiceReply.voiceID) {
-                ForEach(VoicePreset.curated) { preset in
-                    Text("\(preset.name) — \(preset.note)").tag(preset.id)
+            let primaryLangCode = VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
+            let secondaryLangCode = VoiceRouting.secondaryLanguages(
+                primarySetting: settings.app.voiceLanguage,
+                secondarySetting: settings.app.secondaryVoiceLanguage
+            ).first
+
+            if let primaryLangCode {
+                let primaryName = Self.languageDisplayName(for: primaryLangCode)
+                languageVoiceControls(
+                    title: "\(primaryName) voice (Primary)",
+                    languageCode: primaryLangCode,
+                    isPrimary: true
+                )
+            } else {
+                Picker("Voice", selection: $settings.app.voiceReply.voiceID) {
+                    ForEach(VoicePreset.curated) { preset in
+                        Text("\(preset.name) — \(preset.note)").tag(preset.id)
+                    }
+                    if VoicePreset.find(id: settings.app.voiceReply.voiceID) == nil {
+                        Text("Custom").tag(settings.app.voiceReply.voiceID)
+                    }
                 }
-                if VoicePreset.find(id: settings.app.voiceReply.voiceID) == nil {
-                    Text("Custom").tag(settings.app.voiceReply.voiceID)
+
+                LabeledContent("Voice ID") {
+                    TextField(
+                        "Voice ID",
+                        text: $settings.app.voiceReply.voiceID,
+                        prompt: Text(VoiceReplySettings.defaultVoiceID)
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .font(.callout.monospaced())
+                    .autocorrectionDisabled()
+                    .accessibilityLabel("Custom ElevenLabs voice ID")
                 }
+                .help("Enter any custom ElevenLabs cloned or library voice ID, or choose a curated voice above.")
             }
 
-            LabeledContent("Voice ID") {
-                TextField(
-                    "Voice ID",
-                    text: $settings.app.voiceReply.voiceID,
-                    prompt: Text(VoiceReplySettings.defaultVoiceID)
+            if let secondaryLangCode {
+                let secondaryName = Self.languageDisplayName(for: secondaryLangCode)
+                languageVoiceControls(
+                    title: "\(secondaryName) voice (Secondary)",
+                    languageCode: secondaryLangCode,
+                    isPrimary: false
                 )
-                .labelsHidden()
-                .textFieldStyle(.roundedBorder)
-                .font(.callout.monospaced())
-                .autocorrectionDisabled()
-                .accessibilityLabel("Custom ElevenLabs voice ID")
             }
-            .help("Enter any custom ElevenLabs cloned or library voice ID, or choose a curated voice above.")
 
             LabeledContent("Speech speed") {
                 HStack(spacing: 8) {
@@ -543,15 +582,80 @@ struct SettingsView: View {
 
             HStack {
                 Spacer()
-                Button("Test voice") {
-                    onTestVoice()
+                if let primaryLangCode, let secondaryLangCode {
+                    Button("Test \(Self.languageDisplayName(for: primaryLangCode))") {
+                        onTestVoice(primaryLangCode)
+                    }
+                    Button("Test \(Self.languageDisplayName(for: secondaryLangCode))") {
+                        onTestVoice(secondaryLangCode)
+                    }
+                } else {
+                    Button("Test voice") {
+                        onTestVoice(primaryLangCode)
+                    }
                 }
             }
         } header: {
             Text("Voice replies & Subtitles")
         } footer: {
-            Text("Subtitles follow your On-screen text colors and size. Spoken answers use your ElevenLabs key and stop immediately whenever you start speaking.")
+            Text("Subtitles follow your On-screen text colors and size. When a secondary language is selected, Superdive automatically picks the matching ElevenLabs voice for each reply. Spoken replies ignore background noise and self-echo while still stopping immediately on “stop”, “wait”, or clear speech.")
         }
+    }
+
+    private static func languageDisplayName(for code: String) -> String {
+        if let match = VoiceRouting.languages.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame }) {
+            return match.name
+        }
+        return Locale.current.localizedString(forLanguageCode: code)?.capitalized ?? code.uppercased()
+    }
+
+    private func voiceIDBinding(for languageCode: String, isPrimary: Bool) -> Binding<String> {
+        Binding(
+            get: {
+                if let override = settings.app.voiceReply.customVoiceID(for: languageCode) {
+                    return override
+                }
+                return isPrimary ? settings.app.voiceReply.voiceID : ""
+            },
+            set: { newValue in
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                settings.app.voiceReply.setVoiceID(trimmed.isEmpty ? nil : trimmed, for: languageCode)
+                if isPrimary, !trimmed.isEmpty {
+                    settings.app.voiceReply.voiceID = trimmed
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func languageVoiceControls(title: String, languageCode: String, isPrimary: Bool) -> some View {
+        let binding = voiceIDBinding(for: languageCode, isPrimary: isPrimary)
+        let current = binding.wrappedValue
+        Picker(title, selection: binding) {
+            if !isPrimary {
+                Text("Same as primary voice").tag("")
+            }
+            ForEach(VoicePreset.curated) { preset in
+                Text("\(preset.name) — \(preset.note)").tag(preset.id)
+            }
+            if !current.isEmpty && VoicePreset.find(id: current) == nil {
+                Text("Custom (\(current.prefix(10))…)").tag(current)
+            }
+        }
+
+        LabeledContent("\(Self.languageDisplayName(for: languageCode)) Voice ID") {
+            TextField(
+                "Voice ID",
+                text: binding,
+                prompt: Text(isPrimary ? VoiceReplySettings.defaultVoiceID : "Paste custom ElevenLabs voice ID")
+            )
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .font(.callout.monospaced())
+            .autocorrectionDisabled()
+            .accessibilityLabel("\(Self.languageDisplayName(for: languageCode)) ElevenLabs voice ID")
+        }
+        .help("Choose a curated ElevenLabs voice or paste any custom cloned/library voice ID for \(Self.languageDisplayName(for: languageCode)) replies.")
     }
 
     private var formattedSpeechSpeed: String {

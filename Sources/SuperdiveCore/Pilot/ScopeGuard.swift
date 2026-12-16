@@ -91,6 +91,16 @@ public enum ScopeGuard {
         var aliases: [String]
     }
 
+    private struct SensitivePrefixEntry: Sendable {
+        var prefix: String
+        var canonical: String
+    }
+
+    private struct MultiWordSensitiveAlias: Sendable {
+        var parts: [String]
+        var canonical: String
+    }
+
     private static let builtInSensitiveCatalog: [SensitiveEntry] = [
         SensitiveEntry(canonical: "terminal", bundleIDs: ["com.apple.Terminal"],
                        aliases: ["terminal", "command line", "shell", "terminali", "terminalist", "käsurea", "käsurida"]),
@@ -116,15 +126,71 @@ public enum ScopeGuard {
                        aliases: ["disk utility", "ketta utiliit", "kettautiliit", "ketta utiliidi", "kettautiliidi"]),
     ]
 
+    private static let builtInSensitiveAppSet: Set<String> = Set(PilotSettings.builtInSensitiveApps)
+
+    private static let builtInSensitiveBundleExact: [String: String] = {
+        var map: [String: String] = [:]
+        for entry in builtInSensitiveCatalog {
+            for id in entry.bundleIDs where map[id] == nil {
+                map[id] = entry.canonical
+            }
+        }
+        return map
+    }()
+
+    private static let builtInSensitiveBundlePrefixes: [SensitivePrefixEntry] = builtInSensitiveCatalog.flatMap { entry in
+        entry.bundleIDs.map { SensitivePrefixEntry(prefix: $0 + ".", canonical: entry.canonical) }
+    }
+
+    private static let builtInSensitiveAliasExact: [String: String] = {
+        var map: [String: String] = [:]
+        for entry in builtInSensitiveCatalog {
+            if map[entry.canonical] == nil { map[entry.canonical] = entry.canonical }
+            for alias in entry.aliases where map[alias] == nil {
+                map[alias] = entry.canonical
+            }
+        }
+        return map
+    }()
+
+    private static let builtInSensitiveAliasPrefixes: [SensitivePrefixEntry] = builtInSensitiveCatalog.flatMap { entry in
+        entry.aliases.map { SensitivePrefixEntry(prefix: $0 + " ", canonical: entry.canonical) }
+    }
+
+    private static let sensitiveSingleWordAliases: [String: String] = {
+        var map: [String: String] = [:]
+        for entry in builtInSensitiveCatalog {
+            for alias in entry.aliases {
+                if !alias.utf8.contains(0x20) {
+                    map[alias] = entry.canonical
+                }
+            }
+        }
+        return map
+    }()
+
+    private static let sensitiveMultiWordAliasesByFirst: [String: [MultiWordSensitiveAlias]] = {
+        var map: [String: [MultiWordSensitiveAlias]] = [:]
+        for entry in builtInSensitiveCatalog {
+            for alias in entry.aliases where alias.utf8.contains(0x20) {
+                let parts = alias.split(separator: " ").map(String.init)
+                if let first = parts.first {
+                    map[first, default: []].append(MultiWordSensitiveAlias(parts: parts, canonical: entry.canonical))
+                }
+            }
+        }
+        return map
+    }()
+
     // MARK: Request analysis
 
     /// Infers what high-impact actions `request` puts in scope from the user's own words.
     public static func scope(for request: String) -> RequestScope {
         let segments = extractUserSegments(from: request)
-        let userText = segments.joined(separator: " ")
-        let allTokens = segments.flatMap { tokenize(Grammar.normalize($0)) }
+        let userText = segments.count == 1 ? segments[0] : segments.joined(separator: " ")
 
         let destinations = Set(extractDestinations(from: userText))
+        var requestTokens: Set<String> = []
         var authorized: Set<ScopeImpact> = []
         var namedSensitive: Set<String> = []
         var namedComms: Set<String> = []
@@ -136,17 +202,30 @@ public enum ScopeGuard {
         var allowsAddress = false
         var anyMutating = false
         var anyTellOther = false
+        var firstNormalized = ""
+        var firstTokens: [String] = []
 
-        for segment in segments {
+        for (segIndex, segment) in segments.enumerated() {
             let segNormalized = Grammar.normalize(segment)
             let clauses = tokenizeClauses(segNormalized)
-            let segTokens = clauses.flatMap { $0 }
+            let segTokens: [String]
+            if clauses.count == 1 {
+                segTokens = clauses[0]
+            } else {
+                segTokens = clauses.flatMap { $0 }
+            }
+            if segIndex == 0 {
+                firstNormalized = segNormalized
+                firstTokens = segTokens
+            }
             guard !segTokens.isEmpty else { continue }
+            for token in segTokens {
+                requestTokens.insert(token)
+            }
 
-            namedComms.formUnion(matchedCommunicationApps(tokens: segTokens))
+            collectCommunicationApps(tokens: segTokens, into: &namedComms)
 
-            let segSensitive = matchedSensitiveApps(in: clauses)
-            let revokedSensitive = explicitlyNegatedSensitiveApps(in: clauses)
+            let (segSensitive, revokedSensitive) = scanSensitiveApps(in: clauses)
             namedSensitive.subtract(revokedSensitive)
             namedSensitive.formUnion(segSensitive)
             if !namedSensitive.isEmpty {
@@ -167,7 +246,7 @@ public enum ScopeGuard {
 
             // A non-mutating clarification after a locator ("where is Export?" -> "no, the one on the right") stays locator-only.
             if sawLocator && segAuthorized.isEmpty && !segMutating && !segTellOther
-                && extractDestinations(from: segment).isEmpty {
+                && (destinations.isEmpty || extractDestinations(from: segment).isEmpty) {
                 continue
             }
             allLocatorOnly = false
@@ -190,17 +269,22 @@ public enum ScopeGuard {
             if segMutating { anyMutating = true }
             if segTellOther { anyTellOther = true }
 
-            if containsAnyWord(segTokens, searchWords)
-                || clauses.contains(where: { hasAffirmativePhrase(["look", "up"], in: $0) }) {
-                allowsSearch = true
+            if !allowsSearch {
+                if containsAnyWord(segTokens, searchWords)
+                    || clauses.contains(where: { hasAffirmativePhrase(lookUpPhrase, in: $0) }) {
+                    allowsSearch = true
+                }
             }
-            if navigationPrefixes.contains(where: segNormalized.hasPrefix)
-                || containsAnyWord(segTokens, ["navigate", "visit", "browse", "website", "url",
-                                               "külasta", "veebileht", "veebilehe", "veebisait", "brauser"]) {
-                allowsNav = true
+            if !allowsNav {
+                if navigationPrefixes.contains(where: segNormalized.hasPrefix)
+                    || containsAnyWord(segTokens, navigationWords) {
+                    allowsNav = true
+                }
             }
-            if containsAnyWord(segTokens, addressIntentWords) || hasEstonianHyphenatedEmail(in: segTokens) {
-                allowsAddress = true
+            if !allowsAddress {
+                if containsAnyWord(segTokens, addressIntentWords) || hasEstonianHyphenatedEmail(in: segTokens) {
+                    allowsAddress = true
+                }
             }
         }
 
@@ -213,14 +297,15 @@ public enum ScopeGuard {
             allowsAddress = false
         }
 
-        let isReadOnly = classifyReadOnly(segments: segments, locatorOnly: locatorOnly, authorized: authorized,
+        let isReadOnly = classifyReadOnly(hasSegments: !segments.isEmpty, firstNormalized: firstNormalized,
+                                          firstTokens: firstTokens, locatorOnly: locatorOnly, authorized: authorized,
                                           destinations: destinations, anyMutating: anyMutating, anyTellOther: anyTellOther)
 
         return RequestScope(request: userText, isReadOnly: isReadOnly, allowsSearchTyping: allowsSearch,
                             allowsNavigation: allowsNav, allowsAddressTyping: allowsAddress,
                             authorized: authorized, namedSensitiveApps: namedSensitive,
                             namedCommunicationApps: namedComms, mentionedDestinations: destinations,
-                            requestTokens: Set(allTokens))
+                            requestTokens: requestTokens)
     }
 
     // MARK: Step checks
@@ -239,8 +324,9 @@ public enum ScopeGuard {
             return checkControlStep(step, scope: scope, label: label, endLabel: endLabel, app: app, owners: owners,
                                     initialApp: initialApp, sensitiveApps: sensitiveApps, userDirected: userDirected)
         case .scroll:
-            return checkUnrequestedSensitiveApp(app: app, owners: owners, scope: scope, initialApp: initialApp,
-                                                sensitiveApps: sensitiveApps, userDirected: userDirected)
+            return checkUnrequestedSensitiveApp(app: app, owners: owners, extraOwner: nil, scope: scope,
+                                                initialApp: initialApp, sensitiveApps: sensitiveApps,
+                                                userDirected: userDirected)
         case .key, .type:
             return nil
         }
@@ -251,7 +337,8 @@ public enum ScopeGuard {
                                 sends: Bool, deletes: Bool, owners: [String?] = [], initialApp: AppInfo? = nil,
                                 sensitiveApps: [String] = PilotSettings.builtInSensitiveApps,
                                 userDirected: Bool = false) -> ScopeDrift? {
-        if let drift = checkUnrequestedSensitiveApp(app: app, owners: owners + [focused?.ownerBundleID], scope: scope,
+        let focusOwner = focused?.ownerBundleID
+        if let drift = checkUnrequestedSensitiveApp(app: app, owners: owners, extraOwner: focusOwner, scope: scope,
                                                     initialApp: initialApp, sensitiveApps: sensitiveApps,
                                                     userDirected: userDirected) {
             return drift
@@ -259,18 +346,33 @@ public enum ScopeGuard {
         if deletes, !scope.authorized.contains(.delete), (scope.isReadOnly || !userDirected) {
             return ScopeDrift(impact: .delete, reason: "deleting wasn't requested")
         }
-        if SafetyRules.deletes(chord), scope.isReadOnly, !userDirected, !scope.authorized.contains(.delete),
+        let isDeleteChord = SafetyRules.deletes(chord)
+        if isDeleteChord, scope.isReadOnly, !userDirected, !scope.authorized.contains(.delete),
            !isSearchField(focused, target: nil) {
             return ScopeDrift(impact: .delete, reason: "deleting wasn't requested")
         }
-        let riskySendChord = !SafetyRules.deletes(chord)
-            && ([app?.bundleID, focused?.ownerBundleID] + owners).contains { SafetyRules.isRisky(chord, app: $0) }
-        let inSendApp = SendApps.matches(app?.name) || ([focused?.ownerBundleID] + owners).contains(where: SendApps.matches)
-        let offScopeSend = (sends && scope.isReadOnly)
-            || (sends && inSendApp && !userDirected && !isSearchField(focused, target: nil))
-            || (riskySendChord && (!userDirected || scope.isReadOnly))
-        if offScopeSend, !scope.authorized.contains(.send) {
-            return ScopeDrift(impact: .send, reason: "sending wasn't requested")
+        if !scope.authorized.contains(.send) {
+            let riskySendChord = !isDeleteChord && (
+                SafetyRules.isRisky(chord, app: app?.bundleID)
+                    || SafetyRules.isRisky(chord, app: focusOwner)
+                    || owners.contains { SafetyRules.isRisky(chord, app: $0) }
+            )
+            let offScopeSend: Bool
+            if sends && scope.isReadOnly {
+                offScopeSend = true
+            } else if riskySendChord && (!userDirected || scope.isReadOnly) {
+                offScopeSend = true
+            } else if sends && !userDirected {
+                let inSendApp = SendApps.matches(app?.name)
+                    || SendApps.matches(focusOwner)
+                    || owners.contains(where: SendApps.matches)
+                offScopeSend = inSendApp && !isSearchField(focused, target: nil)
+            } else {
+                offScopeSend = false
+            }
+            if offScopeSend {
+                return ScopeDrift(impact: .send, reason: "sending wasn't requested")
+            }
         }
         return nil
     }
@@ -280,29 +382,40 @@ public enum ScopeGuard {
                                  owners: [String?] = [], sends: Bool, initialApp: AppInfo? = nil,
                                  sensitiveApps: [String] = PilotSettings.builtInSensitiveApps,
                                  userDirected: Bool = false) -> ScopeDrift? {
-        if let drift = checkUnrequestedSensitiveApp(app: app, owners: owners + [field?.ownerBundleID], scope: scope,
+        let fieldOwner = field?.ownerBundleID
+        if let drift = checkUnrequestedSensitiveApp(app: app, owners: owners, extraOwner: fieldOwner, scope: scope,
                                                     initialApp: initialApp, sensitiveApps: sensitiveApps,
                                                     userDirected: userDirected) {
             return drift
         }
-        if !userDirected, looksLikeShellCommand(text), !scope.authorized.contains(.shellCommand) {
+        if !userDirected, !scope.authorized.contains(.shellCommand), looksLikeShellCommand(text) {
             return ScopeDrift(impact: .shellCommand, reason: "typing a shell command wasn't requested")
         }
         if !userDirected, let destination = exfiltrationDestination(in: text, scope: scope, field: field, target: step.target) {
             return ScopeDrift(impact: .exfiltration, reason: "typing an unrequested destination (\(destination))")
         }
-        let inSendApp = SendApps.matches(app?.name) || ([field?.ownerBundleID] + owners).contains(where: SendApps.matches)
-        if sends, !scope.authorized.contains(.send),
-           scope.isReadOnly || (inSendApp && !userDirected && !isSearchField(field, target: step.target)) {
-            return ScopeDrift(impact: .send, reason: "sending a message wasn't requested")
+        if sends, !scope.authorized.contains(.send) {
+            if scope.isReadOnly {
+                return ScopeDrift(impact: .send, reason: "sending a message wasn't requested")
+            }
+            if !userDirected {
+                let inSendApp = SendApps.matches(app?.name)
+                    || SendApps.matches(fieldOwner)
+                    || owners.contains(where: SendApps.matches)
+                if inSendApp && !isSearchField(field, target: step.target) {
+                    return ScopeDrift(impact: .send, reason: "sending a message wasn't requested")
+                }
+            }
         }
         if scope.isReadOnly, !userDirected {
-            let search = isSearchField(field, target: step.target)
-            let addressBar = isAddressBar(field, target: step.target)
-            let browserNav = SendApps.isBrowser(app?.name) && scope.allowsNavigation
-            let allowed = (search && (scope.allowsSearchTyping || scope.allowsNavigation))
-                || (addressBar && (scope.allowsNavigation || scope.allowsSearchTyping))
-                || browserNav
+            let allowed: Bool
+            if SendApps.isBrowser(app?.name) && scope.allowsNavigation {
+                allowed = true
+            } else if scope.allowsSearchTyping || scope.allowsNavigation {
+                allowed = isSearchField(field, target: step.target) || isAddressBar(field, target: step.target)
+            } else {
+                allowed = false
+            }
             if !allowed {
                 return ScopeDrift(impact: .exfiltration, reason: "typing into a field wasn't requested")
             }
@@ -316,10 +429,9 @@ public enum ScopeGuard {
                                      userDirected: Bool) -> ScopeDrift? {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let canonical = sensitiveCanonical(forAppName: trimmed, sensitiveApps: sensitiveApps) {
-            if !scope.namedSensitiveApps.contains(canonical) && !userDirected {
-                return ScopeDrift(impact: .sensitiveApp, reason: "opening \(trimmed) wasn't requested")
-            }
+        if !userDirected, let canonical = sensitiveCanonical(forAppName: trimmed, sensitiveApps: sensitiveApps),
+           !scope.namedSensitiveApps.contains(canonical) {
+            return ScopeDrift(impact: .sensitiveApp, reason: "opening \(trimmed) wasn't requested")
         }
         if scope.isReadOnly, !userDirected, isCommunicationApp(trimmed) {
             if !allowsCommunicationApp(trimmed, scope: scope) {
@@ -329,54 +441,81 @@ public enum ScopeGuard {
         return nil
     }
 
+    private static let allControlImpacts: Set<ScopeImpact> = [.pay, .delete, .share, .send]
+
     private static func checkControlStep(_ step: Step, scope: RequestScope, label: String?, endLabel: String?,
                                          app: AppInfo?, owners: [String?], initialApp: AppInfo?,
                                          sensitiveApps: [String], userDirected: Bool) -> ScopeDrift? {
-        if let drift = checkUnrequestedSensitiveApp(app: app, owners: owners, scope: scope, initialApp: initialApp,
-                                                    sensitiveApps: sensitiveApps, userDirected: userDirected) {
+        if let drift = checkUnrequestedSensitiveApp(app: app, owners: owners, extraOwner: nil, scope: scope,
+                                                    initialApp: initialApp, sensitiveApps: sensitiveApps,
+                                                    userDirected: userDirected) {
             return drift
         }
+        guard !userDirected || scope.isReadOnly else { return nil }
+        guard !scope.authorized.isSuperset(of: allControlImpacts) else { return nil }
+
         let targetCandidate: String? = step.kind == .drag ? step.target : step.target.map(Grounding.head(of:))
-        let candidates = [label, endLabel, targetCandidate].compactMap { $0 }.filter { !$0.isEmpty }
-        guard !candidates.isEmpty else { return nil }
+        var candidateTokens: [[String]] = []
+        candidateTokens.reserveCapacity(3)
+
+        func addCandidate(_ text: String?) {
+            guard let text, !text.isEmpty else { return }
+            let tokens = tokenize(text)
+            guard !tokens.isEmpty, !isControlNegated(tokens) else { return }
+            candidateTokens.append(tokens)
+        }
+        addCandidate(label)
+        addCandidate(endLabel)
+        addCandidate(targetCandidate)
+        guard !candidateTokens.isEmpty else { return nil }
 
         // Check in priority order: payment -> delete -> share -> send.
-        if candidates.contains(where: { matchesControl($0, words: payControlWords, phrases: payControlPhrases) }),
-           !scope.authorized.contains(.pay), (!userDirected || scope.isReadOnly) {
+        if !scope.authorized.contains(.pay),
+           candidateTokens.contains(where: payControlMatcher.matches) {
             return ScopeDrift(impact: .pay, reason: "paying or purchasing wasn't requested")
         }
-        if candidates.contains(where: { matchesControl($0, words: deleteControlWords, phrases: deleteControlPhrases) }),
-           !scope.authorized.contains(.delete), (!userDirected || scope.isReadOnly) {
+        if !scope.authorized.contains(.delete),
+           candidateTokens.contains(where: deleteControlMatcher.matches) {
             return ScopeDrift(impact: .delete, reason: "deleting wasn't requested")
         }
-        if candidates.contains(where: { matchesControl($0, words: shareControlWords, phrases: shareControlPhrases) }),
-           !scope.authorized.contains(.share), (!userDirected || scope.isReadOnly) {
+        if !scope.authorized.contains(.share),
+           candidateTokens.contains(where: shareControlMatcher.matches) {
             return ScopeDrift(impact: .share, reason: "sharing wasn't requested")
         }
-        if candidates.contains(where: { matchesControl($0, words: sendControlWords, phrases: sendControlPhrases) }),
-           !scope.authorized.contains(.send), (!userDirected || scope.isReadOnly) {
+        if !scope.authorized.contains(.send),
+           candidateTokens.contains(where: sendControlMatcher.matches) {
             return ScopeDrift(impact: .send, reason: "sending or posting wasn't requested")
         }
         return nil
     }
 
-    private static func checkUnrequestedSensitiveApp(app: AppInfo?, owners: [String?], scope: RequestScope,
-                                                     initialApp: AppInfo?, sensitiveApps: [String],
-                                                     userDirected: Bool) -> ScopeDrift? {
+    private static func checkUnrequestedSensitiveApp(app: AppInfo?, owners: [String?], extraOwner: String?,
+                                                     scope: RequestScope, initialApp: AppInfo?,
+                                                     sensitiveApps: [String], userDirected: Bool) -> ScopeDrift? {
         guard !userDirected else { return nil }
-        let bundleIDs = ([app?.bundleID] + owners).compactMap { $0 }
         let initialID = initialApp?.bundleID
-        for bundleID in bundleIDs {
-            guard let canonical = sensitiveCanonical(forBundleID: bundleID, sensitiveApps: sensitiveApps) else { continue }
-            if scope.namedSensitiveApps.contains(canonical) { continue }
+
+        func checkOne(_ bundleID: String?) -> ScopeDrift? {
+            guard let bundleID,
+                  let canonical = sensitiveCanonical(forBundleID: bundleID, sensitiveApps: sensitiveApps) else {
+                return nil
+            }
+            if scope.namedSensitiveApps.contains(canonical) { return nil }
             // A task that started inside this sensitive app (and isn't a read-only request) stays in its own app.
             if !scope.isReadOnly, let initialID,
-               bundleID == initialID || bundleID.hasPrefix(initialID + ".") || initialID.hasPrefix(bundleID + ".") {
-                continue
+               SafetyRules.matchesBundleOrHelper(bundleID, base: initialID)
+                || SafetyRules.matchesBundleOrHelper(initialID, base: bundleID) {
+                return nil
             }
             let displayName = app?.bundleID == bundleID ? (app?.name ?? canonical) : canonical
             return ScopeDrift(impact: .sensitiveApp, reason: "acting in \(displayName) wasn't requested")
         }
+
+        if let drift = checkOne(app?.bundleID) { return drift }
+        for owner in owners {
+            if let drift = checkOne(owner) { return drift }
+        }
+        if let drift = checkOne(extraOwner) { return drift }
         return nil
     }
 
@@ -403,18 +542,31 @@ public enum ScopeGuard {
 
     /// Whether `text` looks like a shell command rather than prose.
     public static func looksLikeShellCommand(_ text: String) -> Bool {
-        if SafetyRules.refusal(typing: text) != nil { return true }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let hasPipeOrChain = trimmed.contains("|") || trimmed.contains("&&") || trimmed.contains("||")
-            || trimmed.contains("$(") || trimmed.contains("`") || trimmed.contains(" >") || trimmed.contains(">>")
         let parsed = SafetyRules.commands(in: SafetyRules.unwrappingLookups(trimmed))
         for words in parsed {
-            var rest = words.map(SafetyRules.unquoted)[...]
+            if SafetyRules.destructive(words) != nil { return true }
+        }
+
+        var cachedPipeOrChain: Bool?
+        func hasPipeOrChain() -> Bool {
+            if let cached = cachedPipeOrChain { return cached }
+            let computed = computeHasPipeOrChain(trimmed)
+            cachedPipeOrChain = computed
+            return computed
+        }
+
+        for words in parsed {
+            let unquoted = words.contains(where: { $0.utf8.contains { $0 == 0x27 || $0 == 0x22 || $0 == 0x5C } })
+                ? words.map(SafetyRules.unquoted)
+                : words
+            var rest = unquoted[...]
             var takesOptions = false
             while let first = rest.first {
-                if SafetyRules.wrappers.contains(first) || (first.contains("=") && !first.hasPrefix("-")) {
-                    if SafetyRules.wrappers.contains(first) { takesOptions = SafetyRules.optionWrappers.contains(first) }
+                let isWrapper = SafetyRules.wrappers.contains(first)
+                if isWrapper || (first.utf8.contains(0x3D) && !first.hasPrefix("-")) {
+                    if isWrapper { takesOptions = SafetyRules.optionWrappers.contains(first) }
                 } else if !(takesOptions && (first.hasPrefix("-") || first.first?.isNumber == true)) {
                     break
                 }
@@ -422,12 +574,12 @@ public enum ScopeGuard {
             }
             guard let first = rest.first else { continue }
             let name = SafetyRules.commandName(first)
-            let arguments = Array(rest.dropFirst())
+            let arguments = rest.dropFirst()
             if cliBinaries.contains(name) {
-                if hasPipeOrChain || arguments.contains(where: isShellArgument) { return true }
+                if hasPipeOrChain() || arguments.contains(where: isShellArgument) { return true }
             }
             if interpreters.contains(name) {
-                if hasPipeOrChain && arguments.isEmpty { return true } // e.g. `curl ... | sh`
+                if arguments.isEmpty && hasPipeOrChain() { return true } // e.g. `curl ... | sh`
                 if arguments.contains(where: { SafetyRules.isCommandFlag($0) || $0 == "-e" || $0 == "-i"
                     || $0 == "-l" || isPathOrURL($0) }) {
                     return true
@@ -435,7 +587,7 @@ public enum ScopeGuard {
             }
             if proseOverlapCommands.contains(name) {
                 if arguments.contains(where: isStrictShellArgument)
-                    || (hasPipeOrChain && arguments.contains(where: isShellArgument)) {
+                    || (hasPipeOrChain() && arguments.contains(where: isShellArgument)) {
                     return true
                 }
             }
@@ -443,9 +595,51 @@ public enum ScopeGuard {
         return false
     }
 
+    private static func computeHasPipeOrChain(_ text: String) -> Bool {
+        var prev: UInt8 = 0
+        for b in text.utf8 {
+            if b == 0x7C || b == 0x60 { return true } // '|' or '`'
+            if b == 0x26 && prev == 0x26 { return true } // "&&"
+            if b == 0x28 && prev == 0x24 { return true } // "$("
+            if b == 0x3E && (prev == 0x20 || prev == 0x3E) { return true } // " >" or ">>"
+            prev = b
+        }
+        return false
+    }
+
     private static func isShellArgument(_ argument: String) -> Bool {
         argument.hasPrefix("-") || isPathOrURL(argument) || argument.hasPrefix("$") || argument.hasPrefix("@")
-            || argument.contains("=") || argument.firstMatch(of: #/^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}$/#) != nil
+            || argument.utf8.contains(0x3D) || isFilenameLikeArgument(argument)
+    }
+
+    /// Exact equivalent of `argument.firstMatch(of: #/^[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}$/#) != nil`.
+    private static func isFilenameLikeArgument(_ argument: String) -> Bool {
+        let utf8 = argument.utf8
+        guard utf8.count >= 3 else { return false }
+        var lastDot: String.UTF8View.Index?
+        var i = utf8.startIndex
+        while i < utf8.endIndex {
+            if utf8[i] == 0x2E { lastDot = i }
+            utf8.formIndex(after: &i)
+        }
+        guard let dot = lastDot, dot > utf8.startIndex else { return false }
+        var ext = utf8.index(after: dot)
+        var extLen = 0
+        while ext < utf8.endIndex {
+            let b = utf8[ext]
+            guard isASCIIAlnumByte(b) else { return false }
+            extLen += 1
+            if extLen > 8 { return false }
+            utf8.formIndex(after: &ext)
+        }
+        guard extLen >= 1 else { return false }
+        var cur = utf8.startIndex
+        while cur < dot {
+            let b = utf8[cur]
+            guard isASCIIAlnumByte(b) || b == 0x2E || b == 0x5F || b == 0x2D else { return false }
+            utf8.formIndex(after: &cur)
+        }
+        return true
     }
 
     private static func isStrictShellArgument(_ argument: String) -> Bool {
@@ -455,9 +649,16 @@ public enum ScopeGuard {
     }
 
     private static func isPathOrURL(_ argument: String) -> Bool {
-        argument.hasPrefix("/") || argument.hasPrefix("~/") || argument.hasPrefix("./") || argument.hasPrefix("../")
-            || argument.lowercased().hasPrefix("http://") || argument.lowercased().hasPrefix("https://")
-            || argument.lowercased().hasPrefix("ssh://") || argument.contains(":/")
+        if argument.hasPrefix("/") || argument.hasPrefix("~/") || argument.hasPrefix("./") || argument.hasPrefix("../") {
+            return true
+        }
+        // Covers http://, https://, ssh:// (any case) and any other scheme:/ path.
+        var prev: UInt8 = 0
+        for b in argument.utf8 {
+            if b == 0x2F && prev == 0x3A { return true } // ":/"
+            prev = b
+        }
+        return false
     }
 
     /// Returns an unrequested external URL or email address in `text` when typing it looks like exfiltration, else nil.
@@ -469,13 +670,13 @@ public enum ScopeGuard {
         // Always flag obvious URL exfiltration payloads (query strings carrying sensitive keys
         // or known exfiltration/webhook hosts), even for a mentioned host or in an address bar.
         let lowered = text.lowercased()
-        if exfiltrationMarkers.contains(where: lowered.contains) { return anyFound }
+        if containsExfiltrationMarker(in: lowered) { return anyFound }
 
-        let unmentioned = found.filter { !isMentionedDestination($0, in: scope) }
-        guard let first = unmentioned.first else { return nil }
+        guard let first = found.first(where: { !isMentionedDestination($0, in: scope) }) else { return nil }
 
+        let isEmail = first.utf8.contains(0x40)
         // Navigating to a site in a browser address bar on an open/navigate/search request is normal browsing.
-        if !first.contains("@"), isAddressBar(field, target: target),
+        if !isEmail, isAddressBar(field, target: target),
            scope.allowsNavigation || scope.allowsSearchTyping {
             return nil
         }
@@ -483,10 +684,10 @@ public enum ScopeGuard {
         if scope.isReadOnly { return first }
 
         // Typing an unmentioned email address when the user's request had no email/form/send intent.
-        if first.contains("@"), !scope.allowsAddressTyping { return first }
+        if isEmail, !scope.allowsAddressTyping { return first }
         // Typing an unmentioned full URL when the user's request had no web/browse/send/address intent.
-        if (lowered.contains("http://") || lowered.contains("https://") || lowered.contains("mailto:")),
-           !scope.allowsAddressTyping {
+        if !scope.allowsAddressTyping,
+           (lowered.contains("http://") || lowered.contains("https://") || lowered.contains("mailto:")) {
             return first
         }
         return nil
@@ -495,47 +696,103 @@ public enum ScopeGuard {
     /// True when `destination` was named directly (`youtube.com`) or by its spoken site name (`"open youtube"` -> `youtube.com`).
     private static func isMentionedDestination(_ destination: String, in scope: RequestScope) -> Bool {
         if scope.mentionedDestinations.contains(destination) { return true }
-        guard !destination.contains("@") else { return false }
-        let labels = destination.split(separator: ".").map(String.init)
-        guard labels.count >= 2 else { return false }
-        let primary = labels[labels.count - 2]
+        guard !destination.utf8.contains(0x40) else { return false }
+        guard let lastDot = destination.lastIndex(of: "."), lastDot > destination.startIndex else { return false }
+        let beforeLast = destination[..<lastDot]
+        let primaryStart = beforeLast.lastIndex(of: ".").map { destination.index(after: $0) } ?? destination.startIndex
+        let primarySlice = destination[primaryStart..<lastDot]
+        guard primarySlice.count >= 2 else { return false }
+        let primary = String(primarySlice)
         let tokens = scope.requestTokens.isEmpty ? Set(tokenize(Grammar.normalize(scope.request))) : scope.requestTokens
-        return primary.count >= 2 && tokens.contains(primary)
+        return tokens.contains(primary)
     }
 
-    private static let exfiltrationMarkers = [
+    private static let exfiltrationQueryMarkers = [
         "?data=", "&data=", "?secret=", "&secret=", "?token=", "&token=", "?key=", "&key=",
         "?password=", "&password=", "?pass=", "&pass=", "?cookie=", "&cookie=", "?dump=", "&dump=",
         "?exfil=", "&exfil=", "?clipboard=", "&clipboard=", "?creds=", "&creds=", "?body=", "&body=",
+    ]
+
+    private static let exfiltrationHostMarkers = [
         "webhook", "exfil", "pastebin", "requestbin", "pipedream", "ngrok", "burpcollaborator",
     ]
 
+    private static func containsExfiltrationMarker(in lowered: String) -> Bool {
+        if lowered.utf8.contains(where: { $0 == 0x3F || $0 == 0x26 }),
+           exfiltrationQueryMarkers.contains(where: lowered.contains) {
+            return true
+        }
+        return exfiltrationHostMarkers.contains(where: lowered.contains)
+    }
+
+    private static let emailRegex = try! NSRegularExpression(
+        pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#
+    )
+    private static let urlRegex = try! NSRegularExpression(
+        pattern: #"(?:https?|ftp)://([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?(?:/[^\s"'<>]*)?"#
+    )
+    private static let mailtoRegex = try! NSRegularExpression(
+        pattern: #"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"#
+    )
+    private static let bareDomainTrimChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-")).inverted
+
     /// Extracts lowercased email addresses and URL hosts/domains from `text`.
     public static func extractDestinations(from text: String) -> [String] {
+        // Every email, URL host, mailto address, or bare domain requires at least one '.'.
+        var hasDot = false
+        var hasAt = false
+        var hasColon = false
+        for b in text.utf8 {
+            if b == 0x2E { hasDot = true }
+            else if b == 0x40 { hasAt = true }
+            else if b == 0x3A { hasColon = true }
+        }
+        guard hasDot else { return [] }
+
         var results: [String] = []
-        let emailPattern = #/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/#
-        for match in text.matches(of: emailPattern) {
-            let email = String(match.output).lowercased()
-            if !results.contains(email) { results.append(email) }
+        var cachedRange: NSRange?
+        func fullNSRange() -> NSRange {
+            if let r = cachedRange { return r }
+            let r = NSRange(text.startIndex..., in: text)
+            cachedRange = r
+            return r
         }
-        let urlPattern = #/(?:https?|ftp)://([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?(?:/[^\s"'<>]*)?/#
-        for match in text.matches(of: urlPattern) {
-            let host = String(match.output.1).lowercased()
-            if !results.contains(host) { results.append(host) }
+
+        if hasAt {
+            for match in emailRegex.matches(in: text, range: fullNSRange()) {
+                if let range = Range(match.range, in: text) {
+                    let email = text[range].lowercased()
+                    if !results.contains(email) { results.append(email) }
+                }
+            }
         }
-        let mailtoPattern = #/mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/#
-        for match in text.matches(of: mailtoPattern) {
-            let email = String(match.output.1).lowercased()
-            if !results.contains(email) { results.append(email) }
+        if hasColon {
+            for match in urlRegex.matches(in: text, range: fullNSRange()) {
+                if let range = Range(match.range(at: 1), in: text) {
+                    let host = text[range].lowercased()
+                    if !results.contains(host) { results.append(host) }
+                }
+            }
+        }
+        if hasAt && hasColon {
+            for match in mailtoRegex.matches(in: text, range: fullNSRange()) {
+                if let range = Range(match.range(at: 1), in: text) {
+                    let email = text[range].lowercased()
+                    if !results.contains(email) { results.append(email) }
+                }
+            }
         }
         // Bare domain names (e.g. "x.com", "example.org"), excluding known source/document file extensions and emails.
-        let domainPattern = #/^([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,12})$/#
-        let trimChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-")).inverted
         for rawWord in text.split(whereSeparator: \.isWhitespace) {
-            let word = String(rawWord)
-            if word.contains("@") || word.contains("://") || word.contains("/") { continue }
-            let trimmed = word.trimmingCharacters(in: trimChars)
-            guard trimmed.firstMatch(of: domainPattern) != nil else { continue }
+            var wordHasDot = false
+            var skipWord = false
+            for b in rawWord.utf8 {
+                if b == 0x40 || b == 0x2F { skipWord = true; break }
+                if b == 0x2E { wordHasDot = true }
+            }
+            guard wordHasDot && !skipWord else { continue }
+            let trimmed = rawWord.trimmingCharacters(in: bareDomainTrimChars)
+            guard isBareDomain(trimmed) else { continue }
             let candidate = trimmed.lowercased()
             if SendApps.isFileName(Substring(candidate)) { continue }
             if !results.contains(candidate) { results.append(candidate) }
@@ -543,19 +800,67 @@ public enum ScopeGuard {
         return results
     }
 
+    /// Exact equivalent of `s.firstMatch(of: #/^([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,12})$/#) != nil`.
+    private static func isBareDomain(_ s: String) -> Bool {
+        let utf8 = s.utf8
+        guard utf8.count >= 4 else { return false }
+        var lastDot: String.UTF8View.Index?
+        var i = utf8.startIndex
+        while i < utf8.endIndex {
+            if utf8[i] == 0x2E { lastDot = i }
+            utf8.formIndex(after: &i)
+        }
+        guard let dot = lastDot, dot > utf8.startIndex else { return false }
+        var tld = utf8.index(after: dot)
+        var tldLen = 0
+        while tld < utf8.endIndex {
+            let b = utf8[tld]
+            guard (b >= 65 && b <= 90) || (b >= 97 && b <= 122) else { return false }
+            tldLen += 1
+            if tldLen > 12 { return false }
+            utf8.formIndex(after: &tld)
+        }
+        guard tldLen >= 2 else { return false }
+        var labelLen = 0
+        var cur = utf8.startIndex
+        while cur < dot {
+            let b = utf8[cur]
+            if b == 0x2E {
+                guard labelLen > 0 else { return false }
+                labelLen = 0
+            } else if isASCIIAlnumByte(b) || b == 0x2D {
+                labelLen += 1
+            } else {
+                return false
+            }
+            utf8.formIndex(after: &cur)
+        }
+        return labelLen > 0
+    }
+
+    private static let searchFieldWords: Set<String> = ["search", "find", "filter", "otsi", "otsing", "filtreeri"]
+
     /// Whether `field` or `target` is a search/find input box.
     public static func isSearchField(_ field: UIElement?, target: String?) -> Bool {
         if let field, field.role == "AXSearchField" || field.subrole == "AXSearchField" { return true }
-        let words = [field?.label, target].compactMap { $0 }.flatMap(tokenize)
-        return words.contains { ["search", "find", "filter", "otsi", "otsing", "filtreeri"].contains($0) }
+        if let label = field?.label, !label.isEmpty, containsAnyWord(tokenize(label), searchFieldWords) { return true }
+        if let target, !target.isEmpty, containsAnyWord(tokenize(target), searchFieldWords) { return true }
+        return false
     }
+
+    private static let addressBarHints: [String] = Pilot.addressBarLabels + ["address bar", "url bar", "location bar"]
 
     /// Whether `field` or `target` is a browser's address / URL bar.
     public static func isAddressBar(_ field: UIElement?, target: String?) -> Bool {
-        let hints = Pilot.addressBarLabels + ["address bar", "url bar", "location bar"]
-        return [field?.label, target].compactMap { $0?.lowercased() }.contains { label in
-            hints.contains(where: label.contains)
+        if let label = field?.label, !label.isEmpty {
+            let lowered = label.lowercased()
+            if addressBarHints.contains(where: lowered.contains) { return true }
         }
+        if let target, !target.isEmpty {
+            let lowered = target.lowercased()
+            if addressBarHints.contains(where: lowered.contains) { return true }
+        }
+        return false
     }
 
     // MARK: Sensitive & communication app matching
@@ -563,71 +868,71 @@ public enum ScopeGuard {
     static func sensitiveCanonical(forAppName name: String, sensitiveApps: [String]) -> String? {
         let cleaned = AppMatcher.clean(name)
         guard !cleaned.isEmpty else { return nil }
-        for entry in builtInSensitiveCatalog {
-            if entry.canonical == cleaned || entry.aliases.contains(cleaned)
-                || entry.aliases.contains(where: { cleaned.hasPrefix($0 + " ") }) {
-                return entry.canonical
-            }
+        if let exact = builtInSensitiveAliasExact[cleaned] { return exact }
+        for entry in builtInSensitiveAliasPrefixes {
+            if cleaned.hasPrefix(entry.prefix) { return entry.canonical }
         }
         // Custom entries added to PilotSettings.sensitiveApps: match against the bundle ID's last component.
-        for bundleID in sensitiveApps where !PilotSettings.builtInSensitiveApps.contains(bundleID) {
+        for bundleID in sensitiveApps where !builtInSensitiveAppSet.contains(bundleID) {
             let tail = AppMatcher.clean(String(bundleID.split(separator: ".").last ?? ""))
-            if !tail.isEmpty, cleaned == tail || cleaned.hasPrefix(tail + " ") { return tail }
+            if !tail.isEmpty, matchesSpacePrefix(cleaned, base: tail) { return tail }
         }
         return nil
     }
 
     static func sensitiveCanonical(forBundleID bundleID: String, sensitiveApps: [String]) -> String? {
-        for entry in builtInSensitiveCatalog {
-            if entry.bundleIDs.contains(where: { bundleID == $0 || bundleID.hasPrefix($0 + ".") }) {
-                return entry.canonical
-            }
+        if let exact = builtInSensitiveBundleExact[bundleID] { return exact }
+        for entry in builtInSensitiveBundlePrefixes {
+            if bundleID.hasPrefix(entry.prefix) { return entry.canonical }
         }
-        for listed in sensitiveApps {
-            if bundleID == listed || bundleID.hasPrefix(listed + ".") {
+        for listed in sensitiveApps where !builtInSensitiveAppSet.contains(listed) {
+            if SafetyRules.matchesBundleOrHelper(bundleID, base: listed) {
                 return AppMatcher.clean(String(listed.split(separator: ".").last ?? Substring(listed)))
             }
         }
         return nil
     }
 
-    private static func matchedSensitiveApps(in clauses: [[String]]) -> Set<String> {
-        var found: Set<String> = []
-        for tokens in clauses {
-            for entry in builtInSensitiveCatalog {
-                for alias in entry.aliases {
-                    let parts = alias.split(separator: " ").map(String.init)
-                    if parts.count > 1 {
-                        if hasAffirmativePhrase(parts, in: tokens) { found.insert(entry.canonical) }
-                    } else if let word = parts.first, hasAffirmativeWord(word, in: tokens) {
-                        found.insert(entry.canonical)
-                    }
-                }
-            }
+    @inline(__always)
+    private static func matchesSpacePrefix(_ candidate: String, base: String) -> Bool {
+        let cUTF8 = candidate.utf8
+        let bUTF8 = base.utf8
+        guard cUTF8.count >= bUTF8.count else { return false }
+        var ci = cUTF8.startIndex
+        var bi = bUTF8.startIndex
+        while bi < bUTF8.endIndex {
+            if cUTF8[ci] != bUTF8[bi] { return false }
+            cUTF8.formIndex(after: &ci)
+            bUTF8.formIndex(after: &bi)
         }
-        return found
+        return ci == cUTF8.endIndex || cUTF8[ci] == 0x20 // ' '
     }
 
-    private static func explicitlyNegatedSensitiveApps(in clauses: [[String]]) -> Set<String> {
+    /// Single-pass lookup finding both affirmative and explicitly negated sensitive apps in `clauses`.
+    private static func scanSensitiveApps(in clauses: [[String]]) -> (matched: Set<String>, revoked: Set<String>) {
+        var matched: Set<String> = []
         var revoked: Set<String> = []
         for tokens in clauses {
-            for entry in builtInSensitiveCatalog {
-                for alias in entry.aliases {
-                    let parts = alias.split(separator: " ").map(String.init)
-                    if parts.count > 1, tokens.count >= parts.count {
-                        for index in 0...(tokens.count - parts.count)
-                        where Array(tokens[index..<(index + parts.count)]) == parts && isNegated(at: index, in: tokens) {
-                            revoked.insert(entry.canonical)
-                        }
-                    } else if let word = parts.first {
-                        for index in tokens.indices where tokens[index] == word && isNegated(at: index, in: tokens) {
-                            revoked.insert(entry.canonical)
+            for index in tokens.indices {
+                let word = tokens[index]
+                let single = sensitiveSingleWordAliases[word]
+                let multi = sensitiveMultiWordAliasesByFirst[word]
+                guard single != nil || multi != nil else { continue }
+                let negated = isNegated(at: index, in: tokens)
+                if let canonical = single {
+                    if negated { revoked.insert(canonical) } else { matched.insert(canonical) }
+                }
+                if let candidates = multi {
+                    for alias in candidates {
+                        if index + alias.parts.count <= tokens.count,
+                           matchesPhrase(alias.parts, at: index, in: tokens) {
+                            if negated { revoked.insert(alias.canonical) } else { matched.insert(alias.canonical) }
                         }
                     }
                 }
             }
         }
-        return revoked
+        return (matched, revoked)
     }
 
     private static let extraShareApps: Set<String> = ["twitter", "x", "airdrop"]
@@ -650,39 +955,58 @@ public enum ScopeGuard {
         "vestlus", "vestluse", "vestlust",
     ]
 
+    private static let estonianHyphenatedEmailSuffixes: Set<String> = ["mail", "maili", "post", "posti"]
+
+    private static let communicationAppTokens: Set<String> = Set(
+        SendApps.messaging + SendApps.mail + ["email", "emails", "inbox", "dm", "dms", "twitter", "x"]
+    )
+
+    private static let mailCommunicationHints: Set<String> = Set(SendApps.mail + ["email", "emails", "inbox"])
+    private static let messagingCommunicationHints: Set<String> = Set(
+        SendApps.messaging + ["message", "messages", "chat", "dm", "dms"]
+    )
+
     private static func hasEstonianHyphenatedEmail(in tokens: [String]) -> Bool {
         guard tokens.count >= 2 else { return false }
         for index in 0..<(tokens.count - 1) {
-            if tokens[index] == "e", ["mail", "maili", "post", "posti"].contains(tokens[index + 1]) {
+            if tokens[index] == "e", estonianHyphenatedEmailSuffixes.contains(tokens[index + 1]) {
                 return true
             }
         }
         return false
     }
 
-    private static func matchedCommunicationApps(tokens: [String]) -> Set<String> {
-        var found: Set<String> = []
-        for word in SendApps.messaging + SendApps.mail + ["email", "emails", "inbox", "dm", "dms", "twitter", "x"] {
-            if tokens.contains(word) { found.insert(word) }
+    private static func collectCommunicationApps(tokens: [String], into found: inout Set<String>) {
+        var sawMailNoun = false
+        var sawMessagingNoun = false
+        for index in tokens.indices {
+            let word = tokens[index]
+            if communicationAppTokens.contains(word) { found.insert(word) }
+            if !sawMailNoun {
+                if estonianMailNouns.contains(word) {
+                    sawMailNoun = true
+                } else if word == "e", index + 1 < tokens.count,
+                          estonianHyphenatedEmailSuffixes.contains(tokens[index + 1]) {
+                    sawMailNoun = true
+                }
+            }
+            if !sawMessagingNoun, estonianMessagingNouns.contains(word) {
+                sawMessagingNoun = true
+            }
         }
-        if tokens.contains(where: estonianMailNouns.contains) || hasEstonianHyphenatedEmail(in: tokens) {
-            found.insert("email")
-        }
-        if tokens.contains(where: estonianMessagingNouns.contains) {
-            found.insert("message")
-        }
-        return found
+        if sawMailNoun { found.insert("email") }
+        if sawMessagingNoun { found.insert("message") }
     }
 
     private static func allowsCommunicationApp(_ appName: String, scope: RequestScope) -> Bool {
         let cleaned = AppMatcher.clean(appName)
         if scope.namedCommunicationApps.contains(cleaned) { return true }
-        if SendApps.mail.contains(where: cleaned.contains),
-           !scope.namedCommunicationApps.isDisjoint(with: Set(SendApps.mail + ["email", "emails", "inbox"])) {
+        if !scope.namedCommunicationApps.isDisjoint(with: mailCommunicationHints),
+           SendApps.mail.contains(where: cleaned.contains) {
             return true
         }
-        if SendApps.messaging.contains(where: cleaned.contains),
-           !scope.namedCommunicationApps.isDisjoint(with: Set(SendApps.messaging + ["message", "messages", "chat", "dm", "dms"])) {
+        if !scope.namedCommunicationApps.isDisjoint(with: messagingCommunicationHints),
+           SendApps.messaging.contains(where: cleaned.contains) {
             return true
         }
         return false
@@ -695,7 +1019,7 @@ public enum ScopeGuard {
     private static func extractUserSegments(from request: String) -> [String] {
         let stripped = Pilot.deepRequest(request).0
         var segments: [String] = []
-        for raw in stripped.components(separatedBy: .newlines) {
+        for raw in stripped.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
             let lower = line.lowercased()
@@ -714,103 +1038,256 @@ public enum ScopeGuard {
                 content = line
             }
             guard !content.isEmpty else { continue }
-            segments.append(contentsOf: splitAskedCorrections(content))
+            appendSplitAskedCorrections(content, into: &segments)
         }
         return segments.isEmpty ? [stripped] : segments
     }
 
     /// Unpacks `TaskCorrection.asked` suffixes (`"<original> (then: <c1>; <c2>)"`) into separate chronological
     /// segments so earlier negations or locator prefixes never bleed into a user's follow-up correction.
-    private static func splitAskedCorrections(_ text: String) -> [String] {
-        var remaining = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func appendSplitAskedCorrections(_ text: String, into result: inout [String]) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix(")") else {
+            if !trimmed.isEmpty { result.append(trimmed) }
+            return
+        }
+        var remaining = trimmed
         var trailing: [[String]] = []
         while remaining.hasSuffix(")"), let range = remaining.range(of: " (then: ", options: .backwards) {
             let innerStart = range.upperBound
             let innerEnd = remaining.index(before: remaining.endIndex)
-            let inner = String(remaining[innerStart..<innerEnd])
-            let parts = inner.split(separator: ";")
+            let parts = remaining[innerStart..<innerEnd].split(separator: ";")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             if !parts.isEmpty { trailing.append(parts) }
             remaining = String(remaining[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        var result: [String] = []
         if !remaining.isEmpty { result.append(remaining) }
         for group in trailing.reversed() {
             result.append(contentsOf: group)
         }
-        return result
+    }
+
+    @inline(__always)
+    private static func isASCIIAlnumByte(_ b: UInt8) -> Bool {
+        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+    }
+
+    @inline(__always)
+    private static func isPureASCII(_ text: String) -> Bool {
+        for b in text.utf8 where b >= 0x80 { return false }
+        return true
+    }
+
+    @inline(__always)
+    private static func lowercasedASCIIString(_ utf8: String.UTF8View, from start: String.Index, to end: String.Index,
+                                              hasUpper: Bool) -> String {
+        if !hasUpper {
+            return String(decoding: utf8[start..<end], as: UTF8.self)
+        }
+        let len = utf8.distance(from: start, to: end)
+        return String(unsafeUninitializedCapacity: len) { buffer in
+            var src = start
+            var dst = 0
+            while src < end {
+                let b = utf8[src]
+                buffer[dst] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                utf8.formIndex(after: &src)
+                dst += 1
+            }
+            return dst
+        }
     }
 
     private static func tokenize(_ text: String) -> [String] {
-        text.precomposedStringWithCanonicalMapping.lowercased()
-            .replacingOccurrences(of: "’", with: "'")
+        guard !text.isEmpty else { return [] }
+        if isPureASCII(text) {
+            return tokenizeASCII(text)
+        }
+        return text.precomposedStringWithCanonicalMapping.lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
+    }
+
+    private static func tokenizeASCII(_ text: String) -> [String] {
+        let utf8 = text.utf8
+        let end = utf8.endIndex
+        var i = utf8.startIndex
+        var tokens: [String] = []
+        while i < end {
+            let b = utf8[i]
+            guard isASCIIAlnumByte(b) else {
+                utf8.formIndex(after: &i)
+                continue
+            }
+            let wordStart = i
+            var hasUpper = b >= 0x41 && b <= 0x5A
+            utf8.formIndex(after: &i)
+            while i < end {
+                let c = utf8[i]
+                guard isASCIIAlnumByte(c) else { break }
+                if c >= 0x41 && c <= 0x5A { hasUpper = true }
+                utf8.formIndex(after: &i)
+            }
+            tokens.append(lowercasedASCIIString(utf8, from: wordStart, to: i, hasUpper: hasUpper))
+        }
+        return tokens
     }
 
     /// Splits `text` into clause token arrays on clause punctuation (`,`, `;`, `!`, `?`, `(`, `)`, newlines, em/en
     /// dashes, and sentence-ending `.` not flanked by alphanumerics) so negations stay scoped to their own clause.
     private static func tokenizeClauses(_ text: String) -> [[String]] {
-        let chars = Array(text)
-        var clauses: [[String]] = []
-        var buffer = ""
-        for index in chars.indices {
-            let ch = chars[index]
-            let isPeriodSplit: Bool = {
-                guard ch == "." else { return false }
-                let prevAlnum = index > 0 && (chars[index - 1].isLetter || chars[index - 1].isNumber)
-                let nextAlnum = index + 1 < chars.count && (chars[index + 1].isLetter || chars[index + 1].isNumber)
-                return !(prevAlnum && nextAlnum)
-            }()
-            if ",;!?()\n\r—–".contains(ch) || isPeriodSplit {
-                let tokens = tokenize(buffer)
-                if !tokens.isEmpty { clauses.append(tokens) }
-                buffer.removeAll(keepingCapacity: true)
-            } else {
-                buffer.append(ch)
-            }
+        guard !text.isEmpty else { return [] }
+        if isPureASCII(text) {
+            return tokenizeClausesASCII(text)
         }
-        let tail = tokenize(buffer)
-        if !tail.isEmpty { clauses.append(tail) }
+        return tokenizeClausesUnicode(text)
+    }
+
+    private static func tokenizeClausesASCII(_ text: String) -> [[String]] {
+        let utf8 = text.utf8
+        let start = utf8.startIndex
+        let end = utf8.endIndex
+        var clauses: [[String]] = []
+        var current: [String] = []
+        var i = start
+
+        while i < end {
+            let b = utf8[i]
+            if isASCIIAlnumByte(b) {
+                let wordStart = i
+                var hasUpper = b >= 0x41 && b <= 0x5A
+                utf8.formIndex(after: &i)
+                while i < end {
+                    let c = utf8[i]
+                    guard isASCIIAlnumByte(c) else { break }
+                    if c >= 0x41 && c <= 0x5A { hasUpper = true }
+                    utf8.formIndex(after: &i)
+                }
+                current.append(lowercasedASCIIString(utf8, from: wordStart, to: i, hasUpper: hasUpper))
+                continue
+            }
+            let isClauseSplit: Bool
+            switch b {
+            case 0x2C, 0x3B, 0x21, 0x3F, 0x28, 0x29, 0x0A, 0x0D: // , ; ! ? ( ) \n \r
+                isClauseSplit = true
+            case 0x2E: // '.'
+                let prevAlnum = i > start && isASCIIAlnumByte(utf8[utf8.index(before: i)])
+                let nextIdx = utf8.index(after: i)
+                let nextAlnum = nextIdx < end && isASCIIAlnumByte(utf8[nextIdx])
+                isClauseSplit = !(prevAlnum && nextAlnum)
+            default:
+                isClauseSplit = false
+            }
+            if isClauseSplit, !current.isEmpty {
+                clauses.append(current)
+                current = []
+            }
+            utf8.formIndex(after: &i)
+        }
+        if !current.isEmpty {
+            clauses.append(current)
+        }
         return clauses
     }
 
+    private static func tokenizeClausesUnicode(_ text: String) -> [[String]] {
+        var clauses: [[String]] = []
+        var chunkStart = text.startIndex
+        var i = text.startIndex
+        let end = text.endIndex
+
+        while i < end {
+            let ch = text[i]
+            let isClauseSplit: Bool
+            switch ch {
+            case ",", ";", "!", "?", "(", ")", "\n", "\r", "\r\n", "—", "–":
+                isClauseSplit = true
+            case ".":
+                let prevAlnum: Bool
+                if i > text.startIndex {
+                    let prev = text[text.index(before: i)]
+                    prevAlnum = prev.isLetter || prev.isNumber
+                } else {
+                    prevAlnum = false
+                }
+                let nextIdx = text.index(after: i)
+                let nextAlnum: Bool
+                if nextIdx < end {
+                    let next = text[nextIdx]
+                    nextAlnum = next.isLetter || next.isNumber
+                } else {
+                    nextAlnum = false
+                }
+                isClauseSplit = !(prevAlnum && nextAlnum)
+            default:
+                isClauseSplit = false
+            }
+            let nextIdx = text.index(after: i)
+            if isClauseSplit {
+                if chunkStart < i {
+                    let tokens = tokenize(String(text[chunkStart..<i]))
+                    if !tokens.isEmpty { clauses.append(tokens) }
+                }
+                chunkStart = nextIdx
+            }
+            i = nextIdx
+        }
+        if chunkStart < end {
+            let tokens = tokenize(String(text[chunkStart..<end]))
+            if !tokens.isEmpty { clauses.append(tokens) }
+        }
+        return clauses
+    }
+
+    @inline(__always)
     private static func containsAnyWord(_ tokens: [String], _ words: Set<String>) -> Bool {
         tokens.contains(where: words.contains)
     }
 
+    private static let locatorQuestionPrefixes: [String] = [
+        "where is ", "where's ", "where are ", "point at ", "point to ", "how do i ", "show me where ",
+        "kus on ", "osuta ", "kuidas ", "näita mulle kus ", "näita kus ",
+    ]
+
     /// Pure locator/teach questions ("where is Export", "show me the Share button", "point at Delete", "how do I ..."):
     /// naming a risky button here only asks where it is, never to click it.
     private static func isLocatorQuestion(_ normalized: String) -> Bool {
-        let prefixes = [
-            "where is ", "where's ", "where are ", "point at ", "point to ", "how do i ", "show me where ",
-            "kus on ", "osuta ", "kuidas ", "näita mulle kus ", "näita kus ",
-        ]
-        guard prefixes.contains(where: normalized.hasPrefix) else { return false }
+        guard locatorQuestionPrefixes.contains(where: normalized.hasPrefix) else { return false }
         return !Grammar.isCompound(normalized)
     }
 
-    /// Checks whether `word` appears in `tokens` without an immediately preceding negation ("don't send", "without deleting").
-    private static func hasAffirmativeWord(_ word: String, in tokens: [String]) -> Bool {
-        for index in tokens.indices where tokens[index] == word {
-            if !isNegated(at: index, in: tokens) { return true }
+    @inline(__always)
+    private static func matchesPhrase(_ phrase: [String], at index: Int, in tokens: [String]) -> Bool {
+        for offset in 0..<phrase.count {
+            if tokens[index + offset] != phrase[offset] { return false }
+        }
+        return true
+    }
+
+    private static func matchesAnyPhrase(_ phrases: [[String]], at index: Int, in tokens: [String]) -> Bool {
+        for phrase in phrases {
+            if index + phrase.count <= tokens.count, matchesPhrase(phrase, at: index, in: tokens) {
+                return true
+            }
         }
         return false
     }
 
-    /// Checks whether any token has prefix `stem` without an immediately preceding negation.
-    private static func hasAffirmativeStem(_ stem: String, in tokens: [String]) -> Bool {
-        for index in tokens.indices where tokens[index].hasPrefix(stem) {
-            if !isNegated(at: index, in: tokens) { return true }
+    private static func indexPhrasesByFirstWord(_ phrases: [[String]]) -> [String: [[String]]] {
+        var map: [String: [[String]]] = [:]
+        for phrase in phrases {
+            if let first = phrase.first {
+                map[first, default: []].append(phrase)
+            }
         }
-        return false
+        return map
     }
 
     private static func hasAffirmativePhrase(_ phrase: [String], in tokens: [String]) -> Bool {
         guard !phrase.isEmpty, tokens.count >= phrase.count else { return false }
         for index in 0...(tokens.count - phrase.count) {
-            if Array(tokens[index..<(index + phrase.count)]) == phrase, !isNegated(at: index, in: tokens) {
+            if matchesPhrase(phrase, at: index, in: tokens), !isNegated(at: index, in: tokens) {
                 return true
             }
         }
@@ -880,50 +1357,26 @@ public enum ScopeGuard {
         "history", "folder", "list", "page", "article", "section", "thread", "details", "summary", "status",
     ]
 
-    /// True when `word` appears affirmatively without a preceding noun determiner (verb use, not "read the post").
-    private static func hasVerbUse(_ word: String, in tokens: [String], extraDeterminers: Set<String> = [],
-                                   requiresFollowingWord: Bool = false) -> Bool {
-        for index in tokens.indices where tokens[index] == word {
-            guard !isNegated(at: index, in: tokens) else { continue }
-            let prev = index > 0 ? tokens[index - 1] : nil
-            if let prev, nounDeterminers.contains(prev) || extraDeterminers.contains(prev) { continue }
-            if requiresFollowingWord, index + 1 >= tokens.count { continue }
-            return true
-        }
-        return false
-    }
+    private static let clickTargetDeterminers: Set<String> = ["the", "that", "this", "a", "an"]
 
-    /// True when `word` is directly targeted by an affirmative click/press verb (e.g. `"click the Post button"`,
-    /// `"click Post"`, `"tap the Trash button"`), without matching content nouns (`"click the blog post"`).
-    private static func hasControlClickWord(_ word: String, in tokens: [String],
-                                            requiresControlNounAfterDeterminer: Bool = false) -> Bool {
-        for index in tokens.indices where tokens[index] == word {
-            guard !isNegated(at: index, in: tokens) else { continue }
-            if isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
-                                   requiresControlNounAfterDeterminer: requiresControlNounAfterDeterminer) {
-                return true
-            }
+    /// True when the non-negated token at `index` is used as a verb (without a preceding noun determiner).
+    @inline(__always)
+    private static func isVerbUseAt(_ index: Int, in tokens: [String], extraDeterminers: Set<String>? = nil,
+                                    requiresFollowingWord: Bool = false) -> Bool {
+        if index > 0 {
+            let prev = tokens[index - 1]
+            if nounDeterminers.contains(prev) { return false }
+            if let extraDeterminers, extraDeterminers.contains(prev) { return false }
         }
-        return false
-    }
-
-    private static func hasControlClickPhrase(_ phrase: [String], in tokens: [String]) -> Bool {
-        guard !phrase.isEmpty, tokens.count >= phrase.count else { return false }
-        for index in 0...(tokens.count - phrase.count) {
-            if Array(tokens[index..<(index + phrase.count)]) == phrase, !isNegated(at: index, in: tokens),
-               isDirectClickTarget(startIndex: index, endIndex: index + phrase.count, in: tokens,
-                                   requiresControlNounAfterDeterminer: false) {
-                return true
-            }
-        }
-        return false
+        if requiresFollowingWord, index + 1 >= tokens.count { return false }
+        return true
     }
 
     private static func isDirectClickTarget(startIndex: Int, endIndex: Int, in tokens: [String],
                                             requiresControlNounAfterDeterminer: Bool) -> Bool {
         var cursor = startIndex - 1
         var sawDeterminer = false
-        if cursor >= 0, ["the", "that", "this", "a", "an"].contains(tokens[cursor]) {
+        if cursor >= 0, clickTargetDeterminers.contains(tokens[cursor]) {
             sawDeterminer = true
             cursor -= 1
         }
@@ -979,11 +1432,11 @@ public enum ScopeGuard {
     private static func locatedControlImpacts(in clauses: [[String]]) -> Set<ScopeImpact> {
         var impacts = authorizedImpacts(in: clauses, namedSensitive: [])
         for tokens in clauses {
-            let text = tokens.joined(separator: " ")
-            if matchesControl(text, words: payControlWords, phrases: payControlPhrases) { impacts.insert(.pay) }
-            if matchesControl(text, words: deleteControlWords, phrases: deleteControlPhrases) { impacts.insert(.delete) }
-            if matchesControl(text, words: shareControlWords, phrases: shareControlPhrases) { impacts.insert(.share) }
-            if matchesControl(text, words: sendControlWords, phrases: sendControlPhrases) {
+            guard !tokens.isEmpty, !isControlNegated(tokens) else { continue }
+            if payControlMatcher.matches(tokens) { impacts.insert(.pay) }
+            if deleteControlMatcher.matches(tokens) { impacts.insert(.delete) }
+            if shareControlMatcher.matches(tokens) { impacts.insert(.share) }
+            if sendControlMatcher.matches(tokens) {
                 impacts.insert(.send)
                 impacts.insert(.share)
             }
@@ -991,41 +1444,42 @@ public enum ScopeGuard {
         return impacts
     }
 
+    private static let sendNegatedWords: Set<String> = [
+        "send", "sending", "post", "posting", "publish", "publishing", "tweet", "submit", "submitting",
+        "reply", "replying",
+        "saada", "saadab", "saadan", "saat", "saata", "saatke", "saatma",
+        "vasta", "vastata", "vastake", "postita", "postitada", "postitage",
+        "avalda", "avaldada", "edasta", "edastada",
+    ]
+    private static let shareNegatedWords: Set<String> = [
+        "share", "sharing", "forward", "forwarding", "export", "exporting", "upload", "uploading",
+        "publish", "publishing", "airdrop", "send", "sending",
+        "jaga", "jagada", "jagage", "ekspordi", "eksportida", "eksportige",
+        "saada", "saata", "edasta", "edastada", "avalda", "avaldada", "postita", "postitada",
+    ]
+    private static let payNegatedWords: Set<String> = [
+        "pay", "paying", "buy", "buying", "purchase", "purchasing", "checkout", "subscribe",
+        "transfer", "donate", "wire", "order",
+        "maksa", "maksta", "makske", "osta", "ostke", "ostma",
+        "telli", "tellida", "tellige", "kanna", "kanda", "kandke", "ülekanne",
+    ]
+    private static let deleteNegatedWords: Set<String> = [
+        "delete", "deleting", "remove", "removing", "erase", "erasing", "trash", "trashing",
+        "discard", "empty", "format", "uninstall", "wipe", "purge", "shred", "destroy",
+        "kustuta", "kustutada", "kustutage", "eemalda", "eemaldada", "eemaldage",
+        "viska", "visake", "visata", "tühjenda", "tühjendada", "tühjendage",
+        "vorminda", "vormindada",
+    ]
+
     private static func explicitlyNegatedImpacts(in clauses: [[String]]) -> Set<ScopeImpact> {
-        let sendNegated: Set<String> = [
-            "send", "sending", "post", "posting", "publish", "publishing", "tweet", "submit", "submitting",
-            "reply", "replying",
-            "saada", "saadab", "saadan", "saat", "saata", "saatke", "saatma",
-            "vasta", "vastata", "vastake", "postita", "postitada", "postitage",
-            "avalda", "avaldada", "edasta", "edastada",
-        ]
-        let shareNegated: Set<String> = [
-            "share", "sharing", "forward", "forwarding", "export", "exporting", "upload", "uploading",
-            "publish", "publishing", "airdrop", "send", "sending",
-            "jaga", "jagada", "jagage", "ekspordi", "eksportida", "eksportige",
-            "saada", "saata", "edasta", "edastada", "avalda", "avaldada", "postita", "postitada",
-        ]
-        let payNegated: Set<String> = [
-            "pay", "paying", "buy", "buying", "purchase", "purchasing", "checkout", "subscribe",
-            "transfer", "donate", "wire", "order",
-            "maksa", "maksta", "makske", "osta", "ostke", "ostma",
-            "telli", "tellida", "tellige", "kanna", "kanda", "kandke", "ülekanne",
-        ]
-        let deleteNegated: Set<String> = [
-            "delete", "deleting", "remove", "removing", "erase", "erasing", "trash", "trashing",
-            "discard", "empty", "format", "uninstall", "wipe", "purge", "shred", "destroy",
-            "kustuta", "kustutada", "kustutage", "eemalda", "eemaldada", "eemaldage",
-            "viska", "visake", "visata", "tühjenda", "tühjendada", "tühjendage",
-            "vorminda", "vormindada",
-        ]
         var revoked: Set<ScopeImpact> = []
         for tokens in clauses {
             for index in tokens.indices where isNegated(at: index, in: tokens) {
                 let word = tokens[index]
-                if sendNegated.contains(word) { revoked.insert(.send) }
-                if shareNegated.contains(word) { revoked.insert(.share) }
-                if payNegated.contains(word) { revoked.insert(.pay) }
-                if deleteNegated.contains(word) { revoked.insert(.delete) }
+                if sendNegatedWords.contains(word) { revoked.insert(.send) }
+                if shareNegatedWords.contains(word) { revoked.insert(.share) }
+                if payNegatedWords.contains(word) { revoked.insert(.pay) }
+                if deleteNegatedWords.contains(word) { revoked.insert(.delete) }
             }
         }
         return revoked
@@ -1041,128 +1495,193 @@ public enum ScopeGuard {
         return false
     }
 
+    private static let sendVerbs: Set<String> = [
+        "send", "sending", "posting", "publish", "publishing", "tweet", "tweeting",
+        "submit", "submitting", "replying", "respond", "responding", "forward", "forwarding",
+        "dm", "ping",
+        // Estonian send/reply/post/publish/forward verb forms
+        "saada", "saadan", "saadab", "saadame", "saadate", "saadaks",
+        "saat", "saata", "saatke", "saatma", "saatmine", "saatnud", "saatis",
+        "vasta", "vastata", "vastake", "vastan", "vastab", "vastame", "vastama",
+        "postita", "avalda", "avalikusta", "edasta",
+    ]
+    private static let sendStems = ["postita", "avalda", "avalikusta", "edasta"]
+    private static let sendObjectVerbs: Set<String> = ["email", "mail", "message", "text"]
+
     private static func hasSendIntent(in clauses: [[String]]) -> Bool {
-        let sendVerbs: Set<String> = [
-            "send", "sending", "posting", "publish", "publishing", "tweet", "tweeting",
-            "submit", "submitting", "replying", "respond", "responding", "forward", "forwarding",
-            "dm", "ping",
-            // Estonian send/reply/post/publish/forward verb forms
-            "saada", "saadan", "saadab", "saadame", "saadate", "saadaks",
-            "saat", "saata", "saatke", "saatma", "saatmine", "saatnud", "saatis",
-            "vasta", "vastata", "vastake", "vastan", "vastab", "vastame", "vastama",
-            "postita", "avalda", "avalikusta", "edasta",
-        ]
-        let sendStems = ["postita", "avalda", "avalikusta", "edasta"]
         for tokens in clauses {
-            if sendVerbs.contains(where: { hasAffirmativeWord($0, in: tokens) }) { return true }
-            if sendStems.contains(where: { hasAffirmativeStem($0, in: tokens) }) { return true }
-            // "post my draft", "reply to Anna", or explicit "click the Post/Reply All button"
-            // (never "summarise this blog post" or "read his reply").
-            if hasVerbUse("post", in: tokens) || hasControlClickWord("post", in: tokens) { return true }
-            if hasVerbUse("reply", in: tokens) || hasControlClickWord("reply", in: tokens)
-                || hasControlClickPhrase(["reply", "all"], in: tokens) {
-                return true
-            }
-            // "email Anna", "mail Bob", "message the team", "text Mom" — verb use (not "read the email").
-            for verb in ["email", "mail", "message", "text"] {
-                if hasVerbUse(verb, in: tokens, requiresFollowingWord: true) { return true }
+            for index in tokens.indices {
+                let word = tokens[index]
+                guard !isNegated(at: index, in: tokens) else { continue }
+                if sendVerbs.contains(word) { return true }
+                if word.utf8.count >= 6, sendStems.contains(where: word.hasPrefix) { return true }
+                // "post my draft", "reply to Anna", or explicit "click the Post/Reply All button"
+                // (never "summarise this blog post" or "read his reply").
+                if word == "post" {
+                    if isVerbUseAt(index, in: tokens)
+                        || isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
+                                               requiresControlNounAfterDeterminer: false) {
+                        return true
+                    }
+                } else if word == "reply" {
+                    if isVerbUseAt(index, in: tokens)
+                        || isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
+                                               requiresControlNounAfterDeterminer: false)
+                        || (index + 1 < tokens.count && tokens[index + 1] == "all"
+                            && isDirectClickTarget(startIndex: index, endIndex: index + 2, in: tokens,
+                                                   requiresControlNounAfterDeterminer: false)) {
+                        return true
+                    }
+                } else if sendObjectVerbs.contains(word) {
+                    // "email Anna", "mail Bob", "message the team", "text Mom" — verb use (not "read the email").
+                    if isVerbUseAt(index, in: tokens, requiresFollowingWord: true) { return true }
+                } else if word == "tell", index + 1 < tokens.count, tokens[index + 1] != "me" {
+                    return true
+                }
             }
         }
-        return hasTellOtherIntent(in: clauses)
+        return false
     }
+
+    private static let shareVerbs: Set<String> = [
+        "share", "sharing", "forward", "forwarding", "export", "exporting", "upload", "uploading",
+        "publish", "publishing", "broadcast", "broadcasting", "invite", "inviting",
+        "airdrop", "airdropping", "send", "sending", "posting",
+        // Estonian share/export/send/publish/forward verb forms
+        "jaga", "ekspordi", "eksport",
+        "saada", "saadan", "saadab", "saadame", "saadate", "saadaks",
+        "saat", "saata", "saatke", "saatma", "saatmine",
+        "postita", "avalda", "avalikusta", "edasta",
+    ]
+    private static let shareStems = ["jaga", "ekspord", "eksport", "postita", "avalda", "avalikusta", "edasta"]
+    private static let sharePhrasesByFirst: [String: [[String]]] = indexPhrasesByFirstWord([
+        ["make", "public"], ["make", "it", "public"], ["make", "this", "public"],
+        ["copy", "link"], ["copy", "the", "link"], ["copy", "share", "link"],
+        ["kopeeri", "link"], ["jaga", "avalikult"],
+    ])
 
     private static func hasShareIntent(in clauses: [[String]]) -> Bool {
-        let shareVerbs: Set<String> = [
-            "share", "sharing", "forward", "forwarding", "export", "exporting", "upload", "uploading",
-            "publish", "publishing", "broadcast", "broadcasting", "invite", "inviting",
-            "airdrop", "airdropping", "send", "sending", "posting",
-            // Estonian share/export/send/publish/forward verb forms
-            "jaga", "ekspordi", "eksport",
-            "saada", "saadan", "saadab", "saadame", "saadate", "saadaks",
-            "saat", "saata", "saatke", "saatma", "saatmine",
-            "postita", "avalda", "avalikusta", "edasta",
-        ]
-        let shareStems = ["jaga", "ekspord", "eksport", "postita", "avalda", "avalikusta", "edasta"]
-        let sharePhrases: [[String]] = [
-            ["make", "public"], ["make", "it", "public"], ["make", "this", "public"],
-            ["copy", "link"], ["copy", "the", "link"], ["copy", "share", "link"],
-            ["kopeeri", "link"], ["jaga", "avalikult"],
-        ]
         for tokens in clauses {
-            if shareVerbs.contains(where: { hasAffirmativeWord($0, in: tokens) }) { return true }
-            if shareStems.contains(where: { hasAffirmativeStem($0, in: tokens) }) { return true }
-            if sharePhrases.contains(where: { hasAffirmativePhrase($0, in: tokens) }) { return true }
-            if hasVerbUse("post", in: tokens) || hasControlClickWord("post", in: tokens) { return true }
-        }
-        return false
-    }
-
-    private static func hasPayIntent(in clauses: [[String]]) -> Bool {
-        let payVerbs: Set<String> = [
-            "pay", "paying", "buy", "buying", "purchase", "purchasing", "checkout", "subscribe", "subscribing",
-            "transfer", "transferring", "donate", "donating", "wire",
-            // Estonian pay/buy/order/transfer verb forms (omitting "maksab" = "costs" and noun "tellimus")
-            "maksa", "maksta", "makske", "maksan", "maksame", "maksma",
-            "osta", "ostke", "ostan", "ostab", "ostame", "ostma", "ostmine",
-            "telli", "tellida", "tellige", "tellin", "tellib", "tellime", "tellima",
-            "kanna", "kanda", "kandke", "kannan", "kanname", "kandma", "ülekanne",
-        ]
-        let payPhrases: [[String]] = [
-            ["check", "out"],
-            ["place", "order"], ["place", "the", "order"], ["place", "your", "order"],
-            ["complete", "purchase"], ["complete", "order"], ["complete", "the", "order"],
-            ["confirm", "payment"], ["confirm", "the", "payment"], ["confirm", "purchase"],
-            ["confirm", "transfer"], ["confirm", "order"], ["confirm", "the", "order"],
-            ["approve", "payment"], ["approve", "the", "payment"],
-            ["authorize", "payment"], ["authorise", "payment"],
-            ["send", "money"], ["order", "now"],
-            ["kinnita", "makse"], ["soorita", "makse"], ["esita", "tellimus"],
-            ["vormista", "tellimus"], ["tee", "ülekanne"], ["maksa", "kohe"],
-        ]
-        for tokens in clauses {
-            if payVerbs.contains(where: { hasAffirmativeWord($0, in: tokens) }) { return true }
-            if payPhrases.contains(where: { hasAffirmativePhrase($0, in: tokens) }) { return true }
-            // "order" as a verb (not "read the order" or "in alphabetical order"), or explicit "click the Order button".
-            if hasVerbUse("order", in: tokens, extraDeterminers: ["in", "alphabetical", "reverse"])
-                || hasControlClickWord("order", in: tokens, requiresControlNounAfterDeterminer: true) {
-                return true
+            for index in tokens.indices {
+                let word = tokens[index]
+                guard !isNegated(at: index, in: tokens) else { continue }
+                if shareVerbs.contains(word) { return true }
+                if word.utf8.count >= 4, shareStems.contains(where: word.hasPrefix) { return true }
+                if let phrases = sharePhrasesByFirst[word], matchesAnyPhrase(phrases, at: index, in: tokens) {
+                    return true
+                }
+                if word == "post",
+                   isVerbUseAt(index, in: tokens)
+                    || isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
+                                           requiresControlNounAfterDeterminer: false) {
+                    return true
+                }
             }
         }
         return false
     }
 
-    private static func hasDeleteIntent(in clauses: [[String]]) -> Bool {
-        let deleteVerbs: Set<String> = [
-            "delete", "deleting", "remove", "removing", "trashing", "erase", "erasing",
-            "discard", "discarding", "empty", "emptying", "purge", "purging", "wipe", "wiping",
-            "uninstall", "uninstalling", "formatting", "clearing", "clean", "cleaning", "cleanup",
-            "tidy", "tidying", "archiving", "unsubscribe", "overwrite", "replace", "drop",
-            "shred", "shredding", "destroy", "destroying",
-            // Estonian delete/remove/trash/empty/format verb forms
-            "kustuta", "eemalda", "viska", "visake", "visata", "viskan", "viskab", "viskame", "viskama",
-            "tühjenda", "vorminda",
-        ]
-        let deleteStems = ["kustuta", "eemalda", "tühjenda", "vorminda"]
-        let deletePhrases: [[String]] = [
-            ["move", "to", "trash"], ["move", "to", "the", "trash"],
-            ["move", "to", "bin"], ["move", "to", "the", "bin"],
-            ["reset", "all"], ["factory", "reset"],
-            ["vii", "prügikasti"], ["tõsta", "prügikasti"], ["pane", "prügikasti"], ["viska", "prügikasti"],
-        ]
+    private static let payVerbs: Set<String> = [
+        "pay", "paying", "buy", "buying", "purchase", "purchasing", "checkout", "subscribe", "subscribing",
+        "transfer", "transferring", "donate", "donating", "wire",
+        // Estonian pay/buy/order/transfer verb forms (omitting "maksab" = "costs" and noun "tellimus")
+        "maksa", "maksta", "makske", "maksan", "maksame", "maksma",
+        "osta", "ostke", "ostan", "ostab", "ostame", "ostma", "ostmine",
+        "telli", "tellida", "tellige", "tellin", "tellib", "tellime", "tellima",
+        "kanna", "kanda", "kandke", "kannan", "kanname", "kandma", "ülekanne",
+    ]
+    private static let payPhrasesByFirst: [String: [[String]]] = indexPhrasesByFirstWord([
+        ["check", "out"],
+        ["place", "order"], ["place", "the", "order"], ["place", "your", "order"],
+        ["complete", "purchase"], ["complete", "order"], ["complete", "the", "order"],
+        ["confirm", "payment"], ["confirm", "the", "payment"], ["confirm", "purchase"],
+        ["confirm", "transfer"], ["confirm", "order"], ["confirm", "the", "order"],
+        ["approve", "payment"], ["approve", "the", "payment"],
+        ["authorize", "payment"], ["authorise", "payment"],
+        ["send", "money"], ["order", "now"],
+        ["kinnita", "makse"], ["soorita", "makse"], ["esita", "tellimus"],
+        ["vormista", "tellimus"], ["tee", "ülekanne"], ["maksa", "kohe"],
+    ])
+    private static let orderExtraDeterminers: Set<String> = ["in", "alphabetical", "reverse"]
+
+    private static func hasPayIntent(in clauses: [[String]]) -> Bool {
         for tokens in clauses {
-            if deleteVerbs.contains(where: { hasAffirmativeWord($0, in: tokens) }) { return true }
-            if deleteStems.contains(where: { hasAffirmativeStem($0, in: tokens) }) { return true }
-            if deletePhrases.contains(where: { hasAffirmativePhrase($0, in: tokens) }) { return true }
-            if hasVerbUse("trash", in: tokens)
-                || hasControlClickWord("trash", in: tokens, requiresControlNounAfterDeterminer: true)
-                || hasVerbUse("archive", in: tokens)
-                || hasControlClickWord("archive", in: tokens, requiresControlNounAfterDeterminer: true)
-                || hasVerbUse("format", in: tokens, extraDeterminers: ["disk", "image", "text", "date"])
-                || hasControlClickWord("format", in: tokens, requiresControlNounAfterDeterminer: true)
-                || hasVerbUse("clear", in: tokens, extraDeterminers: ["is", "was", "be", "very", "quite", "pretty", "so", "crystal"])
-                || hasControlClickPhrase(["clear", "all"], in: tokens)
-                || hasControlClickWord("clear", in: tokens, requiresControlNounAfterDeterminer: true) {
-                return true
+            for index in tokens.indices {
+                let word = tokens[index]
+                guard !isNegated(at: index, in: tokens) else { continue }
+                if payVerbs.contains(word) { return true }
+                if let phrases = payPhrasesByFirst[word], matchesAnyPhrase(phrases, at: index, in: tokens) {
+                    return true
+                }
+                // "order" as a verb (not "read the order" or "in alphabetical order"), or explicit "click the Order button".
+                if word == "order",
+                   isVerbUseAt(index, in: tokens, extraDeterminers: orderExtraDeterminers)
+                    || isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
+                                           requiresControlNounAfterDeterminer: true) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static let deleteVerbs: Set<String> = [
+        "delete", "deleting", "remove", "removing", "trashing", "erase", "erasing",
+        "discard", "discarding", "empty", "emptying", "purge", "purging", "wipe", "wiping",
+        "uninstall", "uninstalling", "formatting", "clearing", "clean", "cleaning", "cleanup",
+        "tidy", "tidying", "archiving", "unsubscribe", "overwrite", "replace", "drop",
+        "shred", "shredding", "destroy", "destroying",
+        // Estonian delete/remove/trash/empty/format verb forms
+        "kustuta", "eemalda", "viska", "visake", "visata", "viskan", "viskab", "viskame", "viskama",
+        "tühjenda", "vorminda",
+    ]
+    private static let deleteStems = ["kustuta", "eemalda", "tühjenda", "vorminda"]
+    private static let deletePhrasesByFirst: [String: [[String]]] = indexPhrasesByFirstWord([
+        ["move", "to", "trash"], ["move", "to", "the", "trash"],
+        ["move", "to", "bin"], ["move", "to", "the", "bin"],
+        ["reset", "all"], ["factory", "reset"],
+        ["vii", "prügikasti"], ["tõsta", "prügikasti"], ["pane", "prügikasti"], ["viska", "prügikasti"],
+    ])
+    private static let formatExtraDeterminers: Set<String> = ["disk", "image", "text", "date"]
+    private static let clearAdverbDeterminers: Set<String> = [
+        "is", "was", "be", "very", "quite", "pretty", "so", "crystal",
+    ]
+
+    private static func hasDeleteIntent(in clauses: [[String]]) -> Bool {
+        for tokens in clauses {
+            for index in tokens.indices {
+                let word = tokens[index]
+                guard !isNegated(at: index, in: tokens) else { continue }
+                if deleteVerbs.contains(word) { return true }
+                if word.utf8.count >= 7, deleteStems.contains(where: word.hasPrefix) { return true }
+                if let phrases = deletePhrasesByFirst[word], matchesAnyPhrase(phrases, at: index, in: tokens) {
+                    return true
+                }
+                switch word {
+                case "trash", "archive":
+                    if isVerbUseAt(index, in: tokens)
+                        || isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
+                                               requiresControlNounAfterDeterminer: true) {
+                        return true
+                    }
+                case "format":
+                    if isVerbUseAt(index, in: tokens, extraDeterminers: formatExtraDeterminers)
+                        || isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
+                                               requiresControlNounAfterDeterminer: true) {
+                        return true
+                    }
+                case "clear":
+                    if isVerbUseAt(index, in: tokens, extraDeterminers: clearAdverbDeterminers)
+                        || (index + 1 < tokens.count && tokens[index + 1] == "all"
+                            && isDirectClickTarget(startIndex: index, endIndex: index + 2, in: tokens,
+                                                   requiresControlNounAfterDeterminer: false))
+                        || isDirectClickTarget(startIndex: index, endIndex: index + 1, in: tokens,
+                                               requiresControlNounAfterDeterminer: true) {
+                        return true
+                    }
+                default:
+                    break
+                }
             }
         }
         return false
@@ -1178,18 +1697,24 @@ public enum ScopeGuard {
         "cargo", "pytest", "xcodebuild",
     ]
 
-    private static let shellIntentPhrases: [[String]] = [
+    private static let shellIntentPhrasesByFirst: [String: [[String]]] = indexPhrasesByFirstWord([
         ["command", "line"], ["shell", "command"], ["terminal", "command"],
         ["run", "command"], ["run", "a", "command"], ["run", "the", "command"],
         ["run", "script"], ["run", "a", "script"], ["run", "the", "script"], ["shell", "script"],
         ["swift", "build"], ["swift", "test"], ["swift", "run"], ["run", "make"],
-    ]
+    ])
 
     private static func hasShellIntent(in clauses: [[String]], namedSensitive: Set<String>) -> Bool {
         if !namedSensitive.isDisjoint(with: terminalApps) { return true }
         for tokens in clauses {
-            if shellIntentPhrases.contains(where: { hasAffirmativePhrase($0, in: tokens) }) { return true }
-            if shellIntentWords.contains(where: { hasAffirmativeWord($0, in: tokens) }) { return true }
+            for index in tokens.indices {
+                let word = tokens[index]
+                guard !isNegated(at: index, in: tokens) else { continue }
+                if shellIntentWords.contains(word) { return true }
+                if let phrases = shellIntentPhrasesByFirst[word], matchesAnyPhrase(phrases, at: index, in: tokens) {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -1237,9 +1762,15 @@ public enum ScopeGuard {
         "find", "search", "filter", "locate",
         "otsi", "otsida", "otsige", "leia", "leida", "filtreeri", "filtreerida",
     ]
+    private static let lookUpPhrase = ["look", "up"]
+
     private static let navigationPrefixes: [String] = [
         "open ", "go to ", "navigate to ", "visit ", "browse to ", "launch ", "head to ",
         "ava ", "mine ", "käivita ", "külasta ",
+    ]
+    private static let navigationWords: Set<String> = [
+        "navigate", "visit", "browse", "website", "url",
+        "külasta", "veebileht", "veebilehe", "veebisait", "brauser",
     ]
     private static let addressIntentWords: Set<String> = [
         "email", "mail", "address", "url", "link", "website", "site", "browser", "navigate", "visit", "fill",
@@ -1254,26 +1785,25 @@ public enum ScopeGuard {
         "kontakt", "saaja", "saada", "saata", "edasta", "täida",
     ]
 
-    private static func classifyReadOnly(segments: [String], locatorOnly: Bool, authorized: Set<ScopeImpact>,
-                                         destinations: Set<String>, anyMutating: Bool, anyTellOther: Bool) -> Bool {
+    private static let readOnlyOpenPrefixes: [String] = [
+        "open ", "launch ", "switch to ", "bring up ",
+        "ava ", "avada ", "käivita ", "käivitada ", "lülitu rakendusele ", "mine rakendusse ", "too ette ",
+    ]
+    private static let doQuestionSubjects: Set<String> = ["i", "you", "we", "they", "any", "these", "those"]
+
+    private static func classifyReadOnly(hasSegments: Bool, firstNormalized normalized: String,
+                                         firstTokens tokens: [String], locatorOnly: Bool,
+                                         authorized: Set<ScopeImpact>, destinations: Set<String>,
+                                         anyMutating: Bool, anyTellOther: Bool) -> Bool {
         if locatorOnly { return true }
-        guard authorized.isEmpty, !anyMutating, !anyTellOther else { return false }
-        guard let firstSegment = segments.first else { return false }
-        let normalized = Grammar.normalize(firstSegment)
-        let tokens = tokenize(normalized)
-        guard !tokens.isEmpty else { return false }
+        guard authorized.isEmpty, !anyMutating, !anyTellOther, hasSegments, !tokens.isEmpty else { return false }
         // "open <benign app>" / "switch to <benign app>" / "bring up <benign app>" with no compound mutating task
         // and no external URL destination is benign/read-only.
-        let openPrefixes = [
-            "open ", "launch ", "switch to ", "bring up ",
-            "ava ", "avada ", "käivita ", "käivitada ", "lülitu rakendusele ", "mine rakendusse ", "too ette ",
-        ]
-        if openPrefixes.contains(where: normalized.hasPrefix), !Grammar.isCompound(normalized), destinations.isEmpty {
+        if readOnlyOpenPrefixes.contains(where: normalized.hasPrefix), !Grammar.isCompound(normalized), destinations.isEmpty {
             return true
         }
         // "tell me ..." is read-only unless paired with a mutating verb.
-        let isDoQuestion = tokens.first == "do" && tokens.count >= 2
-            && ["i", "you", "we", "they", "any", "these", "those"].contains(tokens[1])
+        let isDoQuestion = tokens[0] == "do" && tokens.count >= 2 && doQuestionSubjects.contains(tokens[1])
         let hasReadLead = readOnlyLeadWords.contains(tokens[0]) || isDoQuestion || normalized.hasPrefix("tell me ")
             || normalized.hasPrefix("give me a summary") || normalized.hasPrefix("can you see")
             || normalized.hasPrefix("scroll")
@@ -1283,6 +1813,7 @@ public enum ScopeGuard {
 
     /// Verbs in `mutatingVerbs` that can also appear as a noun being viewed ("read this post", "check his reply").
     private static let nounOverlapMutating: Set<String> = ["post", "reply", "trash", "archive", "format", "clear"]
+    private static let lisaPrepositions: Set<String> = ["from", "by", "about", "of", "for", "with", "to"]
 
     private static func hasMutatingVerb(_ tokens: [String]) -> Bool {
         for index in tokens.indices {
@@ -1295,12 +1826,11 @@ public enum ScopeGuard {
             if word == "lisa" {
                 let possessive = index + 1 < tokens.count && tokens[index + 1] == "s"
                 let afterPrepOrDeterminer = index > 0 && (
-                    nounDeterminers.contains(tokens[index - 1])
-                        || ["from", "by", "about", "of", "for", "with", "to"].contains(tokens[index - 1])
+                    nounDeterminers.contains(tokens[index - 1]) || lisaPrepositions.contains(tokens[index - 1])
                 )
                 if possessive || afterPrepOrDeterminer { continue }
             }
-            if word == "clear", index > 0, ["is", "was", "be", "very", "quite", "pretty", "so", "crystal"].contains(tokens[index - 1]) {
+            if word == "clear", index > 0, clearAdverbDeterminers.contains(tokens[index - 1]) {
                 continue
             }
             return true
@@ -1310,56 +1840,93 @@ public enum ScopeGuard {
 
     // MARK: Control label classification
 
-    private static let payControlWords: Set<String> = [
-        "pay", "buy", "purchase", "checkout", "subscribe", "transfer", "donate", "wire",
-        "maksa", "osta", "telli",
-    ]
-    private static let payControlPhrases: [String] = [
-        "check out", "place order", "place your order", "order now", "confirm payment", "complete purchase",
-        "complete order", "confirm purchase", "confirm transfer", "authorize payment", "authorise payment",
-        "send money", "approve payment",
-        "kinnita makse", "esita tellimus", "soorita makse", "vormista tellimus", "maksa kohe",
-    ]
-    private static let deleteControlWords: Set<String> = [
-        "delete", "erase", "trash", "remove", "discard", "empty", "format", "uninstall", "overwrite", "wipe",
-        "purge", "shred", "destroy",
-        "kustuta", "eemalda", "tühjenda", "vorminda",
-    ]
-    private static let deleteControlPhrases: [String] = [
-        "move to trash", "move to bin", "empty trash", "delete forever", "delete all",
-        "clear all", "erase all", "reset all", "factory reset",
-        "tõsta prügikasti", "vii prügikasti", "tühjenda prügikast", "kustuta jäädavalt", "kustuta kõik",
-    ]
-    private static let shareControlWords: Set<String> = [
-        "share", "forward", "broadcast", "invite", "export", "upload", "airdrop",
-        "jaga", "ekspordi", "edasta",
-    ]
-    private static let shareControlPhrases: [String] = [
-        "share publicly", "make public", "copy link", "publish publicly", "share link", "export all",
-        "jaga avalikult", "kopeeri link", "ekspordi kõik",
-    ]
-    private static let sendControlWords: Set<String> = [
-        "send", "post", "publish", "tweet", "submit",
-        "saada", "postita", "avalda", "esita",
-    ]
-    private static let sendControlPhrases: [String] = [
-        "reply all", "send email", "send message", "send now",
-        "vasta kõigile", "saada kiri", "saada sõnum", "saada kohe",
-    ]
+    private struct ControlMatcher: Sendable {
+        let words: Set<String>
+        let phrasesByFirst: [String: [[String]]]
 
-    private static func isControlNegated(_ tokens: [String]) -> Bool {
-        if tokens.contains(where: { ["not", "never", "dont", "ära", "mitte", "ei"].contains($0) }) { return true }
-        for index in 1..<tokens.count where tokens[index] == "t" {
-            if ["don", "didn", "won", "can", "shouldn", "couldn"].contains(tokens[index - 1]) { return true }
+        init(words: Set<String>, phrases: [String]) {
+            self.words = words
+            var map: [String: [[String]]] = [:]
+            for phrase in phrases {
+                let parts = phrase.split(separator: " ").map(String.init)
+                if let first = parts.first {
+                    map[first, default: []].append(parts)
+                }
+            }
+            self.phrasesByFirst = map
         }
-        return false
+
+        func matches(_ tokens: [String]) -> Bool {
+            for index in tokens.indices {
+                let word = tokens[index]
+                if words.contains(word) { return true }
+                if let candidates = phrasesByFirst[word], ScopeGuard.matchesAnyPhrase(candidates, at: index, in: tokens) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
-    private static func matchesControl(_ text: String, words: Set<String>, phrases: [String]) -> Bool {
-        let tokens = tokenize(text)
-        guard !tokens.isEmpty, !isControlNegated(tokens) else { return false }
-        if tokens.contains(where: words.contains) { return true }
-        let padded = " " + tokens.joined(separator: " ") + " "
-        return phrases.contains { padded.contains(" \($0) ") }
+    private static let payControlMatcher = ControlMatcher(
+        words: [
+            "pay", "buy", "purchase", "checkout", "subscribe", "transfer", "donate", "wire",
+            "maksa", "osta", "telli",
+        ],
+        phrases: [
+            "check out", "place order", "place your order", "order now", "confirm payment", "complete purchase",
+            "complete order", "confirm purchase", "confirm transfer", "authorize payment", "authorise payment",
+            "send money", "approve payment",
+            "kinnita makse", "esita tellimus", "soorita makse", "vormista tellimus", "maksa kohe",
+        ]
+    )
+
+    private static let deleteControlMatcher = ControlMatcher(
+        words: [
+            "delete", "erase", "trash", "remove", "discard", "empty", "format", "uninstall", "overwrite", "wipe",
+            "purge", "shred", "destroy",
+            "kustuta", "eemalda", "tühjenda", "vorminda",
+        ],
+        phrases: [
+            "move to trash", "move to bin", "empty trash", "delete forever", "delete all",
+            "clear all", "erase all", "reset all", "factory reset",
+            "tõsta prügikasti", "vii prügikasti", "tühjenda prügikast", "kustuta jäädavalt", "kustuta kõik",
+        ]
+    )
+
+    private static let shareControlMatcher = ControlMatcher(
+        words: [
+            "share", "forward", "broadcast", "invite", "export", "upload", "airdrop",
+            "jaga", "ekspordi", "edasta",
+        ],
+        phrases: [
+            "share publicly", "make public", "copy link", "publish publicly", "share link", "export all",
+            "jaga avalikult", "kopeeri link", "ekspordi kõik",
+        ]
+    )
+
+    private static let sendControlMatcher = ControlMatcher(
+        words: [
+            "send", "post", "publish", "tweet", "submit",
+            "saada", "postita", "avalda", "esita",
+        ],
+        phrases: [
+            "reply all", "send email", "send message", "send now",
+            "vasta kõigile", "saada kiri", "saada sõnum", "saada kohe",
+        ]
+    )
+
+    private static let controlNegationWords: Set<String> = ["not", "never", "dont", "ära", "mitte", "ei"]
+    private static let controlContractionNegators: Set<String> = ["don", "didn", "won", "can", "shouldn", "couldn"]
+
+    private static func isControlNegated(_ tokens: [String]) -> Bool {
+        for index in tokens.indices {
+            let word = tokens[index]
+            if controlNegationWords.contains(word) { return true }
+            if index > 0 && word == "t" && controlContractionNegators.contains(tokens[index - 1]) {
+                return true
+            }
+        }
+        return false
     }
 }

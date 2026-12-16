@@ -45,73 +45,270 @@ public enum Command: Sendable, Equatable {
 /// Deterministic parser for one-action commands. Anything it can't read with certainty goes to the Router or the Brain.
 public enum Grammar {
     public static func parse(_ request: String, apps: [String]) -> Command? {
-        let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalSub = trimWhitespaceAndNewlines(request)
+        guard !originalSub.isEmpty else { return nil }
         // Typed text keeps its case, so read it from the original before normalising.
-        if let text = typedText(original) { return .type(text) }
-        if let memory = memoryCommand(original) {
+        if let text = typedTextSlice(originalSub) { return .type(text) }
+        let text = normalizeSlice(originalSub)
+        guard !text.isEmpty else { return nil }
+        if let memory = memoryCommand(original: originalSub, normalized: text) {
             switch memory {
             case .remember(let fact): return .remember(fact)
             case .forget(let query): return .forget(query)
             case .reset: return .resetMemory
             }
         }
-        let text = normalize(original)
-        guard !text.isEmpty else { return nil }
         // Restyle commands stay local (including compound color + background/size pairs like "text white and background navy").
         if let style = restyle(text) { return .restyle(style) }
         guard !isCompound(text) else { return nil }
+
         // Targets keep the user's casing: Jev matches label text literally.
-        func target(_ rest: String) -> String? { Grammar.target(restoreCase(rest, from: original)) }
-        func estonianTarget(_ rest: String) -> String? {
-            let cleaned = cleanEstonianTarget(rest)
+        func target(_ rest: Substring) -> String? {
+            Grammar.targetSlice(restoreCaseSlice(rest, from: originalSub))
+        }
+        func estonianTarget(_ rest: Substring) -> String? {
+            let cleaned = cleanEstonianTargetSlice(rest)
             guard !cleaned.isEmpty else { return nil }
             return target(cleaned)
         }
-
-        if let shortcut = commonShortcut(text) { return .keys(shortcut) }
-        if let rest = strip(text, prefixes: ["double click on ", "double click ", "double-click on ", "double-click ", "double tap "]) {
-            return target(rest).map { .click(target: $0, kind: .doubleClick) }
-        }
-        if let rest = strip(text, prefixes: ["topeltkliki ", "topeltklõpsa "]) {
-            return estonianTarget(rest).map { .click(target: $0, kind: .doubleClick) }
-        }
-        if let rest = strip(text, prefixes: ["right click on ", "right click ", "right-click on ", "right-click ", "control click "]) {
-            return target(rest).map { .click(target: $0, kind: .rightClick) }
-        }
-        if let rest = strip(text, prefixes: ["paremkliki ", "paremklõpsa "]) {
-            return estonianTarget(rest).map { .click(target: $0, kind: .rightClick) }
-        }
-        if let rest = strip(text, prefixes: ["press ", "hit ", "push ", "try pressing ", "try hitting "]) {
-            if let chord = chord(rest) { return .keys(chord) }
-            if rest.hasPrefix("the ") || rest.hasPrefix("on ") { return target(rest).map { .click(target: $0, kind: .click) } }
-            return nil
-        }
-        if let rest = strip(text, prefixes: ["vajuta "]) {
-            if let chord = chord(rest) { return .keys(chord) }
-            return estonianTarget(rest).map { .click(target: $0, kind: .click) }
-        }
-        if let rest = strip(text, prefixes: ["click on ", "click ", "tap on ", "tap ", "select ", "choose ",
-                                             "try clicking on ", "try clicking ", "try tapping on ", "try tapping "]) {
-            return target(rest).map { .click(target: $0, kind: .click) }
-        }
-        if let rest = strip(text, prefixes: ["kliki ", "klõpsa ", "puuduta ", "vali "]) {
-            return estonianTarget(rest).map { .click(target: $0, kind: .click) }
-        }
-        if let scroll = scrollDirection(text) { return .scroll(scroll) }
-        if isClearDrawings(text) { return .clearDrawings }
-        if let rest = strip(text, prefixes: openAppPrefixes) {
-            return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
-        }
-        if !text.hasPrefix("show me how"), !text.hasPrefix("näita mulle kuidas"),
-           let rest = strip(text, prefixes: ["where is ", "where's ", "where are ", "show me ", "point at ", "point to ",
-                                             "kus on ", "näita mulle ", "osuta "]) {
+        func pointCommand(_ rest: Substring) -> Command? {
             guard !namesApp(rest, in: apps) else { return nil }
             let cleaned = rest.hasSuffix(" peale")
-                ? String(rest.dropLast(" peale".count)).trimmingCharacters(in: .whitespaces)
+                ? trimHorizontalWhitespace(rest.dropLast(6))
                 : rest
             return target(cleaned).map(Command.point)
         }
-        return nil
+
+        let textSub = text[...]
+        let spaceIdx = firstSpaceIndex(in: textSub)
+        let firstWord = spaceIdx.map { textSub[..<$0] } ?? textSub
+
+        switch firstWord {
+        // Shortcut-only leading words (O(1) direct table hit)
+        case "undo", "redo", "copy", "paste", "cut", "save", "new", "close", "reopen",
+             "reload", "refresh", "navigate", "previous", "next", "zoom", "reset",
+             "actual", "minimize", "focus":
+            return commonShortcutTable[text].map(Command.keys)
+
+        case "select":
+            if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return target(rest).map { .click(target: $0, kind: .click) }
+            }
+            return nil
+
+        case "open":
+            if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "go":
+            if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
+            if let scroll = scrollDirection(text) { return .scroll(scroll) }
+            if let rest = stripPrefixSlice(textSub, "go to ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "double":
+            if let rest = stripPrefixSlice(textSub, "double click on ")
+                ?? stripPrefixSlice(textSub, "double click ")
+                ?? stripPrefixSlice(textSub, "double tap ") {
+                return target(rest).map { .click(target: $0, kind: .doubleClick) }
+            }
+            return nil
+
+        case "double-click":
+            if let rest = stripPrefixSlice(textSub, "double-click on ")
+                ?? stripPrefixSlice(textSub, "double-click ") {
+                return target(rest).map { .click(target: $0, kind: .doubleClick) }
+            }
+            return nil
+
+        case "topeltkliki", "topeltklõpsa":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return estonianTarget(rest).map { .click(target: $0, kind: .doubleClick) }
+            }
+            return nil
+
+        case "right":
+            if let rest = stripPrefixSlice(textSub, "right click on ")
+                ?? stripPrefixSlice(textSub, "right click ") {
+                return target(rest).map { .click(target: $0, kind: .rightClick) }
+            }
+            return nil
+
+        case "right-click":
+            if let rest = stripPrefixSlice(textSub, "right-click on ")
+                ?? stripPrefixSlice(textSub, "right-click ") {
+                return target(rest).map { .click(target: $0, kind: .rightClick) }
+            }
+            return nil
+
+        case "control":
+            if let rest = stripPrefixSlice(textSub, "control click ") {
+                return target(rest).map { .click(target: $0, kind: .rightClick) }
+            }
+            return nil
+
+        case "paremkliki", "paremklõpsa":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return estonianTarget(rest).map { .click(target: $0, kind: .rightClick) }
+            }
+            return nil
+
+        case "press", "hit", "push":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                if let chord = chordSlice(rest) { return .keys(chord) }
+                if rest.hasPrefix("the ") || rest.hasPrefix("on ") {
+                    return target(rest).map { .click(target: $0, kind: .click) }
+                }
+            }
+            return nil
+
+        case "try":
+            if let rest = stripPrefixSlice(textSub, "try pressing ")
+                ?? stripPrefixSlice(textSub, "try hitting ") {
+                if let chord = chordSlice(rest) { return .keys(chord) }
+                if rest.hasPrefix("the ") || rest.hasPrefix("on ") {
+                    return target(rest).map { .click(target: $0, kind: .click) }
+                }
+                return nil
+            }
+            if let rest = stripPrefixSlice(textSub, "try clicking on ")
+                ?? stripPrefixSlice(textSub, "try clicking ")
+                ?? stripPrefixSlice(textSub, "try tapping on ")
+                ?? stripPrefixSlice(textSub, "try tapping ") {
+                return target(rest).map { .click(target: $0, kind: .click) }
+            }
+            if let rest = stripPrefixSlice(textSub, "try opening ")
+                ?? stripPrefixSlice(textSub, "try launching ")
+                ?? stripPrefixSlice(textSub, "try starting ")
+                ?? stripPrefixSlice(textSub, "try switching to ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "vajuta":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                if let chord = chordSlice(rest) { return .keys(chord) }
+                return estonianTarget(rest).map { .click(target: $0, kind: .click) }
+            }
+            return nil
+
+        case "click":
+            if let rest = stripPrefixSlice(textSub, "click on ")
+                ?? stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return target(rest).map { .click(target: $0, kind: .click) }
+            }
+            return nil
+
+        case "tap":
+            if let rest = stripPrefixSlice(textSub, "tap on ")
+                ?? stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return target(rest).map { .click(target: $0, kind: .click) }
+            }
+            return nil
+
+        case "choose":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return target(rest).map { .click(target: $0, kind: .click) }
+            }
+            return nil
+
+        case "kliki", "klõpsa", "puuduta", "vali":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return estonianTarget(rest).map { .click(target: $0, kind: .click) }
+            }
+            return nil
+
+        case "scroll", "jump", "keri", "skrolli":
+            return scrollDirection(text).map(Command.scroll)
+
+        case "clear", "remove", "hide", "erase", "dismiss":
+            return clearDrawingsPhrases.contains(text) ? .clearDrawings : nil
+
+        case "launch", "start", "ava", "avada", "käivita", "käivitada":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "switch":
+            if let rest = stripPrefixSlice(textSub, "switch to ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "bring":
+            if let rest = stripPrefixSlice(textSub, "bring up ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "lülitu":
+            if let rest = stripPrefixSlice(textSub, "lülitu rakendusele ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "mine":
+            if let rest = stripPrefixSlice(textSub, "mine rakendusse ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "too":
+            if let rest = stripPrefixSlice(textSub, "too ette ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "where":
+            if let rest = stripPrefixSlice(textSub, "where is ")
+                ?? stripPrefixSlice(textSub, "where are ") {
+                return pointCommand(rest)
+            }
+            return nil
+
+        case "where's", "osuta":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return pointCommand(rest)
+            }
+            return nil
+
+        case "show":
+            if !text.hasPrefix("show me how"),
+               let rest = stripPrefixSlice(textSub, "show me ") {
+                return pointCommand(rest)
+            }
+            return nil
+
+        case "point":
+            if let rest = stripPrefixSlice(textSub, "point at ")
+                ?? stripPrefixSlice(textSub, "point to ") {
+                return pointCommand(rest)
+            }
+            return nil
+
+        case "kus":
+            if let rest = stripPrefixSlice(textSub, "kus on ") {
+                return pointCommand(rest)
+            }
+            return nil
+
+        case "näita":
+            if !text.hasPrefix("näita mulle kuidas"),
+               let rest = stripPrefixSlice(textSub, "näita mulle ") {
+                return pointCommand(rest)
+            }
+            return nil
+
+        default:
+            return nil
+        }
     }
 
     /// Deterministic parser for standing sound-trigger rule commands
@@ -126,24 +323,19 @@ public enum Grammar {
     /// Returns nil when the phrase has no leading app-open prefix, doesn't match an installed app, or contains a
     /// retraction/contradiction in its remainder.
     public static func leadingOpenAppPrefix(_ request: String, apps: [String]) -> String? {
-        let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !original.isEmpty, typedText(original) == nil, memoryCommand(original) == nil else { return nil }
-        let text = normalize(original)
-        guard !text.isEmpty, isCompound(text) else { return nil }
-        guard let rest = strip(text, prefixes: openAppPrefixes) else {
+        let originalSub = trimWhitespaceAndNewlines(request)
+        guard !originalSub.isEmpty, typedTextSlice(originalSub) == nil else { return nil }
+        let text = normalizeSlice(originalSub)
+        guard !text.isEmpty,
+              let rest = stripOpenAppPrefixSlice(text[...]),
+              let cutIdx = firstCompoundJoinerIndex(in: rest),
+              memoryCommand(original: originalSub, normalized: text) == nil else {
             return nil
         }
-        let joiners = [
-            " and then ", " then ", " and ", ", ", "; ", " after that ", " afterwards ",
-            " ja siis ", " ning siis ", " ja ", " ning ",
-        ]
-        guard let firstCut = joiners.compactMap({ rest.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) else {
-            return nil
-        }
-        let rawCandidate = String(rest[..<firstCut.lowerBound]).trimmingCharacters(in: .whitespaces)
-        let candidate = stripOpenAppWrappers(rawCandidate)
-        guard !candidate.isEmpty, !isDeictic(candidate),
-              let matched = AppMatcher.match(candidate, in: apps) else { return nil }
+        let rawCandidate = trimHorizontalWhitespace(rest[..<cutIdx])
+        let candidate = stripOpenAppWrappersSlice(rawCandidate)
+        guard !candidate.isEmpty, !isDeicticSlice(candidate),
+              let matched = AppMatcher.match(String(candidate), in: apps) else { return nil }
         // Never speculatively open an app when the remainder retracts or switches away ("open Numbers, actually Notes").
         guard SpeculationPrefix.relation(prefix: "open \(rawCandidate)", committed: "open \(rest)") != .contradiction else {
             return nil
@@ -153,8 +345,251 @@ public enum Grammar {
 
     /// True when `request` parses deterministically as a local on-screen text restyle command.
     public static func isRestyle(_ request: String) -> Bool {
-        if case .restyle = parse(request, apps: []) { return true }
-        return false
+        let originalSub = trimWhitespaceAndNewlines(request)
+        guard !originalSub.isEmpty, typedTextSlice(originalSub) == nil else { return false }
+        let text = normalizeSlice(originalSub)
+        guard !text.isEmpty, memoryCommand(original: originalSub, normalized: text) == nil else { return false }
+        return restyle(text) != nil
+    }
+
+    // MARK: - Low-level slice helpers
+
+    @inline(__always)
+    static func trimWhitespaceAndNewlines(_ text: String) -> Substring {
+        trimWhitespaceAndNewlines(text[...])
+    }
+
+    @inline(__always)
+    static func trimWhitespaceAndNewlines(_ sub: Substring) -> Substring {
+        var start = sub.startIndex
+        var end = sub.endIndex
+        while start < end && sub[start].isWhitespace {
+            start = sub.index(after: start)
+        }
+        while end > start {
+            let prev = sub.index(before: end)
+            if sub[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return sub[start..<end]
+    }
+
+    @inline(__always)
+    static func trimHorizontalWhitespace(_ sub: Substring) -> Substring {
+        var start = sub.startIndex
+        var end = sub.endIndex
+        while start < end {
+            let c = sub[start]
+            if c == " " || (c.isWhitespace && !c.isNewline) {
+                start = sub.index(after: start)
+            } else {
+                break
+            }
+        }
+        while end > start {
+            let prev = sub.index(before: end)
+            let c = sub[prev]
+            if c == " " || (c.isWhitespace && !c.isNewline) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return sub[start..<end]
+    }
+
+    @inline(__always)
+    static func firstSpaceIndex(in text: Substring) -> String.Index? {
+        let utf8 = text.utf8
+        if let idx = utf8.firstIndex(of: 0x20) {
+            let next = utf8.index(after: idx)
+            if next == utf8.endIndex || utf8[next] < 0x80 {
+                return idx
+            }
+            if let charIdx = idx.samePosition(in: text.base) {
+                return charIdx
+            }
+            return text.firstIndex(of: " ")
+        }
+        return nil
+    }
+
+    @inline(__always)
+    static func lastSpaceIndex(in text: Substring) -> String.Index? {
+        let utf8 = text.utf8
+        if let idx = utf8.lastIndex(of: 0x20) {
+            let next = utf8.index(after: idx)
+            if next == utf8.endIndex || utf8[next] < 0x80 {
+                return idx
+            }
+            if let charIdx = idx.samePosition(in: text.base) {
+                return charIdx
+            }
+            return text.lastIndex(of: " ")
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private static func stripAfterSpace(_ text: Substring, spaceIdx: String.Index?) -> Substring? {
+        guard let spaceIdx else { return nil }
+        let rest = trimHorizontalWhitespace(text[text.index(after: spaceIdx)...])
+        return rest.isEmpty ? nil : rest
+    }
+
+    @inline(__always)
+    private static func stripPrefixSlice(_ text: Substring, _ prefix: String) -> Substring? {
+        guard text.hasPrefix(prefix) else { return nil }
+        let rest = trimHorizontalWhitespace(text.dropFirst(prefix.count))
+        return rest.isEmpty ? nil : rest
+    }
+
+    @inline(__always)
+    private static func precomposedIfNeeded(_ text: String) -> String {
+        text.utf8.allSatisfy { $0 < 0x80 } ? text : text.precomposedStringWithCanonicalMapping
+    }
+
+    /// Lowercases `sub` without allocating when it is already pure lowercase ASCII, and uses a single-pass UTF-8 buffer
+    /// for mixed-case ASCII instead of Foundation/ICU bridging.
+    private static func lowercasedFast(_ sub: Substring) -> String {
+        let utf8 = sub.utf8
+        var hasUppercaseASCII = false
+        var hasNonASCII = false
+        for b in utf8 {
+            if b >= 0x80 {
+                hasNonASCII = true
+                break
+            } else if b >= 0x41 && b <= 0x5A {
+                hasUppercaseASCII = true
+            }
+        }
+        if hasNonASCII {
+            return String(sub).lowercased()
+        }
+        if !hasUppercaseASCII {
+            return String(sub)
+        }
+        let len = utf8.count
+        guard len > 0 else { return "" }
+        return String(unsafeUninitializedCapacity: len) { buffer in
+            var i = 0
+            for b in utf8 {
+                buffer[i] = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                i += 1
+            }
+            return i
+        }
+    }
+
+    /// Strips a pure-ASCII lowercase prefix case-insensitively from `sub` without allocating a lowercased copy.
+    @inline(__always)
+    private static func dropASCIIPrefixCaseInsensitive(_ sub: Substring, prefix: StaticString) -> Substring? {
+        let utf8 = sub.utf8
+        let prefixLen = prefix.utf8CodeUnitCount
+        guard utf8.count >= prefixLen else { return nil }
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        return prefix.withUTF8Buffer { pBuf -> Substring? in
+            for i in 0..<prefixLen {
+                var b = utf8[idx]
+                if b >= 0x41 && b <= 0x5A { b &+= 32 }
+                if b != pBuf[i] { return nil }
+                idx = utf8.index(after: idx)
+            }
+            if idx < end && utf8[idx] >= 0x80 {
+                guard idx.samePosition(in: sub.base) != nil else { return nil }
+            }
+            return sub[idx...]
+        }
+    }
+
+    /// Strips a pure-ASCII lowercase suffix (starting with ASCII whitespace/punctuation) case-insensitively from `sub`.
+    @inline(__always)
+    private static func dropASCIISuffixCaseInsensitive(_ sub: Substring, suffix: StaticString) -> Substring? {
+        let utf8 = sub.utf8
+        let suffixLen = suffix.utf8CodeUnitCount
+        guard utf8.count >= suffixLen else { return nil }
+        var idx = utf8.endIndex
+        return suffix.withUTF8Buffer { sBuf -> Substring? in
+            var i = suffixLen - 1
+            while i >= 0 {
+                idx = utf8.index(before: idx)
+                var b = utf8[idx]
+                if b >= 0x41 && b <= 0x5A { b &+= 32 }
+                if b != sBuf[i] { return nil }
+                i -= 1
+            }
+            return sub[..<idx]
+        }
+    }
+
+    @inline(__always)
+    private static func matchesASCII(_ utf8: Substring.UTF8View, at start: String.Index, literal: StaticString, in base: String) -> Bool {
+        let len = literal.utf8CodeUnitCount
+        var idx = start
+        let end = utf8.endIndex
+        return literal.withUTF8Buffer { buf -> Bool in
+            for i in 0..<len {
+                guard idx < end, utf8[idx] == buf[i] else { return false }
+                idx = utf8.index(after: idx)
+            }
+            if idx < end && utf8[idx] >= 0x80 {
+                return idx.samePosition(in: base) != nil
+            }
+            return true
+        }
+    }
+
+    /// Single-pass UTF-8 search for the earliest compound joiner (`", "`, `"; "`, `" and "`, `" then "`,
+    /// `" after that "`, `" afterwards "`, `" ja "`, `" ning "`, which also covers `" and then "`, `" ja siis "`, `" ning siis "`).
+    static func firstCompoundJoinerIndex(in sub: Substring) -> String.Index? {
+        let utf8 = sub.utf8
+        let end = utf8.endIndex
+        var idx = utf8.startIndex
+        let base = sub.base
+        while idx < end {
+            let b = utf8[idx]
+            if b == 0x2C || b == 0x3B { // ',' or ';'
+                let next = utf8.index(after: idx)
+                if next < end && utf8[next] == 0x20 {
+                    let after = utf8.index(after: next)
+                    if after == end || utf8[after] < 0x80 || after.samePosition(in: base) != nil {
+                        return idx
+                    }
+                }
+            } else if b == 0x20 { // ' '
+                let next = utf8.index(after: idx)
+                if next < end {
+                    switch utf8[next] {
+                    case 0x61: // 'a': "and ", "after that ", "afterwards "
+                        if matchesASCII(utf8, at: next, literal: "and ", in: base)
+                            || matchesASCII(utf8, at: next, literal: "after that ", in: base)
+                            || matchesASCII(utf8, at: next, literal: "afterwards ", in: base) {
+                            return idx
+                        }
+                    case 0x74: // 't': "then "
+                        if matchesASCII(utf8, at: next, literal: "then ", in: base) {
+                            return idx
+                        }
+                    case 0x6A: // 'j': "ja "
+                        if matchesASCII(utf8, at: next, literal: "ja ", in: base) {
+                            return idx
+                        }
+                    case 0x6E: // 'n': "ning "
+                        if matchesASCII(utf8, at: next, literal: "ning ", in: base) {
+                            return idx
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return nil
     }
 
     // MARK: - Pieces
@@ -163,34 +598,67 @@ public enum Grammar {
     /// `"forget my work email"`, `"forget everything"`, `"clear memory"`, `"reset memory"`.
     /// Never matches typed-text commands (`"type: …"`) or correction requests (`"Task: …"`).
     public static func memoryCommand(_ request: String) -> MemoryCommand? {
-        let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !original.isEmpty, typedText(original) == nil else { return nil }
-        let normalized = normalize(original)
+        let originalSub = trimWhitespaceAndNewlines(request)
+        guard !originalSub.isEmpty, typedTextSlice(originalSub) == nil else { return nil }
+        let normalized = normalizeSlice(originalSub)
         guard !normalized.isEmpty else { return nil }
+        return memoryCommand(original: originalSub, normalized: normalized)
+    }
 
-        if resetMemoryPhrases.contains(normalized) {
-            return .reset
+    private static func memoryCommand(original: Substring, normalized: String) -> MemoryCommand? {
+        if let firstByte = normalized.utf8.first {
+            switch firstByte {
+            case 0x66, 0x63, 0x72, 0x77, 0x65, 0x64: // f, c, r, w, e, d
+                if resetMemoryPhrases.contains(normalized) {
+                    return .reset
+                }
+            default:
+                break
+            }
         }
 
-        let (body, modal) = stripLeadingFillersPreservingCase(original)
-        let endsWithQuestion = original.hasSuffix("?")
+        let (body, modal) = stripLeadingFillersPreservingCaseSlice(original)
+        guard let bodyFirstRaw = body.utf8.first else { return nil }
+        let bodyFirst = (bodyFirstRaw >= 0x41 && bodyFirstRaw <= 0x5A) ? (bodyFirstRaw &+ 32) : bodyFirstRaw
+        guard bodyFirst == 0x72 || bodyFirst == 0x66 || bodyFirst == 0x64 else { return nil } // r, f, d
+
+        let endsWithQuestion = original.utf8.last == 0x3F // '?'
         if endsWithQuestion && !modal { return nil }
 
-        if let fact = stripCaseInsensitive(body, prefixes: ["remember that ", "remember: ", "remember:", "remember, ", "remember "]) {
-            let cleaned = cleanMemoryPayload(fact)
-            let lowered = cleaned.lowercased()
-            guard !cleaned.isEmpty,
-                  !memoryPronouns.contains(lowered),
-                  !memoryInterrogatives.contains(where: { lowered.hasPrefix($0) }),
-                  !hasSequentialJoiner(lowered) else { return nil }
-            return .remember(cleaned)
+        if bodyFirst == 0x72 { // 'r': remember / remove from memory
+            if let fact = stripCaseInsensitiveSlice(body, prefixes: rememberPrefixes) {
+                let cleaned = cleanMemoryPayload(fact)
+                let lowered = lowercasedFast(cleaned[...])
+                guard !cleaned.isEmpty,
+                      !memoryPronouns.contains(lowered),
+                      !hasMemoryInterrogativePrefix(lowered),
+                      !hasSequentialJoiner(lowered) else { return nil }
+                return .remember(cleaned)
+            }
+            if let query = dropASCIIPrefixCaseInsensitive(body, prefix: "remove from memory ") {
+                let trimmedQuery = trimWhitespaceAndNewlines(query)
+                guard !trimmedQuery.isEmpty, !isCompound(normalized) else { return nil }
+                let cleaned = cleanMemoryPayload(trimmedQuery)
+                let lowered = lowercasedFast(cleaned[...])
+                guard !cleaned.isEmpty, !memoryPronouns.contains(lowered) else { return nil }
+                if resetMemoryTargets.contains(lowered) { return .reset }
+                return .forget(cleaned)
+            }
+            return nil
         }
 
-        if let query = stripCaseInsensitive(body, prefixes: ["forget that ", "forget about ", "forget: ", "forget:", "forget ",
-                                                             "remove from memory ", "delete from memory "]) {
+        let query: Substring? = if bodyFirst == 0x66 {
+            stripCaseInsensitiveSlice(body, prefixes: forgetPrefixes)
+        } else {
+            dropASCIIPrefixCaseInsensitive(body, prefix: "delete from memory ").flatMap { rest -> Substring? in
+                let t = trimWhitespaceAndNewlines(rest)
+                return t.isEmpty ? nil : t
+            }
+        }
+        if let query {
             guard !isCompound(normalized) else { return nil }
             let cleaned = cleanMemoryPayload(query)
-            let lowered = cleaned.lowercased()
+            let lowered = lowercasedFast(cleaned[...])
             guard !cleaned.isEmpty, !memoryPronouns.contains(lowered) else { return nil }
             if resetMemoryTargets.contains(lowered) { return .reset }
             return .forget(cleaned)
@@ -198,6 +666,14 @@ public enum Grammar {
 
         return nil
     }
+
+    private static let rememberPrefixes: [StaticString] = [
+        "remember that ", "remember: ", "remember:", "remember, ", "remember ",
+    ]
+
+    private static let forgetPrefixes: [StaticString] = [
+        "forget that ", "forget about ", "forget: ", "forget:", "forget ",
+    ]
 
     private static let resetMemoryPhrases: Set<String> = [
         "forget everything", "forget all", "forget all memories", "forget all my memories",
@@ -217,94 +693,164 @@ public enum Grammar {
         "it", "that", "this", "me", "them", "these", "those", "about it", "about that", "about this",
     ]
 
-    private static let memoryInterrogatives = [
-        "what ", "when ", "where ", "who ", "why ", "how ", "if ", "whether ",
+    private static let memoryPayloadSuffixes: [StaticString] = [
+        ", please", " please", ", for me", " for me",
     ]
 
-    private static let modalFillers = ["can you ", "could you ", "would you "]
+    @inline(__always)
+    private static func hasMemoryInterrogativePrefix(_ lowered: String) -> Bool {
+        guard let first = lowered.utf8.first else { return false }
+        switch first {
+        case 0x77: // 'w'
+            return lowered.hasPrefix("what ") || lowered.hasPrefix("when ") || lowered.hasPrefix("where ")
+                || lowered.hasPrefix("who ") || lowered.hasPrefix("why ") || lowered.hasPrefix("whether ")
+        case 0x68: // 'h'
+            return lowered.hasPrefix("how ")
+        case 0x69: // 'i'
+            return lowered.hasPrefix("if ")
+        default:
+            return false
+        }
+    }
 
-    private static let leadingFillers = [
-        "hey superdive, ", "hey superdive ", "superdive, ", "superdive ", "please ", "can you ", "could you ",
-        "would you ", "go ahead and ", "now ", "ok ", "okay ",
-    ]
-
-    private static func stripLeadingFillersPreservingCase(_ text: String) -> (body: String, modal: Bool) {
-        var value = text.replacingOccurrences(of: "’", with: "'").trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func stripLeadingFillersPreservingCaseSlice(_ text: Substring) -> (body: Substring, modal: Bool) {
+        var value = text
         var modal = false
-        var changed = true
-        while changed {
-            changed = false
-            let lower = value.lowercased()
-            for filler in leadingFillers where lower.hasPrefix(filler) {
-                if modalFillers.contains(filler) { modal = true }
-                value = String(value.dropFirst(filler.count)).trimmingCharacters(in: .whitespaces)
-                changed = true
+        while let rawFirst = value.utf8.first {
+            let first = (rawFirst >= 0x41 && rawFirst <= 0x5A) ? (rawFirst &+ 32) : rawFirst
+            var next: Substring?
+            switch first {
+            case 0x68: // 'h'
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "hey superdive, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "hey superdive ")
+            case 0x73: // 's'
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "superdive, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "superdive ")
+            case 0x70: // 'p'
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "please ")
+            case 0x63: // 'c'
+                if let rest = dropASCIIPrefixCaseInsensitive(value, prefix: "can you ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "could you ") {
+                    modal = true
+                    next = rest
+                }
+            case 0x77: // 'w'
+                if let rest = dropASCIIPrefixCaseInsensitive(value, prefix: "would you ") {
+                    modal = true
+                    next = rest
+                }
+            case 0x67: // 'g'
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "go ahead and ")
+            case 0x6E: // 'n'
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "now ")
+            case 0x6F: // 'o'
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "ok ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "okay ")
+            default:
                 break
             }
+            guard let stripped = next else { break }
+            value = trimHorizontalWhitespace(stripped)
         }
         return (value, modal)
     }
 
-    private static func stripCaseInsensitive(_ text: String, prefixes: [String]) -> String? {
-        let lower = text.lowercased()
-        for prefix in prefixes where lower.hasPrefix(prefix) {
-            let rest = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            return rest.isEmpty ? nil : rest
+    private static func stripCaseInsensitiveSlice(_ text: Substring, prefixes: [StaticString]) -> Substring? {
+        for prefix in prefixes {
+            if let rest = dropASCIIPrefixCaseInsensitive(text, prefix: prefix) {
+                let trimmed = trimWhitespaceAndNewlines(rest)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         }
         return nil
     }
 
-    private static func cleanMemoryPayload(_ text: String) -> String {
-        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        while let last = value.last, ".!?".contains(last) { value.removeLast() }
-        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffixes = [", please", " please", ", for me", " for me"]
+    private static func cleanMemoryPayload(_ text: Substring) -> String {
+        var value = trimWhitespaceAndNewlines(text)
+        while let last = value.last, last == "." || last == "!" || last == "?" {
+            value = value.dropLast()
+        }
+        value = trimWhitespaceAndNewlines(value)
         var changed = true
         while changed {
             changed = false
-            let lower = value.lowercased()
-            for suffix in suffixes where lower.hasSuffix(suffix) {
-                value = String(value.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                changed = true
-                break
+            if let lastByte = value.utf8.last, lastByte == 0x65 || lastByte == 0x45 { // 'e' / 'E'
+                for suffix in memoryPayloadSuffixes {
+                    if let stripped = dropASCIISuffixCaseInsensitive(value, suffix: suffix) {
+                        value = trimWhitespaceAndNewlines(stripped)
+                        changed = true
+                        break
+                    }
+                }
             }
         }
-        while let last = value.last, ".!?".contains(last) { value.removeLast() }
-        return unquote(value.trimmingCharacters(in: .whitespacesAndNewlines))
+        while let last = value.last, last == "." || last == "!" || last == "?" {
+            value = value.dropLast()
+        }
+        let unquoted = unquoteSlice(trimWhitespaceAndNewlines(value))
+        let result = String(unquoted)
+        return result.contains("’") ? result.replacingOccurrences(of: "’", with: "'") : result
     }
 
-    private static let openAppPrefixes = [
-        "open ", "launch ", "start ", "switch to ", "go to ", "bring up ",
-        "try opening ", "try launching ", "try starting ", "try switching to ",
-        "ava ", "avada ", "käivita ", "käivitada ", "lülitu rakendusele ", "mine rakendusse ", "too ette ",
-    ]
-
-    private static func stripOpenAppWrappers(_ raw: String) -> String {
-        var name = raw.trimmingCharacters(in: .whitespaces)
-        for prefix in ["the app ", "the ", "rakendus ", "äpp "] where name.hasPrefix(prefix) {
-            name.removeFirst(prefix.count)
-            break
+    static func stripOpenAppPrefixSlice(_ text: Substring) -> Substring? {
+        guard let spaceIdx = firstSpaceIndex(in: text) else { return nil }
+        let firstWord = text[..<spaceIdx]
+        switch firstWord {
+        case "open", "launch", "start", "ava", "avada", "käivita", "käivitada":
+            return stripAfterSpace(text, spaceIdx: spaceIdx)
+        case "switch":
+            return stripPrefixSlice(text, "switch to ")
+        case "go":
+            return stripPrefixSlice(text, "go to ")
+        case "bring":
+            return stripPrefixSlice(text, "bring up ")
+        case "try":
+            return stripPrefixSlice(text, "try opening ")
+                ?? stripPrefixSlice(text, "try launching ")
+                ?? stripPrefixSlice(text, "try starting ")
+                ?? stripPrefixSlice(text, "try switching to ")
+        case "lülitu":
+            return stripPrefixSlice(text, "lülitu rakendusele ")
+        case "mine":
+            return stripPrefixSlice(text, "mine rakendusse ")
+        case "too":
+            return stripPrefixSlice(text, "too ette ")
+        default:
+            return nil
         }
-        for suffix in [" application", " app", " rakendus", " äpp"] where name.hasSuffix(suffix) {
-            name.removeLast(suffix.count)
-            break
-        }
-        return name.trimmingCharacters(in: .whitespaces)
     }
 
-    private static let bareEstonianControlNouns: Set<String> = ["nupp", "nuppu", "nupule", "nupu"]
+    private static let openAppWrapperPrefixes = ["the app ", "the ", "rakendus ", "äpp "]
+    private static let openAppWrapperSuffixes = [" application", " app", " rakendus", " äpp"]
 
-    private static func cleanEstonianTarget(_ rest: String) -> String {
-        var value = rest.trimmingCharacters(in: .whitespaces)
+    private static func stripOpenAppWrappersSlice(_ raw: Substring) -> Substring {
+        var name = trimHorizontalWhitespace(raw)
+        for prefix in openAppWrapperPrefixes where name.hasPrefix(prefix) {
+            name = name.dropFirst(prefix.count)
+            break
+        }
+        for suffix in openAppWrapperSuffixes where name.hasSuffix(suffix) {
+            name = name.dropLast(suffix.count)
+            break
+        }
+        return trimHorizontalWhitespace(name)
+    }
+
+    private static let bareEstonianControlNouns: Set<Substring> = ["nupp", "nuppu", "nupule", "nupu"]
+    private static let estonianTargetPrefixes = ["nupule ", "nuppu "]
+    private static let estonianTargetSuffixes = [" nupule", " nuppu", " nupu"]
+
+    private static func cleanEstonianTargetSlice(_ rest: Substring) -> Substring {
+        var value = trimHorizontalWhitespace(rest)
         if value.hasSuffix(" peale") {
-            value = String(value.dropLast(" peale".count)).trimmingCharacters(in: .whitespaces)
+            value = trimHorizontalWhitespace(value.dropLast(6))
         }
-        for prefix in ["nupule ", "nuppu "] where value.hasPrefix(prefix) {
-            value = String(value.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        for prefix in estonianTargetPrefixes where value.hasPrefix(prefix) {
+            value = trimHorizontalWhitespace(value.dropFirst(prefix.count))
             break
         }
-        for suffix in [" nupule", " nuppu", " nupu"] where value.hasSuffix(suffix) {
-            value = String(value.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+        for suffix in estonianTargetSuffixes where value.hasSuffix(suffix) {
+            value = trimHorizontalWhitespace(value.dropLast(suffix.count))
             break
         }
         guard !bareEstonianControlNouns.contains(value) else { return "" }
@@ -312,87 +858,294 @@ public enum Grammar {
     }
 
     private static func hasSequentialJoiner(_ lowered: String) -> Bool {
-        [" and then ", " then ", "; ", " after that ", " afterwards ", " ja siis ", " ning siis "].contains { lowered.contains($0) }
+        let sub = lowered[...]
+        let utf8 = sub.utf8
+        let end = utf8.endIndex
+        var idx = utf8.startIndex
+        while idx < end {
+            let b = utf8[idx]
+            if b == 0x3B { // ';'
+                let next = utf8.index(after: idx)
+                if next < end && utf8[next] == 0x20 {
+                    let after = utf8.index(after: next)
+                    if after == end || utf8[after] < 0x80 || after.samePosition(in: lowered) != nil {
+                        return true
+                    }
+                }
+            } else if b == 0x20 { // ' '
+                let next = utf8.index(after: idx)
+                if next < end {
+                    switch utf8[next] {
+                    case 0x74: // "then " (also covers " and then ")
+                        if matchesASCII(utf8, at: next, literal: "then ", in: lowered) { return true }
+                    case 0x61: // "after that ", "afterwards "
+                        if matchesASCII(utf8, at: next, literal: "after that ", in: lowered)
+                            || matchesASCII(utf8, at: next, literal: "afterwards ", in: lowered) {
+                            return true
+                        }
+                    case 0x6A: // "ja siis "
+                        if matchesASCII(utf8, at: next, literal: "ja siis ", in: lowered) { return true }
+                    case 0x6E: // "ning siis "
+                        if matchesASCII(utf8, at: next, literal: "ning siis ", in: lowered) { return true }
+                    default:
+                        break
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return false
     }
 
     /// "type hello" / "type: hello" / write "hello" — exact words only.
     static func typedText(_ request: String) -> String? {
-        let lower = request.lowercased()
-        for prefix in ["type:", "type ", "dictate:", "dictate ", "kirjuta:", "trüki:", "sisesta:"] where lower.hasPrefix(prefix) {
-            let rest = String(request.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            let text = unquote(rest)
-            return text.isEmpty ? nil : text
+        typedTextSlice(request[...])
+    }
+
+    private static func typedTextSlice(_ request: Substring) -> String? {
+        guard let rawFirst = request.utf8.first else { return nil }
+        let first = (rawFirst >= 0x41 && rawFirst <= 0x5A) ? (rawFirst &+ 32) : rawFirst
+
+        switch first {
+        case 0x74: // 't': type:, type , trüki:, trüki 
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "type:")
+                ?? dropASCIIPrefixCaseInsensitive(request, prefix: "type ") {
+                let text = unquoteSlice(trimHorizontalWhitespace(rest))
+                return text.isEmpty ? nil : String(text)
+            }
+            let utf8 = request.utf8
+            if utf8.count >= 6 {
+                let i1 = utf8.index(after: utf8.startIndex)
+                let b1 = utf8[i1]
+                if b1 == 0x72 || b1 == 0x52 { // 'r' / 'R'
+                    let i2 = utf8.index(after: i1)
+                    if utf8[i2] != 0x79 && utf8[i2] != 0x59 { // skip common "try ..." without lowercasing
+                        let head = String(request.prefix(6)).lowercased()
+                        if head == "trüki:" {
+                            let text = unquoteSlice(trimHorizontalWhitespace(request.dropFirst(6)))
+                            return text.isEmpty ? nil : String(text)
+                        }
+                        if head == "trüki " {
+                            let rest = trimHorizontalWhitespace(request.dropFirst(6))
+                            if let quoted = quotedOnlySlice(rest) { return String(quoted) }
+                        }
+                    }
+                }
+            }
+            return nil
+
+        case 0x64: // 'd': dictate:, dictate 
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "dictate:")
+                ?? dropASCIIPrefixCaseInsensitive(request, prefix: "dictate ") {
+                let text = unquoteSlice(trimHorizontalWhitespace(rest))
+                return text.isEmpty ? nil : String(text)
+            }
+            return nil
+
+        case 0x6B: // 'k': kirjuta:, kirjuta 
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "kirjuta:") {
+                let text = unquoteSlice(trimHorizontalWhitespace(rest))
+                return text.isEmpty ? nil : String(text)
+            }
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "kirjuta ") {
+                if let quoted = quotedOnlySlice(trimHorizontalWhitespace(rest)) { return String(quoted) }
+            }
+            return nil
+
+        case 0x73: // 's': sisesta:, sisesta 
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "sisesta:") {
+                let text = unquoteSlice(trimHorizontalWhitespace(rest))
+                return text.isEmpty ? nil : String(text)
+            }
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "sisesta ") {
+                if let quoted = quotedOnlySlice(trimHorizontalWhitespace(rest)) { return String(quoted) }
+            }
+            return nil
+
+        case 0x77: // 'w': write 
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "write ") {
+                // Only quoted text: "write an email to Anna" is a task for the Brain.
+                if let quoted = quotedOnlySlice(trimHorizontalWhitespace(rest)) { return String(quoted) }
+            }
+            return nil
+
+        case 0x65: // 'e': enter 
+            if let rest = dropASCIIPrefixCaseInsensitive(request, prefix: "enter ") {
+                if let quoted = quotedOnlySlice(trimHorizontalWhitespace(rest)) { return String(quoted) }
+            }
+            return nil
+
+        default:
+            return nil
         }
-        for prefix in ["write ", "enter ", "kirjuta ", "trüki ", "sisesta "] where lower.hasPrefix(prefix) {
-            let rest = String(request.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            // Only quoted text: "write an email to Anna" is a task for the Brain.
-            if let quoted = quotedOnly(rest) { return quoted }
-        }
-        return nil
     }
 
     static func normalize(_ text: String) -> String {
-        var value = text.lowercased()
-            .replacingOccurrences(of: "’", with: "'")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        while let last = value.last, ".!?".contains(last) { value.removeLast() }
-        let fillers = [
-            "hey superdive, ", "hey superdive ", "superdive, ", "superdive ",
-            "can you please ", "could you please ", "would you please ",
-            "can you ", "could you ", "would you ",
-            "go ahead and ", "try to ", "try and ", "please, ", "please ",
-            "just ", "now, ", "now ", "okay, ", "okay ", "ok, ", "ok ",
-            "kas saaksid ", "kas saad ", "palun, ", "palun ",
-            "kuule, ", "kuule ", "okei, ", "okei ", "proovi ",
-        ]
-        var changed = true
-        while changed {
-            changed = false
-            for filler in fillers where value.hasPrefix(filler) {
-                value.removeFirst(filler.count)
-                changed = true
-            }
-        }
-        let trailingFillers = [", please", " please", ", for me", " for me", ", palun", " palun"]
-        changed = true
-        while changed {
-            changed = false
-            for suffix in trailingFillers where value.hasSuffix(suffix) {
-                value.removeLast(suffix.count)
-                changed = true
-            }
-        }
-        return value.trimmingCharacters(in: .whitespaces)
+        normalizeSlice(text[...])
     }
+
+    private static func normalizeSlice(_ input: Substring) -> String {
+        var trimmed = trimWhitespaceAndNewlines(input)
+        while let last = trimmed.last, last == "." || last == "!" || last == "?" {
+            trimmed = trimmed.dropLast()
+        }
+        guard !trimmed.isEmpty else { return "" }
+
+        // Single UTF-8 scan to detect uppercase ASCII or non-ASCII; already-lowercase ASCII skips allocation completely.
+        let utf8 = trimmed.utf8
+        var hasUppercaseASCII = false
+        var hasNonASCII = false
+        for b in utf8 {
+            if b >= 0x80 {
+                hasNonASCII = true
+                break
+            } else if b >= 0x41 && b <= 0x5A {
+                hasUppercaseASCII = true
+            }
+        }
+
+        let loweredStorage: String
+        var slice: Substring
+        if hasNonASCII {
+            let lowered = String(trimmed).lowercased()
+            loweredStorage = lowered.contains("’") ? lowered.replacingOccurrences(of: "’", with: "'") : lowered
+            slice = loweredStorage[...]
+        } else if hasUppercaseASCII {
+            loweredStorage = String(unsafeUninitializedCapacity: utf8.count) { buffer in
+                var i = 0
+                for b in utf8 {
+                    buffer[i] = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                    i += 1
+                }
+                return i
+            }
+            slice = loweredStorage[...]
+        } else {
+            loweredStorage = ""
+            slice = trimmed
+        }
+
+        // Strip leading spoken fillers via O(1) first-byte dispatch on Substring (zero intermediate String mutations).
+        while let firstByte = slice.utf8.first {
+            let dropCount: Int
+            switch firstByte {
+            case 0x68: // 'h'
+                if slice.hasPrefix("hey superdive, ") { dropCount = 15 }
+                else if slice.hasPrefix("hey superdive ") { dropCount = 14 }
+                else { dropCount = 0 }
+            case 0x73: // 's'
+                if slice.hasPrefix("superdive, ") { dropCount = 11 }
+                else if slice.hasPrefix("superdive ") { dropCount = 10 }
+                else { dropCount = 0 }
+            case 0x63: // 'c'
+                if slice.hasPrefix("can you please ") { dropCount = 15 }
+                else if slice.hasPrefix("could you please ") { dropCount = 17 }
+                else if slice.hasPrefix("can you ") { dropCount = 8 }
+                else if slice.hasPrefix("could you ") { dropCount = 10 }
+                else { dropCount = 0 }
+            case 0x77: // 'w'
+                if slice.hasPrefix("would you please ") { dropCount = 17 }
+                else if slice.hasPrefix("would you ") { dropCount = 10 }
+                else { dropCount = 0 }
+            case 0x67: // 'g'
+                dropCount = slice.hasPrefix("go ahead and ") ? 13 : 0
+            case 0x74: // 't'
+                if slice.hasPrefix("try to ") { dropCount = 7 }
+                else if slice.hasPrefix("try and ") { dropCount = 8 }
+                else { dropCount = 0 }
+            case 0x70: // 'p'
+                if slice.hasPrefix("please, ") { dropCount = 8 }
+                else if slice.hasPrefix("please ") { dropCount = 7 }
+                else if slice.hasPrefix("palun, ") { dropCount = 7 }
+                else if slice.hasPrefix("palun ") { dropCount = 6 }
+                else if slice.hasPrefix("proovi ") { dropCount = 7 }
+                else { dropCount = 0 }
+            case 0x6A: // 'j'
+                dropCount = slice.hasPrefix("just ") ? 5 : 0
+            case 0x6E: // 'n'
+                if slice.hasPrefix("now, ") { dropCount = 5 }
+                else if slice.hasPrefix("now ") { dropCount = 4 }
+                else { dropCount = 0 }
+            case 0x6F: // 'o'
+                if slice.hasPrefix("okay, ") { dropCount = 6 }
+                else if slice.hasPrefix("okay ") { dropCount = 5 }
+                else if slice.hasPrefix("ok, ") { dropCount = 4 }
+                else if slice.hasPrefix("ok ") { dropCount = 3 }
+                else if slice.hasPrefix("okei, ") { dropCount = 6 }
+                else if slice.hasPrefix("okei ") { dropCount = 5 }
+                else { dropCount = 0 }
+            case 0x6B: // 'k'
+                if slice.hasPrefix("kas saaksid ") { dropCount = 12 }
+                else if slice.hasPrefix("kas saad ") { dropCount = 9 }
+                else if slice.hasPrefix("kuule, ") { dropCount = 7 }
+                else if slice.hasPrefix("kuule ") { dropCount = 6 }
+                else { dropCount = 0 }
+            default:
+                dropCount = 0
+            }
+            guard dropCount > 0 else { break }
+            slice = slice.dropFirst(dropCount)
+        }
+
+        // Strip trailing fillers via O(1) last-byte dispatch.
+        while let lastByte = slice.utf8.last {
+            let dropCount: Int
+            if lastByte == 0x65 { // 'e'
+                if slice.hasSuffix(", please") { dropCount = 8 }
+                else if slice.hasSuffix(" please") { dropCount = 7 }
+                else if slice.hasSuffix(", for me") { dropCount = 8 }
+                else if slice.hasSuffix(" for me") { dropCount = 7 }
+                else { dropCount = 0 }
+            } else if lastByte == 0x6E { // 'n'
+                if slice.hasSuffix(", palun") { dropCount = 7 }
+                else if slice.hasSuffix(" palun") { dropCount = 6 }
+                else { dropCount = 0 }
+            } else {
+                dropCount = 0
+            }
+            guard dropCount > 0 else { break }
+            slice = slice.dropLast(dropCount)
+        }
+
+        slice = trimHorizontalWhitespace(slice)
+        if !hasNonASCII && !hasUppercaseASCII
+            && slice.startIndex == input.base.startIndex && slice.endIndex == input.base.endIndex {
+            return input.base
+        }
+        if (hasNonASCII || hasUppercaseASCII)
+            && slice.startIndex == loweredStorage.startIndex && slice.endIndex == loweredStorage.endIndex {
+            return loweredStorage
+        }
+        return String(slice)
+    }
+
+    private static let againSuffixes = [" again", " uuesti"]
 
     /// Matches the app name after an open/switch verb, stripping wrapper words ("the … app") and, as a safe
     /// fallback, a trailing `" again"` when the remainder matches an installed app.
-    private static func matchOpenAppTarget(_ rest: String, in apps: [String]) -> String? {
-        let direct = stripOpenAppWrappers(rest)
-        guard !direct.isEmpty, !isDeictic(direct) else { return nil }
-        if let matched = AppMatcher.match(direct, in: apps) { return matched }
+    private static func matchOpenAppTarget(_ rest: Substring, in apps: [String]) -> String? {
+        let direct = stripOpenAppWrappersSlice(rest)
+        guard !direct.isEmpty, !isDeicticSlice(direct) else { return nil }
+        if let matched = AppMatcher.match(String(direct), in: apps) { return matched }
 
-        for again in [" again", " uuesti"] where rest.hasSuffix(again) {
-            let withoutAgain = stripOpenAppWrappers(String(rest.dropLast(again.count)))
-            guard !withoutAgain.isEmpty, !isDeictic(withoutAgain) else { return nil }
-            return AppMatcher.match(withoutAgain, in: apps)
+        for again in againSuffixes where rest.hasSuffix(again) {
+            let withoutAgain = stripOpenAppWrappersSlice(rest.dropLast(again.count))
+            guard !withoutAgain.isEmpty, !isDeicticSlice(withoutAgain) else { return nil }
+            return AppMatcher.match(String(withoutAgain), in: apps)
         }
         return nil
     }
 
     /// Two actions in one request ("open mail and write…") go to the Brain.
     static func isCompound(_ text: String) -> Bool {
-        let joiners = [
-            " and then ", " then ", " and ", ", ", "; ", " after that ", " afterwards ",
-            " ja siis ", " ning siis ", " ja ", " ning ",
-        ]
-        return joiners.contains { text.contains($0) }
+        firstCompoundJoinerIndex(in: text[...]) != nil
     }
 
     static func strip(_ text: String, prefixes: [String]) -> String? {
-        for prefix in prefixes where text.hasPrefix(prefix) {
-            let rest = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            return rest.isEmpty ? nil : rest
+        let sub = text[...]
+        for prefix in prefixes where sub.hasPrefix(prefix) {
+            let rest = trimHorizontalWhitespace(sub.dropFirst(prefix.count))
+            return rest.isEmpty ? nil : String(rest)
         }
         return nil
     }
@@ -403,172 +1156,300 @@ public enum Grammar {
         return String(original[range])
     }
 
-    static func target(_ rest: String) -> String? {
-        var value = rest
-        if value.hasPrefix("on ") { value.removeFirst(3) }
-        value = value.trimmingCharacters(in: .whitespaces)
-        guard value.count >= 2, !isDeictic(value) else { return nil }
-        return value.hasPrefix("the ") || value.hasPrefix("a ") || value.hasPrefix("an ") ? value : "the " + value
+    private static func restoreCaseSlice(_ lowered: Substring, from original: Substring) -> Substring {
+        guard let range = original.range(of: lowered, options: [.caseInsensitive, .backwards]) else { return lowered }
+        return original[range]
     }
+
+    static func target(_ rest: String) -> String? {
+        targetSlice(rest[...])
+    }
+
+    private static func targetSlice(_ rest: Substring) -> String? {
+        var value = rest
+        if value.hasPrefix("on ") { value = value.dropFirst(3) }
+        value = trimHorizontalWhitespace(value)
+        guard !value.isEmpty, value.index(after: value.startIndex) < value.endIndex, !isDeicticSlice(value) else {
+            return nil
+        }
+        if value.hasPrefix("the ") || value.hasPrefix("a ") || value.hasPrefix("an ") {
+            return String(value)
+        }
+        return "the \(value)"
+    }
+
+    private static let deicticBare: Set<Substring> = [
+        "it", "this", "that", "these", "those", "them", "here", "there", "over here", "over there",
+        "seda", "see", "sellele", "selle", "sinna", "seal", "siia", "neid",
+    ]
+
+    private static let deicticPointerPhrases: [String] = [
+        "under the pointer", "under my pointer", "under the cursor", "under my cursor",
+        "under the mouse", "under my mouse", "at the pointer", "at my pointer",
+        "at the cursor", "at my cursor",
+        "kursori all", "hiire all",
+    ]
 
     /// Whether `target` refers to context only the Brain has (the pointer, the selection, or an earlier task) rather
     /// than a literal control name Jev can find on its own.
     static func isDeictic(_ target: String) -> Bool {
-        let lower = target.lowercased()
-        let bare: Set<String> = [
-            "it", "this", "that", "these", "those", "them", "here", "there", "over here", "over there",
-            "seda", "see", "sellele", "selle", "sinna", "seal", "siia", "neid",
-        ]
-        if bare.contains(lower) { return true }
-        let prefixes = [
-            "this ", "that ", "these ", "those ", "here ", "there ",
-            "it again", "it now", "it once", "it twice",
-            "seda ", "sellele ", "selle ", "sinna ", "siia ", "neid ",
-        ]
-        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
-        let pointerPhrases = [
-            "under the pointer", "under my pointer", "under the cursor", "under my cursor",
-            "under the mouse", "under my mouse", "at the pointer", "at my pointer",
-            "at the cursor", "at my cursor",
-            "kursori all", "hiire all",
-        ]
-        return pointerPhrases.contains(where: { lower.contains($0) })
+        isDeicticSlice(target[...])
     }
+
+    private static func isDeicticSlice(_ target: Substring) -> Bool {
+        // Only allocate lowercased storage if target contains uppercase ASCII or non-ASCII.
+        let utf8 = target.utf8
+        var needsLower = false
+        for b in utf8 {
+            if b >= 0x80 || (b >= 0x41 && b <= 0x5A) {
+                needsLower = true
+                break
+            }
+        }
+        let loweredStorage = needsLower ? lowercasedFast(target) : ""
+        let lower: Substring = needsLower ? loweredStorage[...] : target
+
+        if let spaceIdx = firstSpaceIndex(in: lower) {
+            let firstWord = lower[..<spaceIdx]
+            switch firstWord {
+            case "this", "that", "these", "those", "here", "there",
+                 "seda", "sellele", "selle", "sinna", "siia", "neid":
+                return true
+            case "over":
+                if lower == "over here" || lower == "over there" { return true }
+            case "it":
+                if lower.hasPrefix("it again") || lower.hasPrefix("it now")
+                    || lower.hasPrefix("it once") || lower.hasPrefix("it twice") {
+                    return true
+                }
+            default:
+                break
+            }
+            // Shortest pointer phrase is "hiire all" (9 UTF-8 bytes).
+            if lower.utf8.count >= 9,
+               (lower.contains("under ") || lower.contains("at ") || lower.contains(" all")) {
+                for phrase in deicticPointerPhrases where lower.contains(phrase) {
+                    return true
+                }
+            }
+            return false
+        }
+        return deicticBare.contains(lower)
+    }
+
+    private static let namesAppPrefixes = ["the app ", "the "]
+    private static let namesAppSuffixes = [" app", " application"]
 
     /// Whether `rest` ends with "in <installed app>" ("Dark Mode in System Settings"), which needs the Brain to open
     /// or navigate that app rather than pointing on whatever window happens to be in front.
-    private static func namesApp(_ rest: String, in apps: [String]) -> Bool {
-        guard let range = rest.range(of: " in ", options: .backwards) else { return false }
-        var candidate = String(rest[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-        for prefix in ["the app ", "the "] where candidate.hasPrefix(prefix) { candidate.removeFirst(prefix.count) }
-        for suffix in [" app", " application"] where candidate.hasSuffix(suffix) { candidate.removeLast(suffix.count) }
-        guard !candidate.isEmpty, !isDeictic(candidate) else { return false }
-        return AppMatcher.match(candidate, in: apps) != nil
+    private static func namesApp(_ rest: Substring, in apps: [String]) -> Bool {
+        guard !apps.isEmpty, let range = rest.range(of: " in ", options: .backwards) else { return false }
+        var candidate = trimHorizontalWhitespace(rest[range.upperBound...])
+        for prefix in namesAppPrefixes where candidate.hasPrefix(prefix) {
+            candidate = candidate.dropFirst(prefix.count)
+        }
+        for suffix in namesAppSuffixes where candidate.hasSuffix(suffix) {
+            candidate = candidate.dropLast(suffix.count)
+        }
+        guard !candidate.isEmpty, !isDeicticSlice(candidate) else { return false }
+        return AppMatcher.match(String(candidate), in: apps) != nil
     }
 
+    private static let chordSuffixes = [" key", " keys", " shortcut", " button"]
+    private static let chordSpokenKeys: [(phrase: String, key: String)] = [
+        ("page up", "pageup"),
+        ("page down", "pagedown"),
+        ("forward delete", "forwarddelete"),
+        ("up arrow", "up"),
+        ("down arrow", "down"),
+        ("left arrow", "left"),
+        ("right arrow", "right"),
+        ("space bar", "space"),
+        ("back space", "delete"),
+    ]
+
     static func chord(_ rest: String) -> KeyChord? {
-        var value = rest
-        for prefix in ["the "] where value.hasPrefix(prefix) { value.removeFirst(prefix.count) }
-        for suffix in [" key", " keys", " shortcut", " button"] where value.hasSuffix(suffix) { value.removeLast(suffix.count) }
+        chordSlice(rest[...])
+    }
+
+    private static func chordSlice(_ rest: Substring) -> KeyChord? {
+        var slice = rest
+        if slice.hasPrefix("the ") { slice = slice.dropFirst(4) }
+        for suffix in chordSuffixes where slice.hasSuffix(suffix) {
+            slice = slice.dropLast(suffix.count)
+        }
+        var value = String(slice)
         // Spoken separators: "command plus n", "command-n".
-        value = value.replacingOccurrences(of: " plus ", with: "+").replacingOccurrences(of: "-", with: "+")
-        let spoken: [String: String] = ["page up": "pageup", "page down": "pagedown", "forward delete": "forwarddelete",
-                                        "up arrow": "up", "down arrow": "down", "left arrow": "left", "right arrow": "right",
-                                        "space bar": "space", "back space": "delete"]
-        for (phrase, key) in spoken where value.hasSuffix(phrase) {
-            value = String(value.dropLast(phrase.count)) + key
+        if value.contains(" plus ") {
+            value = value.replacingOccurrences(of: " plus ", with: "+")
+        }
+        if value.utf8.contains(0x2D) { // '-'
+            value = value.replacingOccurrences(of: "-", with: "+")
+        }
+        if value.utf8.contains(0x20) { // ' '
+            for (phrase, key) in chordSpokenKeys where value.hasSuffix(phrase) {
+                value = String(value.dropLast(phrase.count)) + key
+            }
         }
         return KeyChord(parsing: value)
     }
 
+    private static let scrollDirectionTable: [String: ScrollDirection] = [
+        "scroll up": .up, "scroll down": .down, "scroll to the top": .top, "scroll to top": .top,
+        "scroll to the bottom": .bottom, "scroll to bottom": .bottom, "scroll all the way up": .top,
+        "scroll all the way down": .bottom, "go to the top": .top, "go to the bottom": .bottom,
+        "jump to the top": .top, "jump to the bottom": .bottom, "scroll the page up": .up,
+        "scroll the page down": .down, "scroll up a bit": .up, "scroll down a bit": .down,
+        "scroll a bit up": .up, "scroll a bit down": .down, "scroll more": .down, "scroll": .down,
+        // Estonian
+        "keri alla": .down, "skrolli alla": .down, "keri allapoole": .down, "skrolli allapoole": .down,
+        "keri lehte alla": .down, "keri natuke alla": .down, "keri veidi alla": .down,
+        "keri üles": .up, "skrolli üles": .up, "keri ülespoole": .up, "skrolli ülespoole": .up,
+        "keri lehte üles": .up, "keri natuke üles": .up, "keri veidi üles": .up,
+        "keri algusesse": .top, "skrolli algusesse": .top, "keri üles välja": .top,
+        "skrolli üles välja": .top, "keri lehe algusesse": .top,
+        "keri lõppu": .bottom, "skrolli lõppu": .bottom, "keri alla välja": .bottom,
+        "skrolli alla välja": .bottom, "keri lehe lõppu": .bottom,
+    ]
+
     static func scrollDirection(_ text: String) -> ScrollDirection? {
-        let table: [(String, ScrollDirection)] = [
-            ("scroll up", .up), ("scroll down", .down), ("scroll to the top", .top), ("scroll to top", .top),
-            ("scroll to the bottom", .bottom), ("scroll to bottom", .bottom), ("scroll all the way up", .top),
-            ("scroll all the way down", .bottom), ("go to the top", .top), ("go to the bottom", .bottom),
-            ("jump to the top", .top), ("jump to the bottom", .bottom), ("scroll the page up", .up),
-            ("scroll the page down", .down), ("scroll up a bit", .up), ("scroll down a bit", .down),
-            ("scroll a bit up", .up), ("scroll a bit down", .down), ("scroll more", .down), ("scroll", .down),
-            // Estonian
-            ("keri alla", .down), ("skrolli alla", .down), ("keri allapoole", .down), ("skrolli allapoole", .down),
-            ("keri lehte alla", .down), ("keri natuke alla", .down), ("keri veidi alla", .down),
-            ("keri üles", .up), ("skrolli üles", .up), ("keri ülespoole", .up), ("skrolli ülespoole", .up),
-            ("keri lehte üles", .up), ("keri natuke üles", .up), ("keri veidi üles", .up),
-            ("keri algusesse", .top), ("skrolli algusesse", .top), ("keri üles välja", .top),
-            ("skrolli üles välja", .top), ("keri lehe algusesse", .top),
-            ("keri lõppu", .bottom), ("skrolli lõppu", .bottom), ("keri alla välja", .bottom),
-            ("skrolli alla välja", .bottom), ("keri lehe lõppu", .bottom),
-        ]
-        let trimmed = text.replacingOccurrences(of: " of the page", with: "")
-        return table.first { $0.0 == trimmed }?.1
+        if let direct = scrollDirectionTable[text] { return direct }
+        guard text.contains(" of the page") else { return nil }
+        return scrollDirectionTable[text.replacingOccurrences(of: " of the page", with: "")]
     }
+
+    private static let commonShortcutTable: [String: KeyChord] = [
+        "undo": KeyChord(modifiers: [.command], key: "z"),
+        "redo": KeyChord(modifiers: [.command, .shift], key: "z"),
+        "select all": KeyChord(modifiers: [.command], key: "a"),
+        "copy": KeyChord(modifiers: [.command], key: "c"),
+        "copy selection": KeyChord(modifiers: [.command], key: "c"),
+        "paste": KeyChord(modifiers: [.command], key: "v"),
+        "cut": KeyChord(modifiers: [.command], key: "x"),
+        "save": KeyChord(modifiers: [.command], key: "s"),
+        "save file": KeyChord(modifiers: [.command], key: "s"),
+        "save document": KeyChord(modifiers: [.command], key: "s"),
+        "save this": KeyChord(modifiers: [.command], key: "s"),
+        "new tab": KeyChord(modifiers: [.command], key: "t"),
+        "open new tab": KeyChord(modifiers: [.command], key: "t"),
+        "open a new tab": KeyChord(modifiers: [.command], key: "t"),
+        "close tab": KeyChord(modifiers: [.command], key: "w"),
+        "close this tab": KeyChord(modifiers: [.command], key: "w"),
+        "close the tab": KeyChord(modifiers: [.command], key: "w"),
+        "reopen tab": KeyChord(modifiers: [.command, .shift], key: "t"),
+        "reopen closed tab": KeyChord(modifiers: [.command, .shift], key: "t"),
+        "reopen the closed tab": KeyChord(modifiers: [.command, .shift], key: "t"),
+        "reopen last tab": KeyChord(modifiers: [.command, .shift], key: "t"),
+        "reload": KeyChord(modifiers: [.command], key: "r"),
+        "reload page": KeyChord(modifiers: [.command], key: "r"),
+        "reload the page": KeyChord(modifiers: [.command], key: "r"),
+        "refresh": KeyChord(modifiers: [.command], key: "r"),
+        "refresh page": KeyChord(modifiers: [.command], key: "r"),
+        "refresh the page": KeyChord(modifiers: [.command], key: "r"),
+        "go back": KeyChord(modifiers: [.command], key: "["),
+        "navigate back": KeyChord(modifiers: [.command], key: "["),
+        "previous page": KeyChord(modifiers: [.command], key: "["),
+        "go forward": KeyChord(modifiers: [.command], key: "]"),
+        "navigate forward": KeyChord(modifiers: [.command], key: "]"),
+        "next page": KeyChord(modifiers: [.command], key: "]"),
+        "zoom in": KeyChord(modifiers: [.command], key: "="),
+        "zoom out": KeyChord(modifiers: [.command], key: "-"),
+        "reset zoom": KeyChord(modifiers: [.command], key: "0"),
+        "actual size": KeyChord(modifiers: [.command], key: "0"),
+        "minimize": KeyChord(modifiers: [.command], key: "m"),
+        "minimize window": KeyChord(modifiers: [.command], key: "m"),
+        "minimize this window": KeyChord(modifiers: [.command], key: "m"),
+        "focus address bar": KeyChord(modifiers: [.command], key: "l"),
+        "select address bar": KeyChord(modifiers: [.command], key: "l"),
+        "go to address bar": KeyChord(modifiers: [.command], key: "l"),
+        "new window": KeyChord(modifiers: [.command], key: "n"),
+        "open new window": KeyChord(modifiers: [.command], key: "n"),
+        "open a new window": KeyChord(modifiers: [.command], key: "n"),
+        "next tab": KeyChord(modifiers: [.control], key: "tab"),
+        "previous tab": KeyChord(modifiers: [.control, .shift], key: "tab"),
+    ]
 
     /// Unambiguous universal macOS shortcuts that need neither Jev nor the Brain (~5 ms fast path).
     static func commonShortcut(_ text: String) -> KeyChord? {
-        let table: [String: String] = [
-            "undo": "cmd+z",
-            "redo": "cmd+shift+z",
-            "select all": "cmd+a",
-            "copy": "cmd+c",
-            "copy selection": "cmd+c",
-            "paste": "cmd+v",
-            "cut": "cmd+x",
-            "save": "cmd+s",
-            "save file": "cmd+s",
-            "save document": "cmd+s",
-            "save this": "cmd+s",
-            "new tab": "cmd+t",
-            "open new tab": "cmd+t",
-            "open a new tab": "cmd+t",
-            "close tab": "cmd+w",
-            "close this tab": "cmd+w",
-            "close the tab": "cmd+w",
-            "reopen tab": "cmd+shift+t",
-            "reopen closed tab": "cmd+shift+t",
-            "reopen the closed tab": "cmd+shift+t",
-            "reopen last tab": "cmd+shift+t",
-            "reload": "cmd+r",
-            "reload page": "cmd+r",
-            "reload the page": "cmd+r",
-            "refresh": "cmd+r",
-            "refresh page": "cmd+r",
-            "refresh the page": "cmd+r",
-            "go back": "cmd+[",
-            "navigate back": "cmd+[",
-            "previous page": "cmd+[",
-            "go forward": "cmd+]",
-            "navigate forward": "cmd+]",
-            "next page": "cmd+]",
-            "zoom in": "cmd+=",
-            "zoom out": "cmd+-",
-            "reset zoom": "cmd+0",
-            "actual size": "cmd+0",
-            "minimize": "cmd+m",
-            "minimize window": "cmd+m",
-            "minimize this window": "cmd+m",
-            "focus address bar": "cmd+l",
-            "select address bar": "cmd+l",
-            "go to address bar": "cmd+l",
-            "new window": "cmd+n",
-            "open new window": "cmd+n",
-            "open a new window": "cmd+n",
-            "next tab": "ctrl+tab",
-            "previous tab": "ctrl+shift+tab",
-        ]
-        return table[text].flatMap(KeyChord.init(parsing:))
+        commonShortcutTable[text]
     }
 
+    private static let clearDrawingsPhrases: Set<String> = [
+        "clear the drawings", "clear drawings", "clear all drawings", "clear all the drawings",
+        "clear the drawing", "clear drawing", "clear the screen drawings", "clear screen drawings",
+        "clear the overlay", "clear overlay", "clear annotations", "clear the annotations",
+        "remove drawings", "remove the drawings", "remove all drawings", "remove all the drawings",
+        "remove the drawing", "remove drawing",
+        "hide drawings", "hide the drawings", "hide all drawings", "hide all the drawings",
+        "hide the drawing", "hide drawing",
+        "erase drawings", "erase the drawings", "erase all drawings", "erase all the drawings",
+        "dismiss drawings", "dismiss the drawings", "dismiss all drawings",
+    ]
+
     static func isClearDrawings(_ text: String) -> Bool {
-        let phrases: Set<String> = [
-            "clear the drawings", "clear drawings", "clear all drawings", "clear all the drawings",
-            "clear the drawing", "clear drawing", "clear the screen drawings", "clear screen drawings",
-            "clear the overlay", "clear overlay", "clear annotations", "clear the annotations",
-            "remove drawings", "remove the drawings", "remove all drawings", "remove all the drawings",
-            "remove the drawing", "remove drawing",
-            "hide drawings", "hide the drawings", "hide all drawings", "hide all the drawings",
-            "hide the drawing", "hide drawing",
-            "erase drawings", "erase the drawings", "erase all drawings", "erase all the drawings",
-            "dismiss drawings", "dismiss the drawings", "dismiss all drawings",
-        ]
-        return phrases.contains(text)
+        clearDrawingsPhrases.contains(text)
     }
 
     // MARK: - On-screen text restyle
 
+    private static let restyleJoiners: [String] = [" and ", ", ", " ja ", " ning "]
+
+    private static let restyleLeadVerbs: Set<Substring> = [
+        "make", "change", "set", "switch", "turn", "use",
+        "tee", "teha", "muuda", "muuta", "määra", "määrata", "pane", "panna", "sea", "seada", "kasuta", "kasutada",
+    ]
+
+    private static func mayContainRestyleJoiner(_ text: String) -> Bool {
+        let sub = text[...]
+        let utf8 = sub.utf8
+        let end = utf8.endIndex
+        var idx = utf8.startIndex
+        while idx < end {
+            let b = utf8[idx]
+            if b == 0x2C { // ','
+                let next = utf8.index(after: idx)
+                if next < end && utf8[next] == 0x20 { return true }
+            } else if b == 0x20 { // ' '
+                let next = utf8.index(after: idx)
+                if next < end {
+                    switch utf8[next] {
+                    case 0x61: if matchesASCII(utf8, at: next, literal: "and ", in: text) { return true }
+                    case 0x6A: if matchesASCII(utf8, at: next, literal: "ja ", in: text) { return true }
+                    case 0x6E: if matchesASCII(utf8, at: next, literal: "ning ", in: text) { return true }
+                    default: break
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return false
+    }
+
+    private static func splitExactlyTwo(_ text: String, by joiner: String) -> (Substring, Substring)? {
+        guard let firstRange = text.range(of: joiner) else { return nil }
+        guard text[firstRange.upperBound...].range(of: joiner) == nil else { return nil }
+        let p0 = trimHorizontalWhitespace(text[..<firstRange.lowerBound])
+        let p1 = trimHorizontalWhitespace(text[firstRange.upperBound...])
+        guard !p0.isEmpty, !p1.isEmpty else { return nil }
+        return (p0, p1)
+    }
+
     static func restyle(_ text: String) -> TextStyleChange? {
-        let normalized = text.precomposedStringWithCanonicalMapping
+        let normalized = precomposedIfNeeded(text)
         if let direct = restyleSingle(normalized) { return direct }
+        guard mayContainRestyleJoiner(normalized) else { return nil }
         // Support two-part style combinations such as "change text to white and background to navy",
         // "make the text yellow on black and bigger", or Estonian "tee tekst valgeks ja taust mustaks".
         // Reject if either part isn't a style change.
-        for joiner in [" and ", ", ", " ja ", " ning "] {
-            let parts = normalized.components(separatedBy: joiner).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { continue }
-            guard let first = restyleSingle(parts[0]) else { continue }
-            let leadVerb = restyleLeadVerb(of: parts[0])
-            let second = restyleSingle(parts[1])
-                ?? leadVerb.flatMap { restyleSingle("\($0) \(parts[1])") }
-                ?? restyleContinuation(parts[1])
+        for joiner in restyleJoiners {
+            guard let (p0, p1) = splitExactlyTwo(normalized, by: joiner) else { continue }
+            let part0 = String(p0)
+            guard let first = restyleSingle(part0) else { continue }
+            let part1 = String(p1)
+            let leadVerb = restyleLeadVerb(of: p0)
+            let second = restyleSingle(part1)
+                ?? leadVerb.flatMap { restyleSingle("\($0) \(part1)") }
+                ?? restyleContinuation(part1)
             guard let second else { continue }
             return mergeStyle(first, second)
         }
@@ -584,21 +1465,17 @@ public enum Grammar {
         return result
     }
 
-    private static func restyleLeadVerb(of text: String) -> String? {
-        for verb in [
-            "make", "change", "set", "switch", "turn", "use",
-            "tee", "teha", "muuda", "muuta", "määra", "määrata", "pane", "panna", "sea", "seada", "kasuta", "kasutada",
-        ] where text.hasPrefix(verb + " ") {
-            return verb
-        }
-        return nil
+    private static func restyleLeadVerb(of text: Substring) -> Substring? {
+        guard let spaceIdx = firstSpaceIndex(in: text) else { return nil }
+        let first = text[..<spaceIdx]
+        return restyleLeadVerbs.contains(first) ? first : nil
     }
 
     private static func restyleContinuation(_ clause: String) -> TextStyleChange? {
         if let size = TextStyleChange.parseSizeToken(clause) {
             return TextStyleChange(size: size)
         }
-        if let estSize = parseEstonianSizeToken(clause) {
+        if let estSize = parseEstonianSizeToken(clause[...]) {
             return TextStyleChange(size: estSize)
         }
         return restyleSingle("make \(clause)")
@@ -608,33 +1485,54 @@ public enum Grammar {
     }
 
     private static func restyleSingle(_ text: String) -> TextStyleChange? {
-        if let reset = restyleReset(text) { return reset }
-        if let size = restyleSizeCommand(text) { return size }
-        if let used = restyleUse(text) { return used }
-        if let verb = restyleVerbCommand(text) { return verb }
-        if let bare = restyleEnglishBare(text) { return bare }
+        let textSub = text[...]
+        let spaceIdx = firstSpaceIndex(in: textSub)
+        let firstWord = spaceIdx.map { textSub[..<$0] } ?? textSub
+
+        switch firstWord {
+        case "reset", "restore", "use", "default", "back",
+             "bigger", "larger", "increase", "enlarge",
+             "smaller", "decrease", "shrink":
+            if let exact = englishExactRestyleTable[text] { return exact }
+        default:
+            break
+        }
+        if firstWord == "use", let used = restyleUse(textSub, spaceIdx: spaceIdx) { return used }
+        switch firstWord {
+        case "make", "change", "set", "switch", "turn":
+            if let verb = restyleVerbCommand(textSub, spaceIdx: spaceIdx) { return verb }
+        default:
+            break
+        }
+        if let bare = restyleEnglishBare(textSub, firstWord: firstWord, spaceIdx: spaceIdx) { return bare }
         if let estonian = restyleEstonian(text) { return estonian }
         return nil
     }
 
-    private static func restyleReset(_ text: String) -> TextStyleChange? {
-        if englishResetAll.contains(text) { return .reset }
-        if englishResetBothColors.contains(text) {
-            return TextStyleChange(textColor: .reset, backgroundColor: .reset)
-        }
-        if englishResetTextColor.contains(text) {
-            return TextStyleChange(textColor: .reset)
-        }
-        if englishResetBackground.contains(text) {
-            return TextStyleChange(backgroundColor: .reset)
-        }
-        if englishResetSize.contains(text) {
-            return TextStyleChange(size: .reset)
-        }
-        return nil
-    }
+    private static let englishExactRestyleTable: [String: TextStyleChange] = {
+        var table: [String: TextStyleChange] = [:]
+        table.reserveCapacity(
+            englishResetAll.count + englishResetBothColors.count + englishResetTextColor.count
+            + englishResetBackground.count + englishResetSize.count
+            + englishIncreaseSizePhrases.count + englishDecreaseSizePhrases.count
+        )
+        let bothColors = TextStyleChange(textColor: .reset, backgroundColor: .reset)
+        let textColor = TextStyleChange(textColor: .reset)
+        let background = TextStyleChange(backgroundColor: .reset)
+        let resetSize = TextStyleChange(size: .reset)
+        let bigger = TextStyleChange(size: .bigger)
+        let smaller = TextStyleChange(size: .smaller)
+        for p in englishResetAll { table[p] = .reset }
+        for p in englishResetBothColors { table[p] = bothColors }
+        for p in englishResetTextColor { table[p] = textColor }
+        for p in englishResetBackground { table[p] = background }
+        for p in englishResetSize { table[p] = resetSize }
+        for p in englishIncreaseSizePhrases { table[p] = bigger }
+        for p in englishDecreaseSizePhrases { table[p] = smaller }
+        return table
+    }()
 
-    private static let englishResetAll: Set<String> = [
+    private static let englishResetAll: [String] = [
         "reset style", "reset the style",
         "reset text style", "reset the text style",
         "reset text styling", "reset the text styling",
@@ -677,7 +1575,7 @@ public enum Grammar {
         "back to default captions", "back to default caption style",
     ]
 
-    private static let englishResetBothColors: Set<String> = [
+    private static let englishResetBothColors: [String] = [
         "reset colors", "reset the colors", "reset colours", "reset the colours",
         "reset text colors", "reset the text colors", "reset text colours", "reset the text colours",
         "default text colors", "default text colours",
@@ -689,7 +1587,7 @@ public enum Grammar {
         "default caption colors", "default caption colours",
     ]
 
-    private static let englishResetTextColor: Set<String> = [
+    private static let englishResetTextColor: [String] = [
         "reset text color", "reset the text color", "reset text colour", "reset the text colour",
         "reset font color", "reset the font color", "reset font colour", "reset the font colour",
         "default text color", "default text colour",
@@ -701,7 +1599,7 @@ public enum Grammar {
         "default caption color", "default caption colour",
     ]
 
-    private static let englishResetBackground: Set<String> = [
+    private static let englishResetBackground: [String] = [
         "reset background", "reset the background",
         "reset background color", "reset the background color",
         "reset background colour", "reset the background colour",
@@ -717,7 +1615,7 @@ public enum Grammar {
         "default background", "default background color", "default background colour",
     ]
 
-    private static let englishResetSize: Set<String> = [
+    private static let englishResetSize: [String] = [
         "reset text size", "reset the text size",
         "reset font size", "reset the font size",
         "reset subtitle size", "reset the subtitle size",
@@ -728,13 +1626,7 @@ public enum Grammar {
         "default subtitle size", "default caption size",
     ]
 
-    private static func restyleSizeCommand(_ text: String) -> TextStyleChange? {
-        if englishIncreaseSizePhrases.contains(text) { return TextStyleChange(size: .bigger) }
-        if englishDecreaseSizePhrases.contains(text) { return TextStyleChange(size: .smaller) }
-        return nil
-    }
-
-    private static let englishIncreaseSizePhrases: Set<String> = [
+    private static let englishIncreaseSizePhrases: [String] = [
         "bigger text", "larger text", "bigger font", "larger font",
         "bigger subtitles", "larger subtitles", "bigger subtitle", "larger subtitle",
         "bigger captions", "larger captions", "bigger caption", "larger caption",
@@ -752,7 +1644,7 @@ public enum Grammar {
         "enlarge captions", "enlarge the captions",
     ]
 
-    private static let englishDecreaseSizePhrases: Set<String> = [
+    private static let englishDecreaseSizePhrases: [String] = [
         "smaller text", "smaller font",
         "smaller subtitles", "smaller subtitle",
         "smaller captions", "smaller caption",
@@ -770,17 +1662,34 @@ public enum Grammar {
         "shrink captions", "shrink the captions",
     ]
 
-    private static func restyleUse(_ text: String) -> TextStyleChange? {
-        guard var rest = strip(text, prefixes: ["use "]) else { return nil }
-        for article in ["a ", "an ", "the "] where rest.hasPrefix(article) {
-            rest = String(rest.dropFirst(article.count)).trimmingCharacters(in: .whitespaces)
+    private static let englishArticles = ["a ", "an ", "the "]
+
+    private static let restyleUseDefaults: Set<Substring> = [
+        "default text", "default text style", "default style",
+        "default subtitles", "default subtitle", "default subtitle style", "default subtitles style",
+        "default captions", "default caption", "default caption style", "default captions style",
+    ]
+
+    private static let restyleUseBgSuffixes: [String] = [
+        " subtitles background", " subtitle background",
+        " captions background", " caption background",
+        " text background", " background color", " background colour", " background",
+    ]
+
+    private static let restyleResetBgValues: Set<Substring> = [
+        "default", "glass", "transparent", "clear",
+    ]
+
+    private static let restyleResetBgVerbValues: Set<Substring> = [
+        "default", "back to default", "glass", "transparent", "clear",
+    ]
+
+    private static func restyleUse(_ text: Substring, spaceIdx: String.Index?) -> TextStyleChange? {
+        guard var rest = stripAfterSpace(text, spaceIdx: spaceIdx) else { return nil }
+        for article in englishArticles where rest.hasPrefix(article) {
+            rest = trimHorizontalWhitespace(rest.dropFirst(article.count))
         }
-        let defaults: Set<String> = [
-            "default text", "default text style", "default style",
-            "default subtitles", "default subtitle", "default subtitle style", "default subtitles style",
-            "default captions", "default caption", "default caption style", "default captions style",
-        ]
-        if defaults.contains(rest) {
+        if restyleUseDefaults.contains(rest) {
             return .reset
         }
         // "use yellow text on black", "use yellow subtitles on black", "use white on navy"
@@ -788,27 +1697,22 @@ public enum Grammar {
             return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
         }
         // "use large text", "use extra large subtitles", "use 18pt captions", "use small font"
-        for suffix in englishNounSuffixes where rest.hasSuffix(suffix) {
-            let head = String(rest.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+        if let head = matchSuffix(rest, byLastWord: englishNounSuffixesByLastWord) {
             if let size = parseBareEnglishSizeDescriptor(head) {
                 return TextStyleChange(size: size)
             }
-            if let color = StyleColor(parsing: head) {
+            if let color = StyleColor(parsing: String(head)) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
         }
         // "use navy background", "use black subtitle background", "use black background color"
-        for suffix in [
-            " subtitles background", " subtitle background",
-            " captions background", " caption background",
-            " text background", " background color", " background colour", " background",
-        ] where rest.hasSuffix(suffix) {
-            let head = String(rest.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-            if ["default", "glass", "transparent", "clear"].contains(head) {
+        for suffix in restyleUseBgSuffixes where rest.hasSuffix(suffix) {
+            let head = trimHorizontalWhitespace(rest.dropLast(suffix.count))
+            if restyleResetBgValues.contains(head) {
                 return TextStyleChange(backgroundColor: .reset)
             }
-            if let color = StyleColor(parsing: head) {
+            if let color = StyleColor(parsing: String(head)) {
                 return TextStyleChange(backgroundColor: .set(color))
             }
             return nil
@@ -942,29 +1846,41 @@ public enum Grammar {
         "the font", "font",
     ].sorted { $0.count > $1.count }
 
-    private static func restyleVerbCommand(_ text: String) -> TextStyleChange? {
-        guard let afterVerb = strip(text, prefixes: ["make ", "change ", "set ", "switch ", "turn "]) else { return nil }
+    private static let englishNounSuffixesByLastWord: [Substring: [String]] = indexSuffixesByLastWord(englishNounSuffixes)
+    private static let englishSubtitleNounSuffixesByLastWord: [Substring: [String]] = indexSuffixesByLastWord(englishSubtitleNounSuffixes)
+    private static let englishBackgroundSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(englishBackgroundSubjects)
+    private static let englishSizeSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(englishSizeSubjects)
+    private static let englishColorSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(englishColorSubjects)
+    private static let englishGeneralSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(englishGeneralSubjects)
+
+    private static let englishBareNounPrefixes: [String] = [
+        "closed captions ", "closed caption ", "live captions ", "live subtitles ",
+        "subtitles ", "subtitle ", "captions ", "caption ",
+    ]
+
+    private static func restyleVerbCommand(_ text: Substring, spaceIdx: String.Index?) -> TextStyleChange? {
+        guard let afterVerb = stripAfterSpace(text, spaceIdx: spaceIdx) else { return nil }
 
         // Check specific subjects first (longest prefix wins).
-        if let value = stripSubject(afterVerb, subjects: englishBackgroundSubjects) {
-            if ["default", "back to default", "glass", "transparent", "clear"].contains(value) {
+        if let value = stripSubjectSlice(afterVerb, subjectsByFirstWord: englishBackgroundSubjectsByFirstWord) {
+            if restyleResetBgVerbValues.contains(value) {
                 return TextStyleChange(backgroundColor: .reset)
             }
-            if let color = StyleColor(parsing: value) {
+            if let color = StyleColor(parsing: String(value)) {
                 return TextStyleChange(backgroundColor: .set(color))
             }
             return nil
         }
 
-        if let value = stripSubject(afterVerb, subjects: englishSizeSubjects) {
-            if let size = TextStyleChange.parseSizeToken(value) {
+        if let value = stripSubjectSlice(afterVerb, subjectsByFirstWord: englishSizeSubjectsByFirstWord) {
+            if let size = TextStyleChange.parseSizeToken(String(value)) {
                 return TextStyleChange(size: size)
             }
             return nil
         }
 
-        if let value = stripSubject(afterVerb, subjects: englishColorSubjects) {
-            if ["default", "back to default"].contains(value) {
+        if let value = stripSubjectSlice(afterVerb, subjectsByFirstWord: englishColorSubjectsByFirstWord) {
+            if value == "default" || value == "back to default" {
                 let plural = afterVerb.contains("colors") || afterVerb.contains("colours")
                 return plural
                     ? TextStyleChange(textColor: .reset, backgroundColor: .reset)
@@ -973,21 +1889,22 @@ public enum Grammar {
             if let pair = parseEnglishColorPair(value) {
                 return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
             }
-            if let color = StyleColor(parsing: value) {
+            if let color = StyleColor(parsing: String(value)) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
         }
 
-        if let value = stripSubject(afterVerb, subjects: englishGeneralSubjects) {
-            if ["default", "back to default"].contains(value) { return .reset }
+        if let value = stripSubjectSlice(afterVerb, subjectsByFirstWord: englishGeneralSubjectsByFirstWord) {
+            if value == "default" || value == "back to default" { return .reset }
             if let pair = parseEnglishColorPair(value) {
                 return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
             }
-            if let size = TextStyleChange.parseSizeToken(value) {
+            let valueStr = String(value)
+            if let size = TextStyleChange.parseSizeToken(valueStr) {
                 return TextStyleChange(size: size)
             }
-            if let color = StyleColor(parsing: value) {
+            if let color = StyleColor(parsing: valueStr) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
@@ -996,132 +1913,154 @@ public enum Grammar {
         return nil
     }
 
-    private static func restyleEnglishBare(_ text: String) -> TextStyleChange? {
+    private static func restyleEnglishBare(_ text: Substring, firstWord: Substring, spaceIdx: String.Index?) -> TextStyleChange? {
+        guard spaceIdx != nil else { return nil }
         // "yellow subtitles on black", "white captions on navy", "yellow text on black"
         if let pair = parseEnglishColorPair(text) {
             return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
         }
         // "subtitles size 22", "caption size 18pt", "text size 20"
-        if let value = stripSubject(text, subjects: englishSizeSubjects) {
-            if let size = TextStyleChange.parseSizeToken(value) {
+        if let value = stripSubjectSlice(text, firstWord: firstWord, subjectsByFirstWord: englishSizeSubjectsByFirstWord) {
+            if let size = TextStyleChange.parseSizeToken(String(value)) {
                 return TextStyleChange(size: size)
             }
             return nil
         }
         // "caption color cyan", "subtitle color yellow on black"
-        if let value = stripSubject(text, subjects: englishColorSubjects) {
+        if let value = stripSubjectSlice(text, firstWord: firstWord, subjectsByFirstWord: englishColorSubjectsByFirstWord) {
             if let pair = parseEnglishColorPair(value) {
                 return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
             }
-            if let color = StyleColor(parsing: value) {
+            if let color = StyleColor(parsing: String(value)) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
         }
         // "large subtitles", "small captions", "extra large subtitles", "22pt subtitles"
-        for suffix in englishNounSuffixes where text.hasSuffix(suffix) {
-            let head = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+        if let head = matchSuffix(text, byLastWord: englishNounSuffixesByLastWord) {
             if let size = parseBareEnglishSizeDescriptor(head) {
                 return TextStyleChange(size: size)
             }
-            break
         }
         // "yellow subtitles", "cyan captions"
-        for suffix in englishSubtitleNounSuffixes where text.hasSuffix(suffix) {
-            let head = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-            if let color = StyleColor(parsing: head) {
+        if let head = matchSuffix(text, byLastWord: englishSubtitleNounSuffixesByLastWord) {
+            if let color = StyleColor(parsing: String(head)) {
                 return TextStyleChange(textColor: .set(color))
             }
-            break
         }
         // "subtitles bigger", "captions large", "subtitles 22pt", "subtitles yellow"
-        let bareNounPrefixes = [
-            "closed captions ", "closed caption ", "live captions ", "live subtitles ",
-            "subtitles ", "subtitle ", "captions ", "caption ",
-        ]
-        if let rest = strip(text, prefixes: bareNounPrefixes) {
-            if let size = parseBareEnglishSizeDescriptor(rest) {
-                return TextStyleChange(size: size)
-            }
-            if let color = StyleColor(parsing: rest) {
-                return TextStyleChange(textColor: .set(color))
-            }
-        }
-        return nil
-    }
-
-    private static func parseEnglishColorPair(_ text: String) -> (text: StyleColor, background: StyleColor)? {
-        let leftSuffixes = [
-            " closed captions", " closed caption", " live captions", " live subtitles",
-            " subtitles text", " subtitle text", " captions text", " caption text",
-            " subtitles color", " subtitles colour", " subtitle color", " subtitle colour",
-            " captions color", " captions colour", " caption color", " caption colour",
-            " text color", " text colour",
-            " subtitles", " subtitle", " captions", " caption",
-            " text", " font", " foreground",
-        ]
-        let leftPrefixes = [
-            "the ", "a ", "an ",
-            "closed captions ", "closed caption ", "live captions ", "live subtitles ",
-            "subtitles color ", "subtitles colour ", "subtitle color ", "subtitle colour ",
-            "captions color ", "captions colour ", "caption color ", "caption colour ",
-            "subtitles text ", "subtitle text ", "captions text ", "caption text ",
-            "text color ", "text colour ", "font color ", "font colour ",
-            "subtitles ", "subtitle ", "captions ", "caption ", "text ",
-        ]
-        let bgSuffixes = [
-            " subtitles background", " subtitle background",
-            " captions background", " caption background",
-            " background color", " background colour", " background", " bg",
-        ]
-        let rightSuffixes = bgSuffixes + [
-            " closed captions", " closed caption", " live captions", " live subtitles",
-            " subtitles", " subtitle", " captions", " caption", " text",
-        ]
-
-        for separator in [" on a ", " on an ", " on the ", " on ", " with a ", " with an ", " with the ", " with "] {
-            guard let range = text.range(of: separator) else { continue }
-            var left = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-            var right = String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-
-            for suffix in leftSuffixes where left.hasSuffix(suffix) {
-                left = String(left.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+        switch firstWord {
+        case "closed", "live", "subtitles", "subtitle", "captions", "caption":
+            for prefix in englishBareNounPrefixes where text.hasPrefix(prefix) {
+                let rest = trimHorizontalWhitespace(text.dropFirst(prefix.count))
+                guard !rest.isEmpty else { break }
+                if let size = parseBareEnglishSizeDescriptor(rest) {
+                    return TextStyleChange(size: size)
+                }
+                if let color = StyleColor(parsing: String(rest)) {
+                    return TextStyleChange(textColor: .set(color))
+                }
                 break
             }
-            var strippedPrefix = true
-            while strippedPrefix {
-                strippedPrefix = false
-                for prefix in leftPrefixes where left.hasPrefix(prefix) {
-                    left = String(left.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                    strippedPrefix = true
-                    break
-                }
-            }
-
-            if separator.contains("with") {
-                var strippedBg = false
-                for suffix in bgSuffixes where right.hasSuffix(suffix) {
-                    right = String(right.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-                    strippedBg = true
-                    break
-                }
-                guard strippedBg else { continue }
-            } else {
-                for suffix in rightSuffixes where right.hasSuffix(suffix) {
-                    right = String(right.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-                    break
-                }
-            }
-
-            if let fg = StyleColor(parsing: left), let bg = StyleColor(parsing: right) {
-                return (fg, bg)
-            }
+        default:
+            break
         }
         return nil
     }
 
-    private static func parseBareEnglishSizeDescriptor(_ raw: String) -> TextSizeChange? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static let englishColorPairLeftSuffixes: [String] = [
+        " closed captions", " closed caption", " live captions", " live subtitles",
+        " subtitles text", " subtitle text", " captions text", " caption text",
+        " subtitles color", " subtitles colour", " subtitle color", " subtitle colour",
+        " captions color", " captions colour", " caption color", " caption colour",
+        " text color", " text colour",
+        " subtitles", " subtitle", " captions", " caption",
+        " text", " font", " foreground",
+    ]
+
+    private static let englishColorPairLeftPrefixes: [String] = [
+        "the ", "a ", "an ",
+        "closed captions ", "closed caption ", "live captions ", "live subtitles ",
+        "subtitles color ", "subtitles colour ", "subtitle color ", "subtitle colour ",
+        "captions color ", "captions colour ", "caption color ", "caption colour ",
+        "subtitles text ", "subtitle text ", "captions text ", "caption text ",
+        "text color ", "text colour ", "font color ", "font colour ",
+        "subtitles ", "subtitle ", "captions ", "caption ", "text ",
+    ]
+
+    private static let englishColorPairBgSuffixes: [String] = [
+        " subtitles background", " subtitle background",
+        " captions background", " caption background",
+        " background color", " background colour", " background", " bg",
+    ]
+
+    private static let englishColorPairRightSuffixes: [String] = englishColorPairBgSuffixes + [
+        " closed captions", " closed caption", " live captions", " live subtitles",
+        " subtitles", " subtitle", " captions", " caption", " text",
+    ]
+
+    private static let englishColorPairOnSeparators: [String] = [" on a ", " on an ", " on the ", " on "]
+    private static let englishColorPairWithSeparators: [String] = [" with a ", " with an ", " with the ", " with "]
+
+    private static func parseEnglishColorPair(_ text: Substring) -> (text: StyleColor, background: StyleColor)? {
+        // Fast bailout: every separator contains either " on " or " with ".
+        let hasOn = text.range(of: " on ") != nil
+        let hasWith = text.range(of: " with ") != nil
+        guard hasOn || hasWith else { return nil }
+
+        func trySeparators(_ separators: [String], requiresBgSuffix: Bool) -> (text: StyleColor, background: StyleColor)? {
+            for separator in separators {
+                guard let range = text.range(of: separator) else { continue }
+                var left = trimHorizontalWhitespace(text[..<range.lowerBound])
+                var right = trimHorizontalWhitespace(text[range.upperBound...])
+
+                for suffix in englishColorPairLeftSuffixes where left.hasSuffix(suffix) {
+                    left = trimHorizontalWhitespace(left.dropLast(suffix.count))
+                    break
+                }
+                var strippedPrefix = true
+                while strippedPrefix {
+                    strippedPrefix = false
+                    for prefix in englishColorPairLeftPrefixes where left.hasPrefix(prefix) {
+                        left = trimHorizontalWhitespace(left.dropFirst(prefix.count))
+                        strippedPrefix = true
+                        break
+                    }
+                }
+
+                if requiresBgSuffix {
+                    var strippedBg = false
+                    for suffix in englishColorPairBgSuffixes where right.hasSuffix(suffix) {
+                        right = trimHorizontalWhitespace(right.dropLast(suffix.count))
+                        strippedBg = true
+                        break
+                    }
+                    guard strippedBg else { continue }
+                } else {
+                    for suffix in englishColorPairRightSuffixes where right.hasSuffix(suffix) {
+                        right = trimHorizontalWhitespace(right.dropLast(suffix.count))
+                        break
+                    }
+                }
+
+                if let fg = StyleColor(parsing: String(left)), let bg = StyleColor(parsing: String(right)) {
+                    return (fg, bg)
+                }
+            }
+            return nil
+        }
+
+        if hasOn, let pair = trySeparators(englishColorPairOnSeparators, requiresBgSuffix: false) {
+            return pair
+        }
+        if hasWith, let pair = trySeparators(englishColorPairWithSeparators, requiresBgSuffix: true) {
+            return pair
+        }
+        return nil
+    }
+
+    private static func parseBareEnglishSizeDescriptor(_ raw: Substring) -> TextSizeChange? {
+        let text = trimWhitespaceAndNewlines(raw)
         switch text {
         case "bigger", "larger":
             return .bigger
@@ -1140,66 +2079,103 @@ public enum Grammar {
         }
     }
 
-    private static func parseNumericPointSize(_ text: String, allowBareNumber: Bool,
-                                              extraSuffixes: [String] = []) -> TextSizeChange? {
-        var number = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static let pointSizeSuffixes: [String] = [
+        " points", " point", " pts", " pt", " px", "points", "point", "pts", "pt", "px",
+    ]
+
+    private static let estonianPointSizeSuffixes: [String] = [
+        " punkti", " punkt", "punkti", "punkt",
+        " points", " point", " pts", " pt", " px", "points", "point", "pts", "pt", "px",
+    ]
+
+    private static func parseNumericPointSize(_ text: Substring, allowBareNumber: Bool,
+                                              suffixes: [String] = pointSizeSuffixes) -> TextSizeChange? {
+        var number = trimWhitespaceAndNewlines(text)
+        guard let first = number.first, first.isNumber || first == "." || first == "," else { return nil }
         var hadUnit = false
-        let suffixes = extraSuffixes + [" points", " point", " pts", " pt", " px", "points", "point", "pts", "pt", "px"]
         for suffix in suffixes where number.hasSuffix(suffix) {
-            number = String(number.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            number = trimHorizontalWhitespace(number.dropLast(suffix.count))
             hadUnit = true
             break
         }
-        guard hadUnit || allowBareNumber else { return nil }
-        if !number.contains(" "), number.contains(",") {
-            number = number.replacingOccurrences(of: ",", with: ".")
+        guard hadUnit || allowBareNumber, !number.isEmpty else { return nil }
+        let normalizedNumber: String
+        if !number.utf8.contains(0x20), number.utf8.contains(0x2C) {
+            normalizedNumber = String(number).replacingOccurrences(of: ",", with: ".")
+        } else {
+            normalizedNumber = String(number)
         }
-        guard !number.isEmpty,
-              number.contains(where: \.isNumber),
-              number.allSatisfy({ $0.isNumber || $0 == "." }),
-              let pts = Double(number), pts.isFinite, pts > 0 else { return nil }
+        guard normalizedNumber.contains(where: \.isNumber),
+              normalizedNumber.allSatisfy({ $0.isNumber || $0 == "." }),
+              let pts = Double(normalizedNumber), pts.isFinite, pts > 0 else { return nil }
         return .points(pts)
     }
 
     // MARK: - Estonian on-screen text restyle
 
+    private static let estonianTrailingVerbs: [String] = [" teha", " muuta", " panna", " määrata"]
+
     private static func restyleEstonian(_ text: String) -> TextStyleChange? {
         if let direct = restyleEstonianCore(text) { return direct }
-        for trailingVerb in [" teha", " muuta", " panna", " määrata"] where text.hasSuffix(trailingVerb) {
-            let trimmed = String(text.dropLast(trailingVerb.count)).trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty, let matched = restyleEstonianCore(trimmed) {
-                return matched
+        if text.utf8.last == 0x61 { // 'a'
+            for trailingVerb in estonianTrailingVerbs where text.hasSuffix(trailingVerb) {
+                let trimmed = trimHorizontalWhitespace(text.dropLast(trailingVerb.count))
+                if !trimmed.isEmpty, let matched = restyleEstonianCore(String(trimmed)) {
+                    return matched
+                }
             }
         }
         return nil
     }
 
     private static func restyleEstonianCore(_ text: String) -> TextStyleChange? {
-        if let reset = restyleEstonianReset(text) { return reset }
-        if let size = restyleEstonianSizeCommand(text) { return size }
-        if let verb = restyleEstonianVerbCommand(text) { return verb }
-        if let bare = restyleEstonianBare(text) { return bare }
+        let textSub = text[...]
+        let spaceIdx = firstSpaceIndex(in: textSub)
+        let firstWord = spaceIdx.map { textSub[..<$0] } ?? textSub
+
+        switch firstWord {
+        case "kasuta", "lähtesta", "lähtestada", "taasta", "taastada", "tagasi", "vaikimisi",
+             "muuda", "muuta", "suuremaks", "suurenda", "suurendada", "tee", "teha",
+             "vähenda", "vähendada", "väiksemaks":
+            if let exact = estonianExactRestyleTable[text] { return exact }
+        default:
+            break
+        }
+        switch firstWord {
+        case "kasuta", "kasutada", "tee", "teha", "muuda", "muuta",
+             "määra", "määrata", "pane", "panna", "sea", "seada":
+            if let verb = restyleEstonianVerbCommand(textSub, firstWord: firstWord, spaceIdx: spaceIdx) { return verb }
+        default:
+            break
+        }
+        if let bare = restyleEstonianBare(textSub, firstWord: firstWord, spaceIdx: spaceIdx) { return bare }
         return nil
     }
 
-    private static func restyleEstonianReset(_ text: String) -> TextStyleChange? {
-        if estonianResetAll.contains(text) { return .reset }
-        if estonianResetBothColors.contains(text) {
-            return TextStyleChange(textColor: .reset, backgroundColor: .reset)
-        }
-        if estonianResetTextColor.contains(text) {
-            return TextStyleChange(textColor: .reset)
-        }
-        if estonianResetBackground.contains(text) {
-            return TextStyleChange(backgroundColor: .reset)
-        }
-        if estonianResetSize.contains(text) {
-            return TextStyleChange(size: .reset)
-        }
-        return nil
-    }
+    private static let estonianExactRestyleTable: [String: TextStyleChange] = {
+        var table: [String: TextStyleChange] = [:]
+        table.reserveCapacity(
+            estonianResetAll.count + estonianResetBothColors.count + estonianResetTextColor.count
+            + estonianResetBackground.count + estonianResetSize.count
+            + estonianIncreaseSizePhrases.count + estonianDecreaseSizePhrases.count
+        )
+        let bothColors = TextStyleChange(textColor: .reset, backgroundColor: .reset)
+        let textColor = TextStyleChange(textColor: .reset)
+        let background = TextStyleChange(backgroundColor: .reset)
+        let resetSize = TextStyleChange(size: .reset)
+        let bigger = TextStyleChange(size: .bigger)
+        let smaller = TextStyleChange(size: .smaller)
+        for p in estonianResetAll { table[p] = .reset }
+        for p in estonianResetBothColors { table[p] = bothColors }
+        for p in estonianResetTextColor { table[p] = textColor }
+        for p in estonianResetBackground { table[p] = background }
+        for p in estonianResetSize { table[p] = resetSize }
+        for p in estonianIncreaseSizePhrases { table[p] = bigger }
+        for p in estonianDecreaseSizePhrases { table[p] = smaller }
+        return table
+    }()
 
-    private static let estonianResetAll: Set<String> = [
+    private static let estonianResetAll: [String] = [
         "taasta stiil", "taasta teksti stiil", "taasta tekstistiil",
         "taasta tekst", "taasta subtiitrid", "taasta subtiiter",
         "taasta subtiitrite stiil", "taasta subtiitri stiil",
@@ -1218,14 +2194,14 @@ public enum Grammar {
         "tagasi vaikimisi stiili", "tagasi vaikimisi stiilile",
     ]
 
-    private static let estonianResetBothColors: Set<String> = [
+    private static let estonianResetBothColors: [String] = [
         "taasta värvid", "lähtesta värvid",
         "taasta teksti värvid", "lähtesta teksti värvid",
         "taasta subtiitrite värvid", "lähtesta subtiitrite värvid",
         "vaikimisi värvid", "taastada värvid", "lähtestada värvid",
     ]
 
-    private static let estonianResetTextColor: Set<String> = [
+    private static let estonianResetTextColor: [String] = [
         "taasta värv", "lähtesta värv",
         "taasta teksti värv", "taasta tekstivärv",
         "lähtesta teksti värv", "lähtesta tekstivärv",
@@ -1234,7 +2210,7 @@ public enum Grammar {
         "taastada teksti värv", "lähtestada teksti värv",
     ]
 
-    private static let estonianResetBackground: Set<String> = [
+    private static let estonianResetBackground: [String] = [
         "taasta taust", "lähtesta taust",
         "taasta tausta värv", "taasta taustavärv",
         "lähtesta tausta värv", "lähtesta taustavärv",
@@ -1244,7 +2220,7 @@ public enum Grammar {
         "taastada taust", "lähtestada taust",
     ]
 
-    private static let estonianResetSize: Set<String> = [
+    private static let estonianResetSize: [String] = [
         "taasta suurus", "lähtesta suurus",
         "taasta teksti suurus", "lähtesta teksti suurus",
         "taasta subtiitrite suurus", "lähtesta subtiitrite suurus",
@@ -1253,13 +2229,7 @@ public enum Grammar {
         "taastada suurus", "lähtestada suurus",
     ]
 
-    private static func restyleEstonianSizeCommand(_ text: String) -> TextStyleChange? {
-        if estonianIncreaseSizePhrases.contains(text) { return TextStyleChange(size: .bigger) }
-        if estonianDecreaseSizePhrases.contains(text) { return TextStyleChange(size: .smaller) }
-        return nil
-    }
-
-    private static let estonianIncreaseSizePhrases: Set<String> = [
+    private static let estonianIncreaseSizePhrases: [String] = [
         "suuremaks", "tee suuremaks", "teha suuremaks", "muuda suuremaks", "muuta suuremaks",
         "suurenda teksti", "suurenda subtiitreid", "suurenda subtiitrit", "suurenda kirja", "suurenda fonti",
         "suurenda teksti suurust", "suurenda subtiitrite suurust", "suurenda fondi suurust", "suurenda suurust",
@@ -1267,7 +2237,7 @@ public enum Grammar {
         "suurendada teksti suurust", "suurendada subtiitrite suurust", "suurendada fondi suurust", "suurendada suurust",
     ]
 
-    private static let estonianDecreaseSizePhrases: Set<String> = [
+    private static let estonianDecreaseSizePhrases: [String] = [
         "väiksemaks", "tee väiksemaks", "teha väiksemaks", "muuda väiksemaks", "muuta väiksemaks",
         "vähenda teksti", "vähenda subtiitreid", "vähenda subtiitrit", "vähenda kirja", "vähenda fonti",
         "vähenda teksti suurust", "vähenda subtiitrite suurust", "vähenda fondi suurust", "vähenda suurust",
@@ -1344,36 +2314,58 @@ public enum Grammar {
         " fonti", " font",
     ].sorted { $0.count > $1.count }
 
-    private static func restyleEstonianVerbCommand(_ text: String) -> TextStyleChange? {
-        if let rest = strip(text, prefixes: ["kasuta ", "kasutada "]) {
-            if let pair = parseEstonianColorPair(rest) {
+    private static let estonianBackgroundSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(estonianBackgroundSubjects)
+    private static let estonianSizeSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(estonianSizeSubjects)
+    private static let estonianColorSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(estonianColorSubjects)
+    private static let estonianGeneralSubjectsByFirstWord: [Substring: [String]] = indexSubjectsByFirstWord(estonianGeneralSubjects)
+    private static let estonianNounSuffixesByLastWord: [Substring: [String]] = indexSuffixesByLastWord(estonianNounSuffixes)
+
+    private static let estonianBgResetValues: Set<Substring> = [
+        "vaikimisi", "tavaliseks", "tavaline", "läbipaistvaks", "läbipaistev", "klaas", "puudub",
+    ]
+    private static let estonianColorResetValues: Set<Substring> = ["vaikimisi", "tavaliseks", "tavaline"]
+    private static let estonianAdessiveBgSuffixes: [String] = [" taustal", " põhjal"]
+    private static let estonianNominalBgSuffixes: [String] = [" taustavärvi", " taustavärv", " tausta", " taust"]
+    private static let estonianFgPrefixes: [String] = [
+        "subtiitrite tekst ", "subtiitrite teksti ",
+        "subtiitrite värv ", "subtiitrite värvi ",
+        "teksti värv ", "teksti värvi ", "tekstivärv ", "tekstivärvi ",
+        "ekraanitekst ", "ekraaniteksti ",
+        "subtiitreid ", "subtiitrid ", "subtiitrit ", "subtiiter ",
+        "teksti ", "tekst ", "kirja ", "kiri ", "fonti ", "font ",
+    ]
+    private static let estonianSizePrefixes: [String] = ["suuruseks ", "suurus ", "suuruse ", ": ", "= "]
+
+    private static func restyleEstonianVerbCommand(_ text: Substring, firstWord: Substring, spaceIdx: String.Index?) -> TextStyleChange? {
+        guard let afterVerb = stripAfterSpace(text, spaceIdx: spaceIdx) else { return nil }
+        if firstWord == "kasuta" || firstWord == "kasutada" {
+            if let pair = parseEstonianColorPair(afterVerb) {
                 return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
             }
-            return restyleEstonianBare(rest)
+            let afterSpace = firstSpaceIndex(in: afterVerb)
+            let afterFirst = afterSpace.map { afterVerb[..<$0] } ?? afterVerb
+            return restyleEstonianBare(afterVerb, firstWord: afterFirst, spaceIdx: afterSpace)
         }
-        guard let afterVerb = strip(text, prefixes: [
-            "tee ", "teha ", "muuda ", "muuta ", "määra ", "määrata ", "pane ", "panna ", "sea ", "seada ",
-        ]) else { return nil }
 
-        if let value = stripEstonianSubject(afterVerb, subjects: estonianBackgroundSubjects) {
-            if ["vaikimisi", "tavaliseks", "tavaline", "läbipaistvaks", "läbipaistev", "klaas", "puudub"].contains(value) {
+        if let value = stripEstonianSubjectSlice(afterVerb, subjectsByFirstWord: estonianBackgroundSubjectsByFirstWord) {
+            if estonianBgResetValues.contains(value) {
                 return TextStyleChange(backgroundColor: .reset)
             }
-            if let color = estonianColor(value) {
+            if let color = estonianColorSlice(value) {
                 return TextStyleChange(backgroundColor: .set(color))
             }
             return nil
         }
 
-        if let value = stripEstonianSubject(afterVerb, subjects: estonianSizeSubjects) {
+        if let value = stripEstonianSubjectSlice(afterVerb, subjectsByFirstWord: estonianSizeSubjectsByFirstWord) {
             if let size = parseEstonianSizeToken(value) {
                 return TextStyleChange(size: size)
             }
             return nil
         }
 
-        if let value = stripEstonianSubject(afterVerb, subjects: estonianColorSubjects) {
-            if ["vaikimisi", "tavaliseks", "tavaline"].contains(value) {
+        if let value = stripEstonianSubjectSlice(afterVerb, subjectsByFirstWord: estonianColorSubjectsByFirstWord) {
+            if estonianColorResetValues.contains(value) {
                 let plural = afterVerb.contains("värvid")
                 return plural
                     ? TextStyleChange(textColor: .reset, backgroundColor: .reset)
@@ -1382,13 +2374,13 @@ public enum Grammar {
             if let pair = parseEstonianColorPair(value) {
                 return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
             }
-            if let color = estonianColor(value) {
+            if let color = estonianColorSlice(value) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
         }
 
-        if let value = stripEstonianSubject(afterVerb, subjects: estonianGeneralSubjects) {
+        if let value = stripEstonianSubjectSlice(afterVerb, subjectsByFirstWord: estonianGeneralSubjectsByFirstWord) {
             if value == "vaikimisi" { return .reset }
             if let pair = parseEstonianColorPair(value) {
                 return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
@@ -1396,7 +2388,7 @@ public enum Grammar {
             if let size = parseEstonianSizeToken(value) {
                 return TextStyleChange(size: size)
             }
-            if let color = estonianColor(value) {
+            if let color = estonianColorSlice(value) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
@@ -1409,131 +2401,170 @@ public enum Grammar {
         return nil
     }
 
-    private static func restyleEstonianBare(_ text: String) -> TextStyleChange? {
+    private static func restyleEstonianBare(_ text: Substring, firstWord: Substring, spaceIdx: String.Index?) -> TextStyleChange? {
+        guard spaceIdx != nil else { return nil }
         // "kollane mustal", "kollased subtiitrid mustal", "valge tumesinisel", "roheline mustal", "sinine valgel"
         if let pair = parseEstonianColorPair(text) {
             return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
         }
         // "mustal taustal", "tumesinisel taustal"
-        for suffix in [" taustal", " põhjal"] where text.hasSuffix(suffix) {
-            let head = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-            if let bg = estonianAdessiveColor(head) {
-                return TextStyleChange(backgroundColor: .set(bg))
+        if text.utf8.last == 0x6C { // 'l'
+            for suffix in estonianAdessiveBgSuffixes where text.hasSuffix(suffix) {
+                let head = trimHorizontalWhitespace(text.dropLast(suffix.count))
+                if let bg = estonianAdessiveColorSlice(head) {
+                    return TextStyleChange(backgroundColor: .set(bg))
+                }
             }
         }
         // "must taust", "tumesinine taust", "musta tausta"
-        for suffix in [" taustavärvi", " taustavärv", " tausta", " taust"] where text.hasSuffix(suffix) {
-            let head = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-            if let bg = estonianColor(head) {
-                return TextStyleChange(backgroundColor: .set(bg))
+        if let lastSpace = lastSpaceIndex(in: text), text[text.index(after: lastSpace)...].hasPrefix("taust") {
+            for suffix in estonianNominalBgSuffixes where text.hasSuffix(suffix) {
+                let head = trimHorizontalWhitespace(text.dropLast(suffix.count))
+                if let bg = estonianColorSlice(head) {
+                    return TextStyleChange(backgroundColor: .set(bg))
+                }
             }
         }
         // "suurus 20", "subtiitrid suurus 20", "teksti suurus 18"
-        if let value = stripEstonianSubject(text, subjects: estonianSizeSubjects) {
+        if let value = stripEstonianSubjectSlice(text, firstWord: firstWord, subjectsByFirstWord: estonianSizeSubjectsByFirstWord) {
             if let size = parseEstonianSizeToken(value) {
                 return TextStyleChange(size: size)
             }
             return nil
         }
         // "teksti värv kollane", "subtiitrite värv tsüaan"
-        if let value = stripEstonianSubject(text, subjects: estonianColorSubjects) {
+        if let value = stripEstonianSubjectSlice(text, firstWord: firstWord, subjectsByFirstWord: estonianColorSubjectsByFirstWord) {
             if let pair = parseEstonianColorPair(value) {
                 return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
             }
-            if let color = estonianColor(value) {
+            if let color = estonianColorSlice(value) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
         }
         // "suuremad subtiitrid", "väiksemad subtiitrid", "suur tekst", "suured subtiitrid", "väike tekst",
         // "väikesed subtiitrid", "kollased subtiitrid", "valge tekst"
-        for suffix in estonianNounSuffixes where text.hasSuffix(suffix) {
-            let head = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+        if let head = matchSuffix(text, byLastWord: estonianNounSuffixesByLastWord) {
             if let size = parseEstonianSizeToken(head, allowBareNumber: false) {
                 return TextStyleChange(size: size)
             }
-            if let color = estonianColor(head) {
+            if let color = estonianColorSlice(head) {
                 return TextStyleChange(textColor: .set(color))
             }
             return nil
         }
         // "subtiitrid suuremaks", "tekst väiksemaks", "subtiitrid kollaseks", "subtiitrid 20pt"
-        if let rest = stripEstonianSubject(text, subjects: estonianGeneralSubjects) {
+        if let rest = stripEstonianSubjectSlice(text, firstWord: firstWord, subjectsByFirstWord: estonianGeneralSubjectsByFirstWord) {
             if let size = parseEstonianSizeToken(rest, allowBareNumber: false) {
                 return TextStyleChange(size: size)
             }
-            if let color = estonianColor(rest) {
+            if let color = estonianColorSlice(rest) {
                 return TextStyleChange(textColor: .set(color))
             }
         }
         return nil
     }
 
-    private static func parseEstonianColorPair(_ raw: String) -> (text: StyleColor, background: StyleColor)? {
-        let text = raw.trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return nil }
+    private static func parseEstonianColorPair(_ raw: Substring) -> (text: StyleColor, background: StyleColor)? {
+        let text = trimHorizontalWhitespace(raw)
+        // Fast bailout: every genitive bg suffix (" tausta peal", " taustaga", " põhjaga") and every adessive
+        // color / suffix (" taustal", " põhjal", "-l") ends in ASCII 'l' (0x6C) or 'a' (0x61) and contains a space.
+        guard let lastByte = text.utf8.last, lastByte == 0x6C || lastByte == 0x61,
+              firstSpaceIndex(in: text) != nil else { return nil }
 
-        func parseFg(_ rawFg: String) -> StyleColor? {
-            var fg = rawFg.trimmingCharacters(in: .whitespaces)
+        func parseFg(_ rawFg: Substring) -> StyleColor? {
+            var fg = trimHorizontalWhitespace(rawFg)
             guard !fg.isEmpty else { return nil }
-            for suffix in estonianNounSuffixes where fg.hasSuffix(suffix) {
-                fg = String(fg.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            if let head = matchSuffix(fg, byLastWord: estonianNounSuffixesByLastWord) {
+                fg = head
+            }
+            for prefix in estonianFgPrefixes where fg.hasPrefix(prefix) {
+                fg = trimHorizontalWhitespace(fg.dropFirst(prefix.count))
                 break
             }
-            let fgPrefixes = [
-                "subtiitrite tekst ", "subtiitrite teksti ",
-                "subtiitrite värv ", "subtiitrite värvi ",
-                "teksti värv ", "teksti värvi ", "tekstivärv ", "tekstivärvi ",
-                "ekraanitekst ", "ekraaniteksti ",
-                "subtiitreid ", "subtiitrid ", "subtiitrit ", "subtiiter ",
-                "teksti ", "tekst ", "kirja ", "kiri ", "fonti ", "font ",
-            ]
-            for prefix in fgPrefixes where fg.hasPrefix(prefix) {
-                fg = String(fg.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                break
+            return estonianColorSlice(fg)
+        }
+
+        @inline(__always)
+        func parseFgCollapsingSpaces(_ span: Substring) -> StyleColor? {
+            if span.contains("  ") {
+                let collapsed = span.split(separator: " ").joined(separator: " ")
+                return parseFg(collapsed[...])
             }
-            return estonianColor(fg)
+            return parseFg(span)
         }
 
         // Explicit background phrase with genitive color: "kollane musta taustaga", "kollased subtiitrid musta tausta peal".
-        for bgSuffix in [" tausta peal", " taustaga", " põhjaga"] where text.hasSuffix(bgSuffix) {
-            let body = String(text.dropLast(bgSuffix.count)).trimmingCharacters(in: .whitespaces)
-            let words = body.split(separator: " ").map(String.init)
-            guard words.count >= 2 else { continue }
-            for bgLen in [2, 1] where words.count > bgLen {
-                let bgCandidate = words.suffix(bgLen).joined(separator: " ")
-                let fgCandidate = words.dropLast(bgLen).joined(separator: " ")
-                if let bg = estonianColor(bgCandidate), let fg = parseFg(fgCandidate) {
-                    return (fg, bg)
+        let genitiveSuffixLen: Int
+        if lastByte == 0x6C && text.hasSuffix(" tausta peal") {
+            genitiveSuffixLen = 12
+        } else if lastByte == 0x61 && text.hasSuffix(" taustaga") {
+            genitiveSuffixLen = 9
+        } else if lastByte == 0x61 && text.hasSuffix(" põhjaga") {
+            genitiveSuffixLen = 8
+        } else {
+            genitiveSuffixLen = 0
+        }
+        if genitiveSuffixLen > 0 {
+            let body = trimHorizontalWhitespace(text.dropLast(genitiveSuffixLen))
+            if let lastSpace = lastSpaceIndex(in: body) {
+                let lastWord = body[body.index(after: lastSpace)...]
+                let beforeLast = trimHorizontalWhitespace(body[..<lastSpace])
+                if !beforeLast.isEmpty {
+                    if let prevSpace = lastSpaceIndex(in: beforeLast) {
+                        let prevWord = beforeLast[beforeLast.index(after: prevSpace)...]
+                        let fg2 = trimHorizontalWhitespace(beforeLast[..<prevSpace])
+                        if !fg2.isEmpty, prevWord == "tume" || prevWord == "hele" {
+                            let bg2 = "\(prevWord) \(lastWord)"
+                            if let bg = estonianColorSlice(bg2[...]), let fg = parseFgCollapsingSpaces(fg2) {
+                                return (fg, bg)
+                            }
+                        }
+                    }
+                    if let bg = estonianColorSlice(lastWord), let fg = parseFgCollapsingSpaces(beforeLast) {
+                        return (fg, bg)
+                    }
                 }
             }
         }
 
         // Adessive ("-l") background: "kollane mustal", "kollased subtiitrid mustal", "valge tumesinisel taustal".
+        guard lastByte == 0x6C else { return nil }
         var adessiveBody = text
-        for bgSuffix in [" taustal", " põhjal"] where adessiveBody.hasSuffix(bgSuffix) {
-            adessiveBody = String(adessiveBody.dropLast(bgSuffix.count)).trimmingCharacters(in: .whitespaces)
+        for bgSuffix in estonianAdessiveBgSuffixes where adessiveBody.hasSuffix(bgSuffix) {
+            adessiveBody = trimHorizontalWhitespace(adessiveBody.dropLast(bgSuffix.count))
             break
         }
-        let words = adessiveBody.split(separator: " ").map(String.init)
-        guard words.count >= 2 else { return nil }
-        for bgLen in [2, 1] where words.count > bgLen {
-            let bgCandidate = words.suffix(bgLen).joined(separator: " ")
-            let fgCandidate = words.dropLast(bgLen).joined(separator: " ")
-            if let bg = estonianAdessiveColor(bgCandidate), let fg = parseFg(fgCandidate) {
-                return (fg, bg)
+        guard let lastSpace = lastSpaceIndex(in: adessiveBody) else { return nil }
+        let lastWord = adessiveBody[adessiveBody.index(after: lastSpace)...]
+        let beforeLast = trimHorizontalWhitespace(adessiveBody[..<lastSpace])
+        guard !beforeLast.isEmpty else { return nil }
+
+        if let prevSpace = lastSpaceIndex(in: beforeLast) {
+            let prevWord = beforeLast[beforeLast.index(after: prevSpace)...]
+            let fg2 = trimHorizontalWhitespace(beforeLast[..<prevSpace])
+            if !fg2.isEmpty, prevWord == "tume" || prevWord == "hele" {
+                let bg2 = "\(prevWord) \(lastWord)"
+                if let bg = estonianAdessiveColorSlice(bg2[...]), let fg = parseFgCollapsingSpaces(fg2) {
+                    return (fg, bg)
+                }
             }
+        }
+        if let bg = estonianAdessiveColorSlice(lastWord), let fg = parseFgCollapsingSpaces(beforeLast) {
+            return (fg, bg)
         }
         return nil
     }
 
-    private static func parseEstonianSizeToken(_ raw: String, allowBareNumber: Bool = true) -> TextSizeChange? {
-        var text = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["suuruseks ", "suurus ", "suuruse ", ": ", "= "] where text.hasPrefix(prefix) {
-            text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+    private static func parseEstonianSizeToken(_ raw: Substring, allowBareNumber: Bool = true) -> TextSizeChange? {
+        let trimmed = trimWhitespaceAndNewlines(raw)
+        let loweredStorage = lowercasedFast(trimmed)
+        var text = loweredStorage[...]
+        for prefix in estonianSizePrefixes where text.hasPrefix(prefix) {
+            text = trimHorizontalWhitespace(text.dropFirst(prefix.count))
         }
         if text.hasSuffix(" peale") {
-            text = String(text.dropLast(" peale".count)).trimmingCharacters(in: .whitespaces)
+            text = trimHorizontalWhitespace(text.dropLast(6))
         }
         switch text {
         case "suuremaks", "suurem", "suuremad", "suuremaid":
@@ -1557,24 +2588,25 @@ public enum Grammar {
         default:
             break
         }
-        return parseNumericPointSize(text, allowBareNumber: allowBareNumber,
-                                     extraSuffixes: [" punkti", " punkt", "punkti", "punkt"])
+        return parseNumericPointSize(text, allowBareNumber: allowBareNumber, suffixes: estonianPointSizeSuffixes)
     }
 
-    private static func estonianColor(_ raw: String) -> StyleColor? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func estonianColorSlice(_ raw: Substring) -> StyleColor? {
+        let trimmed = trimWhitespaceAndNewlines(raw)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("#") { return StyleColor(parsing: trimmed) }
+        if trimmed.utf8.first == 0x23 { // '#'
+            return StyleColor(parsing: String(trimmed))
+        }
         return estonianColorTable[trimmed]
     }
 
-    private static func estonianAdessiveColor(_ raw: String) -> StyleColor? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func estonianAdessiveColorSlice(_ raw: Substring) -> StyleColor? {
+        let trimmed = trimWhitespaceAndNewlines(raw)
         guard !trimmed.isEmpty else { return nil }
         return estonianAdessiveColorTable[trimmed]
     }
 
-    private static let estonianColorTable: [String: StyleColor] = {
+    private static let estonianColorTable: [Substring: StyleColor] = {
         let entries: [(StyleColor, [String])] = [
             (.yellow, ["kollane", "kollased", "kollase", "kollast", "kollaseid", "kollaseks", "kollasteks"]),
             (.black, ["must", "mustad", "musta", "musti", "mustaks", "mustadeks"]),
@@ -1621,14 +2653,14 @@ public enum Grammar {
             (.indigo, ["indigo", "indigoks", "indigosinine", "indigosiniseks"]),
             (.charcoal, ["söehall", "söehalli", "söehalliks"]),
         ]
-        var table: [String: StyleColor] = [:]
+        var table: [Substring: StyleColor] = [:]
         for (color, forms) in entries {
-            for form in forms { table[form] = color }
+            for form in forms { table[form[...]] = color }
         }
         return table
     }()
 
-    private static let estonianAdessiveColorTable: [String: StyleColor] = {
+    private static let estonianAdessiveColorTable: [Substring: StyleColor] = {
         let entries: [(StyleColor, [String])] = [
             (.yellow, ["kollasel", "kollastel"]),
             (.black, ["mustal", "mustadel"]),
@@ -1660,30 +2692,75 @@ public enum Grammar {
             (.indigo, ["indigol", "indigosinisel"]),
             (.charcoal, ["söehallil"]),
         ]
-        var table: [String: StyleColor] = [:]
+        var table: [Substring: StyleColor] = [:]
         for (color, forms) in entries {
-            for form in forms { table[form] = color }
+            for form in forms { table[form[...]] = color }
         }
         return table
     }()
 
-    private static func stripSubject(_ text: String, subjects: [String]) -> String? {
+    private static func indexSubjectsByFirstWord(_ subjects: [String]) -> [Substring: [String]] {
+        var map: [Substring: [String]] = [:]
         for subject in subjects {
-            guard text.hasPrefix(subject + " ") else { continue }
-            var rest = String(text.dropFirst(subject.count)).trimmingCharacters(in: .whitespaces)
-            for connector in ["to ", "into ", "be "] where rest.hasPrefix(connector) {
-                rest = String(rest.dropFirst(connector.count)).trimmingCharacters(in: .whitespaces)
-                break
+            let withSpace = subject + " "
+            let first = subject.prefix { $0 != " " }
+            map[first, default: []].append(withSpace)
+        }
+        return map
+    }
+
+    private static func indexSuffixesByLastWord(_ suffixes: [String]) -> [Substring: [String]] {
+        var map: [Substring: [String]] = [:]
+        for suffix in suffixes {
+            if let lastSpace = suffix.lastIndex(of: " ") {
+                let last = suffix[suffix.index(after: lastSpace)...]
+                map[last, default: []].append(suffix)
+            }
+        }
+        return map
+    }
+
+    @inline(__always)
+    private static func matchSuffix(_ text: Substring, byLastWord: [Substring: [String]]) -> Substring? {
+        guard let lastSpace = lastSpaceIndex(in: text) else { return nil }
+        let lastWord = text[text.index(after: lastSpace)...]
+        guard let candidates = byLastWord[lastWord] else { return nil }
+        for suffix in candidates where text.hasSuffix(suffix) {
+            return trimHorizontalWhitespace(text.dropLast(suffix.count))
+        }
+        return nil
+    }
+
+    private static func stripSubjectSlice(_ text: Substring, subjectsByFirstWord: [Substring: [String]]) -> Substring? {
+        guard let spaceIdx = firstSpaceIndex(in: text) else { return nil }
+        return stripSubjectSlice(text, firstWord: text[..<spaceIdx], subjectsByFirstWord: subjectsByFirstWord)
+    }
+
+    private static func stripSubjectSlice(_ text: Substring, firstWord: Substring, subjectsByFirstWord: [Substring: [String]]) -> Substring? {
+        guard let candidates = subjectsByFirstWord[firstWord] else { return nil }
+        for subjectWithSpace in candidates where text.hasPrefix(subjectWithSpace) {
+            var rest = trimHorizontalWhitespace(text.dropFirst(subjectWithSpace.count))
+            if rest.hasPrefix("to ") {
+                rest = trimHorizontalWhitespace(rest.dropFirst(3))
+            } else if rest.hasPrefix("into ") {
+                rest = trimHorizontalWhitespace(rest.dropFirst(5))
+            } else if rest.hasPrefix("be ") {
+                rest = trimHorizontalWhitespace(rest.dropFirst(3))
             }
             return rest.isEmpty ? nil : rest
         }
         return nil
     }
 
-    private static func stripEstonianSubject(_ text: String, subjects: [String]) -> String? {
-        for subject in subjects {
-            guard text.hasPrefix(subject + " ") else { continue }
-            let rest = String(text.dropFirst(subject.count)).trimmingCharacters(in: .whitespaces)
+    private static func stripEstonianSubjectSlice(_ text: Substring, subjectsByFirstWord: [Substring: [String]]) -> Substring? {
+        guard let spaceIdx = firstSpaceIndex(in: text) else { return nil }
+        return stripEstonianSubjectSlice(text, firstWord: text[..<spaceIdx], subjectsByFirstWord: subjectsByFirstWord)
+    }
+
+    private static func stripEstonianSubjectSlice(_ text: Substring, firstWord: Substring, subjectsByFirstWord: [Substring: [String]]) -> Substring? {
+        guard let candidates = subjectsByFirstWord[firstWord] else { return nil }
+        for subjectWithSpace in candidates where text.hasPrefix(subjectWithSpace) {
+            let rest = trimHorizontalWhitespace(text.dropFirst(subjectWithSpace.count))
             return rest.isEmpty ? nil : rest
         }
         return nil
@@ -1693,127 +2770,284 @@ public enum Grammar {
         quotedOnly(text) ?? text
     }
 
+    private static func unquoteSlice(_ text: Substring) -> Substring {
+        quotedOnlySlice(text) ?? text
+    }
+
     static func quotedOnly(_ text: String) -> String? {
-        let pairs: [(Character, Character)] = [("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"), ("«", "»")]
-        guard let first = text.first, let last = text.last, text.count >= 2 else { return nil }
-        for (open, close) in pairs where first == open && last == close {
-            let inner = String(text.dropFirst().dropLast())
-            return inner.isEmpty ? nil : inner
+        quotedOnlySlice(text[...]).map(String.init)
+    }
+
+    private static func quotedOnlySlice(_ text: Substring) -> Substring? {
+        guard let first = text.first, let last = text.last,
+              text.index(after: text.startIndex) < text.endIndex else { return nil }
+        let expectedClose: Character
+        switch first {
+        case "\"": expectedClose = "\""
+        case "'": expectedClose = "'"
+        case "“": expectedClose = "”"
+        case "‘": expectedClose = "’"
+        case "«": expectedClose = "»"
+        default: return nil
         }
-        return nil
+        guard last == expectedClose else { return nil }
+        let inner = text.dropFirst().dropLast()
+        return inner.isEmpty ? nil : inner
     }
 
     // MARK: - Background venue helpers
+
+    private static let venueLeadingPrepositions: [String] = [
+        "in the ", "in ", "inside the ", "inside ", "on ", "using ",
+    ]
+    private static let venueLeadingVerbs: [String] = [
+        "open the ", "open ", "launch the ", "launch ", "start the ", "start ",
+        "switch to the ", "switch to ", "go to the ", "go to ", "use the ", "use ",
+    ]
+    private static let venuePrepositionSeparators: [String] = [" ", ", ", "; ", ": "]
+    private static let venueVerbSeparators: [String] = [" and ", " then ", " to ", ", ", "; "]
+    private static let venueTrailingPrepositions: [String] = [" in ", " inside ", " on ", " using "]
+    private static let venueAppWordSuffixes: [String] = [" app", " application"]
+
+    private static let deepPrefixes: [StaticString] = [
+        "think hard about ", "think hard:", "think hard,", "think hard ",
+        "think carefully:", "think carefully,", "think carefully ",
+        "carefully:", "carefully,", "carefully ",
+    ]
 
     /// The app from `apps` that `request` explicitly names to act inside ("in Calculator compute 12 times 7",
     /// "compute 12 times 7 in Calculator", "open Calculator and compute 12 times 7"), or nil when the request is
     /// about the user's current screen ("this"), is a single open-app/type/teach command, or names no known app.
     public static func namedApp(in request: String, apps: [String]) -> String? {
         guard !apps.isEmpty else { return nil }
-        let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !original.isEmpty, typedText(original) == nil else { return nil }
-        let stripped = stripDeepPrefix(original)
-        let unquoted = stripQuoted(stripped)
-        let text = normalize(unquoted)
-        guard !text.isEmpty, !isTeachRequest(text), !refersToUserScreen(text) else { return nil }
+        let originalSub = trimWhitespaceAndNewlines(request)
+        guard !originalSub.isEmpty, typedTextSlice(originalSub) == nil else { return nil }
+        let (stripped, didStripDeep) = stripDeepPrefixSlice(originalSub)
+        let (unquoted, didStripQuotes) = stripQuotedSlice(stripped)
+        let text = normalizeSlice(unquoted)
+        guard !text.isEmpty else { return nil }
+
+        // If `text` had leading fillers stripped before a deep prefix (e.g. "Hey Superdive, think hard: where is..."),
+        // match `isTeachRequest(text)` / `refersToUserScreen(text)` semantics without re-normalizing the common case.
+        let venueCheckText: String
+        if let firstByte = text.utf8.first, firstByte == 0x74 || firstByte == 0x63 {
+            let (reStripped, reDidStrip) = stripDeepPrefixSlice(text[...])
+            venueCheckText = reDidStrip ? normalizeSlice(reStripped) : text
+        } else {
+            venueCheckText = text
+        }
+        guard !isTeachNormalized(venueCheckText), !containsWordThis(venueCheckText) else { return nil }
+
+        // Build AppMatcher entries once and reuse across bare-open check, venue candidates, and fallbacks.
+        let entries = AppMatcher.buildEntries(for: apps)
+        guard !entries.isEmpty else { return nil }
+
         // A bare "open Calculator" literally asks to open/bring up the app in front.
-        if case .openApp = parse(stripped, apps: apps) { return nil }
+        if isBareOpenApp(stripped, didStripDeep: didStripDeep, normalizedIfUnquoted: didStripQuotes ? nil : text, entries: entries) {
+            return nil
+        }
 
         // Longest cleaned app names first (including unambiguous edition-stripped base names) so
         // "Safari Technology Preview" beats "Safari" and exact full names beat base-stripped names.
-        let candidates = AppMatcher.venueCandidates(for: apps)
+        let candidates = AppMatcher.venueCandidates(from: entries)
+        let textSub = text[...]
 
         // 1. Leading preposition: "in <App> …", "in the <App> app …", "inside <App> …", "on <App> …", "using <App> …".
-        let leadingPrepositions = ["in the ", "in ", "inside the ", "inside ", "on ", "using "]
-        for prefix in leadingPrepositions where text.hasPrefix(prefix) {
-            let requiresAppSuffix = prefix.hasSuffix("the ")
-            let rest = String(text.dropFirst(prefix.count))
-            if let match = matchLeadingApp(rest, candidates: candidates, apps: apps, requiresAppWord: requiresAppSuffix,
-                                           separators: [" ", ", ", "; ", ": "]) {
-                return match
+        if let firstByte = text.utf8.first, firstByte == 0x69 || firstByte == 0x6F || firstByte == 0x75 { // i, o, u
+            for prefix in venueLeadingPrepositions where textSub.hasPrefix(prefix) {
+                let requiresAppSuffix = prefix.hasSuffix("the ")
+                let rest = textSub.dropFirst(prefix.count)
+                if let match = matchLeadingApp(rest, candidates: candidates, entries: entries, requiresAppWord: requiresAppSuffix,
+                                               separators: venuePrepositionSeparators, allowsSpaceSeparator: true) {
+                    return match
+                }
             }
         }
 
         // 2. Compound launch/switch: "open <App> and …", "use <App> to …", "switch to <App>, …".
-        let leadingVerbs = ["open the ", "open ", "launch the ", "launch ", "start the ", "start ",
-                            "switch to the ", "switch to ", "go to the ", "go to ", "use the ", "use "]
-        for prefix in leadingVerbs where text.hasPrefix(prefix) {
-            let rest = String(text.dropFirst(prefix.count))
-            if let match = matchLeadingApp(rest, candidates: candidates, apps: apps, requiresAppWord: false,
-                                           separators: [" and ", " then ", " to ", ", ", "; "]) {
-                return match
+        if let firstByte = text.utf8.first,
+           firstByte == 0x6F || firstByte == 0x6C || firstByte == 0x73 || firstByte == 0x67 || firstByte == 0x75 { // o, l, s, g, u
+            for prefix in venueLeadingVerbs where textSub.hasPrefix(prefix) {
+                let rest = textSub.dropFirst(prefix.count)
+                if let match = matchLeadingApp(rest, candidates: candidates, entries: entries, requiresAppWord: false,
+                                               separators: venueVerbSeparators, allowsSpaceSeparator: false) {
+                    return match
+                }
             }
         }
 
-        // 3. Trailing preposition: "… in <App>", "… in the <App> app", "… on <App>", "… using <App>".
+        // Fast bailout for steps 3 & 4: both require one of " in ", " inside ", " on ", or " using ".
+        let hasTrailingPrep = textSub.range(of: " in ") != nil
+            || textSub.range(of: " inside ") != nil
+            || textSub.range(of: " on ") != nil
+            || textSub.range(of: " using ") != nil
+        guard hasTrailingPrep else { return nil }
+
+        // 3. Trailing preposition: "… in <App>", "… in the <App> app", "… on <App>", "… using <App>" (zero-alloc suffix check).
+        let endsWithApp = textSub.hasSuffix(" app")
+        let endsWithApplication = !endsWithApp && textSub.hasSuffix(" application")
+        let withoutAppWord = endsWithApp ? textSub.dropLast(4) : (endsWithApplication ? textSub.dropLast(12) : textSub)
         for candidate in candidates {
             let name = candidate.clean
-            let suffixes = [
-                " in the \(name) app", " in the \(name) application", " inside the \(name) app",
-                " in \(name) app", " in \(name) application",
-                " in \(name)", " inside \(name)", " on \(name)", " using \(name)",
-            ]
-            if suffixes.contains(where: { text.hasSuffix($0) }) { return candidate.name }
+            if endsWithApp, withoutAppWord.hasSuffix(name) {
+                let before = withoutAppWord.dropLast(name.count)
+                if before.hasSuffix(" in the ") || before.hasSuffix(" inside the ") || before.hasSuffix(" in ") {
+                    return candidate.name
+                }
+            }
+            if endsWithApplication, withoutAppWord.hasSuffix(name) {
+                let before = withoutAppWord.dropLast(name.count)
+                if before.hasSuffix(" in the ") || before.hasSuffix(" in ") {
+                    return candidate.name
+                }
+            }
+            if textSub.hasSuffix(name) {
+                let before = textSub.dropLast(name.count)
+                if before.hasSuffix(" in ") || before.hasSuffix(" inside ")
+                    || before.hasSuffix(" on ") || before.hasSuffix(" using ") {
+                    return candidate.name
+                }
+            }
         }
 
         // 4. Trailing preposition fallback for hyphenated, spaced, or spoken-digit names
         //    ("check the build in T-3 Code", "check the build in T three code").
-        for prep in [" in ", " inside ", " on ", " using "] {
-            guard let range = text.range(of: prep, options: .backwards) else { continue }
-            var tail = String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        for prep in venueTrailingPrepositions {
+            guard let range = textSub.range(of: prep, options: .backwards) else { continue }
+            var tail = trimHorizontalWhitespace(textSub[range.upperBound...])
             guard !tail.isEmpty else { continue }
             let hadThe = tail.hasPrefix("the ")
-            if hadThe { tail.removeFirst("the ".count) }
+            if hadThe { tail = tail.dropFirst(4) }
             var hadAppWord = false
-            for suffix in [" app", " application"] where tail.hasSuffix(suffix) {
-                tail.removeLast(suffix.count)
+            for suffix in venueAppWordSuffixes where tail.hasSuffix(suffix) {
+                tail = tail.dropLast(suffix.count)
                 hadAppWord = true
                 break
             }
             if hadThe, !hadAppWord { continue }
-            tail = tail.trimmingCharacters(in: .whitespaces)
-            guard !tail.isEmpty, !isDeictic(tail) else { continue }
-            if let matched = AppMatcher.matchExactOrBase(tail, in: apps) { return matched }
+            tail = trimHorizontalWhitespace(tail)
+            guard !tail.isEmpty, !isDeicticSlice(tail) else { continue }
+            if let matched = AppMatcher.matchExactOrBase(String(tail), entries: entries) { return matched }
         }
 
         return nil
     }
 
+    private static func isBareOpenApp(_ stripped: Substring, didStripDeep: Bool,
+                                      normalizedIfUnquoted: String?, entries: [AppMatcher.LightEntry]) -> Bool {
+        if didStripDeep, typedTextSlice(stripped) != nil { return false }
+        let normalized = normalizedIfUnquoted ?? normalizeSlice(stripped)
+        guard !normalized.isEmpty,
+              !isCompound(normalized),
+              commonShortcutTable[normalized] == nil,
+              let rest = stripOpenAppPrefixSlice(normalized[...]) else {
+            return false
+        }
+        let direct = stripOpenAppWrappersSlice(rest)
+        guard !direct.isEmpty, !isDeicticSlice(direct) else { return false }
+        if AppMatcher.match(String(direct), entries: entries) != nil { return true }
+        for again in againSuffixes where rest.hasSuffix(again) {
+            let withoutAgain = stripOpenAppWrappersSlice(rest.dropLast(again.count))
+            guard !withoutAgain.isEmpty, !isDeicticSlice(withoutAgain) else { return false }
+            return AppMatcher.match(String(withoutAgain), entries: entries) != nil
+        }
+        return false
+    }
+
     /// Whether `request` asks Superdive to point or teach ("where is …", "how do I …", "show me …", "teach me …").
     /// Teach and point mode always run in front because the user is the one acting.
     public static func isTeachRequest(_ request: String) -> Bool {
-        let text = normalize(stripDeepPrefix(request))
-        let prefixes = [
-            "where is ", "where's ", "where are ", "how do i ", "show me ", "teach me ",
-            "point at ", "point to ",
-            "kus on ", "kuidas ", "näita mulle ", "õpeta mulle ", "osuta ",
-        ]
-        return prefixes.contains { text.hasPrefix($0) }
+        let (stripped, _) = stripDeepPrefixSlice(trimWhitespaceAndNewlines(request))
+        let text = normalizeSlice(stripped)
+        return isTeachNormalized(text)
+    }
+
+    private static func isTeachNormalized(_ text: String) -> Bool {
+        let sub = text[...]
+        guard let spaceIdx = firstSpaceIndex(in: sub) else { return false }
+        switch sub[..<spaceIdx] {
+        case "where": return sub.hasPrefix("where is ") || sub.hasPrefix("where are ")
+        case "where's", "kuidas", "osuta": return true
+        case "how": return sub.hasPrefix("how do i ")
+        case "show": return sub.hasPrefix("show me ")
+        case "teach": return sub.hasPrefix("teach me ")
+        case "point": return sub.hasPrefix("point at ") || sub.hasPrefix("point to ")
+        case "kus": return sub.hasPrefix("kus on ")
+        case "näita": return sub.hasPrefix("näita mulle ")
+        case "õpeta": return sub.hasPrefix("õpeta mulle ")
+        default: return false
+        }
     }
 
     /// Whether `request` refers to the user's current screen ("this", "this window", "this page") outside quoted text.
     public static func refersToUserScreen(_ request: String) -> Bool {
-        let text = normalize(stripQuoted(stripDeepPrefix(request)))
-        let words = text.split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-        return words.contains("this")
+        let (stripped, _) = stripDeepPrefixSlice(trimWhitespaceAndNewlines(request))
+        let (unquoted, _) = stripQuotedSlice(stripped)
+        let text = normalizeSlice(unquoted)
+        return containsWordThis(text)
     }
 
-    private static func matchLeadingApp(_ rest: String, candidates: [(name: String, clean: String)], apps: [String],
-                                        requiresAppWord: Bool, separators: [String]) -> String? {
+    private static func containsWordThis(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        let end = utf8.endIndex
+        guard utf8.count >= 4 else { return false }
+        var idx = utf8.startIndex
+        while idx < end {
+            if utf8[idx] == 0x74 { // 't'
+                let i1 = utf8.index(after: idx)
+                if i1 < end && utf8[i1] == 0x68 { // 'h'
+                    let i2 = utf8.index(after: i1)
+                    if i2 < end && utf8[i2] == 0x69 { // 'i'
+                        let i3 = utf8.index(after: i2)
+                        if i3 < end && utf8[i3] == 0x73 { // 's'
+                            let after = utf8.index(after: i3)
+                            let leftOK: Bool
+                            if idx == text.startIndex {
+                                leftOK = true
+                            } else if let cIdx = idx.samePosition(in: text) {
+                                let prev = text[text.index(before: cIdx)]
+                                leftOK = !prev.isLetter && !prev.isNumber && prev != "'"
+                            } else {
+                                leftOK = false
+                            }
+                            if leftOK {
+                                let rightOK: Bool
+                                if after == end {
+                                    rightOK = true
+                                } else if let aIdx = after.samePosition(in: text) {
+                                    let next = text[aIdx]
+                                    rightOK = !next.isLetter && !next.isNumber && next != "'"
+                                } else {
+                                    rightOK = false
+                                }
+                                if rightOK { return true }
+                            }
+                        }
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return false
+    }
+
+    private static func matchLeadingApp(_ rest: Substring, candidates: [(name: String, clean: String)],
+                                        entries: [AppMatcher.LightEntry], requiresAppWord: Bool,
+                                        separators: [String], allowsSpaceSeparator: Bool) -> String? {
         for candidate in candidates {
             let name = candidate.clean
             guard rest.hasPrefix(name) else { continue }
-            var tail = String(rest.dropFirst(name.count))
+            var tail = rest.dropFirst(name.count)
             var hadAppWord = false
-            for word in [" app", " application"] where tail.hasPrefix(word) {
-                tail = String(tail.dropFirst(word.count))
+            for word in venueAppWordSuffixes where tail.hasPrefix(word) {
+                tail = tail.dropFirst(word.count)
                 hadAppWord = true
                 break
             }
             if requiresAppWord, !hadAppWord { continue }
             // Must have something after the app name, separated cleanly.
             for separator in separators where tail.hasPrefix(separator) {
-                let remaining = tail.dropFirst(separator.count).trimmingCharacters(in: .whitespacesAndNewlines)
+                let remaining = trimWhitespaceAndNewlines(tail.dropFirst(separator.count))
                 if !remaining.isEmpty { return candidate.name }
             }
         }
@@ -1821,106 +3055,154 @@ public enum Grammar {
         // Fallback for hyphenated, spaced, or spoken-digit forms ("in T-3 Code, …", "open T 3 Code and …").
         for separator in separators where separator != " " {
             guard let cut = rest.range(of: separator) else { continue }
-            let remaining = rest[cut.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            let remaining = trimWhitespaceAndNewlines(rest[cut.upperBound...])
             guard !remaining.isEmpty else { continue }
-            var head = String(rest[..<cut.lowerBound]).trimmingCharacters(in: .whitespaces)
+            var head = trimHorizontalWhitespace(rest[..<cut.lowerBound])
             var hadAppWord = false
-            for word in [" app", " application"] where head.hasSuffix(word) {
-                head.removeLast(word.count)
+            for word in venueAppWordSuffixes where head.hasSuffix(word) {
+                head = head.dropLast(word.count)
                 hadAppWord = true
                 break
             }
             if requiresAppWord, !hadAppWord { continue }
-            head = head.trimmingCharacters(in: .whitespaces)
-            guard !head.isEmpty, !isDeictic(head) else { continue }
-            if let matched = AppMatcher.matchExactOrBase(head, in: apps) { return matched }
+            head = trimHorizontalWhitespace(head)
+            guard !head.isEmpty, !isDeicticSlice(head) else { continue }
+            if let matched = AppMatcher.matchExactOrBase(String(head), entries: entries) { return matched }
         }
 
-        if separators.contains(" ") {
+        if allowsSpaceSeparator {
             let words = rest.split(separator: " ", omittingEmptySubsequences: true)
             let maxSpan = min(5, max(0, words.count - 1))
             if maxSpan >= 1 {
                 for span in stride(from: maxSpan, through: 1, by: -1) {
-                    var head = words[0..<span].joined(separator: " ")
+                    let joined = span == 1 ? String(words[0]) : words[0..<span].joined(separator: " ")
+                    var head = joined[...]
                     var hadAppWord = false
-                    for word in [" app", " application"] where head.hasSuffix(word) {
-                        head.removeLast(word.count)
+                    for word in venueAppWordSuffixes where head.hasSuffix(word) {
+                        head = head.dropLast(word.count)
                         hadAppWord = true
                         break
                     }
                     if requiresAppWord, !hadAppWord { continue }
-                    head = head.trimmingCharacters(in: .whitespaces)
-                    guard !head.isEmpty, !isDeictic(head) else { continue }
-                    if let matched = AppMatcher.matchExactOrBase(head, in: apps) { return matched }
+                    head = trimHorizontalWhitespace(head)
+                    guard !head.isEmpty, !isDeicticSlice(head) else { continue }
+                    if let matched = AppMatcher.matchExactOrBase(String(head), entries: entries) { return matched }
                 }
             }
         }
         return nil
     }
 
-    private static func stripDeepPrefix(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        for prefix in ["think hard about ", "think hard:", "think hard,", "think hard ", "think carefully:", "think carefully,",
-                       "think carefully ", "carefully:", "carefully,", "carefully "] where lower.hasPrefix(prefix) {
-            let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            return rest.isEmpty ? trimmed : rest
+    private static func stripDeepPrefixSlice(_ trimmed: Substring) -> (text: Substring, didStrip: Bool) {
+        guard let rawFirst = trimmed.utf8.first else { return (trimmed, false) }
+        let first = (rawFirst >= 0x41 && rawFirst <= 0x5A) ? (rawFirst &+ 32) : rawFirst
+        guard first == 0x74 || first == 0x63 else { return (trimmed, false) } // 't' or 'c'
+        for prefix in deepPrefixes {
+            if let rest = dropASCIIPrefixCaseInsensitive(trimmed, prefix: prefix) {
+                let cleaned = trimHorizontalWhitespace(rest)
+                return cleaned.isEmpty ? (trimmed, false) : (cleaned, true)
+            }
         }
-        return trimmed
+        return (trimmed, false)
     }
 
     /// Removes quoted spans so app names or "this" inside text to type don't affect venue detection.
-    private static func stripQuoted(_ text: String) -> String {
+    private static func stripQuotedSlice(_ text: Substring) -> (text: Substring, didStrip: Bool) {
+        var hasQuoteByte = false
+        for b in text.utf8 {
+            if b == 0x22 || b == 0x27 || b == 0xC2 || b == 0xE2 { // ", ', «, “, ‘
+                hasQuoteByte = true
+                break
+            }
+        }
+        guard hasQuoteByte else { return (text, false) }
         var result = ""
-        let chars = Array(text)
-        var i = 0
-        while i < chars.count {
-            let ch = chars[i]
+        result.reserveCapacity(text.utf8.count)
+        var didStrip = false
+        var idx = text.startIndex
+        let end = text.endIndex
+        var prevWasWhitespace = true
+        while idx < end {
+            let ch = text[idx]
             let closing: Character? = switch ch {
             case "\"": "\""
             case "“": "”"
             case "«": "»"
-            case "'" where i == 0 || chars[i - 1].isWhitespace: "'"
-            case "‘" where i == 0 || chars[i - 1].isWhitespace: "’"
+            case "'" where prevWasWhitespace: "'"
+            case "‘" where prevWasWhitespace: "’"
             default: nil
             }
-            if let closing, let end = chars[(i + 1)...].firstIndex(of: closing) {
+            if let closing, let closeIdx = text[text.index(after: idx)...].firstIndex(of: closing) {
                 result.append(" ")
-                i = end + 1
+                didStrip = true
+                idx = text.index(after: closeIdx)
+                prevWasWhitespace = false
             } else {
                 result.append(ch)
-                i += 1
+                prevWasWhitespace = ch.isWhitespace
+                idx = text.index(after: idx)
             }
         }
-        return result
+        return didStrip ? (result[...], true) : (text, false)
     }
 }
 
 /// App-name matching for `open <app>` and candidate highlighting: exact, edition-stripped base, curated aliases,
 /// spaced/compact prefix, spoken digits, and whole-word subset; nil when ambiguous.
 public enum AppMatcher {
-    private struct Entry {
+    struct LightEntry: Sendable {
         let original: String
         let full: String
         let fullCompact: String
-        let fullWords: Set<String>
         let base: String
         let baseCompact: String
-        let baseWords: Set<String>
 
         init(_ original: String) {
             self.original = original
             let full = AppMatcher.clean(original)
-            let base = AppMatcher.clean(AppMatcher.stripEditionSuffix(original))
-            let resolvedBase = base.isEmpty ? full : base
+            let fullCompact = AppMatcher.compact(full)
+            let stripped = AppMatcher.stripEditionSuffix(original)
+            let resolvedBase: String
+            let baseCompact: String
+            if stripped == original {
+                resolvedBase = full
+                baseCompact = fullCompact
+            } else {
+                let base = AppMatcher.clean(stripped)
+                if base.isEmpty || base == full {
+                    resolvedBase = full
+                    baseCompact = fullCompact
+                } else {
+                    resolvedBase = base
+                    baseCompact = AppMatcher.compact(base)
+                }
+            }
             self.full = full
-            self.fullCompact = AppMatcher.compact(full)
-            self.fullWords = Set(full.split(separator: " ").map(String.init))
+            self.fullCompact = fullCompact
             self.base = resolvedBase
-            self.baseCompact = AppMatcher.compact(resolvedBase)
-            self.baseWords = Set(resolvedBase.split(separator: " ").map(String.init))
+            self.baseCompact = baseCompact
         }
     }
+
+    private struct CandidateEntry {
+        let entry: LightEntry
+        let meaningfulBaseTokens: [Substring]
+
+        init(_ entry: LightEntry) {
+            self.entry = entry
+            var tokens: [Substring] = []
+            for tok in entry.base.split(separator: " ") where AppMatcher.isMeaningfulToken(tok) {
+                if !tokens.contains(tok) {
+                    tokens.append(tok)
+                }
+            }
+            self.meaningfulBaseTokens = tokens
+        }
+    }
+
+    private static let cleanWordSeparators = CharacterSet(charactersIn: "-–—_/()[]")
+    private static let cleanAlnumOrWhitespace = CharacterSet.alphanumerics.union(.whitespaces)
+    private static let editionSeparators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—_:"))
 
     private static let parentheticalEditionTags: [String] = [
         "early access",
@@ -1940,53 +3222,56 @@ public enum AppMatcher {
         "dev",
     ]
 
-    private static let trailingEditionTokens: [String] = [
-        "early access",
-        "technology preview",
-        "developer preview",
-        "developer edition",
-        "release candidate",
-        "nightly",
-        "insiders",
-        "insider",
-        "canary",
-        "preview",
-        "staging",
-        "alpha",
-        "beta",
-        "dev",
+    private static let trailingTokensByLastByte: [UInt8: [StaticString]] = [
+        0x73: ["early access", "insiders"],                      // 's'
+        0x77: ["technology preview", "developer preview", "preview"], // 'w'
+        0x6E: ["developer edition"],                             // 'n'
+        0x65: ["release candidate"],                             // 'e'
+        0x79: ["nightly", "canary"],                             // 'y'
+        0x72: ["insider"],                                       // 'r'
+        0x67: ["staging"],                                       // 'g'
+        0x61: ["alpha", "beta"],                                 // 'a'
+        0x76: ["dev"],                                           // 'v'
     ]
 
-    private static let spokenDigits: [String: String] = [
+    private static let spokenDigits: [Substring: String] = [
         "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
         "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
         "null": "0", "üks": "1", "kaks": "2", "kolm": "3", "neli": "4",
         "viis": "5", "kuus": "6", "seitse": "7", "kaheksa": "8", "üheksa": "9", "kümme": "10",
     ]
 
-    /// Unambiguous spoken/common aliases mapped to canonical cleaned app names (only matching apps installed in `names`).
-    private static let curatedAliases: [String: [String]] = [
-        "vs code": ["visual studio code"],
-        "vscode": ["visual studio code"],
-        "visual studio": ["visual studio code"],
-        "chrome": ["google chrome"],
-        "iterm": ["iterm", "iterm2"],
-        "settings": ["system settings", "system preferences"],
-        "system preferences": ["system settings", "system preferences"],
-        "preferences": ["system settings", "system preferences"],
-        "süsteemisätted": ["system settings", "system preferences"],
-        "sätted": ["system settings", "system preferences"],
-        "seaded": ["system settings", "system preferences"],
-        "calc": ["calculator"],
-        "finder": ["finder"],
-        "teams": ["microsoft teams"],
-        "excel": ["microsoft excel"],
-        "word": ["microsoft word"],
-        "powerpoint": ["microsoft powerpoint"],
-        "power point": ["microsoft powerpoint"],
-    ]
+    /// Unambiguous spoken/common aliases mapped to canonical cleaned + compacted app names (only matching apps installed in `names`).
+    private static let curatedAliases: [String: [(target: String, compact: String)]] = {
+        let raw: [String: [String]] = [
+            "vs code": ["visual studio code"],
+            "vscode": ["visual studio code"],
+            "visual studio": ["visual studio code"],
+            "chrome": ["google chrome"],
+            "iterm": ["iterm", "iterm2"],
+            "settings": ["system settings", "system preferences"],
+            "system preferences": ["system settings", "system preferences"],
+            "preferences": ["system settings", "system preferences"],
+            "süsteemisätted": ["system settings", "system preferences"],
+            "sätted": ["system settings", "system preferences"],
+            "seaded": ["system settings", "system preferences"],
+            "calc": ["calculator"],
+            "finder": ["finder"],
+            "teams": ["microsoft teams"],
+            "excel": ["microsoft excel"],
+            "word": ["microsoft word"],
+            "powerpoint": ["microsoft powerpoint"],
+            "power point": ["microsoft powerpoint"],
+        ]
+        var result: [String: [(target: String, compact: String)]] = [:]
+        result.reserveCapacity(raw.count)
+        for (alias, targets) in raw {
+            result[alias] = targets.map { ($0, compact($0)) }
+        }
+        return result
+    }()
 
-    private static let candidateStopWords: Set<String> = [
+    private static let candidateStopWords: Set<Substring> = [
         "a", "again", "an", "and", "app", "application", "are", "at", "back", "bring", "can", "click", "close",
         "could", "do", "down", "for", "from", "go", "have", "here", "hey", "hit", "how", "i", "in",
         "inside", "into", "is", "it", "just", "launch", "left", "make", "me", "my", "new", "now", "of",
@@ -2001,13 +3286,39 @@ public enum AppMatcher {
         "äpp", "üles",
     ]
 
+    private static let focusedInPrefixes: [String] = ["in the ", "in ", "inside the ", "inside ", "using "]
+    private static let focusedTrailingPreps: [String] = [" in ", " inside ", " on ", " using "]
+    private static let focusedWrapperPrefixes: [String] = ["the app ", "the ", "rakendus ", "äpp "]
+    private static let focusedAgainSuffixes: [String] = [" again", " uuesti"]
+    private static let focusedWrapperSuffixes: [String] = [" application", " app", " rakendus", " äpp"]
+
     public static func match(_ query: String, in names: [String]) -> String? {
         let wanted = clean(query)
         guard !wanted.isEmpty, !names.isEmpty else { return nil }
-        let entries = names.map(Entry.init).filter { !$0.full.isEmpty }
-        guard !entries.isEmpty else { return nil }
 
+        // Zero-alloc Tier-1 exact match fast path: skips building LightEntry array for direct names ("Safari", "Notes", etc.).
+        for name in names {
+            if cleanEquals(name, wanted) { return name }
+        }
+
+        let entries = buildEntries(for: names)
+        guard !entries.isEmpty else { return nil }
+        return matchAfterExactCheck(wanted, entries: entries)
+    }
+
+    static func match(_ query: String, entries: [LightEntry]) -> String? {
+        let wanted = clean(query)
+        guard !wanted.isEmpty, !entries.isEmpty else { return nil }
         if let direct = matchQuery(wanted, entries: entries) { return direct }
+        let numeralQuery = spokenDigitsToNumerals(wanted)
+        if numeralQuery != wanted, let matched = matchQuery(numeralQuery, entries: entries) {
+            return matched
+        }
+        return nil
+    }
+
+    private static func matchAfterExactCheck(_ wanted: String, entries: [LightEntry]) -> String? {
+        if let direct = matchQuery(wanted, entries: entries, skipExactTier: true) { return direct }
 
         // Fallback: spoken single digits ("t three code" -> "t 3 code", "one password" -> "1 password",
         // "alfred five" -> "alfred 5") without disrupting exact matches like "OneNote".
@@ -2022,39 +3333,50 @@ public enum AppMatcher {
     /// and trailing channel tokens from an app name to recover its base name, preserving original casing.
     /// Never strips an app's entire name (e.g. `"Preview"` stays `"Preview"`).
     public static func stripEditionSuffix(_ name: String) -> String {
-        var value = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.lowercased().hasSuffix(".app") {
-            let withoutApp = String(value.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !withoutApp.isEmpty { value = withoutApp }
+        var slice = Grammar.trimWhitespaceAndNewlines(name)
+        if let withoutApp = dropAppExtensionCaseInsensitive(slice) {
+            let trimmed = Grammar.trimWhitespaceAndNewlines(withoutApp)
+            if !trimmed.isEmpty { slice = trimmed }
         }
-        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—_:"))
 
-        func trimTrailingSeparators(_ text: String) -> String {
-            var copy = text
-            while let last = copy.last, last.unicodeScalars.allSatisfy({ separators.contains($0) }) {
-                copy.removeLast()
+        @inline(__always)
+        func isEditionSeparator(_ ch: Character) -> Bool {
+            switch ch {
+            case " ", "-", "_", ":", "\t", "\n", "\r", "–", "—":
+                return true
+            default:
+                return ch.unicodeScalars.allSatisfy { editionSeparators.contains($0) }
             }
-            return copy
+        }
+
+        @inline(__always)
+        func trimTrailingSeparators(_ text: Substring) -> Substring {
+            var end = text.endIndex
+            while end > text.startIndex {
+                let prev = text.index(before: end)
+                if isEditionSeparator(text[prev]) {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            return text[..<end]
         }
 
         var changed = true
         while changed {
             changed = false
             // 1. Trailing parenthetical tag: "T3 Code (Nightly)", "App (Beta 2)", "App (Early Access)"
-            if value.hasSuffix(")"), let openParen = value.lastIndex(of: "(") {
-                let innerStart = value.index(after: openParen)
-                let innerEnd = value.index(before: value.endIndex)
+            if slice.utf8.last == 0x29, let openParen = slice.lastIndex(of: "(") { // ')'
+                let innerStart = slice.index(after: openParen)
+                let innerEnd = slice.index(before: slice.endIndex)
                 if innerStart < innerEnd {
-                    let inner = String(value[innerStart..<innerEnd])
-                        .lowercased()
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let matchesTag = parentheticalEditionTags.contains { tag in
-                        inner == tag || inner.hasPrefix(tag + " ") || inner.hasPrefix(tag + "-")
-                    }
-                    if matchesTag {
-                        let candidate = trimTrailingSeparators(String(value[..<openParen]))
+                    let innerTrimmed = Grammar.trimWhitespaceAndNewlines(slice[innerStart..<innerEnd])
+                    let inner = lowercasedASCIIOrUnicode(innerTrimmed)
+                    if matchesParentheticalTag(inner) {
+                        let candidate = trimTrailingSeparators(slice[..<openParen])
                         if hasAlphanumeric(candidate) {
-                            value = candidate
+                            slice = candidate
                             changed = true
                             continue
                         }
@@ -2064,21 +3386,93 @@ public enum AppMatcher {
 
             // 2. Trailing channel token separated by whitespace or punctuation:
             //    "Visual Studio Code - Insiders", "Xcode-beta", "Google Chrome Canary"
-            for token in trailingEditionTokens {
-                guard value.count > token.count else { continue }
-                let cutIndex = value.index(value.endIndex, offsetBy: -token.count)
-                guard value[cutIndex...].lowercased() == token else { continue }
-                let preceding = value[value.index(before: cutIndex)]
-                guard preceding.unicodeScalars.allSatisfy({ separators.contains($0) }) else { continue }
-                let candidate = trimTrailingSeparators(String(value[..<cutIndex]))
-                if hasAlphanumeric(candidate) {
-                    value = candidate
-                    changed = true
-                    break
+            if let rawLast = slice.utf8.last {
+                let lastLower = (rawLast >= 0x41 && rawLast <= 0x5A) ? (rawLast &+ 32) : rawLast
+                if let tokens = trailingTokensByLastByte[lastLower] {
+                    for token in tokens {
+                        guard let cutIndex = matchTrailingASCIITokenCaseInsensitive(slice, token: token),
+                              cutIndex > slice.startIndex else { continue }
+                        let preceding = slice[slice.index(before: cutIndex)]
+                        guard isEditionSeparator(preceding) else { continue }
+                        let candidate = trimTrailingSeparators(slice[..<cutIndex])
+                        if hasAlphanumeric(candidate) {
+                            slice = candidate
+                            changed = true
+                            break
+                        }
+                    }
                 }
             }
         }
-        return value
+        if slice.startIndex == name.startIndex && slice.endIndex == name.endIndex {
+            return name
+        }
+        return String(slice)
+    }
+
+    @inline(__always)
+    private static func dropAppExtensionCaseInsensitive(_ slice: Substring) -> Substring? {
+        let utf8 = slice.utf8
+        guard utf8.count >= 4 else { return nil }
+        let i3 = utf8.index(before: utf8.endIndex)
+        let b3 = utf8[i3]
+        guard b3 == 0x70 || b3 == 0x50 else { return nil } // 'p' / 'P'
+        let i2 = utf8.index(before: i3)
+        let b2 = utf8[i2]
+        guard b2 == 0x70 || b2 == 0x50 else { return nil } // 'p' / 'P'
+        let i1 = utf8.index(before: i2)
+        let b1 = utf8[i1]
+        guard b1 == 0x61 || b1 == 0x41 else { return nil } // 'a' / 'A'
+        let i0 = utf8.index(before: i1)
+        guard utf8[i0] == 0x2E else { return nil } // '.'
+        return slice[..<i0]
+    }
+
+    @inline(__always)
+    private static func matchTrailingASCIITokenCaseInsensitive(_ slice: Substring, token: StaticString) -> String.Index? {
+        let utf8 = slice.utf8
+        let tokenLen = token.utf8CodeUnitCount
+        guard utf8.count > tokenLen else { return nil }
+        var idx = utf8.endIndex
+        return token.withUTF8Buffer { tBuf -> String.Index? in
+            var i = tokenLen - 1
+            while i >= 0 {
+                idx = utf8.index(before: idx)
+                var b = utf8[idx]
+                if b >= 0x41 && b <= 0x5A { b &+= 32 }
+                if b != tBuf[i] { return nil }
+                i -= 1
+            }
+            // idx is guaranteed on an ASCII character boundary because all matched bytes are < 0x80.
+            return idx.samePosition(in: slice.base)
+        }
+    }
+
+    private static func matchesParentheticalTag(_ inner: String) -> Bool {
+        for tag in parentheticalEditionTags where inner.hasPrefix(tag) {
+            let after = inner.dropFirst(tag.count)
+            if after.isEmpty { return true }
+            if let b = after.utf8.first, b == 0x20 || b == 0x2D { return true } // ' ' or '-'
+        }
+        return false
+    }
+
+    private static func lowercasedASCIIOrUnicode(_ sub: Substring) -> String {
+        let utf8 = sub.utf8
+        var hasUpper = false
+        for b in utf8 {
+            if b >= 0x80 { return String(sub).lowercased() }
+            if b >= 0x41 && b <= 0x5A { hasUpper = true }
+        }
+        guard hasUpper else { return String(sub) }
+        return String(unsafeUninitializedCapacity: utf8.count) { buffer in
+            var i = 0
+            for b in utf8 {
+                buffer[i] = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                i += 1
+            }
+            return i
+        }
     }
 
     /// Returns likely installed app matches for a spoken `request`, ranked best-first using exact/base/alias, prefix,
@@ -2091,10 +3485,15 @@ public enum AppMatcher {
         guard !cleaned.isEmpty else { return [] }
 
         var seenNames: Set<String> = []
-        let entries = names.compactMap { name -> Entry? in
-            guard seenNames.insert(name).inserted else { return nil }
-            let entry = Entry(name)
-            return entry.full.isEmpty ? nil : entry
+        seenNames.reserveCapacity(names.count)
+        var entries: [CandidateEntry] = []
+        entries.reserveCapacity(names.count)
+        for name in names {
+            guard seenNames.insert(name).inserted else { continue }
+            let light = LightEntry(name)
+            if !light.full.isEmpty {
+                entries.append(CandidateEntry(light))
+            }
         }
         guard !entries.isEmpty else { return [] }
 
@@ -2106,18 +3505,23 @@ public enum AppMatcher {
             if numeral != focused { focusedSet.insert(numeral) }
         }
 
-        var phraseFlags: [String: Bool] = [:]
-        var phraseOrder: [String] = []
+        var phraseIndex: [String: Int] = [:]
+        var phrases: [(phrase: String, compact: String, isFocused: Bool)] = []
         func addPhrase(_ phrase: String, focused: Bool) {
-            let trimmed = phrase.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { return }
-            let words = trimmed.split(separator: " ").map(String.init)
-            guard words.contains(where: { !candidateStopWords.contains($0) }) else { return }
-            if let existing = phraseFlags[trimmed] {
-                if focused && !existing { phraseFlags[trimmed] = true }
+            let trimmedSub = Grammar.trimHorizontalWhitespace(phrase[...])
+            guard !trimmedSub.isEmpty else { return }
+            guard trimmedSub.split(separator: " ").contains(where: { !candidateStopWords.contains($0) }) else { return }
+            let trimmed = trimmedSub.startIndex == phrase.startIndex && trimmedSub.endIndex == phrase.endIndex
+                ? phrase
+                : String(trimmedSub)
+            if let existingIdx = phraseIndex[trimmed] {
+                if focused && !phrases[existingIdx].isFocused {
+                    phrases[existingIdx].isFocused = true
+                }
             } else {
-                phraseFlags[trimmed] = focused
-                phraseOrder.append(trimmed)
+                let pCompact = compact(trimmed)
+                phraseIndex[trimmed] = phrases.count
+                phrases.append((phrase: trimmed, compact: pCompact, isFocused: focused))
             }
         }
 
@@ -2129,9 +3533,9 @@ public enum AppMatcher {
         let numeralCleaned = spokenDigitsToNumerals(cleaned)
         if numeralCleaned != cleaned { queryForms.append(numeralCleaned) }
 
-        var requestTokens: Set<String> = []
+        var requestTokens: Set<Substring> = []
         for form in queryForms {
-            let tokens = form.split(separator: " ").map(String.init)
+            let tokens = form.split(separator: " ")
             for tok in tokens where isMeaningfulToken(tok) {
                 requestTokens.insert(tok)
             }
@@ -2139,22 +3543,22 @@ public enum AppMatcher {
             let maxN = min(4, tokens.count)
             for n in 1...maxN {
                 for start in 0...(tokens.count - n) {
-                    let slice = tokens[start..<(start + n)].joined(separator: " ")
+                    let slice = n == 1 ? String(tokens[start]) : tokens[start..<(start + n)].joined(separator: " ")
                     addPhrase(slice, focused: focusedSet.contains(slice))
                 }
             }
         }
 
         let hasFocusedTarget = !focusedSet.isEmpty
-        var scored: [(entry: Entry, score: Double)] = []
-        for entry in entries {
+        var scored: [(entry: LightEntry, score: Double)] = []
+        for candidate in entries {
+            let entry = candidate.entry
             var bestPhraseScore = 0.0
-            for phrase in phraseOrder {
-                let isFocused = phraseFlags[phrase] ?? false
-                let raw = scorePhrase(phrase, against: entry)
+            for item in phrases {
+                let raw = scorePhrase(item.phrase, pCompact: item.compact, against: entry)
                 guard raw > 0 else { continue }
                 let adjusted: Double
-                if hasFocusedTarget && !isFocused {
+                if hasFocusedTarget && !item.isFocused {
                     // Discount incidental sub-slice matches when a full app target phrase was spoken.
                     adjusted = raw >= 90.0 ? raw * 0.85 : raw * 0.72
                 } else {
@@ -2163,7 +3567,7 @@ public enum AppMatcher {
                 if adjusted > bestPhraseScore { bestPhraseScore = adjusted }
             }
 
-            let tokenScore = scoreTokens(requestTokens, against: entry)
+            let tokenScore = scoreTokens(requestTokens, against: candidate.meaningfulBaseTokens)
             let finalScore: Double
             if bestPhraseScore > 0 && tokenScore > 0 {
                 finalScore = max(bestPhraseScore, tokenScore) + min(bestPhraseScore, tokenScore) * 0.1
@@ -2183,28 +3587,239 @@ public enum AppMatcher {
         return Array(scored.prefix(limit).map(\.entry.original))
     }
 
+    @inline(__always)
+    private static func isASCIIWhitespaceOrNewline(_ b: UInt8) -> Bool {
+        b == 0x20 || (b >= 0x09 && b <= 0x0D)
+    }
+
+    @inline(__always)
+    private static func isASCIIWordSeparator(_ b: UInt8) -> Bool {
+        // ' ', '-', '_', '/', '(', ')', '[', ']'
+        b == 0x20 || b == 0x2D || b == 0x5F || b == 0x2F || b == 0x28 || b == 0x29 || b == 0x5B || b == 0x5D
+    }
+
+    /// Zero-alloc check equivalent to `clean(name) == wanted` (streams ASCII directly without allocating).
+    private static func cleanEquals(_ name: String, _ wanted: String) -> Bool {
+        let utf8 = name.utf8
+        for b in utf8 {
+            if b >= 0x80 {
+                return clean(name) == wanted
+            }
+        }
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end && isASCIIWhitespaceOrNewline(utf8[start]) {
+            start = utf8.index(after: start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if isASCIIWhitespaceOrNewline(utf8[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        guard start < end else { return false }
+        // Strip trailing ".app" (case-insensitive)
+        if utf8.distance(from: start, to: end) >= 4 {
+            let i3 = utf8.index(before: end)
+            let b3 = utf8[i3]
+            if b3 == 0x70 || b3 == 0x50 {
+                let i2 = utf8.index(before: i3)
+                let b2 = utf8[i2]
+                if b2 == 0x70 || b2 == 0x50 {
+                    let i1 = utf8.index(before: i2)
+                    let b1 = utf8[i1]
+                    if b1 == 0x61 || b1 == 0x41 {
+                        let i0 = utf8.index(before: i1)
+                        if utf8[i0] == 0x2E {
+                            end = i0
+                        }
+                    }
+                }
+            }
+        }
+
+        let wUtf8 = wanted.utf8
+        var wIdx = wUtf8.startIndex
+        let wEnd = wUtf8.endIndex
+        var pendingSpace = false
+        var hasOutput = false
+        var idx = start
+        while idx < end {
+            let b = utf8[idx]
+            idx = utf8.index(after: idx)
+            let emitted: UInt8
+            if (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) {
+                emitted = b
+            } else if b >= 0x41 && b <= 0x5A {
+                emitted = b &+ 32
+            } else if isASCIIWordSeparator(b) {
+                pendingSpace = true
+                continue
+            } else if b == 0x09 {
+                emitted = b
+            } else {
+                continue
+            }
+            if pendingSpace && hasOutput {
+                guard wIdx < wEnd, wUtf8[wIdx] == 0x20 else { return false }
+                wIdx = wUtf8.index(after: wIdx)
+            }
+            pendingSpace = false
+            guard wIdx < wEnd, wUtf8[wIdx] == emitted else { return false }
+            wIdx = wUtf8.index(after: wIdx)
+            hasOutput = true
+        }
+        return wIdx == wEnd
+    }
+
     public static func clean(_ name: String) -> String {
-        var value = name.precomposedStringWithCanonicalMapping.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.hasSuffix(".app") { value.removeLast(4) }
-        // Turn word-separating punctuation into spaces so "T-3 Code", "Xcode-beta", and "T3 Code(Nightly)"
-        // keep clean token boundaries, while dropping apostrophes/periods inside names.
-        let wordSeparators = CharacterSet(charactersIn: "-–—_/()[]")
-        value = value.components(separatedBy: wordSeparators).joined(separator: " ")
-        return value.components(separatedBy: CharacterSet.alphanumerics.union(.whitespaces).inverted).joined()
-            .split(separator: " ").joined(separator: " ")
+        let utf8 = name.utf8
+        var isASCII = true
+        for b in utf8 {
+            if b >= 0x80 {
+                isASCII = false
+                break
+            }
+        }
+
+        if isASCII {
+            var start = utf8.startIndex
+            var end = utf8.endIndex
+            while start < end && isASCIIWhitespaceOrNewline(utf8[start]) {
+                start = utf8.index(after: start)
+            }
+            while end > start {
+                let prev = utf8.index(before: end)
+                if isASCIIWhitespaceOrNewline(utf8[prev]) {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            guard start < end else { return "" }
+            // Strip trailing ".app" (case-insensitive)
+            let spanLen = utf8.distance(from: start, to: end)
+            var effectiveLen = spanLen
+            if spanLen >= 4 {
+                let i3 = utf8.index(before: end)
+                let b3 = utf8[i3]
+                if b3 == 0x70 || b3 == 0x50 {
+                    let i2 = utf8.index(before: i3)
+                    let b2 = utf8[i2]
+                    if b2 == 0x70 || b2 == 0x50 {
+                        let i1 = utf8.index(before: i2)
+                        let b1 = utf8[i1]
+                        if b1 == 0x61 || b1 == 0x41 {
+                            let i0 = utf8.index(before: i1)
+                            if utf8[i0] == 0x2E {
+                                end = i0
+                                effectiveLen -= 4
+                            }
+                        }
+                    }
+                }
+            }
+            guard effectiveLen > 0 else { return "" }
+            // Single-pass ASCII clean directly into UTF-8 buffer (zero Foundation bridging, zero intermediate arrays).
+            return String(unsafeUninitializedCapacity: effectiveLen) { buffer in
+                var outLen = 0
+                var pendingSpace = false
+                var hasOutput = false
+                var idx = start
+                while idx < end {
+                    let b = utf8[idx]
+                    idx = utf8.index(after: idx)
+                    if (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) {
+                        if pendingSpace && hasOutput {
+                            buffer[outLen] = 0x20
+                            outLen += 1
+                        }
+                        pendingSpace = false
+                        buffer[outLen] = b
+                        outLen += 1
+                        hasOutput = true
+                    } else if b >= 0x41 && b <= 0x5A {
+                        if pendingSpace && hasOutput {
+                            buffer[outLen] = 0x20
+                            outLen += 1
+                        }
+                        pendingSpace = false
+                        buffer[outLen] = b &+ 32
+                        outLen += 1
+                        hasOutput = true
+                    } else if isASCIIWordSeparator(b) {
+                        pendingSpace = true
+                    } else if b == 0x09 {
+                        if pendingSpace && hasOutput {
+                            buffer[outLen] = 0x20
+                            outLen += 1
+                        }
+                        pendingSpace = false
+                        buffer[outLen] = b
+                        outLen += 1
+                        hasOutput = true
+                    }
+                }
+                return outLen
+            }
+        }
+
+        // Single-pass Unicode clean using hoisted CharacterSets (no intermediate components arrays).
+        let precomposed = name.precomposedStringWithCanonicalMapping.lowercased()
+        var slice = Grammar.trimWhitespaceAndNewlines(precomposed)
+        if slice.hasSuffix(".app") { slice = slice.dropLast(4) }
+        var out = ""
+        out.reserveCapacity(slice.utf8.count)
+        var pendingSpace = false
+        var hasOutput = false
+        for scalar in slice.unicodeScalars {
+            if scalar.value == 0x20 || cleanWordSeparators.contains(scalar) {
+                pendingSpace = true
+            } else if cleanAlnumOrWhitespace.contains(scalar) {
+                if pendingSpace && hasOutput {
+                    out.append(" ")
+                }
+                pendingSpace = false
+                out.unicodeScalars.append(scalar)
+                hasOutput = true
+            }
+        }
+        return out
     }
 
     // MARK: - Internal helpers
 
+    static func buildEntries(for names: [String]) -> [LightEntry] {
+        var entries: [LightEntry] = []
+        entries.reserveCapacity(names.count)
+        for name in names {
+            let entry = LightEntry(name)
+            if !entry.full.isEmpty {
+                entries.append(entry)
+            }
+        }
+        return entries
+    }
+
     /// Full cleaned names plus unambiguous edition-stripped base names for `Grammar.namedApp`, sorted longest-first.
     static func venueCandidates(for apps: [String]) -> [(name: String, clean: String)] {
-        let entries = apps.map(Entry.init).filter { !$0.full.isEmpty }
-        let fullSet = Set(entries.map(\.full))
+        venueCandidates(from: buildEntries(for: apps))
+    }
+
+    static func venueCandidates(from entries: [LightEntry]) -> [(name: String, clean: String)] {
+        var fullSet: Set<String> = []
+        fullSet.reserveCapacity(entries.count)
         var baseCounts: [String: Int] = [:]
-        for entry in entries where !entry.base.isEmpty && entry.base != entry.full {
-            baseCounts[entry.base, default: 0] += 1
+        for entry in entries {
+            fullSet.insert(entry.full)
+            if !entry.base.isEmpty && entry.base != entry.full {
+                baseCounts[entry.base, default: 0] += 1
+            }
         }
         var results: [(name: String, clean: String)] = []
+        results.reserveCapacity(entries.count + baseCounts.count)
         for entry in entries {
             results.append((name: entry.original, clean: entry.full))
             if !entry.base.isEmpty, entry.base != entry.full,
@@ -2212,7 +3827,8 @@ public enum AppMatcher {
                 results.append((name: entry.original, clean: entry.base))
             }
         }
-        return results.sorted { $0.clean.count > $1.clean.count }
+        results.sort { $0.clean.count > $1.clean.count }
+        return results
     }
 
     /// Strict exact/compact/base matching (with spoken-digit normalization) without loose prefix or single-word subset
@@ -2220,80 +3836,135 @@ public enum AppMatcher {
     static func matchExactOrBase(_ query: String, in names: [String]) -> String? {
         let wanted = clean(query)
         guard !wanted.isEmpty, !names.isEmpty else { return nil }
-        let entries = names.map(Entry.init).filter { !$0.full.isEmpty }
+        let entries = buildEntries(for: names)
         guard !entries.isEmpty else { return nil }
+        return matchExactOrBaseCleaned(wanted, entries: entries)
+    }
 
-        if let direct = matchExactTiers(wanted, entries: entries) { return direct }
+    static func matchExactOrBase(_ query: String, entries: [LightEntry]) -> String? {
+        let wanted = clean(query)
+        guard !wanted.isEmpty, !entries.isEmpty else { return nil }
+        return matchExactOrBaseCleaned(wanted, entries: entries)
+    }
+
+    private static func matchExactOrBaseCleaned(_ wanted: String, entries: [LightEntry]) -> String? {
+        if let direct = matchExactTiers(wanted, entries: entries, skipExactTier: false) { return direct }
         let numeralQuery = spokenDigitsToNumerals(wanted)
         if numeralQuery != wanted {
-            return matchExactTiers(numeralQuery, entries: entries)
+            return matchExactTiers(numeralQuery, entries: entries, skipExactTier: false)
         }
         return nil
     }
 
-    private static func matchExactTiers(_ wanted: String, entries: [Entry]) -> String? {
+    @inline(__always)
+    private static func uniqueMatch(_ entries: [LightEntry], where predicate: (LightEntry) -> Bool) -> LightEntry? {
+        var matched: LightEntry?
+        for entry in entries where predicate(entry) {
+            if matched != nil { return nil }
+            matched = entry
+        }
+        return matched
+    }
+
+    private static func matchExactTiers(_ wanted: String, entries: [LightEntry], skipExactTier: Bool) -> String? {
+        if !skipExactTier, let exact = entries.first(where: { $0.full == wanted }) { return exact.original }
         let wantedCompact = compact(wanted)
-        if let exact = entries.first(where: { $0.full == wanted }) { return exact.original }
-        let fullCompacts = entries.filter { $0.fullCompact == wantedCompact }
-        if fullCompacts.count == 1 { return fullCompacts[0].original }
-        let baseExact = entries.filter { $0.base == wanted }
-        if baseExact.count == 1 { return baseExact[0].original }
-        let baseCompact = entries.filter { $0.baseCompact == wantedCompact }
-        if baseCompact.count == 1 { return baseCompact[0].original }
+        if let match = uniqueMatch(entries, where: { $0.fullCompact == wantedCompact }) { return match.original }
+        if let match = uniqueMatch(entries, where: { $0.base == wanted }) { return match.original }
+        if let match = uniqueMatch(entries, where: { $0.baseCompact == wantedCompact }) { return match.original }
         return nil
     }
 
-    private static func matchQuery(_ wanted: String, entries: [Entry]) -> String? {
-        if let exactOrBase = matchExactTiers(wanted, entries: entries) { return exactOrBase }
+    private static func matchQuery(_ wanted: String, entries: [LightEntry], skipExactTier: Bool = false) -> String? {
+        if let exactOrBase = matchExactTiers(wanted, entries: entries, skipExactTier: skipExactTier) { return exactOrBase }
         let wantedCompact = compact(wanted)
         if let alias = matchAlias(wanted, wantedCompact: wantedCompact, entries: entries) { return alias }
 
         let allowPrefix = canPrefixMatch(wantedCompact)
         if allowPrefix {
-            let prefixed = entries.filter { $0.full.hasPrefix(wanted) || $0.base.hasPrefix(wanted) }
-            if prefixed.count == 1 { return prefixed[0].original }
-            let compactPrefixed = entries.filter {
-                $0.fullCompact.hasPrefix(wantedCompact) || $0.baseCompact.hasPrefix(wantedCompact)
+            if let match = uniqueMatch(entries, where: {
+                $0.full.hasPrefix(wanted) || ($0.base != $0.full && $0.base.hasPrefix(wanted))
+            }) {
+                return match.original
             }
-            if compactPrefixed.count == 1 { return compactPrefixed[0].original }
+            if let match = uniqueMatch(entries, where: {
+                $0.fullCompact.hasPrefix(wantedCompact)
+                    || ($0.baseCompact != $0.fullCompact && $0.baseCompact.hasPrefix(wantedCompact))
+            }) {
+                return match.original
+            }
         }
 
-        let wantedWords = Set(wanted.split(separator: " ").map(String.init))
+        let wantedWords = wanted.split(separator: " ")
         let hasSubstantiveWord = allowPrefix || wantedWords.contains {
             $0.count >= 3 || ($0.count >= 2 && $0.contains(where: \.isNumber))
         }
         if !wantedWords.isEmpty, hasSubstantiveWord {
-            let worded = entries.filter {
-                wantedWords.isSubset(of: $0.fullWords) || wantedWords.isSubset(of: $0.baseWords)
+            if let match = uniqueMatch(entries, where: {
+                containsAllWords(wantedWords, in: $0.full)
+                    || ($0.base != $0.full && containsAllWords(wantedWords, in: $0.base))
+            }) {
+                return match.original
             }
-            if worded.count == 1 { return worded[0].original }
         }
         return nil
     }
 
-    private static func matchAlias(_ wanted: String, wantedCompact: String, entries: [Entry]) -> String? {
+    private static func containsAllWords(_ wantedWords: [Substring], in haystack: String) -> Bool {
+        let end = haystack.endIndex
+        for wanted in wantedWords {
+            var found = false
+            var idx = haystack.startIndex
+            while idx < end {
+                while idx < end && haystack[idx] == " " {
+                    idx = haystack.index(after: idx)
+                }
+                let wordStart = idx
+                while idx < end && haystack[idx] != " " {
+                    idx = haystack.index(after: idx)
+                }
+                if wordStart < idx && haystack[wordStart..<idx] == wanted {
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+        }
+        return true
+    }
+
+    private static func matchAlias(_ wanted: String, wantedCompact: String, entries: [LightEntry]) -> String? {
         guard let targets = curatedAliases[wanted] ?? curatedAliases[wantedCompact] else { return nil }
-        for target in targets {
-            let targetCompact = compact(target)
-            let fullMatches = entries.filter { $0.full == target || $0.fullCompact == targetCompact }
-            if fullMatches.count == 1 { return fullMatches[0].original }
-            let baseMatches = entries.filter { $0.base == target || $0.baseCompact == targetCompact }
-            if baseMatches.count == 1 { return baseMatches[0].original }
+        for (target, targetCompact) in targets {
+            if let match = uniqueMatch(entries, where: { $0.full == target || $0.fullCompact == targetCompact }) {
+                return match.original
+            }
+            if let match = uniqueMatch(entries, where: { $0.base == target || $0.baseCompact == targetCompact }) {
+                return match.original
+            }
         }
         return nil
     }
 
-    private static func aliasMatchesEntry(_ phrase: String, phraseCompact: String, entry: Entry) -> Bool {
+    private static func aliasMatchesEntry(_ phrase: String, phraseCompact: String, entry: LightEntry) -> Bool {
         guard let targets = curatedAliases[phrase] ?? curatedAliases[phraseCompact] else { return false }
-        return targets.contains { target in
-            let targetCompact = compact(target)
-            return entry.full == target || entry.fullCompact == targetCompact
+        return targets.contains { target, targetCompact in
+            entry.full == target || entry.fullCompact == targetCompact
                 || entry.base == target || entry.baseCompact == targetCompact
         }
     }
 
     private static func compact(_ cleaned: String) -> String {
-        cleaned.replacingOccurrences(of: " ", with: "")
+        guard cleaned.utf8.contains(0x20) else { return cleaned }
+        let utf8 = cleaned.utf8
+        return String(unsafeUninitializedCapacity: utf8.count) { buffer in
+            var outLen = 0
+            for b in utf8 where b != 0x20 {
+                buffer[outLen] = b
+                outLen += 1
+            }
+            return outLen
+        }
     }
 
     private static func canPrefixMatch(_ compactQuery: String) -> Bool {
@@ -2301,69 +3972,81 @@ public enum AppMatcher {
     }
 
     private static func spokenDigitsToNumerals(_ cleaned: String) -> String {
-        let tokens = cleaned.split(separator: " ").map(String.init)
+        guard cleaned.utf8.contains(0x20) else { return cleaned }
+        let tokens = cleaned.split(separator: " ")
         guard tokens.count >= 2 else { return cleaned }
-        return tokens.map { spokenDigits[$0] ?? $0 }.joined(separator: " ")
+        var changed = false
+        for tok in tokens {
+            if spokenDigits[tok] != nil {
+                changed = true
+                break
+            }
+        }
+        guard changed else { return cleaned }
+        var result = ""
+        result.reserveCapacity(cleaned.utf8.count)
+        for (i, tok) in tokens.enumerated() {
+            if i > 0 { result.append(" ") }
+            if let replacement = spokenDigits[tok] {
+                result.append(replacement)
+            } else {
+                result.append(contentsOf: tok)
+            }
+        }
+        return result
     }
 
-    private static func hasAlphanumeric(_ text: String) -> Bool {
+    @inline(__always)
+    private static func hasAlphanumeric(_ text: Substring) -> Bool {
         text.contains { $0.isLetter || $0.isNumber }
     }
 
-    private static func isMeaningfulToken(_ token: String) -> Bool {
+    @inline(__always)
+    private static func isMeaningfulToken(_ token: Substring) -> Bool {
         guard !candidateStopWords.contains(token) else { return false }
         return token.count >= 3 || (token.count >= 2 && token.contains(where: \.isNumber))
     }
 
     private static func extractFocusedTarget(from normalized: String, cleaned: String) -> String? {
-        let openPrefixes = [
-            "open ", "launch ", "start ", "switch to ", "go to ", "bring up ",
-            "try opening ", "try launching ", "try starting ", "try switching to ",
-            "ava ", "avada ", "käivita ", "käivitada ", "lülitu rakendusele ", "mine rakendusse ", "too ette ",
-        ]
-        let joiners = [
-            " and then ", " then ", " and ", ", ", "; ", " after that ", " afterwards ",
-            " ja siis ", " ning siis ", " ja ", " ning ",
-        ]
-
-        func cleanSpan(_ raw: String) -> String? {
-            var span = raw.trimmingCharacters(in: .whitespaces)
-            for prefix in ["the app ", "the ", "rakendus ", "äpp "] where span.hasPrefix(prefix) {
-                span.removeFirst(prefix.count)
+        func cleanSpan(_ raw: Substring) -> String? {
+            var span = Grammar.trimHorizontalWhitespace(raw)
+            for prefix in focusedWrapperPrefixes where span.hasPrefix(prefix) {
+                span = span.dropFirst(prefix.count)
                 break
             }
-            for again in [" again", " uuesti"] where span.hasSuffix(again) {
-                span.removeLast(again.count)
-                span = span.trimmingCharacters(in: .whitespaces)
+            for again in focusedAgainSuffixes where span.hasSuffix(again) {
+                span = Grammar.trimHorizontalWhitespace(span.dropLast(again.count))
                 break
             }
-            for suffix in [" application", " app", " rakendus", " äpp"] where span.hasSuffix(suffix) {
-                span.removeLast(suffix.count)
+            for suffix in focusedWrapperSuffixes where span.hasSuffix(suffix) {
+                span = span.dropLast(suffix.count)
                 break
             }
-            let result = clean(span)
+            let result = clean(String(span))
             return result.isEmpty ? nil : result
         }
 
-        for prefix in openPrefixes where normalized.hasPrefix(prefix) {
-            var rest = String(normalized.dropFirst(prefix.count))
-            if let cut = joiners.compactMap({ rest.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) {
-                rest = String(rest[..<cut.lowerBound])
+        let normSub = normalized[...]
+        if var rest = Grammar.stripOpenAppPrefixSlice(normSub) {
+            if let cut = Grammar.firstCompoundJoinerIndex(in: rest) {
+                rest = rest[..<cut]
             }
             if let target = cleanSpan(rest) { return target }
         }
 
-        for prefix in ["in the ", "in ", "inside the ", "inside ", "using "] where normalized.hasPrefix(prefix) {
-            var rest = String(normalized.dropFirst(prefix.count))
-            if let cut = joiners.compactMap({ rest.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) {
-                rest = String(rest[..<cut.lowerBound])
+        if let firstByte = normSub.utf8.first, firstByte == 0x69 || firstByte == 0x75 { // 'i' or 'u'
+            for prefix in focusedInPrefixes where normSub.hasPrefix(prefix) {
+                var rest = normSub.dropFirst(prefix.count)
+                if let cut = Grammar.firstCompoundJoinerIndex(in: rest) {
+                    rest = rest[..<cut]
+                }
+                if let target = cleanSpan(rest), target.split(separator: " ").count <= 4 { return target }
             }
-            if let target = cleanSpan(rest), target.split(separator: " ").count <= 4 { return target }
         }
 
-        for prep in [" in ", " inside ", " on ", " using "] {
-            if let range = normalized.range(of: prep, options: .backwards) {
-                let tail = String(normalized[range.upperBound...])
+        for prep in focusedTrailingPreps {
+            if let range = normSub.range(of: prep, options: .backwards) {
+                let tail = normSub[range.upperBound...]
                 if let target = cleanSpan(tail), target.split(separator: " ").count <= 4 {
                     return target
                 }
@@ -2374,8 +4057,7 @@ public enum AppMatcher {
         return nil
     }
 
-    private static func scorePhrase(_ phrase: String, against entry: Entry) -> Double {
-        let pCompact = compact(phrase)
+    private static func scorePhrase(_ phrase: String, pCompact: String, against entry: LightEntry) -> Double {
         guard pCompact.count >= 2 else { return 0 }
 
         if entry.full == phrase || entry.fullCompact == pCompact { return 100.0 }
@@ -2391,28 +4073,32 @@ public enum AppMatcher {
 
         // Compact Damerau-Levenshtein fuzzy match for STT garbles ("treecode" -> "t3code", "d3code" -> "t3code",
         // "safary" -> "safari", "caluclator" -> "calculator").
-        var bestFuzzy = 0.0
-        for targetCompact in [entry.baseCompact, entry.fullCompact] {
-            guard pCompact.count >= 3, targetCompact.count >= 3,
-                  abs(pCompact.count - targetCompact.count) <= 3 else { continue }
-            let dist = editDistance(pCompact, targetCompact)
-            let maxLen = max(pCompact.count, targetCompact.count)
+        let pLen = pCompact.count
+        guard pLen >= 3 else { return 0 }
+
+        func fuzzyScore(against targetCompact: String) -> Double {
+            let tLen = targetCompact.count
+            guard tLen >= 3, abs(pLen - tLen) <= 3 else { return 0.0 }
+            let dist = editDistance(pCompact[...], targetCompact[...], maxDist: 3)
+            guard dist <= 3 else { return 0.0 }
+            let maxLen = max(pLen, tLen)
             let similarity = 1.0 - Double(dist) / Double(maxLen)
             let accepted = (dist == 1 && maxLen >= 4)
                 || (dist <= 2 && similarity >= 0.65)
                 || (dist <= 3 && similarity >= 0.62 && pCompact.first == targetCompact.first)
-            if accepted {
-                let score = 50.0 + 35.0 * similarity
-                if score > bestFuzzy { bestFuzzy = score }
-            }
+            return accepted ? (50.0 + 35.0 * similarity) : 0.0
+        }
+
+        var bestFuzzy = fuzzyScore(against: entry.baseCompact)
+        if entry.fullCompact != entry.baseCompact {
+            let fullFuzzy = fuzzyScore(against: entry.fullCompact)
+            if fullFuzzy > bestFuzzy { bestFuzzy = fullFuzzy }
         }
         return bestFuzzy
     }
 
-    private static func scoreTokens(_ requestTokens: Set<String>, against entry: Entry) -> Double {
-        guard !requestTokens.isEmpty else { return 0 }
-        let appTokens = entry.baseWords.filter(isMeaningfulToken)
-        guard !appTokens.isEmpty else { return 0 }
+    private static func scoreTokens(_ requestTokens: Set<Substring>, against appTokens: [Substring]) -> Double {
+        guard !requestTokens.isEmpty, !appTokens.isEmpty else { return 0 }
 
         var exactCount = 0
         var weight = 0.0
@@ -2430,46 +4116,142 @@ public enum AppMatcher {
         return min(85.0, 30.0 + 40.0 * coverage + 5.0 * Double(exactCount))
     }
 
-    private static func isNearTokenMatch(_ lhs: String, _ rhs: String) -> Bool {
-        guard abs(lhs.count - rhs.count) <= 1 else { return false }
-        if lhs.count >= 4 && rhs.count >= 4 {
-            return editDistance(lhs, rhs) == 1
+    private static func isNearTokenMatch(_ lhs: Substring, _ rhs: Substring) -> Bool {
+        let lhsCount = lhs.count
+        let rhsCount = rhs.count
+        guard abs(lhsCount - rhsCount) <= 1 else { return false }
+        if lhsCount >= 4 && rhsCount >= 4 {
+            return editDistance(lhs, rhs, maxDist: 1) == 1
         }
-        if lhs.count >= 2 && rhs.count >= 2 {
-            let lhsDigits = Set(lhs.filter(\.isNumber))
-            let rhsDigits = Set(rhs.filter(\.isNumber))
-            if !lhsDigits.isEmpty && !lhsDigits.isDisjoint(with: rhsDigits) {
-                return editDistance(lhs, rhs) == 1
+        if lhsCount >= 2 && rhsCount >= 2 {
+            var lhsMask: UInt16 = 0
+            var rhsMask: UInt16 = 0
+            var hasNonASCIIDigit = false
+            for b in lhs.utf8 {
+                if b >= 0x30 && b <= 0x39 { lhsMask |= UInt16(1) << UInt16(b &- 0x30) }
+                else if b >= 0x80 { hasNonASCIIDigit = true }
+            }
+            for b in rhs.utf8 {
+                if b >= 0x30 && b <= 0x39 { rhsMask |= UInt16(1) << UInt16(b &- 0x30) }
+                else if b >= 0x80 { hasNonASCIIDigit = true }
+            }
+            if (lhsMask & rhsMask) != 0 {
+                return editDistance(lhs, rhs, maxDist: 1) == 1
+            }
+            if hasNonASCIIDigit {
+                let lhsDigits = Set(lhs.filter(\.isNumber))
+                if !lhsDigits.isEmpty && rhs.contains(where: { $0.isNumber && lhsDigits.contains($0) }) {
+                    return editDistance(lhs, rhs, maxDist: 1) == 1
+                }
             }
         }
         return false
     }
 
     /// Optimal String Alignment (Damerau-Levenshtein) distance treating adjacent transpositions as cost 1.
-    private static func editDistance(_ lhs: String, _ rhs: String) -> Int {
+    /// Uses a 3-row rolling temporary buffer (stack-allocated for typical app names) with ASCII byte fast path
+    /// and early exit when distance exceeds `maxDist`.
+    private static func editDistance(_ lhs: Substring, _ rhs: Substring, maxDist: Int = Int.max) -> Int {
+        if lhs == rhs { return 0 }
+        let lUtf8 = lhs.utf8
+        let rUtf8 = rhs.utf8
+        var bothASCII = true
+        for b in lUtf8 where b >= 0x80 { bothASCII = false; break }
+        if bothASCII {
+            for b in rUtf8 where b >= 0x80 { bothASCII = false; break }
+        }
+
+        if bothASCII {
+            let m = lUtf8.count
+            let n = rUtf8.count
+            if m == 0 { return n }
+            if n == 0 { return m }
+            if abs(m - n) > maxDist { return maxDist + 1 }
+
+            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: m + n) { chars in
+                var k = 0
+                for b in lUtf8 { chars[k] = b; k += 1 }
+                for b in rUtf8 { chars[k] = b; k += 1 }
+                let rowStride = n + 1
+                return withUnsafeTemporaryAllocation(of: Int.self, capacity: 3 * rowStride) { dp in
+                    var r0 = 0
+                    var r1 = rowStride
+                    var r2 = 2 * rowStride
+                    for j in 0...n { dp[r1 + j] = j }
+                    var prevRowMin = 0
+                    for i in 1...m {
+                        dp[r2] = i
+                        var rowMin = i
+                        let ai = chars[i - 1]
+                        let aiPrev: UInt8 = i > 1 ? chars[i - 2] : 0
+                        for j in 1...n {
+                            let bj = chars[m + j - 1]
+                            let cost = ai == bj ? 0 : 1
+                            var best = min(
+                                dp[r1 + j] + 1,
+                                dp[r2 + j - 1] + 1,
+                                dp[r1 + j - 1] + cost
+                            )
+                            if i > 1 && j > 1 && ai == chars[m + j - 2] && aiPrev == bj {
+                                best = min(best, dp[r0 + j - 2] + 1)
+                            }
+                            dp[r2 + j] = best
+                            if best < rowMin { rowMin = best }
+                        }
+                        if rowMin > maxDist && prevRowMin >= maxDist {
+                            return maxDist + 1
+                        }
+                        prevRowMin = rowMin
+                        let tmp = r0
+                        r0 = r1
+                        r1 = r2
+                        r2 = tmp
+                    }
+                    return dp[r1 + n]
+                }
+            }
+        }
+
         let a = Array(lhs)
         let b = Array(rhs)
         let m = a.count
         let n = b.count
         if m == 0 { return n }
         if n == 0 { return m }
-        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
-        for i in 0...m { dp[i][0] = i }
-        for j in 0...n { dp[0][j] = j }
-        for i in 1...m {
-            for j in 1...n {
-                let cost = a[i - 1] == b[j - 1] ? 0 : 1
-                var best = min(
-                    dp[i - 1][j] + 1,
-                    dp[i][j - 1] + 1,
-                    dp[i - 1][j - 1] + cost
-                )
-                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                    best = min(best, dp[i - 2][j - 2] + 1)
+        if abs(m - n) > maxDist { return maxDist + 1 }
+        let rowStride = n + 1
+        return withUnsafeTemporaryAllocation(of: Int.self, capacity: 3 * rowStride) { dp in
+            var r0 = 0
+            var r1 = rowStride
+            var r2 = 2 * rowStride
+            for j in 0...n { dp[r1 + j] = j }
+            var prevRowMin = 0
+            for i in 1...m {
+                dp[r2] = i
+                var rowMin = i
+                for j in 1...n {
+                    let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                    var best = min(
+                        dp[r1 + j] + 1,
+                        dp[r2 + j - 1] + 1,
+                        dp[r1 + j - 1] + cost
+                    )
+                    if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        best = min(best, dp[r0 + j - 2] + 1)
+                    }
+                    dp[r2 + j] = best
+                    if best < rowMin { rowMin = best }
                 }
-                dp[i][j] = best
+                if rowMin > maxDist && prevRowMin >= maxDist {
+                    return maxDist + 1
+                }
+                prevRowMin = rowMin
+                let tmp = r0
+                r0 = r1
+                r1 = r2
+                r2 = tmp
             }
+            return dp[r1 + n]
         }
-        return dp[m][n]
     }
 }

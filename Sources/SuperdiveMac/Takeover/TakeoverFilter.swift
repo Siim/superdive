@@ -94,16 +94,18 @@ public struct TakeoverFilter: Sendable {
             self.modifiers = modifiers.intersection(Self.modifierMask)
         }
 
+        @inline(__always)
         public func matchesKey(keyCode: Int64, flags: CGEventFlags) -> Bool {
-            keyCode == self.keyCode && flags.intersection(Self.modifierMask) == modifiers
+            keyCode == self.keyCode && (flags.rawValue & Self.modifierMask.rawValue) == modifiers.rawValue
         }
 
         /// True while holding a non-Shift modifier prefix of this shortcut (e.g. `⌥` or `⌥⇧` on the way to `⌥⇧Space`).
         /// Bare Shift, empty flags, or unrelated modifiers such as `⌘` never match and still trigger takeover.
+        @inline(__always)
         public func matchesModifierPrefix(_ flags: CGEventFlags) -> Bool {
-            let active = flags.intersection(Self.modifierMask)
-            guard !active.isEmpty, active.isSubset(of: modifiers) else { return false }
-            return !active.intersection(Self.nonShiftMask).isEmpty
+            let activeRaw = flags.rawValue & Self.modifierMask.rawValue
+            guard (activeRaw & Self.nonShiftMask.rawValue) != 0 else { return false }
+            return (activeRaw & modifiers.rawValue) == activeRaw
         }
     }
 
@@ -121,7 +123,11 @@ public struct TakeoverFilter: Sendable {
     /// Mouse events inside these global rects (the HUD, say) are not a takeover.
     public var excludedRects: [CGRect]
     /// Pointer movement up to this many points from the last known position is jitter.
-    public var jitter: CGFloat
+    public var jitter: CGFloat {
+        didSet { jitterSquared = Self.squaredRadius(jitter) }
+    }
+    /// Precomputed `jitter * jitter` (or `-1` when `jitter < 0` / NaN) so every hot-path check avoids `hypot`/`sqrt`.
+    private var jitterSquared: CGFloat
     /// Two Escapes within this many seconds stop the task.
     public var escapeWindow: Double
     /// No task runs (the user is talking or typing a request in): only Escape twice counts, as a stop. Nothing is a takeover,
@@ -197,11 +203,14 @@ public struct TakeoverFilter: Sendable {
     /// synthetic pointer move (`noteSyntheticPointer(at:at:)`).
     public static let syntheticPointerGrace: Duration = .milliseconds(40)
     public static let syntheticPointerRadius: CGFloat = 3
+    private static let syntheticPointerRadiusSquared: CGFloat = syntheticPointerRadius * syntheticPointerRadius
+    private static let escapeKeyCode = Int64(KeyCodes.escape)
 
     public init(excludedRects: [CGRect] = [], jitter: CGFloat = defaultJitter, escapeWindow: Double = defaultEscapeWindow,
                 scope: TakeoverScope = .foreground) {
         self.excludedRects = excludedRects
         self.jitter = jitter
+        self.jitterSquared = Self.squaredRadius(jitter)
         self.escapeWindow = escapeWindow
         self.scope = scope
     }
@@ -215,7 +224,7 @@ public struct TakeoverFilter: Sendable {
         inputAnchor = anchor
         lastSubJitter = nil
         lastInputSubJitter = nil
-        lastModifiers = modifiers.intersection(ShortcutMatch.modifierMask)
+        lastModifiers = CGEventFlags(rawValue: modifiers.rawValue & ShortcutMatch.modifierMask.rawValue)
         lastSyntheticPointer = nil
     }
 
@@ -227,49 +236,90 @@ public struct TakeoverFilter: Sendable {
     }
 
     public mutating func handle(_ input: Input, now: ContinuousClock.Instant = .now) -> Decision {
-        if isSyntheticPointerJitter(input, now: now) {
-            anchor = input.location
-            inputAnchor = input.location
-            lastSubJitter = nil
-            lastInputSubJitter = nil
-            return .ignore
-        }
-        noteInput(input)
         switch input.kind {
-        case .mouseMoved, .mouseDown, .mouseDragged, .scroll:
-            return handleMouse(input)
+        case .mouseMoved:
+            return handleMouseMoved(input, now: now)
+        case .mouseDown, .scroll:
+            if !input.isSynthetic { lastUserInput = input.time }
+            return handleNonMoveMouse(input, isDrag: false)
+        case .mouseDragged:
+            if !input.isSynthetic { lastUserInput = input.time }
+            return handleNonMoveMouse(input, isDrag: true)
         case let .keyDown(keyCode, isRepeat):
+            guard !input.isSynthetic else { return .ignore }
+            lastUserInput = input.time
             return handleKeyDown(keyCode: keyCode, isRepeat: isRepeat, input: input)
         case .flagsChanged:
+            guard !input.isSynthetic else { return .ignore }
+            lastUserInput = input.time
             return handleFlagsChanged(input)
         case .appActivated(let pid):
             return handleAppActivated(pid: pid, input: input)
         }
     }
 
-    private func isSyntheticPointerJitter(_ input: Input, now: ContinuousClock.Instant) -> Bool {
-        guard input.kind == .mouseMoved, !input.isSynthetic, let synthetic = lastSyntheticPointer else {
-            return false
+    @inline(__always)
+    private static func squaredRadius(_ radius: CGFloat) -> CGFloat {
+        radius >= 0 ? radius * radius : -1
+    }
+
+    @inline(__always)
+    private static func isWithinDistanceSquared(_ a: CGPoint, _ b: CGPoint, maxSquared: CGFloat) -> Bool {
+        let dx = a.x - b.x
+        let dy = a.y - b.y
+        return dx * dx + dy * dy <= maxSquared
+    }
+
+    @inline(__always)
+    private static func rectContains(_ rect: CGRect, _ point: CGPoint) -> Bool {
+        let w = rect.size.width
+        let h = rect.size.height
+        if w > 0 && h > 0 {
+            let x = rect.origin.x
+            let y = rect.origin.y
+            return point.x >= x && point.x < x + w && point.y >= y && point.y < y + h
         }
-        let age = synthetic.at.duration(to: now)
-        guard age >= .zero, age <= Self.syntheticPointerGrace else { return false }
-        return hypot(input.location.x - synthetic.point.x, input.location.y - synthetic.point.y)
-            <= Self.syntheticPointerRadius
+        if w == 0 || h == 0 { return false }
+        return rect.contains(point)
     }
 
+    @inline(__always)
+    private func isInExcludedRects(_ point: CGPoint) -> Bool {
+        guard !excludedRects.isEmpty else { return false }
+        for rect in excludedRects {
+            if Self.rectContains(rect, point) { return true }
+        }
+        return false
+    }
+
+    @inline(__always)
     private func matchesIgnoredShortcutKey(keyCode: Int64, flags: CGEventFlags) -> Bool {
-        ignoredShortcuts.contains { $0.matchesKey(keyCode: keyCode, flags: flags) }
+        guard !ignoredShortcuts.isEmpty else { return false }
+        let maskedRaw = flags.rawValue & ShortcutMatch.modifierMask.rawValue
+        for shortcut in ignoredShortcuts {
+            if shortcut.keyCode == keyCode && shortcut.modifiers.rawValue == maskedRaw {
+                return true
+            }
+        }
+        return false
     }
 
-    private func matchesIgnoredShortcutPrefix(_ flags: CGEventFlags) -> Bool {
-        ignoredShortcuts.contains { $0.matchesModifierPrefix(flags) }
+    @inline(__always)
+    private func matchesIgnoredShortcutPrefix(activeRaw: UInt64) -> Bool {
+        guard !ignoredShortcuts.isEmpty else { return false }
+        guard (activeRaw & ShortcutMatch.nonShiftMask.rawValue) != 0 else { return false }
+        for shortcut in ignoredShortcuts {
+            if (activeRaw & shortcut.modifiers.rawValue) == activeRaw {
+                return true
+            }
+        }
+        return false
     }
 
     private mutating func handleKeyDown(keyCode: Int64, isRepeat: Bool, input: Input) -> Decision {
-        guard !input.isSynthetic else { return .ignore }
         if case .background(let targetPID, _) = scope {
             let onTarget = targetPID > 0 && input.frontPID == targetPID
-            guard keyCode == Int64(KeyCodes.escape) else {
+            guard keyCode == Self.escapeKeyCode else {
                 if !escapeOnly, !reviewing,
                    hudFocused || input.hudFocused
                        || matchesIgnoredShortcutKey(keyCode: keyCode, flags: input.flags) {
@@ -288,7 +338,7 @@ public struct TakeoverFilter: Sendable {
             }
             return handleEscape(at: input.time, isRepeat: isRepeat)
         }
-        guard keyCode == Int64(KeyCodes.escape) else {
+        guard keyCode == Self.escapeKeyCode else {
             if !escapeOnly, !reviewing,
                hudFocused || matchesIgnoredShortcutKey(keyCode: keyCode, flags: input.flags) {
                 firstEscapeAt = nil
@@ -299,6 +349,7 @@ public struct TakeoverFilter: Sendable {
         return handleEscape(at: input.time, isRepeat: isRepeat)
     }
 
+    @inline(__always)
     private mutating func handleEscape(at time: Double, isRepeat: Bool) -> Decision {
         if isRepeat { return .ignore }
         if let first = firstEscapeAt, time - first <= escapeWindow, time >= first {
@@ -311,12 +362,11 @@ public struct TakeoverFilter: Sendable {
     }
 
     private mutating func handleFlagsChanged(_ input: Input) -> Decision {
-        if input.isSynthetic { return .ignore }
-        let active = input.flags.intersection(ShortcutMatch.modifierMask)
-        let added = active.subtracting(lastModifiers)
-        lastModifiers = active
+        let activeRaw = input.flags.rawValue & ShortcutMatch.modifierMask.rawValue
+        let addedRaw = activeRaw & ~lastModifiers.rawValue
+        lastModifiers = CGEventFlags(rawValue: activeRaw)
         // Modifier key-up, Caps Lock, or Fn alone (no Command/Shift/Option/Control newly pressed) never takes over.
-        if added.isEmpty { return .ignore }
+        if addedRaw == 0 { return .ignore }
         if case .background(let targetPID, _) = scope {
             guard targetPID > 0, input.frontPID == targetPID else { return .ignore }
         }
@@ -325,7 +375,7 @@ public struct TakeoverFilter: Sendable {
             firstEscapeAt = nil
             return .ignore
         }
-        if !escapeOnly, hudFocused || matchesIgnoredShortcutPrefix(input.flags) {
+        if !escapeOnly, hudFocused || matchesIgnoredShortcutPrefix(activeRaw: activeRaw) {
             firstEscapeAt = nil
             return .ignore
         }
@@ -333,13 +383,19 @@ public struct TakeoverFilter: Sendable {
     }
 
     private mutating func handleAppActivated(pid: Int32, input: Input) -> Decision {
-        guard !input.isSynthetic else { return .ignore }
-        guard case .background(let targetPID, _) = scope, targetPID > 0, pid == targetPID else { return .ignore }
+        guard !input.isSynthetic,
+              case .background(let targetPID, _) = scope,
+              targetPID > 0,
+              pid == targetPID else {
+            return .ignore
+        }
+        lastUserInput = input.time
         return takeover(at: input.time, changesScreen: true)
     }
 
     /// A takeover, unless the user is meant to act (remembered when it `changesScreen`: a click, scroll or key), or only
     /// moved the pointer between a lesson's steps. Either way a stray key disarms a pending first Escape.
+    @inline(__always)
     private mutating func takeover(at time: Double, changesScreen: Bool, isMove: Bool = false) -> Decision {
         firstEscapeAt = nil
         if escapeOnly { return .ignore }
@@ -351,108 +407,116 @@ public struct TakeoverFilter: Sendable {
         return pointerFree && isMove ? .ignore : .takeover
     }
 
-    private mutating func handleMouse(_ input: Input) -> Decision {
+    private mutating func handleMouseMoved(_ input: Input, now: ContinuousClock.Instant) -> Decision {
+        if input.isSynthetic {
+            anchor = input.location
+            inputAnchor = input.location
+            lastSubJitter = nil
+            lastInputSubJitter = nil
+            return .ignore
+        }
+        if let synthetic = lastSyntheticPointer {
+            let age = synthetic.at.duration(to: now)
+            if age >= .zero, age <= Self.syntheticPointerGrace,
+               Self.isWithinDistanceSquared(input.location, synthetic.point,
+                                            maxSquared: Self.syntheticPointerRadiusSquared) {
+                anchor = input.location
+                inputAnchor = input.location
+                lastSubJitter = nil
+                lastInputSubJitter = nil
+                return .ignore
+            }
+        }
+        noteUserMouseMoved(input)
         if escapeOnly {
             anchor = input.location
             lastSubJitter = nil
             return .ignore
         }
-        let previous = anchor
-        // Our own moves, the HUD, a teach step and travel to or back from the HUD still move the pointer: follow them so
-        // the next user move is measured from there.
-        let ours = input.isSynthetic || input.isExcluded || excludedRects.contains { $0.contains(input.location) }
-        if case .background(let targetPID, _) = scope {
-            anchor = input.location
-            lastSubJitter = nil
-            if ours { return .ignore }
-            switch input.kind {
-            case .mouseMoved, .mouseDragged:
-                // Background mode (BG8): pointer travel (and drags started in the user's app) never pause.
-                return .ignore
-            case .mouseDown, .scroll:
-                guard targetPID > 0, input.windowPID == targetPID else { return .ignore }
-                return takeover(at: input.time, changesScreen: true, isMove: false)
-            case .keyDown, .flagsChanged, .appActivated:
-                return .ignore
-            }
-        }
-        let travel = !ours && input.kind == .mouseMoved && (reviewing || continuesTrip(input))
-        if ours || travel {
+        if case .background = scope {
+            // Background mode (BG8): pointer travel never pauses; keep anchor synced for scope switches.
             anchor = input.location
             lastSubJitter = nil
             return .ignore
         }
-        if input.kind == .mouseMoved {
-            guard var reference = previous else {
-                anchor = input.location
-                lastSubJitter = nil
-                return .ignore
-            }
-            let idleDecayed: Bool
-            if let last = lastSubJitter, input.time - last.time >= idleAnchorResetGap {
-                reference = last.location
-                anchor = last.location
-                lastSubJitter = nil
-                idleDecayed = true
-            } else {
-                idleDecayed = false
-            }
-            // Keep the anchor while within jitter so continuous slow drift still adds up to a takeover,
-            // but reset it when consecutive sub-jitter moves are >= idleAnchorResetGap apart so isolated
-            // resting trackpad vibrations don't accumulate across seconds.
-            if hypot(input.location.x - reference.x, input.location.y - reference.y) <= jitter {
-                if idleDecayed { anchor = input.location }
-                lastSubJitter = (input.location, input.time)
-                return .ignore
-            }
+        // The HUD, a review and travel back from the HUD still move the pointer: follow them so the next user move is
+        // measured from there.
+        let ours = input.isExcluded || isInExcludedRects(input.location)
+        if ours || reviewing || continuesTrip(input) {
+            anchor = input.location
+            lastSubJitter = nil
+            return .ignore
+        }
+        guard var reference = anchor else {
+            anchor = input.location
+            lastSubJitter = nil
+            return .ignore
+        }
+        let idleDecayed: Bool
+        if let last = lastSubJitter, input.time - last.time >= idleAnchorResetGap {
+            reference = last.location
+            anchor = last.location
+            lastSubJitter = nil
+            idleDecayed = true
+        } else {
+            idleDecayed = false
+        }
+        // Keep the anchor while within jitter so continuous slow drift still adds up to a takeover,
+        // but reset it when consecutive sub-jitter moves are >= idleAnchorResetGap apart so isolated
+        // resting trackpad vibrations don't accumulate across seconds.
+        if Self.isWithinDistanceSquared(input.location, reference, maxSquared: jitterSquared) {
+            if idleDecayed { anchor = input.location }
+            lastSubJitter = (input.location, input.time)
+            return .ignore
         }
         anchor = input.location
         lastSubJitter = nil
-        let isMove = input.kind == .mouseMoved
-        return takeover(at: input.time, changesScreen: !isMove, isMove: isMove)
+        return takeover(at: input.time, changesScreen: false, isMove: true)
     }
 
-    /// Times the user's input (`lastUserInput`) before any mode decides what it means.
-    private mutating func noteInput(_ input: Input) {
-        if case .appActivated(let pid) = input.kind {
-            if !input.isSynthetic, let target = scope.targetPID, target > 0, pid == target {
-                lastUserInput = input.time
-            }
-            return
+    private mutating func handleNonMoveMouse(_ input: Input, isDrag: Bool) -> Decision {
+        anchor = input.location
+        lastSubJitter = nil
+        if input.isSynthetic || escapeOnly { return .ignore }
+        if case .background(let targetPID, _) = scope {
+            if isDrag || input.isExcluded { return .ignore }
+            guard targetPID > 0, input.windowPID == targetPID else { return .ignore }
+            if isInExcludedRects(input.location) { return .ignore }
+            return takeover(at: input.time, changesScreen: true, isMove: false)
         }
-        if input.kind == .mouseMoved {
-            // Superdive's own moves, and the user's beyond jitter, set where the next move is measured from.
-            if input.isSynthetic {
-                inputAnchor = input.location
-                lastInputSubJitter = nil
-                return
-            }
-            guard var last = inputAnchor else {
-                inputAnchor = input.location
-                lastInputSubJitter = nil
-                return
-            }
-            let idleDecayed: Bool
-            if let prevSub = lastInputSubJitter, input.time - prevSub.time >= idleAnchorResetGap {
-                last = prevSub.location
-                inputAnchor = prevSub.location
-                lastInputSubJitter = nil
-                idleDecayed = true
-            } else {
-                idleDecayed = false
-            }
-            if hypot(input.location.x - last.x, input.location.y - last.y) <= jitter {
-                if idleDecayed { inputAnchor = input.location }
-                lastInputSubJitter = (input.location, input.time)
-                return
-            }
+        if input.isExcluded || isInExcludedRects(input.location) { return .ignore }
+        return takeover(at: input.time, changesScreen: true, isMove: false)
+    }
+
+    /// Times non-synthetic user pointer moves (`lastUserInput`) before any mode decides what they mean.
+    @inline(__always)
+    private mutating func noteUserMouseMoved(_ input: Input) {
+        guard var last = inputAnchor else {
             inputAnchor = input.location
             lastInputSubJitter = nil
+            return
         }
-        if !input.isSynthetic { lastUserInput = input.time }
+        let idleDecayed: Bool
+        if let prevSub = lastInputSubJitter, input.time - prevSub.time >= idleAnchorResetGap {
+            last = prevSub.location
+            inputAnchor = prevSub.location
+            lastInputSubJitter = nil
+            idleDecayed = true
+        } else {
+            idleDecayed = false
+        }
+        if Self.isWithinDistanceSquared(input.location, last, maxSquared: jitterSquared) {
+            if idleDecayed { inputAnchor = input.location }
+            lastInputSubJitter = (input.location, input.time)
+            return
+        }
+        inputAnchor = input.location
+        lastInputSubJitter = nil
+        lastUserInput = input.time
     }
 
     /// In the pointer grace, a move that follows the last one within `tripGap` is still the trip back from the HUD.
+    @inline(__always)
     private mutating func continuesTrip(_ input: Input) -> Bool {
         guard input.inPointerGrace, !tripOver else { return false }
         if let last = lastTripMove, input.time - last > tripGap {

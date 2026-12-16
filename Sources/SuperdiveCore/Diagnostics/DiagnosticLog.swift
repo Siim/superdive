@@ -46,19 +46,34 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
     public let flushInterval: Duration
     private let immediateFlushBytes: Int
     private let maxPendingLines: Int
+    private let filePath: String
+    private let directoryURL: URL
+    private let rotatedPaths: [String]
+
+    private static let maxRetainedPendingCapacity = 512
+    private static let maxRetainedWriteBufferBytes = 128 * 1024
 
     private struct State: Sendable {
         var pending: [Data] = []
+        var pendingHead = 0
         var pendingBytes = 0
         var flushTask: Task<Void, Never>?
         var flushToken: UInt64 = 0
         var immediateFlushPending = false
+
+        var pendingCount: Int { pending.count - pendingHead }
     }
 
-    /// Lock ordering: always acquire `ioLock` before `state` (and `record(_:)` only ever acquires `state`).
-    /// This guarantees non-blocking appends, deadlock freedom, and strict FIFO disk write ordering.
-    private let ioLock = Mutex<Void>(())
+    private struct IOState: Sendable {
+        var drainBuffer: [Data] = []
+        var writeBuffer = Data()
+    }
+
+    /// Lock ordering: always acquire `ioState` before `state` (and `record(_:)` only ever acquires `encoder` then
+    /// `state`). This guarantees non-blocking appends, deadlock freedom, and strict FIFO disk write ordering.
+    private let ioState = Mutex(IOState())
     private let state = Mutex(State())
+    private let encoder: Mutex<JSONEncoder>
 
     public init(url: URL = DiagnosticLog.defaultURL(),
                 maxFileBytes: Int = DiagnosticLog.defaultMaxFileBytes,
@@ -66,12 +81,25 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
                 flushInterval: Duration = DiagnosticLog.defaultFlushInterval,
                 immediateFlushBytes: Int = 64 * 1024,
                 maxPendingLines: Int = 4096) {
+        let clampedMaxFiles = max(1, maxFiles)
+        let path = url.path
         self.fileURL = url
+        self.filePath = path
+        self.directoryURL = url.deletingLastPathComponent()
         self.maxFileBytes = max(1, maxFileBytes)
-        self.maxFiles = max(1, maxFiles)
+        self.maxFiles = clampedMaxFiles
         self.flushInterval = flushInterval > .zero ? flushInterval : .milliseconds(50)
         self.immediateFlushBytes = max(1, immediateFlushBytes)
         self.maxPendingLines = max(1, maxPendingLines)
+
+        let precomputedCount = min(clampedMaxFiles - 1, 64)
+        self.rotatedPaths = precomputedCount > 0
+            ? (1...precomputedCount).map { path + ".\($0)" }
+            : []
+
+        let jsonEncoder = JSONEncoder()
+        jsonEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        self.encoder = Mutex(jsonEncoder)
     }
 
     deinit {
@@ -85,9 +113,7 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
 
     /// Buffers `record` as one JSONL line and schedules a flush within `flushInterval`. Never blocks on disk I/O.
     public func record(_ record: DiagnosticRecord) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard var line = try? encoder.encode(record) else { return }
+        guard var line = encoder.withLock({ try? $0.encode(record) }) else { return }
         line.append(0x0A) // '\n'
 
         enum Action {
@@ -97,9 +123,15 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
         }
 
         let action: Action = state.withLock { state in
-            if state.pending.count >= maxPendingLines, let oldest = state.pending.first {
-                state.pending.removeFirst()
+            if state.pendingCount >= maxPendingLines {
+                let oldest = state.pending[state.pendingHead]
+                state.pending[state.pendingHead] = Data()
+                state.pendingHead += 1
                 state.pendingBytes = max(0, state.pendingBytes - oldest.count)
+                if state.pendingHead >= maxPendingLines {
+                    state.pending.removeFirst(state.pendingHead)
+                    state.pendingHead = 0
+                }
             }
             state.pending.append(line)
             state.pendingBytes += line.count
@@ -134,7 +166,7 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
                 self?.timerFired(token: token)
             }
             let shouldCancel = state.withLock { state -> Bool in
-                guard state.flushToken == token, !state.pending.isEmpty else { return true }
+                guard state.flushToken == token, state.pendingCount > 0 else { return true }
                 state.flushTask = task
                 return false
             }
@@ -151,20 +183,28 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
 
     /// Synchronously drains and flushes all buffered records to disk, rotating as needed.
     public func flushSync() {
-        ioLock.withLock { _ in
-            let (lines, timerToCancel) = state.withLock { state -> ([Data], Task<Void, Never>?) in
-                let drained = state.pending
-                state.pending.removeAll(keepingCapacity: true)
+        ioState.withLock { io in
+            let (head, timerToCancel) = state.withLock { state -> (Int, Task<Void, Never>?) in
+                swap(&io.drainBuffer, &state.pending)
+                let drainedHead = state.pendingHead
+                state.pendingHead = 0
                 state.pendingBytes = 0
                 state.immediateFlushPending = false
                 let task = state.flushTask
                 state.flushTask = nil
                 state.flushToken &+= 1
-                return (drained, task)
+                return (drainedHead, task)
             }
             timerToCancel?.cancel()
-            guard !lines.isEmpty else { return }
-            writeBatchLocked(lines)
+            defer {
+                if io.drainBuffer.capacity > Self.maxRetainedPendingCapacity {
+                    io.drainBuffer = []
+                } else {
+                    io.drainBuffer.removeAll(keepingCapacity: true)
+                }
+            }
+            guard head < io.drainBuffer.count else { return }
+            writeBatchLocked(io.drainBuffer[head...], writeBuffer: &io.writeBuffer)
         }
     }
 
@@ -179,65 +219,112 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
 
     /// URL for rotated archive `index` (`1` -> `superdive.log.1`, etc.).
     public func rotatedURL(_ index: Int) -> URL {
-        URL(fileURLWithPath: fileURL.path + ".\(index)", isDirectory: false)
+        URL(fileURLWithPath: rotatedPath(index), isDirectory: false)
+    }
+
+    private func rotatedPath(_ index: Int) -> String {
+        if index >= 1, index <= rotatedPaths.count {
+            return rotatedPaths[index - 1]
+        }
+        return filePath + ".\(index)"
     }
 
     // MARK: - POSIX I/O & Rotation
 
-    private func writeBatchLocked(_ lines: [Data]) {
-        let directory = fileURL.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: directory.path) {
+    private enum OpenOutcome {
+        case opened(fd: Int32, size: Int64)
+        case missingDirectory
+        case failed
+    }
+
+    private func writeBatchLocked(_ lines: ArraySlice<Data>, writeBuffer: inout Data) {
+        var active: (fd: Int32, size: Int64)
+        switch openLockedActiveFile() {
+        case .opened(let fd, let size):
+            active = (fd, size)
+        case .missingDirectory:
             try? FileManager.default.createDirectory(
-                at: directory,
+                at: directoryURL,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: Self.directoryPermissions]
             )
+            guard case .opened(let fd, let size) = openLockedActiveFile() else { return }
+            active = (fd, size)
+        case .failed:
+            return
         }
-
-        guard var active = openLockedActiveFile() else { return }
         defer {
             _ = Self.lockFile(active.fd, LOCK_UN)
             Darwin.close(active.fd)
         }
 
-        var dirty = false
-        for line in lines {
-            if active.size > 0, active.size + Int64(line.count) > Int64(maxFileBytes) {
-                if dirty {
-                    _ = Darwin.fsync(active.fd)
-                    dirty = false
-                }
+        let limit = Int64(maxFileBytes)
+        var index = lines.startIndex
+        let endIndex = lines.endIndex
+        while index < endIndex {
+            let firstLen = lines[index].count
+            let firstSize = Int64(firstLen)
+            if active.size > 0, active.size + firstSize > limit {
                 guard let rotated = rotateActiveLocked(current: active.fd) else { return }
                 active = rotated
             }
-            guard Self.writeAll(fd: active.fd, data: line) else { return }
-            active.size += Int64(line.count)
-            dirty = true
-        }
-        if dirty {
+
+            // Coalesce all consecutive lines that fit before the next rotation into one write() syscall.
+            let chunkStart = index
+            var projectedSize = active.size + firstSize
+            var chunkBytes = firstLen
+            index += 1
+            while index < endIndex {
+                let lineLen = lines[index].count
+                if projectedSize > 0, projectedSize + Int64(lineLen) > limit {
+                    break
+                }
+                projectedSize += Int64(lineLen)
+                chunkBytes += lineLen
+                index += 1
+            }
+
+            let wrote: Bool
+            if index - chunkStart == 1 {
+                wrote = Self.writeAll(fd: active.fd, data: lines[chunkStart])
+            } else {
+                writeBuffer.removeAll(keepingCapacity: true)
+                writeBuffer.reserveCapacity(chunkBytes)
+                for i in chunkStart..<index {
+                    writeBuffer.append(lines[i])
+                }
+                wrote = Self.writeAll(fd: active.fd, data: writeBuffer)
+                if chunkBytes > Self.maxRetainedWriteBufferBytes {
+                    writeBuffer = Data()
+                }
+            }
+            guard wrote else { return }
+            active.size = projectedSize
             _ = Darwin.fsync(active.fd)
         }
     }
 
     /// Opens `fileURL` with 0600 permissions, acquires an exclusive `flock`, verifies it is still the active regular
     /// file at `fileURL.path` (retrying if another process rotated it while waiting), and tightens permissions to 0600.
-    private func openLockedActiveFile() -> (fd: Int32, size: Int64)? {
+    private func openLockedActiveFile() -> OpenOutcome {
         for _ in 0..<8 {
             let fd = Darwin.open(
-                fileURL.path,
+                filePath,
                 O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
                 Self.filePermissions
             )
-            guard fd >= 0 else { return nil }
+            if fd < 0 {
+                return errno == ENOENT ? .missingDirectory : .failed
+            }
             if Self.lockFile(fd, LOCK_EX) != 0 {
                 Darwin.close(fd)
-                return nil
+                return .failed
             }
             var fdStat = stat()
             var pathStat = stat()
             guard Darwin.fstat(fd, &fdStat) == 0,
                   (fdStat.st_mode & S_IFMT) == S_IFREG,
-                  Darwin.lstat(fileURL.path, &pathStat) == 0,
+                  Darwin.lstat(filePath, &pathStat) == 0,
                   fdStat.st_dev == pathStat.st_dev,
                   fdStat.st_ino == pathStat.st_ino else {
                 _ = Self.lockFile(fd, LOCK_UN)
@@ -247,9 +334,9 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
             if (fdStat.st_mode & 0o777) != Self.filePermissions {
                 _ = Darwin.fchmod(fd, Self.filePermissions)
             }
-            return (fd, fdStat.st_size)
+            return .opened(fd: fd, size: fdStat.st_size)
         }
-        return nil
+        return .failed
     }
 
     /// Rotates the locked active file: deletes `.(maxFiles - 1)`, shifts `.k -> .(k + 1)`, moves `superdive.log -> .1`,
@@ -262,20 +349,20 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
             return (fd, 0)
         }
 
-        _ = Darwin.unlink(rotatedURL(maxFiles - 1).path)
+        _ = Darwin.unlink(rotatedPath(maxFiles - 1))
         if maxFiles > 2 {
             for index in stride(from: maxFiles - 2, through: 1, by: -1) {
-                _ = Darwin.rename(rotatedURL(index).path, rotatedURL(index + 1).path)
+                _ = Darwin.rename(rotatedPath(index), rotatedPath(index + 1))
             }
         }
         // Keep the active file's permissions at 0600 before moving it to .1.
         _ = Darwin.fchmod(fd, Self.filePermissions)
-        guard Darwin.rename(fileURL.path, rotatedURL(1).path) == 0 else {
+        guard Darwin.rename(filePath, rotatedPath(1)) == 0 else {
             return nil
         }
 
         let newFD = Darwin.open(
-            fileURL.path,
+            filePath,
             O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
             Self.filePermissions
         )

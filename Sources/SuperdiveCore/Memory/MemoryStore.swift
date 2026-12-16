@@ -154,19 +154,82 @@ public actor MemoryStore: MemoryStoring {
     public nonisolated let fileURL: URL
 
     private var entries: [MemoryEntry]
+    private var indexedEntries: [IndexedEntry]
     private var rev: UInt64 = 0
     /// Lock-guarded mirror of `entries`, kept in sync on every mutation so traces and Settings can read synchronously.
     private nonisolated let snapshot: Mutex<[MemoryEntry]>
+    private lazy var encoder: JSONEncoder = Self.makeEncoder()
 
     private struct DiskPayload: Codable {
         var version: Int = 1
         var entries: [MemoryEntry]
     }
 
+    private struct IndexedEntry: Sendable {
+        var entry: MemoryEntry
+        var canonicalKey: String
+        var tokens: Set<String>
+        var longTokens: [String]
+        var factCharCount: Int
+
+        init(_ entry: MemoryEntry) {
+            let lower = entry.fact.lowercased()
+            let key = MemoryStore.canonicalKey(fromLowercased: lower)
+            self.init(entry, lowercasedFact: lower, canonicalKey: key)
+        }
+
+        init(_ entry: MemoryEntry, lowercasedFact: String, canonicalKey: String) {
+            self.entry = entry
+            self.canonicalKey = canonicalKey
+            var tokenSet: Set<String> = []
+            var longs: [String] = []
+            MemoryStore.forEachSignificantToken(in: lowercasedFact) { sub, length in
+                let token = String(sub)
+                if tokenSet.insert(token).inserted, length >= 4 {
+                    longs.append(token)
+                }
+            }
+            self.tokens = tokenSet
+            self.longTokens = longs
+            self.factCharCount = entry.fact.count
+        }
+    }
+
+    private struct CompiledQuery {
+        let normalized: String
+        let normalizedCharCount: Int
+        let shortTokens: [String]
+        let longTokens: [String]
+
+        var hasTokens: Bool { !shortTokens.isEmpty || !longTokens.isEmpty }
+        var isEmpty: Bool { !hasTokens && normalizedCharCount < 4 }
+
+        init(_ query: String) {
+            let lower = query.lowercased()
+            let normalized = MemoryStore.canonicalKey(fromLowercased: lower)
+            self.normalized = normalized
+            self.normalizedCharCount = normalized.count
+            var seen: Set<Substring> = []
+            var short: [String] = []
+            var long: [String] = []
+            MemoryStore.forEachSignificantToken(in: lower) { sub, length in
+                guard seen.insert(sub).inserted else { return }
+                if length >= 4 {
+                    long.append(String(sub))
+                } else {
+                    short.append(String(sub))
+                }
+            }
+            self.shortTokens = short
+            self.longTokens = long
+        }
+    }
+
     public init(fileURL: URL = MemoryStore.defaultURL) {
         self.fileURL = fileURL
         let loaded = Self.sorted(Self.loadEntries(from: fileURL))
         self.entries = loaded
+        self.indexedEntries = loaded.map(IndexedEntry.init)
         self.snapshot = Mutex(loaded)
     }
 
@@ -188,6 +251,7 @@ public actor MemoryStore: MemoryStoring {
     public func reload() {
         let loaded = Self.sorted(Self.loadEntries(from: fileURL))
         entries = loaded
+        indexedEntries = loaded.map(IndexedEntry.init)
         rev &+= 1
         snapshot.withLock { $0 = loaded }
     }
@@ -201,22 +265,26 @@ public actor MemoryStore: MemoryStoring {
         if Self.looksLikeSecret(fact) { throw MemoryError.secretRefused }
 
         let timestamp = Self.roundToMilliseconds(now)
-        let key = Self.canonicalKey(fact)
-        if let index = entries.firstIndex(where: { Self.canonicalKey($0.fact) == key }) {
+        let lower = fact.lowercased()
+        let key = Self.canonicalKey(fromLowercased: lower)
+        if let index = indexedEntries.firstIndex(where: { $0.canonicalKey == key }) {
             var updated = entries[index]
             updated.fact = fact
             updated.updatedAt = timestamp
-            entries[index] = updated
-            entries = Self.sorted(entries)
+            let updatedIndexed = IndexedEntry(updated, lowercasedFact: lower, canonicalKey: key)
+            entries.remove(at: index)
+            indexedEntries.remove(at: index)
+            insertSorted(updatedIndexed)
             try persist()
             return .updated(updated)
         }
 
         let entry = MemoryEntry(fact: fact, createdAt: timestamp, updatedAt: timestamp)
-        entries.insert(entry, at: 0)
-        entries = Self.sorted(entries)
+        insertSorted(IndexedEntry(entry, lowercasedFact: lower, canonicalKey: key))
         if entries.count > Self.maxStoredEntries {
-            entries = Array(entries.prefix(Self.maxStoredEntries))
+            let overflow = entries.count - Self.maxStoredEntries
+            entries.removeLast(overflow)
+            indexedEntries.removeLast(overflow)
         }
         try persist()
         return .added(entry)
@@ -231,25 +299,54 @@ public actor MemoryStore: MemoryStoring {
         if Self.looksLikeSecret(fact) { throw MemoryError.secretRefused }
 
         let timestamp = Self.roundToMilliseconds(now)
-        let key = Self.canonicalKey(fact)
+        let lower = fact.lowercased()
+        let key = Self.canonicalKey(fromLowercased: lower)
         // If another entry already holds the identical fact, collapse duplicates into the edited entry.
-        entries.removeAll { $0.id != id && Self.canonicalKey($0.fact) == key }
-        guard let currentIndex = entries.firstIndex(where: { $0.id == id }) else { return nil }
-        var edited = entries[currentIndex]
-        edited.fact = fact
-        edited.updatedAt = timestamp
-        entries[currentIndex] = edited
-        entries = Self.sorted(entries)
+        var edited: MemoryEntry?
+        var writeIdx = 0
+        for readIdx in indexedEntries.indices {
+            let item = indexedEntries[readIdx]
+            if item.entry.id == id {
+                edited = item.entry
+                continue
+            }
+            if item.canonicalKey == key {
+                continue
+            }
+            if writeIdx != readIdx {
+                entries[writeIdx] = entries[readIdx]
+                indexedEntries[writeIdx] = item
+            }
+            writeIdx += 1
+        }
+        guard var editedEntry = edited else { return nil }
+        if writeIdx < entries.count {
+            let dropped = entries.count - writeIdx
+            entries.removeLast(dropped)
+            indexedEntries.removeLast(dropped)
+        }
+        editedEntry.fact = fact
+        editedEntry.updatedAt = timestamp
+        insertSorted(IndexedEntry(editedEntry, lowercasedFact: lower, canonicalKey: key))
         try persist()
-        return edited
+        return editedEntry
     }
 
     /// Removes the entry with `id`. Returns true if an entry was removed.
     @discardableResult
     public func remove(id: UUID) throws -> Bool {
-        let before = entries.count
-        entries.removeAll { $0.id == id }
-        guard entries.count != before else { return false }
+        guard let firstIndex = entries.firstIndex(where: { $0.id == id }) else { return false }
+        var writeIdx = firstIndex
+        for readIdx in (firstIndex + 1)..<entries.count {
+            if entries[readIdx].id != id {
+                entries[writeIdx] = entries[readIdx]
+                indexedEntries[writeIdx] = indexedEntries[readIdx]
+                writeIdx += 1
+            }
+        }
+        let dropped = entries.count - writeIdx
+        entries.removeLast(dropped)
+        indexedEntries.removeLast(dropped)
         try persist()
         return true
     }
@@ -258,10 +355,26 @@ public actor MemoryStore: MemoryStoring {
     /// Returns the removed entries.
     @discardableResult
     public func forget(matching query: String) throws -> [MemoryEntry] {
-        let matched = Self.matchingEntries(in: entries, for: query)
+        let compiled = CompiledQuery(query)
+        guard compiled.normalizedCharCount >= 2 else { return [] }
+        var matched: [MemoryEntry] = []
+        var writeIdx = 0
+        for readIdx in indexedEntries.indices {
+            let item = indexedEntries[readIdx]
+            if Self.matches(item, query: compiled) {
+                matched.append(item.entry)
+            } else {
+                if writeIdx != readIdx {
+                    entries[writeIdx] = entries[readIdx]
+                    indexedEntries[writeIdx] = item
+                }
+                writeIdx += 1
+            }
+        }
         guard !matched.isEmpty else { return [] }
-        let ids = Set(matched.map(\.id))
-        entries.removeAll { ids.contains($0.id) }
+        let dropped = entries.count - writeIdx
+        entries.removeLast(dropped)
+        indexedEntries.removeLast(dropped)
         try persist()
         return matched
     }
@@ -269,6 +382,7 @@ public actor MemoryStore: MemoryStoring {
     /// Clears every entry in memory and deletes the backing file from disk.
     public func reset() throws {
         entries = []
+        indexedEntries = []
         rev &+= 1
         snapshot.withLock { $0 = [] }
         let manager = FileManager.default
@@ -285,9 +399,10 @@ public actor MemoryStore: MemoryStoring {
     public func search(_ query: String) -> [MemoryEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return entries }
-        return Self.ranked(entries, for: trimmed)
-            .filter { $0.score > 0 }
-            .map(\.entry)
+        let compiled = CompiledQuery(trimmed)
+        guard !compiled.isEmpty else { return [] }
+        let hits = Self.scoredHits(in: indexedEntries, for: compiled)
+        return hits.map { entries[$0.index] }
     }
 
     /// Selects the most relevant entries for `query` (keyword hits first, then recency), capped by `maxEntries` and
@@ -295,54 +410,98 @@ public actor MemoryStore: MemoryStoring {
     public func relevant(for query: String, maxEntries: Int = MemoryStore.maxPromptEntries,
                          maxCharacters: Int = MemoryStore.maxPromptCharacters) -> [MemoryEntry] {
         guard maxEntries > 0, maxCharacters > 0, !entries.isEmpty else { return [] }
-        let ordered = Self.ranked(entries, for: query).map(\.entry)
+        let compiled = CompiledQuery(query)
+        let hits = compiled.isEmpty ? [] : Self.scoredHits(in: indexedEntries, for: compiled)
+
         var picked: [MemoryEntry] = []
+        picked.reserveCapacity(min(maxEntries, entries.count))
         var used = 0
-        for entry in ordered {
-            guard picked.count < maxEntries else { break }
-            let lineLength = 2 + entry.fact.count // "- " + fact
+
+        func tryPick(at index: Int) {
+            let lineLength = 2 + indexedEntries[index].factCharCount // "- " + fact
             let addition = picked.isEmpty ? lineLength : lineLength + 1 // "\n" separator
-            if used + addition > maxCharacters { continue }
-            picked.append(entry)
+            if used + addition > maxCharacters { return }
+            picked.append(entries[index])
             used += addition
+        }
+
+        if hits.isEmpty {
+            for index in entries.indices {
+                guard picked.count < maxEntries else { break }
+                tryPick(at: index)
+            }
+            return picked
+        }
+
+        for hit in hits {
+            guard picked.count < maxEntries else { return picked }
+            tryPick(at: hit.index)
+        }
+        guard picked.count < maxEntries else { return picked }
+
+        if hits.count <= 8 {
+            for index in entries.indices {
+                guard picked.count < maxEntries else { break }
+                if hits.contains(where: { $0.index == index }) { continue }
+                tryPick(at: index)
+            }
+        } else {
+            var hitIndices = Set<Int>(minimumCapacity: hits.count)
+            for hit in hits { hitIndices.insert(hit.index) }
+            for index in entries.indices {
+                guard picked.count < maxEntries else { break }
+                if hitIndices.contains(index) { continue }
+                tryPick(at: index)
+            }
         }
         return picked
     }
 
+    private func insertSorted(_ item: IndexedEntry) {
+        let entry = item.entry
+        if entries.isEmpty || Self.comesBefore(entry, entries[0]) {
+            entries.insert(entry, at: 0)
+            indexedEntries.insert(item, at: 0)
+            return
+        }
+        var low = 1
+        var high = entries.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if Self.comesBefore(entry, entries[mid]) {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        entries.insert(entry, at: low)
+        indexedEntries.insert(item, at: low)
+    }
+
     // MARK: - Normalization & Secret Guard
 
-    /// Collapses newlines and control characters onto one line, trims and caps at `maxFactCharacters`.
-    public static func normalizeFact(_ raw: String) -> String {
-        let scalars = raw.unicodeScalars.map {
-            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) ? " " : Character($0)
-        }
-        let collapsed = String(scalars).split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
-        guard collapsed.count > maxFactCharacters else { return collapsed }
-        return String(collapsed.prefix(maxFactCharacters - 1)).trimmingCharacters(in: .whitespaces) + "…"
-    }
+    private static let controlAndNewlineScalars = CharacterSet.controlCharacters.union(.newlines)
 
-    static func canonicalKey(_ fact: String) -> String {
-        var value = fact.lowercased()
-            .replacingOccurrences(of: "’", with: "'")
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-        while let last = value.last, ".!?".contains(last) { value.removeLast() }
-        return value.trimmingCharacters(in: .whitespaces)
-    }
+    // Explicit secret-bearing labels.
+    private static let secretLabelRegex = try! NSRegularExpression(
+        pattern: #"\b(?:password|passcode|passphrase|secret\s*key|api[\s_-]*key|api[\s_-]*token|access[\s_-]*token|refresh[\s_-]*token|bearer[\s_-]*token|auth[\s_-]*token|private[\s_-]*key|ssh[\s_-]*key|recovery[\s_-]*(?:key|code|phrase)|seed\s*phrase|mnemonic|cvv|cvc|security\s*code|credit\s*card|debit\s*card|card\s*number|social\s*security|ssn|2fa\s*code|mfa\s*code|one[\s-]*time\s*(?:code|password))\b"#,
+        options: [.caseInsensitive]
+    )
 
-    /// Heuristic guard so passwords, passcodes, API keys, private keys and card numbers are never saved to memory.
-    public static func looksLikeSecret(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        // Explicit secret-bearing labels.
-        let labelPattern = #"\b(?:password|passcode|passphrase|secret\s*key|api[\s_-]*key|api[\s_-]*token|access[\s_-]*token|refresh[\s_-]*token|bearer[\s_-]*token|auth[\s_-]*token|private[\s_-]*key|ssh[\s_-]*key|recovery[\s_-]*(?:key|code|phrase)|seed\s*phrase|mnemonic|cvv|cvc|security\s*code|credit\s*card|debit\s*card|card\s*number|social\s*security|ssn|2fa\s*code|mfa\s*code|one[\s-]*time\s*(?:code|password))\b"#
-        if lower.range(of: labelPattern, options: .regularExpression) != nil { return true }
-        // PIN statements ("my pin is 1234", "pin code 4921", "atm pin is 0000", "pin: 4921").
-        let pinPattern = #"\b(?:(?:my|atm|bank|card|phone|unlock|device)\s+pin|pin\s+(?:is|code)|pin\s*[:=]\s*\d)\b"#
-        if lower.range(of: pinPattern, options: .regularExpression) != nil { return true }
-        // PEM private key blocks.
-        if text.range(of: #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#, options: .regularExpression) != nil { return true }
-        // Well-known API token / secret formats.
-        let tokenPatterns = [
+    // PIN statements ("my pin is 1234", "pin code 4921", "atm pin is 0000", "pin: 4921").
+    private static let secretPinRegex = try! NSRegularExpression(
+        pattern: #"\b(?:(?:my|atm|bank|card|phone|unlock|device)\s+pin|pin\s+(?:is|code)|pin\s*[:=]\s*\d)\b"#,
+        options: [.caseInsensitive]
+    )
+
+    // PEM private key blocks.
+    private static let pemPrivateKeyRegex = try! NSRegularExpression(
+        pattern: #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#
+    )
+
+    // Well-known API token / secret formats.
+    private static let secretTokenRegex = try! NSRegularExpression(
+        pattern: [
             #"\bsk-[A-Za-z0-9_-]{16,}\b"#,
             #"\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b"#,
             #"\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}\b"#,
@@ -351,37 +510,154 @@ public actor MemoryStore: MemoryStoring {
             #"\bAKIA[0-9A-Z]{16}\b"#,
             #"\bAIza[0-9A-Za-z_-]{30,}\b"#,
             #"\bBearer\s+[A-Za-z0-9._-]{20,}\b"#,
-        ]
-        for pattern in tokenPatterns where text.range(of: pattern, options: .regularExpression) != nil {
-            return true
+        ].joined(separator: "|")
+    )
+
+    private static let paymentCardRegex = try! NSRegularExpression(
+        pattern: #"(?<!\d)(?:\d[ -]?){13,19}(?!\d)"#
+    )
+
+    /// Collapses newlines and control characters onto one line, trims and caps at `maxFactCharacters`.
+    public static func normalizeFact(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        // Fast-path: printable ASCII already collapsed and within length cap.
+        if raw.utf8.count <= maxFactCharacters {
+            var alreadyClean = true
+            var prevWasSpace = true // rejects leading space
+            for byte in raw.utf8 {
+                if byte == 0x20 {
+                    if prevWasSpace {
+                        alreadyClean = false
+                        break
+                    }
+                    prevWasSpace = true
+                } else if byte > 0x20 && byte < 0x7F {
+                    prevWasSpace = false
+                } else {
+                    alreadyClean = false
+                    break
+                }
+            }
+            if alreadyClean && !prevWasSpace {
+                return raw
+            }
         }
-        if containsPaymentCardNumber(text) { return true }
+
+        var collapsed = ""
+        collapsed.reserveCapacity(min(raw.utf8.count, maxFactCharacters + 16))
+        var pendingSpace = false
+        for scalar in raw.unicodeScalars {
+            if scalar == " " || controlAndNewlineScalars.contains(scalar) {
+                if !collapsed.isEmpty { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    collapsed.append(" ")
+                    pendingSpace = false
+                }
+                collapsed.unicodeScalars.append(scalar)
+            }
+        }
+        guard collapsed.count > maxFactCharacters else { return collapsed }
+        return String(collapsed.prefix(maxFactCharacters - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    static func canonicalKey(_ fact: String) -> String {
+        canonicalKey(fromLowercased: fact.lowercased())
+    }
+
+    private static func canonicalKey(fromLowercased lower: String) -> String {
+        guard !lower.isEmpty else { return "" }
+        // Fast-path: printable ASCII without leading/trailing/repeated spaces or trailing sentence punctuation.
+        var alreadyCanonical = true
+        var prevWasSpace = true
+        var lastByte: UInt8 = 0
+        for byte in lower.utf8 {
+            if byte == 0x20 {
+                if prevWasSpace {
+                    alreadyCanonical = false
+                    break
+                }
+                prevWasSpace = true
+            } else if byte > 0x20 && byte < 0x7F {
+                prevWasSpace = false
+            } else {
+                alreadyCanonical = false
+                break
+            }
+            lastByte = byte
+        }
+        if alreadyCanonical && !prevWasSpace
+            && lastByte != 0x2E && lastByte != 0x21 && lastByte != 0x3F { // '.', '!', '?'
+            return lower
+        }
+
+        var value = ""
+        value.reserveCapacity(lower.utf8.count)
+        var pendingSpace = false
+        for ch in lower {
+            if ch.isWhitespace {
+                if !value.isEmpty { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    value.append(" ")
+                    pendingSpace = false
+                }
+                value.append(ch == "’" ? "'" : ch)
+            }
+        }
+        while let last = value.last, last == "." || last == "!" || last == "?" { value.removeLast() }
+        while value.last == " " { value.removeLast() }
+        return value
+    }
+
+    /// Heuristic guard so passwords, passcodes, API keys, private keys and card numbers are never saved to memory.
+    public static func looksLikeSecret(_ text: String) -> Bool {
+        let fullRange = NSRange(text.startIndex..., in: text)
+        if secretLabelRegex.firstMatch(in: text, range: fullRange) != nil { return true }
+        if secretPinRegex.firstMatch(in: text, range: fullRange) != nil { return true }
+        if pemPrivateKeyRegex.firstMatch(in: text, range: fullRange) != nil { return true }
+        if secretTokenRegex.firstMatch(in: text, range: fullRange) != nil { return true }
+        if containsPaymentCardNumber(text, fullRange: fullRange) { return true }
         return false
     }
 
     /// Detects 13–19 digit payment card numbers (Visa, Mastercard, Amex, Discover, JCB, Diners) passing the Luhn check.
-    private static func containsPaymentCardNumber(_ text: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: #"(?<!\d)(?:\d[ -]?){13,19}(?!\d)"#) else { return false }
-        let range = NSRange(text.startIndex..., in: text)
-        for match in regex.matches(in: text, range: range) {
-            guard let swiftRange = Range(match.range, in: text) else { continue }
-            let digits = text[swiftRange].filter(\.isNumber)
-            guard (13...19).contains(digits.count), matchesCardPrefix(digits), passesLuhn(digits) else { continue }
-            return true
+    private static func containsPaymentCardNumber(_ text: String, fullRange: NSRange) -> Bool {
+        // Fast-path: an all-ASCII string with fewer than 13 digits cannot contain a 13–19 digit card number.
+        var asciiDigits = 0
+        var hasNonASCII = false
+        for byte in text.utf8 {
+            if byte >= 0x30 && byte <= 0x39 {
+                asciiDigits += 1
+            } else if byte >= 0x80 {
+                hasNonASCII = true
+                break
+            }
         }
-        return false
+        guard hasNonASCII || asciiDigits >= 13 else { return false }
+
+        var found = false
+        paymentCardRegex.enumerateMatches(in: text, range: fullRange) { match, _, stop in
+            guard let match, let swiftRange = Range(match.range, in: text) else { return }
+            let digits = text[swiftRange].filter(\.isNumber)
+            guard (13...19).contains(digits.count), matchesCardPrefix(digits), passesLuhn(digits) else { return }
+            found = true
+            stop.pointee = true
+        }
+        return found
     }
 
     private static func matchesCardPrefix(_ digits: String) -> Bool {
-        if digits.hasPrefix("4") { return [13, 16, 19].contains(digits.count) }
-        if digits.hasPrefix("34") || digits.hasPrefix("37") { return digits.count == 15 }
-        if let firstTwo = Int(digits.prefix(2)), (51...55).contains(firstTwo) { return digits.count == 16 }
-        if let firstFour = Int(digits.prefix(4)), (2221...2720).contains(firstFour) { return digits.count == 16 }
-        if digits.hasPrefix("6011") || digits.hasPrefix("65") { return (16...19).contains(digits.count) }
-        if let firstThree = Int(digits.prefix(3)), (644...649).contains(firstThree) { return (16...19).contains(digits.count) }
-        if let firstFour = Int(digits.prefix(4)), (3528...3589).contains(firstFour) { return (16...19).contains(digits.count) }
-        if let firstThree = Int(digits.prefix(3)), (300...305).contains(firstThree) { return (14...19).contains(digits.count) }
-        if digits.hasPrefix("36") || digits.hasPrefix("38") || digits.hasPrefix("39") { return (14...19).contains(digits.count) }
+        let count = digits.count
+        if digits.hasPrefix("4") { return count == 13 || count == 16 || count == 19 }
+        if digits.hasPrefix("34") || digits.hasPrefix("37") { return count == 15 }
+        if let firstTwo = Int(digits.prefix(2)), (51...55).contains(firstTwo) { return count == 16 }
+        if let firstFour = Int(digits.prefix(4)), (2221...2720).contains(firstFour) { return count == 16 }
+        if digits.hasPrefix("6011") || digits.hasPrefix("65") { return (16...19).contains(count) }
+        if let firstThree = Int(digits.prefix(3)), (644...649).contains(firstThree) { return (16...19).contains(count) }
+        if let firstFour = Int(digits.prefix(4)), (3528...3589).contains(firstFour) { return (16...19).contains(count) }
+        if let firstThree = Int(digits.prefix(3)), (300...305).contains(firstThree) { return (14...19).contains(count) }
+        if digits.hasPrefix("36") || digits.hasPrefix("38") || digits.hasPrefix("39") { return (14...19).contains(count) }
         return false
     }
 
@@ -403,28 +679,29 @@ public actor MemoryStore: MemoryStoring {
 
     // MARK: - Redaction Helpers
 
+    private static let redactionSeparators = [" is ", " are ", ": ", " = "]
+
     /// Terms derived from stored memory facts for redacting traces and terminal logs: each full fact plus any value
     /// stated after `is`, `are`, `:` or `=` (e.g. `alex@acme.com` from `"my work email is alex@acme.com"`).
     public static func redactionTerms(from facts: some Sequence<String>) -> [String] {
         var seen: Set<String> = []
         var terms: [String] = []
-        func add(_ term: String) {
-            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { return }
-            terms.append(trimmed)
-        }
-        let separators = [" is ", " are ", ": ", " = "]
         for raw in facts {
             let fact = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !fact.isEmpty else { continue }
-            add(fact)
-            for separator in separators {
+            if seen.insert(fact.lowercased()).inserted {
+                terms.append(fact)
+            }
+            for separator in redactionSeparators {
                 if let range = fact.range(of: separator, options: .caseInsensitive) {
-                    var value = String(fact[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    while let last = value.last, ".!?".contains(last) { value.removeLast() }
+                    var value = fact[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    while let last = value.last, last == "." || last == "!" || last == "?" { value.removeLast() }
                     let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if cleaned.count >= 3, !stopwords.contains(cleaned.lowercased()) {
-                        add(cleaned)
+                    if cleaned.count >= 3 {
+                        let lowerCleaned = cleaned.lowercased()
+                        if !stopwords.contains(lowerCleaned[...]), seen.insert(lowerCleaned).inserted {
+                            terms.append(cleaned)
+                        }
                     }
                 }
             }
@@ -434,75 +711,104 @@ public actor MemoryStore: MemoryStoring {
 
     // MARK: - Ranking & Matching
 
-    private static let stopwords: Set<String> = [
+    private static let stopwords: Set<Substring> = [
         "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "do", "for", "from", "have", "i", "in",
         "is", "it", "me", "my", "of", "on", "or", "our", "please", "that", "the", "their", "them", "these", "this",
         "those", "to", "us", "was", "we", "were", "with", "would", "you", "your",
     ]
 
-    private static func significantTokens(in text: String) -> [String] {
-        text.lowercased()
-            .split { !$0.isLetter && !$0.isNumber }
-            .map(String.init)
-            .filter { $0.count >= 2 && !stopwords.contains($0) }
-    }
-
-    private static func ranked(_ entries: [MemoryEntry], for query: String) -> [(entry: MemoryEntry, score: Int)] {
-        let queryTokens = Array(Set(significantTokens(in: query)))
-        let normalizedQuery = canonicalKey(query)
-        let scored = entries.enumerated().map { index, entry -> (entry: MemoryEntry, score: Int, index: Int) in
-            let score = relevanceScore(fact: entry.fact, queryTokens: queryTokens, normalizedQuery: normalizedQuery)
-            return (entry, score, index)
+    private static func forEachSignificantToken(in lowercased: String, _ body: (Substring, Int) -> Void) {
+        var index = lowercased.startIndex
+        let end = lowercased.endIndex
+        while index < end {
+            while index < end {
+                let ch = lowercased[index]
+                if ch.isLetter || ch.isNumber { break }
+                lowercased.formIndex(after: &index)
+            }
+            let tokenStart = index
+            var length = 0
+            while index < end {
+                let ch = lowercased[index]
+                if !ch.isLetter && !ch.isNumber { break }
+                length += 1
+                lowercased.formIndex(after: &index)
+            }
+            if length >= 2 {
+                let token = lowercased[tokenStart..<index]
+                if !stopwords.contains(token) {
+                    body(token, length)
+                }
+            }
         }
-        return scored.sorted { lhs, rhs in
-            if (lhs.score > 0) != (rhs.score > 0) { return lhs.score > 0 }
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            if lhs.entry.updatedAt != rhs.entry.updatedAt { return lhs.entry.updatedAt > rhs.entry.updatedAt }
-            if lhs.entry.createdAt != rhs.entry.createdAt { return lhs.entry.createdAt > rhs.entry.createdAt }
-            return lhs.index < rhs.index
-        }.map { ($0.entry, $0.score) }
     }
 
-    private static func relevanceScore(fact: String, queryTokens: [String], normalizedQuery: String) -> Int {
-        guard !queryTokens.isEmpty || !normalizedQuery.isEmpty else { return 0 }
-        let factKey = canonicalKey(fact)
+    private static func scoredHits(in indexed: [IndexedEntry], for query: CompiledQuery) -> [(index: Int, score: Int)] {
+        var hits: [(index: Int, score: Int)] = []
+        for idx in indexed.indices {
+            let score = relevanceScore(for: indexed[idx], query: query)
+            if score > 0 {
+                hits.append((idx, score))
+            }
+        }
+        if hits.count > 1 {
+            // `indexed` is already ordered by (updatedAt DESC, createdAt DESC, id ASC), so `index` breaks score ties.
+            hits.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.index < rhs.index
+            }
+        }
+        return hits
+    }
+
+    private static func relevanceScore(for indexed: IndexedEntry, query: CompiledQuery) -> Int {
         var score = 0
-        if normalizedQuery.count >= 4, factKey.contains(normalizedQuery) {
+        if query.normalizedCharCount >= 4, indexed.canonicalKey.contains(query.normalized) {
             score += 4
         }
-        let factTokens = Set(significantTokens(in: fact))
-        for token in queryTokens {
-            if factTokens.contains(token) {
+        guard !indexed.tokens.isEmpty else { return score }
+        for token in query.shortTokens where indexed.tokens.contains(token) {
+            score += 3
+        }
+        for token in query.longTokens {
+            if indexed.tokens.contains(token) {
                 score += 3
-            } else if token.count >= 4, factTokens.contains(where: { $0.hasPrefix(token) || (token.hasPrefix($0) && $0.count >= 4) }) {
+            } else if !indexed.longTokens.isEmpty,
+                      indexed.longTokens.contains(where: { $0.hasPrefix(token) || token.hasPrefix($0) }) {
                 score += 2
             }
         }
         return score
     }
 
-    private static func matchingEntries(in entries: [MemoryEntry], for query: String) -> [MemoryEntry] {
-        let normalizedQuery = canonicalKey(query)
-        guard normalizedQuery.count >= 2 else { return [] }
-        let queryTokens = significantTokens(in: query)
-        return entries.filter { entry in
-            let factKey = canonicalKey(entry.fact)
-            if factKey.contains(normalizedQuery) { return true }
-            guard !queryTokens.isEmpty else { return false }
-            let factTokens = Set(significantTokens(in: entry.fact))
-            return queryTokens.allSatisfy { token in
-                factTokens.contains(token)
-                    || (token.count >= 4 && factTokens.contains(where: { $0.hasPrefix(token) || (token.hasPrefix($0) && $0.count >= 4) }))
+    private static func matches(_ indexed: IndexedEntry, query: CompiledQuery) -> Bool {
+        if indexed.canonicalKey.contains(query.normalized) { return true }
+        guard query.hasTokens, !indexed.tokens.isEmpty else { return false }
+        for token in query.shortTokens where !indexed.tokens.contains(token) {
+            return false
+        }
+        for token in query.longTokens {
+            if indexed.tokens.contains(token) { continue }
+            guard !indexed.longTokens.isEmpty,
+                  indexed.longTokens.contains(where: { $0.hasPrefix(token) || token.hasPrefix($0) }) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func comesBefore(_ lhs: MemoryEntry, _ rhs: MemoryEntry) -> Bool {
+        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+        if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+        return withUnsafeBytes(of: lhs.id.uuid) { a in
+            withUnsafeBytes(of: rhs.id.uuid) { b in
+                memcmp(a.baseAddress!, b.baseAddress!, 16) < 0
             }
         }
     }
 
     private static func sorted(_ entries: [MemoryEntry]) -> [MemoryEntry] {
-        entries.sorted { lhs, rhs in
-            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
+        entries.sorted(by: comesBefore)
     }
 
     private static func roundToMilliseconds(_ date: Date) -> Date {
@@ -511,11 +817,14 @@ public actor MemoryStore: MemoryStoring {
 
     // MARK: - Persistence (`0600` atomic write)
 
+    private static let iso8601WithFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let iso8601WithoutFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
     private func persist() throws {
         let payload = DiskPayload(version: 1, entries: entries)
         let data: Data
         do {
-            data = try Self.makeEncoder().encode(payload)
+            data = try encoder.encode(payload)
         } catch {
             throw MemoryError.storageFailed(error.localizedDescription)
         }
@@ -543,7 +852,7 @@ public actor MemoryStore: MemoryStoring {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
-            try container.encode(date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            try container.encode(date.formatted(Self.iso8601WithFractional))
         }
         return encoder
     }
@@ -553,10 +862,10 @@ public actor MemoryStore: MemoryStoring {
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
             let string = try container.decode(String.self)
-            if let date = try? Date(string, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) {
+            if let date = try? Date(string, strategy: Self.iso8601WithFractional) {
                 return date
             }
-            if let date = try? Date(string, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: false)) {
+            if let date = try? Date(string, strategy: Self.iso8601WithoutFractional) {
                 return date
             }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date: \(string)")

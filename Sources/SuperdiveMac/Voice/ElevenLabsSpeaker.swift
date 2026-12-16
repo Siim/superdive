@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import Foundation
 import SuperdiveCore
@@ -32,8 +33,26 @@ public protocol TTSStreamTransport: Sendable {
     func stream(_ request: URLRequest) async throws -> TTSResponseStream
 }
 
-/// Live `TTSStreamTransport` backed by `URLSession.bytes(for:)`.
+/// Live `TTSStreamTransport` backed by bulk-chunk `URLSessionDataDelegate` streaming over a low-latency ephemeral session.
 public final class URLSessionTTSStreamTransport: TTSStreamTransport {
+    /// Dedicated low-latency ephemeral `URLSession` shared across requests for warm TLS/HTTP2 reuse
+    /// with zero URL cache, cookie jar, or credential storage overhead.
+    public static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.networkServiceType = .responsiveData
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 120
+        config.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: config)
+    }()
+
     private let session: URLSession
     private let firstChunkBytes: Int
     private let chunkBytes: Int
@@ -42,7 +61,7 @@ public final class URLSessionTTSStreamTransport: TTSStreamTransport {
     /// `firstChunkBytes` defaults to 1920 bytes (~40 ms of 24 kHz mono Int16 PCM) for low time-to-first-audio;
     /// subsequent chunks default to 4800 bytes (~100 ms).
     public init(
-        session: URLSession = .shared,
+        session: URLSession = URLSessionTTSStreamTransport.defaultSession,
         firstChunkBytes: Int = 1920,
         chunkBytes: Int = 4800,
         maxErrorBodyBytes: Int = 4096
@@ -55,7 +74,231 @@ public final class URLSessionTTSStreamTransport: TTSStreamTransport {
 
     private struct CancelState {
         var cancelled = false
-        var reader: Task<Void, Never>?
+        var task: URLSessionDataTask?
+    }
+
+    /// Streams bulk network `Data` buffers directly from `URLSession` without per-byte async iteration.
+    private final class StreamTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private enum Mode {
+            case awaitingResponse
+            case streamingAudio
+            case readingError
+            case discarding
+        }
+
+        private struct State {
+            var headerContinuation: CheckedContinuation<TTSResponseStream, any Error>?
+            var streamContinuation: AsyncThrowingStream<Data, any Error>.Continuation?
+            var stream: AsyncThrowingStream<Data, any Error>?
+            var mode: Mode = .awaitingResponse
+            var targetSize: Int
+            var pending = Data()
+            var streamFinished = false
+        }
+
+        private let state: Mutex<State>
+        private let chunkBytes: Int
+        private let maxErrorBodyBytes: Int
+
+        init(
+            headerContinuation: CheckedContinuation<TTSResponseStream, any Error>,
+            stream: AsyncThrowingStream<Data, any Error>,
+            streamContinuation: AsyncThrowingStream<Data, any Error>.Continuation,
+            firstChunkBytes: Int,
+            chunkBytes: Int,
+            maxErrorBodyBytes: Int
+        ) {
+            self.chunkBytes = chunkBytes
+            self.maxErrorBodyBytes = maxErrorBodyBytes
+            self.state = Mutex(State(
+                headerContinuation: headerContinuation,
+                streamContinuation: streamContinuation,
+                stream: stream,
+                targetSize: firstChunkBytes
+            ))
+            super.init()
+        }
+
+        @objc func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                let error = SuperdiveError.invalidOutput("ElevenLabs sent a non-HTTP response.")
+                let continuations = state.withLock { s -> (
+                    CheckedContinuation<TTSResponseStream, any Error>?,
+                    AsyncThrowingStream<Data, any Error>.Continuation?
+                ) in
+                    s.mode = .discarding
+                    let h = s.headerContinuation
+                    let sc = s.streamFinished ? nil : s.streamContinuation
+                    s.headerContinuation = nil
+                    s.streamContinuation = nil
+                    s.stream = nil
+                    s.streamFinished = true
+                    return (h, sc)
+                }
+                continuations.0?.resume(throwing: error)
+                continuations.1?.finish(throwing: error)
+                completionHandler(.cancel)
+                return
+            }
+
+            let statusCode = http.statusCode
+            let outcome = state.withLock { s -> (
+                header: CheckedContinuation<TTSResponseStream, any Error>?,
+                stream: AsyncThrowingStream<Data, any Error>?,
+                finishStreamNow: AsyncThrowingStream<Data, any Error>.Continuation?
+            ) in
+                let h = s.headerContinuation
+                let st = s.stream
+                s.headerContinuation = nil
+                s.stream = nil
+                if (200..<300).contains(statusCode) {
+                    s.mode = .streamingAudio
+                    return (h, st, nil)
+                } else if maxErrorBodyBytes > 0,
+                          statusCode == 400 || statusCode == 403 || statusCode == 404 || statusCode == 422 {
+                    s.mode = .readingError
+                    return (h, st, nil)
+                } else {
+                    s.mode = .discarding
+                    let sc = s.streamFinished ? nil : s.streamContinuation
+                    s.streamContinuation = nil
+                    s.streamFinished = true
+                    return (h, st, sc)
+                }
+            }
+
+            if let header = outcome.header, let stream = outcome.stream {
+                header.resume(returning: TTSResponseStream(statusCode: statusCode, chunks: stream))
+            }
+            if let sc = outcome.finishStreamNow {
+                sc.finish()
+                completionHandler(.cancel)
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        @objc func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !data.isEmpty else { return }
+            enum Action {
+                case none
+                case yield(AsyncThrowingStream<Data, any Error>.Continuation, Data)
+                case yieldAndFinishCancel(AsyncThrowingStream<Data, any Error>.Continuation, Data)
+            }
+
+            let action: Action = state.withLock { s in
+                guard !s.streamFinished, let sc = s.streamContinuation else { return .none }
+                switch s.mode {
+                case .streamingAudio:
+                    if s.pending.isEmpty, data.count >= s.targetSize {
+                        // Zero-copy pass-through directly from the network buffer.
+                        s.targetSize = chunkBytes
+                        return .yield(sc, data)
+                    }
+                    if s.pending.isEmpty {
+                        s.pending.reserveCapacity(max(s.targetSize, data.count))
+                    }
+                    s.pending.append(data)
+                    if s.pending.count >= s.targetSize {
+                        // Move out without triggering CoW mutation on a yielded buffer.
+                        let chunk = s.pending
+                        s.pending = Data()
+                        s.targetSize = chunkBytes
+                        return .yield(sc, chunk)
+                    }
+                    return .none
+
+                case .readingError:
+                    let remaining = maxErrorBodyBytes - s.pending.count
+                    if remaining > 0 {
+                        if s.pending.isEmpty, data.count <= remaining {
+                            s.pending = data
+                        } else if data.count <= remaining {
+                            s.pending.append(data)
+                        } else if s.pending.isEmpty {
+                            s.pending = Data(data.prefix(remaining))
+                        } else {
+                            s.pending.append(data.prefix(remaining))
+                        }
+                    }
+                    if s.pending.count >= maxErrorBodyBytes {
+                        let snippet = s.pending
+                        s.pending = Data()
+                        s.streamFinished = true
+                        s.streamContinuation = nil
+                        s.mode = .discarding
+                        return .yieldAndFinishCancel(sc, snippet)
+                    }
+                    return .none
+
+                case .awaitingResponse, .discarding:
+                    return .none
+                }
+            }
+
+            switch action {
+            case .none:
+                break
+            case let .yield(sc, chunk):
+                sc.yield(chunk)
+            case let .yieldAndFinishCancel(sc, snippet):
+                sc.yield(snippet)
+                sc.finish()
+                dataTask.cancel()
+            }
+        }
+
+        @objc func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            let outcome = state.withLock { s -> (
+                header: CheckedContinuation<TTSResponseStream, any Error>?,
+                stream: AsyncThrowingStream<Data, any Error>.Continuation?,
+                leftover: Data,
+                mode: Mode
+            ) in
+                let h = s.headerContinuation
+                let sc = s.streamFinished ? nil : s.streamContinuation
+                let leftover = s.pending
+                let mode = s.mode
+                s.headerContinuation = nil
+                s.streamContinuation = nil
+                s.stream = nil
+                s.pending = Data()
+                s.streamFinished = true
+                return (h, sc, leftover, mode)
+            }
+
+            if let error {
+                if let header = outcome.header {
+                    header.resume(throwing: error)
+                }
+                if let sc = outcome.stream {
+                    if outcome.mode == .readingError, !outcome.leftover.isEmpty {
+                        sc.yield(outcome.leftover)
+                        sc.finish()
+                    } else {
+                        sc.finish(throwing: error)
+                    }
+                }
+            } else {
+                if let header = outcome.header {
+                    let error = SuperdiveError.invalidOutput("ElevenLabs sent a non-HTTP response.")
+                    header.resume(throwing: error)
+                    outcome.stream?.finish(throwing: error)
+                    return
+                }
+                if let sc = outcome.stream {
+                    if !outcome.leftover.isEmpty {
+                        sc.yield(outcome.leftover)
+                    }
+                    sc.finish()
+                }
+            }
+        }
     }
 
     public func stream(_ request: URLRequest) async throws -> TTSResponseStream {
@@ -68,80 +311,46 @@ public final class URLSessionTTSStreamTransport: TTSStreamTransport {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { headerContinuation in
                 let (stream, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()
-                let reader = Task {
-                    var resumedHeader = false
-                    do {
-                        let (bytes, response) = try await session.bytes(for: request)
-                        guard let http = response as? HTTPURLResponse else {
-                            let error = SuperdiveError.invalidOutput("ElevenLabs sent a non-HTTP response.")
-                            resumedHeader = true
-                            headerContinuation.resume(throwing: error)
-                            continuation.finish(throwing: error)
-                            return
-                        }
-                        resumedHeader = true
-                        headerContinuation.resume(returning: TTSResponseStream(statusCode: http.statusCode, chunks: stream))
-
-                        guard (200..<300).contains(http.statusCode) else {
-                            if maxErrorBodyBytes > 0,
-                               http.statusCode == 400 || http.statusCode == 403 || http.statusCode == 404 || http.statusCode == 422 {
-                                var snippet = Data()
-                                snippet.reserveCapacity(min(maxErrorBodyBytes, 1024))
-                                for try await byte in bytes {
-                                    try Task.checkCancellation()
-                                    snippet.append(byte)
-                                    if snippet.count >= maxErrorBodyBytes { break }
-                                }
-                                if !snippet.isEmpty {
-                                    continuation.yield(snippet)
-                                }
-                            }
-                            continuation.finish()
-                            return
-                        }
-
-                        var targetSize = firstChunkBytes
-                        var buffer = Data()
-                        buffer.reserveCapacity(chunkBytes)
-                        for try await byte in bytes {
-                            try Task.checkCancellation()
-                            buffer.append(byte)
-                            if buffer.count >= targetSize {
-                                continuation.yield(buffer)
-                                buffer.removeAll(keepingCapacity: true)
-                                targetSize = chunkBytes
-                            }
-                        }
-                        if !buffer.isEmpty {
-                            continuation.yield(buffer)
-                        }
-                        continuation.finish()
-                    } catch {
-                        if !resumedHeader {
-                            resumedHeader = true
-                            headerContinuation.resume(throwing: error)
-                        }
-                        continuation.finish(throwing: error)
-                    }
+                if cancelState.withLock({ $0.cancelled }) {
+                    let error = CancellationError()
+                    headerContinuation.resume(throwing: error)
+                    continuation.finish(throwing: error)
+                    return
                 }
 
+                let delegate = StreamTaskDelegate(
+                    headerContinuation: headerContinuation,
+                    stream: stream,
+                    streamContinuation: continuation,
+                    firstChunkBytes: firstChunkBytes,
+                    chunkBytes: chunkBytes,
+                    maxErrorBodyBytes: maxErrorBodyBytes
+                )
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                continuation.onTermination = { _ in
+                    let activeTask = cancelState.withLock { state -> URLSessionDataTask? in
+                        state.cancelled = true
+                        return state.task
+                    }
+                    activeTask?.cancel()
+                }
+                task.resume()
+
                 let shouldCancel = cancelState.withLock { state -> Bool in
-                    state.reader = reader
+                    state.task = task
                     return state.cancelled
                 }
                 if shouldCancel {
-                    reader.cancel()
-                }
-                continuation.onTermination = { _ in
-                    reader.cancel()
+                    task.cancel()
                 }
             }
         } onCancel: {
-            let reader = cancelState.withLock { state -> Task<Void, Never>? in
+            let activeTask = cancelState.withLock { state -> URLSessionDataTask? in
                 state.cancelled = true
-                return state.reader
+                return state.task
             }
-            reader?.cancel()
+            activeTask?.cancel()
         }
     }
 }
@@ -201,20 +410,28 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
             return (s.sessionID, box)
         }
         guard let (sid, box) = snapshot else { return }
-        guard let buffer = Self.makeFloat32Buffer(fromInt16PCM: data, format: box.format) else { return }
+        let frameCount = data.count / MemoryLayout<Int16>.size
+        guard frameCount > 0,
+              let buffer = box.borrowBuffer(frameCount: AVAudioFrameCount(frameCount)),
+              Self.fillFloat32Buffer(buffer, fromInt16PCM: data, frameCount: frameCount)
+        else { return }
 
         let stillActive = state.withLock { s -> Bool in
             guard s.sessionID == sid else { return false }
             s.pendingBuffers += 1
             return true
         }
-        guard stillActive else { return }
+        guard stillActive else {
+            box.recycleBuffer(buffer)
+            return
+        }
 
         do {
             try box.enqueue(buffer) { [weak self] in
                 self?.bufferPlayed(sessionID: sid)
             }
         } catch {
+            box.recycleBuffer(buffer)
             bufferPlayed(sessionID: sid)
             throw error
         }
@@ -306,20 +523,40 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
         let frameCount = pcm.count / MemoryLayout<Int16>.size
         guard frameCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
-              let channel = buffer.floatChannelData?[0]
+              fillFloat32Buffer(buffer, fromInt16PCM: pcm, frameCount: frameCount)
         else { return nil }
+        return buffer
+    }
+
+    private static func fillFloat32Buffer(
+        _ buffer: AVAudioPCMBuffer,
+        fromInt16PCM pcm: Data,
+        frameCount: Int
+    ) -> Bool {
+        guard frameCount > 0,
+              buffer.frameCapacity >= AVAudioFrameCount(frameCount),
+              let channel = buffer.floatChannelData?[0]
+        else { return false }
 
         buffer.frameLength = AVAudioFrameCount(frameCount)
         pcm.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
+            #if _endian(little)
+            if Int(bitPattern: base) & (MemoryLayout<Int16>.alignment - 1) == 0 {
+                var invScale: Float = 1.0 / 32768.0
+                let count = vDSP_Length(frameCount)
+                vDSP_vflt16(base.assumingMemoryBound(to: Int16.self), 1, channel, 1, count)
+                vDSP_vsmul(channel, 1, &invScale, channel, 1, count)
+                return
+            }
+            #endif
+            let invScale: Float = 1.0 / 32768.0
             for i in 0..<frameCount {
-                let low = UInt16(base.load(fromByteOffset: i * 2, as: UInt8.self))
-                let high = UInt16(base.load(fromByteOffset: i * 2 + 1, as: UInt8.self))
-                let sample = Int16(bitPattern: low | (high << 8))
-                channel[i] = Float(sample) / 32768.0
+                let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i &* 2, as: Int16.self))
+                channel[i] = Float(sample) * invScale
             }
         }
-        return buffer
+        return true
     }
 
     // MARK: Private lifecycle helpers
@@ -390,11 +627,25 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
 
     // MARK: Sendable AVFoundation wrappers
 
-    /// Owns one `AVAudioEngine` + `AVAudioPlayerNode` pair for a single PCM playback session.
+    /// Owns one `AVAudioEngine` + `AVAudioPlayerNode` pair and a bounded pool of reusable `AVAudioPCMBuffer`s
+    /// for a single PCM playback session.
     private final class PCMPlayerBox: @unchecked Sendable {
+        private static let defaultBufferFrames: AVAudioFrameCount = 2400
+        private static let maxPooledBuffers = 8
+
+        private struct OwnedPCMBuffer: @unchecked Sendable {
+            let buffer: AVAudioPCMBuffer
+        }
+
+        private struct PoolState {
+            var stopped = false
+            var available: [AVAudioPCMBuffer] = []
+        }
+
         let engine: AVAudioEngine
         let node: AVAudioPlayerNode
         let format: AVAudioFormat
+        private let pool = Mutex(PoolState())
 
         init(sampleRate: Double) throws {
             let engine = AVAudioEngine()
@@ -421,11 +672,44 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
             self.format = format
         }
 
+        func borrowBuffer(frameCount: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+            let reused: AVAudioPCMBuffer? = pool.withLock { p in
+                guard !p.stopped else { return nil }
+                var bestIndex: Int?
+                var bestCapacity = AVAudioFrameCount.max
+                for (index, buffer) in p.available.enumerated() {
+                    if buffer.frameCapacity >= frameCount, buffer.frameCapacity < bestCapacity {
+                        bestIndex = index
+                        bestCapacity = buffer.frameCapacity
+                    }
+                }
+                guard let idx = bestIndex else { return nil }
+                return p.available.remove(at: idx)
+            }
+            if let reused {
+                reused.frameLength = frameCount
+                return reused
+            }
+            let capacity = max(frameCount, Self.defaultBufferFrames)
+            guard let fresh = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+            fresh.frameLength = frameCount
+            return fresh
+        }
+
+        func recycleBuffer(_ buffer: AVAudioPCMBuffer) {
+            pool.withLock { p in
+                guard !p.stopped, p.available.count < Self.maxPooledBuffers else { return }
+                p.available.append(buffer)
+            }
+        }
+
         func enqueue(_ buffer: AVAudioPCMBuffer, onPlayed: @escaping @Sendable () -> Void) throws {
             if !engine.isRunning {
                 try engine.start()
             }
-            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+            let owned = OwnedPCMBuffer(buffer: buffer)
+            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                self?.recycleBuffer(owned.buffer)
                 onPlayed()
             }
             if !node.isPlaying {
@@ -434,6 +718,10 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
         }
 
         func stop() {
+            pool.withLock { p in
+                p.stopped = true
+                p.available.removeAll(keepingCapacity: false)
+            }
             node.stop()
             engine.stop()
         }
@@ -707,16 +995,36 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
                 guard isCurrent(gen) else { break }
                 guard !chunk.isEmpty else { continue }
 
-                var frame = Data()
+                let frame: Data
                 if let carry = pendingByte {
-                    frame.reserveCapacity(chunk.count + 1)
-                    frame.append(carry)
-                    pendingByte = nil
-                }
-                frame.append(chunk)
-
-                if frame.count % 2 != 0 {
-                    pendingByte = frame.popLast()
+                    let total = chunk.count + 1
+                    let evenCount = total & ~1
+                    let takeFromChunk = evenCount - 1
+                    if total & 1 != 0 {
+                        pendingByte = chunk[chunk.index(before: chunk.endIndex)]
+                    } else {
+                        pendingByte = nil
+                    }
+                    var combined = Data(capacity: evenCount)
+                    combined.append(carry)
+                    if takeFromChunk > 0 {
+                        chunk.withUnsafeBytes { raw in
+                            guard let base = raw.baseAddress else { return }
+                            combined.append(base.assumingMemoryBound(to: UInt8.self), count: takeFromChunk)
+                        }
+                    }
+                    frame = combined
+                } else if chunk.count & 1 == 0 {
+                    // Zero-copy fast path for aligned chunks.
+                    frame = chunk
+                } else if chunk.count == 1 {
+                    pendingByte = chunk[chunk.startIndex]
+                    continue
+                } else {
+                    // Zero-copy slice dropping only the stray odd trailing byte.
+                    let lastIndex = chunk.index(before: chunk.endIndex)
+                    pendingByte = chunk[lastIndex]
+                    frame = chunk[chunk.startIndex..<lastIndex]
                 }
                 guard !frame.isEmpty else { continue }
 
@@ -755,9 +1063,19 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
         generation gen: UInt64
     ) async throws {
         var audio = Data()
+        var reserved = false
         for try await chunk in chunks {
             guard isCurrent(gen) else { return }
-            audio.append(chunk)
+            guard !chunk.isEmpty else { continue }
+            if audio.isEmpty {
+                audio = chunk
+            } else {
+                if !reserved {
+                    audio.reserveCapacity(max(audio.count + chunk.count, 32_768))
+                    reserved = true
+                }
+                audio.append(chunk)
+            }
         }
         guard !audio.isEmpty, isCurrent(gen) else { return }
 
@@ -807,9 +1125,17 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
                 let remaining = limit - data.count
                 guard remaining > 0 else { break }
                 if chunk.count <= remaining {
-                    data.append(chunk)
+                    if data.isEmpty {
+                        data = chunk
+                    } else {
+                        data.append(chunk)
+                    }
                 } else {
-                    data.append(chunk.prefix(remaining))
+                    if data.isEmpty {
+                        data = Data(chunk.prefix(remaining))
+                    } else {
+                        data.append(chunk.prefix(remaining))
+                    }
                     break
                 }
             }

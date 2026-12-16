@@ -470,6 +470,10 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     public func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool {
         store.hasChanged(in: region, since: sequence)
     }
+
+    public func dirtyRect(since sequence: UInt64) async -> CGRect? {
+        store.dirtyRect(since: sequence)
+    }
 }
 
 // MARK: - Hot-path SCStreamOutput bridge (serial .userInteractive queue, zero actor hops)

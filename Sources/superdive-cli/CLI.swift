@@ -15,6 +15,7 @@ struct CLI {
             case "point": try await PointCommand.run(Options(rest))
             case "run": exit(try await RunCommand.run(Options(rest)))
             case "bench": try await BenchCommand.run(Options(rest))
+            case "benchmark": try await BenchmarkCommand.run(args: rest)
             case "listen": exit(try await ListenCommand.run(Options(rest)))
             case "bgcheck": exit(await BGCheckCommand.run(rest))
             case "eval": exit(try await EvalCommand.run(rest))
@@ -42,6 +43,7 @@ struct CLI {
                                              and click times (clicks only a pad of its own under the pointer)
         \(BGCheckCommand.usage)
         \(EvalCommand.usage)
+        \(BenchmarkCommand.usage)
 
         Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
         """)

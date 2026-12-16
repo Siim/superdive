@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 
 /// What the local voice-activity gate saw. Times are when the audio was captured, not when it was processed.
 public enum VoiceActivity: Sendable, Equatable {
@@ -21,6 +24,13 @@ public struct SpeechGateConfig: Sendable, Equatable {
     public var snrRatio: Float = 3.2
     /// ... and at least this (about -48 dBFS), so a silent room's thermal noise is never amplified into speech.
     public var minSpeechRMS: Float = 0.004
+    /// Stricter speech-band RMS floor (~-36 dBFS) applied while Superdive's own TTS speaker is actively talking so
+    /// ambient room noise and speaker bleed do not open the mic gate or interrupt voice feedback.
+    public var selfSpeakingMinSpeechRMS: Float = 0.016
+    /// Stricter SNR multiple (~14 dB) applied while Superdive's own TTS speaker is actively talking.
+    public var selfSpeakingSNRRatio: Float = 5.0
+    /// Consecutive speech frames (120 ms) required to open the gate while Superdive is actively talking.
+    public var selfSpeakingOnsetFrames: Int = 6
     /// Speech-band RMS over full-band RMS. Low-frequency hum and desk thumps fall below it.
     public var minBandRatio: Float = 0.25
     /// Zero crossings of the band-passed signal, per second.
@@ -50,11 +60,18 @@ public struct SpeechGateConfig: Sendable, Equatable {
 public struct SpeechBandVAD: Sendable {
     public let config: SpeechGateConfig
     private var sampleRate: Double = 0
-    private var b0: Float = 0, b2: Float = 0, a1: Float = 0, a2: Float = 0
+    private var b0: Float = 0, negA1: Float = 0, negA2: Float = 0
     private var z1: Float = 0, z2: Float = 0
-    private var previous: Float = 0
+    private var previousNonNeg: Int = 1
     private(set) public var noiseFloor: Float = 0
+    /// Raised while Superdive itself is speaking TTS out of speakers so background noise and bleed don't trip the gate.
+    public var selfSpeakingBoost: Bool = false
     private var hasFloor = false
+    private var cachedAlphaRate: Double = 0
+    private var cachedAlphaCount: Int = 0
+    private var alphaFall: Float = 0
+    private var alphaRise: Float = 0
+    private var alphaRiseInSpeech: Float = 0
 
     public init(config: SpeechGateConfig = SpeechGateConfig()) {
         self.config = config
@@ -62,42 +79,97 @@ public struct SpeechBandVAD: Sendable {
 
     /// Whether one frame of mono samples sounds like speech. A new sample rate starts the filter afresh.
     public mutating func isSpeech(_ frame: UnsafeBufferPointer<Float>, sampleRate rate: Double) -> Bool {
-        guard frame.count > 0, rate > 0 else { return false }
+        let count = frame.count
+        guard count > 0, rate > 0, let base = frame.baseAddress else { return false }
         configure(rate)
-        var full: Float = 0, band: Float = 0
-        var crossings = 0
-        var w1 = z1, w2 = z2, last = previous
-        for x in frame {
-            full += x * x
-            // Direct form II transposed; b1 is 0 for a constant-skirt band-pass.
-            let y = b0 * x + w1
-            w1 = -a1 * y + w2
-            w2 = b2 * x - a2 * y
-            band += y * y
-            if (y >= 0) != (last >= 0) { crossings += 1 }
-            last = y
+
+        let fullRMS: Float
+        #if canImport(Accelerate)
+        var rms: Float = 0
+        vDSP_rmsqv(base, 1, &rms, vDSP_Length(count))
+        fullRMS = rms
+        #else
+        var fullSum: Float = 0
+        var j = 0
+        let simdEnd = count & ~7
+        if simdEnd > 0 {
+            var acc = SIMD8<Float>.zero
+            while j < simdEnd {
+                let v = SIMD8<Float>(
+                    base[j], base[j &+ 1], base[j &+ 2], base[j &+ 3],
+                    base[j &+ 4], base[j &+ 5], base[j &+ 6], base[j &+ 7]
+                )
+                acc.addProduct(v, v)
+                j &+= 8
+            }
+            fullSum = acc.sum()
         }
-        z1 = w1; z2 = w2; previous = last
-        let count = Float(frame.count)
-        let fullRMS = (full / count).squareRoot()
-        let bandRMS = (band / count).squareRoot()
-        let crossingHz = Double(crossings) * rate / (2 * Double(frame.count))
+        while j < count {
+            let x = base[j]
+            fullSum += x * x
+            j &+= 1
+        }
+        fullRMS = (fullSum / Float(count)).squareRoot()
+        #endif
+
+        let b0 = self.b0
+        let negA1 = self.negA1
+        let negA2 = self.negA2
+        var band: Float = 0
+        var crossings = 0
+        var w1 = z1
+        var w2 = z2
+        var lastNonNeg = previousNonNeg
+
+        var i = 0
+        while i < count {
+            let x = base[i]
+            // Direct form II transposed; b1 is 0 and b2 == -b0 for a constant-skirt band-pass.
+            let b0x = b0 * x
+            let y = b0x + w1
+            w1 = negA1 * y + w2
+            w2 = negA2 * y - b0x
+            band += y * y
+            let nonNeg: Int = y >= 0 ? 1 : 0
+            crossings &+= nonNeg ^ lastNonNeg
+            lastNonNeg = nonNeg
+            i &+= 1
+        }
+        z1 = w1
+        z2 = w2
+        previousNonNeg = lastNonNeg
+
+        let bandRMS = (band / Float(count)).squareRoot()
+        let crossingHz = Double(crossings) * rate / (2 * Double(count))
         let ratio = fullRMS > 1e-7 ? bandRMS / fullRMS : 0
         if !hasFloor {
             noiseFloor = min(0.02, max(0.0008, bandRMS))
             hasFloor = true
         }
-        let threshold = max(config.minSpeechRMS, noiseFloor * config.snrRatio)
+        let effectiveMinRMS = selfSpeakingBoost ? max(config.minSpeechRMS, config.selfSpeakingMinSpeechRMS) : config.minSpeechRMS
+        let effectiveSNR = selfSpeakingBoost ? max(config.snrRatio, config.selfSpeakingSNRRatio) : config.snrRatio
+        let threshold = max(effectiveMinRMS, noiseFloor * effectiveSNR)
         let speech = bandRMS >= threshold && ratio >= config.minBandRatio && config.crossingRate.contains(crossingHz)
-        adaptFloor(to: bandRMS, speech: speech, frameSeconds: Double(frame.count) / rate)
+        adaptFloor(to: bandRMS, speech: speech, frameCount: count, sampleRate: rate)
         return speech
     }
 
-    private mutating func adaptFloor(to level: Float, speech: Bool, frameSeconds: Double) {
-        let tau: Duration = level < noiseFloor ? config.floorFall : (speech ? config.floorRiseInSpeech : config.floorRise)
-        let seconds = Double(tau.components.seconds) + Double(tau.components.attoseconds) / 1e18
-        let alpha = Float(1 - exp(-frameSeconds / max(seconds, 1e-3)))
+    private mutating func adaptFloor(to level: Float, speech: Bool, frameCount: Int, sampleRate rate: Double) {
+        if frameCount != cachedAlphaCount || rate != cachedAlphaRate {
+            cachedAlphaCount = frameCount
+            cachedAlphaRate = rate
+            let frameSeconds = Double(frameCount) / rate
+            alphaFall = Self.smoothingAlpha(frameSeconds: frameSeconds, tau: config.floorFall)
+            alphaRise = Self.smoothingAlpha(frameSeconds: frameSeconds, tau: config.floorRise)
+            alphaRiseInSpeech = Self.smoothingAlpha(frameSeconds: frameSeconds, tau: config.floorRiseInSpeech)
+        }
+        let alpha = level < noiseFloor ? alphaFall : (speech ? alphaRiseInSpeech : alphaRise)
         noiseFloor = min(0.05, max(0.0005, noiseFloor + (level - noiseFloor) * alpha))
+    }
+
+    private static func smoothingAlpha(frameSeconds: Double, tau: Duration) -> Float {
+        let seconds = Double(tau.components.seconds) + Double(tau.components.attoseconds) / 1e18
+        return Float(1 - exp(-frameSeconds / max(seconds, 1e-3)))
     }
 
     private mutating func configure(_ rate: Double) {
@@ -110,10 +182,11 @@ public struct SpeechBandVAD: Sendable {
         let alpha = sin(w0) / (2 * q)
         let a0 = 1 + alpha
         b0 = Float(alpha / a0)
-        b2 = Float(-alpha / a0)
-        a1 = Float(-2 * cos(w0) / a0)
-        a2 = Float((1 - alpha) / a0)
-        z1 = 0; z2 = 0; previous = 0
+        negA1 = Float(2 * cos(w0) / a0)
+        negA2 = Float(-(1 - alpha) / a0)
+        z1 = 0
+        z2 = 0
+        previousNonNeg = 1
     }
 }
 
@@ -126,6 +199,7 @@ public struct SpeechGate<Payload: Sendable>: Sendable {
         /// Buffers to send now, oldest first.
         public var pass: [Payload] = []
         public var activity: [VoiceActivity] = []
+        public init() {}
     }
 
     public let config: SpeechGateConfig
@@ -133,7 +207,12 @@ public struct SpeechGate<Payload: Sendable>: Sendable {
     /// Samples of a frame not yet complete, carried into the next buffer.
     private var partial: [Float] = []
     private var partialRate: Double = 0
-    private var ring: [(payload: Payload, duration: Duration)] = []
+    private var cachedFrameLength = 1
+    private var cachedFrameDuration: Duration = .zero
+    /// Circular pre-roll ring: O(1) push/pop with zero array shifting and immediate payload release on eviction.
+    private var ring: [(payload: Payload, duration: Duration)?] = []
+    private var ringHead = 0
+    private var ringCount = 0
     private var ringDuration: Duration = .zero
     private var run = 0
     private var runStart: ContinuousClock.Instant?
@@ -141,14 +220,22 @@ public struct SpeechGate<Payload: Sendable>: Sendable {
     private var lastSpeech: ContinuousClock.Instant?
     private var stopReported = true
     public private(set) var isOpen = false
+    public private(set) var isSelfSpeaking = false
 
     public init(config: SpeechGateConfig = SpeechGateConfig()) {
         self.config = config
         vad = SpeechBandVAD(config: config)
     }
 
+    /// Tightens the gate's RMS, SNR, and onset thresholds while Superdive is actively speaking voice feedback so
+    /// background noise and speaker reverb don't falsely open the mic or cut off TTS playback.
+    public mutating func setSelfSpeaking(_ active: Bool) {
+        isSelfSpeaking = active
+        vad.selfSpeakingBoost = active
+    }
+
     /// The buffers held back as pre-roll, for tests: never more than `preRoll` of audio plus one buffer.
-    public var heldBack: Int { ring.count }
+    public var heldBack: Int { ringCount }
 
     /// Feeds one buffer of mono `samples` at `sampleRate`, whose last sample was captured at `end`. `payload` is what
     /// is passed on for it.
@@ -157,46 +244,111 @@ public struct SpeechGate<Payload: Sendable>: Sendable {
         var output = Output()
         guard sampleRate > 0 else { return output }
         if sampleRate != partialRate {
-            partial.removeAll()
+            partial.removeAll(keepingCapacity: true)
             partialRate = sampleRate
+            cachedFrameLength = max(1, Int((seconds(config.frame) * sampleRate).rounded()))
+            cachedFrameDuration = Duration.seconds(Double(cachedFrameLength) / sampleRate)
         }
-        let frameLength = max(1, Int((seconds(config.frame) * sampleRate).rounded()))
-        let frameDuration = Duration.seconds(Double(frameLength) / sampleRate)
+        let frameLength = cachedFrameLength
+        let frameDuration = cachedFrameDuration
         let bufferDuration = Duration.seconds(Double(samples.count) / sampleRate)
         // Where the carried-over samples began, so frame times line up with the audio.
-        var frameStart = end - bufferDuration - .seconds(Double(partial.count) / sampleRate)
+        var frameStart = partial.isEmpty
+            ? end - bufferDuration
+            : end - bufferDuration - .seconds(Double(partial.count) / sampleRate)
         let wasOpen = isOpen
-        var index = 0
-        while partial.count + (samples.count - index) >= frameLength {
-            let take = frameLength - partial.count
-            partial.append(contentsOf: samples[index..<index + take])
-            index += take
-            let frameEnd = frameStart + frameDuration
-            let speech = partial.withUnsafeBufferPointer { vad.isSpeech($0, sampleRate: sampleRate) }
-            step(speech: speech, start: frameStart, end: frameEnd, output: &output)
-            partial.removeAll(keepingCapacity: true)
-            frameStart = frameEnd
+
+        if let base = samples.baseAddress, samples.count > 0 {
+            let sampleCount = samples.count
+            var index = 0
+            if !partial.isEmpty {
+                let needed = frameLength - partial.count
+                if sampleCount >= needed {
+                    partial.append(contentsOf: UnsafeBufferPointer(start: base, count: needed))
+                    index = needed
+                    let frameEnd = frameStart + frameDuration
+                    let speech = partial.withUnsafeBufferPointer { vad.isSpeech($0, sampleRate: sampleRate) }
+                    step(speech: speech, start: frameStart, end: frameEnd, output: &output)
+                    partial.removeAll(keepingCapacity: true)
+                    frameStart = frameEnd
+                } else {
+                    partial.append(contentsOf: samples)
+                    index = sampleCount
+                }
+            }
+            while sampleCount - index >= frameLength {
+                let slice = UnsafeBufferPointer(start: base.advanced(by: index), count: frameLength)
+                index += frameLength
+                let frameEnd = frameStart + frameDuration
+                let speech = vad.isSpeech(slice, sampleRate: sampleRate)
+                step(speech: speech, start: frameStart, end: frameEnd, output: &output)
+                frameStart = frameEnd
+            }
+            if index < sampleCount {
+                if partial.capacity < frameLength {
+                    partial.reserveCapacity(frameLength)
+                }
+                partial.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: index), count: sampleCount - index))
+            }
         }
-        if index < samples.count { partial.append(contentsOf: samples[index...]) }
 
         if isOpen || wasOpen {
             if !wasOpen {
                 // The onset: the pre-roll goes first, then this buffer (which holds the onset).
-                output.pass = ring.map(\.payload)
-                ring.removeAll()
+                output.pass.reserveCapacity(ringCount + 1)
+                let capacity = ring.count
+                var idx = ringHead
+                for _ in 0..<ringCount {
+                    if let entry = ring[idx] {
+                        output.pass.append(entry.payload)
+                        ring[idx] = nil
+                    }
+                    idx += 1
+                    if idx == capacity { idx = 0 }
+                }
+                ringHead = 0
+                ringCount = 0
                 ringDuration = .zero
             }
             output.pass.append(payload)
         } else {
-            ring.append((payload, bufferDuration))
-            ringDuration += bufferDuration
-            // Keep the newest buffers covering `preRoll`: drop the oldest while the rest still cover it.
-            while let first = ring.first, ringDuration - first.duration >= config.preRoll {
-                ring.removeFirst()
-                ringDuration -= first.duration
-            }
+            pushPreRoll(payload, duration: bufferDuration)
         }
         return output
+    }
+
+    private mutating func pushPreRoll(_ payload: Payload, duration: Duration) {
+        if ringCount == ring.count {
+            let newCapacity = max(8, ring.count * 2)
+            var grown: [(payload: Payload, duration: Duration)?] = Array(repeating: nil, count: newCapacity)
+            if ringCount > 0 {
+                let oldCapacity = ring.count
+                for i in 0..<ringCount {
+                    var idx = ringHead + i
+                    if idx >= oldCapacity { idx -= oldCapacity }
+                    grown[i] = ring[idx]
+                }
+            }
+            ring = grown
+            ringHead = 0
+        }
+        var tail = ringHead + ringCount
+        if tail >= ring.count { tail -= ring.count }
+        ring[tail] = (payload, duration)
+        ringCount += 1
+        ringDuration += duration
+
+        // Keep the newest buffers covering `preRoll`: drop the oldest while the rest still cover it.
+        while ringCount > 0, let first = ring[ringHead], ringDuration - first.duration >= config.preRoll {
+            ring[ringHead] = nil
+            ringHead += 1
+            if ringHead == ring.count { ringHead = 0 }
+            ringCount -= 1
+            ringDuration -= first.duration
+        }
+        if ringCount == 0 {
+            ringHead = 0
+        }
     }
 
     private mutating func step(speech: Bool, start: ContinuousClock.Instant, end: ContinuousClock.Instant,
@@ -204,7 +356,8 @@ public struct SpeechGate<Payload: Sendable>: Sendable {
         if speech {
             if run == 0 { runStart = start }
             run += 1
-            if run >= config.onsetFrames {
+            let requiredOnset = isSelfSpeaking ? max(config.onsetFrames, config.selfSpeakingOnsetFrames) : config.onsetFrames
+            if run >= requiredOnset {
                 lastSpeech = end
                 if !speaking {
                     speaking = true
@@ -240,9 +393,11 @@ public struct SpeechGate<Payload: Sendable>: Sendable {
 
     /// Forgets the pre-roll and the speech state, e.g. when the microphone stops. The noise floor is kept.
     public mutating func reset() {
-        ring.removeAll()
+        ring.removeAll(keepingCapacity: false)
+        ringHead = 0
+        ringCount = 0
         ringDuration = .zero
-        partial.removeAll()
+        partial.removeAll(keepingCapacity: false)
         run = 0
         runStart = nil
         speaking = false

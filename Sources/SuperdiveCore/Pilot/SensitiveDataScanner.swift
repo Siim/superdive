@@ -78,24 +78,241 @@ public enum SensitiveDataScanner {
         }
     }
 
+    // MARK: - Single-Pass UTF-8 Pre-Filter
+
+    private struct ScanFlags: OptionSet, Sendable {
+        let rawValue: UInt32
+
+        static let skDash     = ScanFlags(rawValue: 1 << 0)
+        static let skUnder    = ScanFlags(rawValue: 1 << 1)
+        static let rkUnder    = ScanFlags(rawValue: 1 << 2)
+        static let aws        = ScanFlags(rawValue: 1 << 3)
+        static let ghClassic  = ScanFlags(rawValue: 1 << 4)
+        static let ghPat      = ScanFlags(rawValue: 1 << 5)
+        static let xox        = ScanFlags(rawValue: 1 << 6)
+        static let google     = ScanFlags(rawValue: 1 << 7)
+        static let eyJ        = ScanFlags(rawValue: 1 << 8)
+        static let bearer     = ScanFlags(rawValue: 1 << 9)
+        static let kvKeyword  = ScanFlags(rawValue: 1 << 10)
+        static let passKey    = ScanFlags(rawValue: 1 << 11)
+        static let pinKey     = ScanFlags(rawValue: 1 << 12)
+        static let cvvKey     = ScanFlags(rawValue: 1 << 13)
+        static let ibanStart  = ScanFlags(rawValue: 1 << 14)
+
+        static let anyToken: ScanFlags = [
+            .skDash, .skUnder, .rkUnder, .aws, .ghClassic, .ghPat, .xox, .google, .eyJ, .bearer,
+        ]
+    }
+
+    private struct ScanProfile: Sendable {
+        var byteCount: Int = 0
+        var digitCount: Int = 0
+        var maxDigitRun: Int = 0
+        var hyphenCount: Int = 0
+        var hasFiveDashes: Bool = false
+        var hasUnderscore: Bool = false
+        var hasDot: Bool = false
+        var hasColonOrEquals: Bool = false
+        var hasSpaceOrTab: Bool = false
+        var hasNonASCII: Bool = false
+        var flags: ScanFlags = []
+
+        @inline(__always) var mayHavePrivateKey: Bool { hasFiveDashes && byteCount >= 27 }
+        @inline(__always) var mayHaveToken: Bool { byteCount >= 15 && !flags.isDisjoint(with: .anyToken) }
+        @inline(__always) var mayHaveIBAN: Bool { byteCount >= 15 && digitCount >= 8 && flags.contains(.ibanStart) }
+        @inline(__always) var mayHaveCard: Bool { digitCount >= 13 }
+        @inline(__always) var mayHaveSSN: Bool { byteCount >= 11 && digitCount >= 9 && hyphenCount >= 2 && maxDigitRun >= 4 }
+        @inline(__always) var mayHaveEstonianID: Bool { maxDigitRun >= 11 }
+        @inline(__always) var mayHaveKVSecret: Bool { hasColonOrEquals && byteCount >= 10 && flags.contains(.kvKeyword) }
+        @inline(__always) var mayHaveIsSecret: Bool { hasSpaceOrTab && byteCount >= 12 && flags.contains(.passKey) }
+        @inline(__always) var mayHavePIN: Bool {
+            byteCount >= 8 && (maxDigitRun >= 4 || hasNonASCII) && (flags.contains(.pinKey) || flags.contains(.passKey))
+        }
+        @inline(__always) var mayHaveCVV: Bool {
+            byteCount >= 7 && (maxDigitRun >= 3 || hasNonASCII) && flags.contains(.cvvKey)
+        }
+        @inline(__always) var mayHavePassword: Bool { mayHaveKVSecret || mayHaveIsSecret || mayHavePIN || mayHaveCVV }
+        @inline(__always) var mayHaveNationalID: Bool { mayHaveSSN || mayHaveEstonianID }
+        @inline(__always) var mayHaveAnything: Bool {
+            mayHavePrivateKey || mayHaveToken || mayHaveIBAN || mayHaveCard || mayHaveNationalID || mayHavePassword
+        }
+    }
+
+    /// One-pass UTF-8 byte scan computing sound necessary conditions for every detector (zero false negatives).
+    private static func profileUTF8(of text: String) -> ScanProfile {
+        var profile = ScanProfile()
+        var digitRun = 0
+        var dashRun = 0
+        var w4: UInt32 = 0
+        var w4Lower: UInt32 = 0
+
+        for b in text.utf8 {
+            profile.byteCount += 1
+
+            if b >= 0x30 && b <= 0x39 {
+                profile.digitCount += 1
+                digitRun += 1
+                if digitRun > profile.maxDigitRun { profile.maxDigitRun = digitRun }
+                dashRun = 0
+                // Check for IBAN start: [A-Z][A-Z][0-9][0-9] or [a-z][a-z][0-9][0-9] with a known country code.
+                if digitRun == 2 {
+                    let b0 = (w4 >> 16) & 0xFF
+                    let b1 = (w4 >> 8) & 0xFF
+                    let bothUpper = b0 >= 65 && b0 <= 90 && b1 >= 65 && b1 <= 90
+                    let bothLower = b0 >= 97 && b0 <= 122 && b1 >= 97 && b1 <= 122
+                    if bothUpper || bothLower {
+                        let u0 = Int((b0 & 0xDF) - 65)
+                        let u1 = Int((b1 & 0xDF) - 65)
+                        if ibanLengthTable[u0 * 26 + u1] != 0 {
+                            profile.flags.insert(.ibanStart)
+                        }
+                    }
+                }
+            } else {
+                digitRun = 0
+                if b == 0x2D { // '-'
+                    profile.hyphenCount += 1
+                    dashRun += 1
+                    if dashRun >= 5 { profile.hasFiveDashes = true }
+                } else {
+                    dashRun = 0
+                    if b == 0x5F { profile.hasUnderscore = true }
+                    else if b == 0x2E { profile.hasDot = true }
+                    else if b == 0x3A || b == 0x3D { profile.hasColonOrEquals = true }
+                    else if b == 0x20 || b == 0x09 { profile.hasSpaceOrTab = true }
+                    else if b >= 0x80 { profile.hasNonASCII = true }
+                }
+            }
+
+            w4 = (w4 << 8) | UInt32(b)
+            w4Lower = (w4Lower << 8) | UInt32(b | 0x20)
+
+            let w3 = w4 & 0x00FF_FFFF
+            switch w3 {
+            case 0x73_6B_2D: profile.flags.insert(.skDash)   // "sk-"
+            case 0x73_6B_5F: profile.flags.insert(.skUnder)  // "sk_"
+            case 0x72_6B_5F: profile.flags.insert(.rkUnder)  // "rk_"
+            case 0x78_6F_78: profile.flags.insert(.xox)      // "xox"
+            case 0x65_79_4A: profile.flags.insert(.eyJ)      // "eyJ"
+            default: break
+            }
+
+            switch w4 {
+            case 0x41_4B_49_41, 0x41_53_49_41: profile.flags.insert(.aws)       // "AKIA", "ASIA"
+            case 0x41_49_7A_61: profile.flags.insert(.google)                   // "AIza"
+            case 0x67_68_70_5F, 0x67_68_6F_5F, 0x67_68_75_5F, 0x67_68_73_5F, 0x67_68_72_5F:
+                profile.flags.insert(.ghClassic)                                // "gh[pousr]_"
+            case 0x67_69_74_68: profile.flags.insert(.ghPat)                    // "gith"
+            default: break
+            }
+
+            let w3Lower = w4Lower & 0x00FF_FFFF
+            switch w3Lower {
+            case 0x61_70_69: profile.flags.insert(.kvKeyword)                   // "api"
+            case 0x70_69_6E: profile.flags.insert(.pinKey)                      // "pin"
+            case 0x63_76_76, 0x63_76_63, 0x63_73_63: profile.flags.insert(.cvvKey) // "cvv", "cvc", "csc"
+            default: break
+            }
+
+            switch w4Lower {
+            case 0x62_65_61_72: profile.flags.insert(.bearer)                   // "bear"
+            case 0x70_61_73_73: profile.flags.insert([.kvKeyword, .passKey])    // "pass"
+            case 0x73_65_63_72, 0x61_63_63_65, 0x61_75_74_68, 0x70_72_69_76:
+                profile.flags.insert(.kvKeyword)                                // "secr", "acce", "auth", "priv"
+            default: break
+            }
+
+            // Preserve ICU case-insensitive folding for U+017F ('ſ' -> 's') and U+212A ('K' -> 'k').
+            if b >= 0x80 {
+                if (w4 & 0xFFFF) == 0xC5_BF {
+                    profile.flags.insert([.kvKeyword, .passKey, .cvvKey])
+                } else if w3 == 0xE2_84_AA {
+                    profile.flags.insert(.kvKeyword)
+                }
+            }
+        }
+
+        return profile
+    }
+
     // MARK: - Public API
 
     /// Scans `text` locally for sensitive data and returns non-overlapping matches in source order.
     public static func scan(_ text: String) -> [Match] {
         guard !text.isEmpty else { return [] }
+        let profile = profileUTF8(of: text)
+        guard profile.mayHaveAnything else { return [] }
+
         var raw: [Match] = []
-        raw.append(contentsOf: scanPrivateKeys(in: text))
-        raw.append(contentsOf: scanAPIKeysAndTokens(in: text))
-        raw.append(contentsOf: scanIBANs(in: text))
-        raw.append(contentsOf: scanCardNumbers(in: text))
-        raw.append(contentsOf: scanNationalIDs(in: text))
-        raw.append(contentsOf: scanPasswordAssignments(in: text))
+        var cachedFullRange: NSRange?
+        func fullNSRange() -> NSRange {
+            if let existing = cachedFullRange { return existing }
+            let computed = NSRange(text.startIndex..., in: text)
+            cachedFullRange = computed
+            return computed
+        }
+
+        if profile.mayHavePrivateKey {
+            scanPrivateKeys(in: text, fullRange: fullNSRange(), into: &raw)
+        }
+        if profile.mayHaveToken {
+            scanAPIKeysAndTokens(in: text, profile: profile, fullRange: fullNSRange(), into: &raw)
+        }
+        if profile.mayHaveIBAN {
+            scanIBANs(in: text, isASCII: !profile.hasNonASCII, into: &raw)
+        }
+        if profile.mayHaveCard {
+            scanCardNumbers(in: text, isASCII: !profile.hasNonASCII, into: &raw)
+        }
+        if profile.mayHaveNationalID {
+            scanNationalIDs(in: text, profile: profile, fullRange: fullNSRange(), into: &raw)
+        }
+        if profile.mayHavePassword {
+            scanPasswordAssignments(in: text, profile: profile, fullRange: fullNSRange(), into: &raw)
+        }
         return resolveOverlaps(raw, in: text)
     }
 
     /// Whether `text` contains any sensitive data match.
     public static func containsSensitiveData(_ text: String) -> Bool {
-        !scan(text).isEmpty
+        guard !text.isEmpty else { return false }
+        let profile = profileUTF8(of: text)
+        guard profile.mayHaveAnything else { return false }
+
+        var probe: [Match] = []
+        var cachedFullRange: NSRange?
+        func fullNSRange() -> NSRange {
+            if let existing = cachedFullRange { return existing }
+            let computed = NSRange(text.startIndex..., in: text)
+            cachedFullRange = computed
+            return computed
+        }
+
+        if profile.mayHaveCard {
+            scanCardNumbers(in: text, isASCII: !profile.hasNonASCII, into: &probe)
+            if !probe.isEmpty { return true }
+        }
+        if profile.mayHaveIBAN {
+            scanIBANs(in: text, isASCII: !profile.hasNonASCII, into: &probe)
+            if !probe.isEmpty { return true }
+        }
+        if profile.mayHavePrivateKey {
+            scanPrivateKeys(in: text, fullRange: fullNSRange(), into: &probe)
+            if !probe.isEmpty { return true }
+        }
+        if profile.mayHaveToken {
+            scanAPIKeysAndTokens(in: text, profile: profile, fullRange: fullNSRange(), into: &probe)
+            if !probe.isEmpty { return true }
+        }
+        if profile.mayHaveNationalID {
+            scanNationalIDs(in: text, profile: profile, fullRange: fullNSRange(), into: &probe)
+            if !probe.isEmpty { return true }
+        }
+        if profile.mayHavePassword {
+            scanPasswordAssignments(in: text, profile: profile, fullRange: fullNSRange(), into: &probe)
+            if !probe.isEmpty { return true }
+        }
+        return false
     }
 
     /// Replaces every sensitive match in `text` with its safely masked `redactionTag`. Idempotent.
@@ -103,7 +320,7 @@ public enum SensitiveDataScanner {
         let matches = scan(text)
         guard !matches.isEmpty else { return text }
         var result = ""
-        result.reserveCapacity(text.count)
+        result.reserveCapacity(text.utf8.count)
         var cursor = text.startIndex
         for match in matches {
             if match.range.lowerBound > cursor {
@@ -150,6 +367,7 @@ public enum SensitiveDataScanner {
             return lhs.range.lowerBound < rhs.range.lowerBound
         }
         var kept: [Match] = []
+        kept.reserveCapacity(ranked.count)
         for candidate in ranked {
             let overlaps = kept.contains { existing in
                 candidate.range.lowerBound < existing.range.upperBound
@@ -162,29 +380,116 @@ public enum SensitiveDataScanner {
 
     // MARK: - 1. Payment Card Numbers (Luhn + BIN)
 
-    private static func scanCardNumbers(in text: String) -> [Match] {
-        var matches: [Match] = []
+    private struct CardGroup {
+        var lowerBound: String.Index
+        var upperBound: String.Index
+        var digitCount: Int
+        /// 0 = none, 0x20 = space, 0x2D = hyphen
+        var separatorBefore: UInt8
+    }
+
+    private static func scanCardNumbers(in text: String, isASCII: Bool, into matches: inout [Match]) {
+        if isASCII {
+            scanCardNumbersASCII(in: text, into: &matches)
+        } else {
+            scanCardNumbersUnicode(in: text, into: &matches)
+        }
+    }
+
+    private static func scanCardNumbersASCII(in text: String, into matches: inout [Match]) {
+        let utf8 = text.utf8
+        let start = utf8.startIndex
+        let end = utf8.endIndex
+        var index = start
+        var groups: [CardGroup] = []
+
+        while index < end {
+            guard isASCIIDigitByte(utf8[index]) else {
+                utf8.formIndex(after: &index)
+                continue
+            }
+
+            let runStart = index
+            groups.removeAll(keepingCapacity: true)
+            var sepBefore: UInt8 = 0
+            var cursor = index
+            var totalDigits = 0
+            var hasHyphen = false
+            var hasSpace = false
+
+            while cursor < end, isASCIIDigitByte(utf8[cursor]) {
+                let gStart = cursor
+                while cursor < end, isASCIIDigitByte(utf8[cursor]) {
+                    utf8.formIndex(after: &cursor)
+                }
+                let gLen = utf8.distance(from: gStart, to: cursor)
+                totalDigits += gLen
+                groups.append(CardGroup(lowerBound: gStart, upperBound: cursor, digitCount: gLen,
+                                        separatorBefore: sepBefore))
+                if cursor < end {
+                    let b = utf8[cursor]
+                    if b == 0x20 || b == 0x2D {
+                        let afterSep = utf8.index(after: cursor)
+                        if afterSep < end, isASCIIDigitByte(utf8[afterSep]) {
+                            sepBefore = b
+                            if b == 0x2D { hasHyphen = true } else { hasSpace = true }
+                            cursor = afterSep
+                            continue
+                        }
+                    }
+                }
+                break
+            }
+            let runEnd = cursor
+            index = runEnd
+
+            guard totalDigits >= 13 else { continue }
+
+            // Reject runs attached to letters/alphanumerics or preceded by '+' (international phone numbers).
+            if runStart > start {
+                let prev = utf8[utf8.index(before: runStart)]
+                if isASCIIAlnumByte(prev) || prev == 0x2B { continue }
+            }
+            if runEnd < end, isASCIIAlnumByte(utf8[runEnd]) { continue }
+
+            emitCardMatches(groups: groups, totalDigits: totalDigits, hasHyphen: hasHyphen, hasSpace: hasSpace,
+                            runRange: runStart..<runEnd, in: text, into: &matches)
+        }
+    }
+
+    private static func scanCardNumbersUnicode(in text: String, into matches: inout [Match]) {
         var index = text.startIndex
+        var groups: [CardGroup] = []
+
         while index < text.endIndex {
             guard text[index].isASCIIDigit else {
                 index = text.index(after: index)
                 continue
             }
-            // Capture a maximal run of digit groups separated by single spaces or hyphens.
             let runStart = index
-            var groups: [(range: Range<String.Index>, separatorBefore: Character?)] = []
-            var sepBefore: Character? = nil
+            groups.removeAll(keepingCapacity: true)
+            var sepBefore: UInt8 = 0
             var cursor = index
+            var totalDigits = 0
+            var hasHyphen = false
+            var hasSpace = false
+
             while cursor < text.endIndex, text[cursor].isASCIIDigit {
                 let gStart = cursor
+                var gLen = 0
                 while cursor < text.endIndex, text[cursor].isASCIIDigit {
                     cursor = text.index(after: cursor)
+                    gLen += 1
                 }
-                groups.append((gStart..<cursor, sepBefore))
+                totalDigits += gLen
+                groups.append(CardGroup(lowerBound: gStart, upperBound: cursor, digitCount: gLen,
+                                        separatorBefore: sepBefore))
                 if cursor < text.endIndex, text[cursor] == " " || text[cursor] == "-" {
+                    let sepByte: UInt8 = text[cursor] == "-" ? 0x2D : 0x20
                     let afterSep = text.index(after: cursor)
                     if afterSep < text.endIndex, text[afterSep].isASCIIDigit {
-                        sepBefore = text[cursor]
+                        sepBefore = sepByte
+                        if sepByte == 0x2D { hasHyphen = true } else { hasSpace = true }
                         cursor = afterSep
                         continue
                     }
@@ -194,93 +499,133 @@ public enum SensitiveDataScanner {
             let runEnd = cursor
             index = runEnd
 
-            // Reject runs attached to letters/alphanumerics or preceded by '+' (international phone numbers).
+            guard totalDigits >= 13 else { continue }
+
             if runStart > text.startIndex {
                 let prev = text[text.index(before: runStart)]
                 if prev.isASCIIAlphanumeric || prev == "+" { continue }
             }
             if runEnd < text.endIndex, text[runEnd].isASCIIAlphanumeric { continue }
 
-            // Single contiguous digit block: must be 13–19 digits (never slice a 20+ digit number).
-            if groups.count == 1 {
-                if let match = validateCardSpan(text, range: runStart..<runEnd) {
-                    matches.append(match)
-                }
-                continue
-            }
-
-            // Multiple groups: check the whole run first, or slide across space-separated groups
-            // (e.g. "card 4111 1111 1111 1111 842" where expiry/CVV follows after a space).
-            let hasHyphen = groups.dropFirst().contains { $0.separatorBefore == "-" }
-            let hasSpace = groups.dropFirst().contains { $0.separatorBefore == " " }
-            if hasHyphen && !hasSpace {
-                // Pure hyphenated chain: never slice mid-chain (avoids matching inside long hyphenated IDs).
-                if let match = validateCardGroups(groups, in: text) {
-                    matches.append(match)
-                }
-                continue
-            }
-
-            var startGroup = 0
-            while startGroup < groups.count {
-                // Don't start a sub-window immediately after a hyphen.
-                if startGroup > 0, groups[startGroup].separatorBefore == "-" {
-                    startGroup += 1
-                    continue
-                }
-                var found: (match: Match, nextGroup: Int)?
-                let maxEnd = min(groups.count, startGroup + 5)
-                for endGroup in stride(from: maxEnd, through: startGroup + 1, by: -1) {
-                    // Don't end a sub-window immediately before a hyphen.
-                    if endGroup < groups.count, groups[endGroup].separatorBefore == "-" { continue }
-                    let slice = Array(groups[startGroup..<endGroup])
-                    if let match = validateCardGroups(slice, in: text) {
-                        found = (match, endGroup)
-                        break
-                    }
-                }
-                if let found {
-                    matches.append(found.match)
-                    startGroup = found.nextGroup
-                } else {
-                    startGroup += 1
-                }
-            }
+            emitCardMatches(groups: groups, totalDigits: totalDigits, hasHyphen: hasHyphen, hasSpace: hasSpace,
+                            runRange: runStart..<runEnd, in: text, into: &matches)
         }
-        return matches
     }
 
-    private static func validateCardGroups(_ groups: [(range: Range<String.Index>, separatorBefore: Character?)],
-                                           in text: String) -> Match? {
-        guard !groups.isEmpty else { return nil }
+    private static func emitCardMatches(groups: [CardGroup], totalDigits: Int, hasHyphen: Bool, hasSpace: Bool,
+                                        runRange: Range<String.Index>, in text: String, into matches: inout [Match]) {
+        // Single contiguous digit block: must be 13–19 digits (never slice a 20+ digit number).
         if groups.count == 1 {
-            return validateCardSpan(text, range: groups[0].range)
+            if totalDigits <= 19, let match = validateCardSpan(text, range: runRange) {
+                matches.append(match)
+            }
+            return
         }
-        guard groups.count <= 5 else { return nil }
-        let separators = groups.dropFirst().compactMap(\.separatorBefore)
-        guard let sep = separators.first, separators.allSatisfy({ $0 == sep }) else { return nil }
-        // Require realistic card grouping (groups of 3–6 digits; last group may be 1–6 e.g. 13-digit Visa 4-4-4-1).
-        for (offset, group) in groups.enumerated() {
-            let len = text.distance(from: group.range.lowerBound, to: group.range.upperBound)
-            if offset < groups.count - 1 {
-                guard (3...6).contains(len) else { return nil }
+
+        // Multiple groups: check the whole run first, or slide across space-separated groups
+        // (e.g. "card 4111 1111 1111 1111 842" where expiry/CVV follows after a space).
+        if hasHyphen && !hasSpace {
+            // Pure hyphenated chain: never slice mid-chain (avoids matching inside long hyphenated IDs).
+            if let match = validateCardGroups(groups[...], in: text) {
+                matches.append(match)
+            }
+            return
+        }
+
+        var startGroup = 0
+        while startGroup < groups.count {
+            // Don't start a sub-window immediately after a hyphen.
+            if startGroup > 0, groups[startGroup].separatorBefore == 0x2D {
+                startGroup += 1
+                continue
+            }
+            var found: (match: Match, nextGroup: Int)?
+            let maxEnd = min(groups.count, startGroup + 5)
+            for endGroup in stride(from: maxEnd, through: startGroup + 1, by: -1) {
+                // Don't end a sub-window immediately before a hyphen.
+                if endGroup < groups.count, groups[endGroup].separatorBefore == 0x2D { continue }
+                if let match = validateCardGroups(groups[startGroup..<endGroup], in: text) {
+                    found = (match, endGroup)
+                    break
+                }
+            }
+            if let found {
+                matches.append(found.match)
+                startGroup = found.nextGroup
             } else {
-                guard (1...6).contains(len) else { return nil }
+                startGroup += 1
             }
         }
-        return validateCardSpan(text, range: groups[0].range.lowerBound..<groups[groups.count - 1].range.upperBound)
     }
 
-    private static func validateCardSpan(_ text: String, range: Range<String.Index>) -> Match? {
-        var digits: [Int] = []
-        digits.reserveCapacity(19)
-        for scalar in text[range].unicodeScalars {
-            if scalar.value >= 48 && scalar.value <= 57 {
-                digits.append(Int(scalar.value - 48))
-            }
+    private static func validateCardGroups(_ groups: ArraySlice<CardGroup>, in text: String) -> Match? {
+        let count = groups.count
+        guard count > 0 else { return nil }
+        let firstIdx = groups.startIndex
+        if count == 1 {
+            let g = groups[firstIdx]
+            guard g.digitCount >= 13 && g.digitCount <= 19 else { return nil }
+            return validateCardSpan(text, range: g.lowerBound..<g.upperBound)
         }
-        guard isValidCardBIN(digits), passesLuhn(digits) else { return nil }
-        let last4 = digits.suffix(4).map(String.init).joined()
+        guard count <= 5 else { return nil }
+        let expectedSep = groups[firstIdx + 1].separatorBefore
+        guard expectedSep != 0 else { return nil }
+        var totalDigits = 0
+        let lastIdx = groups.endIndex - 1
+        var idx = firstIdx
+        while idx <= lastIdx {
+            let g = groups[idx]
+            if idx > firstIdx && g.separatorBefore != expectedSep { return nil }
+            let len = g.digitCount
+            if idx < lastIdx {
+                guard len >= 3 && len <= 6 else { return nil }
+            } else {
+                guard len >= 1 && len <= 6 else { return nil }
+            }
+            totalDigits += len
+            idx += 1
+        }
+        guard totalDigits >= 13 && totalDigits <= 19 else { return nil }
+        return validateCardSpan(text, range: groups[firstIdx].lowerBound..<groups[lastIdx].upperBound)
+    }
+
+    /// Zero-allocation single-pass UTF-8 BIN + Luhn validation.
+    private static func validateCardSpan(_ text: String, range: Range<String.Index>) -> Match? {
+        var count = 0
+        var prefix6 = 0
+        var sumIfEvenLen = 0
+        var sumIfOddLen = 0
+        var l0: UInt8 = 0
+        var l1: UInt8 = 0
+        var l2: UInt8 = 0
+        var l3: UInt8 = 0
+
+        for b in text.utf8[range] {
+            guard b >= 0x30 && b <= 0x39 else { continue }
+            let d = Int(b - 0x30)
+            if count < 6 { prefix6 = prefix6 * 10 + d }
+            let doubled = d >= 5 ? (d * 2 - 9) : (d * 2)
+            if (count & 1) == 0 {
+                sumIfEvenLen += doubled
+                sumIfOddLen += d
+            } else {
+                sumIfEvenLen += d
+                sumIfOddLen += doubled
+            }
+            l0 = l1; l1 = l2; l2 = l3; l3 = b
+            count += 1
+            if count > 19 { return nil }
+        }
+
+        guard count >= 13 && count <= 19 else { return nil }
+        let luhnSum = (count & 1) == 0 ? sumIfEvenLen : sumIfOddLen
+        guard luhnSum % 10 == 0 else { return nil }
+        guard isValidCardBIN(prefix6: prefix6, count: count) else { return nil }
+
+        let last4 = String(unsafeUninitializedCapacity: 4) { buf in
+            buf[0] = l0; buf[1] = l1; buf[2] = l2; buf[3] = l3
+            return 4
+        }
         let finding = Finding(category: .cardNumber, maskedSnippet: "•••• \(last4)",
                               redactionTag: "[redacted card ••••\(last4)]")
         return Match(finding: finding, range: range)
@@ -307,36 +652,42 @@ public enum SensitiveDataScanner {
     static func isValidCardBIN(_ digits: [Int]) -> Bool {
         let count = digits.count
         guard (13...19).contains(count) else { return false }
-        let d1 = digits[0]
-        let d2 = d1 * 10 + digits[1]
-        let d3 = d2 * 10 + digits[2]
-        let d4 = d3 * 10 + digits[3]
-        let d6 = d4 * 100 + digits[4] * 10 + digits[5]
+        let prefix6 = digits[0] * 100_000 + digits[1] * 10_000 + digits[2] * 1_000
+            + digits[3] * 100 + digits[4] * 10 + digits[5]
+        return isValidCardBIN(prefix6: prefix6, count: count)
+    }
+
+    @inline(__always)
+    private static func isValidCardBIN(prefix6 d6: Int, count: Int) -> Bool {
+        let d4 = d6 / 100
+        let d3 = d4 / 10
+        let d2 = d3 / 10
+        let d1 = d2 / 10
 
         // Visa: starts with 4; length 13, 16, or 19
         if d1 == 4 { return count == 13 || count == 16 || count == 19 }
         // Mastercard: 51–55 or 2221–2720; length 16
-        if (51...55).contains(d2) || (2221...2720).contains(d4) { return count == 16 }
+        if (d2 >= 51 && d2 <= 55) || (d4 >= 2221 && d4 <= 2720) { return count == 16 }
         // American Express: 34 or 37; length 15
         if d2 == 34 || d2 == 37 { return count == 15 }
         // Discover: 6011, 622126–622925, 644–649, 65; length 16–19
-        if d4 == 6011 || (622126...622925).contains(d6) || (644...649).contains(d3) || d2 == 65 {
-            return (16...19).contains(count)
+        if d4 == 6011 || (d6 >= 622_126 && d6 <= 622_925) || (d3 >= 644 && d3 <= 649) || d2 == 65 {
+            return count >= 16 && count <= 19
         }
         // Diners Club: 300–305, 3095, 36, 38–39; length 14–19
-        if (300...305).contains(d3) || d4 == 3095 || d2 == 36 || d2 == 38 || d2 == 39 {
-            return (14...19).contains(count)
+        if (d3 >= 300 && d3 <= 305) || d4 == 3095 || d2 == 36 || d2 == 38 || d2 == 39 {
+            return count >= 14 && count <= 19
         }
         // JCB: 3528–3589; length 16–19
-        if (3528...3589).contains(d4) { return (16...19).contains(count) }
+        if d4 >= 3528 && d4 <= 3589 { return count >= 16 && count <= 19 }
         // UnionPay: 62; length 16–19
-        if d2 == 62 { return (16...19).contains(count) }
+        if d2 == 62 { return count >= 16 && count <= 19 }
         // Maestro: 50, 56–58, 6304, 6390, 67; length 13–19
-        if d2 == 50 || (56...58).contains(d2) || d4 == 6304 || d4 == 6390 || d2 == 67 {
-            return (13...19).contains(count)
+        if d2 == 50 || (d2 >= 56 && d2 <= 58) || d4 == 6304 || d4 == 6390 || d2 == 67 {
+            return count >= 13 && count <= 19
         }
         // Mir: 2200–2204; length 16–19
-        if (2200...2204).contains(d4) { return (16...19).contains(count) }
+        if d4 >= 2200 && d4 <= 2204 { return count >= 16 && count <= 19 }
         return false
     }
 
@@ -357,8 +708,158 @@ public enum SensitiveDataScanner {
         "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30,
     ]
 
-    private static func scanIBANs(in text: String) -> [Match] {
-        var matches: [Match] = []
+    /// Direct O(1) lookup table indexed by `(c0 - 'A') * 26 + (c1 - 'A')`, returning expected length or 0.
+    private static let ibanLengthTable: [UInt8] = {
+        var table = [UInt8](repeating: 0, count: 26 * 26)
+        for (code, length) in ibanLengths {
+            let bytes = Array(code.utf8)
+            table[Int(bytes[0] - 65) * 26 + Int(bytes[1] - 65)] = UInt8(length)
+        }
+        return table
+    }()
+
+    @inline(__always)
+    private static func feedIBANMod97(_ remainder: inout Int, upperASCIIByte byte: UInt8) {
+        if byte >= 48 && byte <= 57 {
+            remainder = (remainder * 10 + Int(byte - 48)) % 97
+        } else {
+            remainder = (remainder * 100 + Int(byte - 55)) % 97
+        }
+    }
+
+    private static func scanIBANs(in text: String, isASCII: Bool, into matches: inout [Match]) {
+        if isASCII {
+            scanIBANsASCII(in: text, into: &matches)
+        } else {
+            scanIBANsUnicode(in: text, into: &matches)
+        }
+    }
+
+    private static func scanIBANsASCII(in text: String, into matches: inout [Match]) {
+        let utf8 = text.utf8
+        let start = utf8.startIndex
+        let end = utf8.endIndex
+        var index = start
+
+        while index < end {
+            let c0 = utf8[index]
+            let isUpper0 = c0 >= 65 && c0 <= 90
+            let isLower0 = c0 >= 97 && c0 <= 122
+            guard isUpper0 || isLower0 else {
+                utf8.formIndex(after: &index)
+                continue
+            }
+            if index > start, isASCIIAlnumByte(utf8[utf8.index(before: index)]) {
+                utf8.formIndex(after: &index)
+                continue
+            }
+            let i1 = utf8.index(after: index)
+            guard i1 < end else { break }
+            let i2 = utf8.index(after: i1)
+            guard i2 < end else { break }
+            let i3 = utf8.index(after: i2)
+            guard i3 < end else { break }
+            let i4 = utf8.index(after: i3)
+
+            let c1 = utf8[i1]
+            let d0 = utf8[i2]
+            let d1 = utf8[i3]
+            let isUpper = isUpper0 && c1 >= 65 && c1 <= 90
+            let isLower = isLower0 && c1 >= 97 && c1 <= 122
+            guard (isUpper || isLower), isASCIIDigitByte(d0), isASCIIDigitByte(d1) else {
+                utf8.formIndex(after: &index)
+                continue
+            }
+
+            let u0 = isLower ? c0 - 32 : c0
+            let u1 = isLower ? c1 - 32 : c1
+            let expectedLength = Int(ibanLengthTable[Int(u0 - 65) * 26 + Int(u1 - 65)])
+            guard expectedLength != 0 else {
+                utf8.formIndex(after: &index)
+                continue
+            }
+
+            var collected = 4
+            var remainder = 0
+            var l0 = u0
+            var l1 = u1
+            var l2 = d0
+            var l3 = d1
+            var cursor = i4
+            var separator: UInt8 = 0
+            var currentGroupLen = 4
+            var bbanDigits = 0
+            var validStructure = true
+
+            while collected < expectedLength && cursor < end {
+                let b = utf8[cursor]
+                if b == 0x20 || b == 0x2D {
+                    if separator != 0 && separator != b {
+                        validStructure = false
+                        break
+                    }
+                    guard currentGroupLen >= 2 && currentGroupLen <= 6 else {
+                        validStructure = false
+                        break
+                    }
+                    separator = b
+                    currentGroupLen = 0
+                    utf8.formIndex(after: &cursor)
+                    continue
+                }
+                let upperByte: UInt8
+                if b >= 48 && b <= 57 {
+                    bbanDigits += 1
+                    upperByte = b
+                } else if isUpper && b >= 65 && b <= 90 {
+                    upperByte = b
+                } else if isLower && b >= 97 && b <= 122 {
+                    upperByte = b - 32
+                } else {
+                    validStructure = false
+                    break
+                }
+                feedIBANMod97(&remainder, upperASCIIByte: upperByte)
+                l0 = l1; l1 = l2; l2 = l3; l3 = upperByte
+                collected += 1
+                currentGroupLen += 1
+                utf8.formIndex(after: &cursor)
+            }
+
+            guard validStructure,
+                  collected == expectedLength,
+                  bbanDigits >= 6,
+                  cursor == end || !isASCIIAlnumByte(utf8[cursor]) else {
+                utf8.formIndex(after: &index)
+                continue
+            }
+
+            feedIBANMod97(&remainder, upperASCIIByte: u0)
+            feedIBANMod97(&remainder, upperASCIIByte: u1)
+            feedIBANMod97(&remainder, upperASCIIByte: d0)
+            feedIBANMod97(&remainder, upperASCIIByte: d1)
+
+            guard remainder == 1 else {
+                utf8.formIndex(after: &index)
+                continue
+            }
+
+            let country = String(unsafeUninitializedCapacity: 2) { buf in
+                buf[0] = u0; buf[1] = u1
+                return 2
+            }
+            let last4 = String(unsafeUninitializedCapacity: 4) { buf in
+                buf[0] = l0; buf[1] = l1; buf[2] = l2; buf[3] = l3
+                return 4
+            }
+            let finding = Finding(category: .iban, maskedSnippet: "\(country)•• •••• \(last4)",
+                                  redactionTag: "[redacted IBAN ••••\(last4)]")
+            matches.append(Match(finding: finding, range: index..<cursor))
+            index = cursor
+        }
+    }
+
+    private static func scanIBANsUnicode(in text: String, into matches: inout [Match]) {
         var index = text.startIndex
         while index < text.endIndex {
             // Look for country code (2 ASCII letters of same case) + 2 check digits at a word boundary.
@@ -383,29 +884,35 @@ public enum SensitiveDataScanner {
                 index = text.index(after: index)
                 continue
             }
-            let country = String([c0, c1]).uppercased()
-            guard let expectedLength = ibanLengths[country] else {
+            let raw0 = c0.asciiValue!, raw1 = c1.asciiValue!
+            let u0 = isLower ? raw0 - 32 : raw0
+            let u1 = isLower ? raw1 - 32 : raw1
+            let expectedLength = Int(ibanLengthTable[Int(u0 - 65) * 26 + Int(u1 - 65)])
+            guard expectedLength != 0 else {
                 index = text.index(after: index)
                 continue
             }
 
-            // Collect remaining BBAN characters (unspaced or with a consistent space/hyphen separator).
-            var normalized: [UInt8] = Array(country.utf8) + Array(String([d0, d1]).utf8)
-            normalized.reserveCapacity(expectedLength)
+            let d0Byte = d0.asciiValue!, d1Byte = d1.asciiValue!
+            var collected = 4
+            var remainder = 0
+            var l0 = u0
+            var l1 = u1
+            var l2 = d0Byte
+            var l3 = d1Byte
             var cursor = i4
             var separator: Character?
             var currentGroupLen = 4
             var bbanDigits = 0
             var validStructure = true
 
-            while normalized.count < expectedLength && cursor < text.endIndex {
+            while collected < expectedLength && cursor < text.endIndex {
                 let ch = text[cursor]
                 if ch == " " || ch == "-" {
                     if let existing = separator, existing != ch {
                         validStructure = false
                         break
                     }
-                    // Require at least 2 chars in the preceding group to avoid swallowing loose prose.
                     guard currentGroupLen >= 2 && currentGroupLen <= 6 else {
                         validStructure = false
                         break
@@ -421,27 +928,45 @@ public enum SensitiveDataScanner {
                 }
                 if ch.isASCIIDigit { bbanDigits += 1 }
                 let byte = ch.asciiValue!
-                normalized.append(isLower && ch.isASCIILowercase ? byte - 32 : byte)
+                let upperByte = isLower && ch.isASCIILowercase ? byte - 32 : byte
+                feedIBANMod97(&remainder, upperASCIIByte: upperByte)
+                l0 = l1; l1 = l2; l2 = l3; l3 = upperByte
+                collected += 1
                 currentGroupLen += 1
                 cursor = text.index(after: cursor)
             }
 
             guard validStructure,
-                  normalized.count == expectedLength,
+                  collected == expectedLength,
                   bbanDigits >= 6,
-                  cursor == text.endIndex || !text[cursor].isASCIIAlphanumeric,
-                  passesIBANMod97(normalized) else {
+                  cursor == text.endIndex || !text[cursor].isASCIIAlphanumeric else {
                 index = text.index(after: index)
                 continue
             }
 
-            let last4 = String(bytes: normalized.suffix(4), encoding: .ascii) ?? "••••"
+            feedIBANMod97(&remainder, upperASCIIByte: u0)
+            feedIBANMod97(&remainder, upperASCIIByte: u1)
+            feedIBANMod97(&remainder, upperASCIIByte: d0Byte)
+            feedIBANMod97(&remainder, upperASCIIByte: d1Byte)
+
+            guard remainder == 1 else {
+                index = text.index(after: index)
+                continue
+            }
+
+            let country = String(unsafeUninitializedCapacity: 2) { buf in
+                buf[0] = u0; buf[1] = u1
+                return 2
+            }
+            let last4 = String(unsafeUninitializedCapacity: 4) { buf in
+                buf[0] = l0; buf[1] = l1; buf[2] = l2; buf[3] = l3
+                return 4
+            }
             let finding = Finding(category: .iban, maskedSnippet: "\(country)•• •••• \(last4)",
                                   redactionTag: "[redacted IBAN ••••\(last4)]")
             matches.append(Match(finding: finding, range: index..<cursor))
             index = cursor
         }
-        return matches
     }
 
     /// ISO 7064 mod-97-10 validation on uppercased ASCII bytes (`CCdd` + BBAN). Valid iff remainder == 1.
@@ -464,133 +989,205 @@ public enum SensitiveDataScanner {
 
     // MARK: - 3. API Keys, Tokens, JWTs & PEM Private Keys
 
-    private static func scanPrivateKeys(in text: String) -> [Match] {
-        var matches: [Match] = []
-        var searchStart = text.startIndex
-        while searchStart < text.endIndex,
-              let header = text[searchStart...].firstMatch(of: #/-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----/#) {
-            let start = header.range.lowerBound
-            var end = header.range.upperBound
-            if let footer = text[end...].firstMatch(of: #/-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/#) {
-                end = footer.range.upperBound
+    private static let pemHeaderRegex = try! NSRegularExpression(
+        pattern: #"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----"#
+    )
+    private static let pemFooterRegex = try! NSRegularExpression(
+        pattern: #"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----"#
+    )
+
+    private static func scanPrivateKeys(in text: String, fullRange: NSRange, into matches: inout [Match]) {
+        let totalEnd = fullRange.location + fullRange.length
+        var searchLocation = fullRange.location
+        let utf8 = text.utf8
+
+        while searchLocation < totalEnd {
+            let searchNSRange = NSRange(location: searchLocation, length: totalEnd - searchLocation)
+            guard let headerMatch = pemHeaderRegex.firstMatch(in: text, range: searchNSRange),
+                  let headerRange = Range(headerMatch.range, in: text) else {
+                break
+            }
+            let start = headerRange.lowerBound
+            var end = headerRange.upperBound
+            let afterHeaderLocation = headerMatch.range.location + headerMatch.range.length
+            if afterHeaderLocation < totalEnd,
+               let footerMatch = pemFooterRegex.firstMatch(
+                in: text,
+                range: NSRange(location: afterHeaderLocation, length: totalEnd - afterHeaderLocation)
+               ),
+               let footerRange = Range(footerMatch.range, in: text) {
+                end = footerRange.upperBound
+                searchLocation = footerMatch.range.location + footerMatch.range.length
             } else {
                 // Truncated PEM without END footer: also swallow contiguous base64 lines immediately after the header.
                 var cursor = end
-                while cursor < text.endIndex {
+                while cursor < utf8.endIndex {
                     let lineStart: String.Index
-                    if text[cursor] == "\r" {
-                        let next = text.index(after: cursor)
-                        if next < text.endIndex, text[next] == "\n" {
-                            lineStart = text.index(after: next)
+                    let firstByte = utf8[cursor]
+                    if firstByte == 0x0D { // '\r'
+                        let next = utf8.index(after: cursor)
+                        if next < utf8.endIndex, utf8[next] == 0x0A { // '\n'
+                            lineStart = utf8.index(after: next)
                         } else {
                             lineStart = next
                         }
-                    } else if text[cursor] == "\n" {
-                        lineStart = text.index(after: cursor)
+                    } else if firstByte == 0x0A { // '\n'
+                        lineStart = utf8.index(after: cursor)
                     } else {
                         break
                     }
                     var lineEnd = lineStart
-                    while lineEnd < text.endIndex, text[lineEnd] != "\n", text[lineEnd] != "\r" {
-                        lineEnd = text.index(after: lineEnd)
+                    var lineLen = 0
+                    var allBase64 = true
+                    while lineEnd < utf8.endIndex {
+                        let b = utf8[lineEnd]
+                        if b == 0x0A || b == 0x0D { break }
+                        if allBase64, !(isASCIIAlnumByte(b) || b == 0x2B || b == 0x2F || b == 0x3D) {
+                            allBase64 = false
+                        }
+                        lineLen += 1
+                        utf8.formIndex(after: &lineEnd)
                     }
-                    let line = text[lineStart..<lineEnd]
-                    let isBase64Line = line.count >= 16 && line.allSatisfy { ch in
-                        ch.isASCIIAlphanumeric || ch == "+" || ch == "/" || ch == "="
-                    }
-                    guard isBase64Line else { break }
+                    guard allBase64 && lineLen >= 16 else { break }
                     end = lineEnd
                     cursor = lineEnd
                 }
+                searchLocation = NSRange(end..<text.endIndex, in: text).location
             }
             let finding = Finding(category: .privateKey, maskedSnippet: "PEM", redactionTag: "[redacted private key]")
             matches.append(Match(finding: finding, range: start..<end))
-            searchStart = end
         }
-        return matches
     }
 
-    private struct TokenRule {
+    private struct TokenRule: Sendable {
         var regex: NSRegularExpression
+        var requiredFlags: ScanFlags
+        var minBytes: Int
+        var requiresDot: Bool
+        var requiresHyphen: Bool
+        var requiresUnderscore: Bool
+        var requiresSpaceOrTab: Bool
+        var requiresDigit: Bool
         /// Safe masked snippet derived only from the public prefix (never leaking secret characters).
-        var snippet: @Sendable (String) -> String
+        var snippet: @Sendable (Substring) -> String
         var redactionTag: String
-        var validate: @Sendable (String) -> Bool
+        var validate: @Sendable (Substring) -> Bool
+
+        @inline(__always)
+        func canMatch(_ profile: ScanProfile) -> Bool {
+            guard profile.byteCount >= minBytes, !profile.flags.isDisjoint(with: requiredFlags) else { return false }
+            if requiresDot && !profile.hasDot { return false }
+            if requiresHyphen && profile.hyphenCount == 0 { return false }
+            if requiresUnderscore && !profile.hasUnderscore { return false }
+            if requiresSpaceOrTab && !profile.hasSpaceOrTab { return false }
+            if requiresDigit && profile.digitCount == 0 { return false }
+            return true
+        }
     }
 
     private static let tokenRules: [TokenRule] = {
         func compile(_ pattern: String, options: NSRegularExpression.Options = [],
+                     requiredFlags: ScanFlags, minBytes: Int,
+                     requiresDot: Bool = false, requiresHyphen: Bool = false,
+                     requiresUnderscore: Bool = false, requiresSpaceOrTab: Bool = false,
+                     requiresDigit: Bool = false,
                      redactionTag: String = "[redacted API key]",
-                     validate: @escaping @Sendable (String) -> Bool = { _ in true },
-                     snippet: @escaping @Sendable (String) -> String) -> TokenRule {
+                     validate: @escaping @Sendable (Substring) -> Bool = { _ in true },
+                     snippet: @escaping @Sendable (Substring) -> String) -> TokenRule {
             TokenRule(regex: try! NSRegularExpression(pattern: pattern, options: options),
+                      requiredFlags: requiredFlags, minBytes: minBytes,
+                      requiresDot: requiresDot, requiresHyphen: requiresHyphen,
+                      requiresUnderscore: requiresUnderscore, requiresSpaceOrTab: requiresSpaceOrTab,
+                      requiresDigit: requiresDigit,
                       snippet: snippet, redactionTag: redactionTag, validate: validate)
         }
         return [
             // Anthropic: sk-ant-...
-            compile(#"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#) { _ in "sk-a••••" },
+            compile(#"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"#,
+                    requiredFlags: .skDash, minBytes: 23, requiresHyphen: true) { _ in "sk-a••••" },
             // OpenAI modern: sk-proj-..., sk-svcacct-..., sk-admin-..., sk-None-...
-            compile(#"(?<![A-Za-z0-9_-])sk-(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"#) { raw in
+            compile(#"(?<![A-Za-z0-9_-])sk-(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"#,
+                    requiredFlags: .skDash, minBytes: 28, requiresHyphen: true) { raw in
                 "\(raw.prefix(4))••••"
             },
             // OpenAI legacy: sk-<20+ alnum>
-            compile(#"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])"#) { _ in "sk-••••" },
+            compile(#"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])"#,
+                    requiredFlags: .skDash, minBytes: 23, requiresHyphen: true) { _ in "sk-••••" },
             // Stripe: sk_live_... / rk_live_...
-            compile(#"(?<![A-Za-z0-9_])[sr]k_live_[A-Za-z0-9]{16,}(?![A-Za-z0-9_])"#) { raw in
+            compile(#"(?<![A-Za-z0-9_])[sr]k_live_[A-Za-z0-9]{16,}(?![A-Za-z0-9_])"#,
+                    requiredFlags: [.skUnder, .rkUnder], minBytes: 24, requiresUnderscore: true) { raw in
                 "\(raw.prefix(4))••••"
             },
             // ElevenLabs: sk_<20+ alnum>
-            compile(#"(?<![A-Za-z0-9_])sk_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#) { _ in "sk_••••" },
+            compile(#"(?<![A-Za-z0-9_])sk_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
+                    requiredFlags: .skUnder, minBytes: 23, requiresUnderscore: true) { _ in "sk_••••" },
             // AWS Access Key ID: AKIA... / ASIA... (20 uppercase alnum total)
-            compile(#"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"#) { raw in
+            compile(#"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"#,
+                    requiredFlags: .aws, minBytes: 20) { raw in
                 "\(raw.prefix(4))••••"
             },
             // GitHub classic tokens: ghp_ / gho_ / ghu_ / ghs_ / ghr_
-            compile(#"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#) { raw in
+            compile(#"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
+                    requiredFlags: .ghClassic, minBytes: 24, requiresUnderscore: true) { raw in
                 "\(raw.prefix(4))••••"
             },
             // GitHub fine-grained personal access token: github_pat_...
-            compile(#"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"#) { _ in "github_pat_••••" },
+            compile(#"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"#,
+                    requiredFlags: .ghPat, minBytes: 31, requiresUnderscore: true) { _ in "github_pat_••••" },
             // Slack tokens: xoxb- / xoxa- / xoxp- / xoxr- / xoxs-
             compile(#"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])"#,
-                    validate: { $0.contains(where: \.isASCIIDigit) }) { raw in
+                    requiredFlags: .xox, minBytes: 15, requiresHyphen: true, requiresDigit: true,
+                    validate: { raw in raw.utf8.contains { SensitiveDataScanner.isASCIIDigitByte($0) } }) { raw in
                 "\(raw.prefix(4))••••"
             },
             // Google API keys: AIza + 35 base64url chars
-            compile(#"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"#) { _ in "AIza••••" },
+            compile(#"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"#,
+                    requiredFlags: .google, minBytes: 39) { _ in "AIza••••" },
             // JWT: eyJ...eyJ...sig
             compile(#"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"#,
+                    requiredFlags: .eyJ, minBytes: 24, requiresDot: true,
                     redactionTag: "[redacted token]") { _ in "eyJ••••" },
             // Bearer token: Bearer <16+ token chars>
             compile(#"(?<![A-Za-z0-9])Bearer[ \t]+([A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])"#,
-                    options: [.caseInsensitive], redactionTag: "[redacted token]",
+                    options: [.caseInsensitive], requiredFlags: .bearer, minBytes: 23, requiresSpaceOrTab: true,
+                    redactionTag: "[redacted token]",
                     validate: { raw in
-                        guard let space = raw.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return false }
-                        let token = raw[raw.index(after: space)...].trimmingCharacters(in: .whitespaces)
-                        guard token.count >= 16, !isMaskedPlaceholder(token) else { return false }
-                        let hasDigit = token.contains(where: \.isASCIIDigit)
-                        let hasSymbol = token.contains { "._~+/=-".contains($0) }
-                        let hasUpper = token.contains(where: \.isASCIIUppercase)
-                        let hasLower = token.contains(where: \.isASCIILowercase)
+                        let utf8 = raw.utf8
+                        guard let space = utf8.firstIndex(where: { $0 == 0x20 || $0 == 0x09 }) else { return false }
+                        var tokStart = utf8.index(after: space)
+                        while tokStart < utf8.endIndex && (utf8[tokStart] == 0x20 || utf8[tokStart] == 0x09) {
+                            utf8.formIndex(after: &tokStart)
+                        }
+                        let token = raw[tokStart...]
+                        guard token.utf8.count >= 16, !isMaskedPlaceholder(token) else { return false }
+                        var hasDigit = false
+                        var hasSymbol = false
+                        var hasUpper = false
+                        var hasLower = false
+                        for b in token.utf8 {
+                            if b >= 0x30 && b <= 0x39 { hasDigit = true }
+                            else if b >= 0x41 && b <= 0x5A { hasUpper = true }
+                            else if b >= 0x61 && b <= 0x7A { hasLower = true }
+                            else if b == 0x2E || b == 0x5F || b == 0x7E || b == 0x2B
+                                || b == 0x2F || b == 0x3D || b == 0x2D { hasSymbol = true }
+                        }
                         return hasDigit || hasSymbol || (hasUpper && hasLower)
                     }) { _ in "Bearer ••••" },
         ]
     }()
 
-    private static func scanAPIKeysAndTokens(in text: String) -> [Match] {
-        var matches: [Match] = []
-        let full = NSRange(text.startIndex..., in: text)
-        for rule in tokenRules {
-            for result in rule.regex.matches(in: text, range: full) {
+    private static func scanAPIKeysAndTokens(in text: String, profile: ScanProfile, fullRange: NSRange,
+                                             into matches: inout [Match]) {
+        for rule in tokenRules where rule.canMatch(profile) {
+            for result in rule.regex.matches(in: text, range: fullRange) {
                 guard let range = Range(result.range, in: text) else { continue }
-                let raw = String(text[range])
+                let raw = text[range]
                 guard rule.validate(raw) else { continue }
                 let finding = Finding(category: .apiKey, maskedSnippet: rule.snippet(raw),
                                       redactionTag: rule.redactionTag)
                 matches.append(Match(finding: finding, range: range))
             }
         }
-        return matches
     }
 
     // MARK: - 4. Passwords & Secrets in Assignments
@@ -632,56 +1229,67 @@ public enum SensitiveDataScanner {
         "encrypted", "hashed", "shared", "sent", "entered", "typed", "copied", "pasted", "verified", "confirmed",
     ]
 
-    private static func scanPasswordAssignments(in text: String) -> [Match] {
-        var matches: [Match] = []
-        let full = NSRange(text.startIndex..., in: text)
-
-        for result in kvSecretRegex.matches(in: text, range: full) {
-            guard let fullRange = Range(result.range, in: text),
-                  let keyRange = Range(result.range(at: 2), in: text) else { continue }
-            let quoted = result.range(at: 4).location != NSNotFound || result.range(at: 5).location != NSNotFound
-            let valNSRange = result.range(at: 4).location != NSNotFound ? result.range(at: 4)
-                : result.range(at: 5).location != NSNotFound ? result.range(at: 5) : result.range(at: 6)
-            guard let valRange = Range(valNSRange, in: text) else { continue }
-            let trimmedRange = quoted ? fullRange : trimTrailingSentencePunctuation(fullRange, in: text)
-            let rawValue = quoted ? String(text[valRange])
-                : String(text[valRange.lowerBound..<min(valRange.upperBound, trimmedRange.upperBound)])
-            guard isPlausibleSecretValue(rawValue, quoted: quoted) else { continue }
-            let keyword = String(text[keyRange]).lowercased()
-            let finding = Finding(category: .password, maskedSnippet: "\(keyword) ••••",
-                                  redactionTag: "[redacted secret]")
-            matches.append(Match(finding: finding, range: trimmedRange))
-        }
-
-        for result in isSecretRegex.matches(in: text, range: full) {
-            guard let fullRange = Range(result.range, in: text),
-                  let keyRange = Range(result.range(at: 1), in: text) else { continue }
-            let quoted = result.range(at: 2).location != NSNotFound || result.range(at: 3).location != NSNotFound
-            let valNSRange = result.range(at: 2).location != NSNotFound ? result.range(at: 2)
-                : result.range(at: 3).location != NSNotFound ? result.range(at: 3) : result.range(at: 4)
-            guard let valRange = Range(valNSRange, in: text) else { continue }
-            let trimmedRange = quoted ? fullRange : trimTrailingSentencePunctuation(fullRange, in: text)
-            let rawValue = quoted ? String(text[valRange])
-                : String(text[valRange.lowerBound..<min(valRange.upperBound, trimmedRange.upperBound)])
-            guard isPlausibleSecretValue(rawValue, quoted: quoted) else { continue }
-            let keyword = String(text[keyRange]).lowercased()
-            let finding = Finding(category: .password, maskedSnippet: "\(keyword) ••••",
-                                  redactionTag: "[redacted secret]")
-            matches.append(Match(finding: finding, range: trimmedRange))
-        }
-
-        for regex in [pinRegex, cvvRegex] {
-            for result in regex.matches(in: text, range: full) {
-                guard let fullRange = Range(result.range, in: text),
+    private static func scanPasswordAssignments(in text: String, profile: ScanProfile, fullRange: NSRange,
+                                                into matches: inout [Match]) {
+        if profile.mayHaveKVSecret {
+            for result in kvSecretRegex.matches(in: text, range: fullRange) {
+                guard let fullMatchRange = Range(result.range, in: text),
                       let keyRange = Range(result.range(at: 2), in: text) else { continue }
-                let keyword = String(text[keyRange]).lowercased()
+                let quoted = result.range(at: 4).location != NSNotFound || result.range(at: 5).location != NSNotFound
+                let valNSRange = result.range(at: 4).location != NSNotFound ? result.range(at: 4)
+                    : result.range(at: 5).location != NSNotFound ? result.range(at: 5) : result.range(at: 6)
+                guard let valRange = Range(valNSRange, in: text) else { continue }
+                let trimmedRange = quoted ? fullMatchRange : trimTrailingSentencePunctuation(fullMatchRange, in: text)
+                let rawValue = quoted ? text[valRange]
+                    : text[valRange.lowerBound..<min(valRange.upperBound, trimmedRange.upperBound)]
+                guard isPlausibleSecretValue(rawValue, quoted: quoted) else { continue }
+                let keyword = text[keyRange].lowercased()
                 let finding = Finding(category: .password, maskedSnippet: "\(keyword) ••••",
                                       redactionTag: "[redacted secret]")
-                matches.append(Match(finding: finding, range: fullRange))
+                matches.append(Match(finding: finding, range: trimmedRange))
             }
         }
 
-        return matches
+        if profile.mayHaveIsSecret {
+            for result in isSecretRegex.matches(in: text, range: fullRange) {
+                guard let fullMatchRange = Range(result.range, in: text),
+                      let keyRange = Range(result.range(at: 1), in: text) else { continue }
+                let quoted = result.range(at: 2).location != NSNotFound || result.range(at: 3).location != NSNotFound
+                let valNSRange = result.range(at: 2).location != NSNotFound ? result.range(at: 2)
+                    : result.range(at: 3).location != NSNotFound ? result.range(at: 3) : result.range(at: 4)
+                guard let valRange = Range(valNSRange, in: text) else { continue }
+                let trimmedRange = quoted ? fullMatchRange : trimTrailingSentencePunctuation(fullMatchRange, in: text)
+                let rawValue = quoted ? text[valRange]
+                    : text[valRange.lowerBound..<min(valRange.upperBound, trimmedRange.upperBound)]
+                guard isPlausibleSecretValue(rawValue, quoted: quoted) else { continue }
+                let keyword = text[keyRange].lowercased()
+                let finding = Finding(category: .password, maskedSnippet: "\(keyword) ••••",
+                                      redactionTag: "[redacted secret]")
+                matches.append(Match(finding: finding, range: trimmedRange))
+            }
+        }
+
+        if profile.mayHavePIN {
+            for result in pinRegex.matches(in: text, range: fullRange) {
+                guard let fullMatchRange = Range(result.range, in: text),
+                      let keyRange = Range(result.range(at: 2), in: text) else { continue }
+                let keyword = text[keyRange].lowercased()
+                let finding = Finding(category: .password, maskedSnippet: "\(keyword) ••••",
+                                      redactionTag: "[redacted secret]")
+                matches.append(Match(finding: finding, range: fullMatchRange))
+            }
+        }
+
+        if profile.mayHaveCVV {
+            for result in cvvRegex.matches(in: text, range: fullRange) {
+                guard let fullMatchRange = Range(result.range, in: text),
+                      let keyRange = Range(result.range(at: 2), in: text) else { continue }
+                let keyword = text[keyRange].lowercased()
+                let finding = Finding(category: .password, maskedSnippet: "\(keyword) ••••",
+                                      redactionTag: "[redacted secret]")
+                matches.append(Match(finding: finding, range: fullMatchRange))
+            }
+        }
     }
 
     private static func trimTrailingSentencePunctuation(_ range: Range<String.Index>, in text: String) -> Range<String.Index> {
@@ -698,17 +1306,17 @@ public enum SensitiveDataScanner {
         return range.lowerBound..<end
     }
 
-    private static func isPlausibleSecretValue(_ value: String, quoted: Bool) -> Bool {
+    private static func isPlausibleSecretValue(_ value: Substring, quoted: Bool) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return false }
-        if isMaskedPlaceholder(trimmed) { return false }
+        if isMaskedPlaceholder(trimmed[...]) { return false }
         // Ignore environment variable references like `$DB_PASSWORD`, `${SECRET}`, `process.env.SECRET`.
         if trimmed.hasPrefix("$") || trimmed.hasPrefix("process.env.") || trimmed.hasPrefix("os.environ") { return false }
         if !quoted, nonSecretWords.contains(trimmed.lowercased()) { return false }
         return true
     }
 
-    private static func isMaskedPlaceholder(_ value: String) -> Bool {
+    private static func isMaskedPlaceholder(_ value: Substring) -> Bool {
         let lower = value.lowercased()
         if lower.contains("••••") || lower.contains("****") || lower.contains("xxxx") { return true }
         if lower.hasPrefix("[redacted") || lower.hasPrefix("<redacted") { return true }
@@ -725,69 +1333,102 @@ public enum SensitiveDataScanner {
         pattern: #"(?<![A-Za-z0-9+.-])(\d{11})(?![A-Za-z0-9.-])"#
     )
 
-    private static func scanNationalIDs(in text: String) -> [Match] {
-        var matches: [Match] = []
-        let full = NSRange(text.startIndex..., in: text)
-
+    private static func scanNationalIDs(in text: String, profile: ScanProfile, fullRange: NSRange,
+                                        into matches: inout [Match]) {
         // US SSN: NNN-NN-NNNN excluding 000/666/9xx area, 00 group, 0000 serial.
-        for result in ssnRegex.matches(in: text, range: full) {
-            guard let range = Range(result.range, in: text),
-                  let areaRange = Range(result.range(at: 1), in: text),
-                  let groupRange = Range(result.range(at: 2), in: text),
-                  let serialRange = Range(result.range(at: 3), in: text),
-                  let area = Int(text[areaRange]),
-                  let group = Int(text[groupRange]),
-                  let serial = Int(text[serialRange]) else { continue }
-            guard area != 0, area != 666, area < 900, group != 0, serial != 0 else { continue }
-            let finding = Finding(category: .nationalID, maskedSnippet: "SSN •••-••-••••",
-                                  redactionTag: "[redacted SSN]")
-            matches.append(Match(finding: finding, range: range))
+        if profile.mayHaveSSN {
+            for result in ssnRegex.matches(in: text, range: fullRange) {
+                guard let range = Range(result.range, in: text),
+                      let areaRange = Range(result.range(at: 1), in: text),
+                      let groupRange = Range(result.range(at: 2), in: text),
+                      let serialRange = Range(result.range(at: 3), in: text),
+                      let area = parseASCIIDigits(text.utf8[areaRange]),
+                      let group = parseASCIIDigits(text.utf8[groupRange]),
+                      let serial = parseASCIIDigits(text.utf8[serialRange]) else { continue }
+                guard area != 0, area != 666, area < 900, group != 0, serial != 0 else { continue }
+                let finding = Finding(category: .nationalID, maskedSnippet: "SSN •••-••-••••",
+                                      redactionTag: "[redacted SSN]")
+                matches.append(Match(finding: finding, range: range))
+            }
         }
 
         // Estonian personal ID (isikukood): 11 digits with valid century/date/serial and two-stage mod-11 checksum.
-        for result in estonianIDRegex.matches(in: text, range: full) {
-            guard let range = Range(result.range, in: text) else { continue }
-            let digits = text[range].unicodeScalars.map { Int($0.value - 48) }
-            guard isValidEstonianPersonalID(digits) else { continue }
-            let finding = Finding(category: .nationalID, maskedSnippet: "isikukood •••••••••••",
-                                  redactionTag: "[redacted national ID]")
-            matches.append(Match(finding: finding, range: range))
+        if profile.mayHaveEstonianID {
+            for result in estonianIDRegex.matches(in: text, range: fullRange) {
+                guard let range = Range(result.range, in: text),
+                      isValidEstonianPersonalID(utf8: text.utf8[range]) else { continue }
+                let finding = Finding(category: .nationalID, maskedSnippet: "isikukood •••••••••••",
+                                      redactionTag: "[redacted national ID]")
+                matches.append(Match(finding: finding, range: range))
+            }
         }
+    }
 
-        return matches
+    @inline(__always)
+    private static func parseASCIIDigits(_ bytes: Substring.UTF8View) -> Int? {
+        guard !bytes.isEmpty else { return nil }
+        var value = 0
+        for b in bytes {
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            value = value * 10 + Int(b - 0x30)
+        }
+        return value
+    }
+
+    private static func isValidEstonianPersonalID(utf8 bytes: Substring.UTF8View) -> Bool {
+        guard bytes.count == 11 else { return false }
+        var idx = bytes.startIndex
+        func nextDigit() -> Int? {
+            let b = bytes[idx]
+            bytes.formIndex(after: &idx)
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            return Int(b - 0x30)
+        }
+        guard let d0 = nextDigit(), let d1 = nextDigit(), let d2 = nextDigit(),
+              let d3 = nextDigit(), let d4 = nextDigit(), let d5 = nextDigit(),
+              let d6 = nextDigit(), let d7 = nextDigit(), let d8 = nextDigit(),
+              let d9 = nextDigit(), let d10 = nextDigit() else { return false }
+        return validateEstonianPersonalID(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10)
     }
 
     /// Official Estonian `isikukood` (EVS 585:2007) validator: century/sex digit 1–6, valid calendar date,
     /// serial 001–999, and two-stage modulo-11 check digit.
     static func isValidEstonianPersonalID(_ digits: [Int]) -> Bool {
         guard digits.count == 11 else { return false }
+        return validateEstonianPersonalID(
+            digits[0], digits[1], digits[2], digits[3], digits[4], digits[5],
+            digits[6], digits[7], digits[8], digits[9], digits[10]
+        )
+    }
+
+    @inline(__always)
+    private static func validateEstonianPersonalID(_ d0: Int, _ d1: Int, _ d2: Int, _ d3: Int, _ d4: Int, _ d5: Int,
+                                                   _ d6: Int, _ d7: Int, _ d8: Int, _ d9: Int, _ d10: Int) -> Bool {
         let century: Int
-        switch digits[0] {
+        switch d0 {
         case 1, 2: century = 1800
         case 3, 4: century = 1900
         case 5, 6: century = 2000
         default: return false
         }
-        let year = century + digits[1] * 10 + digits[2]
-        let month = digits[3] * 10 + digits[4]
-        let day = digits[5] * 10 + digits[6]
-        let serial = digits[7] * 100 + digits[8] * 10 + digits[9]
-        guard (1...12).contains(month), (1...daysInMonth(month, year: year)).contains(day), serial >= 1 else {
+        let year = century + d1 * 10 + d2
+        let month = d3 * 10 + d4
+        let day = d5 * 10 + d6
+        let serial = d7 * 100 + d8 * 10 + d9
+        guard month >= 1 && month <= 12, day >= 1 && day <= daysInMonth(month, year: year), serial >= 1 else {
             return false
         }
-        let weights1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1]
-        let sum1 = zip(digits.prefix(10), weights1).reduce(0) { $0 + $1.0 * $1.1 }
+        let sum1 = d0 * 1 + d1 * 2 + d2 * 3 + d3 * 4 + d4 * 5 + d5 * 6 + d6 * 7 + d7 * 8 + d8 * 9 + d9 * 1
         let rem1 = sum1 % 11
         let expected: Int
         if rem1 < 10 {
             expected = rem1
         } else {
-            let weights2 = [3, 4, 5, 6, 7, 8, 9, 1, 2, 3]
-            let sum2 = zip(digits.prefix(10), weights2).reduce(0) { $0 + $1.0 * $1.1 }
+            let sum2 = d0 * 3 + d1 * 4 + d2 * 5 + d3 * 6 + d4 * 7 + d5 * 8 + d6 * 9 + d7 * 1 + d8 * 2 + d9 * 3
             let rem2 = sum2 % 11
             expected = rem2 < 10 ? rem2 : 0
         }
-        return digits[10] == expected
+        return d10 == expected
     }
 
     private static func daysInMonth(_ month: Int, year: Int) -> Int {
@@ -797,6 +1438,18 @@ public enum SensitiveDataScanner {
         case 2: (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) ? 29 : 28
         default: 0
         }
+    }
+
+    // MARK: - ASCII byte helpers
+
+    @inline(__always)
+    private static func isASCIIDigitByte(_ b: UInt8) -> Bool {
+        b >= 0x30 && b <= 0x39
+    }
+
+    @inline(__always)
+    private static func isASCIIAlnumByte(_ b: UInt8) -> Bool {
+        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
     }
 }
 

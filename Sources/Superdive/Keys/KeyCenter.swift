@@ -13,7 +13,7 @@ extension KeyKind {
 
     var purpose: String {
         switch self {
-        case .jev: "Finds controls on screen and checks each step. Required."
+        case .jev: "Optional cloud vision fallback (not needed when using Built-in Local MLX or Ollama)."
         case .elevenLabs: "Turns your voice into text with Scribe. Needed for voice."
         }
     }

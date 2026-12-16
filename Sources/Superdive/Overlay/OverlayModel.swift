@@ -29,7 +29,7 @@ final class OverlayModel {
         var shown: Bool
     }
 
-    struct Drawing: Equatable, Identifiable {
+    struct Drawing: Equatable, Identifiable, Sendable {
         var id: Int
         var drawing: OverlayDrawing
     }
@@ -66,6 +66,8 @@ final class OverlayModel {
     private(set) var annotation: Annotation?
     /// Ordered collection of persistent overlay drawings (shapes, arrows, paths, callouts, numbered teach circles).
     private(set) var drawings: [Drawing] = []
+    /// Monotonic revision incremented on drawing list mutations, avoiding per-render `[Int]` allocations in SwiftUI animation keys.
+    @ObservationIgnored private(set) var drawingsRevision: Int = 0
     /// The drawing currently hovered by the user's pointer (showing its upper-left `X` dismiss button).
     private(set) var hoveredDrawingID: Int?
     /// Current on-screen text style applied to overlay callout labels and floating subtitles.
@@ -109,7 +111,7 @@ final class OverlayModel {
     @ObservationIgnored private let readVisibleRegion: VisibleRegionReader
     @ObservationIgnored private let waitTick: RefreshTick
     @ObservationIgnored private var nextID = 0
-    @ObservationIgnored private var targetTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var targetTask: Task<Void, Never>?
     @ObservationIgnored private var annotationTask: Task<Void, Never>?
     @ObservationIgnored private var drawingTimeoutTasks: [Int: Task<Void, Never>] = [:]
     /// Rendered sizes of label/text callout cards reported by SwiftUI, for exact upper-left `X` placement.
@@ -156,8 +158,13 @@ final class OverlayModel {
             showTarget(rect, label: label)
             syncRefreshLoop()
         case .annotation(let rect, let label):
-            nextID += 1
             annotationTask?.cancel()
+            annotationTask = nil
+            if let current = annotation, current.shown, current.rect == rect, current.label == label {
+                onTarget(rect)
+                break
+            }
+            nextID += 1
             annotation = Annotation(id: nextID, rect: rect, label: label, shown: true)
             onTarget(rect)
         case .drawing(let drawing):
@@ -194,7 +201,7 @@ final class OverlayModel {
                 break
             }
         case .textStyle(let style):
-            textStyle = style
+            if textStyle != style { textStyle = style }
         default:
             break
         }
@@ -205,6 +212,7 @@ final class OverlayModel {
     func addDrawing(_ drawing: OverlayDrawing) -> Int {
         nextID += 1
         let id = nextID
+        drawingsRevision &+= 1
         drawings.append(Drawing(id: id, drawing: drawing))
         if let timeout = drawing.timeout, timeout > .zero {
             drawingTimeoutTasks[id] = Task { [weak self] in
@@ -221,27 +229,40 @@ final class OverlayModel {
     func dismissDrawing(id: Int) {
         drawingTimeoutTasks.removeValue(forKey: id)?.cancel()
         measuredTextSizes.removeValue(forKey: id)
-        drawings.removeAll { $0.id == id }
+        if let index = drawings.firstIndex(where: { $0.id == id }) {
+            drawingsRevision &+= 1
+            drawings.remove(at: index)
+        }
         if hoveredDrawingID == id { hoveredDrawingID = nil }
     }
 
     /// Removes every persistent drawing (`clear_drawings` command or session end).
     func clearDrawings() {
-        for task in drawingTimeoutTasks.values { task.cancel() }
-        drawingTimeoutTasks.removeAll()
-        measuredTextSizes.removeAll()
-        drawings.removeAll()
-        hoveredDrawingID = nil
+        if !drawingTimeoutTasks.isEmpty {
+            for task in drawingTimeoutTasks.values { task.cancel() }
+            drawingTimeoutTasks.removeAll()
+        }
+        if !measuredTextSizes.isEmpty {
+            measuredTextSizes.removeAll()
+        }
+        if !drawings.isEmpty {
+            drawingsRevision &+= 1
+            drawings.removeAll()
+        }
+        if hoveredDrawingID != nil { hoveredDrawingID = nil }
     }
 
     /// Records the measured SwiftUI card size for a drawing's text/label so hover `X` hugs its upper-left corner.
     func setMeasuredTextSize(_ size: CGSize, for drawingID: Int) {
-        guard size.width > 0, size.height > 0, drawings.contains(where: { $0.id == drawingID }) else { return }
+        guard size.width > 0, size.height > 0,
+              measuredTextSizes[drawingID] != size,
+              drawings.contains(where: { $0.id == drawingID }) else { return }
         measuredTextSizes[drawingID] = size
     }
 
     /// Updates which drawing is currently hovered (nil when none). Ignores unknown IDs.
     func setHovered(drawingID: Int?) {
+        guard drawingID != hoveredDrawingID else { return }
         let valid = drawingID.flatMap { id in drawings.contains(where: { $0.id == id }) ? id : nil }
         if hoveredDrawingID != valid { hoveredDrawingID = valid }
     }
@@ -263,9 +284,9 @@ final class OverlayModel {
     func clear() {
         stopRefreshLoop()
         cancelCursorTask()
-        agentCursor = nil
-        venue = .foreground
-        visibleRegion = []
+        if agentCursor != nil { agentCursor = nil }
+        if venue != .foreground { venue = .foreground }
+        if !visibleRegion.isEmpty { visibleRegion = [] }
         fadeTarget()
         fadeAnnotation()
     }
@@ -277,7 +298,14 @@ final class OverlayModel {
             clearSubtitle()
             return
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let trimmed: String
+        if text.first?.isWhitespace == true || text.first?.isNewline == true
+            || text.last?.isWhitespace == true || text.last?.isNewline == true {
+            trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            trimmed = text
+        }
         guard !trimmed.isEmpty else { return }
 
         cancelSubtitleTask()
@@ -287,7 +315,9 @@ final class OverlayModel {
             current.text = trimmed
             current.speaking = speaking
             current.shown = true
-            subtitle = current
+            if subtitle != current {
+                subtitle = current
+            }
             activeID = current.id
         } else {
             nextID += 1
@@ -307,10 +337,10 @@ final class OverlayModel {
         current.speaking = speaking
         if speaking {
             current.shown = true
-            subtitle = current
+            if subtitle != current { subtitle = current }
             cancelSubtitleTask()
         } else {
-            subtitle = current
+            if subtitle != current { subtitle = current }
             if current.shown {
                 scheduleSubtitleAutoHide(id: current.id, after: postSpeechSubtitleAutoHide)
             }
@@ -320,7 +350,7 @@ final class OverlayModel {
     /// Cancels any pending subtitle auto-hide task and clears the active subtitle.
     func clearSubtitle() {
         cancelSubtitleTask()
-        subtitle = nil
+        if subtitle != nil { subtitle = nil }
     }
 
     /// Clears everything including all persistent drawings and any active subtitle (when the session ends).
@@ -335,7 +365,7 @@ final class OverlayModel {
     }
 
     private func setVenue(_ next: Venue) {
-        venue = next
+        if venue != next { venue = next }
         switch next {
         case .background:
             refreshVisibleRegion()
@@ -343,8 +373,8 @@ final class OverlayModel {
         case .foreground:
             stopRefreshLoop()
             cancelCursorTask()
-            agentCursor = nil
-            visibleRegion = []
+            if agentCursor != nil { agentCursor = nil }
+            if !visibleRegion.isEmpty { visibleRegion = [] }
         }
     }
 
@@ -352,6 +382,11 @@ final class OverlayModel {
         guard venue.target != nil else { return }
         cancelCursorTask()
         refreshVisibleRegion()
+        if let current = agentCursor, current.shown, current.point == point,
+           current.gesture == gesture, gesture != .press {
+            syncRefreshLoop()
+            return
+        }
         nextID += 1
         agentCursor = AgentCursor(id: nextID, point: point, gesture: gesture, shown: true)
         syncRefreshLoop()
@@ -369,9 +404,10 @@ final class OverlayModel {
         cancelCursorTask()
         cursorTask = Task { [weak self] in
             try? await Task.sleep(for: Self.fade + .milliseconds(40))
-            guard !Task.isCancelled, self?.agentCursor?.id == id else { return }
-            self?.agentCursor = nil
-            self?.syncRefreshLoop()
+            guard !Task.isCancelled, let self, self.agentCursor?.id == id else { return }
+            self.agentCursor = nil
+            self.cursorTask = nil
+            self.syncRefreshLoop()
         }
     }
 
@@ -387,8 +423,10 @@ final class OverlayModel {
                 try? await Task.sleep(for: delay)
             }
             guard !Task.isCancelled, let self, var current = self.subtitle, current.id == id else { return }
-            current.shown = false
-            self.subtitle = current
+            if current.shown {
+                current.shown = false
+                self.subtitle = current
+            }
             try? await Task.sleep(for: Self.fade)
             guard !Task.isCancelled, self.subtitle?.id == id else { return }
             self.subtitle = nil
@@ -424,13 +462,19 @@ final class OverlayModel {
     }
 
     private func stopRefreshLoop() {
+        guard refreshTask != nil else { return }
         refreshGeneration += 1
         refreshTask?.cancel()
         refreshTask = nil
     }
 
     private func showTarget(_ rect: CGRect, label: String?) {
-        cancelTargetTasks()
+        cancelTargetTask()
+        if let current = target, current.shown, current.rect == rect, current.label == label {
+            // In background mode, the HUD counts as an occluder and stays put rather than jumping aside.
+            if venue.target == nil { onTarget(rect) }
+            return
+        }
         nextID += 1
         target = Target(id: nextID, rect: rect, label: label, shown: true)
         // In background mode, the HUD counts as an occluder and stays put rather than jumping aside.
@@ -443,17 +487,19 @@ final class OverlayModel {
         target = current
         syncRefreshLoop()
         let id = current.id
-        targetTasks.append(Task { [weak self] in
+        cancelTargetTask()
+        targetTask = Task { [weak self] in
             try? await Task.sleep(for: Self.fade + .milliseconds(40))
-            guard !Task.isCancelled, self?.target?.id == id else { return }
-            self?.target = nil
-            self?.syncRefreshLoop()
-        })
+            guard !Task.isCancelled, let self, self.target?.id == id else { return }
+            self.target = nil
+            self.targetTask = nil
+            self.syncRefreshLoop()
+        }
     }
 
-    private func cancelTargetTasks() {
-        for task in targetTasks { task.cancel() }
-        targetTasks.removeAll()
+    private func cancelTargetTask() {
+        targetTask?.cancel()
+        targetTask = nil
     }
 
     private func fadeAnnotation() {
@@ -461,10 +507,12 @@ final class OverlayModel {
         current.shown = false
         annotation = current
         let id = current.id
+        annotationTask?.cancel()
         annotationTask = Task { [weak self] in
             try? await Task.sleep(for: Self.fade + .milliseconds(80))
-            guard !Task.isCancelled, self?.annotation?.id == id else { return }
-            self?.annotation = nil
+            guard !Task.isCancelled, let self, self.annotation?.id == id else { return }
+            self.annotation = nil
+            self.annotationTask = nil
         }
     }
 }

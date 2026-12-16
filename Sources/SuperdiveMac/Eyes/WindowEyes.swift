@@ -31,12 +31,30 @@ public final class WindowEyes: CapturingEyes, Sendable {
         var lastChangeSequence: UInt64
     }
 
+    private struct EncodedFrameKey: Hashable, Sendable {
+        let sequence: UInt64
+        let width: Int
+        let height: Int
+        let qualityBits: UInt32
+    }
+
+    private struct EncodedFrameEntry: Sendable {
+        let key: EncodedFrameKey
+        let data: Data
+    }
+
+    private static let maxEncodedCacheEntries = 2
+
     private struct State {
         var running = false
         /// Bumped by every start and stop: a capture from an older generation is dropped.
         var generation = 0
         var nextSequence: UInt64 = 0
         var latest: Stored?
+        /// Metadata from the latest completed capture, kept separate from `latest` so the previous `CVPixelBuffer` can
+        /// be released before allocating the next capture without losing settle timing or move detection.
+        var lastCapturedAt: ContinuousClock.Instant?
+        var lastDisplayFrame: CGRect?
         var previousGrid: LumaGrid?
         var history: ChangeHistory
         var settle: SettleStateMachine
@@ -56,6 +74,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
     private let minimized: @Sendable () async -> Bool?
     private let skipAXMinimizedWhenOnScreen: Bool
     private let encoder: HardwareJPEGEncoder
+    private let encodedCache = Mutex<[EncodedFrameEntry]>([])
     private let state: Mutex<State>
     /// A look may reuse a capture at most this old (and newer than what it must postdate).
     let reuseWithin: Duration
@@ -123,20 +142,30 @@ public final class WindowEyes: CapturingEyes, Sendable {
     /// is gone; a minimized window starts anyway, and its looks throw.
     public func start() async throws {
         try await source.prepare(target.windowID, appName: target.app.name)
-        let started = state.withLock { state -> Bool in
-            guard !state.running else { return false }
-            state.running = true
-            state.generation += 1
-            state.latest = nil
-            state.previousGrid = nil
-            state.history.reset()
-            state.settle.reset()
-            return true
-        }
+        let started: Bool = {
+            let result = state.withLock { state -> (Bool, Stored?, Task<Stored, any Error>?) in
+                guard !state.running else { return (false, nil, nil) }
+                let oldLatest = state.latest
+                let oldFlight = state.flight?.task
+                state.running = true
+                state.generation += 1
+                state.latest = nil
+                state.lastCapturedAt = nil
+                state.lastDisplayFrame = nil
+                state.flight = nil
+                state.previousGrid = nil
+                state.history.reset()
+                state.settle.reset()
+                return (true, oldLatest, oldFlight)
+            }
+            result.2?.cancel()
+            return result.0
+        }()
         guard started else { return }
-        if let first = try? await shot(after: nil) {
-            let glance = EyesGeometry.encodeSize(sourcePixelSize: first.bufferSize.cgSize, detail: .glance, settings: settings)
-            let look = EyesGeometry.encodeSize(sourcePixelSize: first.bufferSize.cgSize, detail: .look, settings: settings)
+        encodedCache.withLock { $0.removeAll(keepingCapacity: false) }
+        if let firstSize = (try? await shot(after: nil))?.bufferSize.cgSize {
+            let glance = EyesGeometry.encodeSize(sourcePixelSize: firstSize, detail: .glance, settings: settings)
+            let look = EyesGeometry.encodeSize(sourcePixelSize: firstSize, detail: .look, settings: settings)
             try? encoder.warmUp(width: glance.width, height: glance.height)
             if look != glance {
                 try? encoder.warmUp(width: look.width, height: look.height)
@@ -146,18 +175,29 @@ public final class WindowEyes: CapturingEyes, Sendable {
     }
 
     public func stop() async {
-        state.withLock { state in
-            guard state.running else { return }
-            state.running = false
-            state.generation += 1
-            // Every frame handed out so far predates the stop, including one whose window later failed to capture
-            // (which clears `latest`).
-            state.stoppedAfter = max(state.stoppedAfter, state.nextSequence)
-            state.latest = nil
-            state.previousGrid = nil
-            state.history.reset()
-            state.settle.reset()
-        }
+        let oldFlight: Task<Stored, any Error>? = {
+            let result = state.withLock { state -> (Stored?, Task<Stored, any Error>?) in
+                guard state.running else { return (nil, nil) }
+                let oldLatest = state.latest
+                let oldFlight = state.flight?.task
+                state.running = false
+                state.generation += 1
+                // Every frame handed out so far predates the stop, including one whose window later failed to capture
+                // (which clears `latest`).
+                state.stoppedAfter = max(state.stoppedAfter, state.nextSequence)
+                state.latest = nil
+                state.lastCapturedAt = nil
+                state.lastDisplayFrame = nil
+                state.flight = nil
+                state.previousGrid = nil
+                state.history.reset()
+                state.settle.reset()
+                return (oldLatest, oldFlight)
+            }
+            return result.1
+        }()
+        oldFlight?.cancel()
+        encodedCache.withLock { $0.removeAll(keepingCapacity: false) }
         encoder.releaseScratchBuffers()
     }
 
@@ -166,7 +206,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
     public func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
         let stored = try await shot(after: after)
         let size = EyesGeometry.encodeSize(sourcePixelSize: stored.bufferSize.cgSize, detail: detail, settings: settings)
-        let (jpeg, _) = try encoder.encode(stored.pixelBuffer, targetWidth: size.width, targetHeight: size.height)
+        let jpeg = try encodeFullFrame(stored, targetSize: size)
         let frame = Frame(sequence: stored.sequence, capturedAt: stored.capturedAt, image: jpeg, format: .jpeg,
                           pixelSize: size.cgSize, displayFrame: stored.displayFrame,
                           lastChangeSequence: stored.lastChangeSequence)
@@ -183,17 +223,22 @@ public final class WindowEyes: CapturingEyes, Sendable {
             try Task.checkCancellation()
             let now = ContinuousClock.now
             guard now < deadline else { return }
-            let (evaluation, newest) = state.withLock { state -> (SettleEvaluation, ContinuousClock.Instant?) in
-                let newest = state.latest?.capturedAt
+            let (running, evaluation, newest) = state.withLock { state -> (Bool, SettleEvaluation, ContinuousClock.Instant?) in
+                guard state.running else { return (false, .settled, nil) }
+                let newest = state.lastCapturedAt
                 if let newest, newest > after {
-                    return (state.settle.evaluateAndRecord(after: after, deadline: deadline, now: now), newest)
+                    return (true, state.settle.evaluateAndRecord(after: after, deadline: deadline, now: now), newest)
                 }
-                return (state.settle.evaluate(after: after, deadline: deadline, now: now), newest)
+                return (true, state.settle.evaluate(after: after, deadline: deadline, now: now), newest)
             }
+            guard running else { return }
             if evaluation == .settled, let newest, newest > after { return }
             if let newest {
                 let next = newest + shotSpacing
-                if next > now { try await Task.sleep(until: min(next, deadline), clock: .continuous) }
+                if next > now {
+                    try await Task.sleep(until: min(next, deadline), clock: .continuous)
+                    if ContinuousClock.now >= deadline { return }
+                }
             }
             do {
                 _ = try await shot(after: max(after, newest ?? after))
@@ -213,9 +258,20 @@ public final class WindowEyes: CapturingEyes, Sendable {
             stored = try await shot(after: nil)
         }
         let plan = EyesGeometry.planCrop(region: region, displayFrame: stored.displayFrame, bufferSize: stored.bufferSize.cgSize)
-        let (jpeg, _) = try encoder.encodeCrop(stored.pixelBuffer, sourcePixelRect: plan.sourcePixelRect,
+        let srcW = stored.bufferSize.width
+        let srcH = stored.bufferSize.height
+        let jpeg: Data
+        if srcW >= 2, srcH >= 2,
+           max(0, min(srcW - 2, Int(plan.sourcePixelRect.minX.rounded()) & ~1)) == 0,
+           max(0, min(srcH - 2, Int(plan.sourcePixelRect.minY.rounded()) & ~1)) == 0,
+           max(2, min(srcW, Int(plan.sourcePixelRect.width.rounded()) & ~1)) == srcW,
+           max(2, min(srcH, Int(plan.sourcePixelRect.height.rounded()) & ~1)) == srcH {
+            jpeg = try encodeFullFrame(stored, targetSize: plan.encodedPixelSize)
+        } else {
+            (jpeg, _) = try encoder.encodeCrop(stored.pixelBuffer, sourcePixelRect: plan.sourcePixelRect,
                                                targetWidth: plan.encodedPixelSize.width,
                                                targetHeight: plan.encodedPixelSize.height)
+        }
         return Frame(sequence: stored.sequence, capturedAt: stored.capturedAt, image: jpeg, format: .jpeg,
                      pixelSize: plan.encodedPixelSize.cgSize, displayFrame: plan.coveredDisplayFrame,
                      lastChangeSequence: stored.lastChangeSequence)
@@ -225,7 +281,9 @@ public final class WindowEyes: CapturingEyes, Sendable {
     /// after `sequence`, on a fresh capture. True when it can't tell: capture stopped or failed, or the frame is from
     /// before a stop.
     public func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool {
-        guard isRunning, (try? await shot(after: nil)) != nil else { return true }
+        let needsCapture = state.withLock { $0.running && sequence > $0.stoppedAfter }
+        guard needsCapture else { return true }
+        guard (try? await shot(after: nil)) != nil else { return true }
         return state.withLock { state in
             sequence <= state.stoppedAfter || state.history.hasChanged(in: region, since: sequence)
         }
@@ -242,10 +300,38 @@ public final class WindowEyes: CapturingEyes, Sendable {
     /// when capture stops or fails), returns `false` when capture fails or stopped so a swallowed click is never
     /// mistaken for success.
     func observedChange(in region: CGRect?, since sequence: UInt64, after: ContinuousClock.Instant = .now) async -> Bool {
-        guard let stored = try? await shot(after: after) else { return false }
+        let canObserve = state.withLock { $0.running && sequence > $0.stoppedAfter }
+        guard canObserve else { return false }
+        guard let capturedSequence = (try? await shot(after: after))?.sequence else { return false }
         return state.withLock { state in
-            guard state.running, stored.sequence > sequence, sequence > state.stoppedAfter else { return false }
+            guard state.running, capturedSequence > sequence, sequence > state.stoppedAfter else { return false }
             return state.history.hasChanged(in: region, since: sequence)
+        }
+    }
+
+    /// Encodes `stored`'s full pixel buffer to JPEG at `targetSize`, reusing a cached JPEG whenever the capture
+    /// `sequence`, dimensions, and quality match (e.g. concurrent observes sharing a flight or calls within `reuseWithin`).
+    private func encodeFullFrame(_ stored: Stored, targetSize: PixelSize) throws -> Data {
+        let key = EncodedFrameKey(
+            sequence: stored.sequence,
+            width: targetSize.width,
+            height: targetSize.height,
+            qualityBits: encoder.defaultQuality.bitPattern
+        )
+        return try encodedCache.withLock { entries in
+            if let idx = entries.firstIndex(where: { $0.key == key }) {
+                let hit = entries.remove(at: idx)
+                entries.append(hit)
+                return hit.data
+            }
+            let (jpeg, _) = try encoder.encode(stored.pixelBuffer, targetWidth: targetSize.width,
+                                               targetHeight: targetSize.height)
+            entries.removeAll { $0.key.sequence < key.sequence }
+            if entries.count >= Self.maxEncodedCacheEntries {
+                entries.removeFirst()
+            }
+            entries.append(EncodedFrameEntry(key: key, data: jpeg))
+            return jpeg
         }
     }
 
@@ -299,6 +385,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
     private func capture(generation: Int) async throws -> Stored {
         let began = ContinuousClock.now
         let frame: CGRect
+        let prevGrid: LumaGrid?
+        let moved: Bool
         let shot: WindowShot
         var shotTook = Duration.zero
         do {
@@ -320,41 +408,83 @@ public final class WindowEyes: CapturingEyes, Sendable {
                 }
                 frame = geometry.frame
             }
+
+            // Release any previous `CVPixelBuffer` outside the lock BEFORE allocating the next capture so peak
+            // IOSurface residency stays at 1 buffer instead of 2, while preserving `lastCapturedAt`/`lastDisplayFrame`.
+            let (preShotOK, capturedPrevGrid, capturedPrevFrame): (Bool, LumaGrid?, CGRect?) = {
+                let result = state.withLock { state -> (Bool, Stored?, LumaGrid?, CGRect?) in
+                    guard state.running, state.generation == generation else { return (false, nil, nil, nil) }
+                    let old = state.latest
+                    state.latest = nil
+                    return (true, old, state.previousGrid, state.lastDisplayFrame)
+                }
+                return (result.0, result.2, result.3)
+            }()
+            guard preShotOK else { throw Self.notRunning }
+            prevGrid = capturedPrevGrid
+            moved = capturedPrevFrame.map { $0 != frame } ?? false
+
             let asked = ContinuousClock.now
             shot = try await source.shot(of: target.windowID, appName: target.app.name, frame: frame, maxLongSide: maxLongSide)
             shotTook = asked.duration(to: .now)
         } catch {
             // The window can't be captured now: no look may reuse an image from before.
-            state.withLock { if $0.generation == generation { $0.latest = nil } }
+            let stillCurrent: Bool = {
+                let result = state.withLock { state -> (Bool, Stored?) in
+                    guard state.generation == generation else { return (false, nil) }
+                    let old = state.latest
+                    state.latest = nil
+                    state.lastCapturedAt = nil
+                    state.lastDisplayFrame = nil
+                    return (state.running, old)
+                }
+                return result.0
+            }()
+            if error is CancellationError, !stillCurrent {
+                throw Self.notRunning
+            }
             throw error
         }
+
+        // Drop the freshly captured `CVPixelBuffer` immediately if `stop()` raced with `source.shot`.
+        guard state.withLock({ $0.running && $0.generation == generation }) else {
+            throw Self.notRunning
+        }
+
+        // Sample the 64 × 40 luma grid and compute its cell diff outside `state`'s lock.
         let grid = Self.lumaGrid(of: shot.pixelBuffer)
+        let mask = (!moved ? prevGrid.map { grid.diff(from: $0) } : nil) ?? CellChangeMask()
+
         // What the image shows is from somewhere between asking and getting it: it counts as newer than `began` (for
         // looks that must postdate an action), and a change in it as still going on at `finished` (for settling).
         let finished = ContinuousClock.now
         let took = began.duration(to: finished)
-        return try state.withLock { state in
-            guard state.running, state.generation == generation else { throw Self.notRunning }
-            state.nextSequence += 1
-            let sequence = state.nextSequence
-            let moved = state.latest.map { $0.displayFrame != frame } ?? false
-            let mask = state.previousGrid.map { grid.diff(from: $0) } ?? CellChangeMask()
-            // A moved or resized window records as a display switch: every cell counts as changed.
-            state.history.record(FrameChangeRecord(sequence: sequence, displayFrame: frame, changedCells: mask, grid: grid))
-            if moved {
-                state.settle.onDisplaySwitch(at: finished)
-            } else {
-                state.settle.onFrame(at: finished, changedFraction: mask.changedFraction, hasDirtyRects: true)
+        return try {
+            let result = try state.withLock { state -> (Stored, Stored?) in
+                guard state.running, state.generation == generation else { throw Self.notRunning }
+                state.nextSequence += 1
+                let sequence = state.nextSequence
+                // A moved or resized window records as a display switch: every cell counts as changed.
+                state.history.record(FrameChangeRecord(sequence: sequence, displayFrame: frame, changedCells: mask, grid: grid))
+                if moved {
+                    state.settle.onDisplaySwitch(at: finished)
+                } else {
+                    state.settle.onFrame(at: finished, changedFraction: mask.changedFraction, hasDirtyRects: true)
+                }
+                state.previousGrid = grid
+                state.lastCapturedAt = began
+                state.lastDisplayFrame = frame
+                state.captureTimes.record(Self.milliseconds(took))
+                state.shotTimes.record(Self.milliseconds(shotTook))
+                let stored = Stored(sequence: sequence, capturedAt: began, finishedAt: finished,
+                                    pixelBuffer: shot.pixelBuffer, bufferSize: shot.bufferSize, displayFrame: frame,
+                                    lastChangeSequence: state.history.lastAnyChangeSequence)
+                let replaced = state.latest
+                state.latest = stored
+                return (stored, replaced)
             }
-            state.previousGrid = grid
-            state.captureTimes.record(Self.milliseconds(took))
-            state.shotTimes.record(Self.milliseconds(shotTook))
-            let stored = Stored(sequence: sequence, capturedAt: began, finishedAt: finished,
-                                pixelBuffer: shot.pixelBuffer, bufferSize: shot.bufferSize, displayFrame: frame,
-                                lastChangeSequence: state.history.lastAnyChangeSequence)
-            state.latest = stored
-            return stored
-        }
+            return result.0
+        }()
     }
 
     /// A minimized window's capture is its old image, with no error (measured), so a look must know it isn't one:
@@ -382,7 +512,9 @@ public final class WindowEyes: CapturingEyes, Sendable {
     /// The 64 × 40 luma grid of a 420f buffer's Y plane.
     static func lumaGrid(of wrapped: SendablePixelBuffer) -> LumaGrid {
         let buffer = wrapped.buffer
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            return LumaGrid(repeating: 0)
+        }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard CVPixelBufferIsPlanar(buffer), let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else {
             return LumaGrid(repeating: 0)

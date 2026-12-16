@@ -178,6 +178,14 @@ public actor Ears: Overhearing {
 
     public var isSoundAnalysisEnabled: Bool { soundAnalysisEnabled }
 
+    /// Tells the microphone source whether Superdive's own TTS speaker is actively playing so the local speech gate
+    /// tightens and hardware Voice Processing AEC engages on built-in speakers.
+    public func setSelfSpeaking(_ active: Bool) async {
+        if let source = microphone as? any SelfSpeakingAwareAudioSource {
+            await source.setSelfSpeaking(active)
+        }
+    }
+
     // MARK: Microphone
 
     private struct Listening {

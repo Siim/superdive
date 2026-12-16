@@ -70,6 +70,7 @@ public actor CodexSession: BrainSession {
     private let settleTimeout: Duration
     private let maxSteps: Int
     private let imageMaxSide: Int
+    private let decoder = JSONDecoder()
     /// Default effort for turns on this session; initialized from `effort` and updatable before Turn 1 when a warm spare
     /// is adopted for a different effort.
     private var defaultEffort: String
@@ -102,6 +103,9 @@ public actor CodexSession: BrainSession {
     static let label = HarnessKind.codex.label
     static let missingEndLine = SuperdiveError.invalidOutput("Codex's answer ended without its end line.")
     static let effortLevels = BrainEffort.allCases.map(\.rawValue)
+    private static let effortRanks: [String: Int] = Dictionary(
+        uniqueKeysWithValues: effortLevels.enumerated().map { ($0.element, $0.offset) }
+    )
 
     enum Command: Sendable {
         case begin(PendingTurn)
@@ -128,7 +132,7 @@ public actor CodexSession: BrainSession {
         /// Codex's turn id, once `turn/start` answered.
         var id: String?
         var continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation?
-        var assembler = PlanLineAssembler()
+        var assembler = StreamingLineBuffer()
         var item: String?
         var steps = 0
         var sawText = false
@@ -162,9 +166,8 @@ public actor CodexSession: BrainSession {
         }
     }
 
-    /// What a turn sends, and what it counts as sent once Codex accepted it.
+    /// What a turn counts as sent once Codex accepted it.
     struct Outgoing {
-        let params: Data
         let effort: String
         let task: String
         let historyCount: Int
@@ -214,11 +217,13 @@ public actor CodexSession: BrainSession {
         commandSink.finish()
         telemetrySink.finish()
         for waiter in waiters.values { waiter.resume() }
-        waiters.removeAll()
+        waiters.removeAll(keepingCapacity: false)
+        early.removeAll(keepingCapacity: false)
         reader?.cancel()
         let turn = current
         if let turn {
             turn.stopTimers()
+            turn.assembler.reset()
             turn.continuation?.finish(throwing: CancellationError())
         }
         guard !closed, !serverGone else { return }
@@ -307,7 +312,7 @@ public actor CodexSession: BrainSession {
         closed = true
         let turn = current
         current = nil
-        early = []
+        early.removeAll(keepingCapacity: false)
         var interrupting: String?
         if let turn {
             turn.stopTimers()
@@ -317,6 +322,11 @@ public actor CodexSession: BrainSession {
                 interrupting = id
             }
         }
+        turnIDToNumber.removeAll(keepingCapacity: false)
+        interruptedTurns.removeAll(keepingCapacity: false)
+        sentTask = nil
+        sentHeard = nil
+        sentRouteContext = nil
         wake()
         telemetrySink.finish()
         reader?.cancel()
@@ -331,6 +341,7 @@ public actor CodexSession: BrainSession {
         if pending.handle.dropped { return }
         let continuation = pending.continuation
         if let refusal = refusal() { return continuation.finish(throwing: refusal) }
+        var turnParams: Data?
         let outgoing: Outgoing
         if let older = current {
             finish(older, throwing: CancellationError())
@@ -338,48 +349,57 @@ public actor CodexSession: BrainSession {
             if let refusal = refusal() { return continuation.finish(throwing: refusal) }
             if pending.handle.dropped { return }
             // Fit the screenshot and build the turn payload while waiting for the older turn's completion.
-            outgoing = self.outgoing(for: pending.request)
+            let built = self.outgoing(for: pending.request)
+            turnParams = built.params
+            outgoing = built.meta
             await settle(older)
             if let refusal = refusal() { return continuation.finish(throwing: refusal) }
             if pending.handle.dropped { return }
         } else {
-            outgoing = self.outgoing(for: pending.request)
+            let built = self.outgoing(for: pending.request)
+            turnParams = built.params
+            outgoing = built.meta
         }
         noteEffort(pending.request.effort, applied: outgoing.effort)
         turnNumbers += 1
         let turn = Turn(number: turnNumbers, handle: pending.handle, continuation: continuation,
                         imageSize: outgoing.imageSize)
         current = turn
-        early = []
+        early.removeAll(keepingCapacity: false)
         let number = turn.number, timeout = timeout
         turn.timer = Task { [weak self] in
             do { try await Task.sleep(for: timeout) } catch { return }
             await self?.timedOut(number)
         }
         turnsSent += 1
+        let paramsToSend = turnParams ?? Data()
+        turnParams = nil
         do {
-            let result = try await server.call("turn/start", params: outgoing.params, timeout: timeout)
+            let result = try await server.call("turn/start", params: paramsToSend, timeout: timeout)
             guard current === turn else {
                 // Closed or timed out while Codex started it: stop it rather than let it run to its end.
-                if closed, !serverGone, !turn.interrupted, let id = CodexProtocol.turnID(inTurnStart: result) {
+                if closed, !serverGone, !turn.interrupted,
+                   let id = CodexProtocol.turnID(inTurnStart: result, using: decoder) {
                     noteInterrupt(turn, id: id)
                     await server.send("turn/interrupt", params: CodexProtocol.interrupt(thread: threadID, turn: id))
                 }
                 return
             }
-            guard let id = CodexProtocol.turnID(inTurnStart: result) else {
+            guard let id = CodexProtocol.turnID(inTurnStart: result, using: decoder) else {
                 throw SuperdiveError.invalidOutput("Codex started a turn without an id.")
             }
             turn.id = id
             turnIDToNumber[id] = turn.number
             commit(outgoing)
-            let held = early
-            early = []
-            for event in held { receive(event) }
+            if !early.isEmpty {
+                let held = early
+                early.removeAll(keepingCapacity: false)
+                for event in held { receive(event) }
+            }
         } catch {
             guard current === turn else { return }
             current = nil
-            early = []
+            early.removeAll(keepingCapacity: false)
             finish(turn, throwing: Self.map(error, model: model))
         }
     }
@@ -429,8 +449,9 @@ public actor CodexSession: BrainSession {
             waiters.removeValue(forKey: token)?.resume()
             return
         }
+        guard !waiters.isEmpty else { return }
         let pending = Array(waiters.values)
-        waiters.removeAll()
+        waiters.removeAll(keepingCapacity: false)
         for continuation in pending { continuation.resume() }
     }
 
@@ -463,7 +484,7 @@ public actor CodexSession: BrainSession {
     }
 
     /// The first turn carries the whole request; later ones only what changed since the last turn Codex accepted.
-    private func outgoing(for request: BrainRequest) -> Outgoing {
+    private func outgoing(for request: BrainRequest) -> (params: Data, meta: Outgoing) {
         let first = sentTask == nil
         let history = request.history
         let newHistory = (request.isFollowUpTask || history.count < sentHistoryCount)
@@ -478,18 +499,19 @@ public actor CodexSession: BrainSession {
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
                                    taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size,
                                    routeContext: routeChanged ? request.routeContext : nil)
-        let url = image.map { "data:\($0.format.mimeType);base64,\($0.data.base64EncodedString())" }
         let turnEffort: String
         if first || turnsSent == 0 || request.isFollowUpTask {
             turnEffort = request.effort.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? defaultEffort
         } else {
             turnEffort = defaultEffort
         }
-        return Outgoing(params: CodexProtocol.turnStart(thread: threadID, text: prompt, imageURL: url,
-                                                        effort: turnEffort, serviceTier: speedTier.codexServiceTier),
-                        effort: turnEffort, task: request.task, historyCount: history.count,
-                        heard: heardChanged ? heard : nil,
-                        routeContext: (first || routeChanged) ? request.routeContext : nil, imageSize: image?.size)
+        let params = CodexProtocol.turnStart(thread: threadID, text: prompt,
+                                             image: image.map { ($0.data, $0.format) },
+                                             effort: turnEffort, serviceTier: speedTier.codexServiceTier)
+        let meta = Outgoing(effort: turnEffort, task: request.task, historyCount: history.count,
+                            heard: heardChanged ? heard : nil,
+                            routeContext: (first || routeChanged) ? request.routeContext : nil, imageSize: image?.size)
+        return (params, meta)
     }
 
     private func commit(_ outgoing: Outgoing) {
@@ -500,10 +522,10 @@ public actor CodexSession: BrainSession {
     }
 
     private func noteEffort(_ requested: String?, applied: String) {
-        let levels = Self.effortLevels
-        guard let requested, let asked = levels.firstIndex(of: requested), let current = levels.firstIndex(of: applied),
+        let ranks = Self.effortRanks
+        guard let requested, let asked = ranks[requested], let current = ranks[applied],
               asked > current else { return }
-        if let noted = ignoredEffort.flatMap(levels.firstIndex(of:)), noted >= asked { return }
+        if let noted = ignoredEffort.flatMap({ ranks[$0] }), noted >= asked { return }
         ignoredEffort = requested
     }
 
@@ -526,6 +548,10 @@ public actor CodexSession: BrainSession {
     }
 
     private func receive(_ event: CodexEvent) {
+        if closed {
+            if case .serverEnded = event { serverGone = true }
+            return
+        }
         switch event {
         case .delta(let id, let item, let text):
             guard let turn = route(event, turn: id) else { return }
@@ -570,16 +596,40 @@ public actor CodexSession: BrainSession {
     private func delta(_ text: String, item: String, in turn: Turn) {
         guard turn.continuation != nil else { return }
         // A new agent message starts a new line.
-        if let previous = turn.item, previous != item, let line = turn.assembler.flush() { handle(line, in: turn) }
+        if let previous = turn.item, previous != item {
+            flushAssembler(of: turn)
+            guard turn.continuation != nil else { return }
+        }
         turn.item = item
         turn.sawText = true
-        for line in turn.assembler.append(text) { handle(line, in: turn) }
+        appendText(text, to: turn)
     }
 
-    private func handle(_ line: String, in turn: Turn) {
+    private func appendText(_ text: String, to turn: Turn) {
+        var assembler = turn.assembler
+        turn.assembler = StreamingLineBuffer()
+        assembler.append(text) { slice in
+            self.handle(slice, in: turn)
+            return turn.continuation != nil
+        }
+        if turn.continuation != nil {
+            turn.assembler = assembler
+        }
+    }
+
+    private func flushAssembler(of turn: Turn) {
+        var assembler = turn.assembler
+        turn.assembler = StreamingLineBuffer()
+        assembler.flush { slice in
+            self.handle(slice, in: turn)
+        }
+    }
+
+    private func handle(_ utf8Line: UnsafeBufferPointer<UInt8>, in turn: Turn) {
         guard let continuation = turn.continuation else { return }
         do {
-            switch try PlanLine.parse(line, index: turn.steps, maxSteps: maxSteps, kind: .codex, imageSize: turn.imageSize) {
+            switch try StreamedPlanLine.parse(utf8Bytes: utf8Line, index: turn.steps, maxSteps: maxSteps,
+                                              kind: .codex, imageSize: turn.imageSize, decoder: decoder) {
             case .skip: break
             case .step(let step):
                 turn.steps += 1
@@ -604,6 +654,9 @@ public actor CodexSession: BrainSession {
         turn.ended = true
         turn.timer?.cancel()
         turn.timer = nil
+        turn.assembler.reset()
+        turn.item = nil
+        turn.retryError = nil
         guard let continuation = turn.continuation else { return }
         turn.continuation = nil
         continuation.onTermination = nil
@@ -618,14 +671,26 @@ public actor CodexSession: BrainSession {
         if current === turn { current = nil }
         if turn.interrupted { interruptedStatuses.append(status) }
         wake()
-        guard turn.continuation != nil else { return } // already ended, failed, superseded or dropped
+        guard turn.continuation != nil else {
+            turn.assembler.reset()
+            turn.item = nil
+            turn.retryError = nil
+            return // already ended, failed, superseded or dropped
+        }
         if status == "failed" {
             return finish(turn, throwing: Self.classify(error ?? CodexTurnError(message: ""), model: model))
         }
-        if let line = turn.assembler.flush() { handle(line, in: turn) }
+        flushAssembler(of: turn)
         if turn.continuation != nil, !turn.sawText, let text {
             // No deltas arrived: read the final answer instead.
-            for line in text.split(whereSeparator: PlanLineAssembler.isLineBreak) { handle(String(line), in: turn) }
+            var fallback = StreamingLineBuffer()
+            fallback.append(text) { slice in
+                self.handle(slice, in: turn)
+                return turn.continuation != nil
+            }
+            if turn.continuation != nil {
+                fallback.flush { slice in self.handle(slice, in: turn) }
+            }
         }
         guard turn.continuation != nil else { return }
         finish(turn, throwing: Self.missingEndLine)
@@ -644,7 +709,12 @@ public actor CodexSession: BrainSession {
             finish(turn, throwing: refusal() ?? CancellationError())
         }
         current = nil
-        early = []
+        early.removeAll(keepingCapacity: false)
+        turnIDToNumber.removeAll(keepingCapacity: false)
+        interruptedTurns.removeAll(keepingCapacity: false)
+        sentTask = nil
+        sentHeard = nil
+        sentRouteContext = nil
         wake()
         telemetrySink.finish()
     }
@@ -667,6 +737,9 @@ public actor CodexSession: BrainSession {
     private func finish(_ turn: Turn, throwing error: (any Error)?) {
         turn.timer?.cancel()
         turn.timer = nil
+        turn.assembler.reset()
+        turn.item = nil
+        turn.retryError = nil
         guard let continuation = turn.continuation else { return }
         turn.continuation = nil
         if let error { continuation.finish(throwing: error) } else { continuation.finish() }

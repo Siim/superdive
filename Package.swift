@@ -12,11 +12,28 @@ let package = Package(
         .executable(name: "superdive-cli", targets: ["superdive-cli"]),
         .executable(name: "BackgroundFixture", targets: ["BackgroundFixture"]),
     ],
+    dependencies: [
+        // Native Apple Silicon local VLM inference (Qwen3-VL, Gemma 4, UI-TARS/Qwen2.5-VL, FastVLM) — macOS only.
+        .package(url: "https://github.com/ml-explore/mlx-swift-lm", from: "3.33.0", traits: []),
+        .package(url: "https://github.com/huggingface/swift-huggingface", from: "1.0.0"),
+        .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
+    ],
     targets: [
-        // Domain, Pilot engine, Jev client, Brain harnesses, Scribe codec. No AppKit.
+        // Domain, Pilot engine, Jev client, Brain harnesses, Scribe codec. No AppKit or external deps.
         .target(name: "SuperdiveCore", swiftSettings: strict),
-        // macOS adapters: ScreenCaptureKit eyes, Accessibility, CGEvent hands, takeover, microphone, Scribe socket, Keychain.
-        .target(name: "SuperdiveMac", dependencies: ["SuperdiveCore"], swiftSettings: strict),
+        // macOS adapters: ScreenCaptureKit eyes, Vision OCR, local MLX vision, Accessibility, CGEvent hands, takeover, microphone, Scribe socket, Keychain.
+        .target(
+            name: "SuperdiveMac",
+            dependencies: [
+                "SuperdiveCore",
+                .product(name: "MLXVLM", package: "mlx-swift-lm", condition: .when(platforms: [.macOS])),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm", condition: .when(platforms: [.macOS])),
+                .product(name: "MLXHuggingFace", package: "mlx-swift-lm", condition: .when(platforms: [.macOS])),
+                .product(name: "HuggingFace", package: "swift-huggingface", condition: .when(platforms: [.macOS])),
+                .product(name: "Tokenizers", package: "swift-transformers", condition: .when(platforms: [.macOS])),
+            ],
+            swiftSettings: strict
+        ),
         // Menu bar app: HUD, overlay, settings, onboarding.
         .executableTarget(
             name: "Superdive", dependencies: ["SuperdiveCore", "SuperdiveMac"],

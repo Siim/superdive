@@ -1,12 +1,18 @@
 import AppKit
 import SuperdiveMac
 import SwiftUI
+import enum SuperdiveCore.ReflexBackend
+import enum SuperdiveCore.StartupVisionPromptPolicy
 
 /// U7: a 480 pt window. One row per permission and key, each checked on its own, with live status.
 struct SetupView: View {
     let permissions: PermissionCenter
     let keys: KeyCenter
     @Bindable var settings: SettingsStore
+    /// Live state of on-device Apple Silicon MLX vision models.
+    var visionState = LocalVisionUIState()
+    /// Opens the startup Vision Model download assistant window.
+    var openVisionSetup: () -> Void = {}
     /// Why a shortcut can't be used for a slot (the same check as Settings), or nil.
     let shortcutProblem: (Shortcut, HotKeyCenter.Slot) -> String?
     let recordingShortcut: (Bool) -> Void
@@ -50,6 +56,8 @@ struct SetupView: View {
                 if permission != rows.last { Divider() }
             }
         case .keys:
+            localVisionSetupRow
+            Divider()
             ForEach(KeyKind.allCases.filter(\.isRequired), id: \.self) { kind in
                 KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
             }
@@ -90,8 +98,69 @@ struct SetupView: View {
         }
     }
 
+    private var visionIsReady: Bool {
+        StartupVisionPromptPolicy.isVisionReady(
+            settings: settings.service.localVision,
+            installedModelIDs: visionState.installedModelIDs,
+            hasJevKey: keys.hasRequiredKeys
+        )
+    }
+
+    private var localVisionSetupRow: some View {
+        let local = settings.service.localVision
+        let ready = visionIsReady
+        let statusText: String = switch local.backend {
+        case .localMLX:
+            if visionState.areReady(local.requiredMLXModelIDs) {
+                "Local Apple Silicon model ready (\(local.mlxProfile.label))"
+            } else if visionState.isDownloadingAny {
+                "Downloading local vision model…"
+            } else if keys.hasRequiredKeys {
+                "Using Jev Cloud fallback until local model is downloaded"
+            } else {
+                "Local vision model not downloaded yet (~\(LocalVisionUIState.formatBytes(local.estimatedDownloadBytes)))"
+            }
+        case .ollama:
+            "Using Ollama server (\(local.ollamaModel))"
+        case .jev:
+            keys.hasRequiredKeys ? "Using Jev Cloud key" : "Jev Cloud selected (add key below)"
+        }
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 15))
+                .frame(width: 22)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("On-Device Vision (Apple Silicon)").font(.body.weight(.medium))
+                    Text("Recommended")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(.quaternary))
+                }
+                Text("Runs completely locally on your Mac's GPU with zero cloud fees or API keys.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                StatusLabel(granted: ready, text: statusText)
+            }
+            Spacer(minLength: 8)
+            if local.backend == .localMLX && !visionState.areReady(local.requiredMLXModelIDs) {
+                Button(visionState.isDownloadingAny ? "Progress…" : "Download…", action: openVisionSetup)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            } else {
+                Button("Configure…", action: openVisionSetup)
+                    .controlSize(.small)
+            }
+        }
+    }
+
     private var tryRow: some View {
-        let blocker = FirstTask.blocker(ready: permissions.requiredGranted && keys.hasRequiredKeys,
+        let blocker = FirstTask.blocker(ready: permissions.requiredGranted && visionIsReady,
                                         taskRunning: taskRunning())
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {

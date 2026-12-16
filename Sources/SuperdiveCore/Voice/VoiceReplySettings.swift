@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(NaturalLanguage)
+import NaturalLanguage
+#endif
 
 /// A curated ElevenLabs multilingual voice preset shown in Settings.
 public struct VoicePreset: Identifiable, Sendable, Equatable, Hashable {
@@ -126,23 +129,27 @@ public struct VoiceReplySettings: Codable, Equatable, Sendable {
     public var modelID: String = Self.defaultModelID
     public var speed: Double = Self.defaultSpeed
     public var speakReplies: Bool = true
+    /// Optional per-language ElevenLabs voice overrides keyed by normalized ISO language code (e.g. `"et"`, `"en"`).
+    public var languageVoiceIDs: [String: String] = [:]
 
     public init(
         enabled: Bool = false,
         voiceID: String = Self.defaultVoiceID,
         modelID: String = Self.defaultModelID,
         speed: Double = Self.defaultSpeed,
-        speakReplies: Bool = true
+        speakReplies: Bool = true,
+        languageVoiceIDs: [String: String] = [:]
     ) {
         self.enabled = enabled
         self.voiceID = voiceID
         self.modelID = modelID
         self.speed = Self.clampSpeed(speed)
         self.speakReplies = speakReplies
+        self.languageVoiceIDs = Self.normalizedLanguageVoiceMap(languageVoiceIDs)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, voiceID, modelID, speed, speakReplies
+        case enabled, voiceID, modelID, speed, speakReplies, languageVoiceIDs
     }
 
     /// Reads saved voice reply settings. Missing keys keep defaults; `speed` is clamped to `speedRange`.
@@ -165,6 +172,9 @@ public struct VoiceReplySettings: Codable, Equatable, Sendable {
         }
         if let value = try saved.decodeIfPresent(Bool.self, forKey: .speakReplies) {
             speakReplies = value
+        }
+        if let map = try? saved.decodeIfPresent([String: String].self, forKey: .languageVoiceIDs) {
+            languageVoiceIDs = Self.normalizedLanguageVoiceMap(map)
         }
     }
 
@@ -193,6 +203,50 @@ public struct VoiceReplySettings: Codable, Equatable, Sendable {
     public var effectiveVoiceID: String {
         let trimmed = voiceID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? Self.defaultVoiceID : trimmed
+    }
+
+    /// Resolves the ElevenLabs voice ID for `languageCode` (using its per-language override when configured,
+    /// otherwise falling back to `effectiveVoiceID`).
+    public func voiceID(for languageCode: String?) -> String {
+        if let code = VoiceReplyCodec.normalizedLanguageCode(languageCode),
+           let override = languageVoiceIDs[code]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        return effectiveVoiceID
+    }
+
+    /// Raw stored per-language voice override for `languageCode`, or `nil` when inheriting the default voice.
+    public func customVoiceID(for languageCode: String?) -> String? {
+        guard let code = VoiceReplyCodec.normalizedLanguageCode(languageCode),
+              let raw = languageVoiceIDs[code]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else { return nil }
+        return raw
+    }
+
+    /// Sets or clears a language-specific ElevenLabs voice ID override.
+    public mutating func setVoiceID(_ id: String?, for languageCode: String) {
+        guard let code = VoiceReplyCodec.normalizedLanguageCode(languageCode) else { return }
+        let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            languageVoiceIDs.removeValue(forKey: code)
+        } else {
+            languageVoiceIDs[code] = trimmed
+        }
+    }
+
+    private static func normalizedLanguageVoiceMap(_ raw: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        result.reserveCapacity(raw.count)
+        for (key, value) in raw {
+            guard let code = VoiceReplyCodec.normalizedLanguageCode(key) else { continue }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                result[code] = trimmed
+            }
+        }
+        return result
     }
 
     public var effectiveModelID: String {
@@ -317,6 +371,63 @@ public enum VoiceReplyCodec {
         return truncate(collapsed, maxCharacters: maxCharacters)
     }
 
+    /// Detects whether `text` is written in `primaryLanguage` or `secondaryLanguage` so ElevenLabs picks the matching
+    /// per-language voice ID and `language_code` automatically during bilingual sessions (e.g. English + Estonian).
+    public static func detectLanguage(
+        of text: String,
+        primaryLanguage: String?,
+        secondaryLanguage: String?
+    ) -> String? {
+        let primary = normalizedLanguageCode(primaryLanguage)
+        let secondary = normalizedLanguageCode(secondaryLanguage)
+        guard let secondary, secondary != primary else { return primary }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return primary }
+
+        // High-signal fast cue for Estonian (`õ`, `ä`, `ö`, `ü`, `š`, `ž` + common short Estonian reply words)
+        // since very short 2-4 word replies can be ambiguous for general statistical recognizers.
+        if primary == "et" || secondary == "et" {
+            let lower = trimmed.lowercased()
+            let hasEstonianTilde = lower.unicodeScalars.contains { $0 == "õ" }
+            if hasEstonianTilde { return "et" }
+            let estonianWords: Set<String> = [
+                "on", "ei", "jah", "ja", "see", "sinu", "kiri", "saadetud", "valmis", "avasin",
+                "tehtud", "palun", "tere", "aitäh", "oota", "peata", "näitan", "leidsin", "ei",
+                "kõik", "uuesti", "vastus", "vastused", "hääl", "ekraanil", "rakendus", "kinnita",
+            ]
+            let tokens = lower.split { !$0.isLetter }.map(String.init)
+            let estonianHits = tokens.filter { estonianWords.contains($0) }.count
+            if estonianHits >= 2 || (tokens.count <= 3 && estonianHits >= 1 && lower.contains(where: { "äöüšž".contains($0) })) {
+                return "et"
+            }
+        }
+
+        #if canImport(NaturalLanguage)
+        let recognizer = NLLanguageRecognizer()
+        var constraints: [NLLanguage] = []
+        if let primary { constraints.append(NLLanguage(rawValue: primary)) }
+        constraints.append(NLLanguage(rawValue: secondary))
+        recognizer.languageConstraints = constraints
+        recognizer.processString(trimmed)
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 2)
+        if let secScore = hypotheses[NLLanguage(rawValue: secondary)] {
+            let priScore = primary.flatMap { hypotheses[NLLanguage(rawValue: $0)] } ?? 0
+            if secScore >= 0.55 && secScore > priScore + 0.10 {
+                return secondary
+            }
+            if let primary, priScore >= 0.55 && priScore > secScore + 0.10 {
+                return primary
+            }
+        }
+        if let dominant = recognizer.dominantLanguage?.rawValue.lowercased(),
+           dominant == secondary || dominant == primary {
+            return dominant
+        }
+        #endif
+
+        return primary
+    }
+
     /// Builds a streaming TTS `POST` request for ElevenLabs `/v1/text-to-speech/{voiceID}/stream`.
     public static func request(
         text: String,
@@ -334,7 +445,7 @@ public enum VoiceReplyCodec {
         guard !trimmedText.isEmpty else {
             throw SuperdiveError.invalidOutput("Nothing to speak.")
         }
-        let voiceID = settings.effectiveVoiceID
+        let voiceID = settings.voiceID(for: languageCode)
         guard voiceID != ".", voiceID != "..",
               !voiceID.contains("/"), !voiceID.contains("?"), !voiceID.contains("#")
         else {
@@ -732,4 +843,137 @@ public enum VoiceReplyCommand: Sendable, Equatable {
         // Estonian
         "ole vait", "vait", "tasa", "ole tasa",
     ]
+}
+
+/// Decides when incoming live speech should interrupt active TTS voice feedback (`ElevenLabsSpeaker`) and drops
+/// self-echoes of Superdive's own spoken replies.
+public enum VoiceBargeInPolicy: Sendable {
+    /// Echo tail kept after TTS finishes speaking so trailing room/speaker reverb isn't executed as a user command.
+    public static let selfEchoTail: Duration = .seconds(3.5)
+
+    /// Single- or two-word explicit interrupt commands (English & Estonian) that ALWAYS cut off TTS immediately.
+    private static let explicitInterruptPhrases: Set<String> = [
+        "stop", "wait", "cancel", "quiet", "mute", "pause", "hush", "enough", "silence",
+        "shut up", "be quiet", "stop talking", "stop speaking", "hold on", "never mind", "nevermind",
+        "peata", "oota", "tuhista", "vaikust", "vaiki", "aitab", "ole vait", "ara raagi",
+    ]
+
+    /// Common Scribe noise hallucinations and short backchannels that should NOT cut off voice feedback by themselves.
+    private static let noiseAndBackchannelWords: Set<String> = [
+        "um", "uh", "ah", "oh", "eh", "er", "hm", "hmm", "mm", "mhm", "uhhuh", "huh",
+        "yeah", "yep", "yup", "ok", "okay", "right", "sure", "yes", "no", "so", "well",
+        "you", "thanks", "thank", "bye", "a", "i", "the", "it", "is", "to", "and", "or",
+        "ja", "jah", "ei", "noh", "mmh", "aa", "oo", "aitah",
+    ]
+
+    /// Removes Scribe non-speech sound tags like `(keyboard clicking)`, `[music]`, `(coughing)`, `*sigh*`.
+    public static func stripNonSpeechAnnotations(_ raw: String) -> String {
+        var result = ""
+        result.reserveCapacity(raw.utf8.count)
+        var parenDepth = 0
+        var bracketDepth = 0
+        var inAsterisk = false
+        for scalar in raw.unicodeScalars {
+            switch scalar {
+            case "(":
+                parenDepth += 1
+            case ")":
+                if parenDepth > 0 { parenDepth -= 1 }
+            case "[":
+                bracketDepth += 1
+            case "]":
+                if bracketDepth > 0 { bracketDepth -= 1 }
+            case "*":
+                inAsterisk.toggle()
+            default:
+                if parenDepth == 0 && bracketDepth == 0 && !inAsterisk {
+                    result.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Lowercased alphanumeric word tokens after removing non-speech annotations and combining diacritics.
+    public static func normalizedWords(_ raw: String) -> [String] {
+        let cleaned = stripNonSpeechAnnotations(raw)
+        guard !cleaned.isEmpty else { return [] }
+        let folded = cleaned.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        var words: [String] = []
+        var current = ""
+        for scalar in folded.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                words.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty { words.append(current) }
+        return words
+    }
+
+    /// True when `text` is an explicit stop/wait/quiet/mute interrupt command.
+    public static func isExplicitInterrupt(_ text: String) -> Bool {
+        let words = normalizedWords(text)
+        guard !words.isEmpty else { return false }
+        if words.count <= 3 {
+            let joined = words.joined(separator: " ")
+            if explicitInterruptPhrases.contains(joined) { return true }
+        }
+        if let first = words.first, explicitInterruptPhrases.contains(first), words.count <= 2 {
+            return true
+        }
+        return false
+    }
+
+    /// True when `text` appears to be Superdive's own active/recent TTS voice reply bleeding back into the microphone.
+    public static func isSelfEcho(_ text: String, spokenReply: String?) -> Bool {
+        guard let spokenReply, !spokenReply.isEmpty else { return false }
+        if isExplicitInterrupt(text) { return false }
+        let heardWords = normalizedWords(text)
+        guard !heardWords.isEmpty else { return false }
+        let spokenWords = normalizedWords(spokenReply)
+        guard !spokenWords.isEmpty else { return false }
+
+        let spokenSet = Set(spokenWords)
+        var overlap = 0
+        for word in heardWords where spokenSet.contains(word) {
+            overlap += 1
+        }
+        let ratio = Double(overlap) / Double(heardWords.count)
+        if heardWords.count == 1 {
+            return overlap == 1
+        }
+        return ratio >= 0.55
+    }
+
+    /// Whether an incoming live partial transcript should cut off Superdive's active TTS voice reply.
+    public static func shouldInterrupt(
+        partial: String,
+        spokenReply: String?,
+        isPushToTalk: Bool
+    ) -> Bool {
+        let words = normalizedWords(partial)
+        guard !words.isEmpty else { return false }
+
+        // Explicit interrupt words ("stop", "wait", "quiet", "peata", "oota") ALWAYS win immediately.
+        if isExplicitInterrupt(partial) { return true }
+
+        // Never cut off TTS on Superdive's own voice echoing back through speakers.
+        if isSelfEcho(partial, spokenReply: spokenReply) { return false }
+
+        // Push-to-talk: user explicitly pressed Talk and spoke a real word.
+        if isPushToTalk { return true }
+
+        // Open mic: ignore single-word ambient hallucinations / backchannels ("um", "you", "thank you").
+        // Require either >= 2 meaningful words (total >= 6 chars) or >= 3 words of sustained speech.
+        let substantive = words.filter { !noiseAndBackchannelWords.contains($0) }
+        if words.count >= 3 && !substantive.isEmpty { return true }
+        if substantive.count >= 2 {
+            let totalLetters = substantive.reduce(0) { $0 + $1.count }
+            return totalLetters >= 6
+        }
+        return false
+    }
 }

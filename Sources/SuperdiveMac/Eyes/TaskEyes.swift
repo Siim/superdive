@@ -219,6 +219,11 @@ public final class TaskEyes: Eyes, Sendable {
         return await capture.changed(region, since: sequence)
     }
 
+    public func dirtyRect(since sequence: UInt64) async -> CGRect? {
+        if let stale = state.withLock({ $0.staleThrough }), sequence <= stale { return nil }
+        return await capture.dirtyRect(since: sequence)
+    }
+
     /// What the looks have seen of the screen goes up to this time, nil before the first look. Not when a frame was
     /// handed out: a change shows in the capture only some time after it happened (`frameLatency`), so a look can hand
     /// out a frame from before input that came just before it. For each frame handed out it is the later of when the

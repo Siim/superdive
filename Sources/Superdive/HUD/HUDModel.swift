@@ -88,14 +88,13 @@ struct PointerFollow {
 
     mutating func follows(_ model: HUDModel) -> Bool {
         let takes = model.takesNewRequest
-        let gives = model.givesNewRequest
+        let gives = takes && (model.phase == .composing || !model.session.partialTranscript.isEmpty)
         let started = model.session.tasksStarted
-        // Committed and being checked (the open mic), or typed and on its way to the session.
-        let onItsWay = model.session.checkingSentences || model.isStartingTask
         let follow = takes && !took || gives && !gave || started != tasksStarted && !followed
         took = takes
         gave = gives
-        followed = gives || followed && started == tasksStarted && onItsWay
+        // Committed and being checked (the open mic), or typed and on its way to the session.
+        followed = gives || (followed && started == tasksStarted && (model.session.checkingSentences || model.isStartingTask))
         tasksStarted = started
         return follow
     }
@@ -150,16 +149,52 @@ final class HUDModel {
     private(set) var reply: String?
     private(set) var outcome: Outcome?
     private(set) var review: ReviewSummary?
-    private(set) var countdown: (deadline: Date, total: Double)?
+    @ObservationIgnored private var _countdown: (deadline: Date, total: Double)?
+    private(set) var countdown: (deadline: Date, total: Double)? {
+        get {
+            access(keyPath: \.countdown)
+            return _countdown
+        }
+        set {
+            guard _countdown?.deadline != newValue?.deadline || _countdown?.total != newValue?.total else { return }
+            withMutation(keyPath: \.countdown) {
+                _countdown = newValue
+            }
+        }
+    }
     /// True while paused after stepping away from a waiting review card, so Resume shows the card again.
     private(set) var hasHeldReview = false
     private(set) var teachLabel: String?
+    @ObservationIgnored private var _stats = TaskStats()
     /// Where the task's time went and its Jev/Brain usage, for the debug strip.
-    private(set) var stats = TaskStats()
+    private(set) var stats: TaskStats {
+        get {
+            access(keyPath: \.stats)
+            return _stats
+        }
+        set {
+            guard _stats != newValue else { return }
+            withMutation(keyPath: \.stats) {
+                _stats = newValue
+            }
+        }
+    }
     /// Latest Codex (or other harness) rate-limit notice, shown in a dismissible banner.
     private(set) var rateLimitNotice: RateLimitNotice?
+    @ObservationIgnored private var _sessionReminder: SessionReminder?
     /// Active long-session reminder when computer-audio listening or the session mic exceeds the threshold.
-    private(set) var sessionReminder: SessionReminder?
+    private(set) var sessionReminder: SessionReminder? {
+        get {
+            access(keyPath: \.sessionReminder)
+            return _sessionReminder
+        }
+        set {
+            guard _sessionReminder != newValue else { return }
+            withMutation(keyPath: \.sessionReminder) {
+                _sessionReminder = newValue
+            }
+        }
+    }
     private(set) var planUpdated = false
     private(set) var hasAnnotation = false
     /// Gentle reminder shown after a task has been actively running past the reminder threshold (e.g. 5 min).
@@ -172,19 +207,47 @@ final class HUDModel {
     private(set) var previewImage: NSImage?
 
     // HUD-driven state
-    var planExpanded = false
+    @ObservationIgnored private var _planExpanded = false
+    var planExpanded: Bool {
+        get {
+            access(keyPath: \.planExpanded)
+            return _planExpanded
+        }
+        set {
+            guard _planExpanded != newValue else { return }
+            withMutation(keyPath: \.planExpanded) {
+                _planExpanded = newValue
+            }
+        }
+    }
     /// `--expand-plan`: new tasks open with the plan list showing.
     @ObservationIgnored var expandsPlanByDefault = false
     /// Off for held demo scenes, so a Stopped or Done HUD stays up long enough to be looked at.
     @ObservationIgnored var autoHides = true
-    var draft = "" {
-        didSet {
-            if draft != oldValue { composeEscape.disarm() }
+    @ObservationIgnored private var _draft = ""
+    var draft: String {
+        get {
+            access(keyPath: \.draft)
+            return _draft
+        }
+        set {
+            guard _draft != newValue else { return }
+            withMutation(keyPath: \.draft) {
+                _draft = newValue
+                composeEscape.disarm()
+            }
         }
     }
-    private(set) var isComposing = false {
-        didSet {
-            if isComposing != oldValue {
+    @ObservationIgnored private var _isComposing = false
+    private(set) var isComposing: Bool {
+        get {
+            access(keyPath: \.isComposing)
+            return _isComposing
+        }
+        set {
+            guard _isComposing != newValue else { return }
+            withMutation(keyPath: \.isComposing) {
+                _isComposing = newValue
                 composeEscape.disarm()
                 syncComposing()
             }
@@ -203,12 +266,53 @@ final class HUDModel {
     private var pausedInOrb = false
     /// Bumped to move keyboard focus into the text field.
     private(set) var focusToken = 0
+    @ObservationIgnored private var _contentHeight: CGFloat = HUDMetrics.stripHeight
+    /// Whether `contentHeight` fits a single-line pill (`<= HUDMetrics.stripHeight + 2`). Read by `isRounded` so
+    /// height updates that stay on the same side of the threshold never invalidate `SessionPanel` or `HUDController`.
+    private var contentFitsStripHeight = true
     /// Measured content height, for the corner radius of a grown text field.
-    var contentHeight: CGFloat = HUDMetrics.stripHeight
+    var contentHeight: CGFloat {
+        get {
+            access(keyPath: \.contentHeight)
+            return _contentHeight
+        }
+        set {
+            guard _contentHeight != newValue else { return }
+            withMutation(keyPath: \.contentHeight) {
+                _contentHeight = newValue
+            }
+            let fits = newValue <= HUDMetrics.stripHeight + 2
+            if contentFitsStripHeight != fits { contentFitsStripHeight = fits }
+        }
+    }
+    @ObservationIgnored private var _voiceRepliesEnabled: Bool = false
     /// Whether ElevenLabs spoken answers (TTS) are enabled (synced with Settings / `LiveSessionController`).
-    var voiceRepliesEnabled: Bool = false
+    var voiceRepliesEnabled: Bool {
+        get {
+            access(keyPath: \.voiceRepliesEnabled)
+            return _voiceRepliesEnabled
+        }
+        set {
+            guard _voiceRepliesEnabled != newValue else { return }
+            withMutation(keyPath: \.voiceRepliesEnabled) {
+                _voiceRepliesEnabled = newValue
+            }
+        }
+    }
+    @ObservationIgnored private var _isSpeakingReply: Bool = false
     /// True while ElevenLabs TTS is actively speaking a reply.
-    var isSpeakingReply: Bool = false
+    var isSpeakingReply: Bool {
+        get {
+            access(keyPath: \.isSpeakingReply)
+            return _isSpeakingReply
+        }
+        set {
+            guard _isSpeakingReply != newValue else { return }
+            withMutation(keyPath: \.isSpeakingReply) {
+                _isSpeakingReply = newValue
+            }
+        }
+    }
 
     /// Set by the HUD controller: make the panel key / give the keyboard back and restore the previous app.
     @ObservationIgnored var beginTyping: () -> Void = {}
@@ -228,6 +332,7 @@ final class HUDModel {
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored var rateLimitNoticeDuration: Duration = .seconds(8)
     @ObservationIgnored private var flushTask: Task<Void, Never>?
+    @ObservationIgnored private var flushDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
     @ObservationIgnored private var planUpdatedTask: Task<Void, Never>?
@@ -240,10 +345,19 @@ final class HUDModel {
     /// The session's `tasksStarted` when this HUD last saw a new task's first state. While the session is ahead of it,
     /// a request is on its way to the Pilot and the HUD shows Planning.
     private var tasksSeen = 0
+    @ObservationIgnored private var _submitting = false
     /// A typed request is on its way: the user's app comes back first, then it goes to the session.
-    private var submitting = false {
-        didSet {
-            if submitting != oldValue { syncComposing() }
+    private var submitting: Bool {
+        get {
+            access(keyPath: \.submitting)
+            return _submitting
+        }
+        set {
+            guard _submitting != newValue else { return }
+            withMutation(keyPath: \.submitting) {
+                _submitting = newValue
+                syncComposing()
+            }
         }
     }
     /// A `.state(.planning)` came after the last plan: the next plan starts a new Brain turn.
@@ -268,8 +382,8 @@ final class HUDModel {
         self.reminderTracker = SessionReminderTracker(threshold: reminderThreshold)
         self.now = now
         self.dateNow = dateNow
-        self.voiceRepliesEnabled = settings.app.voiceReply.enabled
-        self.isSpeakingReply = session.isSpeakingReply
+        self._voiceRepliesEnabled = settings.app.voiceReply.enabled
+        self._isSpeakingReply = session.isSpeakingReply
         self.onToggleVoiceReplies = { [weak session] in session?.toggleVoiceReplies() }
         observeChanges { [weak self] in self?.announcePhase() }
         observeChanges { [weak self] in self?.syncSessionReminder() }
@@ -279,7 +393,7 @@ final class HUDModel {
             let enabled = self.settings.app.voiceReply.enabled
             guard enabled != lastVoiceRepliesEnabled else { return }
             lastVoiceRepliesEnabled = enabled
-            if self.voiceRepliesEnabled != enabled { self.voiceRepliesEnabled = enabled }
+            self.voiceRepliesEnabled = enabled
         }
         var lastSpeakingReply = session.isSpeakingReply
         observeChanges { [weak self] in
@@ -287,7 +401,7 @@ final class HUDModel {
             let speaking = self.session.isSpeakingReply
             guard speaking != lastSpeakingReply else { return }
             lastSpeakingReply = speaking
-            if self.isSpeakingReply != speaking { self.isSpeakingReply = speaking }
+            self.isSpeakingReply = speaking
         }
         session.onDraftReturned = { [weak self] in self?.draftReturned($0) }
         session.onStop = { [weak self] in self?.sessionStopped() }
@@ -312,10 +426,11 @@ final class HUDModel {
         if isStartingTask { return .planning }
         let task = taskPhase
         if session.micLive, session.micStaysOpen {
-            // The open mic: words being said show over the task (never over a review card), and with nothing else to
-            // show the HUD says it is listening.
-            if !session.partialTranscript.isEmpty, task != .needsYou { return .listening }
+            // The open mic: with nothing else to show the HUD says it is listening, and words being said show over the
+            // task (never over a review card). Checking idle/hidden first avoids subscribing `phase` to partial
+            // transcript updates while listening at rest.
             if task == .hidden || task == .idle { return .listening }
+            if task != .needsYou, !session.partialTranscript.isEmpty { return .listening }
         }
         return task
     }
@@ -362,6 +477,11 @@ final class HUDModel {
 
     var hasBanner: Bool { sessionReminder != nil || rateLimitNotice != nil }
 
+    private static let closeOrbActions: [OrbAction] = [.open, .close]
+    private static let pausedOrbActions: [OrbAction] = [.open, .resume, .stop]
+    private static let activeOrbActions: [OrbAction] = [.open, .stop]
+    private static let settingsFailureKeywords = ["Settings", "model", "API key", "usage limit", "signed in"]
+
     /// What the orb shows for the current phase, or nil when the panel must show in full: the user's turn (a review,
     /// a pause that came by itself, a teach step, the text field, a correction by voice), the words of a request being
     /// spoken or a notice, a failure and an answer to read.
@@ -371,18 +491,17 @@ final class HUDModel {
         if isComposing || hasBanner { return nil }
         // A gentle running-task reminder brings the panel back into view until dismissed.
         if runningReminder != nil, isTaskActive { return nil }
-        // At rest: the ring while the open mic listens on through a stop or a plain Done.
-        let rest: OrbState = session.micLive ? .listening : .idle
         switch phase {
-        case .idle: return session.notice == nil ? rest : nil
-        case .stopped: return rest
-        case .done: return reply == nil ? rest : nil
+        // At rest: the ring while the open mic listens on through a stop or a plain Done.
+        case .idle: return session.notice == nil ? (session.micLive ? .listening : .idle) : nil
+        case .stopped: return session.micLive ? .listening : .idle
+        case .done: return reply == nil ? (session.micLive ? .listening : .idle) : nil
         case .listening:
             // A notice (a sentence that went unheard) shows the panel, as on a pause.
             guard !isTaskActive, !session.hasTask, session.notice == nil else { return nil }
             // A request spoken from the orb: the ring until words come, then the panel, so what is heard is in sight
             // before it runs (as a typed request is, in the field).
-            return session.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .listening : nil
+            return session.partialTranscript.allSatisfy(\.isWhitespace) ? .listening : nil
         case .planning, .acting, .waiting: return .acting
         // Minimized during this pause; a notice (why Resume couldn't go on) shows the panel.
         case .paused: return pausedInOrb && session.notice == nil ? .paused : nil
@@ -393,17 +512,19 @@ final class HUDModel {
     /// The hover X and VoiceOver's Minimize: whenever the orb can stand in for the panel, and on a paused task, since a
     /// mouse user's trip to the X pauses a running task (takeover). Never over a review, a teach step or the text field.
     var canMinimize: Bool {
-        !showsOrb && !isComposing
-            && (orbState != nil || phase == .paused
-                || (runningReminder != nil && (phase == .planning || phase == .acting || phase == .waiting)))
+        guard !isComposing, !showsOrb else { return false }
+        if orbState != nil { return true }
+        let currentPhase = phase
+        if currentPhase == .paused { return true }
+        return runningReminder != nil && (currentPhase == .planning || currentPhase == .acting || currentPhase == .waiting)
     }
 
     /// The orb's menu: Open always; Stop whenever something is going on (a task, or listening), so a task running in
     /// the orb stops without the panel coming back first, and Resume for a task paused in the orb; Close (the session
     /// ends) only with nothing going on.
     var orbActions: [OrbAction] {
-        if canCloseSession { return [.open, .close] }
-        return phase == .paused ? [.open, .resume, .stop] : [.open, .stop]
+        if canCloseSession { return Self.closeOrbActions }
+        return phase == .paused ? Self.pausedOrbActions : Self.activeOrbActions
     }
 
     private var canCloseSession: Bool {
@@ -442,7 +563,7 @@ final class HUDModel {
     }
 
     var isRounded: Bool {
-        showsOrb || (card == nil && !hasBanner && runningReminder == nil && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2)
+        showsOrb || (card == nil && !hasBanner && runningReminder == nil && !settings.app.showDebugStrip && contentFitsStripHeight)
     }
 
     /// The target window when the task is running or finished in the background.
@@ -469,7 +590,7 @@ final class HUDModel {
     var failureOpensSettings: Bool {
         guard phase == .failed else { return false }
         let text = outcomeText
-        return ["Settings", "model", "API key", "usage limit", "signed in"].contains {
+        return Self.settingsFailureKeywords.contains {
             text.localizedCaseInsensitiveContains($0)
         }
     }
@@ -483,29 +604,42 @@ final class HUDModel {
     var request: String? { session.request ?? lastRequest }
 
     /// The line on the strip.
-    var stripText: String {
+    var stripText: String { stripText(for: phase) }
+
+    private func stripText(for phase: HUDPhase) -> String {
         switch phase {
-        case .hidden, .composing: ""
-        case .idle: session.notice ?? HUDCopy.controlComputer
+        case .hidden, .composing:
+            return ""
+        case .idle:
+            return session.notice ?? HUDCopy.controlComputer
         case .listening:
-            if isTaskActive { session.partialTranscript.isEmpty ? HUDCopy.correctionPrompt : session.partialTranscript }
+            let words = session.partialTranscript
+            if isTaskActive { return words.isEmpty ? HUDCopy.correctionPrompt : words }
             // The open mic's notice (no network for a moment) shows until words come.
-            else { session.partialTranscript.isEmpty ? (session.notice ?? HUDCopy.listening) : session.partialTranscript }
+            return words.isEmpty ? (session.notice ?? HUDCopy.listening) : words
         case .planning:
-            if let notice = session.notice { notice }
-            else if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
-            else { HUDCopy.planning }
+            if let notice = session.notice { return notice }
+            if let app = backgroundTarget?.app.name { return HUDCopy.workingInBackground(app: app) }
+            return HUDCopy.planning
         case .acting:
-            if let notice = session.notice { notice }
-            else if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
-            else { currentStep?.summary ?? "Acting" }
-        case .waiting: HUDCopy.waiting(app: backgroundTarget?.app.name ?? appName ?? session.frontApp)
-        case .needsYou: activeReview?.title ?? "Needs you"
-        case .paused: session.notice ?? (hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)
-        case .teach: teachLabel ?? HUDCopy.yourTurn
-        case .done: reply != nil ? "Answer" : outcomeText
-        case .failed: outcomeText
-        case .stopped: outcomeText.isEmpty ? "Stopped." : outcomeText
+            if let notice = session.notice { return notice }
+            if let app = backgroundTarget?.app.name { return HUDCopy.workingInBackground(app: app) }
+            return currentStep?.summary ?? "Acting"
+        case .waiting:
+            return HUDCopy.waiting(app: backgroundTarget?.app.name ?? appName ?? session.frontApp)
+        case .needsYou:
+            return activeReview?.title ?? "Needs you"
+        case .paused:
+            return session.notice ?? (hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)
+        case .teach:
+            return teachLabel ?? HUDCopy.yourTurn
+        case .done:
+            return reply != nil ? "Answer" : outcomeText
+        case .failed:
+            return outcomeText
+        case .stopped:
+            let text = outcomeText
+            return text.isEmpty ? "Stopped." : text
         }
     }
 
@@ -514,8 +648,10 @@ final class HUDModel {
     var listeningLine: (lead: String, words: String, isNotice: Bool) {
         let words = session.partialTranscript
         if isTaskActive { return (HUDCopy.correctionPrompt, words, false) }
-        let notice = words.isEmpty && session.notice != nil
-        return (notice ? stripText : HUDCopy.listening, words, notice)
+        if words.isEmpty, let notice = session.notice {
+            return (notice, words, true)
+        }
+        return (HUDCopy.listening, words, false)
     }
 
     var progressText: String? {
@@ -524,6 +660,20 @@ final class HUDModel {
     }
 
     // MARK: Events
+
+    private static func isTerminal(_ state: PilotState) -> Bool {
+        switch state {
+        case .done, .failed, .stopped: true
+        default: false
+        }
+    }
+
+    private static func isRunningUnpaused(_ state: PilotState) -> Bool {
+        switch state {
+        case .routing, .acting, .waiting, .planning: true
+        default: false
+        }
+    }
 
     func apply(_ event: PilotEvent) {
         switch event {
@@ -538,46 +688,49 @@ final class HUDModel {
             if let plan, plan != newPlan, isTaskActive, !grows {
                 flashPlanUpdated()
             }
-            if !grows { finished = [] }
-            plan = newPlan
+            if !grows, !finished.isEmpty { finished = [] }
+            if plan != newPlan { plan = newPlan }
         case .step(let index, let step):
-            currentIndex = index
-            currentStep = step
-            teachLabel = nil
+            if currentIndex != index { currentIndex = index }
+            if currentStep != step { currentStep = step }
+            if teachLabel != nil { teachLabel = nil }
             clearPreview()
             pendingOffScopeWarning = nil
-            if step.kind == .openApp, let app = step.app { appName = app }
+            if step.kind == .openApp, let app = step.app, appName != app { appName = app }
         case .stepFinished(let index):
-            finished.insert(index)
+            // Guard before mutating: `Set.insert` uses `_modify`, which notifies `@Observable` even for duplicates.
+            if !finished.contains(index) { finished.insert(index) }
             pendingOffScopeWarning = nil
         case .target:
             break
         case .annotation(_, let label):
-            hasAnnotation = true
+            if !hasAnnotation { hasAnnotation = true }
             // A point step that waits for the user to do it is a teach step, and so is each step of a lesson (several
             // point steps): the user does it.
             if currentStep?.kind == .point, currentStep?.doneWhen != nil {
-                teachLabel = label
+                if teachLabel != label { teachLabel = label }
             } else if let plan, plan.steps.count > 1, plan.steps.allSatisfy({ $0.kind == .point || $0.kind == .say }) {
-                teachLabel = label
+                if teachLabel != label { teachLabel = label }
             }
         case .drawing(let drawing):
-            hasAnnotation = true
+            if !hasAnnotation { hasAnnotation = true }
             if currentStep?.kind == .draw, currentStep?.doneWhen != nil {
-                teachLabel = drawing.label ?? currentStep?.target ?? currentStep?.summary
+                let nextLabel = drawing.label ?? currentStep?.target ?? currentStep?.summary
+                if teachLabel != nextLabel { teachLabel = nextLabel }
             } else if let plan, plan.steps.count > 1,
                       plan.steps.allSatisfy({ $0.kind == .point || $0.kind == .draw || $0.kind == .say }),
                       let label = drawing.label {
-                teachLabel = label
+                if teachLabel != label { teachLabel = label }
             }
         case .clearDrawings:
-            hasAnnotation = false
+            if hasAnnotation { hasAnnotation = false }
         case .reply(let text):
-            reply = SensitiveDataScanner.redact(in: text)
+            let redacted = SensitiveDataScanner.redact(in: text)
+            if reply != redacted { reply = redacted }
         case .confirm(let step):
             showReview(for: step)
         case .confirmWithdrawn:
-            hasHeldReview = false
+            if hasHeldReview { hasHeldReview = false }
             clearReview()
         case .note(let text):
             if text.hasPrefix(ScopeGuard.warningPrefix) { pendingOffScopeWarning = text }
@@ -587,14 +740,14 @@ final class HUDModel {
             showRateLimit(status)
         case .reminder(let message):
             guard isTaskActive else { break }
-            runningReminder = message
+            if runningReminder != message { runningReminder = message }
             Announcer.announce(message)
         case .textStyle:
             break
         case .venue(let next):
-            venue = next
+            if venue != next { venue = next }
             if case .background(let target) = next {
-                appName = target.app.name
+                if appName != target.app.name { appName = target.app.name }
             } else {
                 clearPreview()
             }
@@ -603,94 +756,149 @@ final class HUDModel {
         case .preview(let frame):
             setPreview(frame)
         case .outcome(let value):
-            outcome = value
-            runningReminder = nil
+            if outcome != value { outcome = value }
+            if runningReminder != nil { runningReminder = nil }
             pendingOffScopeWarning = nil
-            hasHeldReview = false
+            if hasHeldReview { hasHeldReview = false }
             clearReview()
             scheduleAutoHide()
         }
         // After the switch: a new task's first state has reset the stats by now, so they start with it.
-        var next = stats
-        next.receive(event, at: .now)
-        if next != stats { stats = next }
+        applyStats(event)
+    }
+
+    private func applyStats(_ event: PilotEvent) {
+        switch event {
+        case .state(.planning), .step:
+            // Only records an internal stopwatch timestamp; mutate in place without triggering SwiftUI invalidation.
+            _stats.receive(event, now: { .now })
+        case .plan:
+            guard _stats.isWaitingForPlan else { return }
+            var next = _stats
+            if next.receive(event, now: { .now }) {
+                withMutation(keyPath: \.stats) { _stats = next }
+            } else {
+                _stats = next
+            }
+        case .stepFinished:
+            guard _stats.isWaitingForStep else { return }
+            var next = _stats
+            if next.receive(event, now: { .now }) {
+                withMutation(keyPath: \.stats) { _stats = next }
+            } else {
+                _stats = next
+            }
+        case .timing, .usage, .brainUsage:
+            var next = _stats
+            if next.receive(event, now: { .now }) {
+                withMutation(keyPath: \.stats) { _stats = next }
+            } else {
+                _stats = next
+            }
+        default:
+            break
+        }
+    }
+
+    private func resetStats() {
+        if _stats.hasVisibleValues {
+            withMutation(keyPath: \.stats) { _stats = TaskStats() }
+        } else {
+            _stats = TaskStats()
+        }
     }
 
     private func receive(_ state: PilotState) {
         let wasActive = isTaskActive
         let wasStarting = isStartingTask
         let previous = pilotState
-        pilotState = state
+        if pilotState != state { pilotState = state }
         // Only the pause it was minimized in waits in the orb: the next one (a takeover while it runs) shows the panel.
-        if state != .paused { pausedInOrb = false }
-        if state == .planning || state == .routing, plan != nil { newTurn = true }
+        if state != .paused, pausedInOrb { pausedInOrb = false }
+        if (state == .planning || state == .routing), plan != nil { newTurn = true }
         // Anything but idle after idle (or after a finished task) is a new task, even one that fails at once.
-        let terminal: Set<PilotState> = [.done, .failed, .stopped]
-        if !wasActive, state != .idle, !(terminal.contains(previous) && terminal.contains(state)) {
+        let stateIsTerminal = Self.isTerminal(state)
+        if !wasActive, state != .idle, !(Self.isTerminal(previous) && stateIsTerminal) {
             // A finished task's HUD still up, or Planning shown since the request went off: switch to the new task at
             // once, so its Done or Failed (with no Stop) never lingers and the HUD never blinks. From a hidden HUD the
             // usual 250 ms debounce applies.
             let wasShowing = (!dismissed && shownState != nil) || wasStarting
-            tasksSeen = session.tasksStarted
+            let started = session.tasksStarted
+            if tasksSeen != started { tasksSeen = started }
             resetTask()
             flushTask?.cancel()
+            flushTask = nil
+            flushDeadline = nil
             if wasShowing {
-                shownState = debouncer.force(state)
+                let forced = debouncer.force(state)
+                if shownState != forced { shownState = forced }
                 return
             }
             debouncer.reset()
-            shownState = nil
+            if shownState != nil { shownState = nil }
         }
-        if terminal.contains(state) { runningReminder = nil }
-        if terminal.contains(state), isComposing { cancelComposing() }
+        if stateIsTerminal, runningReminder != nil { runningReminder = nil }
+        if stateIsTerminal, isComposing { cancelComposing() }
         if state == .paused {
-            if activeReview != nil { hasHeldReview = true }
+            if activeReview != nil, !hasHeldReview { hasHeldReview = true }
             cancelCountdown()
-        } else {
+        } else if hasHeldReview {
             hasHeldReview = false
         }
         if state != .confirming, review != nil, state != .paused { clearReview() }
         // Idle after a finished task keeps the outcome on screen until dismissed.
         if state == .idle, outcome != nil { return }
         let now = ContinuousClock.now
-        if let shown = debouncer.receive(state, at: now) {
+        if let shown = debouncer.receive(state, at: now), shownState != shown {
             shownState = shown
         }
         scheduleFlush()
     }
 
     private func scheduleFlush() {
+        guard let deadline = debouncer.deadline else {
+            flushTask?.cancel()
+            flushTask = nil
+            flushDeadline = nil
+            return
+        }
+        if flushTask != nil, flushDeadline == deadline { return }
         flushTask?.cancel()
-        guard let deadline = debouncer.deadline else { return }
+        flushDeadline = deadline
         flushTask = Task { [weak self] in
             try? await Task.sleep(until: deadline, clock: .continuous)
             guard !Task.isCancelled, let self else { return }
-            if let shown = self.debouncer.flush(at: .now) { self.shownState = shown }
+            self.flushTask = nil
+            self.flushDeadline = nil
+            if let shown = self.debouncer.flush(at: .now), self.shownState != shown {
+                self.shownState = shown
+            }
         }
     }
 
     private func resetTask() {
-        plan = nil
-        currentIndex = nil
-        currentStep = nil
-        finished = []
-        appName = nil
-        reply = nil
-        outcome = nil
-        teachLabel = nil
-        stats = TaskStats()
+        if plan != nil { plan = nil }
+        if currentIndex != nil { currentIndex = nil }
+        if currentStep != nil { currentStep = nil }
+        if !finished.isEmpty { finished = [] }
+        if appName != nil { appName = nil }
+        if reply != nil { reply = nil }
+        if outcome != nil { outcome = nil }
+        if teachLabel != nil { teachLabel = nil }
+        resetStats()
         dismissRateLimitNotice()
-        planExpanded = expandsPlanByDefault
-        hasAnnotation = false
-        runningReminder = nil
-        venue = .foreground
+        if planExpanded != expandsPlanByDefault { planExpanded = expandsPlanByDefault }
+        if hasAnnotation { hasAnnotation = false }
+        if runningReminder != nil { runningReminder = nil }
+        if venue != .foreground { venue = .foreground }
         clearPreview()
-        dismissed = false
+        if dismissed { dismissed = false }
         // A task opens the session panel, however it was asked for (Setup's Try it, a --run launch).
-        sessionOpen = true
+        if !sessionOpen { sessionOpen = true }
         hideTask?.cancel()
+        hideTask = nil
         pendingOffScopeWarning = nil
-        hasHeldReview = false
+        if hasHeldReview { hasHeldReview = false }
         clearReview()
         onReset()
     }
@@ -711,16 +919,17 @@ final class HUDModel {
             }
         }
         // Kept until answered, stopped or the step finishes, so a review re-shown after a pause keeps its warning.
-        hasHeldReview = false
-        review = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
-                                    app: backgroundTarget?.app.name ?? appName, place: session.reviewPlace,
-                                    warning: pendingOffScopeWarning)
-        planExpanded = false
+        if hasHeldReview { hasHeldReview = false }
+        let nextReview = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
+                                            app: backgroundTarget?.app.name ?? appName, place: session.reviewPlace,
+                                            warning: pendingOffScopeWarning)
+        if review != nextReview { review = nextReview }
+        if planExpanded { planExpanded = false }
         countdownTask?.cancel()
-        countdown = nil
+        countdownTask = nil
         // Background reviews and sensitive data findings always ask explicitly — never a countdown.
         if backgroundTarget == nil, case .countdown(let duration) = session.confirmMode,
-           review?.sensitiveFindings.isEmpty ?? true {
+           nextReview.sensitiveFindings.isEmpty {
             let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             countdown = (Date().addingTimeInterval(seconds), seconds)
             countdownTask = Task { [weak self] in
@@ -728,8 +937,10 @@ final class HUDModel {
                 guard !Task.isCancelled, let self, self.review != nil else { return }
                 self.answer(true)
             }
+        } else {
+            countdown = nil
         }
-        Announcer.announce("Needs you. \(review?.title ?? step.summary)")
+        Announcer.announce("Needs you. \(nextReview.title)")
     }
 
     /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.
@@ -737,7 +948,7 @@ final class HUDModel {
         guard activeReview != nil else { return }
         if !approved { session.stopSpeaking() }
         pendingOffScopeWarning = nil
-        hasHeldReview = false
+        if hasHeldReview { hasHeldReview = false }
         clearReview()
         session.answerConfirm(approved)
     }
@@ -746,18 +957,19 @@ final class HUDModel {
         countdownTask?.cancel()
         countdownTask = nil
         countdown = nil
-        review = nil
+        if review != nil { review = nil }
         clearPreview()
     }
 
     private func setPreview(_ frame: Frame) {
+        guard previewFrame != frame else { return }
         previewFrame = frame
         previewImage = NSImage(data: frame.image)
     }
 
     private func clearPreview() {
-        previewFrame = nil
-        previewImage = nil
+        if previewFrame != nil { previewFrame = nil }
+        if previewImage != nil { previewImage = nil }
     }
 
     private func cancelCountdown() {
@@ -772,7 +984,7 @@ final class HUDModel {
     /// Stop: ends the task, drops what is being dictated, or closes composing. Never submits anything.
     func stop() {
         pendingOffScopeWarning = nil
-        hasHeldReview = false
+        if hasHeldReview { hasHeldReview = false }
         clearReview()
         cancelSubmitting()
         if isComposing { cancelComposing() }
@@ -798,19 +1010,22 @@ final class HUDModel {
 
     /// Dismisses the long-running task reminder without pausing or interrupting the task.
     func dismissReminder() {
-        runningReminder = nil
+        if runningReminder != nil { runningReminder = nil }
     }
 
     func dismiss() {
         flushTask?.cancel()
-        dismissed = true
-        runningReminder = nil
-        hasHeldReview = false
+        flushTask = nil
+        flushDeadline = nil
+        if !dismissed { dismissed = true }
+        if runningReminder != nil { runningReminder = nil }
+        if hasHeldReview { hasHeldReview = false }
         hideTask?.cancel()
+        hideTask = nil
         dismissRateLimitNotice()
         debouncer.reset()
-        shownState = nil
-        venue = .foreground
+        if shownState != nil { shownState = nil }
+        if venue != .foreground { venue = .foreground }
         clearPreview()
         onReset()
     }
@@ -821,9 +1036,10 @@ final class HUDModel {
         let message = HUDCopy.rateLimit(status, now: dateNow())
         let isWarning = status.limitReached || (status.maxUsedPercent ?? 0) >= 80
         let notice = RateLimitNotice(status: status, message: message, isWarning: isWarning)
-        let changed = rateLimitNotice != notice
-        rateLimitNotice = notice
-        if changed { Announcer.announce(message) }
+        if rateLimitNotice != notice {
+            rateLimitNotice = notice
+            Announcer.announce(message)
+        }
         rateLimitTask?.cancel()
         rateLimitTask = nil
         guard autoHides else { return }
@@ -838,12 +1054,12 @@ final class HUDModel {
     func dismissRateLimitNotice() {
         rateLimitTask?.cancel()
         rateLimitTask = nil
-        rateLimitNotice = nil
+        if rateLimitNotice != nil { rateLimitNotice = nil }
     }
 
     /// Re-evaluates the 30-minute listening reminder against the current sensor state and clock.
     func checkSessionReminder() {
-        let previous = sessionReminder
+        let previous = _sessionReminder
         let next = reminderTracker.check(at: now())
         applySessionReminder(next, previous: previous)
         scheduleSessionReminder()
@@ -858,7 +1074,7 @@ final class HUDModel {
 
     /// Turns off whichever sensor(s) triggered the active listening reminder.
     func stopRemindedSensors() {
-        guard let reminder = sessionReminder else { return }
+        guard let reminder = _sessionReminder else { return }
         switch reminder.kind {
         case .computerAudio:
             settings.app.listenToComputerAudio = false
@@ -874,27 +1090,33 @@ final class HUDModel {
     }
 
     private func syncSessionReminder() {
-        let previous = sessionReminder
+        // Read `_sessionReminder` directly so this observer tracks only `micLive` and `computerAudioOn` and never
+        // self-triggers when `sessionReminder` itself is set or dismissed.
+        let previous = _sessionReminder
         let next = reminderTracker.update(micLive: session.micLive, computerAudioOn: session.computerAudioOn, at: now())
         applySessionReminder(next, previous: previous)
         scheduleSessionReminder()
     }
 
     private func applySessionReminder(_ next: SessionReminder?, previous: SessionReminder?) {
-        if sessionReminder != next { sessionReminder = next }
+        if _sessionReminder != next { sessionReminder = next }
         guard let next, next.kind != previous?.kind else { return }
-        sessionOpen = true
+        if !sessionOpen { sessionOpen = true }
         Announcer.announce(HUDCopy.sessionReminder(next))
     }
 
     private func scheduleSessionReminder() {
+        guard let deadline = reminderTracker.nextDeadline else {
+            reminderTask?.cancel()
+            reminderTask = nil
+            return
+        }
         reminderTask?.cancel()
-        reminderTask = nil
-        guard let deadline = reminderTracker.nextDeadline else { return }
         let delay = max(.zero, now().duration(to: deadline))
         reminderTask = Task { [weak self] in
             if delay > .zero { try? await Task.sleep(for: delay) }
             guard !Task.isCancelled, let self else { return }
+            self.reminderTask = nil
             self.checkSessionReminder()
         }
     }
@@ -912,7 +1134,7 @@ final class HUDModel {
             dismiss()
             return session.startListening()
         }
-        dismissed = false
+        if dismissed { dismissed = false }
         session.retry()
     }
 
@@ -972,7 +1194,7 @@ final class HUDModel {
             // does in push to talk.
             if !session.micLive {
                 if !isTaskActive, !dismissed { dismiss() }
-                sessionOpen = true
+                if !sessionOpen { sessionOpen = true }
                 session.prewarm()
             }
             return session.setMicMuted(session.micLive)
@@ -985,7 +1207,7 @@ final class HUDModel {
             // A new request by voice: the last task's result goes, as it does for typing, so it can't flash back up
             // between the mic closing and the new task's first status.
             if !isTaskActive, !dismissed { dismiss() }
-            sessionOpen = true
+            if !sessionOpen { sessionOpen = true }
             // The idle bar's mic goes straight here: the Jev connection opens now, as for the shortcut.
             session.prewarm()
             session.startListening()
@@ -996,8 +1218,8 @@ final class HUDModel {
 
     /// Opens the session panel without starting anything (`--panel`), in full or as the orb.
     func openSession(minimized: Bool = false) {
-        sessionOpen = true
-        self.minimized = minimized
+        if !sessionOpen { sessionOpen = true }
+        if self.minimized != minimized { self.minimized = minimized }
     }
 
     /// Minimizes the panel to the orb (the hover X). An open text field closes; what needs the user (a review, a pause
@@ -1005,15 +1227,15 @@ final class HUDModel {
     func minimize() {
         guard sessionOpen || phase != .hidden else { return }
         if isComposing { cancelComposing() }
-        runningReminder = nil
-        sessionOpen = true
-        minimized = true
-        if phase == .paused { pausedInOrb = true }
+        if runningReminder != nil { runningReminder = nil }
+        if !sessionOpen { sessionOpen = true }
+        if !minimized { minimized = true }
+        if phase == .paused, !pausedInOrb { pausedInOrb = true }
     }
 
     /// Brings the panel back from the orb (a click on it).
     func restore() {
-        minimized = false
+        if minimized { minimized = false }
     }
 
     /// The orb's Close: the session panel goes until the next Talk, Type or Dock click. Only with nothing going on, so
@@ -1022,8 +1244,8 @@ final class HUDModel {
         guard canCloseSession else { return }
         session.stopSpeaking()
         if !dismissed { dismiss() }
-        minimized = false
-        sessionOpen = false
+        if minimized { minimized = false }
+        if sessionOpen { sessionOpen = false }
         onSessionEnd()
     }
 
@@ -1064,7 +1286,7 @@ final class HUDModel {
     @discardableResult
     func reopened(by sender: String?) -> Bool {
         guard settings.app.showInDock else { return false }
-        sessionOpen = true
+        if !sessionOpen { sessionOpen = true }
         restore()
         guard sender == Self.dockBundleID else { return true }
         guard !session.micLive, !isTaskActive, !isStartingTask, !session.hasTask, !isComposing else { return true }
@@ -1080,7 +1302,7 @@ final class HUDModel {
             if !session.micLive { session.setMicMuted(false) }
             return
         }
-        if [.routing, .acting, .waiting, .planning].contains(pilotState) || (session.hasTask && !isTaskActive) {
+        if Self.isRunningUnpaused(pilotState) || (session.hasTask && !isTaskActive) {
             session.pause()
         }
         session.startListening()
@@ -1143,11 +1365,11 @@ final class HUDModel {
         if session.micLive {
             draft = VoiceRouting.join(draft, session.takeSpokenDraft())
         }
-        let runningUnpaused = [.routing, .acting, .waiting, .planning].contains(pilotState)
+        let runningUnpaused = Self.isRunningUnpaused(pilotState)
         let liveSteer = keepsFocusWithoutPausing && (runningUnpaused || (session.hasTask && !isTaskActive))
         if runningUnpaused, !keepsFocusWithoutPausing { session.pause() }
         if !isTaskActive, !dismissed { dismiss() }
-        sessionOpen = true
+        if !sessionOpen { sessionOpen = true }
         // The idle bar's keyboard goes straight here: the Jev connection opens now, as for the shortcut.
         session.prewarm()
         isComposing = true
@@ -1264,7 +1486,7 @@ final class HUDModel {
     }
 
     private func syncComposing() {
-        session.setComposing(isComposing || submitting)
+        session.setComposing(_isComposing || _submitting)
     }
 
     private func cancelSubmitting() {
@@ -1281,12 +1503,12 @@ final class HUDModel {
     // MARK: Timers and announcements
 
     private func flashPlanUpdated() {
-        planUpdated = true
+        if !planUpdated { planUpdated = true }
         Announcer.announce(HUDCopy.planUpdated)
         planUpdatedTask?.cancel()
         planUpdatedTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
-            if !Task.isCancelled { self?.planUpdated = false }
+            if !Task.isCancelled, let self, self.planUpdated { self.planUpdated = false }
         }
     }
 
@@ -1294,6 +1516,7 @@ final class HUDModel {
     /// never hides by itself). Answers, failures and pointing stay until dismissed.
     private func scheduleAutoHide() {
         hideTask?.cancel()
+        hideTask = nil
         guard autoHides else { return }
         let delay: Duration
         switch outcome {
@@ -1310,17 +1533,16 @@ final class HUDModel {
 
     private func announcePhase() {
         let phase = self.phase
-        let text = stripText
         guard phase != lastAnnounced else { return }
         lastAnnounced = phase
         switch phase {
         case .hidden, .idle, .composing, .needsYou: break
         case .listening: Announcer.announce(isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening)
-        case .acting: Announcer.announce("Acting. \(text)")
-        case .teach: Announcer.announce(HUDCopy.teach(text))
+        case .acting: Announcer.announce("Acting. \(stripText(for: phase))")
+        case .teach: Announcer.announce(HUDCopy.teach(stripText(for: phase)))
         case .paused: Announcer.announce("Paused. \(hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)")
-        case .done: Announcer.announce(reply.map { "Done. \($0)" } ?? text)
-        default: Announcer.announce(text)
+        case .done: Announcer.announce(reply.map { "Done. \($0)" } ?? outcomeText)
+        default: Announcer.announce(stripText(for: phase))
         }
     }
 }

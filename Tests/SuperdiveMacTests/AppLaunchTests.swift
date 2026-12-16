@@ -90,13 +90,17 @@ private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async -> Bo
         let secrets = LaunchMemorySecrets(jevKey.map { [KeyKind.jev.account: $0] } ?? [:])
         let keys = KeyStore(secrets: secrets, environment: [:], devFiles: [])
         let spy = LaunchSpy()
+        let mlxDir = FileManager.default.temporaryDirectory
+            .appending(path: "superdive-launch-test-mlx-\(UUID().uuidString)", directoryHint: .isDirectory)
         let controller = LiveSessionController(
             settings: settings, keys: keys,
             makeBrain: { spy.makeBrain($0) },
             jevTransport: spy.transport,
+            mlxManager: MLXModelManager(modelsRootURL: mlxDir),
             warmUpServices: { _ in spy.recordServiceWarmUp() })
         return (controller, settings, spy, {
             defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: mlxDir)
         })
     }
 

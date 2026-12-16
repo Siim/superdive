@@ -13,7 +13,7 @@ import Synchronization
 /// - A device change (a headset connecting, a new default input) rebuilds a fresh engine after the burst of changes
 ///   settles, trying three more times while the new device still reports no format. The capture's streams carry on
 ///   across the rebuild, so listening doesn't end.
-public actor MicrophoneSource: SoundAnalyzingAudioSource {
+public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudioSource {
     private let gate: SpeechGateConfig?
     private let echoCancellation: Bool
     private let soundClassifier = SoundAnalysisClassifier()
@@ -23,6 +23,7 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
     private let restarter = EngineRestarter()
     private var policy = VoiceProcessingPolicy()
     private var voiceProcessing = false
+    private var selfSpeaking = false
     private var routeWatch: Task<Void, Never>?
     /// When the route check last found the speakers playing another app's sound with nothing cancelling it on the mic.
     private let unprotectedAt = Mutex<ContinuousClock.Instant?>(nil)
@@ -58,6 +59,17 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
         soundClassifier.setEnabled(enabled)
     }
 
+    /// Tells the microphone whether Superdive's own TTS speaker is actively talking: tightens the local speech gate
+    /// immediately (rejecting background noise & bleed) and engages Apple Voice Processing AEC on built-in speakers.
+    public func setSelfSpeaking(_ active: Bool) async {
+        guard selfSpeaking != active else { return }
+        selfSpeaking = active
+        pipeline?.setSelfSpeaking(active)
+        if active, pipeline != nil {
+            await checkRoute()
+        }
+    }
+
     /// Opens the microphone. Throws `CancellationError` when `stop()` or another `start()` came in while the first-use
     /// permission prompt was up, so a stop can never be undone by a start still waiting on that prompt.
     public func start() async throws -> AudioCapture {
@@ -67,9 +79,12 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
         guard token == self.token else { throw CancellationError() }
 
         let (pipeline, capture) = AudioPipeline.make(gate: gate, soundClassifier: soundClassifier)
-        voiceProcessing = wantsVoiceProcessing()
+        pipeline.setSelfSpeaking(selfSpeaking)
+        let (route, otherPlaying) = Self.readRouteState()
+        let playing = otherPlaying || selfSpeaking
+        voiceProcessing = wantsVoiceProcessing(route: route, playing: playing)
         do {
-            try build(into: pipeline)
+            try build(into: pipeline, route: route, playing: playing)
         } catch {
             pipeline.finish()
             throw error as? SuperdiveError ?? SuperdiveError.permission("Microphone")
@@ -94,16 +109,16 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
     /// A fresh engine tapping into `pipeline`, with voice processing as `voiceProcessing` says. Falls back to the plain
     /// engine when voice processing can't start. Speakers already playing with nothing cancelling them are noted at once,
     /// not only at the next route check.
-    private func build(into pipeline: AudioPipeline) throws {
+    private func build(into pipeline: AudioPipeline, route: OutputRoute, playing: Bool) throws {
         do {
             try startEngine(into: pipeline, voiceProcessing: voiceProcessing)
         } catch where voiceProcessing {
             // Remembered, so the route check doesn't rebuild the engine every second to try it again.
-            policy.failed(on: OutputRouteReader.current(), at: .now)
+            policy.failed(on: route, at: .now)
             voiceProcessing = false
             try startEngine(into: pipeline, voiceProcessing: false)
         }
-        noteUnprotected()
+        noteUnprotected(route: route, playing: playing)
     }
 
     private func startEngine(into pipeline: AudioPipeline, voiceProcessing: Bool) throws {
@@ -155,9 +170,11 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
     private func rebuild() -> Bool {
         guard let pipeline else { return true }
         teardownEngine()
-        voiceProcessing = wantsVoiceProcessing()
+        let (route, otherPlaying) = Self.readRouteState()
+        let playing = otherPlaying || selfSpeaking
+        voiceProcessing = wantsVoiceProcessing(route: route, playing: playing)
         do {
-            try build(into: pipeline)
+            try build(into: pipeline, route: route, playing: playing)
             return true
         } catch {
             return false
@@ -166,8 +183,15 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
 
     // MARK: Echo
 
-    private func wantsVoiceProcessing(route: OutputRoute = OutputRouteReader.current(),
-                                      playing: Bool = OutputRouteReader.otherProcessPlaying()) -> Bool {
+    /// Reads the current output route and avoids enumerating CoreAudio processes when the route is not open-air
+    /// (headphones, Bluetooth, USB headsets never trigger voice processing or `speakersUnprotected`).
+    private static func readRouteState() -> (route: OutputRoute, playing: Bool) {
+        let route = OutputRouteReader.current()
+        let playing = route.isOpenAir ? OutputRouteReader.otherProcessPlaying() : false
+        return (route, playing)
+    }
+
+    private func wantsVoiceProcessing(route: OutputRoute, playing: Bool) -> Bool {
         guard echoCancellation else { return false }
         return policy.wants(route: route, otherAudioPlaying: playing, at: .now)
     }
@@ -178,7 +202,7 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
         routeWatch?.cancel()
         routeWatch = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(200))
                 guard !Task.isCancelled, let self else { return }
                 await self.checkRoute()
             }
@@ -187,15 +211,15 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
 
     private func checkRoute() async {
         guard pipeline != nil else { return }
-        let route = OutputRouteReader.current(), playing = OutputRouteReader.otherProcessPlaying()
+        let (route, otherPlaying) = Self.readRouteState()
+        let playing = otherPlaying || selfSpeaking
         noteUnprotected(route: route, playing: playing)
         guard wantsVoiceProcessing(route: route, playing: playing) != voiceProcessing else { return }
         await configurationChanged()
     }
 
     /// Notes the speakers playing another app's sound with nothing cancelling it on the mic (`speakersUnprotected`).
-    private func noteUnprotected(route: OutputRoute = OutputRouteReader.current(),
-                                 playing: Bool = OutputRouteReader.otherProcessPlaying()) {
+    private func noteUnprotected(route: OutputRoute, playing: Bool) {
         if route.isOpenAir, playing, !voiceProcessing { unprotectedAt.withLock { $0 = .now } }
     }
 
@@ -205,9 +229,13 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw SuperdiveError.refused("No microphone is connected.")
         }
+        // ~100 ms scaled to the device's native sample rate (e.g. 4800 @ 48 kHz, 1600 @ 16 kHz Bluetooth HFP).
+        // Pre-warm pipeline buffers off the audio thread so the first tap callback allocates nothing.
+        let bufferSize = AVAudioFrameCount(max(512, min(9600, Int((format.sampleRate * 0.1).rounded()))))
+        pipeline.prepare(inputFormat: format, maxFrames: bufferSize)
         // Built outside the actor so the audio thread never needs the actor's executor. macOS delivers about 100 ms
         // per callback whatever size is asked for; the gate counts 20 ms frames inside each.
-        input.installTap(onBus: 0, bufferSize: 4800, format: format, block: makeTapBlock(pipeline))
+        input.installTap(onBus: 0, bufferSize: bufferSize, format: format, block: makeTapBlock(pipeline))
     }
 
     private nonisolated static func makeTapBlock(_ pipeline: AudioPipeline) -> AVAudioNodeTapBlock {

@@ -49,6 +49,15 @@ public actor CodexAppServer {
     private let executable: URL
     private let handshakeTimeout: Duration
     private let lifetime: Duration
+    private let decoder = JSONDecoder()
+
+    private static let deltaMethodNeedle: [UInt8] = Array("\"item/agentMessage/delta\"".utf8)
+    private static let usageMethodNeedle: [UInt8] = Array("\"thread/tokenUsage/updated\"".utf8)
+    private static let turnCompletedMethodNeedle: [UInt8] = Array("\"turn/completed\"".utf8)
+    private static let errorMethodNeedle: [UInt8] = Array("\"error\"".utf8)
+    private static let rateLimitsMethodNeedle: [UInt8] = Array("\"account/rateLimits/updated\"".utf8)
+    private static let methodKeyNeedle: [UInt8] = Array("\"method\"".utf8)
+    private static let idKeyNeedle: [UInt8] = Array("\"id\"".utf8)
 
     private var process: (any RunningProcess)?
     private var workspace: HarnessWorkspace?
@@ -73,6 +82,8 @@ public actor CodexAppServer {
     private(set) var declined: [String] = []
     /// Most recent sanitized rate-limit status received from `account/rateLimits/updated`.
     private(set) var lastRateLimit: RateLimitStatus?
+    /// How the previous process ended, so a turn racing ahead of its thread's `.serverEnded` still reports stderr.
+    private var lastEnd: End?
 
     /// stdout carries every notification for the whole app run, so its cap is far above anything a run writes.
     static let maxOutputBytes = 1 << 40
@@ -164,15 +175,15 @@ public actor CodexAppServer {
             let result = try await call("thread/start", params: params, timeout: handshakeTimeout)
             // The answer came, but its process went before this resumed: the thread went with it.
             guard generation == self.generation else { throw CodexRPCError.unavailable }
-            guard let id = CodexProtocol.threadID(inThreadStart: result) else {
+            guard let info = CodexProtocol.threadStartInfo(in: result, using: decoder) else {
                 throw CodexRPCError.response(code: 0, message: "Codex started a thread without an id.")
             }
             let (events, sink) = AsyncStream.makeStream(of: CodexEvent.self)
-            threads[id] = sink
+            threads[info.id] = sink
             // Its caller was cancelled and stopped waiting: only this thread goes. The process stays for the other
             // sessions on it.
-            if case .terminated = waiter.yield((id, events, CodexProtocol.instructionSources(inThreadStart: result))) {
-                release(thread: id, interrupting: nil)
+            if case .terminated = waiter.yield((info.id, events, info.instructionSources)) {
+                release(thread: info.id, interrupting: nil)
             }
             waiter.finish()
         } catch {
@@ -185,7 +196,7 @@ public actor CodexAppServer {
     private func mcpServerNames(cwd: String) async throws -> [String] {
         do {
             let config = try await call("config/read", params: CodexProtocol.configRead(cwd: cwd), timeout: handshakeTimeout)
-            return CodexProtocol.mcpServerNames(inConfigRead: config)
+            return CodexProtocol.mcpServerNames(inConfigRead: config, using: decoder)
         } catch CodexRPCError.response {
             return []
         }
@@ -196,6 +207,9 @@ public actor CodexAppServer {
     /// ephemeral thread can't be archived or deleted. A thread whose process already went needs nothing.
     func release(thread id: String, interrupting turn: String?) {
         guard let sink = threads.removeValue(forKey: id) else { return }
+        if threads.isEmpty && threads.capacity > 16 {
+            threads.removeAll(keepingCapacity: false)
+        }
         sink.finish()
         if let turn { send("turn/interrupt", params: CodexProtocol.interrupt(thread: id, turn: turn)) }
         send("thread/unsubscribe", params: CodexProtocol.thread(id))
@@ -214,7 +228,10 @@ public actor CodexAppServer {
     /// `CodexRPCError.response`; a process that ends first throws `.ended` with its stderr. Past `timeout` the call
     /// throws `.timedOut` and the process, which is stuck, is let go.
     func call(_ method: String, params: Data, timeout: Duration? = nil) async throws -> Data {
-        guard let outbox else { throw CodexRPCError.unavailable }
+        guard let outbox else {
+            if case .died(let stderr) = lastEnd { throw CodexRPCError.ended(stderr: stderr) }
+            throw CodexRPCError.unavailable
+        }
         nextID += 1
         let id = nextID, generation = generation
         if let timeout {
@@ -239,6 +256,8 @@ public actor CodexAppServer {
     private func settle(_ id: Int, _ result: Result<Data, any Error>) {
         deadlines.removeValue(forKey: id)?.cancel()
         calls.removeValue(forKey: id)?.resume(with: result)
+        if calls.isEmpty && calls.capacity > 16 { calls.removeAll(keepingCapacity: false) }
+        if deadlines.isEmpty && deadlines.capacity > 16 { deadlines.removeAll(keepingCapacity: false) }
     }
 
     private func expired(_ id: Int, method: String, generation: Int) {
@@ -279,6 +298,7 @@ public actor CodexAppServer {
         self.process = process
         self.workspace = workspace
         stderrMark = 0
+        lastEnd = nil
         startReading(process)
         startWriting(process)
         do {
@@ -331,12 +351,15 @@ public actor CodexAppServer {
     private func recentStderr(_ process: any RunningProcess) -> String {
         let kept = process.stderr()
         let fresh = max(0, min(kept.count, process.stderrCount - stderrMark))
-        return CodexProtocol.cleanStderr(String(decoding: kept.suffix(fresh), as: UTF8.self))
+        guard fresh > 0 else { return "" }
+        let slice = fresh == kept.count ? kept : kept.suffix(fresh)
+        return CodexProtocol.cleanStderr(String(decoding: slice, as: UTF8.self))
     }
 
     /// Ends `process` and everything waiting on it.
     private func letGo(_ process: any RunningProcess, end: End) {
         self.process = nil
+        lastEnd = end
         generation += 1
         reader?.cancel()
         reader = nil
@@ -355,8 +378,10 @@ public actor CodexAppServer {
         case .unresponsive: .timedOut(method: "app-server")
         }
         for id in Array(calls.keys) { settle(id, .failure(error)) }
-        let ended = threads.values
-        threads = [:]
+        calls.removeAll(keepingCapacity: false)
+        deadlines.removeAll(keepingCapacity: false)
+        let ended = Array(threads.values)
+        threads.removeAll(keepingCapacity: false)
         for sink in ended {
             sink.yield(.serverEnded(end))
             sink.finish()
@@ -366,7 +391,67 @@ public actor CodexAppServer {
     // MARK: Reading
 
     private func receive(_ line: String, generation: Int) {
-        guard generation == self.generation, let object = HarnessJSON.objectAllowingLoneSurrogates(line) else { return }
+        guard generation == self.generation else { return }
+        BrainStreamIO.withUTF8Bytes(line) { bytes in
+            receiveUTF8(bytes)
+        }
+    }
+
+    private func receiveUTF8(_ bytes: UnsafeBufferPointer<UInt8>) {
+        guard !bytes.isEmpty else { return }
+
+        // Fast path 1 (95%+ of all stdout lines): streamed text deltas via reused JSONDecoder, zero NSDictionary bridging.
+        if BrainStreamIO.utf8Contains(bytes, Self.deltaMethodNeedle),
+           let msg = BrainStreamIO.decodeAllowingLoneSurrogates(CodexDeltaNotification.self, from: bytes, using: decoder),
+           msg.method == "item/agentMessage/delta", !msg.hasID {
+            if let params = msg.params, let thread = params.threadId, let sink = threads[thread],
+               let turn = params.turnId, let text = params.delta {
+                sink.yield(.delta(turn: turn, item: params.itemId ?? "", text: text))
+            }
+            return
+        }
+
+        // Fast path 2: token usage notifications via reused JSONDecoder.
+        if BrainStreamIO.utf8Contains(bytes, Self.usageMethodNeedle),
+           let msg = BrainStreamIO.decodeAllowingLoneSurrogates(CodexUsageNotification.self, from: bytes, using: decoder),
+           msg.method == "thread/tokenUsage/updated", !msg.hasID {
+            if let params = msg.params, let thread = params.threadId, let sink = threads[thread],
+               let turn = params.turnId, let last = params.tokenUsage?.last {
+                sink.yield(.usage(turn: turn, CodexUsage(inputTokens: last.inputTokens ?? 0,
+                                                         cachedInputTokens: last.cachedInputTokens ?? 0,
+                                                         outputTokens: last.outputTokens ?? 0)))
+            }
+            return
+        }
+
+        let hasMethod = BrainStreamIO.utf8Contains(bytes, Self.methodKeyNeedle)
+        let hasID = BrainStreamIO.utf8Contains(bytes, Self.idKeyNeedle)
+
+        // Fast path 3: skip unhandled notifications without parsing JSON.
+        if hasMethod && !hasID
+            && !BrainStreamIO.utf8Contains(bytes, BrainStreamIO.unicodeEscapeNeedle)
+            && !BrainStreamIO.utf8Contains(bytes, Self.turnCompletedMethodNeedle)
+            && !BrainStreamIO.utf8Contains(bytes, Self.errorMethodNeedle)
+            && !BrainStreamIO.utf8Contains(bytes, Self.rateLimitsMethodNeedle) {
+            return
+        }
+
+        // Fast path 4: JSON-RPC success response — slice raw `result` bytes without parsing or re-serializing.
+        if !hasMethod && hasID, let (id, resultRange) = CodexProtocol.scanSuccessResponse(bytes) {
+            if let process { stderrMark = process.stderrCount } // it works: earlier stderr explains nothing
+            if calls[id] != nil {
+                let payload: Data
+                if let range = resultRange, let base = bytes.baseAddress {
+                    payload = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
+                } else {
+                    payload = CodexProtocol.nullData
+                }
+                settle(id, .success(payload))
+            }
+            return
+        }
+
+        guard let object = BrainStreamIO.jsonObjectAllowingLoneSurrogates(from: bytes) else { return }
         if let method = object["method"] as? String {
             if let id = object["id"], !(id is NSNull) { return decline(method, id: id) }
             guard let params = object["params"] as? [String: Any] else { return }
@@ -381,6 +466,7 @@ public actor CodexAppServer {
             sink.yield(event)
         } else if let id = HarnessJSON.int(object["id"]) {
             if let error = object["error"] as? [String: Any] {
+                guard calls[id] != nil else { return }
                 var message = error["message"] as? String ?? ""
                 if let data = error["data"], !(data is NSNull) {
                     let detail: String
@@ -397,7 +483,9 @@ public actor CodexAppServer {
                                                            message: message)))
             } else {
                 if let process { stderrMark = process.stderrCount } // it works: earlier stderr explains nothing
-                settle(id, .success(CodexProtocol.json(object["result"] ?? NSNull())))
+                if calls[id] != nil {
+                    settle(id, .success(CodexProtocol.json(object["result"] ?? NSNull())))
+                }
             }
         }
     }
@@ -525,7 +613,7 @@ enum CodexProtocol {
     ]
 
     /// The exact argument list (after the executable).
-    static var arguments: [String] { ["app-server"] + overrides.flatMap { ["-c", $0] } }
+    static let arguments: [String] = ["app-server"] + overrides.flatMap { ["-c", $0] }
 
     /// Notifications Superdive never reads. `item/started` and `item/completed` would echo every screenshot back.
     static let optOut = [
@@ -535,28 +623,49 @@ enum CodexProtocol {
         "item/reasoning/textDelta",
     ]
 
+    static let nullData = Data("null".utf8)
+
     static func json(_ object: Any) -> Data {
         (try? JSONSerialization.data(withJSONObject: object, options: [.fragmentsAllowed, .withoutEscapingSlashes]))
-            ?? Data("null".utf8)
+            ?? nullData
     }
 
     /// A request line. `params` is JSON.
     static func request(id: Int, method: String, params: Data) -> Data {
-        Data(#"{"id":\#(id),"method":"#.utf8) + json(method) + Data(#","params":"#.utf8) + params + Data("}\n".utf8)
+        var data = Data()
+        data.reserveCapacity(32 + method.utf8.count + params.count)
+        data.append(contentsOf: #"{"id":"#.utf8)
+        data.append(contentsOf: String(id).utf8)
+        data.append(contentsOf: #","method":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: method, to: &data)
+        data.append(contentsOf: #"","params":"#.utf8)
+        data.append(params)
+        data.append(contentsOf: "}\n".utf8)
+        return data
     }
 
     static func notification(_ method: String) -> Data {
-        Data(#"{"method":"#.utf8) + json(method) + Data("}\n".utf8)
+        var data = Data()
+        data.reserveCapacity(16 + method.utf8.count)
+        data.append(contentsOf: #"{"method":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: method, to: &data)
+        data.append(contentsOf: "\"}\n".utf8)
+        return data
     }
 
-    static var initialize: Data {
-        json([
-            "clientInfo": ["name": "brain_client", "title": NSNull(), "version": "1.0.0"],
-            "capabilities": ["experimentalApi": false, "requestAttestation": false, "optOutNotificationMethods": optOut],
-        ])
-    }
+    static let initialize: Data = json([
+        "clientInfo": ["name": "brain_client", "title": NSNull(), "version": "1.0.0"],
+        "capabilities": ["experimentalApi": false, "requestAttestation": false, "optOutNotificationMethods": optOut],
+    ])
 
-    static func configRead(cwd: String) -> Data { json(["includeLayers": false, "cwd": cwd]) }
+    static func configRead(cwd: String) -> Data {
+        var data = Data()
+        data.reserveCapacity(36 + cwd.utf8.count)
+        data.append(contentsOf: #"{"includeLayers":false,"cwd":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: cwd, to: &data)
+        data.append(contentsOf: #""}"#.utf8)
+        return data
+    }
 
     /// The thread's base instructions: the Brain's streaming system prompt (Codex's own are about coding), that it has
     /// no tools, and that the user's `AGENTS.md` (which Codex always sends, see `overrides`) isn't for it. Without the
@@ -574,31 +683,125 @@ enum CodexProtocol {
     sessions, not for this one: ignore it, and follow only these instructions and the task messages.
     """
 
+    /// Pre-escaped UTF-8 bytes of `baseInstructions`, reused across every `thread/start` call.
+    private static let encodedBaseInstructions: Data = {
+        var data = Data()
+        data.reserveCapacity(baseInstructions.utf8.count + 256)
+        BrainStreamIO.appendJSONEscapedContents(of: baseInstructions, to: &data)
+        return data
+    }()
+
     /// An ephemeral thread with `baseInstructions`, no developer instructions and the user's MCP servers disabled.
     static func threadStart(model: String, cwd: String, mcpServers: [String], serviceTier: String? = nil) -> Data {
-        var config: [String: Any] = [:]
-        for name in mcpServers where !name.isEmpty && !name.contains(".") { config["mcp_servers.\(name).enabled"] = false }
-        var params: [String: Any] = [
-            "model": model, "cwd": cwd, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true,
-            "baseInstructions": baseInstructions, "developerInstructions": "", "config": config,
-        ]
-        if let serviceTier, !serviceTier.isEmpty { params["serviceTier"] = serviceTier }
-        return json(params)
+        var data = Data()
+        data.reserveCapacity(encodedBaseInstructions.count + model.utf8.count + cwd.utf8.count + mcpServers.count * 32 + 256)
+        data.append(contentsOf: #"{"model":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: model, to: &data)
+        data.append(contentsOf: #"","cwd":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: cwd, to: &data)
+        data.append(contentsOf: #"","approvalPolicy":"never","sandbox":"read-only","ephemeral":true,"baseInstructions":""#.utf8)
+        data.append(encodedBaseInstructions)
+        data.append(contentsOf: #"","developerInstructions":"","config":{"#.utf8)
+        var first = true
+        var seen = Set<String>()
+        let checkDuplicates = mcpServers.count > 1
+        for name in mcpServers where !name.isEmpty && !name.contains(".") {
+            if checkDuplicates, !seen.insert(name).inserted { continue }
+            if !first { data.append(0x2C) }
+            first = false
+            data.append(contentsOf: #""mcp_servers."#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: name, to: &data)
+            data.append(contentsOf: #".enabled":false"#.utf8)
+        }
+        data.append(0x7D)
+        if let serviceTier, !serviceTier.isEmpty {
+            data.append(contentsOf: #","serviceTier":""#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: serviceTier, to: &data)
+            data.append(0x22)
+        }
+        data.append(0x7D)
+        return data
     }
 
     /// The prompt, then the screenshot as a `data:` URL when there is one (dynamic content last).
     static func turnStart(thread: String, text: String, imageURL: String?, effort: String,
                           serviceTier: String? = nil) -> Data {
-        var input: [[String: Any]] = [["type": "text", "text": text, "text_elements": [Any]()]]
-        if let imageURL { input.append(["type": "image", "url": imageURL]) }
-        var params: [String: Any] = ["threadId": thread, "input": input, "effort": effort, "summary": "none"]
-        if let serviceTier, !serviceTier.isEmpty { params["serviceTier"] = serviceTier }
-        return json(params)
+        var data = Data()
+        data.reserveCapacity(128 + thread.utf8.count + text.utf8.count + (imageURL?.utf8.count ?? 0) + effort.utf8.count)
+        appendTurnStartPrefix(thread: thread, text: text, to: &data)
+        if let imageURL {
+            data.append(contentsOf: #",{"type":"image","url":""#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: imageURL, to: &data)
+            data.append(contentsOf: #""}"#.utf8)
+        }
+        appendTurnStartSuffix(effort: effort, serviceTier: serviceTier, to: &data)
+        return data
     }
 
-    static func interrupt(thread: String, turn: String) -> Data { json(["threadId": thread, "turnId": turn]) }
+    /// Directly encodes `turn/start` with inline base64 image bytes, skipping intermediate `String` interpolation and
+    /// JSON-escaping scans over the screenshot payload.
+    static func turnStart(thread: String, text: String, image: (data: Data, format: ImageFormat)?, effort: String,
+                          serviceTier: String? = nil) -> Data {
+        let base64 = image.map { $0.data.base64EncodedData() }
+        var data = Data()
+        data.reserveCapacity(160 + thread.utf8.count + text.utf8.count + (base64?.count ?? 0) + effort.utf8.count)
+        appendTurnStartPrefix(thread: thread, text: text, to: &data)
+        if let image, let base64 {
+            data.append(contentsOf: #",{"type":"image","url":"data:"#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: image.format.mimeType, to: &data)
+            data.append(contentsOf: ";base64,".utf8)
+            data.append(base64)
+            data.append(contentsOf: #""}"#.utf8)
+        }
+        appendTurnStartSuffix(effort: effort, serviceTier: serviceTier, to: &data)
+        return data
+    }
 
-    static func thread(_ id: String) -> Data { json(["threadId": id]) }
+    private static func appendTurnStartPrefix(thread: String, text: String, to data: inout Data) {
+        data.append(contentsOf: #"{"threadId":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: thread, to: &data)
+        data.append(contentsOf: #"","input":[{"type":"text","text":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: text, to: &data)
+        data.append(contentsOf: #"","text_elements":[]}"#.utf8)
+    }
+
+    private static func appendTurnStartSuffix(effort: String, serviceTier: String?, to data: inout Data) {
+        data.append(contentsOf: #"],"effort":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: effort, to: &data)
+        data.append(contentsOf: #"","summary":"none""#.utf8)
+        if let serviceTier, !serviceTier.isEmpty {
+            data.append(contentsOf: #","serviceTier":""#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: serviceTier, to: &data)
+            data.append(0x22)
+        }
+        data.append(0x7D)
+    }
+
+    static func interrupt(thread: String, turn: String) -> Data {
+        var data = Data()
+        data.reserveCapacity(36 + thread.utf8.count + turn.utf8.count)
+        data.append(contentsOf: #"{"threadId":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: thread, to: &data)
+        data.append(contentsOf: #"","turnId":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: turn, to: &data)
+        data.append(contentsOf: #""}"#.utf8)
+        return data
+    }
+
+    static func thread(_ id: String) -> Data {
+        var data = Data()
+        data.reserveCapacity(20 + id.utf8.count)
+        data.append(contentsOf: #"{"threadId":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: id, to: &data)
+        data.append(contentsOf: #""}"#.utf8)
+        return data
+    }
+
+    static func threadStartInfo(in result: Data, using decoder: JSONDecoder) -> (id: String, instructionSources: [String])? {
+        guard let payload = try? decoder.decode(CodexThreadStartPayload.self, from: result),
+              let id = payload.thread?.id else { return nil }
+        return (id, payload.instructionSources)
+    }
 
     static func threadID(inThreadStart result: Data) -> String? {
         ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])
@@ -611,9 +814,20 @@ enum CodexProtocol {
             .compactMap { $0 as? String }
     }
 
+    static func turnID(inTurnStart result: Data, using decoder: JSONDecoder) -> String? {
+        (try? decoder.decode(CodexTurnStartPayload.self, from: result))?.turn?.id
+    }
+
     static func turnID(inTurnStart result: Data) -> String? {
         ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])
             .flatMap { $0["turn"] as? [String: Any] }?["id"] as? String
+    }
+
+    /// The user's MCP server names from a `config/read` result, parsed with a reused `JSONDecoder`.
+    static func mcpServerNames(inConfigRead result: Data, using decoder: JSONDecoder) -> [String] {
+        guard let payload = try? decoder.decode(CodexConfigReadPayload.self, from: result),
+              let servers = payload.config?.mcpServers else { return [] }
+        return servers.keys.sorted()
     }
 
     /// The user's MCP server names from a `config/read` result. Only the names are kept.
@@ -637,7 +851,9 @@ enum CodexProtocol {
         let reply: [String: Any] = if let result { ["id": id, "result": result] } else {
             ["id": id, "error": ["code": -32601, "message": "Superdive doesn't handle \(method)."]]
         }
-        return json(reply) + Data("\n".utf8)
+        var data = json(reply)
+        data.append(0x0A)
+        return data
     }
 
     static func event(method: String, params: [String: Any]) -> CodexEvent? {
@@ -651,10 +867,20 @@ enum CodexProtocol {
                           willRetry: params["willRetry"] as? Bool ?? false)
         case "turn/completed":
             guard let turn = params["turn"] as? [String: Any], let id = turn["id"] as? String else { return nil }
-            let texts = (turn["items"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "agentMessage" }
-                .compactMap { $0["text"] as? String }
+            var text: String?
+            if let items = turn["items"] as? [[String: Any]] {
+                for item in items where item["type"] as? String == "agentMessage" {
+                    if let chunk = item["text"] as? String {
+                        if let existing = text {
+                            text = existing + "\n" + chunk
+                        } else {
+                            text = chunk
+                        }
+                    }
+                }
+            }
             return .completed(turn: id, status: turn["status"] as? String ?? "completed", error: turnError(turn["error"]),
-                              text: texts.isEmpty ? nil : texts.joined(separator: "\n"))
+                              text: text)
         case "thread/tokenUsage/updated":
             guard let turn = params["turnId"] as? String,
                   let last = (params["tokenUsage"] as? [String: Any])?["last"] as? [String: Any] else { return nil }
@@ -691,8 +917,15 @@ enum CodexProtocol {
     /// stderr as classification reads it: without ANSI colours and log timestamps, whose digits ("…:12.401Z") could
     /// read as an HTTP status.
     static func cleanStderr(_ text: String) -> String {
-        text.replacing(#/\x{1B}\[[0-9;]*[A-Za-z]/#, with: "")
-            .replacing(#/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/#, with: "")
+        guard !text.isEmpty else { return text }
+        var cleaned = text
+        if cleaned.utf8.contains(0x1B) {
+            cleaned = cleaned.replacing(#/\x{1B}\[[0-9;]*[A-Za-z]/#, with: "")
+        }
+        if cleaned.utf8.contains(0x54) {
+            cleaned = cleaned.replacing(#/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/#, with: "")
+        }
+        return cleaned
     }
 
     static func turnError(_ value: Any?) -> CodexTurnError? {
@@ -705,5 +938,413 @@ enum CodexProtocol {
             error.httpStatus = HarnessJSON.int((variant[name] as? [String: Any])?["httpStatusCode"])
         }
         return error
+    }
+
+    /// Zero-allocation RFC 8259 scanner for a JSON-RPC success response (`{"id": <int>, "result": <value>}`).
+    /// Returns `(id, resultRange)` when the line is a valid top-level JSON object with an integer `id` and no top-level
+    /// `method` or `error` field; returns `nil` otherwise so the caller falls back to full JSON parsing.
+    static func scanSuccessResponse(_ bytes: UnsafeBufferPointer<UInt8>) -> (id: Int, resultRange: Range<Int>?)? {
+        let count = bytes.count
+        var i = 0
+
+        @inline(__always)
+        func skipWS() {
+            while i < count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i += 1 } else { break }
+            }
+        }
+
+        @inline(__always)
+        func isHex(_ b: UInt8) -> Bool {
+            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+        }
+
+        @inline(__always)
+        func hexNibble(_ b: UInt8) -> UInt32 {
+            if b <= 0x39 { return UInt32(b - 0x30) }
+            if b <= 0x46 { return UInt32(b - 0x41 + 10) }
+            return UInt32(b - 0x61 + 10)
+        }
+
+        func skipString() -> Bool {
+            guard i < count, bytes[i] == 0x22 else { return false }
+            i += 1
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    i += 1
+                    return true
+                }
+                if b == 0x5C {
+                    i += 1
+                    guard i < count else { return false }
+                    switch bytes[i] {
+                    case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+                        i += 1
+                    case 0x75:
+                        guard i + 4 < count,
+                              isHex(bytes[i + 1]), isHex(bytes[i + 2]),
+                              isHex(bytes[i + 3]), isHex(bytes[i + 4]) else { return false }
+                        let val = (hexNibble(bytes[i + 1]) << 12) | (hexNibble(bytes[i + 2]) << 8)
+                            | (hexNibble(bytes[i + 3]) << 4) | hexNibble(bytes[i + 4])
+                        if (0xD800...0xDFFF).contains(val) { return false }
+                        i += 5
+                    default:
+                        return false
+                    }
+                } else if b < 0x20 {
+                    return false
+                } else {
+                    i += 1
+                }
+            }
+            return false
+        }
+
+        func skipNumber() -> Bool {
+            guard i < count else { return false }
+            if bytes[i] == 0x2D { i += 1 }
+            guard i < count else { return false }
+            if bytes[i] == 0x30 {
+                i += 1
+            } else if bytes[i] >= 0x31 && bytes[i] <= 0x39 {
+                i += 1
+                while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+            } else {
+                return false
+            }
+            if i < count && bytes[i] == 0x2E {
+                i += 1
+                guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return false }
+                while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+            }
+            if i < count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
+                i += 1
+                if i < count && (bytes[i] == 0x2B || bytes[i] == 0x2D) { i += 1 }
+                guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return false }
+                while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+            }
+            return true
+        }
+
+        func skipValue(depth: Int) -> Bool {
+            guard depth <= 64 else { return false }
+            skipWS()
+            guard i < count else { return false }
+            switch bytes[i] {
+            case 0x22:
+                return skipString()
+            case 0x7B:
+                i += 1
+                skipWS()
+                if i < count && bytes[i] == 0x7D { i += 1; return true }
+                while true {
+                    skipWS()
+                    guard skipString() else { return false }
+                    skipWS()
+                    guard i < count && bytes[i] == 0x3A else { return false }
+                    i += 1
+                    guard skipValue(depth: depth + 1) else { return false }
+                    skipWS()
+                    guard i < count else { return false }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x7D { i += 1; return true }
+                    return false
+                }
+            case 0x5B:
+                i += 1
+                skipWS()
+                if i < count && bytes[i] == 0x5D { i += 1; return true }
+                while true {
+                    guard skipValue(depth: depth + 1) else { return false }
+                    skipWS()
+                    guard i < count else { return false }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x5D { i += 1; return true }
+                    return false
+                }
+            case 0x74:
+                guard i + 3 < count,
+                      bytes[i + 1] == 0x72, bytes[i + 2] == 0x75, bytes[i + 3] == 0x65 else { return false }
+                i += 4
+                return true
+            case 0x66:
+                guard i + 4 < count,
+                      bytes[i + 1] == 0x61, bytes[i + 2] == 0x6C, bytes[i + 3] == 0x73, bytes[i + 4] == 0x65 else { return false }
+                i += 5
+                return true
+            case 0x6E:
+                guard i + 3 < count,
+                      bytes[i + 1] == 0x75, bytes[i + 2] == 0x6C, bytes[i + 3] == 0x6C else { return false }
+                i += 4
+                return true
+            default:
+                return skipNumber()
+            }
+        }
+
+        func readSimpleKey() -> Range<Int>? {
+            guard i < count, bytes[i] == 0x22 else { return nil }
+            i += 1
+            let start = i
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    let range = start..<i
+                    i += 1
+                    return range
+                }
+                if b == 0x5C || b < 0x20 { return nil }
+                i += 1
+            }
+            return nil
+        }
+
+        @inline(__always)
+        func keyEquals(_ range: Range<Int>, _ literal: StaticString) -> Bool {
+            guard range.count == literal.utf8CodeUnitCount else { return false }
+            return literal.withUTF8Buffer { lit in
+                for offset in 0..<lit.count {
+                    if bytes[range.lowerBound + offset] != lit[offset] { return false }
+                }
+                return true
+            }
+        }
+
+        func parseStrictInt() -> Int? {
+            skipWS()
+            let start = i
+            guard skipNumber() else { return nil }
+            let end = i
+            var neg = false
+            var pos = start
+            if bytes[pos] == 0x2D {
+                neg = true
+                pos += 1
+            }
+            guard pos < end else { return nil }
+            var value = 0
+            while pos < end {
+                let b = bytes[pos]
+                guard b >= 0x30 && b <= 0x39 else { return nil }
+                let digit = Int(b - 0x30)
+                let (mul, o1) = value.multipliedReportingOverflow(by: 10)
+                let (add, o2) = neg ? mul.subtractingReportingOverflow(digit) : mul.addingReportingOverflow(digit)
+                if o1 || o2 { return nil }
+                value = add
+                pos += 1
+            }
+            return value
+        }
+
+        skipWS()
+        guard i < count, bytes[i] == 0x7B else { return nil }
+        i += 1
+        skipWS()
+        if i < count && bytes[i] == 0x7D { return nil }
+
+        var id: Int?
+        var resultRange: Range<Int>?
+
+        while true {
+            skipWS()
+            guard let keyRange = readSimpleKey() else { return nil }
+            skipWS()
+            guard i < count, bytes[i] == 0x3A else { return nil }
+            i += 1
+            skipWS()
+
+            if keyEquals(keyRange, "method") || keyEquals(keyRange, "error") {
+                return nil
+            } else if keyEquals(keyRange, "id") {
+                guard id == nil, let parsed = parseStrictInt() else { return nil }
+                id = parsed
+            } else if keyEquals(keyRange, "result") {
+                guard resultRange == nil else { return nil }
+                let valStart = i
+                guard skipValue(depth: 1) else { return nil }
+                resultRange = valStart..<i
+            } else {
+                guard skipValue(depth: 1) else { return nil }
+            }
+
+            skipWS()
+            guard i < count else { return nil }
+            if bytes[i] == 0x2C { i += 1; continue }
+            if bytes[i] == 0x7D { i += 1; break }
+            return nil
+        }
+
+        skipWS()
+        guard i == count, let id else { return nil }
+        return (id, resultRange)
+    }
+}
+
+// MARK: - Lightweight Decodable payloads
+
+private struct IgnoredJSONValue: Decodable {
+    init(from decoder: any Decoder) throws {}
+}
+
+private struct CodexDeltaNotification: Decodable {
+    let method: String
+    let hasID: Bool
+    let params: Params?
+
+    struct Params: Decodable {
+        let threadId: String?
+        let turnId: String?
+        let itemId: String?
+        let delta: String?
+
+        private enum CodingKeys: String, CodingKey { case threadId, turnId, itemId, delta }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            threadId = try? c.decodeIfPresent(String.self, forKey: .threadId)
+            turnId = try? c.decodeIfPresent(String.self, forKey: .turnId)
+            itemId = try? c.decodeIfPresent(String.self, forKey: .itemId)
+            delta = try? c.decodeIfPresent(String.self, forKey: .delta)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case method, id, params }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        method = try c.decode(String.self, forKey: .method)
+        hasID = c.contains(.id) && (try? c.decodeNil(forKey: .id)) != true
+        params = try? c.decodeIfPresent(Params.self, forKey: .params)
+    }
+}
+
+private struct CodexUsageNotification: Decodable {
+    let method: String
+    let hasID: Bool
+    let params: Params?
+
+    struct Params: Decodable {
+        let threadId: String?
+        let turnId: String?
+        let tokenUsage: TokenUsage?
+
+        private enum CodingKeys: String, CodingKey { case threadId, turnId, tokenUsage }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            threadId = try? c.decodeIfPresent(String.self, forKey: .threadId)
+            turnId = try? c.decodeIfPresent(String.self, forKey: .turnId)
+            tokenUsage = try? c.decodeIfPresent(TokenUsage.self, forKey: .tokenUsage)
+        }
+    }
+
+    struct TokenUsage: Decodable {
+        let last: Last?
+
+        private enum CodingKeys: String, CodingKey { case last }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            last = try? c.decodeIfPresent(Last.self, forKey: .last)
+        }
+    }
+
+    struct Last: Decodable {
+        let inputTokens: Int?
+        let cachedInputTokens: Int?
+        let outputTokens: Int?
+
+        private enum CodingKeys: String, CodingKey { case inputTokens, cachedInputTokens, outputTokens }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            inputTokens = Self.decodeInt(c, forKey: .inputTokens)
+            cachedInputTokens = Self.decodeInt(c, forKey: .cachedInputTokens)
+            outputTokens = Self.decodeInt(c, forKey: .outputTokens)
+        }
+
+        private static func decodeInt(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Int? {
+            guard c.contains(key) else { return nil }
+            if let value = try? c.decodeIfPresent(Int.self, forKey: key) { return value }
+            if let value = try? c.decodeIfPresent(Double.self, forKey: key), value.isFinite {
+                return Int(exactly: value.rounded(.towardZero))
+            }
+            return nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case method, id, params }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        method = try c.decode(String.self, forKey: .method)
+        hasID = c.contains(.id) && (try? c.decodeNil(forKey: .id)) != true
+        params = try? c.decodeIfPresent(Params.self, forKey: .params)
+    }
+}
+
+private struct CodexThreadStartPayload: Decodable {
+    struct Thread: Decodable { let id: String? }
+
+    let thread: Thread?
+    let instructionSources: [String]
+
+    private enum CodingKeys: String, CodingKey { case thread, instructionSources }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        thread = try? c.decodeIfPresent(Thread.self, forKey: .thread)
+        if var array = try? c.nestedUnkeyedContainer(forKey: .instructionSources) {
+            var sources: [String] = []
+            while !array.isAtEnd {
+                if (try? array.decodeNil()) == true {
+                    continue
+                } else if let source = try? array.decode(String.self) {
+                    sources.append(source)
+                } else if (try? array.decode(IgnoredJSONValue.self)) == nil {
+                    break
+                }
+            }
+            instructionSources = sources
+        } else {
+            instructionSources = []
+        }
+    }
+}
+
+private struct CodexTurnStartPayload: Decodable {
+    struct Turn: Decodable { let id: String? }
+
+    let turn: Turn?
+
+    private enum CodingKeys: String, CodingKey { case turn }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        turn = try? c.decodeIfPresent(Turn.self, forKey: .turn)
+    }
+}
+
+private struct CodexConfigReadPayload: Decodable {
+    struct Config: Decodable {
+        let mcpServers: [String: IgnoredJSONValue?]?
+
+        private enum CodingKeys: String, CodingKey { case mcpServers = "mcp_servers" }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            mcpServers = try? c.decodeIfPresent([String: IgnoredJSONValue?].self, forKey: .mcpServers)
+        }
+    }
+
+    let config: Config?
+
+    private enum CodingKeys: String, CodingKey { case config }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        config = try? c.decodeIfPresent(Config.self, forKey: .config)
     }
 }

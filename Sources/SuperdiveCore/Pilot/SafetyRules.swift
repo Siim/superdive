@@ -35,7 +35,18 @@ public enum SafetyRules {
         "com.apple.Photos": ["cmd+delete"],
     ]
 
-    private static let parsedChords: [String: [KeyChord]] = riskyChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
+    private struct AppChordEntry: Sendable {
+        let app: String
+        let dotPrefix: String
+        let chords: [KeyChord]
+    }
+
+    private static let anyAppRiskyChords: [KeyChord] = (riskyChords[anyApp] ?? []).compactMap(KeyChord.init(parsing:))
+
+    private static let appRiskyChords: [AppChordEntry] = riskyChords.compactMap { app, rawChords in
+        guard app != anyApp else { return nil }
+        return AppChordEntry(app: app, dotPrefix: app + ".", chords: rawChords.compactMap(KeyChord.init(parsing:)))
+    }
 
     /// Key chords that send a message or email, by app (`anyApp`: everywhere).
     static let sendChords: [String: [String]] = [
@@ -43,15 +54,26 @@ public enum SafetyRules {
         "com.apple.mail": ["cmd+shift+d"],
     ]
 
-    private static let parsedSendChords: [String: [KeyChord]] = sendChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
+    private static let anyAppSendChords: [KeyChord] = (sendChords[anyApp] ?? []).compactMap(KeyChord.init(parsing:))
+
+    private static let appSendChords: [AppChordEntry] = sendChords.compactMap { app, rawChords in
+        guard app != anyApp else { return nil }
+        return AppChordEntry(app: app, dotPrefix: app + ".", chords: rawChords.compactMap(KeyChord.init(parsing:)))
+    }
+
+    private static let selectAllChord = KeyChord(modifiers: [.command], key: "a")
+    private static let commandOrControl: Set<KeyModifier> = [.command, .control]
 
     /// Whether `chord` deletes or sends in the app with `bundleID` (a helper inside it counts as that app).
     public static func isRisky(_ chord: KeyChord, app bundleID: String?) -> Bool {
-        if parsedChords[anyApp]?.contains(chord) == true { return true }
+        if anyAppRiskyChords.contains(chord) { return true }
         guard let bundleID else { return false }
-        return parsedChords.contains { app, chords in
-            app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
+        for entry in appRiskyChords {
+            if (bundleID == entry.app || bundleID.hasPrefix(entry.dotPrefix)) && entry.chords.contains(chord) {
+                return true
+            }
         }
+        return false
     }
 
     /// Whether `chord` is a send shortcut in the app with `bundleID` (a helper inside it counts as that app).
@@ -61,11 +83,14 @@ public enum SafetyRules {
 
     /// Whether `chord` sends a message or email in `bundleID` (a helper inside it counts as that app).
     public static func isSendChord(_ chord: KeyChord, app bundleID: String?) -> Bool {
-        if parsedSendChords[anyApp]?.contains(chord) == true { return true }
+        if anyAppSendChords.contains(chord) { return true }
         guard let bundleID else { return false }
-        return parsedSendChords.contains { app, chords in
-            app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
+        for entry in appSendChords {
+            if (bundleID == entry.app || bundleID.hasPrefix(entry.dotPrefix)) && entry.chords.contains(chord) {
+                return true
+            }
         }
+        return false
     }
 
     /// Delete or Forward Delete, alone or with modifiers: what deletes the selection.
@@ -74,7 +99,7 @@ public enum SafetyRules {
     }
 
     public static func isSelectAll(_ chord: KeyChord) -> Bool {
-        chord == KeyChord(modifiers: [.command], key: "a")
+        chord == selectAllChord
     }
 
     /// Roles whose select-all covers their own text and nothing more.
@@ -93,14 +118,22 @@ public enum SafetyRules {
         return TypingPace.fieldRoles.contains(focus.role) || focus.subrole == "AXSearchField"
     }
 
+    private static let deleteSelectionWords: Set<Substring> = ["delete", "trash", "remove", "erase"]
+
     /// Whether a control described by `label` or `target` deletes what is selected ("Move to Trash", "Delete").
     public static func deletesSelection(label: String?, target: String?) -> Bool {
-        let words = [label, target].compactMap { $0?.lowercased() }.joined(separator: " ")
-            .split(whereSeparator: { !$0.isLetter }).map(String.init)
-        return words.contains { ["delete", "trash", "remove", "erase"].contains($0) }
+        hasLetterWord(in: label, matching: deleteSelectionWords)
+            || hasLetterWord(in: target, matching: deleteSelectionWords)
     }
 
     // MARK: Refusals
+
+    private static let lookupDollarRegex = try! NSRegularExpression(
+        pattern: #"\$\(\s*(?:which|command\s+-[vV]|type\s+-p|whence)\s+([^\s()`]+)\s*\)"#
+    )
+    private static let lookupBacktickRegex = try! NSRegularExpression(
+        pattern: #"`\s*(?:which|command\s+-[vV]|type\s+-p|whence)\s+([^\s()`]+)\s*`"#
+    )
 
     /// Why Superdive won't type `text`, or nil when it may: a shell command in it deletes folders or files en masse,
     /// wipes, formats or repartitions a disk, or runs as an administrator. Checked in any app: it's the user's to run.
@@ -114,13 +147,38 @@ public enum SafetyRules {
 
     /// `$(which rm)`, `` `which rm` `` and `$(command -v rm)` run the command they look up: they become its name.
     static func unwrappingLookups(_ text: String) -> String {
-        text.replacing(#/\$\(\s*(?:which|command\s+-[vV]|type\s+-p|whence)\s+([^\s()`]+)\s*\)/#) { String($0.output.1) }
-            .replacing(#/`\s*(?:which|command\s+-[vV]|type\s+-p|whence)\s+([^\s()`]+)\s*`/#) { String($0.output.1) }
+        var hasDollar = false
+        var hasParen = false
+        var hasBacktick = false
+        for b in text.utf8 {
+            if b == 0x24 { hasDollar = true }
+            else if b == 0x28 { hasParen = true }
+            else if b == 0x60 { hasBacktick = true }
+        }
+        let checkDollar = hasDollar && hasParen
+        guard checkDollar || hasBacktick else { return text }
+
+        var result = text
+        if checkDollar {
+            let range = NSRange(result.startIndex..., in: result)
+            result = lookupDollarRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
+        }
+        if hasBacktick {
+            let range = NSRange(result.startIndex..., in: result)
+            result = lookupBacktickRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1")
+        }
+        return result
     }
 
     /// `word` as the shell reads it, quotes and escapes gone: `\rm`, `'rm'` and `"rm"` all run rm.
     static func unquoted(_ word: String) -> String {
-        word.filter { !"'\"\\".contains($0) }
+        guard hasQuoteOrBackslash(word) else { return word }
+        return word.filter { $0 != "'" && $0 != "\"" && $0 != "\\" }
+    }
+
+    @inline(__always)
+    private static func hasQuoteOrBackslash(_ word: String) -> Bool {
+        word.utf8.contains { $0 == 0x27 || $0 == 0x22 || $0 == 0x5C }
     }
 
     /// Commands that delete the files they are given: run by `xargs` or `find -exec`, on many at once.
@@ -128,7 +186,21 @@ public enum SafetyRules {
 
     /// The name `word` runs: `/bin/rm` is rm.
     static func commandName(_ word: String) -> String {
-        (word as NSString).lastPathComponent.lowercased()
+        let utf8 = word.utf8
+        guard utf8.contains(0x2F) else { return lowercasedIfNeeded(word) }
+        var end = utf8.endIndex
+        while end > utf8.startIndex {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x2F { end = prev } else { break }
+        }
+        guard end > utf8.startIndex else { return "/" }
+        var start = end
+        while start > utf8.startIndex {
+            let prev = utf8.index(before: start)
+            if utf8[prev] == 0x2F { break }
+            start = prev
+        }
+        return lowercasedIfNeeded(String(decoding: utf8[start..<end], as: UTF8.self))
     }
 
     /// Words that run another command after them.
@@ -145,48 +217,112 @@ public enum SafetyRules {
 
     /// `-c`, or short options that include it (`-lc`, `-ec`): the shell runs the next argument.
     static func isCommandFlag(_ argument: String) -> Bool {
-        argument.hasPrefix("-") && !argument.hasPrefix("--") && argument.dropFirst().contains("c")
+        let utf8 = argument.utf8
+        guard utf8.count >= 2 else { return false }
+        let first = utf8.startIndex
+        guard utf8[first] == 0x2D else { return false }
+        let second = utf8.index(after: first)
+        guard utf8[second] != 0x2D else { return false }
+        var idx = second
+        while idx < utf8.endIndex {
+            if utf8[idx] == 0x63 { return true } // 'c'
+            utf8.formIndex(after: &idx)
+        }
+        return false
     }
 
     /// Where the script of AppleScript's `do shell script "…"` begins in `words` (Script Editor, `osascript -e`), or nil.
     static func shellScriptStart(in words: ArraySlice<String>) -> Int? {
-        let lowered = words.map { $0.lowercased() }
-        guard lowered.count > 3 else { return nil }
-        for index in 0..<(lowered.count - 3) where lowered[index..<(index + 3)] == ["do", "shell", "script"] {
-            return words.startIndex + index + 3
+        guard words.count > 3 else { return nil }
+        let limit = words.endIndex - 3
+        var index = words.startIndex
+        while index < limit {
+            if asciiEqualsIgnoreCase(words[index], "do"),
+               asciiEqualsIgnoreCase(words[index + 1], "shell"),
+               asciiEqualsIgnoreCase(words[index + 2], "script") {
+                return index + 3
+            }
+            index += 1
         }
         return nil
     }
 
     /// The commands in `text`: what follows the start of a line or a shell separator (; & | ( ) { } `), as words.
     static func commands(in text: String) -> [[String]] {
-        var lines = ""
-        for character in text {
-            lines.append(character.isNewline || ";&|(){}`".contains(character) ? "\n" : character)
+        var result: [[String]] = []
+        var current: [String] = []
+        var i = text.startIndex
+        let end = text.endIndex
+
+        while i < end {
+            let ch = text[i]
+            if isShellSeparator(ch) {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = []
+                }
+                i = text.index(after: i)
+            } else if ch.isWhitespace {
+                i = text.index(after: i)
+            } else {
+                let wordStart = i
+                i = text.index(after: i)
+                while i < end {
+                    let c = text[i]
+                    if isShellSeparator(c) || c.isWhitespace { break }
+                    i = text.index(after: i)
+                }
+                current.append(String(text[wordStart..<i]))
+            }
         }
-        return lines.split(whereSeparator: \.isNewline)
-            .map { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
-            .filter { !$0.isEmpty }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+
+    @inline(__always)
+    private static func isShellSeparator(_ ch: Character) -> Bool {
+        switch ch {
+        case ";", "&", "|", "(", ")", "{", "}", "`": true
+        default: ch.isNewline
+        }
     }
 
     /// What `words` (one command) would do that Superdive won't, or nil.
     static func destructive(_ words: [String]) -> String? {
-        var rest = words.map(unquoted)[...]
+        if words.contains(where: hasQuoteOrBackslash) {
+            return destructiveUnquoted(words.map(unquoted)[...])
+        }
+        return destructiveUnquoted(words[...])
+    }
+
+    private static func destructiveUnquoted(_ words: ArraySlice<String>) -> String? {
+        var rest = words
         // AppleScript's `do shell script "…"` runs what it quotes; `with administrator privileges`, as an administrator.
         if let start = shellScriptStart(in: rest) {
-            let script = Array(rest[start...])
-            let lowered = Set(script.map { $0.lowercased() })
-            if lowered.contains("administrator"), lowered.contains("privileges") { return "run commands as an administrator" }
-            if let what = destructive(script) { return what }
+            let script = rest[start...]
+            var hasAdmin = false
+            var hasPrivileges = false
+            for word in script {
+                if !hasAdmin, asciiEqualsIgnoreCase(word, "administrator") {
+                    hasAdmin = true
+                } else if !hasPrivileges, asciiEqualsIgnoreCase(word, "privileges") {
+                    hasPrivileges = true
+                }
+                if hasAdmin && hasPrivileges { return "run commands as an administrator" }
+            }
+            if let what = destructiveUnquoted(script) { return what }
         }
         var fromXargs = false
         var takesOptions = false
         // `sudo`'s own words come first, so it is found before what it runs: `env FOO=1 xargs rm -rf` is `rm -rf`, and
         // `nice -n 10 rm -rf` is too.
         while let first = rest.first {
-            if wrappers.contains(first) || (first.contains("=") && !first.hasPrefix("-")) {
+            let isWrapper = wrappers.contains(first)
+            if isWrapper || (first.utf8.contains(0x3D) && !first.hasPrefix("-")) {
                 if first == "xargs" { fromXargs = true }
-                if wrappers.contains(first) { takesOptions = optionWrappers.contains(first) }
+                if isWrapper { takesOptions = optionWrappers.contains(first) }
             } else if !(takesOptions && (first.hasPrefix("-") || first.first?.isNumber == true)) {
                 break
             }
@@ -194,30 +330,30 @@ public enum SafetyRules {
         }
         guard let first = rest.first else { return nil }
         let name = commandName(first)
-        let arguments = Array(rest.dropFirst())
+        let arguments = rest.dropFirst()
         // `xargs rm` deletes every file in its input, whatever flags come between.
         if fromXargs, rest.contains(where: { deleters.contains(commandName($0)) }) {
             return "delete folders or many files at once"
         }
         // `bash -c 'rm -rf ~'` runs what follows -c.
         if shells.contains(name), let flag = arguments.firstIndex(where: isCommandFlag) {
-            return destructive(Array(arguments[(flag + 1)...]))
+            return destructiveUnquoted(arguments[(flag + 1)...])
         }
         switch name {
         case "sudo", "doas":
             return "run commands as an administrator"
         // "su" and "shred" are words too ("Su pedido ha sido enviado", "Shred the old statements"): only shell-shaped.
-        case "su" where switchesUser(arguments):
+        case "su" where switchesUserSlice(arguments):
             return "run commands as an administrator"
-        case "shred" where namesFiles(arguments), "srm" where namesFiles(arguments):
+        case "shred" where namesFilesSlice(arguments), "srm" where namesFilesSlice(arguments):
             return "shred files"
-        case "rm" where arguments.contains(where: isRecursiveFlag) || arguments.contains(where: { $0.contains("*") }):
+        case "rm" where arguments.contains(where: { isRecursiveFlag($0) || $0.utf8.contains(0x2A) }):
             return "delete folders or many files at once"
-        case "find" where findDeletes(arguments):
+        case "find" where findDeletesSlice(arguments):
             return "delete folders or many files at once"
-        case "diskutil" where isDiskWipe(arguments):
+        case "diskutil" where isDiskWipeSlice(arguments):
             return "erase, format or repartition a disk"
-        case "dd" where arguments.contains { $0.lowercased().hasPrefix("of=/dev/") }:
+        case "dd" where arguments.contains(where: { asciiHasPrefixIgnoreCase($0, "of=/dev/") }):
             return "overwrite a disk"
         case _ where name.hasPrefix("mkfs") || name == "newfs" || name.hasPrefix("newfs_"):
             return "format a disk"
@@ -226,49 +362,137 @@ public enum SafetyRules {
         }
     }
 
+    private static let findExecOptions: Set<String> = ["-exec", "-execdir", "-ok", "-okdir"]
+
     /// `find … -delete`, or `-exec rm` (and `-execdir`, `-ok`, `-okdir`) on what it finds.
     static func findDeletes(_ arguments: [String]) -> Bool {
-        if arguments.contains("-delete") { return true }
-        return zip(arguments, arguments.dropFirst()).contains { option, command in
-            ["-exec", "-execdir", "-ok", "-okdir"].contains(option) && deleters.contains(commandName(command))
+        findDeletesSlice(arguments[...])
+    }
+
+    private static func findDeletesSlice(_ arguments: ArraySlice<String>) -> Bool {
+        var idx = arguments.startIndex
+        let end = arguments.endIndex
+        while idx < end {
+            let arg = arguments[idx]
+            if arg == "-delete" { return true }
+            let next = idx + 1
+            if next < end, findExecOptions.contains(arg), deleters.contains(commandName(arguments[next])) {
+                return true
+            }
+            idx = next
         }
+        return false
     }
 
     /// `su` as a command rather than the word or the name: alone, with a command to run (`-c`), or with options and at
     /// most one user name (`su -`, `su -l admin`, `su root`). "Su Lin will join at 5" and "Su - see you at 5" aren't.
     static func switchesUser(_ arguments: [String]) -> Bool {
-        if arguments.contains(where: { isCommandFlag($0) || $0.hasPrefix("--command") }) { return true }
-        let operands = arguments.filter { !$0.hasPrefix("-") }
-        guard let user = operands.first else { return true }
-        return operands.count == 1 && user.wholeMatch(of: #/[a-z_][a-z0-9._-]*/#) != nil
+        switchesUserSlice(arguments[...])
+    }
+
+    private static func switchesUserSlice(_ arguments: ArraySlice<String>) -> Bool {
+        var operand: String?
+        var operandCount = 0
+        for arg in arguments {
+            if isCommandFlag(arg) || arg.hasPrefix("--command") { return true }
+            if !arg.hasPrefix("-") {
+                operandCount += 1
+                if operandCount == 1 { operand = arg }
+            }
+        }
+        guard let user = operand else { return true }
+        return operandCount == 1 && isValidUnixUsername(user)
+    }
+
+    private static func isValidUnixUsername(_ user: String) -> Bool {
+        var it = user.utf8.makeIterator()
+        guard let first = it.next(), (first >= 97 && first <= 122) || first == 95 else { return false }
+        while let b = it.next() {
+            let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+            if !ok { return false }
+        }
+        return true
     }
 
     /// Whether `arguments` name files as a shell would: an option, or a path, a wildcard, a variable or a file name
     /// with an extension. "Shred the old bank statements." names none.
     static func namesFiles(_ arguments: [String]) -> Bool {
+        namesFilesSlice(arguments[...])
+    }
+
+    private static func namesFilesSlice(_ arguments: ArraySlice<String>) -> Bool {
         arguments.contains { argument in
-            argument.hasPrefix("-") || argument.hasPrefix("~") || argument.contains(where: { "/*?$".contains($0) })
-                || argument.firstMatch(of: #/.\.[A-Za-z0-9]{1,8}$/#) != nil
+            if argument.hasPrefix("-") || argument.hasPrefix("~") { return true }
+            if argument.utf8.contains(where: { $0 == 0x2F || $0 == 0x2A || $0 == 0x3F || $0 == 0x24 }) {
+                return true
+            }
+            return hasFileExtensionSuffix(argument)
         }
+    }
+
+    /// Exact equivalent of `argument.firstMatch(of: #/.\.[A-Za-z0-9]{1,8}$/#) != nil`.
+    private static func hasFileExtensionSuffix(_ argument: String) -> Bool {
+        let utf8 = argument.utf8
+        guard utf8.count >= 3 else { return false }
+        var idx = utf8.endIndex
+        var extLen = 0
+        while idx > utf8.startIndex {
+            let prev = utf8.index(before: idx)
+            let b = utf8[prev]
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+                extLen += 1
+                if extLen > 8 { return false }
+                idx = prev
+            } else {
+                break
+            }
+        }
+        guard extLen >= 1 && extLen <= 8, idx > utf8.startIndex else { return false }
+        let dotIdx = utf8.index(before: idx)
+        guard utf8[dotIdx] == 0x2E, dotIdx > argument.startIndex else { return false }
+        let charBeforeDot = argument[argument.index(before: dotIdx)]
+        return !charBeforeDot.isNewline
     }
 
     /// `-r`, `-R`, `-rf`, `-fR` … or `--recursive`.
     static func isRecursiveFlag(_ argument: String) -> Bool {
         if argument == "--recursive" { return true }
-        guard argument.hasPrefix("-"), !argument.hasPrefix("--") else { return false }
-        return argument.dropFirst().contains { $0 == "r" || $0 == "R" }
+        let utf8 = argument.utf8
+        guard utf8.count >= 2 else { return false }
+        let first = utf8.startIndex
+        guard utf8[first] == 0x2D else { return false }
+        let second = utf8.index(after: first)
+        guard utf8[second] != 0x2D else { return false }
+        var idx = second
+        while idx < utf8.endIndex {
+            let b = utf8[idx]
+            if b == 0x72 || b == 0x52 { return true } // 'r' or 'R'
+            utf8.formIndex(after: &idx)
+        }
+        return false
     }
+
+    private static let diskUtilSubcommands: Set<String> = ["apfs", "cs", "ar", "appleraid", "corestorage"]
+    private static let diskUtilWipeVerbs: Set<String> = [
+        "secureerase", "partitiondisk", "splitpartition", "mergepartitions", "reformat",
+    ]
 
     /// `diskutil eraseDisk …`, `zeroDisk`, `partitionDisk`, `apfs deleteContainer` and the like.
     static func isDiskWipe(_ arguments: [String]) -> Bool {
-        guard var verb = arguments.first?.lowercased() else { return false }
-        if ["apfs", "cs", "ar", "appleraid", "corestorage"].contains(verb) {
-            guard arguments.count > 1 else { return false }
-            verb = arguments[1].lowercased()
+        isDiskWipeSlice(arguments[...])
+    }
+
+    private static func isDiskWipeSlice(_ arguments: ArraySlice<String>) -> Bool {
+        guard let first = arguments.first else { return false }
+        var verb = lowercasedIfNeeded(first)
+        if diskUtilSubcommands.contains(verb) {
+            let secondIdx = arguments.startIndex + 1
+            guard secondIdx < arguments.endIndex else { return false }
+            verb = lowercasedIfNeeded(arguments[secondIdx])
             return verb.hasPrefix("erase") || verb.hasPrefix("delete")
         }
         return verb.hasPrefix("erase") || verb.hasPrefix("zero") || verb.hasPrefix("random")
-            || ["secureerase", "partitiondisk", "splitpartition", "mergepartitions", "reformat"].contains(verb)
+            || diskUtilWipeVerbs.contains(verb)
     }
 
     public static let diskUtility = "com.apple.DiskUtility"
@@ -278,13 +502,14 @@ public enum SafetyRules {
     static let diskUtilityConfirmMessage =
         "Superdive won't press Return or Space in Disk Utility, where they can confirm erasing a disk. Do it yourself if you're sure."
 
+    private static let diskWipeControlPrefixes = ["erase", "partition", "restore"]
+
     /// Why Superdive won't click a control in Disk Utility named by `label` (as read) or `target` (as planned), or nil.
     /// `apps` are the bundle IDs of the app in front and of what the click lands on.
     public static func refusal(control label: String?, target: String?, apps: [String?]) -> String? {
         guard apps.contains(where: { $0 == diskUtility }) else { return nil }
-        let words = [label, target].compactMap { $0?.lowercased() }.joined(separator: " ")
-            .split(whereSeparator: { !$0.isLetter }).map(String.init)
-        guard words.contains(where: { word in ["erase", "partition", "restore"].contains { word.hasPrefix($0) } }) else {
+        guard hasLetterWordWithPrefix(in: label, prefixes: diskWipeControlPrefixes)
+                || hasLetterWordWithPrefix(in: target, prefixes: diskWipeControlPrefixes) else {
             return nil
         }
         return diskWipeMessage
@@ -303,7 +528,7 @@ public enum SafetyRules {
     public static func refusal(chord: KeyChord, apps: [String?]) -> String? {
         guard apps.contains(where: { $0 == diskUtility }) else { return nil }
         if diskUtilityWipeChords.contains(chord) { return diskWipeMessage }
-        if confirmKeys.contains(chord.key), chord.modifiers.isDisjoint(with: [.command, .control]) {
+        if confirmKeys.contains(chord.key), chord.modifiers.isDisjoint(with: commandOrControl) {
             return diskUtilityConfirmMessage
         }
         return nil
@@ -331,12 +556,24 @@ public enum SafetyRules {
         "com.apple.CoreLocationAgent", "com.apple.accessibility.universalAccessAuthWarn",
     ]
 
+    private static let promptOwnerPrefixes: [String] = promptOwners.map { $0 + "." }
+
+    @inline(__always)
+    private static func isSystemPromptBundleID(_ candidate: String) -> Bool {
+        guard candidate.hasPrefix("com.apple.") else { return false }
+        if promptOwners.contains(candidate) { return true }
+        for prefix in promptOwnerPrefixes {
+            if candidate.hasPrefix(prefix) { return true }
+        }
+        return false
+    }
+
     /// Whether any of `bundleIDs` (the app in front, what a step acts on, where keys go) is a macOS prompt.
     public static func isSystemPrompt(_ bundleIDs: [String?]) -> Bool {
-        bundleIDs.contains { candidate in
-            guard let candidate else { return false }
-            return promptOwners.contains { candidate == $0 || candidate.hasPrefix($0 + ".") }
+        for candidate in bundleIDs {
+            if let candidate, isSystemPromptBundleID(candidate) { return true }
         }
+        return false
     }
 
     /// Names of macOS system prompt processes that must never be launched or targeted directly.
@@ -348,7 +585,7 @@ public enum SafetyRules {
 
     /// Whether an app name or bundle ID refers to a macOS password or permission prompt process.
     public static func isSystemPromptName(_ appName: String) -> Bool {
-        if isSystemPrompt([appName]) { return true }
+        if isSystemPromptBundleID(appName) { return true }
         let cleaned = appName.lowercased().filter { $0.isLetter || $0.isNumber }
         return !cleaned.isEmpty && promptNames.contains(cleaned)
     }
@@ -364,8 +601,9 @@ public enum SafetyRules {
     /// Whether `focus` is an editor's built-in terminal (its input is labelled "Terminal 1, zsh" and the like): keys and
     /// typing there run commands, as in a terminal app.
     public static func isEditorTerminal(_ focus: UIElement?, owner fallbackOwner: String? = nil) -> Bool {
-        guard let focus, let owner = focus.ownerBundleID ?? fallbackOwner, editors.contains(owner) else { return false }
-        return focus.label?.lowercased().contains("terminal") ?? false
+        guard let focus, let owner = focus.ownerBundleID ?? fallbackOwner, editors.contains(owner),
+              let label = focus.label else { return false }
+        return asciiContainsIgnoreCase(label, "terminal")
     }
 
     // MARK: Mail and webmail compose
@@ -387,6 +625,14 @@ public enum SafetyRules {
         "from", "reply to", "subject", "search", "find",
     ]
 
+    private static let nonBodySearchLeadingWords: Set<Substring> = ["search", "find"]
+    private static let nonBodyTwoWordFirsts: Set<Substring> = [
+        "to", "cc", "bcc", "subject", "from", "recipient", "recipients",
+    ]
+    private static let nonBodyTwoWordSeconds: Set<Substring> = [
+        "field", "address", "addresses", "recipient", "recipients",
+    ]
+
     /// Webmail provider names matched as whole words/phrases in browser window titles.
     static let webmailWindowPhrases: [String] = Array(Set(SendApps.mail + [
         "fastmail", "proton mail", "protonmail", "yahoo mail", "icloud mail", "hey mail", "webmail",
@@ -397,6 +643,9 @@ public enum SafetyRules {
     static let webmailExcludedMessagingPhrases: [String] = Array(Set(SendApps.messaging + [
         "google chat", "messenger", "hangouts", "wechat",
     ]))
+
+    private static let webmailWindowMatcher = PhraseMatcher(webmailWindowPhrases)
+    private static let webmailExcludedMessagingMatcher = PhraseMatcher(webmailExcludedMessagingPhrases)
 
     /// Explicit webmail compose body field labels (normalized letter words). Arbitrary web forms and chat boxes
     /// ("Message", "Comment", nil) never qualify.
@@ -414,6 +663,7 @@ public enum SafetyRules {
 
     /// Words that disqualify a webmail body label.
     static let webmailBodyDisallowedWords: Set<String> = ["chat", "search", "find", "send", "submit"]
+    private static let webmailBodyDisallowedSubstrings: Set<Substring> = ["chat", "search", "find", "send", "submit"]
 
     /// Explicit compose header labels where plain Return confirms a recipient chip or advances rather than sending.
     static let mailComposeHeaderLabels: Set<String> = [
@@ -430,21 +680,73 @@ public enum SafetyRules {
     static let mailComposeHeaderDisallowedWords: Set<String> = [
         "search", "find", "from", "send", "submit", "chat", "filter", "password",
     ]
+    private static let mailComposeHeaderDisallowedSubstrings: Set<Substring> = [
+        "search", "find", "from", "send", "submit", "chat", "filter", "password",
+    ]
 
     /// Normalizes a bundle identifier for exact comparison: trims whitespace/newlines and lowercases.
     static func normalizedBundleID(_ bundleID: String?) -> String? {
-        guard let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !trimmed.isEmpty else { return nil }
-        return trimmed
+        guard let bundleID, !bundleID.isEmpty else { return nil }
+        let utf8 = bundleID.utf8
+        var hasNonASCII = false
+        var hasUpper = false
+        for b in utf8 {
+            if b >= 0x80 { hasNonASCII = true; break }
+            if b >= 0x41 && b <= 0x5A { hasUpper = true }
+        }
+        if hasNonASCII {
+            let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end && isASCIIWhitespaceOrNewline(utf8[start]) {
+            utf8.formIndex(after: &start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if isASCIIWhitespaceOrNewline(utf8[prev]) { end = prev } else { break }
+        }
+        guard start < end else { return nil }
+        if !hasUpper && start == utf8.startIndex && end == utf8.endIndex {
+            return bundleID
+        }
+        let len = utf8.distance(from: start, to: end)
+        return String(unsafeUninitializedCapacity: len) { buf in
+            var cur = start
+            var dst = 0
+            while cur < end {
+                let b = utf8[cur]
+                buf[dst] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                utf8.formIndex(after: &cur)
+                dst += 1
+            }
+            return dst
+        }
+    }
+
+    @inline(__always)
+    static func matchesBundleOrHelper(_ candidate: String, base: String) -> Bool {
+        let cUTF8 = candidate.utf8
+        let bUTF8 = base.utf8
+        guard cUTF8.count >= bUTF8.count else { return false }
+        var ci = cUTF8.startIndex
+        var bi = bUTF8.startIndex
+        while bi < bUTF8.endIndex {
+            if cUTF8[ci] != bUTF8[bi] { return false }
+            cUTF8.formIndex(after: &ci)
+            bUTF8.formIndex(after: &bi)
+        }
+        return ci == cUTF8.endIndex || cUTF8[ci] == 0x2E // '.'
     }
 
     /// Whether `owner` is non-nil and belongs to the browser with normalized bundle ID `browserID` (exact match,
     /// `<browserID>.*` helper, or Safari's WebKit helper `com.apple.webkit` / `com.apple.webkit.*`).
     static func belongsToBrowser(_ owner: String?, browserID: String) -> Bool {
         guard let normalized = normalizedBundleID(owner) else { return false }
-        if normalized == browserID || normalized.hasPrefix(browserID + ".") { return true }
+        if matchesBundleOrHelper(normalized, base: browserID) { return true }
         if (browserID == "com.apple.safari" || browserID == "com.apple.safaritechnologypreview"),
-           normalized == "com.apple.webkit" || normalized.hasPrefix("com.apple.webkit.") {
+           matchesBundleOrHelper(normalized, base: "com.apple.webkit") {
             return true
         }
         return false
@@ -455,35 +757,51 @@ public enum SafetyRules {
         guard let windowTitle else { return false }
         let trimmed = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if phrase(trimmed, containsAny: webmailExcludedMessagingPhrases) { return false }
+        let lowered = lowercasedIfNeeded(trimmed)
+        let allTokens = lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        if webmailExcludedMessagingMatcher.matches(allTokens) { return false }
+        if !trimmed.utf8.contains(0x2E) {
+            return webmailWindowMatcher.matches(allTokens)
+        }
         let nonFileWords = trimmed.split(whereSeparator: \.isWhitespace)
             .filter { !SendApps.isFileName($0) }
             .joined(separator: " ")
         guard !nonFileWords.isEmpty else { return false }
-        return phrase(nonFileWords, containsAny: webmailWindowPhrases)
+        let filteredLower = lowercasedIfNeeded(nonFileWords)
+        let filteredTokens = filteredLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        return webmailWindowMatcher.matches(filteredTokens)
     }
 
     /// Whether `label` names a single-line header or search field (To, Cc, Bcc, Subject, From, Reply-To, Search).
     static func isNonBodyFieldLabel(_ label: String?) -> Bool {
-        guard let label else { return false }
-        let words = label.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
-        guard !words.isEmpty else { return false }
-        if nonBodyFieldLabels.contains(words.joined(separator: " ")) { return true }
-        if let first = words.first, ["search", "find"].contains(first) { return true }
-        if words.count == 2, let first = words.first, let second = words.last,
-           ["to", "cc", "bcc", "subject", "from", "recipient", "recipients"].contains(first),
-           ["field", "address", "addresses", "recipient", "recipients"].contains(second) {
+        guard let label, !label.isEmpty else { return false }
+        let lowered = lowercasedIfNeeded(label)
+        let words = lowered.split(whereSeparator: { !$0.isLetter })
+        return isNonBodyFieldWords(words)
+    }
+
+    private static func isNonBodyFieldWords(_ words: [Substring]) -> Bool {
+        guard let first = words.first else { return false }
+        if nonBodySearchLeadingWords.contains(first) { return true }
+        if words.count == 2, let second = words.last,
+           nonBodyTwoWordFirsts.contains(first),
+           nonBodyTwoWordSeconds.contains(second) {
             return true
         }
-        return false
+        return nonBodyFieldLabels.contains(words.joined(separator: " "))
     }
 
     /// Whether `label` explicitly names a webmail compose body field (never nil, arbitrary web inputs or chat boxes).
     static func isWebmailBodyLabel(_ label: String?) -> Bool {
-        guard let label else { return false }
-        let words = label.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard let label, !label.isEmpty else { return false }
+        let lowered = lowercasedIfNeeded(label)
+        let words = lowered.split(whereSeparator: { !$0.isLetter })
+        return isWebmailBodyWords(words)
+    }
+
+    private static func isWebmailBodyWords(_ words: [Substring]) -> Bool {
         guard !words.isEmpty else { return false }
-        if words.contains(where: webmailBodyDisallowedWords.contains) { return false }
+        if words.contains(where: webmailBodyDisallowedSubstrings.contains) { return false }
         let joined = words.joined(separator: " ")
         if webmailBodyLabels.contains(joined) { return true }
         return webmailBodyPrefixes.contains { joined.hasPrefix($0) }
@@ -492,10 +810,15 @@ public enum SafetyRules {
     /// Whether `label` explicitly names an email compose header field (To, Cc, Bcc, Subject, Recipients), excluding
     /// search, find, from, send and submit controls.
     static func isMailComposeHeaderLabel(_ label: String?) -> Bool {
-        guard let label else { return false }
-        let words = label.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard let label, !label.isEmpty else { return false }
+        let lowered = lowercasedIfNeeded(label)
+        let words = lowered.split(whereSeparator: { !$0.isLetter })
+        return isMailComposeHeaderWords(words)
+    }
+
+    private static func isMailComposeHeaderWords(_ words: [Substring]) -> Bool {
         guard !words.isEmpty else { return false }
-        if words.contains(where: mailComposeHeaderDisallowedWords.contains) { return false }
+        if words.contains(where: mailComposeHeaderDisallowedSubstrings.contains) { return false }
         return mailComposeHeaderLabels.contains(words.joined(separator: " "))
     }
 
@@ -514,7 +837,7 @@ public enum SafetyRules {
               let browserID = normalizedBundleID(app.bundleID) else { return false }
         if let appOwner = app.ownerBundleID {
             guard let normalizedOwner = normalizedBundleID(appOwner),
-                  normalizedOwner == browserID || normalizedOwner.hasPrefix(browserID + ".") else { return false }
+                  matchesBundleOrHelper(normalizedOwner, base: browserID) else { return false }
         }
         guard isWebmailWindowTitle(windowTitle) else { return false }
         guard belongsToBrowser(fieldOwner, browserID: browserID),
@@ -529,14 +852,51 @@ public enum SafetyRules {
 
     private static let priceRegex = try? NSRegularExpression(pattern: pricePattern)
 
+    /// Fast zero-false-negative pre-filter before running `priceRegex`: requires at least one digit (or non-ASCII
+    /// Unicode decimal digit) and at least one currency marker (`$`, `€`, `£`, `¥`, `EUR`, `USD`, `GBP`).
+    private static func mayContainPrice(_ text: String) -> Bool {
+        var hasDigit = false
+        var hasCurrency = false
+        var w3: UInt32 = 0
+        for b in text.utf8 {
+            if b >= 0x30 && b <= 0x39 {
+                hasDigit = true
+            } else if b == 0x24 { // '$'
+                hasCurrency = true
+            } else if b >= 0x80 {
+                // Non-ASCII could be a Unicode decimal digit (\d) or part of £/¥/€.
+                hasDigit = true
+            }
+            w3 = ((w3 << 8) | UInt32(b)) & 0x00FF_FFFF
+            if !hasCurrency {
+                switch w3 {
+                case 0x45_55_52, 0x55_53_44, 0x47_42_50, 0xE2_82_AC: // "EUR", "USD", "GBP", "€"
+                    hasCurrency = true
+                default:
+                    let w2 = w3 & 0xFFFF
+                    if w2 == 0xC2_A3 || w2 == 0xC2_A5 { // "£", "¥"
+                        hasCurrency = true
+                    }
+                }
+            }
+            if hasDigit && hasCurrency { return true }
+        }
+        return false
+    }
+
+    private static func price(inSingle text: String) -> String? {
+        guard !text.isEmpty, mayContainPrice(text), let regex = priceRegex else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        if let match = regex.firstMatch(in: text, range: range), let found = Range(match.range, in: text) {
+            return String(text[found])
+        }
+        return nil
+    }
+
     /// The first currency amount in `texts`, e.g. `"€24.90"`, `"$120"`, `"$1,299.99"`, `"24.90 EUR"`, `"USD 49.99"`.
     public static func price(in texts: [String]) -> String? {
-        guard let regex = priceRegex else { return nil }
         for text in texts {
-            let range = NSRange(text.startIndex..., in: text)
-            if let match = regex.firstMatch(in: text, range: range), let found = Range(match.range, in: text) {
-                return String(text[found])
-            }
+            if let found = price(inSingle: text) { return found }
         }
         return nil
     }
@@ -550,14 +910,16 @@ public enum SafetyRules {
         "send money", "transfer", "donate", "apple pay", "google pay", "shop pay", "paypal",
     ]
 
+    private static let paymentControlMatcher = PhraseMatcher(paymentControlPhrases)
+
     /// Words for a control that removes/cancels/navigates away rather than paying.
-    private static let nonPaymentControlWords: Set<String> = [
+    private static let nonPaymentControlWords: Set<Substring> = [
         "delete", "trash", "remove", "erase", "cancel", "back", "close", "dismiss", "edit", "change", "help",
         "terms", "privacy", "unsubscribe",
     ]
 
     /// Words for a button that may confirm a payment when on a payment/checkout page.
-    private static let paymentConfirmWords: Set<String> = [
+    private static let paymentConfirmWords: Set<Substring> = [
         "confirm", "submit", "complete", "continue", "order", "finish", "authorize", "proceed", "agree", "accept",
         "send", "go",
     ]
@@ -568,6 +930,8 @@ public enum SafetyRules {
         "complete your order", "place your order", "stripe checkout", "paypal", "apple pay",
     ]
 
+    private static let paymentWindowMatcher = PhraseMatcher(paymentWindowPhrases)
+
     /// On-page Accessibility labels that identify a payment/checkout page.
     static let paymentElementPhrases = [
         "card number", "credit card", "debit card", "cvv", "cvc", "security code", "billing address",
@@ -576,31 +940,84 @@ public enum SafetyRules {
         "check out", "apple pay", "shop pay",
     ]
 
+    private static let paymentElementMatcher = PhraseMatcher(paymentElementPhrases)
+
     /// Labels introducing the total amount to pay (never "subtotal").
     private static let totalCuePhrases = [
         "grand total", "order total", "total due", "amount due", "balance due", "due today", "you pay", "to pay",
         "total",
     ]
 
-    private static func normalizedPhrase(_ text: String) -> String {
-        let words = text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-        return " " + words.joined(separator: " ") + " "
-    }
+    private static let totalCueMatcher = PhraseMatcher(totalCuePhrases)
+    private static let subtotalMatcher = PhraseMatcher(["subtotal", "sub total"])
 
-    private static func phrase(_ text: String, containsAny candidates: [String]) -> Bool {
-        let padded = normalizedPhrase(text)
-        return candidates.contains { padded.contains(" \($0) ") }
+    private struct PhraseMatcher: Sendable {
+        let singleWords: Set<Substring>
+        let multiWordByFirst: [Substring: [[Substring]]]
+
+        init(_ phrases: [String]) {
+            var singles: Set<Substring> = []
+            var multis: [Substring: [[Substring]]] = [:]
+            for phrase in phrases {
+                let parts = phrase.split(separator: " ")
+                if parts.count == 1 {
+                    singles.insert(parts[0])
+                } else if let first = parts.first {
+                    multis[first, default: []].append(parts)
+                }
+            }
+            self.singleWords = singles
+            self.multiWordByFirst = multis
+        }
+
+        func matches(_ tokens: [Substring]) -> Bool {
+            for index in tokens.indices {
+                let word = tokens[index]
+                if singleWords.contains(word) { return true }
+                if let candidates = multiWordByFirst[word] {
+                    for phrase in candidates {
+                        let end = index + phrase.count
+                        guard end <= tokens.count else { continue }
+                        var matched = true
+                        for offset in 1..<phrase.count {
+                            if tokens[index + offset] != phrase[offset] {
+                                matched = false
+                                break
+                            }
+                        }
+                        if matched { return true }
+                    }
+                }
+            }
+            return false
+        }
     }
 
     /// Whether `label` or `target` describes a payment control (Pay, Buy, Place order, Checkout, or a button whose
     /// label carries a currency price and isn't a delete/cancel control).
     public static func isPaymentControl(label: String?, target: String?) -> Bool {
-        let combined = [label, target].compactMap { $0 }.joined(separator: " ")
-        guard !combined.isEmpty else { return false }
-        if phrase(combined, containsAny: paymentControlPhrases) { return true }
-        if price(in: [label, target].compactMap { $0 }) != nil {
-            let words = combined.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
-            if !words.contains(where: nonPaymentControlWords.contains) { return true }
+        let hasLabel = label.map { !$0.isEmpty } ?? false
+        let hasTarget = target.map { !$0.isEmpty } ?? false
+        guard hasLabel || hasTarget else { return false }
+
+        let loweredLabel = hasLabel ? lowercasedIfNeeded(label!) : nil
+        let loweredTarget = hasTarget ? lowercasedIfNeeded(target!) : nil
+
+        var alnumTokens: [Substring] = []
+        if let l = loweredLabel {
+            alnumTokens.append(contentsOf: l.split(whereSeparator: { !$0.isLetter && !$0.isNumber }))
+        }
+        if let t = loweredTarget {
+            alnumTokens.append(contentsOf: t.split(whereSeparator: { !$0.isLetter && !$0.isNumber }))
+        }
+        if paymentControlMatcher.matches(alnumTokens) { return true }
+
+        let hasPrice = (hasLabel && price(inSingle: label!) != nil)
+            || (hasTarget && price(inSingle: target!) != nil)
+        if hasPrice {
+            if let l = loweredLabel, hasLoweredLetterWord(in: l, matching: nonPaymentControlWords) { return false }
+            if let t = loweredTarget, hasLoweredLetterWord(in: t, matching: nonPaymentControlWords) { return false }
+            return true
         }
         return false
     }
@@ -611,17 +1028,29 @@ public enum SafetyRules {
     public static func isPaymentPage(window: String?, elements: [UIElement] = [], app: String? = nil) -> Bool {
         if SendApps.matches(app) { return false }
         if let window, !window.isEmpty {
-            let nonFileWords = window.split(whereSeparator: \.isWhitespace).filter { !SendApps.isFileName($0) }
-                .joined(separator: " ")
-            if phrase(nonFileWords, containsAny: paymentWindowPhrases) { return true }
+            let candidateWindow: String
+            if window.utf8.contains(0x2E) {
+                candidateWindow = window.split(whereSeparator: \.isWhitespace)
+                    .filter { !SendApps.isFileName($0) }
+                    .joined(separator: " ")
+            } else {
+                candidateWindow = window
+            }
+            if !candidateWindow.isEmpty {
+                let lowered = lowercasedIfNeeded(candidateWindow)
+                let tokens = lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                if paymentWindowMatcher.matches(tokens) { return true }
+            }
         }
         var sawTotalCue = false
         var sawPrice = false
         for element in elements where !element.isSecure {
             guard let label = element.label, !label.isEmpty else { continue }
-            if phrase(label, containsAny: paymentElementPhrases) { return true }
-            if isTotalCue(label) { sawTotalCue = true }
-            if !sawPrice, price(in: [label]) != nil { sawPrice = true }
+            let lowered = lowercasedIfNeeded(label)
+            let tokens = lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            if paymentElementMatcher.matches(tokens) { return true }
+            if !sawTotalCue, isTotalCue(tokens: tokens) { sawTotalCue = true }
+            if !sawPrice, price(inSingle: label) != nil { sawPrice = true }
             if sawTotalCue && sawPrice { return true }
         }
         return false
@@ -630,18 +1059,27 @@ public enum SafetyRules {
     /// Whether `step` (with grounded `label`) on a payment page could confirm or submit the payment (as opposed to
     /// typing into a field, scrolling, or clicking Remove/Cancel/Back).
     public static func mayConfirmPayment(step: Step, label: String?, flagged: Bool = false) -> Bool {
-        if isPaymentControl(label: label, target: step.target) { return true }
+        mayConfirmPaymentCore(step: step, label: label, flagged: flagged, checkPaymentControl: true)
+    }
+
+    private static func mayConfirmPaymentCore(step: Step, label: String?, flagged: Bool,
+                                              checkPaymentControl: Bool) -> Bool {
+        if checkPaymentControl, isPaymentControl(label: label, target: step.target) { return true }
         switch step.kind {
         case .key:
             guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return false }
-            return confirmKeys.contains(chord.key) && chord.modifiers.isDisjoint(with: [.command, .control])
+            return confirmKeys.contains(chord.key) && chord.modifiers.isDisjoint(with: commandOrControl)
         case .type:
             return step.text?.contains(where: \.isNewline) == true
         case .click, .doubleClick, .rightClick:
-            let combined = [label, step.target].compactMap { $0 }.joined(separator: " ")
-            let words = combined.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
-            if words.contains(where: nonPaymentControlWords.contains) { return false }
-            return step.risky || flagged || words.contains(where: paymentConfirmWords.contains)
+            let loweredLabel = label.flatMap { $0.isEmpty ? nil : lowercasedIfNeeded($0) }
+            let loweredTarget = step.target.flatMap { $0.isEmpty ? nil : lowercasedIfNeeded($0) }
+            if let l = loweredLabel, hasLoweredLetterWord(in: l, matching: nonPaymentControlWords) { return false }
+            if let t = loweredTarget, hasLoweredLetterWord(in: t, matching: nonPaymentControlWords) { return false }
+            if step.risky || flagged { return true }
+            if let l = loweredLabel, hasLoweredLetterWord(in: l, matching: paymentConfirmWords) { return true }
+            if let t = loweredTarget, hasLoweredLetterWord(in: t, matching: paymentConfirmWords) { return true }
+            return false
         default:
             return false
         }
@@ -651,19 +1089,28 @@ public enum SafetyRules {
     /// Payment actions are always risky and always require an explicit OK (never a countdown).
     public static func isPayment(step: Step, label: String?, window: String?, elements: [UIElement] = [],
                                  app: String? = nil, flagged: Bool = false) -> Bool {
-        if [.click, .doubleClick, .rightClick, .drag].contains(step.kind),
-           isPaymentControl(label: label, target: step.target) {
+        let isControlStep: Bool
+        switch step.kind {
+        case .click, .doubleClick, .rightClick, .drag: isControlStep = true
+        default: isControlStep = false
+        }
+        if isControlStep, isPaymentControl(label: label, target: step.target) {
             return true
         }
         guard isPaymentPage(window: window, elements: elements, app: app) else { return false }
-        return mayConfirmPayment(step: step, label: label, flagged: flagged)
+        return mayConfirmPaymentCore(step: step, label: label, flagged: flagged, checkPaymentControl: !isControlStep)
     }
 
     /// Whether `label` introduces a payment total ("Total", "Order total", "Amount due") and NOT a subtotal.
     static func isTotalCue(_ label: String) -> Bool {
-        let padded = normalizedPhrase(label)
-        if padded.contains(" subtotal ") || padded.contains(" sub total ") { return false }
-        return totalCuePhrases.contains { padded.contains(" \($0) ") }
+        let lowered = lowercasedIfNeeded(label)
+        let tokens = lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        return isTotalCue(tokens: tokens)
+    }
+
+    private static func isTotalCue(tokens: [Substring]) -> Bool {
+        if subtotalMatcher.matches(tokens) { return false }
+        return totalCueMatcher.matches(tokens)
     }
 
     /// Extracts the visible payment total from the control label, step target, visible page elements, step text or
@@ -671,12 +1118,14 @@ public enum SafetyRules {
     /// "Subtotal"), then step text or window title.
     public static func paymentTotal(target: String?, label: String?, text: String? = nil, window: String? = nil,
                                     elements: [UIElement] = []) -> String? {
-        if let direct = price(in: [label, target].compactMap { $0 }) { return direct }
-        let safe = elements.filter { !$0.isSecure }
+        if let label, let direct = price(inSingle: label) { return direct }
+        if let target, let direct = price(inSingle: target) { return direct }
+        let safe = elements.contains(where: \.isSecure) ? elements.filter { !$0.isSecure } : elements
         // Prefer the last Total-labelled element that carries its own price (Grand Total comes after line items).
         for element in safe.reversed() {
-            guard let elLabel = element.label, isTotalCue(elLabel),
-                  let amount = price(in: [elLabel]) else { continue }
+            guard let elLabel = element.label, let amount = price(inSingle: elLabel), isTotalCue(elLabel) else {
+                continue
+            }
             return amount
         }
         // Next, a Total label paired with a price on the same horizontal row or immediately following it.
@@ -684,87 +1133,115 @@ public enum SafetyRules {
             let element = safe[index]
             guard let elLabel = element.label, isTotalCue(elLabel) else { continue }
             if element.frame.height > 0 {
-                let rowMatches = safe.enumerated().compactMap { otherIndex, other -> (dx: CGFloat, amount: String)? in
-                    guard otherIndex != index, other.frame.height > 0, let otherLabel = other.label,
-                          let amount = price(in: [otherLabel]) else { return nil }
+                var bestDx: CGFloat = .greatestFiniteMagnitude
+                var bestAmount: String?
+                for (otherIndex, other) in safe.enumerated() {
+                    guard otherIndex != index, other.frame.height > 0, let otherLabel = other.label else { continue }
                     let tolerance = max(element.frame.height, other.frame.height, 24)
                     guard abs(other.frame.midY - element.frame.midY) <= tolerance,
-                          other.frame.minX >= element.frame.minX - 4 else { return nil }
-                    return (other.frame.minX - element.frame.minX, amount)
+                          other.frame.minX >= element.frame.minX - 4 else { continue }
+                    let dx = other.frame.minX - element.frame.minX
+                    guard bestAmount == nil || dx < bestDx else { continue }
+                    if let amount = price(inSingle: otherLabel) {
+                        bestDx = dx
+                        bestAmount = amount
+                    }
                 }
-                if let nearest = rowMatches.min(by: { $0.dx < $1.dx }) { return nearest.amount }
+                if let bestAmount { return bestAmount }
             }
             for offset in 1...2 where index + offset < safe.count {
                 let neighbor = safe[index + offset]
                 guard let neighborLabel = neighbor.label else { continue }
-                if let amount = price(in: [neighborLabel]) { return amount }
+                if let amount = price(inSingle: neighborLabel) { return amount }
                 if isTotalCue(neighborLabel) { break }
             }
         }
-        if let fromContext = price(in: [text, window].compactMap { $0 }) { return fromContext }
+        if let text, let fromText = price(inSingle: text) { return fromText }
+        if let window, let fromWindow = price(inSingle: window) { return fromWindow }
         // Fallback: a payment button on the page that shows the amount (e.g. pressing Return on a Stripe page).
         for element in safe {
-            guard let elLabel = element.label, isPaymentControl(label: elLabel, target: nil),
-                  let amount = price(in: [elLabel]) else { continue }
-            return amount
+            guard let elLabel = element.label, let amount = price(inSingle: elLabel) else { continue }
+            let lowered = lowercasedIfNeeded(elLabel)
+            let alnumTokens = lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            if paymentControlMatcher.matches(alnumTokens)
+                || !hasLoweredLetterWord(in: lowered, matching: nonPaymentControlWords) {
+                return amount
+            }
         }
         return nil
     }
 
     // MARK: Recipients
 
-    private static let recipientFieldWords: Set<String> = ["to", "recipient", "recipients"]
+    private static let recipientFieldWords: Set<Substring> = ["to", "recipient", "recipients"]
+    private static let recipientQuoteTrimChars = CharacterSet(charactersIn: "\"' ")
 
     /// Whether a typing step's `target` names a recipient field ("the To field", "Recipients").
     public static func isRecipientFieldTarget(_ target: String?) -> Bool {
-        guard let target = target?.lowercased(), !target.isEmpty else { return false }
-        return target.split(whereSeparator: { !$0.isLetter }).contains { recipientFieldWords.contains(String($0)) }
+        hasLetterWord(in: target, matching: recipientFieldWords)
     }
 
     /// Individual normalized recipients parsed from a `To` / `Recipients` string.
     /// Splits on commas/semicolons outside quotes and angle brackets. When an entry includes `<address>`, extracts the
     /// lowercased address inside `<...>` so display-name spoofing cannot match a known recipient.
     public static func recipients(in raw: String) -> [String] {
-        var parts: [String] = []
-        var current = ""
+        var results: [String] = []
+        var partStart = raw.startIndex
         var inQuotes = false
         var angleDepth = 0
-        for ch in raw {
-            if ch == "\"" {
-                inQuotes.toggle()
-                current.append(ch)
-            } else if !inQuotes, ch == "<" {
-                angleDepth += 1
-                current.append(ch)
-            } else if !inQuotes, ch == ">", angleDepth > 0 {
-                angleDepth -= 1
-                current.append(ch)
-            } else if !inQuotes, angleDepth == 0, ch == "," || ch == ";" || ch.isNewline {
-                parts.append(current)
-                current = ""
-            } else {
-                current.append(ch)
-            }
-        }
-        if !current.isEmpty { parts.append(current) }
-        return parts.compactMap { part -> String? in
-            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
+        var i = raw.startIndex
+        let end = raw.endIndex
+
+        func emitPart(_ slice: Substring) {
+            let trimmed = slice.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
             if let open = trimmed.lastIndex(of: "<"), let close = trimmed[open...].firstIndex(of: ">"),
                open < close {
                 let inside = trimmed[trimmed.index(after: open)..<close]
                     .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if !inside.isEmpty { return inside }
+                if !inside.isEmpty {
+                    results.append(inside)
+                    return
+                }
             }
-            let unquoted = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+            let unquoted = trimmed.trimmingCharacters(in: recipientQuoteTrimChars)
             let collapsed = unquoted.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
-            return collapsed.isEmpty ? nil : collapsed
+            if !collapsed.isEmpty {
+                results.append(collapsed)
+            }
         }
+
+        while i < end {
+            let ch = raw[i]
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if !inQuotes, ch == "<" {
+                angleDepth += 1
+            } else if !inQuotes, ch == ">", angleDepth > 0 {
+                angleDepth -= 1
+            } else if !inQuotes, angleDepth == 0, ch == "," || ch == ";" || ch.isNewline {
+                if partStart < i {
+                    emitPart(raw[partStart..<i])
+                }
+                partStart = raw.index(after: i)
+            }
+            i = raw.index(after: i)
+        }
+        if partStart < end {
+            emitPart(raw[partStart..<end])
+        }
+        return results
     }
 
     /// Normalized recipient set from a list of known recipient strings.
     public static func normalizedRecipients(_ list: some Sequence<String>) -> Set<String> {
-        Set(list.flatMap(recipients(in:)))
+        var result: Set<String> = []
+        for entry in list {
+            for r in recipients(in: entry) {
+                result.insert(r)
+            }
+        }
+        return result
     }
 
     /// Whether sending to `screenRecipient` (read from the app's real recipient field) or `typedRecipient` (typed by
@@ -819,8 +1296,10 @@ public enum SafetyRules {
         guard let field, field.isEnabled, !field.isSecure, field.inWebArea,
               mailComposeBodyRoles.contains(field.role),
               field.subrole != "AXSearchField", field.subrole != "AXSecureTextField",
-              !isNonBodyFieldLabel(field.label),
-              isWebmailBodyLabel(field.label) else { return false }
+              let label = field.label, !label.isEmpty else { return false }
+        let lowered = lowercasedIfNeeded(label)
+        let words = lowered.split(whereSeparator: { !$0.isLetter })
+        guard !isNonBodyFieldWords(words), isWebmailBodyWords(words) else { return false }
         return isVerifiedWebmailContext(app: app, windowTitle: windowTitle, fieldOwner: field.ownerBundleID,
                                         focusOwner: focusOwner, owners: owners)
     }
@@ -828,9 +1307,23 @@ public enum SafetyRules {
     /// Whether `field` is either an Apple Mail or a verified webmail multi-line compose body.
     public static func isMailComposeBody(app: AppInfo?, windowTitle: String?, field: UIElement?,
                                          focusOwner: String?, owners: [String?] = []) -> Bool {
-        isAppleMailComposeBody(app: app, field: field, focusOwner: focusOwner, owners: owners)
-            || isWebmailComposeBody(app: app, windowTitle: windowTitle, field: field, focusOwner: focusOwner,
-                                    owners: owners)
+        guard let field, field.isEnabled, !field.isSecure,
+              mailComposeBodyRoles.contains(field.role),
+              field.subrole != "AXSearchField", field.subrole != "AXSecureTextField" else { return false }
+        let words: [Substring]
+        if let label = field.label, !label.isEmpty {
+            let lowered = lowercasedIfNeeded(label)
+            words = lowered.split(whereSeparator: { !$0.isLetter })
+            if isNonBodyFieldWords(words) { return false }
+        } else {
+            words = []
+        }
+        if isAppleMailContext(app: app, fieldOwner: field.ownerBundleID, focusOwner: focusOwner, owners: owners) {
+            return true
+        }
+        guard field.inWebArea, !words.isEmpty, isWebmailBodyWords(words) else { return false }
+        return isVerifiedWebmailContext(app: app, windowTitle: windowTitle, fieldOwner: field.ownerBundleID,
+                                        focusOwner: focusOwner, owners: owners)
     }
 
     /// Whether a plain `Return` press (with NO modifiers — never `cmd+return`, `cmd+shift+d`, `shift+return`, etc.) in
@@ -841,17 +1334,31 @@ public enum SafetyRules {
     /// non-mail browser tabs, unknown/mixed owners, buttons, search bars and non-header/non-body fields return `false`.
     public static func isMailComposeReturnField(app: AppInfo?, windowTitle: String?, field: UIElement?,
                                                 focusOwner: String?, owners: [String?] = []) -> Bool {
-        if isMailComposeBody(app: app, windowTitle: windowTitle, field: field, focusOwner: focusOwner, owners: owners) {
-            return true
-        }
         guard let field, field.isEnabled, !field.isSecure,
-              mailComposeHeaderRoles.contains(field.role),
-              field.subrole != "AXSearchField", field.subrole != "AXSecureTextField",
-              isMailComposeHeaderLabel(field.label) else { return false }
-        if isAppleMailContext(app: app, fieldOwner: field.ownerBundleID, focusOwner: focusOwner, owners: owners) {
+              field.subrole != "AXSearchField", field.subrole != "AXSecureTextField" else { return false }
+        let isBodyRole = mailComposeBodyRoles.contains(field.role)
+        let isHeaderRole = mailComposeHeaderRoles.contains(field.role)
+        guard isBodyRole || isHeaderRole else { return false }
+
+        let words: [Substring]
+        if let label = field.label, !label.isEmpty {
+            let lowered = lowercasedIfNeeded(label)
+            words = lowered.split(whereSeparator: { !$0.isLetter })
+        } else {
+            words = []
+        }
+
+        let qualifiesAppleMailBody = isBodyRole && (words.isEmpty || !isNonBodyFieldWords(words))
+        let qualifiesWebmailBody = qualifiesAppleMailBody && field.inWebArea && !words.isEmpty && isWebmailBodyWords(words)
+        let qualifiesHeader = isHeaderRole && !words.isEmpty && isMailComposeHeaderWords(words)
+
+        guard qualifiesAppleMailBody || qualifiesWebmailBody || qualifiesHeader else { return false }
+
+        if (qualifiesAppleMailBody || qualifiesHeader),
+           isAppleMailContext(app: app, fieldOwner: field.ownerBundleID, focusOwner: focusOwner, owners: owners) {
             return true
         }
-        guard field.inWebArea else { return false }
+        guard field.inWebArea, (qualifiesWebmailBody || qualifiesHeader) else { return false }
         return isVerifiedWebmailContext(app: app, windowTitle: windowTitle, fieldOwner: field.ownerBundleID,
                                         focusOwner: focusOwner, owners: owners)
     }
@@ -880,6 +1387,134 @@ public enum SafetyRules {
         }
         return false
     }
+
+    // MARK: Fast string helpers
+
+    @inline(__always)
+    private static func isASCIIWhitespaceOrNewline(_ b: UInt8) -> Bool {
+        b == 0x20 || (b >= 0x09 && b <= 0x0D)
+    }
+
+    /// Returns `text` unchanged when already lowercase ASCII (zero allocations); otherwise returns `text.lowercased()`.
+    @inline(__always)
+    private static func lowercasedIfNeeded(_ text: String) -> String {
+        for b in text.utf8 {
+            if (b >= 0x41 && b <= 0x5A) || b >= 0x80 {
+                return text.lowercased()
+            }
+        }
+        return text
+    }
+
+    /// Zero-allocation exact match of `word.lowercased() == target` where `target` is lowercase ASCII.
+    @inline(__always)
+    private static func asciiEqualsIgnoreCase(_ word: String, _ target: StaticString) -> Bool {
+        let w = word.utf8
+        let len = target.utf8CodeUnitCount
+        guard w.count == len else { return false }
+        var wi = w.startIndex
+        var ti = 0
+        while ti < len {
+            let wb = w[wi]
+            let lower = (wb >= 0x41 && wb <= 0x5A) ? (wb | 0x20) : wb
+            if lower != target.utf8Start[ti] { return false }
+            w.formIndex(after: &wi)
+            ti += 1
+        }
+        return true
+    }
+
+    /// Zero-allocation check of `word.lowercased().hasPrefix(prefix)` where `prefix` is lowercase ASCII.
+    @inline(__always)
+    private static func asciiHasPrefixIgnoreCase(_ word: String, _ prefix: StaticString) -> Bool {
+        let w = word.utf8
+        let len = prefix.utf8CodeUnitCount
+        guard w.count >= len else { return false }
+        var wi = w.startIndex
+        var pi = 0
+        while pi < len {
+            let wb = w[wi]
+            let lower = (wb >= 0x41 && wb <= 0x5A) ? (wb | 0x20) : wb
+            if lower != prefix.utf8Start[pi] { return false }
+            w.formIndex(after: &wi)
+            pi += 1
+        }
+        return true
+    }
+
+    /// Zero-allocation check of `text.lowercased().contains(needle)` where `needle` is lowercase ASCII.
+    private static func asciiContainsIgnoreCase(_ text: String, _ needle: StaticString) -> Bool {
+        let nLen = needle.utf8CodeUnitCount
+        let utf8 = text.utf8
+        guard utf8.count >= nLen else { return false }
+        let firstNeedle = needle.utf8Start[0]
+        var start = utf8.startIndex
+        let end = utf8.endIndex
+        while start < end {
+            let b = utf8[start]
+            let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+            if lb == firstNeedle {
+                var wi = utf8.index(after: start)
+                var ni = 1
+                while ni < nLen && wi < end {
+                    let cb = utf8[wi]
+                    let lcb = (cb >= 0x41 && cb <= 0x5A) ? (cb | 0x20) : cb
+                    if lcb != needle.utf8Start[ni] { break }
+                    utf8.formIndex(after: &wi)
+                    ni += 1
+                }
+                if ni == nLen { return true }
+            }
+            utf8.formIndex(after: &start)
+        }
+        return false
+    }
+
+    private static func hasLetterWord(in text: String?, matching set: Set<Substring>) -> Bool {
+        guard let text, !text.isEmpty else { return false }
+        return hasLoweredLetterWord(in: lowercasedIfNeeded(text), matching: set)
+    }
+
+    private static func hasLoweredLetterWord(in lowered: String, matching set: Set<Substring>) -> Bool {
+        var i = lowered.startIndex
+        let end = lowered.endIndex
+        while i < end {
+            if !lowered[i].isLetter {
+                i = lowered.index(after: i)
+                continue
+            }
+            let wordStart = i
+            i = lowered.index(after: i)
+            while i < end && lowered[i].isLetter {
+                i = lowered.index(after: i)
+            }
+            if set.contains(lowered[wordStart..<i]) { return true }
+        }
+        return false
+    }
+
+    private static func hasLetterWordWithPrefix(in text: String?, prefixes: [String]) -> Bool {
+        guard let text, !text.isEmpty else { return false }
+        let lowered = lowercasedIfNeeded(text)
+        var i = lowered.startIndex
+        let end = lowered.endIndex
+        while i < end {
+            if !lowered[i].isLetter {
+                i = lowered.index(after: i)
+                continue
+            }
+            let wordStart = i
+            i = lowered.index(after: i)
+            while i < end && lowered[i].isLetter {
+                i = lowered.index(after: i)
+            }
+            let word = lowered[wordStart..<i]
+            for prefix in prefixes {
+                if word.hasPrefix(prefix) { return true }
+            }
+        }
+        return false
+    }
 }
 
 /// Typing for apps that can't take input at full speed (G29).
@@ -893,6 +1528,6 @@ enum TypingPace {
     /// Whether the app with `bundleID` is on the user's slow-typing list (a helper inside it counts as that app).
     static func isSlow(_ bundleID: String?, list: [String]) -> Bool {
         guard let bundleID else { return false }
-        return list.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+        return list.contains { SafetyRules.matchesBundleOrHelper(bundleID, base: $0) }
     }
 }

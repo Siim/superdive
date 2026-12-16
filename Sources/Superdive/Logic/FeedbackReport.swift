@@ -87,9 +87,14 @@ struct FeedbackReport: Equatable {
         let speed = service.resolvedSpeed(pilot: pilot)
         let model = suggested(speed.model, BrainFactory.suggestedModels.values.flatMap { $0 })
         let effort = speed.effort.isEmpty ? "none" : suggested(speed.effort, BrainFactory.efforts.values.flatMap { $0 })
+        let localVision = service.localVision
+        let visionSummary = "\(localVision.backend.rawValue)"
+            + (localVision.backend == .localMLX ? " (\(localVision.mlxProfile.rawValue))" : "")
+            + ", ocr \(onOff(localVision.visionOCREnabled)), fast planner \(onOff(localVision.fastPlannerEnabled))"
         var lines = [
             "brain: \(service.brain.rawValue), model \(model), effort \(effort)",
             "jev: \(suggested(service.jevModel, [ServiceSettings().jevModel])), \(service.framesPerSecond) fps",
+            "vision: \(visionSummary)",
             "speed preset: \(service.speedPreset.rawValue)",
             "approval: \(approval)",
             "keep focus: \(pilot.keepFocus.rawValue)",

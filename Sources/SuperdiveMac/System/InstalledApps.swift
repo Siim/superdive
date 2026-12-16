@@ -11,37 +11,49 @@ public final class InstalledApps: AppCatalog, Sendable {
     public static let shared = InstalledApps()
 
     /// User-installed application folders, prioritized ahead of stock macOS folders.
-    public static var userSearchFolders: [URL] {
-        [
-            URL(fileURLWithPath: "/Applications"),
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
-        ]
-    }
+    public static let userSearchFolders: [URL] = [
+        URL(fileURLWithPath: "/Applications"),
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
+    ]
 
     /// Stock macOS and utility application folders.
-    public static var systemSearchFolders: [URL] {
-        [
-            URL(fileURLWithPath: "/System/Applications"),
-            URL(fileURLWithPath: "/Applications/Utilities"),
-            URL(fileURLWithPath: "/System/Applications/Utilities"),
-        ]
-    }
+    public static let systemSearchFolders: [URL] = [
+        URL(fileURLWithPath: "/System/Applications"),
+        URL(fileURLWithPath: "/Applications/Utilities"),
+        URL(fileURLWithPath: "/System/Applications/Utilities"),
+    ]
 
     /// The folders searched, two levels deep (so `/Applications/Microsoft Office/Word.app` is found).
-    public static var searchFolders: [URL] {
-        userSearchFolders + systemSearchFolders
-    }
+    public static let searchFolders: [URL] = userSearchFolders + systemSearchFolders
+
+    /// Pre-resolved canonical paths for the default excluded system folders, avoiding repeated `realpath` syscalls.
+    private static let defaultExcludedSystemPaths: Set<String> = Set(
+        systemSearchFolders.map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+    )
 
     public let limit: Int
     public let ttl: Duration
 
-    private struct Cache {
-        var names: [String]
-        var urls: [String: URL]
-        var at: ContinuousClock.Instant
+    private final class Cache: Sendable {
+        let names: [String]
+        let urls: [String: URL]
+        let searchIndex: AppSearchIndex
+        let at: ContinuousClock.Instant
+
+        init(names: [String], urls: [String: URL], searchIndex: AppSearchIndex, at: ContinuousClock.Instant) {
+            self.names = names
+            self.urls = urls
+            self.searchIndex = searchIndex
+            self.at = at
+        }
     }
 
-    private let cache = Mutex<Cache?>(nil)
+    private struct CacheState: Sendable {
+        var snapshot: Cache?
+        var generation: UInt64 = 0
+    }
+
+    private let cache = Mutex<CacheState>(CacheState())
 
     public init(limit: Int = 254, ttl: Duration = .seconds(60)) {
         self.limit = limit
@@ -49,43 +61,108 @@ public final class InstalledApps: AppCatalog, Sendable {
     }
 
     public func appNames() async -> [String] {
-        current().names
+        currentSnapshot().cache.names
+    }
+
+    /// Fuzzy-matches `query` against the cached catalog's pre-normalized search index without re-normalizing catalog entries.
+    public func matchApp(_ query: String) -> String? {
+        currentSnapshot().cache.searchIndex.match(query)
     }
 
     public func runningApp(named name: String) async -> AppInfo? {
-        let running = Self.runningRegularApps()
-        let names = running.compactMap(\.localizedName)
-        guard let matched = AppMatcher.match(name, in: names),
-              let app = running.first(where: { $0.localizedName == matched }) else { return nil }
+        let allRunning = NSWorkspace.shared.runningApplications
+        var apps: [NSRunningApplication] = []
+        var names: [String] = []
+        apps.reserveCapacity(16)
+        names.reserveCapacity(16)
+        for app in allRunning where app.activationPolicy == .regular {
+            guard let localized = app.localizedName else { continue }
+            apps.append(app)
+            names.append(localized)
+        }
+        guard !names.isEmpty,
+              let matched = AppMatcher.match(name, in: names),
+              let index = names.firstIndex(of: matched) else { return nil }
+        let app = apps[index]
         return AppInfo(name: matched, bundleID: app.bundleIdentifier, pid: app.processIdentifier)
     }
 
     /// The bundle URL for a name from `appNames()` (case-insensitive), or nil.
     public func url(forAppNamed name: String) -> URL? {
-        let key = name.lowercased()
-        if let running = Self.runningRegularApps().first(where: { $0.localizedName?.lowercased() == key }),
-           let url = running.bundleURL {
+        guard !name.isEmpty else { return nil }
+        let key = Self.lowercaseFast(name)
+        let keyIsASCII = Self.isASCIIString(key)
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            if let localized = app.localizedName,
+               Self.matchesLowercasedKey(localized, lowerKey: key, keyIsASCII: keyIsASCII) {
+                if let url = app.bundleURL { return url }
+                break
+            }
+        }
+        let (snapshot, freshlyScanned) = currentSnapshot()
+        if let url = snapshot.urls[key] {
             return url
         }
-        return current().urls[key] ?? Self.scanFolders()[key]
+        if freshlyScanned {
+            return nil
+        }
+        // Cache miss on an older snapshot: rescan once and refresh cache so newly installed apps are discovered immediately.
+        return refresh().urls[key]
     }
 
     /// Drops the cache so the next call rescans.
     public func invalidate() {
-        cache.withLock { $0 = nil }
+        cache.withLock {
+            $0.snapshot = nil
+            $0.generation &+= 1
+        }
     }
 
-    private func current() -> Cache {
+    private func currentSnapshot() -> (cache: Cache, freshlyScanned: Bool) {
         let now = ContinuousClock.now
-        if let cached = cache.withLock({ $0 }), now - cached.at < ttl { return cached }
-        let scanned = Self.scanCategorizedFolders()
-        let running = Self.runningRegularApps().compactMap(\.localizedName)
-        let userInstalled = scanned.user.values.map { $0.deletingPathExtension().lastPathComponent }
-        let systemInstalled = scanned.system.values.map { $0.deletingPathExtension().lastPathComponent }
-        let names = Self.merge(running: running, userInstalled: userInstalled, systemInstalled: systemInstalled,
-                               limit: limit)
-        let fresh = Cache(names: names, urls: scanned.all, at: now)
-        cache.withLock { $0 = fresh }
+        let (cached, generation) = cache.withLock { ($0.snapshot, $0.generation) }
+        if let cached, now - cached.at < ttl {
+            return (cached, false)
+        }
+        return (refresh(at: now, expectedGeneration: generation), true)
+    }
+
+    private func refresh(
+        at now: ContinuousClock.Instant = ContinuousClock.now,
+        expectedGeneration: UInt64? = nil
+    ) -> Cache {
+        let generation = expectedGeneration ?? cache.withLock { $0.generation }
+        let userScan = Self.scanFoldersDetailed(Self.userSearchFolders, excluding: Self.systemSearchFolders)
+        let systemScan = Self.scanFoldersDetailed(Self.systemSearchFolders)
+
+        var running: [String] = []
+        running.reserveCapacity(16)
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            if let localized = app.localizedName {
+                running.append(localized)
+            }
+        }
+
+        let names = Self.merge(
+            running: running,
+            userInstalled: userScan.displayNames,
+            systemInstalled: systemScan.displayNames,
+            limit: limit
+        )
+
+        var allURLs = userScan.urls
+        allURLs.reserveCapacity(userScan.urls.count + systemScan.urls.count)
+        for (key, url) in systemScan.urls where allURLs[key] == nil {
+            allURLs[key] = url
+        }
+
+        let searchIndex = AppSearchIndex(names: names)
+        let fresh = Cache(names: names, urls: allURLs, searchIndex: searchIndex, at: now)
+        cache.withLock { state in
+            if state.generation == generation {
+                state.snapshot = fresh
+            }
+        }
         return fresh
     }
 
@@ -97,17 +174,43 @@ public final class InstalledApps: AppCatalog, Sendable {
     /// Running names first (in the given order), then user-installed apps alphabetically, then stock system and
     /// utility apps alphabetically; deduped case-insensitively and capped at `limit`.
     static func merge(running: [String], userInstalled: [String], systemInstalled: [String], limit: Int) -> [String] {
-        var seen = Set<String>()
+        let cap = max(0, limit)
+        guard cap > 0 else { return [] }
+
+        let estimated = min(cap, running.count + userInstalled.count + systemInstalled.count)
+        var seen = Set<String>(minimumCapacity: estimated)
         var result: [String] = []
+        result.reserveCapacity(estimated)
+
         func append(_ names: [String]) {
-            for name in names where !name.isEmpty && seen.insert(name.lowercased()).inserted {
-                result.append(name)
+            for name in names {
+                guard !name.isEmpty else { continue }
+                if seen.insert(lowercaseFast(name)).inserted {
+                    result.append(name)
+                    if result.count == cap { return }
+                }
             }
         }
+
+        func appendSorted(_ names: [String]) {
+            guard result.count < cap, !names.isEmpty else { return }
+            let remaining: [String]
+            if seen.isEmpty {
+                remaining = names
+            } else {
+                remaining = names.filter { !$0.isEmpty && !seen.contains(lowercaseFast($0)) }
+            }
+            guard !remaining.isEmpty else { return }
+            let ordered = remaining.count > 1
+                ? remaining.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                : remaining
+            append(ordered)
+        }
+
         append(running)
-        append(userInstalled.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
-        append(systemInstalled.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
-        return Array(result.prefix(max(0, limit)))
+        appendSorted(userInstalled)
+        appendSorted(systemInstalled)
+        return result
     }
 
     static func runningRegularApps() -> [NSRunningApplication] {
@@ -121,6 +224,7 @@ public final class InstalledApps: AppCatalog, Sendable {
         /// Lowercased app name → bundle URL across user and system folders, with user apps winning collisions.
         var all: [String: URL] {
             var combined = user
+            combined.reserveCapacity(user.count + system.count)
             for (key, url) in system where combined[key] == nil {
                 combined[key] = url
             }
@@ -147,16 +251,46 @@ public final class InstalledApps: AppCatalog, Sendable {
     /// Lowercased app name → bundle URL, for every `.app` up to two levels under `folders`, skipping any subdirectory
     /// whose resolved path matches `excluding`.
     static func scanFolders(_ folders: [URL], excluding: [URL] = []) -> [String: URL] {
+        scanFoldersDetailed(folders, excluding: excluding).urls
+    }
+
+    private struct FolderScanResult {
+        var urls: [String: URL]
+        var displayNames: [String]
+    }
+
+    private static func scanFoldersDetailed(_ folders: [URL], excluding: [URL] = []) -> FolderScanResult {
         var found: [String: URL] = [:]
+        found.reserveCapacity(64)
+        var displayNames: [String] = []
+        displayNames.reserveCapacity(64)
+
         let manager = FileManager.default
-        let excludedPaths = Set(excluding.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+        let excludedPaths: Set<String>
+        if excluding.isEmpty {
+            excludedPaths = []
+        } else if excluding == systemSearchFolders {
+            excludedPaths = defaultExcludedSystemPaths
+        } else {
+            excludedPaths = Set(excluding.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+        }
+
         func visit(_ folder: URL, depth: Int) {
-            guard let entries = try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey],
-                                                                 options: [.skipsHiddenFiles]) else { return }
+            let keys: [URLResourceKey]? = depth < 2 ? [.isDirectoryKey] : nil
+            guard let entries = try? manager.contentsOfDirectory(
+                at: folder,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
             for entry in entries {
-                if entry.pathExtension.lowercased() == "app" {
-                    let name = entry.deletingPathExtension().lastPathComponent
-                    if found[name.lowercased()] == nil { found[name.lowercased()] = entry }
+                let filename = entry.lastPathComponent
+                if let name = appDisplayName(from: filename) {
+                    let lowerKey = lowercaseFast(name)
+                    if found[lowerKey] == nil {
+                        found[lowerKey] = entry
+                        displayNames.append(name)
+                    }
                 } else if depth < 2,
                           (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                           excludedPaths.isEmpty || !excludedPaths.contains(entry.resolvingSymlinksInPath().standardizedFileURL.path) {
@@ -164,7 +298,93 @@ public final class InstalledApps: AppCatalog, Sendable {
                 }
             }
         }
+
         for folder in folders { visit(folder, depth: 1) }
-        return found
+        return FolderScanResult(urls: found, displayNames: displayNames)
+    }
+
+    /// Extracts the app display name when `filename` ends with `.app` (case-insensitive) without extra URL allocations.
+    @inline(__always)
+    private static func appDisplayName(from filename: String) -> String? {
+        var copy = filename
+        let isApp = copy.withUTF8 { buffer -> Bool in
+            let count = buffer.count
+            guard count > 4, let base = buffer.baseAddress else { return false }
+            return base[count - 4] == 0x2E            // '.'
+                && (base[count - 3] | 0x20) == 0x61   // 'a' / 'A'
+                && (base[count - 2] | 0x20) == 0x70   // 'p' / 'P'
+                && (base[count - 1] | 0x20) == 0x70   // 'p' / 'P'
+        }
+        guard isApp else { return nil }
+        let utf8 = filename.utf8
+        let endIndex = utf8.index(utf8.endIndex, offsetBy: -4)
+        return String(filename[..<endIndex])
+    }
+
+    @inline(__always)
+    private static func isASCIIString(_ string: String) -> Bool {
+        var copy = string
+        return copy.withUTF8 { buffer in
+            var orAll: UInt8 = 0
+            for byte in buffer {
+                orAll |= byte
+            }
+            return (orAll & 0x80) == 0
+        }
+    }
+
+    /// ASCII fast-path lowercasing; falls back to `String.lowercased()` for any non-ASCII input.
+    @inline(__always)
+    private static func lowercaseFast(_ string: String) -> String {
+        var copy = string
+        let fast: String? = copy.withUTF8 { buffer -> String? in
+            var orAll: UInt8 = 0
+            var hasUpper = false
+            for byte in buffer {
+                orAll |= byte
+                if (byte &- 0x41) <= 25 { hasUpper = true }
+            }
+            if (orAll & 0x80) != 0 { return nil }
+            if !hasUpper { return string }
+            return String(unsafeUninitializedCapacity: buffer.count) { dst in
+                guard let srcBase = buffer.baseAddress else { return 0 }
+                for i in 0..<buffer.count {
+                    let b = srcBase[i]
+                    dst.initializeElement(at: i, to: (b &- 0x41) <= 25 ? (b | 0x20) : b)
+                }
+                return buffer.count
+            }
+        }
+        return fast ?? string.lowercased()
+    }
+
+    /// Zero-allocation ASCII case-insensitive equality against an already-lowercased key, with Unicode fallback.
+    @inline(__always)
+    private static func matchesLowercasedKey(_ candidate: String, lowerKey: String, keyIsASCII: Bool) -> Bool {
+        if keyIsASCII {
+            var cCopy = candidate
+            var kCopy = lowerKey
+            let fast: Bool? = cCopy.withUTF8 { cBuf in
+                kCopy.withUTF8 { kBuf in
+                    guard let cBase = cBuf.baseAddress, let kBase = kBuf.baseAddress else {
+                        return cBuf.count == kBuf.count
+                    }
+                    guard cBuf.count == kBuf.count else {
+                        var orAll: UInt8 = 0
+                        for i in 0..<cBuf.count { orAll |= cBase[i] }
+                        return (orAll & 0x80) == 0 ? false : nil
+                    }
+                    for i in 0..<cBuf.count {
+                        let b = cBase[i]
+                        if (b & 0x80) != 0 { return nil }
+                        let lower = (b &- 0x41) <= 25 ? (b | 0x20) : b
+                        if lower != kBase[i] { return false }
+                    }
+                    return true
+                }
+            }
+            if let fast { return fast }
+        }
+        return candidate.lowercased() == lowerKey
     }
 }

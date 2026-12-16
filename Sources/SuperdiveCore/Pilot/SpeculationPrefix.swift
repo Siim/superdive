@@ -26,66 +26,131 @@ public enum SpeculationPrefix: Sendable {
         case contradiction
     }
 
-    /// Leading punctuation trimmed off each token while preserving internal characters (`don't`, `apple.com`, `cmd+a`).
-    private static let edgePunctuation = CharacterSet(charactersIn: ".,!?;:…—–-\"'()[]«»“”‘’")
-
     /// App-opening verbs that can start a valid 2-word side-effect-free prefix (e.g. "open Numbers", "launch Safari").
-    private static let shortOpenVerbs: Set<String> = ["open", "launch", "start"]
+    private static let shortOpenVerbs: Set<Substring> = ["open", "launch", "start"]
 
     /// Incomplete second words that shouldn't trigger 2-word app-opening speculation ("open the", "open a", "open my").
-    private static let incompleteOpenTargets: Set<String> = ["the", "a", "an", "my", "this", "that", "it", "up"]
+    private static let incompleteOpenTargets: Set<Substring> = ["the", "a", "an", "my", "this", "that", "it", "up"]
 
     /// Leading words right after the prefix that retract, cancel, or switch away from what was said so far
     /// (e.g. "open Numbers, actually open Notes", "open Numbers wait no", "open Numbers cancel").
-    private static let leadingRetractions: Set<String> = [
+    private static let leadingRetractions: Set<Substring> = [
         "no", "nope", "nah", "wait", "actually", "instead", "cancel", "stop",
         "sorry", "oops", "scratch", "forget", "nevermind", "nvm", "don't", "dont",
     ]
 
-    /// Multi-word retraction or intent-switching phrases anywhere in the remainder.
-    private static let retractionPhrases: [[String]] = [
-        ["never", "mind"],
-        ["forget", "it"],
-        ["forget", "that"],
-        ["scratch", "that"],
-        ["no", "wait"],
-        ["oh", "wait"],
-        ["oh", "no"],
-        ["actually", "no"],
-        ["cancel", "that"],
-        ["i", "meant"],
-        ["not", "that"],
-        ["instead", "of"],
-        ["rather", "than"],
-        ["don't", "do", "that"],
-        ["do", "not", "do", "that"],
-        ["change", "of", "plan"],
-    ]
+    /// Leading/trailing punctuation trimmed off each token while preserving internal characters (`don't`, `apple.com`, `cmd+a`).
+    /// Matches `".,!?;:…—–-\"'()[]«»“”‘’"` directly on Unicode scalar values without Foundation `CharacterSet` bridging.
+    @inline(__always)
+    private static func isEdgePunctuation(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x0021, // !
+             0x0022, // "
+             0x0027, // '
+             0x0028, // (
+             0x0029, // )
+             0x002C, // ,
+             0x002D, // -
+             0x002E, // .
+             0x003A, // :
+             0x003B, // ;
+             0x003F, // ?
+             0x005B, // [
+             0x005D, // ]
+             0x00AB, // «
+             0x00BB, // »
+             0x2013, // –
+             0x2014, // —
+             0x2018, // ‘
+             0x2019, // ’
+             0x201C, // “
+             0x201D, // ”
+             0x2026: // …
+            return true
+        default:
+            return false
+        }
+    }
+
+    @inline(__always)
+    private static func trimEdgePunctuation(_ slice: Substring) -> Substring {
+        let scalars = slice.unicodeScalars
+        var start = scalars.startIndex
+        var end = scalars.endIndex
+        while start < end && isEdgePunctuation(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+        while end > start {
+            let prev = scalars.index(before: end)
+            if isEdgePunctuation(scalars[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return slice[start..<end]
+    }
+
+    /// Single-pass slice tokenizer over an already-normalized string (zero per-token `String` allocations).
+    private static func tokenSlices(of normalized: String) -> [Substring] {
+        var result: [Substring] = []
+        result.reserveCapacity(8)
+        var idx = normalized.startIndex
+        let end = normalized.endIndex
+        while idx < end {
+            while idx < end && normalized[idx].isWhitespace {
+                idx = normalized.index(after: idx)
+            }
+            let start = idx
+            while idx < end && !normalized[idx].isWhitespace {
+                idx = normalized.index(after: idx)
+            }
+            if start < idx {
+                let cleaned = trimEdgePunctuation(normalized[start..<idx])
+                if !cleaned.isEmpty {
+                    result.append(cleaned)
+                }
+            }
+        }
+        return result
+    }
 
     /// Normalized word tokens of `text`, applying `Grammar.normalize` and trimming edge punctuation per word.
     public static func tokens(of text: String) -> [String] {
-        Grammar.normalize(text)
-            .split(whereSeparator: \.isWhitespace)
-            .compactMap { slice -> String? in
-                let cleaned = String(slice).trimmingCharacters(in: edgePunctuation)
-                return cleaned.isEmpty ? nil : cleaned
-            }
+        let normalized = Grammar.normalize(text)
+        guard !normalized.isEmpty else { return [] }
+        return tokenSlices(of: normalized).map(String.init)
     }
 
     /// Compares a stable speech `prefix` against a `committed` (or newer partial) transcript.
     public static func relation(prefix: String, committed: String) -> Relation {
-        let prefixTokens = tokens(of: prefix)
-        let committedTokens = tokens(of: committed)
+        let normalizedPrefix = Grammar.normalize(prefix)
+        guard !normalizedPrefix.isEmpty else { return .contradiction }
+        let normalizedCommitted = Grammar.normalize(committed)
+        guard !normalizedCommitted.isEmpty else { return .contradiction }
+
+        // Fast path: identical normalized strings with at least one non-punctuation token avoid token array allocation.
+        if normalizedPrefix == normalizedCommitted {
+            let hasToken = normalizedPrefix.contains { ch in
+                !ch.isWhitespace && !ch.unicodeScalars.allSatisfy(isEdgePunctuation)
+            }
+            return hasToken ? .exact : .contradiction
+        }
+
+        let prefixTokens = tokenSlices(of: normalizedPrefix)
+        let committedTokens = tokenSlices(of: normalizedCommitted)
         guard !prefixTokens.isEmpty, committedTokens.count >= prefixTokens.count else {
             return .contradiction
         }
-        guard committedTokens.starts(with: prefixTokens) else {
-            return .contradiction
+        for i in 0..<prefixTokens.count {
+            if committedTokens[i] != prefixTokens[i] {
+                return .contradiction
+            }
         }
         if committedTokens.count == prefixTokens.count {
             return .exact
         }
-        let remainder = Array(committedTokens.dropFirst(prefixTokens.count))
+        let remainder = committedTokens[prefixTokens.count...]
         if contradictsPrefix(remainder) {
             return .contradiction
         }
@@ -98,8 +163,9 @@ public enum SpeculationPrefix: Sendable {
     /// Clicking, typing, pressing keys, scrolling, dragging, pointing, waiting, saying, or any risky step never
     /// runs before commit.
     public static func isSideEffectFree(_ step: Step) -> Bool {
-        guard !step.risky, step.kind == .openApp else { return false }
-        guard let app = step.app?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty else { return false }
+        guard !step.risky, step.kind == .openApp,
+              let app = step.app,
+              app.contains(where: { !$0.isWhitespace }) else { return false }
         return true
     }
 
@@ -107,37 +173,84 @@ public enum SpeculationPrefix: Sendable {
     /// Stops at the first ineligible step so nothing ever skips ahead past a click, type, key, scroll, drag, or
     /// risky step.
     public static func leadingSafeSteps(in steps: [Step]) -> [Step] {
-        Array(steps.prefix(while: isSideEffectFree))
+        guard let first = steps.first, isSideEffectFree(first) else { return [] }
+        return Array(steps.prefix(while: isSideEffectFree))
     }
 
     /// Whether `partial` is substantial enough to plan ahead: at least 3 words (as before), or a 2-word app-opening
     /// prefix such as "open Numbers" or "launch Safari" whose leading `open_app` can run side-effect-free while the
     /// user finishes speaking.
     public static func isEligiblePartial(_ partial: String) -> Bool {
-        let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if trimmed.split(whereSeparator: \.isWhitespace).count >= minimumWords { return true }
-        let words = tokens(of: trimmed)
-        guard words.count == 2, let verb = words.first, shortOpenVerbs.contains(verb) else {
+        var wordCount = 0
+        var inWord = false
+        for ch in partial {
+            if ch.isWhitespace {
+                inWord = false
+            } else if !inWord {
+                inWord = true
+                wordCount += 1
+                if wordCount >= minimumWords { return true }
+            }
+        }
+        // Only 2-word inputs can yield a 2-token `open <App>` prefix (`Grammar.normalize` never inserts whitespace).
+        guard wordCount == 2 else { return false }
+        let normalized = Grammar.normalize(partial)
+        guard !normalized.isEmpty else { return false }
+        let words = tokenSlices(of: normalized)
+        guard words.count == 2, shortOpenVerbs.contains(words[0]) else {
             return false
         }
         return !incompleteOpenTargets.contains(words[1])
     }
 
-    private static func contradictsPrefix(_ remainder: [String]) -> Bool {
+    /// Single-pass retraction/contradiction detector over trailing tokens using O(1) first-word dispatch.
+    private static func contradictsPrefix(_ remainder: ArraySlice<Substring>) -> Bool {
         guard let first = remainder.first else { return false }
         if leadingRetractions.contains(first) { return true }
         if remainder.last == "instead" { return true }
-        for phrase in retractionPhrases where containsPhrase(phrase, in: remainder) {
-            return true
-        }
-        return false
-    }
 
-    private static func containsPhrase(_ phrase: [String], in words: [String]) -> Bool {
-        guard !phrase.isEmpty, words.count >= phrase.count else { return false }
-        for start in 0...(words.count - phrase.count) {
-            if words[start..<(start + phrase.count)].elementsEqual(phrase) { return true }
+        let count = remainder.count
+        guard count >= 2 else { return false }
+        let base = remainder.startIndex
+        let limit = count - 1
+        for offset in 0..<limit {
+            let i = base + offset
+            switch remainder[i] {
+            case "never":
+                if remainder[i + 1] == "mind" { return true }
+            case "forget":
+                let next = remainder[i + 1]
+                if next == "it" || next == "that" { return true }
+            case "scratch":
+                if remainder[i + 1] == "that" { return true }
+            case "no":
+                if remainder[i + 1] == "wait" { return true }
+            case "oh":
+                let next = remainder[i + 1]
+                if next == "wait" || next == "no" { return true }
+            case "actually":
+                if remainder[i + 1] == "no" { return true }
+            case "cancel":
+                if remainder[i + 1] == "that" { return true }
+            case "i":
+                if remainder[i + 1] == "meant" { return true }
+            case "not":
+                if remainder[i + 1] == "that" { return true }
+            case "instead":
+                if remainder[i + 1] == "of" { return true }
+            case "rather":
+                if remainder[i + 1] == "than" { return true }
+            case "don't":
+                if offset + 2 < count && remainder[i + 1] == "do" && remainder[i + 2] == "that" { return true }
+            case "do":
+                if offset + 3 < count && remainder[i + 1] == "not" && remainder[i + 2] == "do" && remainder[i + 3] == "that" {
+                    return true
+                }
+            case "change":
+                if offset + 2 < count && remainder[i + 1] == "of" && remainder[i + 2] == "plan" { return true }
+            default:
+                break
+            }
         }
         return false
     }

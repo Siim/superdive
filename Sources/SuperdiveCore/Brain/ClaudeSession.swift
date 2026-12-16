@@ -57,6 +57,8 @@ public actor ClaudeSession: BrainSession {
     private let interruptTimeout: Duration
     private let maxSteps: Int
     private let replanImageMaxSide: Int
+    private let encoder: JSONEncoder
+    private let decoder = JSONDecoder()
     private let telemetrySink: AsyncStream<BrainTelemetry>.Continuation
     private var telemetryWaiters: [Int: CheckedContinuation<Void, Never>] = [:]
     private var nextTelemetryWaiter = 0
@@ -64,7 +66,7 @@ public actor ClaudeSession: BrainSession {
     /// Turns whose message was written and whose result hasn't arrived, oldest first. Stream events belong to the
     /// head. A turn that already ended (end line, failure, superseded, dropped) stays queued to absorb the rest of
     /// its output and its result.
-    private var queue: [Turn] = []
+    private var queue = TurnQueue()
     private var closed = false
     /// Set once stdout ends: why the process is gone.
     private var failure: SuperdiveError?
@@ -79,6 +81,14 @@ public actor ClaudeSession: BrainSession {
     private nonisolated let commands: AsyncStream<Command>
     private nonisolated let commandSink: AsyncStream<Command>.Continuation
     private nonisolated let pumpStarted = Mutex(false)
+
+    private static let streamEventNeedle: [UInt8] = Array("\"stream_event\"".utf8)
+    private static let resultNeedle: [UInt8] = Array("\"result\"".utf8)
+    private static let textDeltaNeedle: [UInt8] = Array("\"text_delta\"".utf8)
+    private static let messageStartNeedle: [UInt8] = Array("\"message_start\"".utf8)
+    private static let messageDeltaNeedle: [UInt8] = Array("\"message_delta\"".utf8)
+    private static let contentBlockStopNeedle: [UInt8] = Array("\"content_block_stop\"".utf8)
+    private static let messageStopNeedle: [UInt8] = Array("\"message_stop\"".utf8)
 
     enum Command: Sendable {
         /// A `turn(_:)` call: write its message.
@@ -104,13 +114,74 @@ public actor ClaudeSession: BrainSession {
     }
 
     static let effortLevels = BrainEffort.allCases.map(\.rawValue)
+    private static let effortRanks: [String: Int] = Dictionary(
+        uniqueKeysWithValues: effortLevels.enumerated().map { ($0.element, $0.offset) }
+    )
     static let missingEndLine = SuperdiveError.invalidOutput("Claude Code's answer ended without its end line.")
+
+    private struct TurnQueue {
+        private var storage: [Turn?] = []
+        private var head = 0
+
+        var isEmpty: Bool { head >= storage.count }
+        var count: Int { storage.count - head }
+        var first: Turn? { head < storage.count ? storage[head] : nil }
+
+        mutating func append(_ turn: Turn) {
+            storage.append(turn)
+        }
+
+        mutating func popFirst() -> Turn? {
+            guard head < storage.count else { return nil }
+            let turn = storage[head]
+            storage[head] = nil
+            head += 1
+            if head == storage.count {
+                head = 0
+                if storage.capacity > 4 {
+                    storage.removeAll(keepingCapacity: false)
+                } else {
+                    storage.removeAll(keepingCapacity: true)
+                }
+            } else if head >= 8 && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
+            return turn
+        }
+
+        mutating func removeAll() {
+            head = 0
+            storage.removeAll(keepingCapacity: false)
+        }
+
+        func forEach(_ body: (Turn) -> Void) {
+            var index = head
+            while index < storage.count {
+                if let turn = storage[index] { body(turn) }
+                index += 1
+            }
+        }
+
+        func first(where predicate: (Turn) -> Bool) -> Turn? {
+            var index = head
+            while index < storage.count {
+                if let turn = storage[index], predicate(turn) { return turn }
+                index += 1
+            }
+            return nil
+        }
+
+        func contains(where predicate: (Turn) -> Bool) -> Bool {
+            first(where: predicate) != nil
+        }
+    }
 
     final class Turn {
         let id: Int
         let handle: TurnHandle
         var continuation: AsyncThrowingStream<PlanEvent, any Error>.Continuation?
-        var assembler = PlanLineAssembler()
+        var assembler = StreamingLineBuffer()
         var steps = 0
         var sawText = false
         /// The pixel size of the screenshot its message attached, nil when none: `at` and `path` are in its pixels.
@@ -152,6 +223,9 @@ public actor ClaudeSession: BrainSession {
         self.interruptTimeout = interruptTimeout ?? timeout
         self.maxSteps = maxSteps
         self.replanImageMaxSide = replanImageMaxSide
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        self.encoder = encoder
         (commands, commandSink) = AsyncStream.makeStream(of: Command.self)
         (telemetry, telemetrySink) = AsyncStream.makeStream(of: BrainTelemetry.self, bufferingPolicy: .unbounded)
     }
@@ -162,11 +236,13 @@ public actor ClaudeSession: BrainSession {
         commandSink.finish()
         telemetrySink.finish()
         for waiter in telemetryWaiters.values { waiter.resume() }
-        telemetryWaiters.removeAll()
-        for turn in queue {
+        telemetryWaiters.removeAll(keepingCapacity: false)
+        queue.forEach { turn in
             turn.stopTimers()
+            turn.assembler.reset()
             turn.continuation?.finish(throwing: CancellationError())
         }
+        queue.removeAll()
         reader?.cancel()
         process.terminate()
         workspace.remove()
@@ -251,8 +327,9 @@ public actor ClaudeSession: BrainSession {
     }
 
     private func wakeTelemetryWaiters() {
+        guard !telemetryWaiters.isEmpty else { return }
         let waiters = Array(telemetryWaiters.values)
-        telemetryWaiters.removeAll()
+        telemetryWaiters.removeAll(keepingCapacity: false)
         for waiter in waiters { waiter.resume() }
     }
 
@@ -261,11 +338,14 @@ public actor ClaudeSession: BrainSession {
     public func close() async {
         guard !closed else { return }
         closed = true
-        for turn in queue {
+        queue.forEach { turn in
             turn.stopTimers()
             finish(turn, throwing: CancellationError())
         }
-        queue = []
+        queue.removeAll()
+        sentTask = nil
+        sentHeard = nil
+        sentRouteContext = nil
         wakeTelemetryWaiters()
         telemetrySink.finish()
         reader?.cancel()
@@ -286,10 +366,12 @@ public actor ClaudeSession: BrainSession {
         let message: (data: Data, imageSize: CGSize?)
         do { message = try self.message(for: pending.request) } catch { return continuation.finish(throwing: error) }
         // Older turns still waiting for their result are superseded and interrupted before this message goes out.
-        var writes: [Data] = []
-        for older in queue {
-            finish(older, throwing: CancellationError())
-            if let interrupt = interruption(for: older) { writes.append(interrupt) }
+        var interrupts: [Data] = []
+        if !queue.isEmpty {
+            queue.forEach { older in
+                finish(older, throwing: CancellationError())
+                if let interrupt = interruption(for: older) { interrupts.append(interrupt) }
+            }
         }
         let turn = Turn(id: turnsSent, handle: pending.handle, continuation: continuation, imageSize: message.imageSize)
         turnsSent += 1
@@ -301,9 +383,9 @@ public actor ClaudeSession: BrainSession {
             await self?.timedOut(id)
         }
         startReading()
-        writes.append(message.data)
         // A failed write means the process is gone; the reader reports why once stdout ends.
-        for data in writes { try? await process.write(data) }
+        for interrupt in interrupts { try? await process.write(interrupt) }
+        try? await process.write(message.data)
     }
 
     /// A turn's consumer dropped its stream before the end. A turn that isn't queued either was never written
@@ -332,7 +414,7 @@ public actor ClaudeSession: BrainSession {
 
     /// A stream-json `interrupt` control request. Claude Code answers with a `control_response`. Ends in LF.
     static func interrupt(requestID: String) -> Data {
-        Data((#"{"type":"control_request","request_id":"\#(requestID)","request":{"subtype":"interrupt"}}"# + "\n").utf8)
+        Data("{\"type\":\"control_request\",\"request_id\":\"\(requestID)\",\"request\":{\"subtype\":\"interrupt\"}}\n".utf8)
     }
 
     /// The first message carries the whole request; later ones only what changed since the last message. Also returns
@@ -355,7 +437,7 @@ public actor ClaudeSession: BrainSession {
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
                                    taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size,
                                    routeContext: routeChanged ? request.routeContext : nil)
-        let data = try ClaudeCodeBrain.message(prompt: prompt, attaching: image.map { ($0.data, $0.format) })
+        let data = try encodeMessage(prompt: prompt, attaching: image.map { ($0.data, $0.format) })
         sentTask = request.task
         sentHistoryCount = history.count
         if heardChanged { sentHeard = heard }
@@ -363,11 +445,38 @@ public actor ClaudeSession: BrainSession {
         return (data, image?.size)
     }
 
+    /// Encodes one stream-json user message using the session's reused `JSONEncoder`, streaming base64 image bytes
+    /// directly into a single pre-sized buffer without an intermediate base64 `String` or JSON-escaping scan.
+    private func encodeMessage(prompt: String, attaching image: (data: Data, format: ImageFormat)?) throws -> Data {
+        do {
+            guard let image else {
+                var data = try encoder.encode(ClaudeStreamMessage(message: .init(content: [.text(prompt)])))
+                data.append(0x0A)
+                return data
+            }
+            let encodedPrompt = try encoder.encode(prompt)
+            let encodedMime = try encoder.encode(image.format.mimeType)
+            let base64 = image.data.base64EncodedData()
+            var data = Data()
+            data.reserveCapacity(128 + encodedPrompt.count + encodedMime.count + base64.count)
+            data.append(contentsOf: #"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"#.utf8)
+            data.append(encodedPrompt)
+            data.append(contentsOf: #"},{"type":"image","source":{"type":"base64","media_type":"#.utf8)
+            data.append(encodedMime)
+            data.append(contentsOf: #","data":""#.utf8)
+            data.append(base64)
+            data.append(contentsOf: "\"}}]}}\n".utf8)
+            return data
+        } catch {
+            throw SuperdiveError.brain("Couldn't encode the Claude Code request.")
+        }
+    }
+
     private func noteEffort(_ requested: String?) {
-        let levels = Self.effortLevels
-        guard let requested, let asked = levels.firstIndex(of: requested), let current = levels.firstIndex(of: effort),
+        let ranks = Self.effortRanks
+        guard let requested, let asked = ranks[requested], let current = ranks[effort],
               asked > current else { return }
-        if let noted = ignoredEffort.flatMap(levels.firstIndex(of:)), noted >= asked { return }
+        if let noted = ignoredEffort.flatMap({ ranks[$0] }), noted >= asked { return }
         ignoredEffort = requested
     }
 
@@ -387,16 +496,65 @@ public actor ClaudeSession: BrainSession {
 
     /// Only stream events and results drive turns. `assistant` lines repeat what the stream events said, and after
     /// an interrupt the partial `assistant` message and Claude Code's interruption note (a `user` line) belong to the
-    /// interrupted turn, which still ends with its own `result`.
+    /// interrupted turn, which still ends with its own `result`. `control_response` lines need no handling.
     private func receive(_ line: String) {
-        guard line.contains("\"stream_event\"") || line.contains("\"result\"") || line.contains("\"control_response\""),
-              let object = HarnessJSON.objectAllowingLoneSurrogates(line) else { return }
-        switch object["type"] as? String {
-        case "stream_event": streamEvent(object["event"] as? [String: Any])
-        case "result": result(object)
-        // An interrupt's answer. Success stops the turn; an error means it finishes on its own. Either way it still
-        // ends with one result, which its turn absorbs, so there's nothing to do here.
-        case "control_response": break
+        guard let turn = queue.first else { return }
+        BrainStreamIO.withUTF8Bytes(line) { bytes in
+            let hasStreamEvent = BrainStreamIO.utf8Contains(bytes, Self.streamEventNeedle)
+            let hasResult = BrainStreamIO.utf8Contains(bytes, Self.resultNeedle)
+            guard hasStreamEvent || hasResult else { return }
+
+            if hasStreamEvent {
+                let wantsContent = turn.continuation != nil
+                let isRelevantStreamEvent =
+                    (wantsContent && (BrainStreamIO.utf8Contains(bytes, Self.textDeltaNeedle)
+                                      || BrainStreamIO.utf8Contains(bytes, Self.contentBlockStopNeedle)
+                                      || BrainStreamIO.utf8Contains(bytes, Self.messageStopNeedle)))
+                    || BrainStreamIO.utf8Contains(bytes, Self.messageStartNeedle)
+                    || BrainStreamIO.utf8Contains(bytes, Self.messageDeltaNeedle)
+                if isRelevantStreamEvent {
+                    if let envelope = BrainStreamIO.decodeAllowingLoneSurrogates(
+                        ClaudeStreamEnvelope.self, from: bytes, using: decoder
+                    ) {
+                        if envelope.type == "stream_event" {
+                            streamEvent(envelope.event, in: turn)
+                            return
+                        }
+                        if envelope.type != "result" { return }
+                    }
+                } else if !hasResult {
+                    return
+                }
+            }
+
+            guard hasResult, let object = BrainStreamIO.jsonObjectAllowingLoneSurrogates(from: bytes) else { return }
+            switch object["type"] as? String {
+            case "stream_event": streamEvent(object["event"] as? [String: Any])
+            case "result": result(object)
+            default: break
+            }
+        }
+    }
+
+    private func streamEvent(_ event: ClaudeStreamEnvelope.Event?, in turn: Turn) {
+        guard let event else { return }
+        switch event.type {
+        case "message_start":
+            if let merged = Self.mergeUsage(recordedTurnUsages[turn.id + 1], with: event.message?.usage) {
+                recordedTurnUsages[turn.id + 1] = merged
+            }
+        case "message_delta":
+            if let merged = Self.mergeUsage(recordedTurnUsages[turn.id + 1], with: event.usage) {
+                recordedTurnUsages[turn.id + 1] = merged
+            }
+        case "content_block_delta":
+            guard turn.continuation != nil, event.delta?.type == "text_delta",
+                  let text = event.delta?.text else { return }
+            turn.sawText = true
+            appendText(text, to: turn)
+        case "content_block_stop", "message_stop":
+            guard turn.continuation != nil else { return }
+            flushAssembler(of: turn)
         default: break
         }
     }
@@ -415,20 +573,42 @@ public actor ClaudeSession: BrainSession {
                 recordedTurnUsages[turn.id + 1] = merged
             }
         case "content_block_delta":
-            guard let delta = event["delta"] as? [String: Any], delta["type"] as? String == "text_delta",
-                  let text = delta["text"] as? String else { return }
+            guard turn.continuation != nil, let delta = event["delta"] as? [String: Any],
+                  delta["type"] as? String == "text_delta", let text = delta["text"] as? String else { return }
             turn.sawText = true
-            for line in turn.assembler.append(text) { handle(line, in: turn) }
+            appendText(text, to: turn)
         case "content_block_stop", "message_stop":
-            if let line = turn.assembler.flush() { handle(line, in: turn) }
+            guard turn.continuation != nil else { return }
+            flushAssembler(of: turn)
         default: break
         }
     }
 
-    private func handle(_ line: String, in turn: Turn) {
+    private func appendText(_ text: String, to turn: Turn) {
+        var assembler = turn.assembler
+        turn.assembler = StreamingLineBuffer()
+        assembler.append(text) { slice in
+            self.handle(slice, in: turn)
+            return turn.continuation != nil
+        }
+        if turn.continuation != nil {
+            turn.assembler = assembler
+        }
+    }
+
+    private func flushAssembler(of turn: Turn) {
+        var assembler = turn.assembler
+        turn.assembler = StreamingLineBuffer()
+        assembler.flush { slice in
+            self.handle(slice, in: turn)
+        }
+    }
+
+    private func handle(_ utf8Line: UnsafeBufferPointer<UInt8>, in turn: Turn) {
         guard let continuation = turn.continuation else { return }
         do {
-            switch try PlanLine.parse(line, index: turn.steps, maxSteps: maxSteps, imageSize: turn.imageSize) {
+            switch try StreamedPlanLine.parse(utf8Bytes: utf8Line, index: turn.steps, maxSteps: maxSteps,
+                                              kind: .claudeCode, imageSize: turn.imageSize, decoder: decoder) {
             case .skip: break
             case .step(let step):
                 turn.steps += 1
@@ -453,11 +633,24 @@ public actor ClaudeSession: BrainSession {
         end(turn, reply: plan.reply, more: plan.more)
     }
 
+    private func decodePlan(from object: [String: Any], imageSize: CGSize?) throws -> Plan {
+        let data: Data
+        do { data = try JSONSerialization.data(withJSONObject: object) } catch {
+            throw SuperdiveError.invalidOutput("\(HarnessKind.claudeCode.label) returned a plan that isn't JSON.")
+        }
+        var decoded: Plan
+        do { decoded = try decoder.decode(Plan.self, from: data) } catch {
+            throw SuperdiveError.invalidOutput("\(HarnessKind.claudeCode.label) returned a plan Superdive can't read.")
+        }
+        return try StreamedPlanLine.validatePlan(&decoded, maxSteps: maxSteps, imageSize: imageSize)
+    }
+
     /// Detaches the turn before yielding `.end`, so a consumer that stops right at `.end` doesn't interrupt a turn
     /// that already answered.
     private func end(_ turn: Turn, reply: String?, more: Bool) {
         turn.timer?.cancel()
         turn.timer = nil
+        turn.assembler.reset()
         guard let continuation = turn.continuation else { return }
         turn.continuation = nil
         continuation.onTermination = nil
@@ -468,33 +661,35 @@ public actor ClaudeSession: BrainSession {
     private func recentStderr() -> Data {
         let kept = process.stderr()
         let fresh = max(0, min(kept.count, process.stderrCount - stderrMark))
-        return Data(kept.suffix(fresh))
+        guard fresh > 0 else { return Data() }
+        return fresh == kept.count ? kept : Data(kept.suffix(fresh))
     }
 
     private func result(_ object: [String: Any]) {
-        guard !queue.isEmpty else { return }
-        let turn = queue.removeFirst()
+        guard let turn = queue.popFirst() else { return }
         turn.interruptTimer?.cancel()
         turn.interruptTimer = nil
         if turn.interrupted { interruptedResults.append(object["subtype"] as? String ?? "") }
         let isError = (object["is_error"] as? Bool ?? false) || ((object["subtype"] as? String ?? "success") != "success")
-        let turnStderr = recentStderr()
         if !isError { stderrMark = process.stderrCount }
         if let usage = ClaudeCodeBrain.usage(in: object) {
             if !isError || usage.inputTokens > 0 || usage.outputTokens > 0 {
                 lastUsage = usage
                 telemetrySink.yield(.usage(usage, duration: ClaudeCodeBrain.duration(in: object)))
             }
-        }
-        if !turn.interrupted, let usage = Self.parseUsage(object["usage"] as? [String: Any]) {
-            recordedTurnUsages[turn.id + 1] = usage
+            if !turn.interrupted {
+                recordedTurnUsages[turn.id + 1] = usage
+            }
         }
         if queue.isEmpty { wakeTelemetryWaiters() }
-        guard turn.continuation != nil else { return } // already ended, failed, superseded or dropped
-        if let error = ClaudeCodeBrain.resultError(object, stderr: turnStderr, model: model) {
+        guard turn.continuation != nil else {
+            turn.assembler.reset()
+            return // already ended, failed, superseded or dropped
+        }
+        if isError, let error = ClaudeCodeBrain.resultError(object, stderr: recentStderr(), model: model) {
             return finish(turn, throwing: error)
         }
-        if let line = turn.assembler.flush() { handle(line, in: turn) }
+        flushAssembler(of: turn)
         if turn.continuation != nil, !turn.sawText {
             // No partial messages arrived: read the final answer instead.
             let text = object["result"] as? String
@@ -502,13 +697,19 @@ public actor ClaudeSession: BrainSession {
                 ?? text.flatMap(HarnessJSON.extractObject).flatMap { $0["steps"] is [Any] ? $0 : nil }
             if let whole {
                 do {
-                    deliver(try PlanDecoding.plan(from: whole, kind: .claudeCode, maxSteps: maxSteps,
-                                                  imageSize: turn.imageSize), to: turn)
+                    deliver(try decodePlan(from: whole, imageSize: turn.imageSize), to: turn)
                 } catch {
                     finish(turn, throwing: error)
                 }
             } else if let text {
-                for line in text.split(whereSeparator: PlanLineAssembler.isLineBreak) { handle(String(line), in: turn) }
+                var fallback = StreamingLineBuffer()
+                fallback.append(text) { slice in
+                    self.handle(slice, in: turn)
+                    return turn.continuation != nil
+                }
+                if turn.continuation != nil {
+                    fallback.flush { slice in self.handle(slice, in: turn) }
+                }
             }
         }
         guard turn.continuation != nil else { return }
@@ -521,11 +722,14 @@ public actor ClaudeSession: BrainSession {
         let stderr = String(decoding: recentStderr(), as: UTF8.self)
         let error = HarnessErrors.classify(stderr, kind: .claudeCode, model: model, markers: .claude)
         failure = error
-        for turn in queue {
+        queue.forEach { turn in
             turn.stopTimers()
             finish(turn, throwing: error)
         }
-        queue = []
+        queue.removeAll()
+        sentTask = nil
+        sentHeard = nil
+        sentRouteContext = nil
         wakeTelemetryWaiters()
         telemetrySink.finish()
     }
@@ -540,13 +744,14 @@ public actor ClaudeSession: BrainSession {
     /// read the wrong output: the turns still being read fail with a timeout and the session closes.
     private func interruptTimedOut(_ id: Int) async {
         guard queue.contains(where: { $0.id == id }) else { return }
-        for turn in queue { finish(turn, throwing: SuperdiveError.timeout(HarnessKind.claudeCode.label)) }
+        queue.forEach { finish($0, throwing: SuperdiveError.timeout(HarnessKind.claudeCode.label)) }
         await close()
     }
 
     private func finish(_ turn: Turn, throwing error: (any Error)?) {
         turn.timer?.cancel()
         turn.timer = nil
+        turn.assembler.reset()
         guard let continuation = turn.continuation else { return }
         turn.continuation = nil
         if let error { continuation.finish(throwing: error) } else { continuation.finish() }
@@ -566,6 +771,22 @@ public actor ClaudeSession: BrainSession {
         let cacheRead = HarnessJSON.int(object["cache_read_input_tokens"])
         let cacheWrite = HarnessJSON.int(object["cache_creation_input_tokens"])
         let output = HarnessJSON.int(object["output_tokens"])
+        return mergeUsageCounts(existing, rawInput: rawInput, cacheRead: cacheRead, cacheWrite: cacheWrite, output: output)
+    }
+
+    private static func mergeUsage(_ existing: BrainUsage?, with usage: ClaudeStreamEnvelope.Usage?) -> BrainUsage? {
+        guard let usage else { return existing }
+        return mergeUsageCounts(existing, rawInput: usage.inputTokens, cacheRead: usage.cacheReadInputTokens,
+                                cacheWrite: usage.cacheCreationInputTokens, output: usage.outputTokens)
+    }
+
+    private static func mergeUsageCounts(
+        _ existing: BrainUsage?,
+        rawInput: Int?,
+        cacheRead: Int?,
+        cacheWrite: Int?,
+        output: Int?
+    ) -> BrainUsage? {
         guard rawInput != nil || cacheRead != nil || cacheWrite != nil || output != nil else { return existing }
 
         let hasInputFields = rawInput != nil || cacheRead != nil || cacheWrite != nil
@@ -578,6 +799,528 @@ public actor ClaudeSession: BrainSession {
             cacheWriteInput: cacheWriteInput,
             output: output ?? existing?.output ?? 0
         )
+    }
+}
+
+private struct ClaudeStreamEnvelope: Decodable {
+    let type: String?
+    let event: Event?
+
+    struct Event: Decodable {
+        let type: String?
+        let delta: Delta?
+        let message: Message?
+        let usage: Usage?
+
+        private enum CodingKeys: String, CodingKey { case type, delta, message, usage }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try? c.decodeIfPresent(String.self, forKey: .type)
+            switch type {
+            case "content_block_delta":
+                delta = try? c.decodeIfPresent(Delta.self, forKey: .delta)
+                message = nil
+                usage = nil
+            case "message_start":
+                delta = nil
+                message = try? c.decodeIfPresent(Message.self, forKey: .message)
+                usage = nil
+            case "message_delta":
+                delta = nil
+                message = nil
+                usage = try? c.decodeIfPresent(Usage.self, forKey: .usage)
+            default:
+                delta = nil
+                message = nil
+                usage = nil
+            }
+        }
+    }
+
+    struct Delta: Decodable {
+        let type: String?
+        let text: String?
+
+        private enum CodingKeys: String, CodingKey { case type, text }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try? c.decodeIfPresent(String.self, forKey: .type)
+            text = type == "text_delta" ? (try? c.decodeIfPresent(String.self, forKey: .text)) : nil
+        }
+    }
+
+    struct Message: Decodable {
+        let usage: Usage?
+
+        private enum CodingKeys: String, CodingKey { case usage }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            usage = try? c.decodeIfPresent(Usage.self, forKey: .usage)
+        }
+    }
+
+    struct Usage: Decodable {
+        let inputTokens: Int?
+        let cacheReadInputTokens: Int?
+        let cacheCreationInputTokens: Int?
+        let outputTokens: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case inputTokens = "input_tokens"
+            case cacheReadInputTokens = "cache_read_input_tokens"
+            case cacheCreationInputTokens = "cache_creation_input_tokens"
+            case outputTokens = "output_tokens"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            inputTokens = Self.decodeInt(c, forKey: .inputTokens)
+            cacheReadInputTokens = Self.decodeInt(c, forKey: .cacheReadInputTokens)
+            cacheCreationInputTokens = Self.decodeInt(c, forKey: .cacheCreationInputTokens)
+            outputTokens = Self.decodeInt(c, forKey: .outputTokens)
+        }
+
+        private static func decodeInt(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Int? {
+            guard c.contains(key) else { return nil }
+            if let value = try? c.decodeIfPresent(Int.self, forKey: key) { return value }
+            if let value = try? c.decodeIfPresent(Double.self, forKey: key), value.isFinite {
+                return Int(exactly: value.rounded(.towardZero))
+            }
+            return nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case type, event }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type = try? c.decodeIfPresent(String.self, forKey: .type)
+        event = type == "stream_event" ? (try? c.decodeIfPresent(Event.self, forKey: .event)) : nil
+    }
+}
+
+/// Shared zero-copy UTF-8 inspection, lone-surrogate sanitization, and JSON string escaping helpers for streaming
+/// subprocess sessions (`ClaudeSession`, `CodexSession`, `CodexAppServer`).
+enum BrainStreamIO {
+    static let unicodeEscapeNeedle: [UInt8] = Array("\\u".utf8)
+    private static let uppercaseHex: [UInt8] = Array("0123456789ABCDEF".utf8)
+    private static let surrogateSentinelPrefix: [UInt8] = Array("\\uFDD0".utf8)
+
+    @inline(__always)
+    static func withUTF8Bytes<R>(_ string: String, _ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+        if let result = try string.utf8.withContiguousStorageIfAvailable(body) {
+            return result
+        }
+        var copy = string
+        return try copy.withUTF8(body)
+    }
+
+    @inline(__always)
+    static func withNoCopyData<R>(_ bytes: UnsafeBufferPointer<UInt8>, _ body: (Data) throws -> R) rethrows -> R {
+        guard let base = bytes.baseAddress, !bytes.isEmpty else {
+            return try body(Data())
+        }
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: bytes.count, deallocator: .none)
+        return try body(data)
+    }
+
+    @inline(__always)
+    static func utf8Contains(_ haystack: UnsafeBufferPointer<UInt8>, _ needle: [UInt8]) -> Bool {
+        let n = needle.count
+        let h = haystack.count
+        guard n > 0, h >= n else { return false }
+        let first = needle[0]
+        let last = needle[n - 1]
+        let limit = h - n
+        var i = 0
+        while i <= limit {
+            if haystack[i] == first && haystack[i + n - 1] == last {
+                var match = true
+                var j = 1
+                while j < n - 1 {
+                    if haystack[i + j] != needle[j] {
+                        match = false
+                        break
+                    }
+                    j += 1
+                }
+                if match { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Rewrites lone `\uD800`–`\uDFFF` surrogate escapes directly in UTF-8 bytes into `\uFDD0XXXX` without any
+    /// intermediate `String` round-trip. Returns `nil` when no lone surrogate escape is present.
+    static func sanitizingLoneSurrogates(_ bytes: UnsafeBufferPointer<UInt8>) -> Data? {
+        guard utf8Contains(bytes, unicodeEscapeNeedle) else { return nil }
+        @inline(__always)
+        func hexNibble(_ byte: UInt8) -> UInt32? {
+            switch byte {
+            case 0x30...0x39: UInt32(byte - 0x30)
+            case 0x41...0x46: UInt32(byte - 0x41 + 10)
+            case 0x61...0x66: UInt32(byte - 0x61 + 10)
+            default: nil
+            }
+        }
+        @inline(__always)
+        func hex4(at start: Int) -> UInt32? {
+            guard start + 3 < bytes.count,
+                  let a = hexNibble(bytes[start]),
+                  let b = hexNibble(bytes[start + 1]),
+                  let c = hexNibble(bytes[start + 2]),
+                  let d = hexNibble(bytes[start + 3]) else { return nil }
+            return (a << 12) | (b << 8) | (c << 4) | d
+        }
+        var output = Data()
+        let count = bytes.count
+        var replaced = false
+        var chunkStart = 0
+        var index = 0
+        while index < count {
+            guard bytes[index] == 0x5C, index + 1 < count else {
+                index += 1
+                continue
+            }
+            guard bytes[index + 1] == 0x75, let value = hex4(at: index + 2) else {
+                index += 2
+                continue
+            }
+            if (0xD800...0xDBFF).contains(value), index + 11 < count,
+               bytes[index + 6] == 0x5C, bytes[index + 7] == 0x75,
+               let low = hex4(at: index + 8), (0xDC00...0xDFFF).contains(low) {
+                index += 12
+            } else if (0xD800...0xDFFF).contains(value) {
+                if !replaced {
+                    output.reserveCapacity(count + 16)
+                    replaced = true
+                }
+                if index > chunkStart, let base = bytes.baseAddress {
+                    output.append(base.advanced(by: chunkStart), count: index - chunkStart)
+                }
+                output.append(contentsOf: surrogateSentinelPrefix)
+                output.append(uppercaseHex[Int((value >> 12) & 0xF)])
+                output.append(uppercaseHex[Int((value >> 8) & 0xF)])
+                output.append(uppercaseHex[Int((value >> 4) & 0xF)])
+                output.append(uppercaseHex[Int(value & 0xF)])
+                index += 6
+                chunkStart = index
+            } else {
+                index += 6
+            }
+        }
+        guard replaced else { return nil }
+        if count > chunkStart, let base = bytes.baseAddress {
+            output.append(base.advanced(by: chunkStart), count: count - chunkStart)
+        }
+        return output
+    }
+
+    static func decodeAllowingLoneSurrogates<T: Decodable>(
+        _ type: T.Type,
+        from bytes: UnsafeBufferPointer<UInt8>,
+        using decoder: JSONDecoder
+    ) -> T? {
+        if let sanitized = sanitizingLoneSurrogates(bytes) {
+            return try? decoder.decode(type, from: sanitized)
+        }
+        return withNoCopyData(bytes, { try? decoder.decode(type, from: $0) })
+    }
+
+    static func jsonObjectAllowingLoneSurrogates(from bytes: UnsafeBufferPointer<UInt8>) -> [String: Any]? {
+        if let value = withNoCopyData(bytes, { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) }),
+           let object = value as? [String: Any] {
+            return object
+        }
+        guard let sanitized = sanitizingLoneSurrogates(bytes),
+              let value = try? JSONSerialization.jsonObject(with: sanitized, options: [.fragmentsAllowed]) else { return nil }
+        return value as? [String: Any]
+    }
+
+    /// Appends the JSON-escaped UTF-8 contents of `string` (without surrounding quotes, leaving `/` unescaped).
+    static func appendJSONEscapedContents(of string: String, to data: inout Data) {
+        withUTF8Bytes(string) { bytes in
+            let count = bytes.count
+            var chunkStart = 0
+            var i = 0
+            while i < count {
+                let b = bytes[i]
+                if b >= 0x20 && b != 0x22 && b != 0x5C {
+                    i += 1
+                    continue
+                }
+                if i > chunkStart, let base = bytes.baseAddress {
+                    data.append(base.advanced(by: chunkStart), count: i - chunkStart)
+                }
+                switch b {
+                case 0x22: data.append(contentsOf: [0x5C, 0x22]) // \"
+                case 0x5C: data.append(contentsOf: [0x5C, 0x5C]) // \\
+                case 0x08: data.append(contentsOf: [0x5C, 0x62]) // \b
+                case 0x09: data.append(contentsOf: [0x5C, 0x74]) // \t
+                case 0x0A: data.append(contentsOf: [0x5C, 0x6E]) // \n
+                case 0x0C: data.append(contentsOf: [0x5C, 0x66]) // \f
+                case 0x0D: data.append(contentsOf: [0x5C, 0x72]) // \r
+                default:
+                    data.append(contentsOf: [
+                        0x5C, 0x75, 0x30, 0x30,
+                        uppercaseHex[Int(b >> 4)],
+                        uppercaseHex[Int(b & 0x0F)],
+                    ])
+                }
+                i += 1
+                chunkStart = i
+            }
+            if count > chunkStart, let base = bytes.baseAddress {
+                data.append(base.advanced(by: chunkStart), count: count - chunkStart)
+            }
+        }
+    }
+}
+
+/// Cursor-based O(N) UTF-8 line buffer for streaming plan deltas with amortized compaction and capacity shrinking.
+struct StreamingLineBuffer {
+    private static let maxRetainedCapacity = 4096
+    private static let compactThreshold = 4096
+
+    private var buffer: [UInt8] = []
+    private var readCursor = 0
+    private var scanCursor = 0
+    /// Whether the currently accumulating line has seen `0xEF` (the UTF-8 lead byte of `HarnessJSON.surrogateSentinel`).
+    private var currentLineSawEF = false
+
+    /// Appends a streamed text delta and invokes `onLine` for each candidate JSON line (trimmed UTF-8 slice).
+    /// Returning `false` from `onLine` stops processing remaining lines in this chunk and releases the buffer.
+    mutating func append(_ text: String, onLine: (UnsafeBufferPointer<UInt8>) -> Bool) {
+        guard !text.isEmpty else { return }
+        buffer.append(contentsOf: text.utf8)
+
+        var stopped = false
+        while scanCursor < buffer.count {
+            let byte = buffer[scanCursor]
+            if byte == 0x0A || byte == 0x0D {
+                let lineStart = readCursor
+                let lineEnd = scanCursor
+                let sawEF = currentLineSawEF
+                currentLineSawEF = false
+
+                var nextCursor = scanCursor + 1
+                if byte == 0x0D && nextCursor < buffer.count && buffer[nextCursor] == 0x0A {
+                    nextCursor += 1
+                }
+                readCursor = nextCursor
+                scanCursor = nextCursor
+
+                if !emitLine(from: lineStart, to: lineEnd, sawEF: sawEF, onLine: onLine) {
+                    stopped = true
+                    break
+                }
+            } else {
+                if byte == 0xEF { currentLineSawEF = true }
+                scanCursor += 1
+            }
+        }
+
+        if stopped {
+            reset()
+        } else {
+            compactIfNeeded()
+        }
+    }
+
+    /// Emits any remaining incomplete line and releases all buffered storage.
+    mutating func flush(onLine: (UnsafeBufferPointer<UInt8>) -> Void) {
+        guard readCursor < buffer.count else {
+            reset()
+            return
+        }
+        let lineStart = readCursor
+        let lineEnd = buffer.count
+        let sawEF = currentLineSawEF
+        _ = emitLine(from: lineStart, to: lineEnd, sawEF: sawEF) { bytes in
+            onLine(bytes)
+            return true
+        }
+        reset()
+    }
+
+    mutating func reset() {
+        buffer.removeAll(keepingCapacity: false)
+        readCursor = 0
+        scanCursor = 0
+        currentLineSawEF = false
+    }
+
+    private func emitLine(
+        from rawStart: Int,
+        to rawEnd: Int,
+        sawEF: Bool,
+        onLine: (UnsafeBufferPointer<UInt8>) -> Bool
+    ) -> Bool {
+        var start = rawStart
+        var end = rawEnd
+        while start < end && Self.isASCIIWhitespace(buffer[start]) { start += 1 }
+        while end > start && Self.isASCIIWhitespace(buffer[end - 1]) { end -= 1 }
+        guard start < end else { return true }
+
+        let first = buffer[start]
+        if first < 0x80 && first != 0x7B {
+            return true
+        }
+
+        if !sawEF && first == 0x7B && buffer[end - 1] < 0x80 {
+            return buffer.withUnsafeBufferPointer { full in
+                let slice = UnsafeBufferPointer(rebasing: full[start..<end])
+                return onLine(slice)
+            }
+        }
+
+        var line = String(decoding: buffer[start..<end], as: UTF8.self)
+        if sawEF {
+            line = PlanLineAssembler.repairingSurrogates(line)
+        }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{") else { return true }
+        return BrainStreamIO.withUTF8Bytes(trimmed, onLine)
+    }
+
+    private mutating func compactIfNeeded() {
+        if readCursor == buffer.count {
+            readCursor = 0
+            scanCursor = 0
+            if buffer.capacity > Self.maxRetainedCapacity {
+                buffer.removeAll(keepingCapacity: false)
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+        } else if readCursor >= Self.compactThreshold && readCursor * 2 >= buffer.count {
+            buffer.removeSubrange(0..<readCursor)
+            scanCursor -= readCursor
+            readCursor = 0
+        }
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0B || byte == 0x0C || byte == 0x0A || byte == 0x0D
+    }
+}
+
+/// Single-pass plan-line decoder using a reused `JSONDecoder`, avoiding `JSONSerialization` bridging and re-serialization.
+enum StreamedPlanLine {
+    private enum Decoded {
+        case end(reply: String?, more: Bool)
+        case malformedEnd
+        case plan(Plan)
+        case malformedPlan
+        case step(Step)
+        case invalidStep
+    }
+
+    private struct Envelope: Decodable {
+        let decoded: Decoded
+
+        private enum Keys: String, CodingKey {
+            case end, reply, more, kind, steps, keys, key, path, points
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: Keys.self)
+            if let isEnd = try? container.decodeIfPresent(Bool.self, forKey: .end), isEnd {
+                let more: Bool
+                let reply: String?
+                do {
+                    more = try container.decodeIfPresent(Bool.self, forKey: .more) ?? false
+                    reply = try container.decodeIfPresent(String.self, forKey: .reply)
+                } catch {
+                    decoded = .malformedEnd
+                    return
+                }
+                let trimmed = reply?.trimmingCharacters(in: .whitespacesAndNewlines)
+                decoded = .end(reply: trimmed?.isEmpty == false ? trimmed : nil, more: more)
+                return
+            }
+            if !container.contains(.kind), (try? container.nestedUnkeyedContainer(forKey: .steps)) != nil {
+                do {
+                    decoded = .plan(try Plan(from: decoder))
+                } catch {
+                    decoded = .malformedPlan
+                }
+                return
+            }
+            do {
+                var step = try Step(from: decoder)
+                if !container.contains(.keys), let key = try container.decodeIfPresent(String.self, forKey: .key) {
+                    step.keys = key
+                }
+                if !container.contains(.path),
+                   let points = (try? container.decodeIfPresent([[Double]].self, forKey: .points)) ?? nil {
+                    step.path = points
+                }
+                decoded = .step(step)
+            } catch {
+                decoded = .invalidStep
+            }
+        }
+    }
+
+    static func parse(
+        utf8Bytes bytes: UnsafeBufferPointer<UInt8>,
+        index: Int,
+        maxSteps: Int,
+        kind: HarnessKind,
+        imageSize: CGSize?,
+        decoder: JSONDecoder
+    ) throws -> PlanLine {
+        let envelope: Envelope
+        do {
+            envelope = try BrainStreamIO.withNoCopyData(bytes) { data in
+                try decoder.decode(Envelope.self, from: data)
+            }
+        } catch {
+            throw SuperdiveError.invalidOutput("\(kind.label) wrote a line that isn't a step.")
+        }
+        switch envelope.decoded {
+        case .end(let reply, let more):
+            return .end(reply: reply, more: more)
+        case .malformedEnd:
+            throw SuperdiveError.invalidOutput("\(kind.label) wrote an end line Superdive can't read.")
+        case .plan(var decoded):
+            return .plan(try validatePlan(&decoded, maxSteps: maxSteps, imageSize: imageSize))
+        case .malformedPlan:
+            throw SuperdiveError.invalidOutput("\(kind.label) returned a plan Superdive can't read.")
+        case .step(var step):
+            guard index < maxSteps else {
+                throw SuperdiveError.invalidOutput(PlanDecoding.describe(.tooManySteps(index + 1)))
+            }
+            do { step = try step.inFractions(of: imageSize) } catch let error as PlanError {
+                throw SuperdiveError.invalidOutput(PlanDecoding.describe(error.atStep(index)))
+            }
+            return .step(try StepValidation.validated(step, index: index))
+        case .invalidStep:
+            guard index < maxSteps else {
+                throw SuperdiveError.invalidOutput(PlanDecoding.describe(.tooManySteps(index + 1)))
+            }
+            throw SuperdiveError.invalidOutput("step \(index + 1) of the plan isn't a step Superdive can read")
+        }
+    }
+
+    static func validatePlan(_ decoded: inout Plan, maxSteps: Int, imageSize: CGSize?) throws -> Plan {
+        let validated: Plan
+        do {
+            for (index, step) in decoded.steps.enumerated() {
+                do { decoded.steps[index] = try step.inFractions(of: imageSize) } catch let error as PlanError {
+                    throw error.atStep(index)
+                }
+            }
+            validated = try decoded.validated(maxSteps: maxSteps)
+        } catch let error as PlanError {
+            throw SuperdiveError.invalidOutput(PlanDecoding.describe(error))
+        }
+        return try StepValidation.validated(validated)
     }
 }
 

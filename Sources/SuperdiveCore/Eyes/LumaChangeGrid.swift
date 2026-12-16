@@ -49,6 +49,66 @@ public struct CellChangeMask: Sendable, Equatable {
         }
     }
 
+    /// Unions all changed cells from `other` into this mask and recalculates `changedCount`.
+    public mutating func formUnion(_ other: CellChangeMask) {
+        var total = 0
+        for row in 0..<Self.rows {
+            let combined = rowBits[row] | other.rowBits[row]
+            rowBits[row] = combined
+            total += combined.nonzeroBitCount
+        }
+        changedCount = total
+    }
+
+    /// Returns the bounding rectangle (in global CoreGraphics points on `displayFrame`) covering all set cells,
+    /// expanded on each side by `paddingFraction` of `displayFrame`'s width/height and clamped cleanly to `displayFrame`.
+    /// Returns `nil` when `changedCount == 0` or `displayFrame` has non-positive dimensions.
+    public func dirtyBoundingRect(in displayFrame: CGRect, paddingFraction: CGFloat = 0.04) -> CGRect? {
+        guard changedCount > 0, !displayFrame.isNull, displayFrame.size.width > 0, displayFrame.size.height > 0 else {
+            return nil
+        }
+
+        var unionCols: UInt64 = 0
+        var minRow = Self.rows
+        var maxRow = -1
+        for row in 0..<Self.rows {
+            let word = rowBits[row]
+            if word != 0 {
+                if minRow == Self.rows {
+                    minRow = row
+                }
+                maxRow = row
+                unionCols |= word
+            }
+        }
+
+        guard unionCols != 0, minRow <= maxRow else { return nil }
+
+        let minCol = unionCols.trailingZeroBitCount
+        let maxCol = (Self.columns - 1) - unionCols.leadingZeroBitCount
+
+        let rawMinX = displayFrame.minX + (CGFloat(minCol) * displayFrame.width) / CGFloat(Self.columns)
+        let rawMaxX = displayFrame.minX + (CGFloat(maxCol + 1) * displayFrame.width) / CGFloat(Self.columns)
+        let rawMinY = displayFrame.minY + (CGFloat(minRow) * displayFrame.height) / CGFloat(Self.rows)
+        let rawMaxY = displayFrame.minY + (CGFloat(maxRow + 1) * displayFrame.height) / CGFloat(Self.rows)
+
+        let pad = max(CGFloat(0), paddingFraction)
+        let padX = pad * displayFrame.width
+        let padY = pad * displayFrame.height
+
+        let minX = max(displayFrame.minX, rawMinX - padX)
+        let maxX = min(displayFrame.maxX, rawMaxX + padX)
+        let minY = max(displayFrame.minY, rawMinY - padY)
+        let maxY = min(displayFrame.maxY, rawMaxY + padY)
+
+        return CGRect(
+            x: minX,
+            y: minY,
+            width: max(0, maxX - minX),
+            height: max(0, maxY - minY)
+        )
+    }
+
     /// Returns `true` if any set cell intersects `region` (in global CoreGraphics points on `displayFrame`).
     public func intersects(region: CGRect, in displayFrame: CGRect) -> Bool {
         guard changedCount > 0 else { return false }
@@ -253,6 +313,7 @@ public struct ChangeHistory: Sendable {
     private var entries: [FrameChangeRecord] = []
     public private(set) var lastAnyChangeSequence: UInt64 = 0
     private var lastDisplaySwitchSequence: UInt64 = 0
+    private var hasWrapped: Bool = false
     private var currentDisplayFrame: CGRect = .zero
     private var cellLastChangedSequence: [UInt64]
 
@@ -283,6 +344,7 @@ public struct ChangeHistory: Sendable {
 
         if entries.count >= capacity {
             entries.removeFirst()
+            hasWrapped = true
         }
         entries.append(entry)
 
@@ -319,10 +381,42 @@ public struct ChangeHistory: Sendable {
         entries.removeAll(keepingCapacity: true)
         lastAnyChangeSequence = 0
         lastDisplaySwitchSequence = 0
+        hasWrapped = false
         currentDisplayFrame = .zero
         for i in cellLastChangedSequence.indices {
             cellLastChangedSequence[i] = 0
         }
+    }
+
+    /// Returns the padded bounding rectangle (in global CoreGraphics points on `displayFrame`) covering all
+    /// changed cells across entries with `entry.sequence > sequence`, or `nil` when no cells changed.
+    ///
+    /// Returns the full `displayFrame` when a display switch happened after `sequence` or the ring buffer
+    /// wrapped before `sequence`.
+    public func dirtyRect(
+        since sequence: UInt64,
+        in displayFrame: CGRect,
+        paddingFraction: CGFloat = 0.04
+    ) -> CGRect? {
+        guard !displayFrame.isNull, displayFrame.width > 0, displayFrame.height > 0 else { return nil }
+
+        if lastDisplaySwitchSequence > sequence {
+            return displayFrame
+        }
+
+        if hasWrapped, let oldest = entries.first, sequence < oldest.sequence {
+            return displayFrame
+        }
+
+        var unionMask = CellChangeMask()
+        for entry in entries.reversed() {
+            if entry.sequence <= sequence { break }
+            if !entry.changedCells.isEmpty {
+                unionMask.formUnion(entry.changedCells)
+            }
+        }
+
+        return unionMask.dirtyBoundingRect(in: displayFrame, paddingFraction: paddingFraction)
     }
 
     /// Returns `true` when no luma cells changed anywhere on screen since `sequence`.

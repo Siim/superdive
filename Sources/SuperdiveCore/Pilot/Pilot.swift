@@ -19,12 +19,15 @@ public struct PilotPorts: Sendable {
     public var stage: (any Stage)?
     /// Opt-in cross-session memory store. Nil leaves memory off.
     public var memory: (any MemoryStoring)?
+    /// Tier 0 on-device screen text recognizer (Apple Vision OCR). Nil skips OCR grounding.
+    public var ocr: (any ScreenOCR)?
 
     public init(eyes: any Eyes, accessibility: any Accessibility, reflexes: any Reflexes, brain: any Brain,
                 hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog,
                 overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
                 diagnostics: (any DiagnosticSink)? = nil,
-                classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil, stage: (any Stage)? = nil) {
+                classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil, stage: (any Stage)? = nil,
+                ocr: (any ScreenOCR)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
         self.reflexes = reflexes
@@ -37,6 +40,7 @@ public struct PilotPorts: Sendable {
         self.classifyApp = classifyApp
         self.stage = stage
         self.memory = memory
+        self.ocr = ocr
     }
 }
 
@@ -5071,9 +5075,116 @@ public actor Pilot {
                 observation = try await observe(after: lastAction, detail: settings.locateDetail, display: step.display)
                 noteObserved(observation)
                 let observed = now()
+                let df = observation.frame.displayFrame
+                let nearHint: CGPoint? = {
+                    guard let at = step.at, at.count == 2 else { return nil }
+                    return CGPoint(x: df.minX + at[0] * df.width, y: df.minY + at[1] * df.height)
+                }()
+                // Tier 0 zero-VLM grounding: when Apple Vision OCR is enabled on a first-attempt non-risky target
+                // without a pre-check `doneWhen`, run AX label lookup and Vision OCR concurrently (~20–40 ms) and skip
+                // the visual VLM/Jev call entirely whenever an unambiguous, non-risky match is found.
+                var precomputedLabelled: [UIElement]? = nil
+                let needsDoneCheck = askDone && step.doneWhen != nil && (lastAction != nil || pauseCount > 0)
+                let targetIsSafeForTier0 = !step.risky
+                    && !RiskWords.isRisky(target)
+                    && !SafetyRules.isPaymentControl(label: nil, target: target)
+                if settings.visionOCREnabled, let ocr = ports.ocr, !needsDoneCheck, targetIsSafeForTier0, lookAttempt == 1 {
+                    async let fastLabelled: [UIElement] = accessibility.labelled(target, near: nearHint)
+                    async let fastOCR: [ScreenTextLine] = ocr.recognizeText(in: observation.frame)
+                    let (axFound, ocrLines) = await (fastLabelled, fastOCR)
+                    if !pendingSteers.isEmpty { return .result(.steered) }
+                    precomputedLabelled = axFound
+                    if case .one(let item) = Grounding.choose(byLabel: Grounding.actionable(axFound, display: df),
+                                                              target: target),
+                       let control = await landing(on: item, target: target),
+                       let controlLabel = control.label ?? item.label,
+                       !RiskWords.isRisky(controlLabel),
+                       !SafetyRules.isPaymentControl(label: controlLabel, target: target) {
+                        if let label = control.label, place.contradicts(label), place.score(label: label) == 0 {
+                            return .result(locateReplan("Found \(label), not \(target)."))
+                        }
+                        let groundDone = now()
+                        let box = control.frame
+                        let jevBox: JevBox? = (df.width > 0 && df.height > 0) ? JevBox(
+                            top: max(0, min(1, Double((box.minY - df.minY) / df.height))),
+                            bottom: max(0, min(1, Double((box.maxY - df.minY) / df.height))),
+                            left: max(0, min(1, Double((box.minX - df.minX) / df.width))),
+                            right: max(0, min(1, Double((box.maxX - df.minX) / df.width)))
+                        ) : nil
+                        let fastVerdict = Verdict(frameSequence: observation.frame.sequence, target: jevBox,
+                                                  targetConfidence: 1.0, targetVisible: 1.0, screen: .ready,
+                                                  screenConfidence: 1.0, screenProbabilities: [.ready: 1.0],
+                                                  risk: askRisk ? 0.0 : nil,
+                                                  targetCount: .one, latency: observed.duration(to: groundDone))
+                        checked(mark: mark)
+                        saw(observation.app, mark: mark)
+                        judged(fastVerdict, mark: mark)
+                        emit(.note("Found \(item.label ?? target) by its label"))
+                        return .found(Located(observation: observation, verdict: fastVerdict, box: box,
+                                              point: item.frame.center, element: control, pointOwner: nil,
+                                              pointLabel: nil, pickedLabel: nil, pauseMark: mark,
+                                              observeTime: start.duration(to: observed), reflexTime: .zero,
+                                              groundTime: observed.duration(to: groundDone)))
+                    }
+                    if case .matched(let line) = OCRMatch.match(target: target, in: ocrLines, near: nearHint),
+                       df.contains(line.frame.center),
+                       !RiskWords.isRisky(line.text),
+                       !SafetyRules.isPaymentControl(label: line.text, target: target),
+                       !(place.contradicts(line.text) && place.score(label: line.text) == 0) {
+                        let hit = await accessibility.actionableElement(at: line.frame.center)
+                        let hitContradicts = hit?.label.map { place.contradicts($0) && place.score(label: $0) == 0 } ?? false
+                        let hitRisky = hit?.label.map { RiskWords.isRisky($0) || SafetyRules.isPaymentControl(label: $0, target: target) } ?? false
+                        if !hitContradicts && !hitRisky {
+                            let box = line.frame
+                            let matchedControl: UIElement?
+                            if let hit,
+                               hit.frame.width <= max(box.width * 3, 240),
+                               hit.frame.height <= max(box.height * 3, 80),
+                               let hitLabel = hit.label,
+                               place.score(label: hitLabel) > 0 {
+                                matchedControl = hit
+                            } else {
+                                matchedControl = nil
+                            }
+                            let owner: String?
+                            if matchedControl == nil {
+                                if let hitOwner = hit?.ownerBundleID {
+                                    owner = hitOwner
+                                } else {
+                                    owner = await accessibility.windowOwner(at: box.center)
+                                }
+                            } else {
+                                owner = nil
+                            }
+                            let groundDone = now()
+                            let jevBox: JevBox? = (df.width > 0 && df.height > 0) ? JevBox(
+                                top: max(0, min(1, Double((box.minY - df.minY) / df.height))),
+                                bottom: max(0, min(1, Double((box.maxY - df.minY) / df.height))),
+                                left: max(0, min(1, Double((box.minX - df.minX) / df.width))),
+                                right: max(0, min(1, Double((box.maxX - df.minX) / df.width)))
+                            ) : nil
+                            let conf = Double(line.confidence)
+                            let fastVerdict = Verdict(frameSequence: observation.frame.sequence, target: jevBox,
+                                                      targetConfidence: conf, targetVisible: conf, screen: .ready,
+                                                      screenConfidence: 1.0, screenProbabilities: [.ready: 1.0],
+                                                      risk: askRisk ? 0.0 : nil,
+                                                      targetCount: .one, latency: observed.duration(to: groundDone))
+                            checked(mark: mark)
+                            saw(observation.app, mark: mark)
+                            judged(fastVerdict, mark: mark)
+                            emit(.note("Found \(line.text) via Vision OCR"))
+                            return .found(Located(observation: observation, verdict: fastVerdict, box: box,
+                                                  point: box.center, element: matchedControl, pointOwner: owner,
+                                                  pointLabel: matchedControl == nil ? line.text : nil,
+                                                  pickedLabel: nil, pauseMark: mark,
+                                                  observeTime: start.duration(to: observed), reflexTime: .zero,
+                                                  groundTime: observed.duration(to: groundDone)))
+                        }
+                    }
+                }
                 // Run AX label lookup concurrently with Jev on menu-bar targets and on the first look attempt (0 ms
                 // added latency since Jev takes ~190 ms while AX window walk is <= 80 ms).
-                let runParallelLookup = menuBar || lookAttempt == 1
+                let runParallelLookup = precomputedLabelled == nil && (menuBar || lookAttempt == 1)
                 async let parallelLabelled: [UIElement] = runParallelLookup ? accessibility.labelled(target, near: nil) : []
                 let ask = ReflexAsk(doneWhen: askDone ? step.doneWhen : nil, target: target, screen: true,
                                     risk: askRisk ? "\(step.summary), the control as it appears in `screen`" : nil, count: true)
@@ -5084,8 +5195,9 @@ public actor Pilot {
                 observeTime = start.duration(to: observed)
                 diagObserveTime = afterSettle.duration(to: observed)
                 reflexTime = observed.duration(to: answered)
-                labelled = await parallelLabelled
-                didParallelLookup = runParallelLookup
+                let parallelResult = await parallelLabelled
+                labelled = precomputedLabelled ?? parallelResult
+                didParallelLookup = precomputedLabelled != nil || runParallelLookup
                 wasPrefetched = false
             }
             let answeredSpent = spentTime(at: answered)

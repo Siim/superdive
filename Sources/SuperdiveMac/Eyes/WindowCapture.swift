@@ -82,30 +82,69 @@ private final class DisplayScaleCache: Sendable {
         cached.withLock { $0 = nil }
     }
 
-    func displays() -> [(bounds: CGRect, scale: Double)] {
+    func backingScale(of frame: CGRect) -> Double? {
+        let entries: [Entry]
         if let existing = cached.withLock({ $0 }) {
-            return existing.map { ($0.bounds, $0.scale) }
-        }
-        let fresh = Self.queryActiveDisplays()
-        if !fresh.isEmpty {
-            cached.withLock { state in
-                if state == nil {
-                    state = fresh
+            entries = existing
+        } else {
+            let fresh = Self.queryActiveDisplays()
+            if !fresh.isEmpty {
+                cached.withLock { state in
+                    if state == nil {
+                        state = fresh
+                    }
                 }
             }
+            entries = fresh
         }
-        return fresh.map { ($0.bounds, $0.scale) }
+        guard !entries.isEmpty else { return nil }
+        var bestArea: CGFloat = 0
+        var bestScale: Double?
+        for display in entries {
+            let part = frame.intersection(display.bounds)
+            guard !part.isNull, part.width > 0, part.height > 0 else { continue }
+            let area = part.width * part.height
+            if bestScale == nil || area > bestArea {
+                bestArea = area
+                bestScale = display.scale
+            }
+        }
+        return bestScale
     }
 
     private static func queryActiveDisplays() -> [Entry] {
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).compactMap { id -> Entry? in
-            guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.pixelWidth > 0 else { return nil }
-            return Entry(bounds: CGDisplayBounds(id), scale: Double(mode.pixelWidth) / Double(mode.width))
+        let fastCapacity = 16
+        return withUnsafeTemporaryAllocation(of: CGDirectDisplayID.self, capacity: fastCapacity) { buffer in
+            guard let base = buffer.baseAddress else { return [] }
+            var actual: UInt32 = 0
+            guard CGGetActiveDisplayList(UInt32(fastCapacity), base, &actual) == .success, actual > 0 else { return [] }
+            let count = Int(actual)
+            if count < fastCapacity {
+                return buildEntries(base, count: count)
+            }
+            var total: UInt32 = 0
+            guard CGGetActiveDisplayList(0, nil, &total) == .success, total > 0 else { return [] }
+            if Int(total) <= fastCapacity {
+                return buildEntries(base, count: count)
+            }
+            return withUnsafeTemporaryAllocation(of: CGDirectDisplayID.self, capacity: Int(total)) { full in
+                guard let fullBase = full.baseAddress else { return [] }
+                var fullActual: UInt32 = 0
+                guard CGGetActiveDisplayList(total, fullBase, &fullActual) == .success, fullActual > 0 else { return [] }
+                return buildEntries(fullBase, count: Int(fullActual))
+            }
         }
+    }
+
+    private static func buildEntries(_ ids: UnsafePointer<CGDirectDisplayID>, count: Int) -> [Entry] {
+        var entries: [Entry] = []
+        entries.reserveCapacity(count)
+        for index in 0..<count {
+            let id = ids[index]
+            guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.pixelWidth > 0 else { continue }
+            entries.append(Entry(bounds: CGDisplayBounds(id), scale: Double(mode.pixelWidth) / Double(mode.width)))
+        }
+        return entries
     }
 }
 
@@ -148,14 +187,23 @@ actor ScreenshotWindowSource: WindowShotSource {
     }
 
     nonisolated func frame(of windowID: UInt32) -> CGRect? {
-        server.window(windowID)?.bounds
+        if let live = server as? LiveWindowServer {
+            return live.windowGeometry(of: windowID)?.frame
+        }
+        return server.window(windowID)?.bounds
     }
 
     nonisolated func isOnScreen(_ windowID: UInt32) -> Bool? {
-        server.window(windowID)?.isOnScreen
+        if let live = server as? LiveWindowServer {
+            return live.windowGeometry(of: windowID)?.isOnScreen
+        }
+        return server.window(windowID)?.isOnScreen
     }
 
     nonisolated func windowGeometry(of windowID: UInt32) -> (frame: CGRect, isOnScreen: Bool)? {
+        if let live = server as? LiveWindowServer {
+            return live.windowGeometry(of: windowID)
+        }
         guard let window = server.window(windowID) else { return nil }
         return (window.bounds, window.isOnScreen)
     }
@@ -174,9 +222,11 @@ actor ScreenshotWindowSource: WindowShotSource {
         let buffer: SendablePixelBuffer
         do {
             buffer = try await capture(filter, size, appName)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             // The window may have closed since the filter was made: look it up again next time.
-            cached = nil
+            if cached?.id == windowID { cached = nil }
             throw Self.mapError(error, appName: appName)
         }
         return WindowShot(pixelBuffer: buffer, bufferSize: PixelSize(width: CVPixelBufferGetWidth(buffer.buffer),
@@ -205,42 +255,54 @@ actor ScreenshotWindowSource: WindowShotSource {
         } catch {
             throw mapError(error, appName: appName)
         }
-        guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
-            throw SuperdiveError.refused("\(appName)'s window closed.")
+        return try autoreleasepool {
+            guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+                throw SuperdiveError.refused("\(appName)'s window closed.")
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            return WindowFilter(filter: filter, scale: Double(filter.pointPixelScale))
         }
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        return WindowFilter(filter: filter, scale: Double(filter.pointPixelScale))
     }
 
     /// The backing scale of the display that holds most of `frame`; nil when it is on none (another Space keeps its
     /// frame on a display; a window entirely off every display falls back to the filter's).
     static func backingScale(of frame: CGRect, displays: [(bounds: CGRect, scale: Double)]) -> Double? {
-        var best: (area: CGFloat, scale: Double)?
+        var bestArea: CGFloat = 0
+        var bestScale: Double?
         for display in displays {
             let part = frame.intersection(display.bounds)
             guard !part.isNull, part.width > 0, part.height > 0 else { continue }
             let area = part.width * part.height
-            if best.map({ area > $0.area }) ?? true { best = (area, display.scale) }
+            if bestScale == nil || area > bestArea {
+                bestArea = area
+                bestScale = display.scale
+            }
         }
-        return best?.scale
+        return bestScale
     }
 
     /// `backingScale` over the active displays now: each display mode's pixels per point (cached until display change).
     static func liveBackingScale(of frame: CGRect) -> Double? {
-        let displays = DisplayScaleCache.shared.displays()
-        guard !displays.isEmpty else { return nil }
-        return backingScale(of: frame, displays: displays)
+        DisplayScaleCache.shared.backingScale(of: frame)
     }
 
     /// The live screenshot: `SCScreenshotManager` through the filter, never a stream.
     static func screenshot(_ filter: WindowFilter, size: PixelSize, appName: String) async throws -> SendablePixelBuffer {
         guard let content = filter.filter else { throw SuperdiveError.refused("Couldn't capture \(appName)'s window.") }
-        let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: content,
-                                                                       configuration: configuration(size: size))
-        guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
-            throw SuperdiveError.refused("Couldn't capture \(appName)'s window.")
+        let config = autoreleasepool { configuration(size: size) }
+        // Extract the `CVPixelBuffer` immediately inside a synchronous autoreleasepool so the `CMSampleBuffer` and any
+        // Obj-C attachments dictionary are released right away instead of lingering on cooperative pool threads.
+        let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: content, configuration: config)
+        return try extractPixelBuffer(from: sample, appName: appName)
+    }
+
+    private static func extractPixelBuffer(from sample: CMSampleBuffer, appName: String) throws -> SendablePixelBuffer {
+        try autoreleasepool {
+            guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
+                throw SuperdiveError.refused("Couldn't capture \(appName)'s window.")
+            }
+            return SendablePixelBuffer(buffer: buffer)
         }
-        return SendablePixelBuffer(buffer: buffer)
     }
 
     /// The screenshot settings: the window alone at `size`, no shadow or cursor, 420f full range BT.601 in sRGB.

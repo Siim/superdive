@@ -37,9 +37,10 @@ public enum Grounding {
     /// Floors keep coarse boxes (Jev edges come in 0.01 steps) from rejecting ordinary buttons and wide text fields;
     /// panels and windows stay far above them.
     public static func accepts(_ element: UIElement, for box: CGRect, display: CGRect = .zero) -> Bool {
-        guard element.frame.width > 0, element.frame.height > 0, element.frame.contains(box.center) else { return false }
+        let frame = element.frame
+        guard frame.width > 0, frame.height > 0, frame.contains(box.center) else { return false }
         let limit = max(4 * box.width * box.height, 48 * 48, 0.015 * display.width * display.height)
-        return element.frame.width * element.frame.height <= limit
+        return frame.width * frame.height <= limit
     }
 
     /// Small boxes get a sharper second look when no element confirms them.
@@ -70,13 +71,50 @@ public enum Grounding {
 
     // MARK: Controls found by label
 
+    private struct FrameKey: Hashable {
+        let x: CGFloat
+        let y: CGFloat
+        let w: CGFloat
+        let h: CGFloat
+
+        @inline(__always)
+        init(_ rect: CGRect) {
+            let r = (rect.size.width >= 0 && rect.size.height >= 0) ? rect : rect.standardized
+            self.x = r.origin.x == 0 ? 0 : r.origin.x
+            self.y = r.origin.y == 0 ? 0 : r.origin.y
+            self.w = r.size.width == 0 ? 0 : r.size.width
+            self.h = r.size.height == 0 ? 0 : r.size.height
+        }
+    }
+
     /// Controls found by label (`Accessibility.labelled`) that may be acted on: with a size, on the observed display
     /// and not secure. The same spot reported twice counts once: clicking either is the same click.
     public static func actionable(_ candidates: [UIElement], display: CGRect) -> [UIElement] {
+        guard !candidates.isEmpty else { return [] }
         var kept: [UIElement] = []
-        for element in candidates where !element.isSecure && element.frame.width > 0 && element.frame.height > 0
-            && element.frame.intersects(display) && !kept.contains(where: { $0.frame == element.frame }) {
-            kept.append(element)
+        kept.reserveCapacity(candidates.count)
+        if candidates.count <= 16 {
+            for element in candidates {
+                guard !element.isSecure else { continue }
+                let f = element.frame
+                guard f.width > 0, f.height > 0, f.intersects(display) else { continue }
+                var duplicate = false
+                for existing in kept where existing.frame == f {
+                    duplicate = true
+                    break
+                }
+                if !duplicate { kept.append(element) }
+            }
+        } else {
+            var seen = Set<FrameKey>(minimumCapacity: candidates.count)
+            for element in candidates {
+                guard !element.isSecure else { continue }
+                let f = element.frame
+                guard f.width > 0, f.height > 0, f.intersects(display) else { continue }
+                if seen.insert(FrameKey(f)).inserted {
+                    kept.append(element)
+                }
+            }
         }
         return kept
     }
@@ -94,19 +132,49 @@ public enum Grounding {
     /// "the Clipboard History icon in the menu bar"). `Pilot.locate` doesn't get here with such a box today: it
     /// chooses by label first (`choose(byLabel:)`, the same full fits), so this only keeps the two rules alike.
     public static func nearest(_ candidates: [UIElement], to box: CGRect, frame: Frame, target: String) -> UIElement? {
+        guard !candidates.isEmpty else { return nil }
         let display = frame.displayFrame
         let match = LabelMatch(target)
         let inBar = inMenuBar(box, display: display)
-        let reachable = candidates.filter {
-            inBar || !isMenuBarItem($0, display: display) || (match.mentionsMenuBar && fit($0, match) >= fullFit - tolerance)
-        }
-        let scored = reachable.map { (element: $0, fit: fit($0, match)) }.filter { $0.fit > 0 }
-        guard let best = scored.map(\.fit).max() else { return nil }
+        let fullThreshold = fullFit - tolerance
+        let marginThreshold = labelMargin - tolerance
         let slack = slack(around: box, display: display, floor: 0.025)
         let area = box.insetBy(dx: -slack, dy: -slack)
-        func distance(_ element: UIElement) -> CGFloat { hypot(element.frame.midX - box.midX, element.frame.midY - box.midY) }
-        return scored.filter { best - $0.fit < labelMargin - tolerance && area.contains($0.element.frame.center) }
-            .map(\.element).min { distance($0) < distance($1) }
+
+        var bestFit = 0.0
+        var inArea: [(element: UIElement, fit: Double)] = []
+
+        for element in candidates {
+            let score: Double
+            if !inBar && isMenuBarItem(element, display: display) {
+                guard match.mentionsMenuBar else { continue }
+                let s = fit(element, match)
+                guard s >= fullThreshold else { continue }
+                score = s
+            } else {
+                let s = fit(element, match)
+                guard s > 0 else { continue }
+                score = s
+            }
+            if score > bestFit { bestFit = score }
+            if bestFit - score < marginThreshold, area.contains(element.frame.center) {
+                inArea.append((element, score))
+            }
+        }
+
+        guard bestFit > 0, !inArea.isEmpty else { return nil }
+        let boxMidX = box.midX
+        let boxMidY = box.midY
+        var winner: UIElement?
+        var winnerDistance = CGFloat.infinity
+        for item in inArea where bestFit - item.fit < marginThreshold {
+            let d = hypot(item.element.frame.midX - boxMidX, item.element.frame.midY - boxMidY)
+            if winner == nil || d < winnerDistance {
+                winner = item.element
+                winnerDistance = d
+            }
+        }
+        return winner
     }
 
     /// How far below the top of a display the menu bar reaches: 24 pt, about 37 pt beside a notch, and room for a
@@ -128,7 +196,26 @@ public enum Grounding {
     /// Bar button", and "Delete Message" shares "delete" with "the Delete button": a hit labelled at more length than
     /// described is likely the control meant, so a lookup by label doesn't replace it.
     public static func label(_ label: String?, overlaps target: String) -> Bool {
-        !LabelMatch(target).content.isDisjoint(with: LabelMatch.keys(label ?? ""))
+        guard let label, !label.isEmpty else { return false }
+        let labelKeys = LabelMatch.keys(label[...])
+        guard !labelKeys.isEmpty else { return false }
+        let head = headSlice(of: target)
+        var found = false
+        if labelKeys.count <= 4 {
+            _ = LabelMatch.forEachKey(in: head) { word in
+                if !found && !LabelMatch.fillerWords.contains(word) && labelKeys.contains(word) {
+                    found = true
+                }
+            }
+        } else {
+            let labelSet = Set(labelKeys)
+            _ = LabelMatch.forEachKey(in: head) { word in
+                if !found && !LabelMatch.fillerWords.contains(word) && labelSet.contains(word) {
+                    found = true
+                }
+            }
+        }
+        return found
     }
 
     /// Roles that are passive visual content inside an enclosing control (e.g. an `AXButton`'s inner text or icon in
@@ -145,25 +232,38 @@ public enum Grounding {
     /// still places it.
     public static func lands(_ hit: UIElement, on chosen: UIElement, target: String) -> Bool {
         if hit.frame == chosen.frame { return true }
-        let area = { (rect: CGRect) in rect.width * rect.height }
-        let match = LabelMatch(target)
-        let hitLabel = hit.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasHitLabel = !(hitLabel?.isEmpty ?? true)
-        if hit.ownerBundleID == chosen.ownerBundleID,
-           hit.frame.insetBy(dx: -2, dy: -2).contains(chosen.frame),
-           area(hit.frame) <= 4 * area(chosen.frame),
-           match.score(label: hit.label) > 0 {
-            return true
-        }
+        guard hit.ownerBundleID == chosen.ownerBundleID else { return false }
+
+        let hitFrame = hit.frame
+        let chosenFrame = chosen.frame
+        let enclosingGeometry = hitFrame.insetBy(dx: -2, dy: -2).contains(chosenFrame)
+            && hitFrame.width * hitFrame.height <= 4 * chosenFrame.width * chosenFrame.height
+
+        let isPassiveInnerCandidate: Bool
         if !passiveChildRoles.contains(chosen.role),
-           hit.frame.width > 0, hit.frame.height > 0,
-           chosen.frame.insetBy(dx: -2, dy: -2).contains(hit.frame),
-           hit.ownerBundleID == chosen.ownerBundleID,
-           !match.contradicts(hit.label) {
-            if passiveChildRoles.contains(hit.role) { return true }
-            if passiveWrapperRoles.contains(hit.role), !hasHitLabel { return true }
+           hitFrame.width > 0, hitFrame.height > 0,
+           chosenFrame.insetBy(dx: -2, dy: -2).contains(hitFrame) {
+            if passiveChildRoles.contains(hit.role) {
+                isPassiveInnerCandidate = true
+            } else if passiveWrapperRoles.contains(hit.role) {
+                isPassiveInnerCandidate = hit.label.map { LabelMatch.trimWhitespace($0[...]).isEmpty } ?? true
+            } else {
+                isPassiveInnerCandidate = false
+            }
+        } else {
+            isPassiveInnerCandidate = false
         }
-        return false
+
+        guard enclosingGeometry || isPassiveInnerCandidate else { return false }
+        let match = LabelMatch(target)
+        if enclosingGeometry && isPassiveInnerCandidate {
+            let eval = match.evaluate(label: hit.label, identifier: nil)
+            return eval.score > 0 || !eval.wholeContradicts
+        }
+        if enclosingGeometry {
+            return match.score(label: hit.label) > 0
+        }
+        return !match.contradicts(hit.label)
     }
 
     /// Which control found by label to act on when Jev gave no usable box.
@@ -179,10 +279,17 @@ public enum Grounding {
     /// control meant may simply not be there. Several full fits, even a whole label and the name before a comma
     /// ("Wi‑Fi" and "Wi‑Fi, connected"), are `.several`.
     public static func choose(byLabel candidates: [UIElement], target: String) -> LabelChoice {
+        guard !candidates.isEmpty else { return .none }
         let match = LabelMatch(target)
-        let full = candidates.filter { fit($0, match) >= fullFit - tolerance }
-        guard let first = full.first else { return .none }
-        return full.count == 1 ? .one(first) : .several
+        let threshold = fullFit - tolerance
+        var found: UIElement?
+        for element in candidates {
+            if fit(element, match) >= threshold {
+                if found != nil { return .several }
+                found = element
+            }
+        }
+        return found.map(LabelChoice.one) ?? .none
     }
 
     /// Minimum superset score for `chooseWindowFallback(byLabel:target:)` to accept a window control whose aria-label
@@ -194,23 +301,37 @@ public enum Grounding {
     /// may name a menu-bar item, checks exact/full fits first (`>= fullFit`), and only if none exist falls back to
     /// strong superset fits (`!match.content.isEmpty`, `>= strongSupersetFit`, covering every content word of `target`).
     public static func chooseWindowFallback(byLabel candidates: [UIElement], target: String) -> LabelChoice {
+        guard !candidates.isEmpty else { return .none }
         let match = LabelMatch(target)
         let allowMenuBar = match.mentionsMenuBar || match.mayNameMenuBarItem
-        let eligible = allowMenuBar ? candidates : candidates.filter { $0.role != "AXMenuBarItem" }
-        let scored = eligible.map { element -> (element: UIElement, fit: Double) in
-            let score = element.role == "AXMenuBarItem" ? fit(element, match) : match.score(label: element.label)
-            return (element, score)
+        let fullThreshold = fullFit - tolerance
+        let supersetThreshold = strongSupersetFit - tolerance
+        let checkSuperset = !match.content.isEmpty
+
+        var fullMatch: UIElement?
+        var supersetMatch: UIElement?
+        var supersetCount = 0
+
+        for element in candidates {
+            let isMenuItem = element.role == "AXMenuBarItem"
+            if isMenuItem && !allowMenuBar { continue }
+
+            let eval = match.evaluate(label: element.label, identifier: nil)
+            let score = isMenuItem ? (eval.score > 0 || eval.wholeContradicts ? eval.score : 1) : eval.score
+
+            if score >= fullThreshold {
+                if fullMatch != nil { return .several }
+                fullMatch = element
+            } else if fullMatch == nil, checkSuperset, supersetCount < 2,
+                      score >= supersetThreshold, eval.coversContent {
+                supersetCount += 1
+                if supersetMatch == nil { supersetMatch = element }
+            }
         }
-        let full = scored.filter { $0.fit >= fullFit - tolerance }
-        if let first = full.first {
-            return full.count == 1 ? .one(first.element) : .several
-        }
-        guard !match.content.isEmpty else { return .none }
-        let superset = scored.filter {
-            $0.fit >= strongSupersetFit - tolerance && match.coversContent(label: $0.element.label)
-        }
-        guard let first = superset.first else { return .none }
-        return superset.count == 1 ? .one(first.element) : .several
+
+        if let fullMatch { return .one(fullMatch) }
+        if supersetCount == 0 { return .none }
+        return supersetCount == 1 ? .one(supersetMatch!) : .several
     }
 
     static let labelMargin = 0.1
@@ -223,8 +344,8 @@ public enum Grounding {
     /// How well a control found by label fits. One whose label alone doesn't fit was matched by something not shown
     /// here (its identifier), so it counts as a full fit, unless its label contradicts the description (0).
     static func fit(_ element: UIElement, _ match: LabelMatch) -> Double {
-        let score = match.score(label: element.label)
-        return score > 0 || match.contradicts(element.label) ? score : 1
+        let eval = match.evaluate(label: element.label, identifier: nil)
+        return eval.score > 0 || eval.wholeContradicts ? eval.score : 1
     }
 
     /// Words for where a rect sits on the display, so lookalike controls can be told apart in text.
@@ -238,16 +359,241 @@ public enum Grounding {
 
     static func clamp(_ value: Double) -> Double { min(max(value, 0), 1) }
 
+    // MARK: Tokenizing & landmarks
+
+    private static let keptPunctuation: Set<Character> = ["+", "−", "-", "=", "%", "÷", "×", "/", "."]
+
+    @inline(__always)
+    static func isASCIILetter(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+    }
+
+    @inline(__always)
+    static func isASCIIAlnum(_ b: UInt8) -> Bool {
+        (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39)
+    }
+
+    @inline(__always)
+    private static func isASCIIKeptStandalone(_ b: UInt8) -> Bool {
+        switch b {
+        case 0x24, 0x25, 0x2B, 0x2D, 0x2E, 0x2F, // $ % + - . /
+             0x3C, 0x3D, 0x3E,                   // < = >
+             0x5E, 0x60, 0x7C, 0x7E,             // ^ ` | ~
+             0x00...0x08, 0x0E...0x1F, 0x7F:     // non-whitespace ASCII control chars
+            return true
+        default:
+            return false
+        }
+    }
+
+    @inline(__always)
+    static func makeLowerASCIIString(_ buf: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> String {
+        let len = end - start
+        return String(unsafeUninitializedCapacity: len) { dst in
+            for j in 0..<len {
+                var b = buf[start + j]
+                if b >= 0x41 && b <= 0x5A { b |= 0x20 }
+                dst[j] = b
+            }
+            return len
+        }
+    }
+
+    @inline(__always)
+    private static func makeLowerASCIIWord(
+        _ buf: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        skippedHyphens: Int
+    ) -> String {
+        if skippedHyphens == 0 {
+            return makeLowerASCIIString(buf, start: start, end: end)
+        }
+        let len = (end - start) - skippedHyphens
+        return String(unsafeUninitializedCapacity: len) { dst in
+            var out = 0
+            for j in start..<end {
+                var b = buf[j]
+                if b == 0x2D { continue }
+                if b >= 0x41 && b <= 0x5A { b |= 0x20 }
+                dst[out] = b
+                out += 1
+            }
+            return out
+        }
+    }
+
+    /// Single-pass pure-ASCII tokenizer matching `words(_:)` (and `LabelMatch.joinHyphens` when `joinLetterHyphens` is
+    /// true). Returns `(succeeded: false, joinedHyphen: false)` without invoking `body` if `text` contains non-ASCII
+    /// bytes or non-contiguous storage.
+    static func forEachASCIIWord(
+        in text: Substring,
+        joinLetterHyphens: Bool,
+        body: (String) -> Bool
+    ) -> (succeeded: Bool, joinedHyphen: Bool) {
+        if text.isEmpty { return (true, false) }
+        var joinedAnyHyphen = false
+        let ok: Bool? = text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            let n = buf.count
+            var orAll: UInt8 = 0
+            for i in 0..<n { orAll |= buf[i] }
+            guard (orAll & 0x80) == 0 else { return false }
+
+            var wordStart = -1
+            var wordHyphens = 0
+            var i = 0
+            while i < n {
+                let b = buf[i]
+                if isASCIIAlnum(b) {
+                    if wordStart < 0 {
+                        wordStart = i
+                        wordHyphens = 0
+                    }
+                } else if joinLetterHyphens && b == 0x2D && i > 0 && i + 1 < n
+                            && isASCIILetter(buf[i - 1]) && isASCIILetter(buf[i + 1]) {
+                    wordHyphens += 1
+                    joinedAnyHyphen = true
+                } else {
+                    if wordStart >= 0 {
+                        let word = makeLowerASCIIWord(buf, start: wordStart, end: i, skippedHyphens: wordHyphens)
+                        wordStart = -1
+                        wordHyphens = 0
+                        if !body(word) { return true }
+                    }
+                    if isASCIIKeptStandalone(b) {
+                        let sym = String(unsafeUninitializedCapacity: 1) { dst in
+                            dst[0] = b
+                            return 1
+                        }
+                        if !body(sym) { return true }
+                    }
+                }
+                i += 1
+            }
+            if wordStart >= 0 {
+                let word = makeLowerASCIIWord(buf, start: wordStart, end: n, skippedHyphens: wordHyphens)
+                _ = body(word)
+            }
+            return true
+        }
+        return (ok == true, joinedAnyHyphen)
+    }
+
+    @inline(__always)
+    static func isInvariantNonASCIIScalar(_ v: UInt32) -> Bool {
+        if v == 0x00B7 || v == 0x00D7 || v == 0x00F7 || v == 0xF8FF { return true }
+        if v >= 0x2000 && v <= 0x206F {
+            return v != 0x200C && v != 0x200D
+        }
+        if v >= 0x2190 && v <= 0x23FF {
+            return v != 0x2260 && v != 0x226E && v != 0x226F
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func isKeptInvariantNonASCIIScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        if v == 0xF8FF || v == 0x00D7 || v == 0x00F7 { return true }
+        if v == 0x00B7 { return false }
+        let props = scalar.properties
+        if props.isWhitespace { return false }
+        switch props.generalCategory {
+        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+             .initialPunctuation, .finalPunctuation, .otherPunctuation:
+            return false
+        default:
+            return true
+        }
+    }
+
+    @inline(__always)
+    private static func makeLowerASCIISlice(_ slice: Substring) -> String {
+        if let s = slice.utf8.withContiguousStorageIfAvailable({ buf in
+            makeLowerASCIIString(buf, start: 0, end: buf.count)
+        }) {
+            return s
+        }
+        return slice.lowercased()
+    }
+
+    /// Streams words matching `words(_:)` for strings whose non-ASCII scalars are all invariant UI symbols
+    /// (dashes, bullets, ellipsis, curly quotes, arrows, math operators, macOS shortcut glyphs, Apple glyph),
+    /// avoiding both `Foundation.folding`, `String.lowercased()`, and grapheme breaking. Returns `false` without
+    /// invoking `body` if any non-ASCII scalar requires full Unicode lowercasing or folding.
+    static func forEachInvariantSymbolWord(
+        in text: Substring,
+        body: (String) -> Bool
+    ) -> Bool {
+        let scalars = text.unicodeScalars
+        for scalar in scalars {
+            let v = scalar.value
+            if v >= 0x80 && !isInvariantNonASCIIScalar(v) { return false }
+        }
+        var wordStart: String.UnicodeScalarView.Index?
+        var idx = scalars.startIndex
+        let end = scalars.endIndex
+        while idx < end {
+            let scalar = scalars[idx]
+            let v = scalar.value
+            if v < 0x80 {
+                let b = UInt8(truncatingIfNeeded: v)
+                if isASCIIAlnum(b) {
+                    if wordStart == nil { wordStart = idx }
+                } else {
+                    if let ws = wordStart {
+                        wordStart = nil
+                        if !body(makeLowerASCIISlice(Substring(scalars[ws..<idx]))) { return true }
+                    }
+                    if isASCIIKeptStandalone(b) {
+                        let sym = String(unsafeUninitializedCapacity: 1) { dst in
+                            dst[0] = b
+                            return 1
+                        }
+                        if !body(sym) { return true }
+                    }
+                }
+            } else {
+                if let ws = wordStart {
+                    wordStart = nil
+                    if !body(makeLowerASCIISlice(Substring(scalars[ws..<idx]))) { return true }
+                }
+                if isKeptInvariantNonASCIIScalar(scalar) {
+                    if !body(String(scalar)) { return true }
+                }
+            }
+            scalars.formIndex(after: &idx)
+        }
+        if let ws = wordStart {
+            _ = body(makeLowerASCIISlice(Substring(scalars[ws..<end])))
+        }
+        return true
+    }
+
     /// Lowercased words and symbols of a description or label: "the 2 key" → ["the", "2", "key"], "×" stays.
     static func words(_ text: String) -> [String] {
+        words(text[...])
+    }
+
+    static func words(_ text: Substring) -> [String] {
+        guard !text.isEmpty else { return [] }
         var result: [String] = []
+        result.reserveCapacity(4)
+        let (asciiOK, _) = forEachASCIIWord(in: text, joinLetterHyphens: false) { word in
+            result.append(word)
+            return true
+        }
+        if asciiOK { return result }
+        if forEachInvariantSymbolWord(in: text, body: { result.append($0); return true }) {
+            return result
+        }
         var current = ""
         for character in text.lowercased() {
             if character.isLetter || character.isNumber {
                 current.append(character)
             } else {
                 if !current.isEmpty { result.append(current); current = "" }
-                if !character.isWhitespace, !character.isPunctuation || "+−-=%÷×/.".contains(character) {
+                if !character.isWhitespace, !character.isPunctuation || keptPunctuation.contains(character) {
                     result.append(String(character))
                 }
             }
@@ -256,50 +602,203 @@ public enum Grounding {
         return result
     }
 
+    @inline(__always)
+    private static func asciiLowerMatches(
+        _ buf: UnsafeBufferPointer<UInt8>,
+        at start: Int,
+        _ pattern: StaticString
+    ) -> Bool {
+        let len = pattern.utf8CodeUnitCount
+        guard start + len <= buf.count else { return false }
+        let pat = pattern.utf8Start
+        for j in 0..<len {
+            var b = buf[start + j]
+            if b >= 0x41 && b <= 0x5A { b |= 0x20 }
+            if b != pat[j] { return false }
+        }
+        return true
+    }
+
+    private static func findLandmarkOffset(in buf: UnsafeBufferPointer<UInt8>) -> Int? {
+        let count = buf.count
+        var i = 0
+        while i + 1 < count {
+            let b = buf[i]
+            if b == 0x2C { // ','
+                if buf[i + 1] == 0x20 { return i } // ", "
+            } else if b == 0x20 { // ' '
+                var next = buf[i + 1]
+                if next >= 0x41 && next <= 0x5A { next |= 0x20 }
+                switch next {
+                case 0x61: // 'a'
+                    if asciiLowerMatches(buf, at: i + 1, "above ")
+                        || asciiLowerMatches(buf, at: i + 1, "at the ")
+                        || asciiLowerMatches(buf, at: i + 1, "after ") { return i }
+                case 0x62: // 'b'
+                    if asciiLowerMatches(buf, at: i + 1, "below ")
+                        || asciiLowerMatches(buf, at: i + 1, "beside ")
+                        || asciiLowerMatches(buf, at: i + 1, "before ")
+                        || asciiLowerMatches(buf, at: i + 1, "between ") { return i }
+                case 0x69: // 'i'
+                    if asciiLowerMatches(buf, at: i + 1, "in the ")
+                        || asciiLowerMatches(buf, at: i + 1, "inside ") { return i }
+                case 0x6C: // 'l'
+                    if asciiLowerMatches(buf, at: i + 1, "left of ") { return i }
+                case 0x6E: // 'n'
+                    if asciiLowerMatches(buf, at: i + 1, "next to ")
+                        || asciiLowerMatches(buf, at: i + 1, "near ") { return i }
+                case 0x6F: // 'o'
+                    if asciiLowerMatches(buf, at: i + 1, "on the ")
+                        || asciiLowerMatches(buf, at: i + 1, "of the ") { return i }
+                case 0x72: // 'r'
+                    if asciiLowerMatches(buf, at: i + 1, "right of ") { return i }
+                case 0x74: // 't'
+                    if asciiLowerMatches(buf, at: i + 1, "to the ") { return i }
+                case 0x75: // 'u'
+                    if asciiLowerMatches(buf, at: i + 1, "under ") { return i }
+                case 0x77: // 'w'
+                    if asciiLowerMatches(buf, at: i + 1, "within ") { return i }
+                default:
+                    break
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    static func headSlice(of target: String) -> Substring {
+        guard target.utf8.count >= 2 else { return target[...] }
+        let cutOffset: Int? = target.utf8.withContiguousStorageIfAvailable { buf in
+            findLandmarkOffset(in: buf)
+        } ?? {
+            let copy = Array(target.utf8)
+            return copy.withUnsafeBufferPointer { findLandmarkOffset(in: $0) }
+        }()
+        guard let cutOffset else { return target[...] }
+        let cutIndex = target.utf8.index(target.utf8.startIndex, offsetBy: cutOffset)
+        return target[..<cutIndex]
+    }
+
     /// The part of a description that names the control itself, before landmarks:
     /// "the multiply button below the divide button" → "the multiply button".
     public static func head(of target: String) -> String {
-        let lower = target.lowercased()
-        let landmarks = [" below ", " above ", " under ", " next to ", " beside ", " left of ", " right of ", " near ",
-                         " on the ", " in the ", " at the ", " of the ", " inside ", " within ", " to the ", " after ",
-                         " before ", " between ", ", "]
-        let cut = landmarks.compactMap { lower.range(of: $0)?.lowerBound }.min()
-        return cut.map { String(target[..<$0]) } ?? target
+        let slice = headSlice(of: target)
+        return slice.endIndex == target.endIndex ? target : String(slice)
+    }
+
+    private static func wordsFit(_ labelWords: [String], targetWords: [String], targetSet: Set<String>?,
+                                 targetNegated: Bool) -> Bool {
+        guard !labelWords.isEmpty, !targetWords.isEmpty else { return false }
+        var labelNegated = false
+        if let targetSet {
+            for word in labelWords {
+                if !targetSet.contains(word) { return false }
+                if !labelNegated && isNegationWord(word) { labelNegated = true }
+            }
+        } else {
+            for word in labelWords {
+                if !targetWords.contains(word) { return false }
+                if !labelNegated && isNegationWord(word) { labelNegated = true }
+            }
+        }
+        return labelNegated == targetNegated
     }
 
     /// Whether every word of an element's label appears in the head of the target description, and the two agree on
     /// "not" (`negated`): "Send" is never "the Don't Send button".
     public static func label(_ label: String?, fits target: String) -> Bool {
-        let labelWords = words(label ?? "")
+        guard let label, !label.isEmpty else { return false }
+        let labelWords = words(label[...])
         guard !labelWords.isEmpty else { return false }
-        let targetWords = words(head(of: target))
-        return Set(labelWords).isSubset(of: Set(targetWords)) && negated(labelWords) == negated(targetWords)
+        let targetWords = words(headSlice(of: target))
+        guard !targetWords.isEmpty else { return false }
+        let targetSet: Set<String>? = targetWords.count > 8 ? Set(targetWords) : nil
+        return wordsFit(labelWords, targetWords: targetWords, targetSet: targetSet,
+                        targetNegated: negated(targetWords))
+    }
+
+    @inline(__always)
+    static func isNegationWord(_ word: String) -> Bool {
+        word == "not" || word == "never" || word == "dont" || word == "t"
     }
 
     /// Whether words say "not": "Don't Save" ("don", "t"), "Not Now", "Never". A label and a description that differ in
     /// it name opposite controls.
     static func negated(_ words: some Sequence<String>) -> Bool {
-        words.contains { ["not", "never", "dont", "t"].contains($0) }
+        words.contains(where: isNegationWord)
+    }
+
+    static func hasNegationWord(in text: Substring) -> Bool {
+        guard !text.isEmpty else { return false }
+        var found = false
+        let (asciiOK, _) = forEachASCIIWord(in: text, joinLetterHyphens: false) { word in
+            if isNegationWord(word) {
+                found = true
+                return false
+            }
+            return true
+        }
+        if asciiOK { return found }
+        return negated(words(text))
     }
 
     /// Points to hit-test inside a box when its centre lands between controls.
     public static func probes(in box: CGRect) -> [CGPoint] {
-        [0.3, 0.7].flatMap { y in [0.3, 0.7].map { x in CGPoint(x: box.minX + box.width * x, y: box.minY + box.height * y) } }
+        let minX = box.minX, minY = box.minY, w = box.width, h = box.height
+        let x0 = minX + w * 0.3, x1 = minX + w * 0.7
+        let y0 = minY + h * 0.3, y1 = minY + h * 0.7
+        return [
+            CGPoint(x: x0, y: y0),
+            CGPoint(x: x1, y: y0),
+            CGPoint(x: x0, y: y1),
+            CGPoint(x: x1, y: y1),
+        ]
     }
 
     /// Jev's box can land one control off (a neighbouring key). When the snapped control's label doesn't fit the
     /// description but a nearby control's label does, the nearby one is meant: "the 2 key" never clicks "3".
     public static func labelCorrection(for hit: UIElement, target: String, box: CGRect,
                                        nearby candidates: [UIElement]) -> UIElement? {
-        guard let hitLabel = hit.label, !words(hitLabel).isEmpty, !label(hitLabel, fits: target) else { return nil }
+        guard let hitLabel = hit.label, !hitLabel.isEmpty else { return nil }
+        let hitWords = words(hitLabel[...])
+        guard !hitWords.isEmpty else { return nil }
+
+        let targetWords = words(headSlice(of: target))
+        let targetSet: Set<String>? = targetWords.count > 8 ? Set(targetWords) : nil
+        let targetNegated = negated(targetWords)
+        guard !wordsFit(hitWords, targetWords: targetWords, targetSet: targetSet, targetNegated: targetNegated) else {
+            return nil
+        }
+        guard !targetWords.isEmpty else { return nil }
+
         let radius = max(box.width, box.height, hit.frame.width, hit.frame.height) * 2.5
         let hitArea = max(hit.frame.width * hit.frame.height, 1)
-        return candidates
-            .filter { $0.id != hit.id || $0.snapshot != hit.snapshot }
+        let boxMidX = box.midX
+        let boxMidY = box.midY
+        let hitID = hit.id
+        let hitSnapshot = hit.snapshot
+        let hitRole = hit.role
+
+        var best: UIElement?
+        var bestDistance = CGFloat.infinity
+        for candidate in candidates {
+            guard candidate.id != hitID || candidate.snapshot != hitSnapshot else { continue }
             // Only sibling controls: same role and a similar size, never the window or panel around them.
-            .filter { $0.role == hit.role && (0.25...4).contains($0.frame.width * $0.frame.height / hitArea) }
-            .filter { label($0.label, fits: target) && hypot($0.frame.midX - box.midX, $0.frame.midY - box.midY) <= radius }
-            .min { hypot($0.frame.midX - box.midX, $0.frame.midY - box.midY) < hypot($1.frame.midX - box.midX, $1.frame.midY - box.midY) }
+            guard candidate.role == hitRole else { continue }
+            let ratio = candidate.frame.width * candidate.frame.height / hitArea
+            guard ratio >= 0.25 && ratio <= 4 else { continue }
+            let dist = hypot(candidate.frame.midX - boxMidX, candidate.frame.midY - boxMidY)
+            guard dist <= radius else { continue }
+            if best != nil && dist >= bestDistance { continue }
+            guard let candLabel = candidate.label, !candLabel.isEmpty else { continue }
+            if wordsFit(words(candLabel[...]), targetWords: targetWords, targetSet: targetSet,
+                        targetNegated: targetNegated) {
+                best = candidate
+                bestDistance = dist
+            }
+        }
+        return best
     }
 }
 
@@ -319,22 +818,108 @@ public enum RiskWords {
     /// Words in a `doneWhen` condition that describe a message, email, post or form having been sent.
     static let sentDoneWords = ["sent", "posted", "published", "tweeted", "submitted"]
 
-    public static func isRisky(_ label: String?) -> Bool { names(label, anyOf: words) }
+    private static let singleRiskWordSet: Set<String> = Set(words.filter { !$0.contains(" ") })
+    private static let sendWordSet: Set<String> = Set(sendWords)
+    private static let sentDoneWordSet: Set<String> = Set(sentDoneWords)
+    private static let letterScalars: CharacterSet = .letters
+
+    /// Streams lowercased maximal letter runs, matching `lowercased().components(separatedBy: CharacterSet.letters.inverted)`
+    /// without intermediate `[String]` allocations on the ASCII path. Returns `true` if `body` returns `true`.
+    private static func forEachLetterToken(in text: String, body: (String) -> Bool) -> Bool {
+        let asciiResult: Bool? = text.utf8.withContiguousStorageIfAvailable { buf -> Bool? in
+            let n = buf.count
+            var orAll: UInt8 = 0
+            for i in 0..<n { orAll |= buf[i] }
+            guard (orAll & 0x80) == 0 else { return nil }
+
+            var start = -1
+            for i in 0..<n {
+                if Grounding.isASCIILetter(buf[i]) {
+                    if start < 0 { start = i }
+                } else if start >= 0 {
+                    let token = Grounding.makeLowerASCIIString(buf, start: start, end: i)
+                    start = -1
+                    if body(token) { return true }
+                }
+            }
+            if start >= 0 {
+                let token = Grounding.makeLowerASCIIString(buf, start: start, end: n)
+                if body(token) { return true }
+            }
+            return false
+        } ?? nil
+
+        if let asciiResult { return asciiResult }
+
+        let lower = text.lowercased()
+        let scalars = lower.unicodeScalars
+        var start: String.UnicodeScalarView.Index?
+        var idx = scalars.startIndex
+        while idx < scalars.endIndex {
+            if letterScalars.contains(scalars[idx]) {
+                if start == nil { start = idx }
+            } else if let s = start {
+                start = nil
+                if body(String(scalars[s..<idx])) { return true }
+            }
+            scalars.formIndex(after: &idx)
+        }
+        if let s = start {
+            if body(String(scalars[s..<scalars.endIndex])) { return true }
+        }
+        return false
+    }
+
+    public static func isRisky(_ label: String?) -> Bool {
+        guard let label, !label.isEmpty else { return false }
+        var prev = ""
+        return forEachLetterToken(in: label) { token in
+            if singleRiskWordSet.contains(token) { return true }
+            if !prev.isEmpty && prev.hasSuffix("reply") && token.hasPrefix("all") { return true }
+            prev = token
+            return false
+        }
+    }
 
     /// Whether `label` (a control's label, or a step's description of it) names a control that sends: "the Post button".
-    public static func sends(_ label: String?) -> Bool { names(label, anyOf: sendWords) }
+    public static func sends(_ label: String?) -> Bool {
+        guard let label, !label.isEmpty else { return false }
+        return forEachLetterToken(in: label) { sendWordSet.contains($0) }
+    }
 
     /// Whether `doneWhen` describes a send/post/publish/submit result ("the message is sent", never "not sent").
     public static func describesSendResult(_ doneWhen: String?) -> Bool {
         guard let doneWhen, !doneWhen.isEmpty else { return false }
-        return names(doneWhen, anyOf: sentDoneWords) && !Grounding.negated(Grounding.words(doneWhen))
+        guard forEachLetterToken(in: doneWhen, body: { sentDoneWordSet.contains($0) }) else { return false }
+        return !Grounding.hasNegationWord(in: doneWhen[...])
     }
 
     static func names(_ label: String?, anyOf words: [String]) -> Bool {
-        guard let label = label?.lowercased(), !label.isEmpty else { return false }
-        let tokens = label.components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
+        guard let label, !label.isEmpty, !words.isEmpty else { return false }
+        var hasPhrase = false
+        for word in words where word.utf8.contains(0x20) {
+            hasPhrase = true
+            break
+        }
+        if !hasPhrase {
+            return forEachLetterToken(in: label) { words.contains($0) }
+        }
+        var tokens: [String] = []
+        tokens.reserveCapacity(4)
+        let matchedSingle = forEachLetterToken(in: label) { token in
+            for word in words where !word.utf8.contains(0x20) {
+                if word == token { return true }
+            }
+            tokens.append(token)
+            return false
+        }
+        if matchedSingle { return true }
+        guard tokens.count >= 2 else { return false }
         let joined = tokens.joined(separator: " ")
-        return words.contains { word in word.contains(" ") ? joined.contains(word) : tokens.contains(word) }
+        for word in words where word.utf8.contains(0x20) {
+            if joined.contains(word) { return true }
+        }
+        return false
     }
 }
 
@@ -346,10 +931,39 @@ public enum DragRisk {
     /// Whether a drag with `app` in front, over what `owners` own (bundle IDs), may move items: Finder or the Dock
     /// among them, or a mail app by its name or its bundle ID's last part ("com.apple.mail", "com.microsoft.Outlook").
     public static func movesItems(app: AppInfo?, owners: [String?]) -> Bool {
-        let bundleIDs = ([app?.bundleID] + owners).compactMap { $0 }
-        if bundleIDs.contains(where: movers.contains) { return true }
-        func mail(_ name: String) -> Bool { SendApps.mail.contains(where: name.lowercased().contains) }
-        return mail(app?.name ?? "") || bundleIDs.contains { mail(String($0.split(separator: ".").last ?? "")) }
+        if let appBundleID = app?.bundleID, movers.contains(appBundleID) { return true }
+        for owner in owners {
+            if let id = owner, movers.contains(id) { return true }
+        }
+        if let name = app?.name, SendApps.containsAnyASCII(in: name[...], needles: SendApps.mail) {
+            return true
+        }
+        if let appBundleID = app?.bundleID, matchesBundleLastSegment(appBundleID) {
+            return true
+        }
+        for owner in owners {
+            if let id = owner, matchesBundleLastSegment(id) { return true }
+        }
+        return false
+    }
+
+    private static func matchesBundleLastSegment(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        // Match `bundleID.split(separator: ".").last` without allocating `[Substring]`.
+        var end = bundleID.endIndex
+        while end > bundleID.startIndex {
+            let prev = bundleID.index(before: end)
+            if bundleID[prev] != "." { break }
+            end = prev
+        }
+        guard end > bundleID.startIndex else { return false }
+        var start = end
+        while start > bundleID.startIndex {
+            let prev = bundleID.index(before: start)
+            if bundleID[prev] == "." { break }
+            start = prev
+        }
+        return SendApps.containsAnyASCII(in: bundleID[start..<end], needles: SendApps.mail)
     }
 }
 
@@ -361,9 +975,55 @@ public enum SendApps {
                                    "signal", "teams"]
     public static let mail = ["mail", "outlook", "spark", "mimestream", "superhuman", "gmail", "thunderbird"]
 
+    private static let allMatchNeedles: [String] = messaging + mail
+    private static let allAppWordSet: Set<String> = Set(messaging + mail)
+    private static let alphanumericScalars: CharacterSet = .alphanumerics
+
+    static func containsAnyASCII(in text: Substring, needles: [String]) -> Bool {
+        guard !text.isEmpty else { return false }
+        let asciiMatch: Bool? = text.utf8.withContiguousStorageIfAvailable { buf -> Bool? in
+            let n = buf.count
+            var orAll: UInt8 = 0
+            for i in 0..<n { orAll |= buf[i] }
+            guard (orAll & 0x80) == 0 else { return nil }
+
+            for needle in needles {
+                let matched = needle.utf8.withContiguousStorageIfAvailable { pat -> Bool in
+                    let m = pat.count
+                    guard m > 0, m <= n else { return false }
+                    let first = pat[0]
+                    let limit = n - m
+                    var i = 0
+                    while i <= limit {
+                        var b = buf[i]
+                        if b >= 0x41 && b <= 0x5A { b |= 0x20 }
+                        if b == first {
+                            var j = 1
+                            while j < m {
+                                var c = buf[i + j]
+                                if c >= 0x41 && c <= 0x5A { c |= 0x20 }
+                                if c != pat[j] { break }
+                                j += 1
+                            }
+                            if j == m { return true }
+                        }
+                        i += 1
+                    }
+                    return false
+                } ?? false
+                if matched { return true }
+            }
+            return false
+        } ?? nil
+
+        if let asciiMatch { return asciiMatch }
+        let lower = text.lowercased()
+        return needles.contains(where: lower.contains)
+    }
+
     public static func matches(_ name: String?) -> Bool {
-        guard let name = name?.lowercased(), !name.isEmpty else { return false }
-        return (messaging + mail).contains(where: name.contains)
+        guard let name, !name.isEmpty else { return false }
+        return containsAnyASCII(in: name[...], needles: allMatchNeedles)
     }
 
     /// Web browsers, by a whole word of their name ("Google Chrome", "Brave Browser", "Safari Technology Preview"):
@@ -372,8 +1032,48 @@ public enum SendApps {
                                         "vivaldi", "orion", "dia", "zen", "comet", "duckduckgo", "browser"]
 
     static func isBrowser(_ name: String?) -> Bool {
-        guard let name = name?.lowercased() else { return false }
-        return name.split(whereSeparator: { !$0.isLetter }).contains { browsers.contains(String($0)) }
+        guard let name, !name.isEmpty else { return false }
+        return containsLetterWord(in: name[...], matching: browsers)
+    }
+
+    private static func containsLetterWord(in text: Substring, matching set: Set<String>) -> Bool {
+        let asciiMatch: Bool? = text.utf8.withContiguousStorageIfAvailable { buf -> Bool? in
+            let n = buf.count
+            var orAll: UInt8 = 0
+            for i in 0..<n { orAll |= buf[i] }
+            guard (orAll & 0x80) == 0 else { return nil }
+
+            var start = -1
+            for i in 0..<n {
+                if Grounding.isASCIILetter(buf[i]) {
+                    if start < 0 { start = i }
+                } else if start >= 0 {
+                    if set.contains(Grounding.makeLowerASCIIString(buf, start: start, end: i)) { return true }
+                    start = -1
+                }
+            }
+            if start >= 0 {
+                if set.contains(Grounding.makeLowerASCIIString(buf, start: start, end: n)) { return true }
+            }
+            return false
+        } ?? nil
+
+        if let asciiMatch { return asciiMatch }
+
+        let lower = text.lowercased()
+        var start: String.Index?
+        var idx = lower.startIndex
+        while idx < lower.endIndex {
+            if lower[idx].isLetter {
+                if start == nil { start = idx }
+            } else if let s = start {
+                if set.contains(String(lower[s..<idx])) { return true }
+                start = nil
+            }
+            lower.formIndex(after: &idx)
+        }
+        if let s = start, set.contains(String(lower[s..<lower.endIndex])) { return true }
+        return false
     }
 
     /// `matches` by a whole word only, for a title that may name a document instead of a site: "general - Acme - Slack"
@@ -381,10 +1081,25 @@ public enum SendApps {
     /// one that is such a word ("Messages.swift — Xcode", `isFileName`); a site's address does, whatever it ends in
     /// ("mail.mycompany.rs", "https://mail.example.com/index.html").
     static func names(_ title: String?) -> Bool {
-        guard let title = title?.lowercased() else { return false }
-        return title.split(whereSeparator: \.isWhitespace).filter { !isFileName($0) }
-            .flatMap { $0.split(whereSeparator: { !$0.isLetter }) }
-            .contains { (messaging + mail).contains(String($0)) }
+        guard let title, !title.isEmpty else { return false }
+        var idx = title.startIndex
+        while idx < title.endIndex {
+            while idx < title.endIndex && title[idx].isWhitespace {
+                title.formIndex(after: &idx)
+            }
+            let chunkStart = idx
+            while idx < title.endIndex && !title[idx].isWhitespace {
+                title.formIndex(after: &idx)
+            }
+            if chunkStart < idx {
+                let chunk = title[chunkStart..<idx]
+                if !isFileName(chunk, lowercasingExtension: true)
+                    && containsLetterWord(in: chunk, matching: allAppWordSet) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Extensions of documents and source files that open in an editor named in the window's title. Only these make a
@@ -397,17 +1112,60 @@ public enum SendApps {
         "pages", "numbers", "png", "jpg", "jpeg", "gif", "svg", "heic",
     ]
 
+    @inline(__always)
+    private static func isAlphanumericScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        if v < 0x80 {
+            return (v >= 0x61 && v <= 0x7A) || (v >= 0x41 && v <= 0x5A) || (v >= 0x30 && v <= 0x39)
+        }
+        return alphanumericScalars.contains(scalar)
+    }
+
+    private static func trimNonAlphanumerics(_ slice: Substring) -> Substring {
+        let scalars = slice.unicodeScalars
+        var start = scalars.startIndex
+        let end = scalars.endIndex
+        while start < end && !isAlphanumericScalar(scalars[start]) {
+            scalars.formIndex(after: &start)
+        }
+        if start == end { return slice[start..<start] }
+        var last = end
+        while last > start {
+            let prev = scalars.index(before: last)
+            if isAlphanumericScalar(scalars[prev]) { break }
+            last = prev
+        }
+        return Substring(scalars[start..<last])
+    }
+
     /// Whether a word of a window's title is a file's name: a name, a dot and a known extension ("messages.swift",
     /// "mail.service.ts", `fileExtensions`), or a path to one ("~/code/app/mail/handler.py"), but not a site's address
     /// ("app.slack.com", "mail.ru") or a version ("4.2"). An address with a scheme or a port, or a path after a host
     /// ("https://mail.example.com/index.html", "mail.example.com/inbox.html"), is a site's, and so is a name of two or
     /// more dots ending in a country's code that is also an extension ("mail.mycompany.rs", `hostEndings`).
     static func isFileName(_ word: Substring) -> Bool {
-        let path = word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        let parts = path.split(separator: "/")
-        guard !path.contains(":"), let name = parts.last, parts.count == 1 || !parts[0].contains("."),
-              let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
-        let ending = String(name[name.index(after: dot)...])
+        isFileName(word, lowercasingExtension: false)
+    }
+
+    private static func isFileName(_ word: Substring, lowercasingExtension: Bool) -> Bool {
+        guard word.utf8.contains(0x2E) else { return false } // '.'
+        let path = trimNonAlphanumerics(word)
+        guard !path.isEmpty, !path.utf8.contains(0x3A) else { return false } // ':'
+
+        let name: Substring
+        if let firstSlash = path.firstIndex(of: "/") {
+            guard !path[..<firstSlash].utf8.contains(0x2E) else { return false }
+            let lastSlash = path.lastIndex(of: "/")!
+            name = path[path.index(after: lastSlash)...]
+        } else {
+            name = path
+        }
+
+        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
+        let extSlice = name[name.index(after: dot)...]
+        let extCount = extSlice.utf8.count
+        guard extCount >= 1 && (lowercasingExtension ? extCount <= 15 : extCount <= 7) else { return false }
+        let ending = lowercasingExtension ? extSlice.lowercased() : String(extSlice)
         return fileExtensions.contains(ending) && (name.firstIndex(of: ".") == dot || !hostEndings.contains(ending))
     }
 

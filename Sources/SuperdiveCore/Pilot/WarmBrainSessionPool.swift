@@ -35,6 +35,13 @@ public final class WarmBrainSessionPool: Sendable {
         let session: any BrainSession
         let key: WarmBrainSessionKey
         let parkedAt: ContinuousClock.Instant
+        let supportsPerTurnEffort: Bool
+    }
+
+    private enum SlotLookup: Sendable {
+        case empty
+        case expired(any BrainSession, Task<Void, Never>?)
+        case active(Entry)
     }
 
     private struct State: Sendable {
@@ -54,59 +61,49 @@ public final class WarmBrainSessionPool: Sendable {
     }
 
     deinit {
-        let evicted = state.withLock { state -> (any BrainSession)? in
-            state.expiryTask?.cancel()
+        let evicted = state.withLock { state -> (session: (any BrainSession)?, task: Task<Void, Never>?) in
+            let task = state.expiryTask
             state.expiryTask = nil
             let session = state.slot?.session
             state.slot = nil
-            return session
+            return (session, task)
         }
-        if let evicted {
-            Task { await evicted.close() }
+        evicted.task?.cancel()
+        if let session = evicted.session {
+            Task { await session.close() }
         }
     }
 
-    /// Whether an unexpired warm session is currently held. Prunes and closes an expired session first.
+    /// Whether an unexpired, open warm session is currently held. Prunes and closes an expired or closed session first.
     public var hasSession: Bool {
         get async {
-            await prune()
-            return state.withLock { $0.slot != nil }
+            await liveEntry() != nil
         }
     }
 
-    /// Whether an unexpired warm session matching `key` is currently held, without taking or evicting it.
+    /// Whether an unexpired, open warm session matching `key` is currently held, without taking or evicting it.
     public func matches(_ key: WarmBrainSessionKey) async -> Bool {
-        await prune()
-        return state.withLock { state in
-            guard let slot = state.slot else { return false }
-            return Self.keysMatch(slot, with: key)
-        }
+        guard let entry = await liveEntry() else { return false }
+        return Self.keysMatch(entry, with: key)
     }
 
-    /// The parked session's `taskEffort` if an unexpired session matching `brain` and `instructions` is held,
+    /// The parked session's `taskEffort` if an unexpired, open session matching `brain` and `instructions` is held,
     /// without taking or evicting it. Sessions with `supportsPerTurnEffort == true` always report `nil`.
     public func matchingEffort(brain: BrainSessionFingerprint, instructions: String?) async -> String?? {
-        await prune()
-        return state.withLock { state in
-            guard let slot = state.slot,
-                  slot.key.brain == brain,
-                  slot.key.instructions == instructions else { return nil }
-            return .some(slot.session.supportsPerTurnEffort ? nil : slot.key.taskEffort)
-        }
+        guard let entry = await liveEntry(),
+              entry.key.brain == brain,
+              entry.key.instructions == instructions else { return nil }
+        return .some(entry.supportsPerTurnEffort ? nil : entry.key.taskEffort)
     }
 
-    /// The parked session's effective `taskEffort` and per-turn effort capability if an unexpired session matching
+    /// The parked session's effective `taskEffort` and per-turn effort capability if an unexpired, open session matching
     /// `brain` and `instructions` is held, without taking or evicting it.
     public func matchingSession(brain: BrainSessionFingerprint,
                                 instructions: String?) async -> (taskEffort: String?, supportsPerTurnEffort: Bool)? {
-        await prune()
-        return state.withLock { state in
-            guard let slot = state.slot,
-                  slot.key.brain == brain,
-                  slot.key.instructions == instructions else { return nil }
-            let perTurn = slot.session.supportsPerTurnEffort
-            return (perTurn ? nil : slot.key.taskEffort, perTurn)
-        }
+        guard let entry = await liveEntry(),
+              entry.key.brain == brain,
+              entry.key.instructions == instructions else { return nil }
+        return (entry.supportsPerTurnEffort ? nil : entry.key.taskEffort, entry.supportsPerTurnEffort)
     }
 
     /// Parks `session` under `key` for up to `ttl`. Any previously parked session is closed immediately.
@@ -114,64 +111,72 @@ public final class WarmBrainSessionPool: Sendable {
     /// previous slot) instead of parking it.
     public func store(_ session: any BrainSession, key: WarmBrainSessionKey) async {
         guard ttl > .zero, session.supportsWarmCarryOver, await session.isOpen else {
+            let evicted = evict()
             await session.close()
-            await clear()
+            if let evicted { await evicted.close() }
             return
         }
+        let perTurn = session.supportsPerTurnEffort
         var storedKey = key
-        if session.supportsPerTurnEffort {
+        if perTurn {
             storedKey.taskEffort = nil
         }
         let parkedAt = now()
-        let ttl = self.ttl
-        let replaced = state.withLock { state -> (any BrainSession)? in
-            let previous = state.slot?.session
-            state.expiryTask?.cancel()
+        let (token, replacedSession, replacedTask) = state.withLock { state -> (UInt64, (any BrainSession)?, Task<Void, Never>?) in
+            let previousSession = state.slot?.session
+            let previousTask = state.expiryTask
+            state.expiryTask = nil
             state.nextToken &+= 1
             let token = state.nextToken
-            state.slot = Entry(token: token, session: session, key: storedKey, parkedAt: parkedAt)
-            state.expiryTask = Task { [weak self] in
-                do {
-                    try await Task.sleep(for: ttl, clock: .continuous)
-                } catch {
-                    return
-                }
-                await self?.expireIfDue(token: token)
-            }
-            return previous
+            state.slot = Entry(token: token, session: session, key: storedKey,
+                               parkedAt: parkedAt, supportsPerTurnEffort: perTurn)
+            return (token, previousSession, previousTask)
         }
-        if let replaced { await replaced.close() }
+        replacedTask?.cancel()
+        let ttl = self.ttl
+        let expiryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: ttl, clock: .continuous)
+            } catch {
+                return
+            }
+            await self?.expireIfDue(token: token)
+        }
+        let attached = state.withLock { state -> Bool in
+            guard state.slot?.token == token else { return false }
+            state.expiryTask = expiryTask
+            return true
+        }
+        if !attached {
+            expiryTask.cancel()
+        }
+        if let replacedSession {
+            await replacedSession.close()
+        }
     }
 
     /// Takes the parked session if it is unexpired, matches `key`, and is still open.
     /// An expired, incompatible, or dead parked session is closed and discarded immediately, returning nil.
     public func take(matching key: WarmBrainSessionKey) async -> (any BrainSession)? {
-        let taken = state.withLock { state -> (entry: Entry, usable: Bool)? in
+        let taken = state.withLock { state -> (entry: Entry, expired: Bool, task: Task<Void, Never>?)? in
             guard let entry = state.slot else { return nil }
             state.slot = nil
-            state.expiryTask?.cancel()
+            let task = state.expiryTask
             state.expiryTask = nil
-            let usable = !isExpired(entry, at: now()) && Self.keysMatch(entry, with: key)
-            return (entry, usable)
+            return (entry, isExpired(entry, at: now()), task)
         }
         guard let taken else { return nil }
-        guard taken.usable, await taken.entry.session.isOpen else {
+        taken.task?.cancel()
+        guard !taken.expired, Self.keysMatch(taken.entry, with: key), await taken.entry.session.isOpen else {
             await taken.entry.session.close()
             return nil
         }
         return taken.entry.session
     }
 
-    /// Closes and discards the parked session if its idle TTL has elapsed.
+    /// Closes and discards the parked session if its idle TTL has elapsed or it is no longer open.
     public func prune() async {
-        let expired = state.withLock { state -> (any BrainSession)? in
-            guard let entry = state.slot, isExpired(entry, at: now()) else { return nil }
-            state.slot = nil
-            state.expiryTask?.cancel()
-            state.expiryTask = nil
-            return entry.session
-        }
-        if let expired { await expired.close() }
+        _ = await liveEntry()
     }
 
     /// Immediately closes and discards any parked warm session.
@@ -184,18 +189,67 @@ public final class WarmBrainSessionPool: Sendable {
     /// Synchronously removes and returns any parked session (cancelling its expiry timer) so a synchronous caller
     /// (such as `Pilot.stop()`) can immediately clear the slot and close the session asynchronously.
     public func evict() -> (any BrainSession)? {
-        state.withLock { state -> (any BrainSession)? in
-            state.expiryTask?.cancel()
+        let evicted = state.withLock { state -> (session: (any BrainSession)?, task: Task<Void, Never>?) in
+            let task = state.expiryTask
             state.expiryTask = nil
             let session = state.slot?.session
             state.slot = nil
-            return session
+            return (session, task)
+        }
+        evicted.task?.cancel()
+        return evicted.session
+    }
+
+    /// Single-lock O(1) slot inspection: returns the parked entry if unexpired and still open;
+    /// immediately evicts, cancels timer, and closes any expired or dead session.
+    private func liveEntry() async -> Entry? {
+        let lookup = state.withLock { state -> SlotLookup in
+            guard let entry = state.slot else { return .empty }
+            if isExpired(entry, at: now()) {
+                state.slot = nil
+                let task = state.expiryTask
+                state.expiryTask = nil
+                return .expired(entry.session, task)
+            }
+            return .active(entry)
+        }
+        switch lookup {
+        case .empty:
+            return nil
+        case .expired(let session, let task):
+            task?.cancel()
+            await session.close()
+            return nil
+        case .active(let entry):
+            if await entry.session.isOpen {
+                return entry
+            }
+            await evictIfSameToken(entry.token)
+            return nil
+        }
+    }
+
+    private func evictIfSameToken(_ token: UInt64) async {
+        let evicted = state.withLock { state -> (session: any BrainSession, task: Task<Void, Never>?)? in
+            guard let current = state.slot, current.token == token else { return nil }
+            state.slot = nil
+            let task = state.expiryTask
+            state.expiryTask = nil
+            return (current.session, task)
+        }
+        if let evicted {
+            evicted.task?.cancel()
+            await evicted.session.close()
         }
     }
 
     private func expireIfDue(token: UInt64) async {
         let expired = state.withLock { state -> (any BrainSession)? in
-            guard let entry = state.slot, entry.token == token, isExpired(entry, at: now()) else { return nil }
+            guard let entry = state.slot, entry.token == token else { return nil }
+            guard isExpired(entry, at: now()) else {
+                state.expiryTask = nil
+                return nil
+            }
             state.slot = nil
             state.expiryTask = nil
             return entry.session
@@ -203,13 +257,16 @@ public final class WarmBrainSessionPool: Sendable {
         if let expired { await expired.close() }
     }
 
+    @inline(__always)
     private func isExpired(_ entry: Entry, at current: ContinuousClock.Instant) -> Bool {
         entry.parkedAt.duration(to: current) >= ttl
     }
 
+    @inline(__always)
     private static func keysMatch(_ entry: Entry, with key: WarmBrainSessionKey) -> Bool {
-        guard entry.key.brain == key.brain, entry.key.instructions == key.instructions else { return false }
-        if entry.session.supportsPerTurnEffort { return true }
-        return entry.key.taskEffort == key.taskEffort
+        if !entry.supportsPerTurnEffort, entry.key.taskEffort != key.taskEffort {
+            return false
+        }
+        return entry.key.brain == key.brain && entry.key.instructions == key.instructions
     }
 }

@@ -12,6 +12,9 @@ import enum SuperdiveCore.AddressPolicy
 import protocol SuperdiveCore.HTTPTransport
 import struct SuperdiveCore.JevClient
 import struct SuperdiveCore.JevReflexes
+import struct SuperdiveCore.LocalVisionSettings
+import enum SuperdiveCore.ReflexBackend
+import enum SuperdiveCore.StartupVisionPromptPolicy
 import class SuperdiveCore.URLSessionTransport
 import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
@@ -51,6 +54,7 @@ import enum SuperdiveCore.T3CodeVoiceCommand
 import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.TypedTexts
 import struct SuperdiveCore.UIElement
+import enum SuperdiveCore.VoiceBargeInPolicy
 import enum SuperdiveCore.VoiceReplyCodec
 import enum SuperdiveCore.VoiceReplyCommand
 import struct SuperdiveCore.VoiceReplySettings
@@ -158,6 +162,8 @@ final class LiveSessionController: SessionController {
 
     /// Opens Setup when a task can't run for want of a permission or key.
     @ObservationIgnored var onNeedsSetup: () -> Void = {}
+    /// Opens the on-device Vision Model download assistant when Local MLX is active but models aren't downloaded yet.
+    @ObservationIgnored var onNeedsVisionDownload: () -> Void = {}
     /// Typing carried into voice that a voice session ending on its own didn't use: back to the text field (G16).
     @ObservationIgnored var onDraftReturned: ((String) -> Void)?
     /// Called when the session stops, so an open compose field closes even when it doesn't hold focus.
@@ -173,6 +179,7 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let brainOption: LaunchOptions.Brain?
     @ObservationIgnored private let makeBrain: (ServiceSettings?) -> any Brain
     @ObservationIgnored private let jevTransport: any HTTPTransport
+    @ObservationIgnored private let mlxManager: MLXModelManager
     @ObservationIgnored private let warmUpServices: @Sendable (Services) async -> Void
     @ObservationIgnored private let diagnostics: (any DiagnosticSink)?
     @ObservationIgnored private let gate = ReviewGate()
@@ -298,6 +305,10 @@ final class LiveSessionController: SessionController {
     /// Deduplicates identical `.reply` + `.outcome(.done(reply))` pairs emitted within the same run.
     @ObservationIgnored private var lastPresentedReplyRunID = -1
     @ObservationIgnored private var lastPresentedReplyText: String?
+    /// The text Superdive is currently speaking (or just finished speaking within `VoiceBargeInPolicy.selfEchoTail`)
+    /// so speaker bleed never triggers a false barge-in or executes Superdive's own reply as a command.
+    @ObservationIgnored private var lastSpokenReplyText: String?
+    @ObservationIgnored private var lastSpokenReplyEndedAt: ContinuousClock.Instant?
 
     private struct ShownReview {
         let number: Int
@@ -312,6 +323,7 @@ final class LiveSessionController: SessionController {
     init(settings: SettingsStore, keys: KeyStore = KeyStore(), brain: LaunchOptions.Brain? = nil, audioFile: URL? = nil,
          makeBrain: @escaping (ServiceSettings?) -> any Brain = BrainChoice.make,
          jevTransport: any HTTPTransport = URLSessionTransport(),
+         mlxManager: MLXModelManager = Services.sharedMLXManager,
          warmUpServices: @escaping @Sendable (Services) async -> Void = { _ = await $0.warmUp() },
          diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared,
          speaker: ElevenLabsSpeaker = ElevenLabsSpeaker(),
@@ -323,6 +335,7 @@ final class LiveSessionController: SessionController {
         brainOption = brain
         self.makeBrain = makeBrain
         self.jevTransport = jevTransport
+        self.mlxManager = mlxManager
         self.warmUpServices = warmUpServices
         self.diagnostics = diagnostics
         self.speaker = speaker
@@ -335,11 +348,27 @@ final class LiveSessionController: SessionController {
         voice.host = self
         listener.isBusy = { [weak self] in self?.runner != nil }
         listener.keepsOpen = { [weak self] in self?.taskActing ?? false }
-        listener.onSentence = { [weak self] in self?.voice.heard($0, explicit: $1, mode: $2) }
+        listener.onSentence = { [weak self] sentence, explicit, mode in
+            guard let self else { return }
+            if mode.staysOpen, !explicit,
+               VoiceBargeInPolicy.isSelfEcho(sentence, spokenReply: self.activeOrRecentSpokenReply) {
+                return
+            }
+            self.voice.heard(sentence, explicit: explicit, mode: mode)
+        }
         listener.onWordsLost = { [weak self] in self?.voice.wordsLost() }
         listener.onFirstWords = { [weak self] in
-            self?.stopSpeaking()
-            self?.readyToPlanAhead()
+            guard let self else { return }
+            let partial = self.partialTranscript
+            if self.isSpeakingReply,
+               VoiceBargeInPolicy.shouldInterrupt(
+                   partial: partial,
+                   spokenReply: self.activeOrRecentSpokenReply,
+                   isPushToTalk: !self.listener.staysOpen
+               ) {
+                self.stopSpeaking()
+            }
+            self.readyToPlanAhead()
         }
         listener.onSteady = { [weak self] partial in
             guard let self else { return }
@@ -829,10 +858,18 @@ final class LiveSessionController: SessionController {
         }
     }
 
+    private func isVisionReady(jevKey: String?) -> Bool {
+        let local = settings.service.localVision
+        let installed = mlxManager.downloadedModelIDs(checking: local.requiredMLXModelIDs)
+        let hasKey = jevKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        return StartupVisionPromptPolicy.isVisionReady(settings: local, installedModelIDs: installed, hasJevKey: hasKey)
+    }
+
     func prewarm() {
         let now = ContinuousClock.now
         if runner == nil {
-            guard let jevKey = keys.key(.jev) else { return }
+            let jevKey = keys.key(.jev)
+            guard isVisionReady(jevKey: jevKey) else { return }
             let engine = currentEngine(jevKey: jevKey)
             if !engine.warmed {
                 warm(engine)
@@ -840,24 +877,26 @@ final class LiveSessionController: SessionController {
             }
             if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
             lastPrewarm = now
-            let jev = engine.services.jev
+            let services = engine.services
             let brain = engine.brain
+            let warmUpServices = self.warmUpServices
             Task {
-                async let jevReady = jev.prewarm()
-                await (brain as? any HarnessBrain)?.prewarm()
-                _ = await jevReady
+                async let servicesReady: Void = warmUpServices(services)
+                await Services.underlyingHarnessBrain(of: brain)?.prewarm()
+                await servicesReady
             }
             return
         }
         guard let engine else { return }
         if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
         lastPrewarm = now
-        let jev = engine.services.jev
+        let services = engine.services
         let brain = engine.brain
+        let warmUpServices = self.warmUpServices
         Task {
-            async let jevReady = jev.prewarm()
-            await (brain as? any HarnessBrain)?.prewarm()
-            _ = await jevReady
+            async let servicesReady: Void = warmUpServices(services)
+            await Services.underlyingHarnessBrain(of: brain)?.prewarm()
+            await servicesReady
         }
     }
 
@@ -1167,8 +1206,17 @@ final class LiveSessionController: SessionController {
             fail("Superdive needs \(missing.title) before it can act. Allow it in Setup.", setup: true, fresh: !continuing)
             return nil
         }
-        guard let jevKey = keys.key(.jev) else {
-            fail("Add your Jev key in Setup first.", setup: true, fresh: !continuing)
+        let jevKey = keys.key(.jev)
+        guard isVisionReady(jevKey: jevKey) else {
+            switch settings.service.localVision.backend {
+            case .localMLX:
+                fail("Download the local vision model first, or add a Jev key in Setup.", setup: false, fresh: !continuing)
+                onNeedsVisionDownload()
+            case .ollama:
+                fail("Set an Ollama server URL and model in Settings → Vision & Reflexes.", setup: false, fresh: !continuing)
+            case .jev:
+                fail("Add your Jev key in Setup first.", setup: true, fresh: !continuing)
+            }
             return nil
         }
         // Reuse the engine only when its config still matches; if Settings or keys changed (even while paused),
@@ -1762,7 +1810,7 @@ final class LiveSessionController: SessionController {
     var addressee: (@Sendable (AddressContext) async -> Double?)? {
         let reflexes: JevReflexes
         if let engine, engine.config.jevKey != nil {
-            reflexes = engine.services.reflexes
+            reflexes = engine.services.jevReflexes
         } else if let key = keys.key(.jev) {
             reflexes = JevReflexes(client: JevClient(apiKey: key, model: settings.service.jevModel,
                                                      transport: jevTransport))
@@ -1775,7 +1823,8 @@ final class LiveSessionController: SessionController {
     /// The user's first words of a new request: the engine for the current settings gets ready, so a partial that holds
     /// still can be planned ahead. The screen isn't captured yet: only once there is something to plan (`prepareAhead`).
     private func readyToPlanAhead() {
-        guard runner == nil, let jevKey = keys.key(.jev) else { return }
+        let jevKey = keys.key(.jev)
+        guard runner == nil, isVisionReady(jevKey: jevKey) else { return }
         recentLifecycle.checkIdentity()
         let engine = currentEngine(jevKey: jevKey)
         if !engine.warmed { warm(engine) }
@@ -1788,9 +1837,9 @@ final class LiveSessionController: SessionController {
     /// indicator with it: a plan made without the screen would be adopted blind, and speculative execution requires
     /// active capture. Capture stops again when no request follows (`listeningEnded`).
     func prepareAhead(_ partial: String) {
-        // Without a Jev key or on a locked Mac the request can't run, so nothing is planned or acted on ahead.
+        // Without a ready vision backend or on a locked Mac the request can't run, so nothing is planned ahead.
         // Eligible partials are 3+ words or a 2-word app-opening prefix ("open Numbers").
-        guard runner == nil, !ScreenLock.isLocked(), let engine, engine.config.jevKey != nil,
+        guard runner == nil, !ScreenLock.isLocked(), let engine, isVisionReady(jevKey: engine.config.jevKey),
               Grammar.parseStandingRule(partial) == nil,
               Grammar.memoryCommand(partial) == nil,
               VoiceReplyCommand.parse(partial) == nil,
@@ -1879,6 +1928,7 @@ final class LiveSessionController: SessionController {
 
         init(id: Int, config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
              makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
+             mlxManager: MLXModelManager,
              diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring,
              readPilotSettings: @escaping @Sendable () -> PilotSettings,
              isHUDFocused: @escaping @Sendable () -> Bool,
@@ -1888,11 +1938,15 @@ final class LiveSessionController: SessionController {
             self.id = id
             self.config = config
             services = Services(service: config.service, jevKey: config.jevKey, actionSpeed: config.actionSpeed,
-                                jevTransport: jevTransport, onSyntheticPointer: onSyntheticPointer)
+                                jevTransport: jevTransport, mlxManager: mlxManager,
+                                onSyntheticPointer: onSyntheticPointer)
             services.hands.isHUDFocused = isHUDFocused
             eyes = TaskEyes(services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction, afterAction: afterAction)
-            brain = makeBrain(config.brainOff ? nil : config.service)
+            let rawBrain = makeBrain(config.brainOff ? nil : config.service)
+            brain = config.brainOff
+                ? rawBrain
+                : services.wrapFastPlanner(around: rawBrain, sensitiveApps: { readPilotSettings().sensitiveApps })
             let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage)
@@ -1906,7 +1960,7 @@ final class LiveSessionController: SessionController {
             services.hands.onSyntheticPointer = nil
             let brain = brain, pilot = pilot
             Task { await pilot.stop() }
-            Task { await (brain as? any HarnessBrain)?.shutdown() }
+            Task { await Services.underlyingHarnessBrain(of: brain)?.shutdown() }
         }
     }
 
@@ -1934,7 +1988,7 @@ final class LiveSessionController: SessionController {
         nextEngineID += 1
         let engineID = nextEngineID
         let fresh = Engine(id: engineID, config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
-                           makeBrain: makeBrain, jevTransport: jevTransport,
+                           makeBrain: makeBrain, jevTransport: jevTransport, mlxManager: mlxManager,
                            diagnostics: diagnostics, memory: settings.memoryStore,
                            readPilotSettings: { [pilotSettingsBox] in pilotSettingsBox.value },
                            isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
@@ -1975,7 +2029,7 @@ final class LiveSessionController: SessionController {
         let services = engine.services, brain = engine.brain, warmUpServices = warmUpServices
         Task {
             async let servicesReady: Void = warmUpServices(services)
-            await (brain as? any HarnessBrain)?.prewarm()
+            await Services.underlyingHarnessBrain(of: brain)?.prewarm()
             await servicesReady
         }
     }
@@ -2056,10 +2110,25 @@ final class LiveSessionController: SessionController {
         }
     }
 
+    private var activeOrRecentSpokenReply: String? {
+        guard let text = lastSpokenReplyText else { return nil }
+        if isSpeakingReply { return text }
+        guard let endedAt = lastSpokenReplyEndedAt,
+              endedAt.duration(to: .now) <= VoiceBargeInPolicy.selfEchoTail else {
+            return nil
+        }
+        return text
+    }
+
     private func applySpeakingState(_ speaking: Bool) {
+        if !speaking, isSpeakingReply {
+            lastSpokenReplyEndedAt = .now
+        }
         isSpeakingReply = speaking
         hud?.isSpeakingReply = speaking
         overlay?.setSubtitleSpeaking(speaking)
+        let ears = listener.ears
+        Task { await ears.setSelfSpeaking(speaking) }
     }
 
     private func observeSubtitleAndVoicePreferences() {
@@ -2092,9 +2161,14 @@ final class LiveSessionController: SessionController {
             guard let self else { return }
             let live = self.listener.micLive
             let partial = self.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if live, !partial.isEmpty {
-                // Immediate TTS barge-in as soon as live voice partials arrive.
-                // Spoken input is already displayed in the HUD; floating subtitles are reserved for agent responses.
+            if live, self.isSpeakingReply, !partial.isEmpty,
+               VoiceBargeInPolicy.shouldInterrupt(
+                   partial: partial,
+                   spokenReply: self.activeOrRecentSpokenReply,
+                   isPushToTalk: !self.listener.staysOpen
+               ) {
+                // Noise- and self-echo-resistant TTS barge-in: ignores Scribe noise tags, single-word ambient
+                // hallucinations, and Superdive's own spoken reply bleeding back into the mic.
                 self.stopSpeaking()
             }
         }
@@ -2141,25 +2215,35 @@ final class LiveSessionController: SessionController {
         return true
     }
 
-    private func resolvedTTSLanguageCode(override: String? = nil) -> String? {
+    private func resolvedTTSLanguageCode(for text: String, override: String? = nil) -> String? {
         if let override { return override }
         let setting = settings.app.voiceLanguage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard setting != VoiceRouting.autoLanguage else { return nil }
-        return VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
+        let primary = VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
+        let secondary = VoiceRouting.secondaryLanguages(
+            primarySetting: settings.app.voiceLanguage,
+            secondarySetting: settings.app.secondaryVoiceLanguage
+        ).first
+        if let secondary {
+            return VoiceReplyCodec.detectLanguage(of: text, primaryLanguage: primary, secondaryLanguage: secondary)
+        }
+        return primary
     }
 
     /// Speaks `text` through ElevenLabs v4 streaming TTS, cancelling any prior spoken reply immediately.
     func speakReply(_ text: String, languageCode overrideLanguage: String? = nil) {
         guard let key = keys.key(.elevenLabs)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !key.isEmpty,
-              VoiceReplyCodec.sanitize(text) != nil else {
+              let prepared = VoiceReplyCodec.sanitize(text) else {
             return
         }
+        lastSpokenReplyText = prepared
+        lastSpokenReplyEndedAt = nil
         speakTask?.cancel()
         speakGeneration &+= 1
         let gen = speakGeneration
         let voiceSettings = settings.app.voiceReply
-        let language = resolvedTTSLanguageCode(override: overrideLanguage)
+        let language = resolvedTTSLanguageCode(for: prepared, override: overrideLanguage)
         let speaker = self.speaker
         let setupTask = self.speakerSetupTask
         speakTask = Task { [weak self] in

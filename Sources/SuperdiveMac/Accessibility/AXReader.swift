@@ -43,7 +43,15 @@ public struct LiveAXReader: AXReader {
 
     public func values(_ element: AXUIElement, _ attributes: [String]) -> [AnyObject?] { AX.values(element, attributes) }
 
+    func values(_ element: AXUIElement, _ attributes: AX.CFAttrList) -> [AnyObject?] { AX.values(element, attributes) }
+
+    func copyRawValues(_ element: AXUIElement, _ attributes: AX.CFAttrList) -> CFArray? {
+        AX.copyRawValues(element, attributes)
+    }
+
     public func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? { AX.attribute(element, name) }
+
+    func attribute(_ element: AXUIElement, _ name: AX.CFAttrName) -> AnyObject? { AX.attribute(element, name) }
 
     public func children(_ element: AXUIElement, limit: Int) -> [AXUIElement] { AX.children(element, limit: limit) }
 
@@ -59,14 +67,15 @@ public struct LiveAXReader: AXReader {
     public func focusedApplicationPID() -> pid_t? {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
-        return AX.element(AX.attribute(systemWide, AX.focusedApplication)).flatMap(AX.pid)
+        return AX.element(AX.attribute(systemWide, AX.cfFocusedApplication)).flatMap(AX.pid)
     }
 
     public func element(in app: AXUIElement, at point: CGPoint) -> AXUIElement? {
         guard point.x.isFinite, point.y.isFinite, !AX.isOwnProcess(app) else { return nil }
         var raw: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &raw) == .success else { return nil }
-        return raw.flatMap { AX.isOwnProcess($0) ? nil : $0 }
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &raw) == .success,
+              let hit = raw, !AX.isOwnProcess(hit) else { return nil }
+        return hit
     }
 }
 

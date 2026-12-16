@@ -52,6 +52,7 @@ public enum CursorPath {
     public static let rate: Double = 120
 
     /// Cubic ease-out: fast start, gentle landing. Maps 0...1 onto 0...1, clamped.
+    @inline(__always)
     public static func easeOut(_ t: Double) -> Double {
         let clamped = min(1, max(0, t))
         let inverse = 1 - clamped
@@ -61,14 +62,23 @@ public enum CursorPath {
     /// The intermediate points of a move from `start` to `end` over `duration`, one per 1/`rate` s.
     /// The last point is always exactly `end`; an instant move is just `[end]`.
     public static func points(from start: CGPoint, to end: CGPoint, duration: Duration, rate: Double = rate) -> [CGPoint] {
-        let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        guard duration > .zero, rate > 0 else { return [end] }
+        let components = duration.components
+        let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
         let steps = Int((seconds * rate).rounded(.up))
         guard steps > 1 else { return [end] }
-        return (1...steps).map { step in
-            if step == steps { return end }
-            let progress = easeOut(Double(step) / Double(steps))
-            return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
+        var result: [CGPoint] = []
+        result.reserveCapacity(steps)
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let invSteps = 1.0 / Double(steps)
+        for step in 1..<steps {
+            let inverse = 1.0 - Double(step) * invSteps
+            let progress = CGFloat(1.0 - inverse * inverse * inverse)
+            result.append(CGPoint(x: start.x + dx * progress, y: start.y + dy * progress))
         }
+        result.append(end)
+        return result
     }
 
     /// The samples of a drag through `points`, one per 1/`rate` s whatever the speed setting: straight lines with no
@@ -79,21 +89,85 @@ public enum CursorPath {
     public static func stroke(through points: [CGPoint], spacing: CGFloat = 6, minSamples: Int = 6,
                               maxSamples: Int = 180) -> [CGPoint] {
         guard let last = points.last else { return [] }
-        let segments = zip(points, points.dropFirst()).map { ($0, $1, hypot($1.x - $0.x, $1.y - $0.y)) }
-        let length = segments.reduce(0) { $0 + $1.2 }
-        guard length > 0 else { return Array(repeating: last, count: max(1, minSamples)) }
-        // Each segment rounds its count up, by at most one sample: room for that keeps the total under `maxSamples`.
-        var gap = max(spacing, length / CGFloat(max(1, maxSamples - segments.count)))
-        func count(_ segment: CGFloat) -> Int { segment > 0 ? Int((segment / gap).rounded(.up)) : 0 }
-        if segments.reduce(0, { $0 + count($1.2) }) < minSamples { gap = length / CGFloat(minSamples) }
-        return segments.flatMap { start, end, segment -> [CGPoint] in
-            let samples = count(segment)
-            guard samples > 0 else { return [] }
-            return (1...samples).map { sample in
-                if sample == samples { return end }
-                let progress = CGFloat(sample) / CGFloat(samples)
-                return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
+        let segmentCount = points.count - 1
+        guard segmentCount > 0 else { return Array(repeating: last, count: max(1, minSamples)) }
+
+        // Fast path for the common single-segment straight drag: zero temporary storage, one exact allocation.
+        if segmentCount == 1 {
+            let start = points[0]
+            let dx = last.x - start.x
+            let dy = last.y - start.y
+            let length = (dx * dx + dy * dy).squareRoot()
+            guard length > 0 else { return Array(repeating: last, count: max(1, minSamples)) }
+            var gap = max(spacing, length / CGFloat(max(1, maxSamples - 1)))
+            var samples = Int((length / gap).rounded(.up))
+            if samples < minSamples {
+                gap = length / CGFloat(minSamples)
+                samples = Int((length / gap).rounded(.up))
             }
+            guard samples > 0 else { return [] }
+            var result: [CGPoint] = []
+            result.reserveCapacity(samples)
+            let stepX = dx / CGFloat(samples)
+            let stepY = dy / CGFloat(samples)
+            for sample in 1..<samples {
+                let s = CGFloat(sample)
+                result.append(CGPoint(x: start.x + stepX * s, y: start.y + stepY * s))
+            }
+            result.append(last)
+            return result
+        }
+
+        // Multi-segment polyline: stack-allocated segment lengths, exact pre-reserved waypoint buffer, no intermediate arrays.
+        return withUnsafeTemporaryAllocation(of: CGFloat.self, capacity: segmentCount) { lengths -> [CGPoint] in
+            var length: CGFloat = 0
+            for i in 0..<segmentCount {
+                let a = points[i]
+                let b = points[i + 1]
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                let segLen = (dx * dx + dy * dy).squareRoot()
+                lengths.initializeElement(at: i, to: segLen)
+                length += segLen
+            }
+            guard length > 0 else { return Array(repeating: last, count: max(1, minSamples)) }
+            // Each segment rounds its count up, by at most one sample: room for that keeps the total under `maxSamples`.
+            var gap = max(spacing, length / CGFloat(max(1, maxSamples - segmentCount)))
+            var totalSamples = 0
+            for i in 0..<segmentCount {
+                let segLen = lengths[i]
+                if segLen > 0 {
+                    totalSamples += Int((segLen / gap).rounded(.up))
+                }
+            }
+            if totalSamples < minSamples {
+                gap = length / CGFloat(minSamples)
+                totalSamples = 0
+                for i in 0..<segmentCount {
+                    let segLen = lengths[i]
+                    if segLen > 0 {
+                        totalSamples += Int((segLen / gap).rounded(.up))
+                    }
+                }
+            }
+            var result: [CGPoint] = []
+            result.reserveCapacity(totalSamples)
+            for i in 0..<segmentCount {
+                let segLen = lengths[i]
+                guard segLen > 0 else { continue }
+                let samples = Int((segLen / gap).rounded(.up))
+                guard samples > 0 else { continue }
+                let start = points[i]
+                let end = points[i + 1]
+                let stepX = (end.x - start.x) / CGFloat(samples)
+                let stepY = (end.y - start.y) / CGFloat(samples)
+                for sample in 1..<samples {
+                    let s = CGFloat(sample)
+                    result.append(CGPoint(x: start.x + stepX * s, y: start.y + stepY * s))
+                }
+                result.append(end)
+            }
+            return result
         }
     }
 }

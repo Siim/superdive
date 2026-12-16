@@ -273,6 +273,12 @@ internal final class FrameStore: Sendable {
         state.withLock { $0.history.hasChanged(in: region, since: sequence) }
     }
 
+    func dirtyRect(since sequence: UInt64, paddingFraction: CGFloat = 0.04) -> CGRect? {
+        state.withLock { state in
+            state.history.dirtyRect(since: sequence, in: state.activeDisplayFrame, paddingFraction: paddingFraction)
+        }
+    }
+
     func stats(at now: ContinuousClock.Instant = .now) -> EyesStats {
         state.withLock { state in
             EyesStats(

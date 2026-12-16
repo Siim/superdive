@@ -4,8 +4,15 @@ import SuperdiveMac
 import SwiftUI
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.LocalMLXProfile
+import enum SuperdiveCore.LocalVisionDownloadPhase
+import struct SuperdiveCore.LocalVisionModelPreset
+import struct SuperdiveCore.LocalVisionModelProgress
+import struct SuperdiveCore.LocalVisionSettings
+import struct SuperdiveCore.OllamaVisionEngine
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotState
+import enum SuperdiveCore.ReflexBackend
 import struct SuperdiveCore.RemoteCommandRequest
 import struct SuperdiveCore.RemoteCommandResponse
 import enum SuperdiveCore.RemoteControlAction
@@ -13,6 +20,7 @@ import struct SuperdiveCore.RemoteMacStatus
 import struct SuperdiveCore.RemotePendingReview
 import struct SuperdiveCore.RemoteRelaySettings
 import enum SuperdiveCore.RequestOrigin
+import enum SuperdiveCore.StartupVisionPromptPolicy
 import struct SuperdiveCore.TypedTexts
 
 extension LaunchOptions {
@@ -67,12 +75,19 @@ final class AppModel {
     let hud: HUDModel
     let overlay = OverlayModel()
     let remoteRelayState = RemoteRelayViewState()
+    let localVisionState = LocalVisionUIState()
 
+    @ObservationIgnored let mlxManager = Services.sharedMLXManager
     @ObservationIgnored private(set) var hudController: HUDController?
     @ObservationIgnored private var overlayController: OverlayController?
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var setupWindow: NSWindow?
     @ObservationIgnored private var settingsWindow: NSWindow?
+    @ObservationIgnored private var visionPromptWindow: NSWindow?
+    @ObservationIgnored private var visionDownloadTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var visionBatchTask: Task<Void, Never>?
+    @ObservationIgnored private var visionWarmTask: Task<Void, Never>?
+    @ObservationIgnored private var ollamaDetectTask: Task<Void, Never>?
     /// The last events, redacted, for Send Feedback. In memory only.
     @ObservationIgnored private var feedbackLog = FeedbackLog()
     /// Whether the Dock icon was last shown (nil before launch set it).
@@ -113,6 +128,7 @@ final class AppModel {
             live.overlay = overlay
             live.hud = hud
             live.onNeedsSetup = { [weak self] in self?.showSetup() }
+            live.onNeedsVisionDownload = { [weak self] in self?.showVisionModelPrompt() }
             // The Pilot's clicks never land on the HUD: it moves off the point first.
             live.moveHUDAside = { [weak hudController] point in hudController?.moveAside(from: point) }
             // Keep key focus in the non-activating HUD panel after non-keyboard steps during live steering.
@@ -186,6 +202,7 @@ final class AppModel {
             lastRelayPort = relay.port
             self.syncRemoteRelayServer()
         }
+        refreshLocalVisionState()
         setStatusItemTooltip()
         if let panel = options.panel { hud.openSession(minimized: panel == .orb) }
 
@@ -196,8 +213,25 @@ final class AppModel {
         }
         if let demo = session as? DemoSessionController {
             demo.start()
-        } else if options.show == nil, options.run == nil, !permissions.requiredGranted || !keys.hasRequiredKeys {
-            showSetup()
+        } else if options.show == nil, options.run == nil {
+            let visionReady = StartupVisionPromptPolicy.isVisionReady(
+                settings: settings.service.localVision,
+                installedModelIDs: localVisionState.installedModelIDs,
+                hasJevKey: keys.hasRequiredKeys
+            )
+            if !permissions.requiredGranted {
+                showSetup()
+            } else if StartupVisionPromptPolicy.shouldShowPrompt(
+                settings: settings.service.localVision,
+                installedModelIDs: localVisionState.installedModelIDs,
+                isDemo: options.demo,
+                hasCLIRun: options.run != nil,
+                explicitWindow: options.show
+            ) {
+                showVisionModelPrompt()
+            } else if !visionReady {
+                showSetup()
+            }
         }
         if let request = options.run { session.submit(request, origin: .cli) }
     }
@@ -206,11 +240,299 @@ final class AppModel {
     func shutdown() {
         voiceTestTask?.cancel()
         voiceTestTask = nil
+        visionBatchTask?.cancel()
+        visionBatchTask = nil
+        for task in visionDownloadTasks.values { task.cancel() }
+        visionDownloadTasks.removeAll()
+        visionWarmTask?.cancel()
+        visionWarmTask = nil
+        ollamaDetectTask?.cancel()
+        ollamaDetectTask = nil
         remoteRelaySyncTask?.cancel()
         remoteRelaySyncTask = nil
         let relay = remoteRelayServer
         Task { await relay.stop() }
         (session as? LiveSessionController)?.shutdown()
+    }
+
+    // MARK: Local Vision & Reflexes (MLX / Ollama)
+
+    private var trackedVisionModelIDs: [String] {
+        var ids = LocalVisionModelPreset.all.map(\.id)
+        let local = settings.service.localVision
+        for candidate in [local.unifiedModelID, local.turboReflexModelID, local.turboGroundingModelID] {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !ids.contains(trimmed) {
+                ids.append(trimmed)
+            }
+        }
+        return ids
+    }
+
+    func refreshLocalVisionState() {
+        let candidates = trackedVisionModelIDs
+        let downloaded = mlxManager.downloadedModelIDs(checking: candidates)
+        localVisionState.installedModelIDs = downloaded
+        var usage: [String: Int64] = [:]
+        for id in downloaded {
+            usage[id] = mlxManager.diskUsageBytes(for: id)
+        }
+        localVisionState.diskUsageBytes = usage
+        let manager = mlxManager
+        Task { [weak self] in
+            let loaded = await manager.loadedModelIDs
+            await MainActor.run {
+                self?.localVisionState.warmedModelIDs = loaded
+            }
+        }
+    }
+
+    func downloadLocalVisionModel(_ modelID: String) {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        localVisionState.lastError = nil
+        if !localVisionState.activeDownloadOrder.contains(trimmed) {
+            localVisionState.activeDownloadOrder.append(trimmed)
+        }
+        let estimated = LocalVisionModelPreset.find(id: trimmed)?.approximateBytes
+            ?? LocalVisionSettings.defaultUnknownModelBytes
+        localVisionState.activeDownloads[trimmed] = LocalVisionModelProgress(
+            modelID: trimmed,
+            phase: .downloading,
+            fractionCompleted: 0,
+            completedBytes: 0,
+            totalBytes: estimated,
+            statusText: "Preparing download…"
+        )
+        visionDownloadTasks[trimmed]?.cancel()
+        let manager = mlxManager
+        visionDownloadTasks[trimmed] = Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await manager.download(modelID: trimmed) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.localVisionState.activeDownloads[trimmed] = progress
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                self.refreshLocalVisionState()
+                try await manager.warmUp(modelID: trimmed) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.localVisionState.activeDownloads[trimmed] = progress
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                self.localVisionState.activeDownloads[trimmed] = LocalVisionModelProgress(
+                    modelID: trimmed,
+                    phase: .ready,
+                    fractionCompleted: 1,
+                    completedBytes: manager.diskUsageBytes(for: trimmed),
+                    totalBytes: manager.diskUsageBytes(for: trimmed),
+                    statusText: "Ready on Apple Silicon GPU"
+                )
+                self.refreshLocalVisionState()
+            } catch is CancellationError {
+                self.localVisionState.activeDownloads.removeValue(forKey: trimmed)
+                self.localVisionState.activeDownloadOrder.removeAll { $0 == trimmed }
+                self.refreshLocalVisionState()
+            } catch {
+                self.localVisionState.lastError = error.localizedDescription
+                self.localVisionState.activeDownloads[trimmed] = LocalVisionModelProgress(
+                    modelID: trimmed,
+                    phase: .failed,
+                    fractionCompleted: 0,
+                    statusText: "Download failed",
+                    errorMessage: error.localizedDescription
+                )
+                self.refreshLocalVisionState()
+            }
+            self.visionDownloadTasks.removeValue(forKey: trimmed)
+        }
+    }
+
+    func downloadActiveLocalVisionProfile() {
+        downloadLocalVisionModels(for: settings.service.localVision.mlxProfile)
+    }
+
+    func downloadLocalVisionModels(for profile: LocalMLXProfile) {
+        settings.service.localVision.backend = .localMLX
+        settings.service.localVision.mlxProfile = profile
+        settings.service.localVision.dismissedStartupDownloadPrompt = false
+        let required = settings.service.localVision.requiredMLXModelIDs
+        guard !required.isEmpty else { return }
+
+        visionBatchTask?.cancel()
+        localVisionState.lastError = nil
+        localVisionState.activeDownloadOrder = required
+        let manager = mlxManager
+        visionBatchTask = Task { [weak self] in
+            guard let self else { return }
+            for modelID in required {
+                guard !Task.isCancelled else { return }
+                if !manager.isModelDownloaded(modelID) {
+                    let estimated = LocalVisionModelPreset.find(id: modelID)?.approximateBytes
+                        ?? LocalVisionSettings.defaultUnknownModelBytes
+                    self.localVisionState.activeDownloads[modelID] = LocalVisionModelProgress(
+                        modelID: modelID,
+                        phase: .downloading,
+                        fractionCompleted: 0,
+                        completedBytes: 0,
+                        totalBytes: estimated,
+                        statusText: "Downloading \(LocalVisionUIState.displayName(for: modelID))…"
+                    )
+                    do {
+                        _ = try await manager.download(modelID: modelID) { [weak self] progress in
+                            Task { @MainActor [weak self] in
+                                self?.localVisionState.activeDownloads[modelID] = progress
+                            }
+                        }
+                    } catch is CancellationError {
+                        self.localVisionState.activeDownloads.removeValue(forKey: modelID)
+                        self.refreshLocalVisionState()
+                        return
+                    } catch {
+                        self.localVisionState.lastError = error.localizedDescription
+                        self.localVisionState.activeDownloads[modelID] = LocalVisionModelProgress(
+                            modelID: modelID,
+                            phase: .failed,
+                            fractionCompleted: 0,
+                            statusText: "Download failed",
+                            errorMessage: error.localizedDescription
+                        )
+                        self.refreshLocalVisionState()
+                        return
+                    }
+                    self.refreshLocalVisionState()
+                }
+            }
+
+            // Warm up each downloaded model onto the Apple Silicon GPU.
+            for modelID in required {
+                guard !Task.isCancelled else { return }
+                do {
+                    try await manager.warmUp(modelID: modelID) { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            self?.localVisionState.activeDownloads[modelID] = progress
+                        }
+                    }
+                    let disk = manager.diskUsageBytes(for: modelID)
+                    self.localVisionState.activeDownloads[modelID] = LocalVisionModelProgress(
+                        modelID: modelID,
+                        phase: .ready,
+                        fractionCompleted: 1,
+                        completedBytes: disk,
+                        totalBytes: disk,
+                        statusText: "Ready on Apple Silicon GPU"
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Weights are downloaded; GPU warm-up can retry on first use.
+                    self.localVisionState.lastError = error.localizedDescription
+                }
+            }
+            self.refreshLocalVisionState()
+        }
+    }
+
+    func cancelLocalVisionDownloads() {
+        visionBatchTask?.cancel()
+        visionBatchTask = nil
+        for task in visionDownloadTasks.values { task.cancel() }
+        visionDownloadTasks.removeAll()
+        localVisionState.activeDownloadOrder.removeAll()
+        for (id, progress) in localVisionState.activeDownloads where progress.phase == .downloading || progress.phase == .loadingGPU {
+            localVisionState.activeDownloads.removeValue(forKey: id)
+        }
+        let manager = mlxManager
+        Task { [weak self] in
+            await manager.cancelAllDownloads()
+            await MainActor.run { self?.refreshLocalVisionState() }
+        }
+    }
+
+    func deleteLocalVisionModel(_ modelID: String) {
+        visionDownloadTasks[modelID]?.cancel()
+        visionDownloadTasks.removeValue(forKey: modelID)
+        localVisionState.activeDownloads.removeValue(forKey: modelID)
+        localVisionState.activeDownloadOrder.removeAll { $0 == modelID }
+        let manager = mlxManager
+        Task { [weak self] in
+            do {
+                try await manager.deleteModel(modelID)
+                await MainActor.run { self?.refreshLocalVisionState() }
+            } catch {
+                await MainActor.run {
+                    self?.localVisionState.lastError = error.localizedDescription
+                    self?.refreshLocalVisionState()
+                }
+            }
+        }
+    }
+
+    func warmUpLocalVisionModels() {
+        let required = settings.service.localVision.requiredMLXModelIDs
+        let downloaded = required.filter { mlxManager.isModelDownloaded($0) }
+        guard !downloaded.isEmpty else { return }
+        visionWarmTask?.cancel()
+        localVisionState.lastError = nil
+        let manager = mlxManager
+        visionWarmTask = Task { [weak self] in
+            guard let self else { return }
+            for modelID in downloaded {
+                guard !Task.isCancelled else { return }
+                do {
+                    try await manager.warmUp(modelID: modelID) { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            self?.localVisionState.activeDownloads[modelID] = progress
+                        }
+                    }
+                    let disk = manager.diskUsageBytes(for: modelID)
+                    self.localVisionState.activeDownloads[modelID] = LocalVisionModelProgress(
+                        modelID: modelID,
+                        phase: .ready,
+                        fractionCompleted: 1,
+                        completedBytes: disk,
+                        totalBytes: disk,
+                        statusText: "Warm on GPU"
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.localVisionState.lastError = error.localizedDescription
+                }
+            }
+            self.refreshLocalVisionState()
+        }
+    }
+
+    func detectOllamaModels() {
+        ollamaDetectTask?.cancel()
+        localVisionState.isDetectingOllama = true
+        localVisionState.ollamaStatusText = "Checking local server…"
+        localVisionState.lastError = nil
+        let baseURL = settings.service.localVision.normalizedOllamaURL ?? OllamaVisionEngine.defaultBaseURL
+        let engine = OllamaVisionEngine(baseURL: baseURL)
+        ollamaDetectTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let models = try await engine.listModels()
+                guard !Task.isCancelled else { return }
+                let names = models.map(\.name)
+                self.localVisionState.ollamaModels = names
+                self.localVisionState.isDetectingOllama = false
+                self.localVisionState.ollamaStatusText = names.isEmpty
+                    ? "Connected, but no models found. Run `ollama pull qwen3-vl:4b`."
+                    : "Connected · \(names.count) model\(names.count == 1 ? "" : "s") found"
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.localVisionState.isDetectingOllama = false
+                self.localVisionState.ollamaStatusText = nil
+                self.localVisionState.lastError = error.localizedDescription
+            }
+        }
     }
 
     // MARK: Mac Remote Relay (CarPlay & iPhone)
@@ -543,18 +865,23 @@ final class AppModel {
         session.forgetRecentTasks(confirm: true)
     }
 
-    /// Speaks a short ElevenLabs voice preview using the current voice reply settings and primary language.
-    func testVoiceReply() {
+    /// Speaks a short ElevenLabs voice preview using the current voice reply settings for `languageCode` (or primary).
+    func testVoiceReply(languageCode overrideLanguage: String? = nil) {
         guard let apiKey = KeyStore().key(.elevenLabs) else {
             overlay.showSubtitle("Add your ElevenLabs key in Setup to test voice replies.",
                                  kind: .status, autoHide: .seconds(4))
             return
         }
         let voiceSettings = settings.app.voiceReply
-        let language = VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
-        let sample = language == "et"
-            ? "Superdive häälvastused on valmis."
-            : "Superdive voice replies are ready."
+        let language = overrideLanguage ?? VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
+        let sample: String = switch language?.lowercased() {
+        case "et": "Superdive häälvastused on valmis."
+        case "de": "Superdive Sprachantworten sind bereit."
+        case "fr": "Les réponses vocales Superdive sont prêtes."
+        case "es": "Las respuestas de voz de Superdive están listas."
+        case "fi": "Superdive äänivastaukset ovat valmiina."
+        default: "Superdive voice replies are ready."
+        }
         let speaker = previewSpeaker
         voiceTestTask?.cancel()
         voiceTestTask = Task { [weak self] in
@@ -607,9 +934,57 @@ final class AppModel {
 
     // MARK: Windows
 
+    func showVisionModelPrompt() {
+        if visionPromptWindow == nil {
+            let localVisionBinding = Binding(
+                get: { [weak self] in self?.settings.service.localVision ?? LocalVisionSettings() },
+                set: { [weak self] newValue in self?.settings.service.localVision = newValue }
+            )
+            let view = VisionModelPromptView(
+                localVision: localVisionBinding,
+                visionState: localVisionState,
+                onStartDownload: { [weak self] profile in
+                    self?.downloadLocalVisionModels(for: profile)
+                },
+                onCancelDownload: { [weak self] in
+                    self?.cancelLocalVisionDownloads()
+                },
+                onChooseOllama: { [weak self] in
+                    guard let self else { return }
+                    self.settings.service.localVision.backend = .ollama
+                    self.settings.service.localVision.dismissedStartupDownloadPrompt = true
+                    self.visionPromptWindow?.close()
+                    self.showSettings()
+                },
+                onChooseJev: { [weak self] in
+                    guard let self else { return }
+                    self.settings.service.localVision.backend = .jev
+                    self.settings.service.localVision.dismissedStartupDownloadPrompt = true
+                    self.visionPromptWindow?.close()
+                    self.showSetup()
+                },
+                onDismiss: { [weak self] in
+                    guard let self else { return }
+                    let local = self.settings.service.localVision
+                    if !self.localVisionState.areReady(local.requiredMLXModelIDs) {
+                        self.settings.service.localVision.dismissedStartupDownloadPrompt = true
+                    }
+                    self.visionPromptWindow?.close()
+                }
+            )
+            visionPromptWindow = makeWindow(title: "Local Vision Setup", content: view,
+                                            size: CGSize(width: 520, height: 640),
+                                            autosave: "SuperdiveVisionSetup")
+        }
+        refreshLocalVisionState()
+        present(visionPromptWindow)
+    }
+
     func showSetup() {
         if setupWindow == nil {
             let view = SetupView(permissions: permissions, keys: keys, settings: settings,
+                                 visionState: localVisionState,
+                                 openVisionSetup: { [weak self] in self?.showVisionModelPrompt() },
                                  shortcutProblem: { [weak self] in self?.shortcutProblem($0, for: $1) },
                                  recordingShortcut: { [weak self] in self?.recordingShortcut($0) },
                                  taskRunning: { [weak self] in self?.session.hasTask ?? false }) { [weak self] in
@@ -624,6 +999,7 @@ final class AppModel {
                 ShortcutRecording.end()
             }
         }
+        refreshLocalVisionState()
         permissions.refresh()
         permissions.startPolling()
         present(setupWindow)
@@ -640,10 +1016,18 @@ final class AppModel {
                                         (self?.session as? LiveSessionController)?.computerAudioProblem
                                     },
                                     forgetRecentTasks: { [weak self] in self?.forgetRecentTasks() },
-                                    onTestVoice: { [weak self] in self?.testVoiceReply() },
+                                    onTestVoice: { [weak self] lang in self?.testVoiceReply(languageCode: lang) },
                                     remoteRelayState: remoteRelayState,
                                     onRegenerateRemoteQR: { [weak self] in await self?.regenerateRemoteRelayQR() },
-                                    onRevokeRemoteDevices: { [weak self] in await self?.revokeAllRemoteRelayDevices() })
+                                    onRevokeRemoteDevices: { [weak self] in await self?.revokeAllRemoteRelayDevices() },
+                                    localVisionState: localVisionState,
+                                    onDownloadVisionModel: { [weak self] id in self?.downloadLocalVisionModel(id) },
+                                    onDownloadActiveVisionProfile: { [weak self] in self?.downloadActiveLocalVisionProfile() },
+                                    onCancelVisionDownloads: { [weak self] in self?.cancelLocalVisionDownloads() },
+                                    onDeleteVisionModel: { [weak self] id in self?.deleteLocalVisionModel(id) },
+                                    onWarmUpVision: { [weak self] in self?.warmUpLocalVisionModels() },
+                                    onDetectOllama: { [weak self] in self?.detectOllamaModels() },
+                                    onOpenVisionDownloadAssistant: { [weak self] in self?.showVisionModelPrompt() })
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.
@@ -652,6 +1036,7 @@ final class AppModel {
                 ShortcutRecording.end()
             }
         }
+        refreshLocalVisionState()
         refreshRemoteRelayUIState()
         present(settingsWindow)
     }
