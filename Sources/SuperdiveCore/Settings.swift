@@ -71,6 +71,10 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
+    /// Opt-in gate for simulated native background clicks routed via `CGEvent.postToPid`, field 51 and private
+    /// `CGEventSetWindowLocation` (docs/background-mode.md, BG6). Off by default: when off, zero simulated mouse
+    /// events are posted and controls without AXPress ask to bring the app forward.
+    public var privateBackgroundClicksEnabled: Bool = false
 
     public init() {}
 }
@@ -108,6 +112,7 @@ extension PilotSettings {
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
+        try read(.privateBackgroundClicksEnabled, &privateBackgroundClicksEnabled)
     }
 }
 

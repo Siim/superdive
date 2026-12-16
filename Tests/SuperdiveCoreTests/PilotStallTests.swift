@@ -484,6 +484,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.deepEffort = "max"
         custom.sensitiveApps = ["com.example.vault"]
         custom.slowTypingApps = ["com.example.slow"]
+        custom.privateBackgroundClicksEnabled = true
         // Every setting differs from its default, so a key the decoder forgets shows up as a mismatch.
         for (changed, original) in zip(Mirror(reflecting: custom).children, Mirror(reflecting: PilotSettings()).children) {
             #expect(String(describing: changed.value) != String(describing: original.value),
@@ -494,9 +495,11 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
 
         var older = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         older.removeValue(forKey: "turnStallTimeout")
+        older.removeValue(forKey: "privateBackgroundClicksEnabled")
         let decoded = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
         var expected = custom
         expected.turnStallTimeout = .seconds(30)
+        expected.privateBackgroundClicksEnabled = false
         #expect(decoded == expected)
         #expect(try JSONDecoder().decode(PilotSettings.self, from: Data("{}".utf8)) == PilotSettings())
     }
