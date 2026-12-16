@@ -24,6 +24,8 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated let effort: String
     /// Token usage of the most recent Antigravity plan, when reported in ACP or the transcript.
     public private(set) var lastPlanUsage: BrainUsage?
+    /// Whether the most recent ACP plan or session ran on the warm spare session.
+    public private(set) var lastPlanUsedWarmSpare = false
     public nonisolated var sessionFingerprint: BrainSessionFingerprint {
         BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort)
     }
@@ -44,9 +46,25 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     private let transport: AntigravityTransport
     private let executableOverride: URL?
     private let serverOverride: AntigravityACPServer?
+    private let keepsWarmSpare: Bool
+    private let spareLifetime: Duration
+    private let refillDelay: Duration
     private var acpExecutable: URL?
     private var searchedACP = false
     private var acpServer: AntigravityACPServer?
+    private var spare: Spare?
+    private var refilling: Task<Void, Never>?
+    private var spareGeneration = 0
+    private var refillToken = 0
+
+    struct Spare {
+        let session: AntigravityACPSession
+        let startedAt: ContinuousClock.Instant
+        let startedOn: Date
+    }
+
+    /// Whether a warm spare ACP session is ready for the next `open()` or `plan(_:)`. For diagnostics and tests.
+    var hasWarmSpare: Bool { spare != nil }
 
     static let knownACPPaths = [
         "~/.local/bin/agy",
@@ -71,14 +89,18 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
                 executable: URL? = nil,
                 transport: AntigravityTransport = .automatic,
                 timeout: Duration = .seconds(90), pollInterval: Duration = .milliseconds(100),
-                maxSteps: Int = PlanSchema.maxSteps, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+                maxSteps: Int = PlanSchema.maxSteps, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60)) {
         self.init(model: model, effort: effort, runner: runner, executable: executable, transport: transport,
-                  server: nil, timeout: timeout, pollInterval: pollInterval, maxSteps: maxSteps, home: home)
+                  server: nil, timeout: timeout, pollInterval: pollInterval, maxSteps: maxSteps, home: home,
+                  keepsWarmSpare: keepsWarmSpare, spareLifetime: spareLifetime)
     }
 
     init(model: String, effort: String, runner: any ProcessRunner, executable: URL?,
          transport: AntigravityTransport, server: AntigravityACPServer?,
-         timeout: Duration, pollInterval: Duration, maxSteps: Int, home: URL) {
+         timeout: Duration, pollInterval: Duration, maxSteps: Int, home: URL,
+         keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60),
+         refillDelay: Duration = .milliseconds(300)) {
         self.model = model
         self.effort = effort
         self.runner = runner
@@ -89,14 +111,35 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
         self.pollInterval = pollInterval
         self.maxSteps = maxSteps
         self.home = home
+        self.keepsWarmSpare = keepsWarmSpare
+        self.spareLifetime = spareLifetime
+        self.refillDelay = refillDelay
     }
 
+    isolated deinit {
+        refilling?.cancel()
+    }
+
+    /// Starts the ACP server and prepares a warm spare session so the first task skips handshake and session setup.
     public func prewarm() async {
         guard let server = await activeACPServer() else { return }
-        try? await server.ready()
+        do {
+            try await server.ready()
+        } catch {
+            return
+        }
+        await refillSoon(after: .zero)?.value
     }
 
+    /// Releases any warm spare session and shuts down the ACP server process.
     public func shutdown() async {
+        spareGeneration += 1
+        refilling?.cancel()
+        refilling = nil
+        if let spare {
+            self.spare = nil
+            await spare.session.close()
+        }
         if let server = acpServer ?? serverOverride {
             await server.shutdown()
         }
@@ -107,28 +150,112 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
         await open(effort: nil)
     }
 
-    public func open(effort: String?) async -> any BrainSession {
+    public func open(effort requested: String?) async -> any BrainSession {
         if let server = await activeACPServer() {
-            let effectiveEffort = effort ?? self.effort
             do {
-                try ClaudeCodeBrain.checkModel(model)
-                let started = try await server.startSession(model: model, effort: effectiveEffort)
-                return AntigravityACPSession(
-                    server: server,
-                    sessionID: started.id,
-                    events: started.events,
-                    model: model,
-                    effort: effectiveEffort,
-                    timeout: timeout,
-                    maxSteps: maxSteps
-                )
+                return try await openACPSession(on: server, effort: requested)
             } catch {
-                let mapped = HarnessErrors.map(error, kind: kind) as? SuperdiveError
-                    ?? .brain("\(kind.label) couldn't be started.")
-                return FailedBrainSession(error: mapped)
+                let classified = AntigravityACPSession.classifyACPError(error, model: model)
+                let mapped = HarnessErrors.map(classified, kind: kind)
+                return FailedBrainSession(error: mapped as? SuperdiveError ?? .brain("\(kind.label) couldn't be started."))
             }
         }
         return OneShotSession(brain: self)
+    }
+
+    private func openACPSession(on server: AntigravityACPServer, effort requested: String?) async throws -> AntigravityACPSession {
+        try ClaudeCodeBrain.checkModel(model)
+        let targetEffort = requested.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
+        if targetEffort == effort {
+            if let warm = await takeSpare(for: server) {
+                await warm.markUsedWarmSpare()
+                lastPlanUsedWarmSpare = true
+                refillSoon()
+                return warm
+            }
+            lastPlanUsedWarmSpare = false
+            let session = try await startACPSession(on: server, effort: effort)
+            refillSoon()
+            return session
+        }
+        lastPlanUsedWarmSpare = false
+        return try await startACPSession(on: server, effort: targetEffort)
+    }
+
+    private func startACPSession(on server: AntigravityACPServer, effort sessionEffort: String) async throws -> AntigravityACPSession {
+        do {
+            let started = try await server.startSession(model: model, effort: sessionEffort)
+            let session = AntigravityACPSession(
+                server: server,
+                sessionID: started.id,
+                events: started.events,
+                model: model,
+                effort: sessionEffort,
+                timeout: timeout,
+                maxSteps: maxSteps
+            )
+            await session.startReading()
+            return session
+        } catch {
+            if case ProcessFailure.notFound = error {
+                acpExecutable = nil
+                searchedACP = false
+                acpServer = nil
+            }
+            throw error
+        }
+    }
+
+    private func takeSpare(for server: AntigravityACPServer) async -> AntigravityACPSession? {
+        guard let spare else { return nil }
+        self.spare = nil
+        if await spare.session.isOpen,
+           await server.isRunning,
+           ContinuousClock.now - spare.startedAt < spareLifetime,
+           Calendar.current.isDate(spare.startedOn, inSameDayAs: Date()) {
+            return spare.session
+        }
+        await spare.session.close()
+        return nil
+    }
+
+    /// Starts a warm spare ACP session after `delay` unless one is ready or already in flight.
+    @discardableResult
+    private func refillSoon(after delay: Duration? = nil) -> Task<Void, Never>? {
+        guard keepsWarmSpare, spare == nil else { return nil }
+        if let refilling { return refilling }
+        let delay = delay ?? refillDelay
+        let generation = spareGeneration
+        refillToken += 1
+        let token = refillToken
+        let task = Task { [weak self] in
+            if delay > .zero {
+                do { try await Task.sleep(for: delay) } catch {
+                    await self?.finishRefill(token: token)
+                    return
+                }
+            }
+            await self?.refill(generation: generation, token: token)
+        }
+        refilling = task
+        return task
+    }
+
+    private func finishRefill(token: Int) {
+        if refillToken == token { refilling = nil }
+    }
+
+    private func refill(generation: Int, token: Int) async {
+        defer { finishRefill(token: token) }
+        guard !Task.isCancelled, spare == nil, generation == spareGeneration,
+              let server = await activeACPServer() else { return }
+        guard (try? ClaudeCodeBrain.checkModel(model)) != nil else { return }
+        guard let session = try? await startACPSession(on: server, effort: effort) else { return }
+        guard spare == nil, generation == spareGeneration, !Task.isCancelled else {
+            await session.close()
+            return
+        }
+        spare = Spare(session: session, startedAt: .now, startedOn: Date())
     }
 
     private func resolveACPExecutable() async -> URL? {
@@ -150,7 +277,7 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
         if let serverOverride { return serverOverride }
         guard let executable = await resolveACPExecutable() else { return nil }
         if let acpServer { return acpServer }
-        let created = AntigravityACPServer(executable: executable, runner: runner)
+        let created = AntigravityACPServer.shared(executable: executable, runner: runner)
         acpServer = created
         return created
     }
@@ -223,22 +350,13 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
         do {
             try ClaudeCodeBrain.checkModel(model)
             if let server = await activeACPServer() {
-                let effectiveEffort = request.effort ?? effort
-                let started = try await server.startSession(model: model, effort: effectiveEffort)
-                let session = AntigravityACPSession(
-                    server: server,
-                    sessionID: started.id,
-                    events: started.events,
-                    model: model,
-                    effort: effectiveEffort,
-                    timeout: timeout,
-                    maxSteps: maxSteps
-                )
+                let session = try await openACPSession(on: server, effort: request.effort)
                 do {
                     let plan = try await ClaudeCodeBrain.collect(
                         session.turn(request),
-                        missingEnd: SuperdiveError.invalidOutput("Antigravity's answer ended without its end line.")
+                        missingEnd: AntigravityACPSession.missingEndLine
                     )
+                    await session.drainTelemetry(within: .milliseconds(250))
                     let usage = await session.turnUsages[1]
                     lastPlanUsage = usage
                     await session.close()
@@ -268,7 +386,8 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
             }
             return (try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps), usage)
         } catch {
-            throw HarnessErrors.map(error, kind: kind)
+            let classified = AntigravityACPSession.classifyACPError(error, model: model)
+            throw HarnessErrors.map(classified, kind: kind)
         }
     }
 

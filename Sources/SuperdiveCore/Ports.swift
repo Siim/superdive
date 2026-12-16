@@ -165,11 +165,20 @@ public struct BrainRequest: Sendable, Equatable {
     public var isFollowUpTask: Bool
     /// Target app, intent and complexity extracted by the Jev Router, when known before this turn starts.
     public var routeContext: RouteContext?
+    /// Compact list of running and user-installed app names on this Mac (plus any fuzzy candidates for the request),
+    /// so `open_app` can match spoken or slightly misheard names against exact installed app names. Empty when omitted.
+    public var installedApps: [String]
+    /// True when the user just repeated the same or very similar request after a recent failed, stopped, or non-acting
+    /// turn, signalling the Brain to act decisively rather than asking a clarifying question.
+    public var repeatedRequest: Bool
+    /// True when the Pilot explicitly requests a sharper screenshot (e.g., dense UI or small text) on a follow-up turn.
+    public var sharpLook: Bool
 
     public init(task: String, observation: Observation? = nil, history: [HistoryEntry] = [], replanReason: String? = nil,
                 screenUnchanged: Duration? = nil, heard: String? = nil, effort: String? = nil,
                 instructions: String? = nil, recent: [TaskRecap] = [], venue: Venue = .foreground,
-                memory: [String] = [], isFollowUpTask: Bool = false, routeContext: RouteContext? = nil) {
+                memory: [String] = [], isFollowUpTask: Bool = false, routeContext: RouteContext? = nil,
+                installedApps: [String] = [], repeatedRequest: Bool = false, sharpLook: Bool = false) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -183,6 +192,9 @@ public struct BrainRequest: Sendable, Equatable {
         self.memory = memory
         self.isFollowUpTask = isFollowUpTask
         self.routeContext = routeContext
+        self.installedApps = installedApps
+        self.repeatedRequest = repeatedRequest
+        self.sharpLook = sharpLook
     }
 }
 
@@ -271,18 +283,21 @@ public struct TaskRecap: Sendable, Equatable {
     }
 }
 
-/// Identifies a Brain's harness, model and default effort for warm session carry-over compatibility.
+/// Identifies a Brain's harness, model, default effort, and speed tier for warm session carry-over compatibility.
 public struct BrainSessionFingerprint: Sendable, Equatable {
     public var harness: HarnessKind?
     public var brainType: String
     public var model: String?
     public var effort: String?
+    public var speedTier: BrainSpeedTier
 
-    public init(harness: HarnessKind? = nil, brainType: String = "", model: String? = nil, effort: String? = nil) {
+    public init(harness: HarnessKind? = nil, brainType: String = "", model: String? = nil, effort: String? = nil,
+                speedTier: BrainSpeedTier = .standard) {
         self.harness = harness
         self.brainType = brainType
         self.model = model
         self.effort = effort
+        self.speedTier = speedTier
     }
 }
 
@@ -294,7 +309,7 @@ public protocol Brain: Sendable {
     /// A session for one task. Harnesses that stream (Claude Code) return steps as they are written and keep
     /// context across turns; the default wraps `plan` in one burst per turn.
     func open() async -> any BrainSession
-    /// Opens a session configured for `effort` ("low" … "max"), falling back to the harness's default when nil.
+    /// Opens a session configured for `effort` ("low" … "ultra"), falling back to the harness's default when nil.
     /// Harnesses whose effort is fixed per session (Claude Code, Codex) honor this on fresh sessions; others use `open()`.
     func open(effort: String?) async -> any BrainSession
     /// Whether `open()` returns a streaming session whose in-flight turns can be cheaply interrupted while keeping
@@ -304,6 +319,9 @@ public protocol Brain: Sendable {
     var diagnosticBrainKind: DiagnosticBrainKind { get }
     /// Compatibility identity for reusing a warm `BrainSession` across consecutive `.done` tasks.
     var sessionFingerprint: BrainSessionFingerprint { get }
+    /// Preferred screenshot detail for a Brain turn. Harnesses that always downscale to glance size (Codex) return
+    /// `.glance` so capture avoids encoding an oversized frame that would be re-encoded immediately.
+    func preferredImageDetail(isFirstSessionTurn: Bool, sharpLook: Bool) -> FrameDetail
 }
 
 extension Brain {
@@ -322,6 +340,10 @@ extension Brain {
     public var sessionFingerprint: BrainSessionFingerprint {
         BrainSessionFingerprint(harness: (self as? any HarnessBrain)?.kind,
                                 brainType: String(reflecting: type(of: self)))
+    }
+
+    public func preferredImageDetail(isFirstSessionTurn: Bool, sharpLook: Bool) -> FrameDetail {
+        (isFirstSessionTurn || sharpLook) ? .look : .glance
     }
 }
 

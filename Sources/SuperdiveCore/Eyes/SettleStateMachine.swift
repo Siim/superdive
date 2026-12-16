@@ -6,18 +6,23 @@ public struct SettleConfig: Sendable, Equatable {
     public var quietDuration: Duration
     /// Minimum fraction of 64×40 cells that must change to reset the quiet timer (default 0.5% = 13 cells).
     public var changeFractionThreshold: Double
-    /// Minimum delay after `after` (or `lastChangeAt`) before an `SCFrameStatus.idle` event
-    /// confirms the screen has stopped changing (~1 frame interval at 24 fps).
+    /// Minimum delay after `lastChangeAt` before an `SCFrameStatus.idle` event
+    /// confirms the screen has stopped changing after observed motion (~25–35 ms).
     public var minIdleConfirmationLag: Duration
+    /// Minimum delay after `after` before an `SCFrameStatus.idle` event confirms stasis when no
+    /// frame has changed after `after` yet (guards slower Electron / Chromium paints).
+    public var minNoChangeIdleLag: Duration
 
     public init(
         quietDuration: Duration = EyesLimits.defaultQuietDuration,
         changeFractionThreshold: Double = EyesLimits.defaultSettleChangeFraction,
-        minIdleConfirmationLag: Duration = .milliseconds(35)
+        minIdleConfirmationLag: Duration = .milliseconds(35),
+        minNoChangeIdleLag: Duration = .milliseconds(65)
     ) {
         self.quietDuration = quietDuration
         self.changeFractionThreshold = changeFractionThreshold
         self.minIdleConfirmationLag = minIdleConfirmationLag
+        self.minNoChangeIdleLag = minNoChangeIdleLag
     }
 }
 
@@ -125,12 +130,15 @@ public struct SettleStateMachine: Sendable, Equatable {
     /// Rules:
     /// 1. Never throws on timeout: if `now >= deadline`, returns `.settled`.
     /// 2. Computes `anchor = max(after, lastChangeAt ?? after)`.
-    /// 3. If the change grid already reached a settled frame and no significant change happened since
-    ///    (`isQuietSinceSettled` and no change after `after`), returns `.settled` immediately (0 ms wait).
+    /// 3. If the change grid already settled at or after `after` and no significant change happened since
+    ///    (`isQuietSinceSettled`, `lastSettledAt >= after`, and no change after `after`), returns `.settled`
+    ///    immediately (0 ms wait).
     /// 4. If `now >= anchor + quietDuration`, no change happened for the quiet window → `.settled`.
-    /// 5. If `isIdle` and `lastIdleAt` confirmed idle after `anchor + minIdleConfirmationLag`
-    ///    (or `lastIdleAt >= after` with `now >= after + minIdleConfirmationLag` and no change after `after`)
-    ///    → `.settled` immediately.
+    /// 5. Uses asymmetric idle confirmation lag: `minIdleConfirmationLag` when motion occurred after `after`,
+    ///    or `min(quietDuration, minNoChangeIdleLag)` when no motion has arrived after `after` yet.
+    ///    - If `isIdle` and `lastIdleAt >= anchor + requiredIdleLag` → `.settled` immediately.
+    ///    - If `!hadChangeAfter`, `isIdle`, and `lastIdleAt >= after`, returns `.settled` once
+    ///      `now >= after + requiredIdleLag`, or `.waitUntil(min(idleReadyAt, quietTarget, deadline))`.
     /// 6. Otherwise returns `.waitUntil(min(anchor + quietDuration, deadline))`.
     public func evaluate(
         after: ContinuousClock.Instant,
@@ -149,9 +157,9 @@ public struct SettleStateMachine: Sendable, Equatable {
             anchor = after
         }
 
-        // Skip waiting out the settle quiet timer when the change grid shows the display is
-        // already quiet and unchanged since the previous settled frame.
-        if !hadChangeAfter, isQuietSinceSettled {
+        // Skip waiting out the settle quiet timer only when the display already settled at or after `after`
+        // and no significant change occurred since (a newer `after > lastSettledAt` must never settle in 0 ms).
+        if !hadChangeAfter, isQuietSinceSettled, let settledAt = lastSettledAt, settledAt >= after {
             return .settled
         }
 
@@ -160,17 +168,24 @@ public struct SettleStateMachine: Sendable, Equatable {
             return .settled
         }
 
-        // Explicit SCFrameStatus.idle confirmation after `anchor` + `minIdleConfirmationLag`
-        // (guards against a queued pre-action `.idle` callback settling before macOS paints the action).
-        if isIdle, let lastIdleAt, lastIdleAt >= anchor.advanced(by: config.minIdleConfirmationLag) {
+        let requiredIdleLag = hadChangeAfter
+            ? config.minIdleConfirmationLag
+            : min(config.quietDuration, config.minNoChangeIdleLag)
+
+        // Explicit SCFrameStatus.idle confirmation after `anchor` + `requiredIdleLag`
+        // (guards against a queued pre-action `.idle` callback settling before macOS/Electron paints the action).
+        if isIdle, let lastIdleAt, lastIdleAt >= anchor.advanced(by: requiredIdleLag) {
             return .settled
         }
 
-        // Also settle immediately when the screen was already explicitly idle at or after `after`
-        // and no change occurred after `after`, provided `now` is at least `minIdleConfirmationLag` past `after`.
-        if !hadChangeAfter, isIdle, let lastIdleAt, lastIdleAt >= after,
-           now >= after.advanced(by: config.minIdleConfirmationLag) {
-            return .settled
+        // Also settle once `requiredIdleLag` elapses when the screen was already explicitly idle at or after `after`
+        // and no change occurred after `after`; wake at `idleReadyAt` instead of overshooting to `quietTarget`.
+        if !hadChangeAfter, isIdle, let lastIdleAt, lastIdleAt >= after {
+            let idleReadyAt = after.advanced(by: requiredIdleLag)
+            if now >= idleReadyAt {
+                return .settled
+            }
+            return .waitUntil(min(min(idleReadyAt, quietTarget), deadline))
         }
 
         return .waitUntil(min(quietTarget, deadline))

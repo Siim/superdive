@@ -151,6 +151,8 @@ final class HUDModel {
     private(set) var outcome: Outcome?
     private(set) var review: ReviewSummary?
     private(set) var countdown: (deadline: Date, total: Double)?
+    /// True while paused after stepping away from a waiting review card, so Resume shows the card again.
+    private(set) var hasHeldReview = false
     private(set) var teachLabel: String?
     /// Where the task's time went and its Jev/Brain usage, for the debug strip.
     private(set) var stats = TaskStats()
@@ -203,6 +205,10 @@ final class HUDModel {
     private(set) var focusToken = 0
     /// Measured content height, for the corner radius of a grown text field.
     var contentHeight: CGFloat = HUDMetrics.stripHeight
+    /// Whether ElevenLabs spoken answers (TTS) are enabled (synced with Settings / `LiveSessionController`).
+    var voiceRepliesEnabled: Bool = false
+    /// True while ElevenLabs TTS is actively speaking a reply.
+    var isSpeakingReply: Bool = false
 
     /// Set by the HUD controller: make the panel key / give the keyboard back and restore the previous app.
     @ObservationIgnored var beginTyping: () -> Void = {}
@@ -211,6 +217,10 @@ final class HUDModel {
     @ObservationIgnored var onReset: () -> Void = {}
     /// Set by the app: the session ended (orb Close), so persistent overlay drawings go too.
     @ObservationIgnored var onSessionEnd: () -> Void = {}
+    /// Set by the app: opens the Settings window from a config/model/key/limit failure card or strip.
+    @ObservationIgnored var onOpenSettings: (() -> Void)?
+    /// Invoked when the user clicks the HUD speaker toggle button. Defaults to `session.toggleVoiceReplies()`.
+    @ObservationIgnored var onToggleVoiceReplies: () -> Void = {}
 
     @ObservationIgnored private var debouncer = StatusDebouncer()
     @ObservationIgnored private var reminderTracker: SessionReminderTracker
@@ -258,8 +268,27 @@ final class HUDModel {
         self.reminderTracker = SessionReminderTracker(threshold: reminderThreshold)
         self.now = now
         self.dateNow = dateNow
+        self.voiceRepliesEnabled = settings.app.voiceReply.enabled
+        self.isSpeakingReply = session.isSpeakingReply
+        self.onToggleVoiceReplies = { [weak session] in session?.toggleVoiceReplies() }
         observeChanges { [weak self] in self?.announcePhase() }
         observeChanges { [weak self] in self?.syncSessionReminder() }
+        var lastVoiceRepliesEnabled = settings.app.voiceReply.enabled
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let enabled = self.settings.app.voiceReply.enabled
+            guard enabled != lastVoiceRepliesEnabled else { return }
+            lastVoiceRepliesEnabled = enabled
+            if self.voiceRepliesEnabled != enabled { self.voiceRepliesEnabled = enabled }
+        }
+        var lastSpeakingReply = session.isSpeakingReply
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let speaking = self.session.isSpeakingReply
+            guard speaking != lastSpeakingReply else { return }
+            lastSpeakingReply = speaking
+            if self.isSpeakingReply != speaking { self.isSpeakingReply = speaking }
+        }
         session.onDraftReturned = { [weak self] in self?.draftReturned($0) }
         session.onStop = { [weak self] in self?.sessionStopped() }
     }
@@ -436,6 +465,18 @@ final class HUDModel {
         outcome.map { HUDCopy.outcome($0, backgroundApp: backgroundTarget?.app.name) } ?? ""
     }
 
+    /// Whether the current failure points to a Settings/model/key/sign-in/limit issue the user can fix in Settings.
+    var failureOpensSettings: Bool {
+        guard phase == .failed else { return false }
+        let text = outcomeText
+        return ["Settings", "model", "API key", "usage limit", "signed in"].contains {
+            text.localizedCaseInsensitiveContains($0)
+        }
+    }
+
+    /// The primary action title on the paused strip: "Show review" when a review card waits to be re-shown.
+    var resumeButtonTitle: String { hasHeldReview ? HUDCopy.showReview : "Resume" }
+
     /// The task's Jev tokens so far, as its decisions report them.
     var usage: Usage { stats.usage ?? Usage() }
 
@@ -451,14 +492,16 @@ final class HUDModel {
             // The open mic's notice (no network for a moment) shows until words come.
             else { session.partialTranscript.isEmpty ? (session.notice ?? HUDCopy.listening) : session.partialTranscript }
         case .planning:
-            if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
+            if let notice = session.notice { notice }
+            else if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
             else { HUDCopy.planning }
         case .acting:
-            if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
+            if let notice = session.notice { notice }
+            else if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
             else { currentStep?.summary ?? "Acting" }
         case .waiting: HUDCopy.waiting(app: backgroundTarget?.app.name ?? appName ?? session.frontApp)
         case .needsYou: activeReview?.title ?? "Needs you"
-        case .paused: session.notice ?? HUDCopy.paused
+        case .paused: session.notice ?? (hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)
         case .teach: teachLabel ?? HUDCopy.yourTurn
         case .done: reply != nil ? "Answer" : outcomeText
         case .failed: outcomeText
@@ -534,6 +577,7 @@ final class HUDModel {
         case .confirm(let step):
             showReview(for: step)
         case .confirmWithdrawn:
+            hasHeldReview = false
             clearReview()
         case .note(let text):
             if text.hasPrefix(ScopeGuard.warningPrefix) { pendingOffScopeWarning = text }
@@ -562,6 +606,7 @@ final class HUDModel {
             outcome = value
             runningReminder = nil
             pendingOffScopeWarning = nil
+            hasHeldReview = false
             clearReview()
             scheduleAutoHide()
         }
@@ -598,7 +643,12 @@ final class HUDModel {
         }
         if terminal.contains(state) { runningReminder = nil }
         if terminal.contains(state), isComposing { cancelComposing() }
-        if state == .paused { cancelCountdown() }
+        if state == .paused {
+            if activeReview != nil { hasHeldReview = true }
+            cancelCountdown()
+        } else {
+            hasHeldReview = false
+        }
         if state != .confirming, review != nil, state != .paused { clearReview() }
         // Idle after a finished task keeps the outcome on screen until dismissed.
         if state == .idle, outcome != nil { return }
@@ -640,6 +690,7 @@ final class HUDModel {
         sessionOpen = true
         hideTask?.cancel()
         pendingOffScopeWarning = nil
+        hasHeldReview = false
         clearReview()
         onReset()
     }
@@ -660,6 +711,7 @@ final class HUDModel {
             }
         }
         // Kept until answered, stopped or the step finishes, so a review re-shown after a pause keeps its warning.
+        hasHeldReview = false
         review = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
                                     app: backgroundTarget?.app.name ?? appName, place: session.reviewPlace,
                                     warning: pendingOffScopeWarning)
@@ -683,7 +735,9 @@ final class HUDModel {
     /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.
     func answer(_ approved: Bool) {
         guard activeReview != nil else { return }
+        if !approved { session.stopSpeaking() }
         pendingOffScopeWarning = nil
+        hasHeldReview = false
         clearReview()
         session.answerConfirm(approved)
     }
@@ -718,6 +772,7 @@ final class HUDModel {
     /// Stop: ends the task, drops what is being dictated, or closes composing. Never submits anything.
     func stop() {
         pendingOffScopeWarning = nil
+        hasHeldReview = false
         clearReview()
         cancelSubmitting()
         if isComposing { cancelComposing() }
@@ -750,6 +805,7 @@ final class HUDModel {
         flushTask?.cancel()
         dismissed = true
         runningReminder = nil
+        hasHeldReview = false
         hideTask?.cancel()
         dismissRateLimitNotice()
         debouncer.reset()
@@ -867,11 +923,16 @@ final class HUDModel {
         Announcer.announce("Copied")
     }
 
+    func toggleVoiceReplies() {
+        onToggleVoiceReplies()
+    }
+
     /// The Talk shortcut. The open mic (and the wake phrase): mutes or unmutes it. Push to talk: toggles listening; during
     /// a task (also one still being prepared, before its first status) it pauses the task and listens for a correction.
     /// Never stops a task, in any mode. From the text field: voice, keeping the draft (G16).
     @discardableResult
     func talk() -> VoiceRouting.TalkAction {
+        session.stopSpeaking()
         let action = VoiceRouting.talk(mode: openMic ? .openMic : .pushToTalk, micLive: session.micLive,
                                        taskActive: isTaskActive || session.hasTask, composing: isComposing)
         session.prewarm()
@@ -959,6 +1020,7 @@ final class HUDModel {
     /// a running task always keeps its Stop on screen.
     func closeSession() {
         guard canCloseSession else { return }
+        session.stopSpeaking()
         if !dismissed { dismiss() }
         minimized = false
         sessionOpen = false
@@ -1256,7 +1318,7 @@ final class HUDModel {
         case .listening: Announcer.announce(isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening)
         case .acting: Announcer.announce("Acting. \(text)")
         case .teach: Announcer.announce(HUDCopy.teach(text))
-        case .paused: Announcer.announce("Paused. \(HUDCopy.paused)")
+        case .paused: Announcer.announce("Paused. \(hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)")
         case .done: Announcer.announce(reply.map { "Done. \($0)" } ?? text)
         default: Announcer.announce(text)
         }

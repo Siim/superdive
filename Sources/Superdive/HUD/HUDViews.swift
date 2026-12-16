@@ -37,6 +37,7 @@ struct SessionPanel: View {
     @State private var hovering = false
 
     var body: some View {
+        let radius = model.isRounded ? HUDMetrics.stripRadius : HUDMetrics.cardRadius
         VStack(spacing: 0) {
             HUDStrip(model: model)
             if let reminder = model.sessionReminder {
@@ -65,7 +66,14 @@ struct SessionPanel: View {
             }
         }
         .frame(width: model.width)
-        .hudSurface(radius: model.isRounded ? HUDMetrics.stripRadius : HUDMetrics.cardRadius)
+        .hudSurface(radius: radius)
+        .overlay {
+            if model.phase == .needsYou {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(HUDColor.warn.opacity(0.65), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .topLeading) {
             // Offered whenever the orb can stand in for the panel, and on a paused task (reaching for the X pauses one):
             // never over a review, a teach step or the text field, which have their own way out.
@@ -237,7 +245,8 @@ struct HUDStrip: View {
         case .planning: StatusDot(color: HUDColor.accent, breathing: true)
         case .acting: StatusDot(color: HUDColor.accent)
         case .waiting: StatusDot(color: HUDColor.idle, breathing: true)
-        case .needsYou, .teach: StatusDot(color: HUDColor.warn)
+        case .needsYou: StatusDot(color: HUDColor.warn, breathing: true)
+        case .teach: StatusDot(color: HUDColor.warn)
         case .paused, .stopped, .hidden, .composing: StatusDot(color: HUDColor.idle)
         case .done: StatusDot(color: HUDColor.ok)
         case .failed: StatusDot(color: HUDColor.bad)
@@ -251,6 +260,9 @@ struct HUDStrip: View {
             }
             if model.openMic, model.phase != .listening, model.phase.isActive || model.session.micLive {
                 MuteButton(model: model)
+            }
+            if showsVoiceReplyButton {
+                VoiceReplyButton(model: model)
             }
             switch model.phase {
             case .idle:
@@ -269,8 +281,10 @@ struct HUDStrip: View {
                     HUDIconButton(systemName: "mic", label: "Correct by voice. Pauses the task.") { model.correctByVoice() }
                 }
             case .paused:
-                HUDPillButton(title: "Resume", tone: .primary,
-                              help: "Look at the screen again, then continue") { model.resume() }
+                HUDPillButton(title: model.resumeButtonTitle, tone: .primary,
+                              help: model.hasHeldReview
+                                  ? "Bring the app back and show the waiting review"
+                                  : "Look at the screen again, then continue") { model.resume() }
             case .done:
                 if let showTitle = model.showBackgroundAppTitle {
                     HUDPillButton(title: showTitle, tone: .primary,
@@ -287,7 +301,12 @@ struct HUDStrip: View {
                             model.showBackgroundApp()
                         }
                     }
-                    HUDPillButton(title: "Try again", tone: .primary) { model.tryAgain() }
+                    if model.failureOpensSettings, let openSettings = model.onOpenSettings {
+                        HUDPillButton(title: "Try again", tone: .neutral) { model.tryAgain() }
+                        HUDPillButton(title: "Open Settings", tone: .primary, action: openSettings)
+                    } else {
+                        HUDPillButton(title: "Try again", tone: .primary) { model.tryAgain() }
+                    }
                 }
                 HUDIconButton(systemName: "xmark", label: "Dismiss") { model.dismiss() }
             case .stopped:
@@ -298,6 +317,79 @@ struct HUDStrip: View {
             if model.phase.isActive {
                 StopButton { model.stop() }
             }
+        }
+    }
+
+    private var showsVoiceReplyButton: Bool {
+        switch model.phase {
+        case .idle, .listening, .planning, .acting, .waiting, .paused, .done, .stopped:
+            true
+        case .hidden, .composing, .needsYou, .teach, .failed:
+            false
+        }
+    }
+}
+
+/// Quick toggle for ElevenLabs spoken answers (TTS) in the HUD bar.
+struct VoiceReplyButton: View {
+    let model: HUDModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    @State private var pulsing = false
+
+    private var enabled: Bool { model.voiceRepliesEnabled }
+    private var speaking: Bool { model.isSpeakingReply }
+
+    var body: some View {
+        Button { model.toggleVoiceReplies() } label: {
+            Image(systemName: enabled || speaking ? "speaker.wave.2.fill" : "speaker.slash")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(foregroundColor)
+                .scaleEffect(speaking && !reduceMotion ? (pulsing ? 1.08 : 0.94) : 1)
+                .opacity(speaking && !reduceMotion ? (pulsing ? 1.0 : 0.62) : 1)
+                .frame(width: HUDMetrics.buttonHeight, height: HUDMetrics.buttonHeight)
+                .background(Circle().fill(backgroundColor))
+                .overlay {
+                    if speaking {
+                        Circle()
+                            .strokeBorder(Color.accentColor.opacity(pulsing ? 0.55 : 0.25), lineWidth: 1)
+                    }
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .onAppear { syncPulse() }
+        .onChange(of: speaking) { syncPulse() }
+        .onChange(of: reduceMotion) { syncPulse() }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .help("Toggle spoken answers")
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var foregroundColor: Color {
+        if speaking { return Color.accentColor }
+        if enabled || hovering { return HUDColor.foreground }
+        return HUDColor.muted
+    }
+
+    private var backgroundColor: Color {
+        if speaking { return Color.accentColor.opacity(hovering ? 0.26 : 0.16) }
+        if hovering { return HUDColor.hover }
+        if enabled { return HUDColor.surface }
+        return Color.clear
+    }
+
+    private var accessibilityLabel: String {
+        if speaking { return "Spoken answers on, speaking. Click to turn off." }
+        return enabled ? "Spoken answers on" : "Spoken answers off"
+    }
+
+    private func syncPulse() {
+        pulsing = false
+        guard speaking, !reduceMotion else { return }
+        withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
+            pulsing = true
         }
     }
 }
@@ -350,16 +442,20 @@ struct StripLine: View {
                     .lineLimit(1).truncationMode(.tail)
             case .acting:
                 HStack(spacing: 5) {
-                    if model.planUpdated {
-                        Text(HUDCopy.planUpdated)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(HUDColor.accent)
-                            .fixedSize()
-                    } else if let progress = model.progressText {
-                        Text(progress).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
-                            .fixedSize()
+                    if model.session.notice != nil {
+                        Text(model.stripText).foregroundStyle(HUDColor.warn).lineLimit(1).truncationMode(.tail)
+                    } else {
+                        if model.planUpdated {
+                            Text(HUDCopy.planUpdated)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(HUDColor.accent)
+                                .fixedSize()
+                        } else if let progress = model.progressText {
+                            Text(progress).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
+                                .fixedSize()
+                        }
+                        Text(model.stripText).foregroundStyle(HUDColor.secondary).lineLimit(1).truncationMode(.tail)
                     }
-                    Text(model.stripText).foregroundStyle(HUDColor.secondary).lineLimit(1).truncationMode(.tail)
                 }
             case .teach:
                 HStack(spacing: 5) {
@@ -395,9 +491,9 @@ struct StripLine: View {
                     Text(HUDCopy.pill(.paused)).font(.system(size: 13, weight: .semibold)).foregroundStyle(HUDColor.foreground)
                         .fixedSize()
                     Text("·").foregroundStyle(HUDColor.faint)
-                    // A notice (a correction that went unheard) stands out from the usual line.
+                    // A notice or held review stands out from the usual line.
                     Text(model.stripText)
-                        .foregroundStyle(model.session.notice != nil ? HUDColor.warn : HUDColor.secondary)
+                        .foregroundStyle((model.session.notice != nil || model.hasHeldReview) ? HUDColor.warn : HUDColor.secondary)
                         .lineLimit(1).truncationMode(.tail)
                 }
             case .failed where model.card == .failure:
@@ -405,11 +501,13 @@ struct StripLine: View {
             case .done where model.reply != nil:
                 Text(model.request.map { "“\($0)”" } ?? "Answer").foregroundStyle(HUDColor.secondary).lineLimit(1)
             default:
-                Text(model.stripText).foregroundStyle(HUDColor.foreground).lineLimit(1).truncationMode(.tail)
+                Text(model.stripText)
+                    .foregroundStyle(model.phase == .planning && model.session.notice != nil ? HUDColor.warn : HUDColor.foreground)
+                    .lineLimit(1).truncationMode(.tail)
             }
         }
         .font(.system(size: 13))
-        .help(model.phase == .paused ? (model.session.notice ?? HUDCopy.pausedDetail) : model.stripText)
+        .help(model.phase == .paused ? (model.session.notice ?? (model.hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.pausedDetail)) : model.stripText)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)
     }
@@ -492,7 +590,9 @@ struct PlanCard: View {
                 PlanList(plan: plan, current: model.currentIndex, finished: model.finished)
             }
             if model.phase == .paused {
-                Text(HUDCopy.pausedDetail).font(.system(size: 12)).foregroundStyle(HUDColor.muted)
+                Text(model.hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.pausedDetail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(model.hasHeldReview ? HUDColor.warn : HUDColor.muted)
             }
             CorrectionBar(model: model)
         }
@@ -697,6 +797,13 @@ struct ReviewCard: View {
                 if let countdown = model.countdown {
                     CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
                 }
+                if let notice = model.session.notice, !notice.isEmpty {
+                    Text(notice)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(HUDColor.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(notice)
+                }
                 HStack(spacing: 8) {
                     Spacer()
                     HUDPillButton(title: review.cancel, help: "\(review.cancel) (Esc)") { model.answer(false) }
@@ -797,7 +904,12 @@ struct FailureCard: View {
                         model.showBackgroundApp()
                     }
                 }
-                HUDPillButton(title: "Try again", tone: .primary) { model.tryAgain() }
+                if model.failureOpensSettings, let openSettings = model.onOpenSettings {
+                    HUDPillButton(title: "Try again", tone: .neutral) { model.tryAgain() }
+                    HUDPillButton(title: "Open Settings", tone: .primary, action: openSettings)
+                } else {
+                    HUDPillButton(title: "Try again", tone: .primary) { model.tryAgain() }
+                }
             }
         }
     }

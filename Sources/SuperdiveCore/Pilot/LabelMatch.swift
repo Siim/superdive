@@ -21,18 +21,6 @@ public struct LabelMatch: Sendable, Equatable {
     /// The description places the control in a status bar: the menu bar's status items, or a window's bottom bar.
     /// Either way, scrolling the window's content can't reveal it.
     public let mentionsStatusBar: Bool
-
-    public init(_ target: String) {
-        self.target = target
-        let head = Grounding.head(of: target)
-        let words = Self.keys(head)
-        keys = Set(words)
-        content = keys.subtracting(Self.fillerWords)
-        let all = Self.keys(target)
-        mentionsMenuBar = Self.places(all, in: "menu")
-        mentionsStatusBar = Self.places(all, in: "status")
-    }
-
     /// Whether the description may name a menu-bar item without placing it in the menu bar ("the Apple menu", "the
     /// Wi‑Fi icon at the top right of the screen"): its head names a menu, icon, logo, symbol, indicator or extra and
     /// no window control ("the Edit button", "the Format menu button"), and it places the control nowhere, or only at
@@ -40,12 +28,28 @@ public struct LabelMatch: Sendable, Equatable {
     /// may a menu-bar item found by label stand in for a target Jev can't box, and only one of the kind it names
     /// (`mayName(_:front:)`): menu titles are named like window buttons ("Edit", "View", "Run"), and every app has one
     /// named after itself.
-    public var mayNameMenuBarItem: Bool {
-        guard !mentionsMenuBar, !mentionsStatusBar, !keys.isDisjoint(with: Self.menuBarKinds),
-              keys.isDisjoint(with: Self.windowControlKinds) else { return false }
-        let place = Self.keys(String(target.dropFirst(Grounding.head(of: target).count)))
-        return place.isEmpty
-            || (place.contains { $0.hasPrefix("top") || $0 == "upper" } && Set(place).isSubset(of: Self.topOfScreen))
+    public let mayNameMenuBarItem: Bool
+
+    public init(_ target: String) {
+        self.target = target
+        let head = Grounding.head(of: target)
+        let words = Self.keys(head)
+        let keySet = Set(words)
+        keys = keySet
+        content = keySet.subtracting(Self.fillerWords)
+        let all = Self.keys(target)
+        let inMenuBar = Self.places(all, in: "menu")
+        let inStatusBar = Self.places(all, in: "status")
+        mentionsMenuBar = inMenuBar
+        mentionsStatusBar = inStatusBar
+        if !inMenuBar, !inStatusBar, !keySet.isDisjoint(with: Self.menuBarKinds),
+           keySet.isDisjoint(with: Self.windowControlKinds) {
+            let place = Self.keys(String(target.dropFirst(head.count)))
+            mayNameMenuBarItem = place.isEmpty
+                || (place.contains { $0.hasPrefix("top") || $0 == "upper" } && Set(place).isSubset(of: Self.topOfScreen))
+        } else {
+            mayNameMenuBarItem = false
+        }
     }
 
     /// Whether `item`, a menu-bar item found by label, may be what a description that doesn't place it in the bar
@@ -139,40 +143,207 @@ public struct LabelMatch: Sendable, Equatable {
     }
 
     /// How well an element with this label (and AX identifier) fits the target: 0 when it doesn't, otherwise in
-    /// 0.5…1, where 1 is a label naming exactly the target's content words. A name that contradicts it never fits.
+    /// 0.5…1, where 1 is a label naming exactly the target's content words, 0.95 is a full match via a stripped prefix
+    /// or identifier ("Wi‑Fi, connected", "Send (⌘↩)"), and 0.70…0.88 is a superset match on non-menu-bar targets
+    /// where the label contains every content word of the target plus extra context ("Send message (⌘↩)", "New thread
+    /// in skyclone"). A name that contradicts the target never fits.
     public func score(label: String?, identifier: String? = nil) -> Double {
         let whole = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowSuperset = !mentionsMenuBar && !mayNameMenuBarItem
         var best = 0.0
         for name in Self.names(label: label, identifier: identifier) where !contradicts(name) {
             let nameKeys = Set(Self.keys(name))
             guard !nameKeys.isEmpty else { continue }
-            guard nameKeys.isSubset(of: keys) || Grounding.label(name, fits: target) else { continue }
-            // A label of only look-words ("Status", "Menu") doesn't name a target that has a name of its own.
-            let named = nameKeys.intersection(content).count
-            guard content.isEmpty || named > 0 else { continue }
-            let covered = content.isEmpty ? 1 : Double(named) / Double(content.count)
-            // The whole label is the strongest evidence; a part of it or an identifier is a little weaker.
-            let score = 0.5 + 0.5 * covered - (name == whole ? 0 : 0.05)
-            best = max(best, score)
+            if nameKeys.isSubset(of: keys) || Grounding.label(name, fits: target) {
+                // A label of only look-words ("Status", "Menu") doesn't name a target that has a name of its own.
+                let named = nameKeys.intersection(content).count
+                guard content.isEmpty || named > 0 else { continue }
+                let covered = content.isEmpty ? 1 : Double(named) / Double(content.count)
+                // The whole label is the strongest evidence; a part of it or an identifier is a little weaker.
+                let score = 0.5 + 0.5 * covered - (name == whole ? 0 : 0.05)
+                best = max(best, score)
+            } else if allowSuperset, !content.isEmpty, content.isSubset(of: nameKeys) {
+                // Electron/web aria-labels often add context around a button's short visible text ("Send message (⌘↩)",
+                // "New thread in skyclone", "Approve and run"). Score strictly below `fullFit` so exact labels always
+                // win, while staying > 0 for `step.at` and `nearest`.
+                let extraCount = nameKeys.subtracting(keys)
+                    .subtracting(Self.fillerWords)
+                    .subtracting(Self.supersetConnectors)
+                    .count
+                let precision = Double(content.count) / Double(content.count + extraCount)
+                let score = 0.70 + 0.18 * precision
+                best = max(best, score)
+            }
         }
         return best
+    }
+
+    /// Whether some non-contradicting name of the element covers every content word of `target`.
+    /// True for full fits ("Send", "Send (⌘↩)") and superset fits ("Send message (⌘↩)", "New thread in skyclone"),
+    /// and false for partial subsets ("History" for "the Clipboard History icon", "Export" for "the Export All button")
+    /// or contradictions ("Don't Send" for "the Send button").
+    public func coversContent(label: String?, identifier: String? = nil) -> Bool {
+        guard !content.isEmpty else { return false }
+        return Self.names(label: label, identifier: identifier).contains { name in
+            !contradicts(name) && content.isSubset(of: Set(Self.keys(name)))
+        }
+    }
+
+    /// Whether a control with `label` is acceptable when the Brain explicitly pointed at it (`step.at`):
+    /// unlabelled controls are allowed; contradicting controls ("Save" for "the Don't Save button", "No, don't save"
+    /// for "the Save button") are rejected unless a non-contradicting prefix scores > 0 ("Wi‑Fi, not connected");
+    /// otherwise any positive `score` or non-menu-bar label covering all content words of `target` is allowed.
+    public func allowsSpot(label: String?) -> Bool {
+        guard let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return true
+        }
+        if score(label: trimmed) > 0 { return true }
+        return !mentionsMenuBar && coversContent(label: trimmed)
     }
 
     // MARK: Pure helpers
 
     /// Names a control goes by: its label, the part of the label before the first comma (status items put their
-    /// state after it), and for Apple menu extras the name in the identifier ("com.apple.menuextra.wifi" → "wifi").
+    /// state after it), the label with trailing parentheticals, shortcuts or badge counts stripped ("Send (⌘↩)",
+    /// "Comments (3)", "New Thread · ⌘N", "Toggle sidebar ⌘B"), and for Apple menu extras the name in the identifier
+    /// ("com.apple.menuextra.wifi" → "wifi").
     public static func names(label: String?, identifier: String?) -> [String] {
         var result: [String] = []
         if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
             result.append(label)
             if let comma = label.firstIndex(of: ",") {
                 let first = label[..<comma].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !first.isEmpty { result.append(first) }
+                if !first.isEmpty {
+                    if !result.contains(first) { result.append(first) }
+                    if let strippedFirst = stripTrailingHints(first), !result.contains(strippedFirst) {
+                        result.append(strippedFirst)
+                    }
+                }
+            }
+            if let stripped = stripTrailingHints(label), !result.contains(stripped) {
+                result.append(stripped)
             }
         }
         if let name = identifierName(identifier) { result.append(name) }
         return result
+    }
+
+    /// Strips trailing parenthetical annotations ("Send (⌘↩)", "Comments (3)"), separator-delimited shortcuts or
+    /// badge counts ("New Thread · ⌘N", "Comments · 3"), and bare trailing macOS key-glyph shortcuts
+    /// ("Toggle sidebar ⌘B", "Send ⌘↩"). Returns `nil` when nothing is stripped or nothing remains.
+    static func stripTrailingHints(_ label: String) -> String? {
+        var current = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let original = current
+        for _ in 0..<3 {
+            if let trimmed = stripTrailingParenthetical(current) {
+                current = trimmed
+                continue
+            }
+            if let trimmed = stripTrailingSeparatorHint(current) {
+                current = trimmed
+                continue
+            }
+            if let trimmed = stripTrailingShortcut(current) {
+                current = trimmed
+                continue
+            }
+            break
+        }
+        return current != original && !current.isEmpty ? current : nil
+    }
+
+    /// Strips a balanced trailing `(...)` group: "Send message (⌘↩)" → "Send message", "Comments (3)" → "Comments".
+    private static func stripTrailingParenthetical(_ text: String) -> String? {
+        guard text.hasSuffix(")") else { return nil }
+        var depth = 0
+        var open: String.Index?
+        var index = text.endIndex
+        while index > text.startIndex {
+            index = text.index(before: index)
+            let ch = text[index]
+            if ch == ")" {
+                depth += 1
+            } else if ch == "(" {
+                depth -= 1
+                if depth == 0 {
+                    open = index
+                    break
+                }
+            }
+        }
+        guard let open else { return nil }
+        let prefix = text[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.isEmpty ? nil : prefix
+    }
+
+    /// Strips a trailing separator + shortcut or badge count ("New Thread · ⌘N" → "New Thread", "Comments • 3" → "Comments").
+    private static func stripTrailingSeparatorHint(_ text: String) -> String? {
+        let separators = ["·", "•", "|", "—", "–", " - "]
+        var bestRange: Range<String.Index>?
+        for separator in separators {
+            if let range = text.range(of: separator, options: .backwards) {
+                if let currentBest = bestRange {
+                    if range.lowerBound > currentBest.lowerBound { bestRange = range }
+                } else {
+                    bestRange = range
+                }
+            }
+        }
+        guard let range = bestRange else { return nil }
+        let prefix = text[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty, !tail.isEmpty, looksLikeShortcutOrBadge(tail) else { return nil }
+        return prefix
+    }
+
+    /// Strips a bare trailing macOS key-glyph shortcut: "Toggle sidebar ⌘B" → "Toggle sidebar", "Send ⌘↩" → "Send".
+    private static func stripTrailingShortcut(_ text: String) -> String? {
+        var index = text.startIndex
+        while index < text.endIndex {
+            if text[index].isWhitespace {
+                var afterSpace = index
+                while afterSpace < text.endIndex, text[afterSpace].isWhitespace {
+                    afterSpace = text.index(after: afterSpace)
+                }
+                if afterSpace < text.endIndex, shortcutGlyphs.contains(text[afterSpace]) {
+                    let prefix = text[..<index].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tail = text[afterSpace...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !prefix.isEmpty, looksLikeKeyGlyphShortcut(tail) {
+                        return prefix
+                    }
+                }
+                index = afterSpace
+            } else {
+                index = text.index(after: index)
+            }
+        }
+        return nil
+    }
+
+    private static func looksLikeKeyGlyphShortcut(_ tail: String) -> Bool {
+        guard tail.contains(where: shortcutGlyphs.contains) else { return false }
+        let stripped = String(tail.map { shortcutGlyphs.contains($0) || $0 == "+" ? Character(" ") : $0 })
+        let tokens = stripped.split(whereSeparator: \.isWhitespace).map { $0.lowercased() }
+        guard tokens.count <= 2 else { return false }
+        return tokens.allSatisfy { token in
+            token.count == 1 || shortcutKeyNames.contains(token) || modifierNames.contains(token)
+        }
+    }
+
+    private static func looksLikeShortcutOrBadge(_ tail: String) -> Bool {
+        if tail.allSatisfy({ $0.isNumber || $0 == "+" }) && tail.contains(where: \.isNumber) {
+            return true
+        }
+        if looksLikeKeyGlyphShortcut(tail) { return true }
+        let tokens = tail.split { $0.isWhitespace || $0 == "+" }.map { $0.lowercased() }
+        guard !tokens.isEmpty else { return false }
+        if tokens.count == 1 {
+            return ["esc", "escape", "return", "enter", "tab"].contains(tokens[0])
+        }
+        guard modifierNames.contains(tokens[0]), tokens.count <= 4 else { return false }
+        return tokens.dropFirst().allSatisfy { token in
+            token.count == 1 || shortcutKeyNames.contains(token) || modifierNames.contains(token)
+        }
     }
 
     /// The name of an Apple menu extra from its AX identifier: "com.apple.menuextra.now-playing" → "now playing".
@@ -230,6 +401,28 @@ public struct LabelMatch: Sendable, Equatable {
     static let fillerWords: Set<String> = [
         "the", "a", "an", "my", "this", "that", "its", "icon", "logo", "symbol", "glyph", "button", "item", "menu",
         "bar", "extra", "status", "small", "little", "tiny", "image", "picture", "indicator",
+    ]
+
+    /// Connector words that don't dilute a superset label's specificity ("New thread in skyclone", "Approve and run").
+    static let supersetConnectors: Set<String> = [
+        "and", "or", "in", "on", "at", "to", "for", "of", "with", "from", "into", "by",
+    ]
+
+    /// macOS key-cap glyphs used in menu/button shortcuts (Command, Shift, Option, Control, Return, Delete, Escape, Tab).
+    static let shortcutGlyphs: Set<Character> = [
+        "\u{2318}", "\u{21E7}", "\u{2325}", "\u{2303}",
+        "\u{21A9}", "\u{21B5}", "\u{23CE}",
+        "\u{232B}", "\u{2326}", "\u{238B}", "\u{21E5}",
+    ]
+
+    static let modifierNames: Set<String> = [
+        "cmd", "command", "ctrl", "control", "opt", "option", "alt", "shift", "meta", "fn",
+    ]
+
+    static let shortcutKeyNames: Set<String> = [
+        "return", "enter", "esc", "escape", "tab", "space", "delete", "backspace",
+        "up", "down", "left", "right", "home", "end", "pgup", "pgdn",
+        "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
     ]
 
     /// Display names for Apple menu extras whose identifier isn't plain words.

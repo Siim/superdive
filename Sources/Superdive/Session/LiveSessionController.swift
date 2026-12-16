@@ -34,6 +34,7 @@ import enum SuperdiveCore.PilotState
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.SafetyRules
 import enum SuperdiveCore.SendApps
+import enum SuperdiveCore.SensitiveDataScanner
 import struct SuperdiveCore.ServiceSettings
 import struct SuperdiveCore.SoundTriggerMatch
 import enum SuperdiveCore.SpeculationPrefix
@@ -41,9 +42,18 @@ import enum SuperdiveCore.StandingRuleCommand
 import enum SuperdiveCore.StandingRuleGrammar
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
+import class SuperdiveCore.T3CodeClient
+import struct SuperdiveCore.T3CodeProject
+import struct SuperdiveCore.T3CodeSettings
+import struct SuperdiveCore.T3CodeSnapshot
+import struct SuperdiveCore.T3CodeThread
+import enum SuperdiveCore.T3CodeVoiceCommand
 import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.TypedTexts
 import struct SuperdiveCore.UIElement
+import enum SuperdiveCore.VoiceReplyCodec
+import enum SuperdiveCore.VoiceReplyCommand
+import struct SuperdiveCore.VoiceReplySettings
 
 /// Runs real tasks: bridges the HUD to the Pilot over the real adapters (`Services`), as the CLI's `run` does.
 ///
@@ -128,12 +138,23 @@ final class LiveSessionController: SessionController {
     var micStreaming: Bool { listener.streaming }
     var computerAudioOn: Bool { listener.computerAudioOn }
     var scribeSeconds: Double { listener.scribeSeconds }
+    /// True while ElevenLabs TTS is actively speaking a reply.
+    private(set) var isSpeakingReply = false
     /// Why computer audio went off although it was turned on, for Settings.
     var computerAudioProblem: String? { listener.computerAudioProblem }
     @ObservationIgnored private(set) var reviewPlace: ReviewPlace?
     private(set) var foregroundRequest: ForegroundRequest?
     var frontApp: String? { userApp?.localizedName }
     private(set) var notice: String?
+
+    /// Floating overlay model attached by `AppModel` for Skydive-style subtitles and live text-style feedback.
+    @ObservationIgnored weak var overlay: OverlayModel? {
+        didSet { syncOverlayState() }
+    }
+    /// HUD model attached by `AppModel` for syncing voice-reply toggle and active speaking indicators.
+    @ObservationIgnored weak var hud: HUDModel? {
+        didSet { syncHUDVoiceReplyState() }
+    }
 
     /// Opens Setup when a task can't run for want of a permission or key.
     @ObservationIgnored var onNeedsSetup: () -> Void = {}
@@ -158,6 +179,7 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let monitor = TakeoverMonitor()
     @ObservationIgnored private var hudFrame: HUDFrameBox?
     @ObservationIgnored private var engine: Engine?
+    @ObservationIgnored private var nextEngineID = 0
     @ObservationIgnored private var relay = SessionRelay()
     /// The task in progress: it prepares, runs the request on the Pilot and cleans up. Nil when idle.
     @ObservationIgnored private var runner: Task<Void, Never>?
@@ -252,6 +274,30 @@ final class LiveSessionController: SessionController {
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
     /// the last Stop and the last task's end.
     @ObservationIgnored private let voice = SpokenRouter()
+    /// ElevenLabs v4 streaming TTS speaker for spoken answers.
+    @ObservationIgnored private let speaker: ElevenLabsSpeaker
+    @ObservationIgnored private var speakTask: Task<Void, Never>?
+    @ObservationIgnored private var speakGeneration: UInt64 = 0
+    @ObservationIgnored private var speakerSetupTask: Task<Void, Never>?
+    private final class SpeakingSequenceBox: Sendable {
+        private let storage = Mutex<UInt64>(0)
+        func next() -> UInt64 {
+            storage.withLock { value in
+                value &+= 1
+                return value
+            }
+        }
+        var current: UInt64 { storage.withLock { $0 } }
+    }
+    @ObservationIgnored private let speakingSeq = SpeakingSequenceBox()
+    /// Direct T3 Code RPC client and Keychain bearer-token store for zero-click voice control.
+    @ObservationIgnored private let t3CodeClient: T3CodeClient
+    @ObservationIgnored private let t3CodeTokens: T3CodeTokenStore
+    /// Tracks whether this controller currently owns a live `.listening` subtitle on `overlay`.
+    @ObservationIgnored private var showingListeningSubtitle = false
+    /// Deduplicates identical `.reply` + `.outcome(.done(reply))` pairs emitted within the same run.
+    @ObservationIgnored private var lastPresentedReplyRunID = -1
+    @ObservationIgnored private var lastPresentedReplyText: String?
 
     private struct ShownReview {
         let number: Int
@@ -267,7 +313,10 @@ final class LiveSessionController: SessionController {
          makeBrain: @escaping (ServiceSettings?) -> any Brain = BrainChoice.make,
          jevTransport: any HTTPTransport = URLSessionTransport(),
          warmUpServices: @escaping @Sendable (Services) async -> Void = { _ = await $0.warmUp() },
-         diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared) {
+         diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared,
+         speaker: ElevenLabsSpeaker = ElevenLabsSpeaker(),
+         t3CodeClient: T3CodeClient = T3CodeClient(),
+         t3CodeTokens: T3CodeTokenStore = T3CodeTokenStore()) {
         self.settings = settings
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
         self.keys = keys
@@ -276,6 +325,9 @@ final class LiveSessionController: SessionController {
         self.jevTransport = jevTransport
         self.warmUpServices = warmUpServices
         self.diagnostics = diagnostics
+        self.speaker = speaker
+        self.t3CodeClient = t3CodeClient
+        self.t3CodeTokens = t3CodeTokens
         let ears = audioFile.map { Ears.live(keys: keys, settings: settings.service, microphone: FileAudioSource(url: $0)) }
             ?? Ears.live(keys: keys, settings: settings.service)
         listener = Listener(ears: ears, keys: keys, settings: settings)
@@ -285,7 +337,10 @@ final class LiveSessionController: SessionController {
         listener.keepsOpen = { [weak self] in self?.taskActing ?? false }
         listener.onSentence = { [weak self] in self?.voice.heard($0, explicit: $1, mode: $2) }
         listener.onWordsLost = { [weak self] in self?.voice.wordsLost() }
-        listener.onFirstWords = { [weak self] in self?.readyToPlanAhead() }
+        listener.onFirstWords = { [weak self] in
+            self?.stopSpeaking()
+            self?.readyToPlanAhead()
+        }
         listener.onSteady = { [weak self] partial in
             guard let self else { return }
             self.voice.steady(partial, mode: self.listener.mode)
@@ -320,6 +375,8 @@ final class LiveSessionController: SessionController {
             self?.clearRecentTasks()
         }
         trackUserApp()
+        wireSpeakerCallback()
+        observeSubtitleAndVoicePreferences()
     }
 
     /// Wires takeover to the HUD (and active overlay dismiss button) and follows the computer-audio toggle. Warming Jev,
@@ -361,12 +418,15 @@ final class LiveSessionController: SessionController {
             lastWarmConfig = next
             self.invalidateWarmSession()
         }
-        // Keep TakeoverMonitor, background-mode settings mirror, and any live Pilot synced with `settings.pilot` and the Type shortcut.
+        // Keep TakeoverMonitor, background-mode settings mirror, and any live Pilot synced with `settings.pilot`,
+        // voice mode, and the Type/Talk shortcuts.
         observeChanges { [weak self] in
             guard let self else { return }
             let updated = self.settings.pilot
             self.pilotSettingsBox.value = updated
             _ = self.settings.app.typeShortcut
+            _ = self.settings.app.talkShortcut
+            _ = self.settings.app.voiceMode
             self.updateMonitor()
             if let pilot = self.engine?.pilot {
                 Task { await pilot.update(updated) }
@@ -374,6 +434,8 @@ final class LiveSessionController: SessionController {
         }
         screenLock.start()
         recentLifecycle.start()
+        syncOverlayState()
+        syncHUDVoiceReplyState()
     }
 
     // MARK: SessionController
@@ -386,11 +448,20 @@ final class LiveSessionController: SessionController {
         let resolvedSessionKind: DiagnosticSessionKind = sessionKind ?? (origin == .typed ? .appTyped : .appVoice)
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if let voiceCommand = VoiceReplyCommand.parse(text) {
+            handleVoiceReplyCommand(voiceCommand, utterance: text)
+            return
+        }
+        if (runner == nil || stopping), let t3Command = T3CodeVoiceCommand.parse(text) {
+            handleT3CodeCommand(t3Command, requested: text)
+            return
+        }
         if runner == nil, let ruleCommand = Grammar.parseStandingRule(text) {
             handleStandingRule(ruleCommand, requested: text)
             return
         }
         if runner != nil, !stopping, request != nil {
+            if handleRepeatIfCurrent(text) { return }
             if !watch.paused, !pausePending, review == nil, countdownReview == nil {
                 steer(text, origin: origin)
             } else {
@@ -405,6 +476,7 @@ final class LiveSessionController: SessionController {
     /// deterministically without starting screen capture or the Brain.
     private func handleStandingRule(_ command: StandingRuleCommand, requested: String) {
         dropUnusedPlanAhead()
+        stopSpeaking()
         var updated = settings.soundTriggers
         let reply = StandingRuleGrammar.apply(
             command,
@@ -423,6 +495,7 @@ final class LiveSessionController: SessionController {
         continuation.yield(.reply(reply))
         continuation.yield(.state(.done))
         continuation.yield(.outcome(.done(reply)))
+        presentReply(reply)
     }
 
     /// Runs a matched standing sound-trigger rule through the normal Pilot + ActionGuard + SafetyRules pipeline.
@@ -437,6 +510,7 @@ final class LiveSessionController: SessionController {
     /// the runner. Falls back to `correct(text, origin: origin, staysPaused: false)` if `Pilot.steer` returns false
     /// (e.g. task still in `prepare()`, paused, or waiting on a review card).
     private func steer(_ text: String, origin: RequestOrigin) {
+        if handleRepeatIfCurrent(text) { return }
         guard let engine, runner != nil, !stopping, request != nil else {
             return correct(text, origin: origin, staysPaused: false)
         }
@@ -464,8 +538,10 @@ final class LiveSessionController: SessionController {
     /// over, or said "wait") and the open mic heard the correction: the corrected run starts paused, so it acts only
     /// after Resume, which brings back the app the task acts in first, never the one the user went to.
     private func correct(_ text: String, origin: RequestOrigin, staysPaused: Bool) {
+        if handleRepeatIfCurrent(text) { return }
         guard let original = request else { return }
         let previous = runner
+        let hadReview = review != nil || countdownReview != nil
         corrections.append(text)
         taskOrigin = taskOrigin.combined(with: origin)
         relay.replaceRun()
@@ -485,6 +561,7 @@ final class LiveSessionController: SessionController {
         updateMonitor()
         // The HUD moves on to the corrected run now (its card, Paused and Resume go), as the replaced run's last
         // events no longer reach it.
+        if hadReview, staysPaused { continuation.yield(.confirmWithdrawn) }
         continuation.yield(.note(TypedTexts.correctionNote(text)))
         continuation.yield(.state(staysPaused ? .paused : .planning))
         if staysPaused { show(VoiceRouting.correctionPausedNotice) }
@@ -517,6 +594,7 @@ final class LiveSessionController: SessionController {
     /// Talk. During a task the HUD has already paused it (push to talk), or not (the open mic), and the sentence is a
     /// correction.
     func startListening() {
+        stopSpeaking()
         guard !listener.micLive else { return }
         // A correction by voice: the task doesn't go on by itself while the user talks.
         cancelAutoResume()
@@ -531,6 +609,7 @@ final class LiveSessionController: SessionController {
     func setMicMuted(_ muted: Bool) {
         if muted {
             voice.cutOff()
+            clearListeningSubtitle()
             if listener.stop() { listeningEnded() }
         } else {
             startListening()
@@ -541,6 +620,7 @@ final class LiveSessionController: SessionController {
         let text = VoiceRouting.join(voice.takeDraft(), listener.partialTranscript)
         // The text field takes over: a sentence still being checked doesn't start a task under it.
         voice.cancelChecks()
+        clearListeningSubtitle()
         if listener.stop() { listeningEnded() }
         return text
     }
@@ -570,6 +650,8 @@ final class LiveSessionController: SessionController {
 
     func stop() {
         lastStopAt = .now
+        stopSpeaking()
+        clearListeningSubtitle()
         // The open mic stays open through Stop when there is a task to stop: Stop is for the task. What was being said
         // goes either way, and so do sentences still being checked: nothing said before Stop acts after it.
         voice.stopPressed()
@@ -666,6 +748,8 @@ final class LiveSessionController: SessionController {
     }
 
     func answerConfirm(_ approved: Bool) {
+        // A racing countdown timer must never auto-approve a review the user already left behind `.paused`.
+        if approved, reviewHeld { return }
         let shown = review
         // Only the request whose card the HUD shows: a card left over from a request that has ended (declined with a
         // replaced run) can't answer a newer one.
@@ -757,14 +841,24 @@ final class LiveSessionController: SessionController {
             if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
             lastPrewarm = now
             let jev = engine.services.jev
-            Task { await jev.prewarm() }
+            let brain = engine.brain
+            Task {
+                async let jevReady = jev.prewarm()
+                await (brain as? any HarnessBrain)?.prewarm()
+                _ = await jevReady
+            }
             return
         }
         guard let engine else { return }
         if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
         lastPrewarm = now
         let jev = engine.services.jev
-        Task { await jev.prewarm() }
+        let brain = engine.brain
+        Task {
+            async let jevReady = jev.prewarm()
+            await (brain as? any HarnessBrain)?.prewarm()
+            _ = await jevReady
+        }
     }
 
     func forgetRecentTasks(confirm: Bool) {
@@ -777,6 +871,39 @@ final class LiveSessionController: SessionController {
         invalidateWarmSession()
     }
 
+    func toggleVoiceReplies() {
+        let next = !settings.app.voiceReply.enabled
+        settings.app.voiceReply.enabled = next
+        hud?.voiceRepliesEnabled = next
+        if !next {
+            stopSpeaking()
+        }
+        syncSubtitleAnchor()
+        let message = next ? "Voice replies on" : "Voice replies off"
+        overlay?.showSubtitle(message, kind: .status, autoHide: .seconds(3))
+        Announcer.announce(message)
+    }
+
+    func stopSpeaking() {
+        let hadTask = speakTask != nil
+        speakGeneration &+= 1
+        speakTask?.cancel()
+        speakTask = nil
+        _ = speakingSeq.next()
+        let wasSpeaking = isSpeakingReply
+        if wasSpeaking {
+            isSpeakingReply = false
+            hud?.isSpeakingReply = false
+            overlay?.setSubtitleSpeaking(false)
+        } else if overlay?.subtitle?.speaking == true {
+            overlay?.setSubtitleSpeaking(false)
+        }
+        if hadTask || wasSpeaking {
+            let speaker = self.speaker
+            Task { await speaker.stop() }
+        }
+    }
+
     /// Immediately closes and discards any carried warm Brain session (sleep, mute, harness/model/key/instructions change).
     func invalidateWarmSession() {
         guard let pilot = engine?.pilot else { return }
@@ -785,11 +912,15 @@ final class LiveSessionController: SessionController {
 
     /// Retires the active engine on app termination so no warm Brain subprocess is left behind.
     func shutdown() {
+        stopSpeaking()
+        overlay?.clearSubtitle()
         engine?.retire()
         engine = nil
     }
 
     private func systemStopped() {
+        stopSpeaking()
+        clearListeningSubtitle()
         voice.cutOff()
         invalidateWarmSession()
     }
@@ -879,6 +1010,7 @@ final class LiveSessionController: SessionController {
     private func begin(_ text: String, asked: String, origin: RequestOrigin, replacing previous: Task<Void, Never>?,
                        correcting: Bool, pointOnly: Bool, staysPaused: Bool = false, isContinuation: Bool = false,
                        sessionKind: DiagnosticSessionKind) {
+        stopSpeaking()
         // At once, not when the new runner first gets to run: a previous runner about to start its run sees it and
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
@@ -929,6 +1061,7 @@ final class LiveSessionController: SessionController {
             case .failed: continuation.yield(.state(.failed))
             case .stopped: continuation.yield(.state(.stopped))
             }
+            if case .done(let reply?) = outcome { presentReply(reply) }
             finish(outcome)
             return
         }
@@ -1038,8 +1171,15 @@ final class LiveSessionController: SessionController {
             fail("Add your Jev key in Setup first.", setup: true, fresh: !continuing)
             return nil
         }
-        // A correction keeps the engine its task started with; settings and keys apply from the next task.
-        let engine = continuing ? (self.engine ?? currentEngine(jevKey: jevKey)) : currentEngine(jevKey: jevKey)
+        // Reuse the engine only when its config still matches; if Settings or keys changed (even while paused),
+        // rebuild so a corrected run never stays stuck on a stale harness, model, or key.
+        let desired = desiredEngineConfig(jevKey: jevKey)
+        let engine: Engine
+        if continuing, let existing = self.engine, existing.config == desired {
+            engine = existing
+        } else {
+            engine = currentEngine(jevKey: jevKey)
+        }
         let setup = PilotSetup(settings: engine.config.service.effectivePilotSettings(from: settings.pilot),
                                instructions: settings.app.brainInstructions)
         await setup.apply(to: engine.pilot)
@@ -1141,10 +1281,11 @@ final class LiveSessionController: SessionController {
 
     // MARK: Reviews and takeover
 
-    /// The explicit review the user may be moving the pointer to: its card shows and the task isn't paused.
+    /// The review the user may be moving the pointer to (explicit or countdown): its card shows and the task isn't paused.
     private var reviewing: Int? {
-        guard let review, !reviewHeld, !watch.paused else { return nil }
-        return review.number
+        let active = review ?? countdownReview
+        guard let active, !reviewHeld, !watch.paused else { return nil }
+        return active.number
     }
 
     private func clearReview() {
@@ -1186,6 +1327,10 @@ final class LiveSessionController: SessionController {
     /// shows the card again (`reshow`), so the step only goes ahead on an explicit answer given after the user's changes.
     private func leftReview() {
         guard reviewing != nil, let engine else { return }
+        if let held = countdownReview, review == nil {
+            countdownReview = nil
+            review = held
+        }
         reviewHeld = true
         // The card waits for an explicit answer: nothing goes on by itself.
         cancelAutoResume()
@@ -1260,6 +1405,8 @@ final class LiveSessionController: SessionController {
     /// The screen locked while a task runs: the action in flight stops at its next event, and the task pauses until the
     /// user unlocks and presses Resume. It never goes on by itself meanwhile, and the HUD says why until then.
     private func screenLocked() {
+        stopSpeaking()
+        clearListeningSubtitle()
         dropUnusedPlanAhead()
         // Whoever unlocks starts afresh: the next task's Brain hears of no earlier ones.
         clearRecentTasks()
@@ -1391,8 +1538,14 @@ final class LiveSessionController: SessionController {
         monitor.pointerFree = watch.pointerFree
         monitor.reviewing = reviewing != nil
         monitor.hudFocused = hudFocusHeld
-        monitor.ignoredShortcut = settings.pilot.keepFocus == .automatic
-            ? Self.shortcutMatch(for: settings.app.typeShortcut) : nil
+        var ignored: [TakeoverFilter.ShortcutMatch] = []
+        if settings.pilot.keepFocus == .automatic {
+            ignored.append(Self.shortcutMatch(for: settings.app.typeShortcut))
+        }
+        if settings.app.voiceMode != .pushToTalk {
+            ignored.append(Self.shortcutMatch(for: settings.app.talkShortcut))
+        }
+        monitor.ignoredShortcuts = ignored
     }
 
     private static func shortcutMatch(for shortcut: Shortcut) -> TakeoverFilter.ShortcutMatch {
@@ -1526,6 +1679,18 @@ final class LiveSessionController: SessionController {
             if let pilot = engine?.pilot { Task { await pilot.pause() } }
         case .textStyle(let style):
             if settings.app.textStyle != style { settings.app.textStyle = style }
+            if let overlay {
+                if overlay.textStyle != style { overlay.textStyle = style }
+                syncSubtitleAnchor()
+                let preview = style.isDefault ? "Subtitle style: default" : "Subtitle style: \(style.summary)"
+                overlay.showSubtitle(preview, kind: .status, autoHide: .seconds(4))
+            }
+        case .reply(let text):
+            if passes { presentReply(text, deduplicateInRun: true) }
+        case .outcome(.done(let reply?)):
+            if passes, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                presentReply(reply, deduplicateInRun: true)
+            }
         default:
             break
         }
@@ -1576,7 +1741,7 @@ final class LiveSessionController: SessionController {
     /// idle minute (`VoiceRouting.taskKeepsMicOpen`).
     private var taskActing: Bool {
         VoiceRouting.taskKeepsMicOpen(taskRunning: runner != nil && !stopping, paused: watch.paused || pausePending,
-                                      reviewWaiting: review != nil)
+                                      reviewWaiting: reviewWaiting)
     }
 
     func dropUnusedPlanAhead() {
@@ -1628,6 +1793,8 @@ final class LiveSessionController: SessionController {
         guard runner == nil, !ScreenLock.isLocked(), let engine, engine.config.jevKey != nil,
               Grammar.parseStandingRule(partial) == nil,
               Grammar.memoryCommand(partial) == nil,
+              VoiceReplyCommand.parse(partial) == nil,
+              T3CodeVoiceCommand.parse(partial) == nil,
               SpeculationPrefix.isEligiblePartial(partial) else { return }
         // Release any brake left over from a previous paused task so a side-effect-free leading `open_app` isn't held.
         engine.services.brake.runStarted()
@@ -1655,6 +1822,7 @@ final class LiveSessionController: SessionController {
     /// Listening ended without a request: the plan made ahead goes, and capture stops. A task that started meanwhile (a
     /// request typed while talking) adopts or drops the plan itself, and the capture is its own.
     private func listeningEnded() {
+        clearListeningSubtitle()
         guard planningAhead else { return }
         planningAhead = false
         guard runner == nil else { return }
@@ -1700,6 +1868,7 @@ final class LiveSessionController: SessionController {
             var brainOff: Bool
         }
 
+        let id: Int
         let config: Config
         let services: Services
         let eyes: TaskEyes
@@ -1708,16 +1877,18 @@ final class LiveSessionController: SessionController {
         let pilot: Pilot
         var warmed = false
 
-        init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
+        init(id: Int, config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
              makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring,
              readPilotSettings: @escaping @Sendable () -> PilotSettings,
              isHUDFocused: @escaping @Sendable () -> Bool,
+             onSyntheticPointer: (@Sendable (CGPoint) -> Void)?,
              beforeAction: @escaping @Sendable (Action) async -> Bool,
              afterAction: @escaping @Sendable (Action) async -> Void) {
+            self.id = id
             self.config = config
             services = Services(service: config.service, jevKey: config.jevKey, actionSpeed: config.actionSpeed,
-                                jevTransport: jevTransport)
+                                jevTransport: jevTransport, onSyntheticPointer: onSyntheticPointer)
             services.hands.isHUDFocused = isHUDFocused
             eyes = TaskEyes(services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction, afterAction: afterAction)
@@ -1732,13 +1903,14 @@ final class LiveSessionController: SessionController {
         /// ends when the Pilot is released.
         func retire() {
             eyes.end()
+            services.hands.onSyntheticPointer = nil
             let brain = brain, pilot = pilot
             Task { await pilot.stop() }
             Task { await (brain as? any HarnessBrain)?.shutdown() }
         }
     }
 
-    private func currentEngine(jevKey: String?) -> Engine {
+    private func desiredEngineConfig(jevKey: String?) -> Engine.Config {
         var service = settings.service
         var brainOff = false
         switch brainOption {
@@ -1748,26 +1920,27 @@ final class LiveSessionController: SessionController {
             service.brainModel = BrainFactory.defaultModel(for: kind)
         case nil: break
         }
-        let config = Engine.Config(service: service, actionSpeed: settings.app.actionSpeed, jevKey: jevKey, brainOff: brainOff)
+        return Engine.Config(service: service, actionSpeed: settings.app.actionSpeed, jevKey: jevKey, brainOff: brainOff)
+    }
+
+    private func currentEngine(jevKey: String?) -> Engine {
+        let config = desiredEngineConfig(jevKey: jevKey)
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let hudFocusBox = self.hudFocusBox
         let pilotSettingsBox = self.pilotSettingsBox
+        let monitor = self.monitor
         pilotSettingsBox.value = settings.pilot
-        let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
+        nextEngineID += 1
+        let engineID = nextEngineID
+        let fresh = Engine(id: engineID, config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
                            makeBrain: makeBrain, jevTransport: jevTransport,
                            diagnostics: diagnostics, memory: settings.memoryStore,
                            readPilotSettings: { [pilotSettingsBox] in pilotSettingsBox.value },
                            isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
+                           onSyntheticPointer: { [weak monitor] point in monitor?.noteSyntheticPointer(at: point) },
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true },
                            afterAction: { [weak self] action in await self?.afterAction(action) })
-        // Only the stream: holding the Pilot here would keep it, and so this loop, alive for good.
-        let events = fresh.pilot.events
-        Task { [weak self] in
-            for await event in events {
-                await self?.forward(event)
-            }
-        }
         let pilot = fresh.pilot, gate = gate, brake = fresh.services.brake
         // User input wins: a takeover engages the brake right on the tap's thread, so the action in flight stops at its
         // next event, before any of the hops below.
@@ -1784,6 +1957,15 @@ final class LiveSessionController: SessionController {
             Task { @MainActor in self?.doubleEscaped() }
         }
         engine = fresh
+        // Only the stream and ID: holding the Pilot here would keep it, and so this loop, alive for good.
+        // Drop late events from a retired engine once a newer engine has been installed.
+        let events = fresh.pilot.events
+        Task { [weak self] in
+            for await event in events {
+                guard let self, self.engine?.id == engineID else { break }
+                await self.forward(event)
+            }
+        }
         return fresh
     }
 
@@ -1852,6 +2034,499 @@ final class LiveSessionController: SessionController {
         }
         return ready()
     }
+
+    // MARK: Subtitles, spoken replies & T3 Code
+
+    private var hudAnchorPoint: CGPoint? {
+        guard let frame = hudFrame?.frame, !frame.isEmpty else { return nil }
+        return CGPoint(x: frame.midX, y: frame.midY)
+    }
+
+    private func wireSpeakerCallback() {
+        let speakingSeq = self.speakingSeq
+        let speaker = self.speaker
+        speakerSetupTask = Task { [weak self] in
+            await speaker.setOnSpeakingChanged { [weak self] speaking in
+                let seq = speakingSeq.next()
+                Task { @MainActor [weak self] in
+                    guard let self, self.speakingSeq.current == seq else { return }
+                    self.applySpeakingState(speaking)
+                }
+            }
+        }
+    }
+
+    private func applySpeakingState(_ speaking: Bool) {
+        isSpeakingReply = speaking
+        hud?.isSpeakingReply = speaking
+        overlay?.setSubtitleSpeaking(speaking)
+    }
+
+    private func observeSubtitleAndVoicePreferences() {
+        var lastVoiceReplyEnabled = settings.app.voiceReply.enabled
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let enabled = self.settings.app.voiceReply.enabled
+            guard enabled != lastVoiceReplyEnabled else { return }
+            lastVoiceReplyEnabled = enabled
+            self.hud?.voiceRepliesEnabled = enabled
+            if !enabled { self.stopSpeaking() }
+        }
+        var lastSubtitlesEnabled = settings.app.subtitlesEnabled
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let enabled = self.settings.app.subtitlesEnabled
+            guard enabled != lastSubtitlesEnabled else { return }
+            lastSubtitlesEnabled = enabled
+            self.overlay?.subtitlesEnabled = enabled
+        }
+        var lastTextStyle = settings.app.textStyle
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let style = self.settings.app.textStyle
+            guard style != lastTextStyle else { return }
+            lastTextStyle = style
+            self.overlay?.textStyle = style
+        }
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let live = self.listener.micLive
+            let partial = self.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if live, !partial.isEmpty {
+                // Immediate TTS barge-in as soon as live voice partials arrive.
+                self.stopSpeaking()
+                self.syncSubtitleAnchor()
+                self.showingListeningSubtitle = true
+                self.overlay?.showSubtitle(partial, kind: .listening)
+            } else if self.showingListeningSubtitle {
+                self.clearListeningSubtitle()
+            }
+        }
+    }
+
+    private func syncOverlayState() {
+        guard let overlay else { return }
+        overlay.subtitlesEnabled = settings.app.subtitlesEnabled
+        overlay.textStyle = settings.app.textStyle
+        syncSubtitleAnchor()
+    }
+
+    private func syncSubtitleAnchor() {
+        guard let overlay else { return }
+        let anchor = hudAnchorPoint
+        if overlay.subtitleScreenAnchor != anchor {
+            overlay.subtitleScreenAnchor = anchor
+        }
+    }
+
+    private func syncHUDVoiceReplyState() {
+        guard let hud else { return }
+        hud.voiceRepliesEnabled = settings.app.voiceReply.enabled
+        hud.isSpeakingReply = isSpeakingReply
+    }
+
+    private func clearListeningSubtitle() {
+        showingListeningSubtitle = false
+        if overlay?.subtitle?.kind == .listening {
+            overlay?.clearSubtitle()
+        }
+    }
+
+    private var shouldSpeakReplies: Bool {
+        settings.app.voiceReply.enabled && settings.app.voiceReply.speakReplies
+    }
+
+    private func canActuallySpeak(_ text: String) -> Bool {
+        guard VoiceReplyCodec.sanitize(text) != nil,
+              let key = keys.key(.elevenLabs)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private func resolvedTTSLanguageCode(override: String? = nil) -> String? {
+        if let override { return override }
+        let setting = settings.app.voiceLanguage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard setting != VoiceRouting.autoLanguage else { return nil }
+        return VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
+    }
+
+    /// Speaks `text` through ElevenLabs v4 streaming TTS, cancelling any prior spoken reply immediately.
+    func speakReply(_ text: String, languageCode overrideLanguage: String? = nil) {
+        guard let key = keys.key(.elevenLabs)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty,
+              VoiceReplyCodec.sanitize(text) != nil else {
+            return
+        }
+        speakTask?.cancel()
+        speakGeneration &+= 1
+        let gen = speakGeneration
+        let voiceSettings = settings.app.voiceReply
+        let language = resolvedTTSLanguageCode(override: overrideLanguage)
+        let speaker = self.speaker
+        let setupTask = self.speakerSetupTask
+        speakTask = Task { [weak self] in
+            await setupTask?.value
+            guard !Task.isCancelled else { return }
+            await speaker.speak(text, settings: voiceSettings, languageCode: language, apiKey: key)
+            guard !Task.isCancelled else { return }
+            guard let self, self.speakGeneration == gen else { return }
+            self.speakTask = nil
+            if self.isSpeakingReply || self.overlay?.subtitle?.speaking == true {
+                self.isSpeakingReply = false
+                self.hud?.isSpeakingReply = false
+                self.overlay?.setSubtitleSpeaking(false)
+            }
+        }
+    }
+
+    /// Shows `rawText` in the floating subtitle banner and speaks it via ElevenLabs TTS when enabled.
+    private func presentReply(
+        _ rawText: String,
+        forceSpeak: Bool = false,
+        languageCode: String? = nil,
+        deduplicateInRun: Bool = false
+    ) {
+        let sanitized = SensitiveDataScanner.redact(in: rawText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sanitized.isEmpty else { return }
+        if deduplicateInRun, lastPresentedReplyRunID == runnerID, lastPresentedReplyText == sanitized {
+            return
+        }
+        lastPresentedReplyRunID = runnerID
+        lastPresentedReplyText = sanitized
+
+        let willSpeak = (forceSpeak || shouldSpeakReplies) && canActuallySpeak(sanitized)
+        showingListeningSubtitle = false
+        syncSubtitleAnchor()
+        overlay?.showSubtitle(
+            sanitized,
+            kind: .reply,
+            speaking: willSpeak,
+            autoHide: willSpeak ? nil : .seconds(5)
+        )
+        if willSpeak {
+            speakReply(sanitized, languageCode: languageCode)
+        }
+    }
+
+    private func handleVoiceReplyCommand(_ command: VoiceReplyCommand, utterance: String) {
+        dropUnusedPlanAhead()
+        clearListeningSubtitle()
+        let estonian = Self.isEstonianUtterance(utterance)
+        switch command {
+        case .enable:
+            let message = estonian ? "Häälvastused sees" : "Voice replies on"
+            if !settings.app.voiceReply.enabled { settings.app.voiceReply.enabled = true }
+            hud?.voiceRepliesEnabled = true
+            show(message, for: Self.confirmationDuration)
+            presentReply(
+                message,
+                forceSpeak: true,
+                languageCode: estonian ? "et" : nil,
+                deduplicateInRun: false
+            )
+        case .disable:
+            let message = estonian ? "Häälvastused väljas" : "Voice replies off"
+            if settings.app.voiceReply.enabled { settings.app.voiceReply.enabled = false }
+            hud?.voiceRepliesEnabled = false
+            stopSpeaking()
+            show(message, for: Self.confirmationDuration)
+            syncSubtitleAnchor()
+            overlay?.showSubtitle(message, kind: .status, autoHide: .seconds(4))
+        case .muteNow:
+            stopSpeaking()
+            syncSubtitleAnchor()
+            overlay?.showSubtitle("Muted", kind: .status, autoHide: .seconds(3))
+        }
+    }
+
+    private static func isEstonianUtterance(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.contains(where: { "äöüõžš".contains($0) }) { return true }
+        let tokens = Set(lower.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        let estonianCues: Set<String> = [
+            "haal", "haalvastused", "haalevastused", "lulita", "sisse", "valja",
+            "raagi", "loe", "pane", "vaiki", "vaikne", "vait", "tasa",
+            "palun", "aitah", "okei", "kuule", "kas", "minuga", "vastused", "ette",
+        ]
+        return !tokens.isDisjoint(with: estonianCues)
+    }
+
+    // MARK: Direct T3 Code Voice Control
+
+    private func handleT3CodeCommand(_ command: T3CodeVoiceCommand, requested: String) {
+        dropUnusedPlanAhead()
+        stopSpeaking()
+        clearListeningSubtitle()
+        let previous = runner
+        previous?.cancel()
+        runnerID += 1
+        let id = runnerID
+        request = requested
+        corrections = []
+        tasksStarted += 1
+        hasTask = true
+        stopping = false
+        lastStopAt = nil
+        runner = Task { [weak self] in
+            guard let self else { return }
+            if let previous { await self.halt(previous) }
+            guard id == self.runnerID else { return }
+            await self.executeT3CodeCommand(command, id: id)
+        }
+        syncStopWatch()
+    }
+
+    private func executeT3CodeCommand(_ command: T3CodeVoiceCommand, id: Int) async {
+        await dropPlanAhead?.value
+        await pendingForget?.value
+        guard id == runnerID else { return }
+        if Task.isCancelled {
+            report(.stopped(SessionRelay.nothingSent), fresh: true)
+            finishT3CodeRunner(id: id)
+            return
+        }
+        if ScreenLock.isLocked() {
+            fail(ScreenLock.lockedMessage, setup: false, fresh: true)
+            finishT3CodeRunner(id: id)
+            return
+        }
+
+        let t3Settings = settings.app.t3Code
+        let trimmedURL = t3Settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedURL: URL? = t3Settings.normalizedServerURL ?? {
+            guard let candidate = URL(string: trimmedURL),
+                  let scheme = candidate.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = candidate.host, !host.isEmpty else {
+                return nil
+            }
+            return candidate
+        }()
+
+        guard let token = t3CodeTokens.load(), let serverURL = resolvedURL else {
+            deliverT3CodeReply("T3 Code isn't connected yet. Pair it in Settings → T3 Code.", id: id)
+            return
+        }
+
+        continuation.yield(.state(.routing))
+
+        do {
+            let reply = try await runT3CodeRPC(
+                command,
+                serverURL: serverURL,
+                bearerToken: token,
+                settings: t3Settings
+            )
+            guard id == runnerID else { return }
+            if Task.isCancelled {
+                report(.stopped("Stopped."), fresh: false)
+                finishT3CodeRunner(id: id)
+                return
+            }
+            deliverT3CodeReply(reply, id: id, alreadyRouted: true)
+        } catch is CancellationError {
+            guard id == runnerID else { return }
+            report(.stopped("Stopped."), fresh: false)
+            finishT3CodeRunner(id: id)
+        } catch let error as SuperdiveError {
+            guard id == runnerID else { return }
+            deliverT3CodeFailure(error.description, id: id)
+        } catch {
+            guard id == runnerID else { return }
+            deliverT3CodeFailure("T3 Code request failed: \(error.localizedDescription)", id: id)
+        }
+    }
+
+    private func deliverT3CodeReply(_ reply: String, id: Int, alreadyRouted: Bool = false) {
+        guard id == runnerID else { return }
+        if !alreadyRouted { continuation.yield(.state(.routing)) }
+        continuation.yield(.reply(reply))
+        continuation.yield(.state(.done))
+        continuation.yield(.outcome(.done(reply)))
+        presentReply(reply)
+        finishT3CodeRunner(id: id)
+    }
+
+    private func deliverT3CodeFailure(_ message: String, id: Int) {
+        guard id == runnerID else { return }
+        continuation.yield(.state(.failed))
+        continuation.yield(.outcome(.failed(message)))
+        presentReply(message)
+        finishT3CodeRunner(id: id)
+    }
+
+    private func finishT3CodeRunner(id: Int) {
+        guard id == runnerID else { return }
+        voice.taskEnded(.stopped(""), stopping: true)
+        runner = nil
+        stopping = false
+        hasTask = false
+        syncStopWatch()
+    }
+
+    private func runT3CodeRPC(
+        _ command: T3CodeVoiceCommand,
+        serverURL: URL,
+        bearerToken: String,
+        settings: T3CodeSettings
+    ) async throws -> String {
+        let snapshot = try await t3CodeClient.snapshot(serverURL: serverURL, bearerToken: bearerToken)
+        switch command {
+        case .listThreads:
+            return Self.formatT3CodeThreadList(snapshot)
+
+        case .sendToThread(let target, let message):
+            guard let thread = Self.resolveT3CodeThread(
+                named: target,
+                in: snapshot,
+                settings: settings,
+                preferActive: false
+            ) else {
+                if let target, !target.isEmpty {
+                    return "Couldn't find a T3 Code thread matching \"\(target)\"."
+                }
+                return "No T3 Code threads found. Say \"new T3 thread\" to start one."
+            }
+            try await t3CodeClient.sendMessage(
+                message,
+                threadID: thread.id,
+                serverURL: serverURL,
+                bearerToken: bearerToken
+            )
+            return "Sent to \(thread.title)."
+
+        case .createThread(let projectName, let prompt):
+            guard let project = Self.resolveT3CodeProject(
+                named: projectName,
+                in: snapshot,
+                settings: settings
+            ) else {
+                if let projectName, !projectName.isEmpty {
+                    return "Couldn't find a T3 Code project matching \"\(projectName)\"."
+                }
+                return "No T3 Code projects found. Open a project in T3 Code first."
+            }
+            _ = try await t3CodeClient.createThread(
+                prompt: prompt,
+                projectID: project.id,
+                title: nil,
+                serverURL: serverURL,
+                bearerToken: bearerToken
+            )
+            return "Started a new T3 Code thread in \(project.name)."
+
+        case .interruptThread(let target):
+            guard let thread = Self.resolveT3CodeThread(
+                named: target,
+                in: snapshot,
+                settings: settings,
+                preferActive: true
+            ) else {
+                if let target, !target.isEmpty {
+                    return "Couldn't find a T3 Code thread matching \"\(target)\"."
+                }
+                return "No T3 Code threads found."
+            }
+            try await t3CodeClient.interruptThread(
+                threadID: thread.id,
+                serverURL: serverURL,
+                bearerToken: bearerToken
+            )
+            return "Interrupted \(thread.title)."
+
+        case .openThread(let target):
+            guard let thread = snapshot.matchThread(named: target) else {
+                return "Couldn't find a T3 Code thread matching \"\(target)\"."
+            }
+            try await t3CodeClient.visitThread(
+                threadID: thread.id,
+                serverURL: serverURL,
+                bearerToken: bearerToken
+            )
+            return "Opened T3 Code thread \(thread.title)."
+        }
+    }
+
+    private static func isActiveT3ThreadStatus(_ status: String) -> Bool {
+        let lower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return !["idle", "done", "completed", "stopped", "error", "failed", "cancelled", "canceled"].contains(lower)
+    }
+
+    private static func sortedT3Threads(_ threads: [T3CodeThread]) -> [T3CodeThread] {
+        threads.enumerated().sorted { lhs, rhs in
+            let lUpdated = lhs.element.updatedAt ?? ""
+            let rUpdated = rhs.element.updatedAt ?? ""
+            if lUpdated != rUpdated { return lUpdated > rUpdated }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private static func resolveT3CodeThread(
+        named target: String?,
+        in snapshot: T3CodeSnapshot,
+        settings: T3CodeSettings,
+        preferActive: Bool
+    ) -> T3CodeThread? {
+        if let target = target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            return snapshot.matchThread(named: target)
+        }
+        let ordered = sortedT3Threads(snapshot.threads)
+        if preferActive {
+            if let defaultID = settings.defaultThreadID,
+               let match = ordered.first(where: { $0.id == defaultID && isActiveT3ThreadStatus($0.status) }) {
+                return match
+            }
+            if let active = ordered.first(where: { isActiveT3ThreadStatus($0.status) }) {
+                return active
+            }
+        }
+        if let defaultID = settings.defaultThreadID,
+           let match = ordered.first(where: { $0.id == defaultID }) {
+            return match
+        }
+        if let defaultProjectID = settings.defaultProjectID,
+           let inProject = ordered.first(where: { $0.projectId == defaultProjectID }) {
+            return inProject
+        }
+        return ordered.first
+    }
+
+    private static func resolveT3CodeProject(
+        named query: String?,
+        in snapshot: T3CodeSnapshot,
+        settings: T3CodeSettings
+    ) -> T3CodeProject? {
+        if let query = query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+            return snapshot.matchProject(named: query)
+        }
+        if let defaultID = settings.defaultProjectID,
+           let match = snapshot.projects.first(where: { $0.id == defaultID }) {
+            return match
+        }
+        return snapshot.projects.first
+    }
+
+    private static func formatT3CodeThreadList(_ snapshot: T3CodeSnapshot) -> String {
+        let ordered = sortedT3Threads(snapshot.threads)
+        guard !ordered.isEmpty else { return "No active T3 Code threads." }
+        let limit = 5
+        let shown = ordered.prefix(limit).map { thread -> String in
+            let status = thread.status.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !status.isEmpty, status.lowercased() != "idle" {
+                return "\(thread.title) (\(status))"
+            }
+            return thread.title
+        }
+        let header = ordered.count == 1 ? "1 T3 Code thread:" : "\(ordered.count) T3 Code threads:"
+        if ordered.count > limit {
+            return "\(header) \(shown.joined(separator: ", ")), and \(ordered.count - limit) more."
+        }
+        return "\(header) \(shown.joined(separator: ", "))."
+    }
 }
 
 // MARK: Spoken requests
@@ -1860,7 +2535,10 @@ extension LiveSessionController: SpokenRouterHost {
     var taskRunning: Bool { runner != nil && !stopping }
     var noTask: Bool { runner == nil }
     var taskPaused: Bool { watch.paused || pausePending }
-    var reviewWaiting: Bool { review.map { gate.isPending(request: $0.number) } ?? false }
+    var reviewWaiting: Bool {
+        guard !reviewHeld, let active = review ?? countdownReview else { return false }
+        return gate.isPending(request: active.number)
+    }
     /// Unprotected open-air speaker audio only blocks open-mic sentences when computer audio isn't being transcribed:
     /// while `computerAudioOn` is active, `Ears` already runs `EchoFilter` against the live computer-audio transcript
     /// so speaker bleed is dropped while the user can still speak commands over music, videos, or notifications.
@@ -1870,6 +2548,10 @@ extension LiveSessionController: SpokenRouterHost {
 
     func stopTask() { stop() }
     func pauseTask() { pause() }
+    func resumeTask() {
+        guard (watch.paused || pausePending), !reviewWaiting else { return }
+        resume()
+    }
     func heardAddressed() { listener.addressed() }
     func discardSpeech() { listener.discard() }
     func closeMic() { if listener.stop() { listeningEnded() } }
@@ -1885,7 +2567,9 @@ extension LiveSessionController: SpokenRouterHost {
             submit(words, origin: origin, sessionKind: .appVoice)
         case .correct(let words):
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
+            if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
+                handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed) {
                 if !watch.paused, !pausePending, review == nil, countdownReview == nil {
                     steer(trimmed, origin: origin)
                 } else {
@@ -1894,14 +2578,55 @@ extension LiveSessionController: SpokenRouterHost {
             }
         case .correctPaused(let words):
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { correct(trimmed, origin: origin, staysPaused: true) }
+            if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
+                handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed) {
+                let staysPaused = VoiceRouting.shouldStayPausedOnCorrection(
+                    sameApp: isFrontAppStillTaskApp,
+                    reviewHeld: reviewHeld,
+                    reviewWaiting: reviewWaiting
+                )
+                correct(trimmed, origin: origin, staysPaused: staysPaused)
+            }
         case .continueLast(let words):
-            let followUp = Correction.continuation(words)
-            guard !followUp.isEmpty else { break }
-            // Marked as a correction, so a trace keeps hiding the texts the task it carries on typed.
-            continuation.yield(.note(TypedTexts.correctionNote(followUp)))
-            continueTask(followUp, origin: origin)
+            let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
+                handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if (runner == nil || stopping), let t3Command = T3CodeVoiceCommand.parse(trimmed) {
+                handleT3CodeCommand(t3Command, requested: trimmed)
+            } else {
+                let followUp = Correction.continuation(words)
+                guard !followUp.isEmpty else { break }
+                // Marked as a correction, so a trace keeps hiding the texts the task it carries on typed.
+                continuation.yield(.note(TypedTexts.correctionNote(followUp)))
+                continueTask(followUp, origin: origin)
+            }
         }
         if plannedAhead, runner == nil { abandonPlanAhead() }
+    }
+
+    private var isFrontAppStillTaskApp: Bool {
+        guard let taskApp, !taskApp.isTerminated, let front = frontmostUserApp() else { return false }
+        return front.processIdentifier == taskApp.processIdentifier
+    }
+
+    /// If `trimmed` repeats the active task's request or latest correction: resume when paused without a waiting or
+    /// held review, or keep the active run alive with a brief notice instead of restarting or stacking duplicates.
+    private func handleRepeatIfCurrent(_ trimmed: String) -> Bool {
+        guard taskRunning,
+              VoiceRouting.isRepeat(trimmed, request: request, lastCorrection: corrections.last) else {
+            return false
+        }
+        switch VoiceRouting.activeRepeat(paused: watch.paused || pausePending,
+                                         reviewWaiting: reviewWaiting,
+                                         reviewHeld: reviewHeld) {
+        case .resume:
+            resume()
+        case .stillWorking:
+            show(VoiceRouting.stillWorkingNotice, for: Self.confirmationDuration)
+        case .holdForReview:
+            show(reviewWaiting ? VoiceRouting.reviewWaitingNotice : HUDCopy.pausedReviewWaiting)
+        }
+        return true
     }
 }

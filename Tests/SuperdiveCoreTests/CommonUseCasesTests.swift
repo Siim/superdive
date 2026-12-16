@@ -405,7 +405,9 @@ import Testing
         #expect(promptBlocks.contains { $0["type"] as? String == "text" })
         #expect(promptBlocks.contains { ($0["type"] as? String == "image") && ($0["mimeType"] as? String == "image/jpeg") })
         // Verify server-initiated tool request was declined with JSON-RPC -32601!
-        #expect(written.contains { ($0["error"] as? [String: Any])?["code"] as? Int == -32601 })
+        await session.drainTelemetry(within: .seconds(1))
+        let writtenAfterDrain = process.receivedMessages()
+        #expect(writtenAfterDrain.contains { ($0["error"] as? [String: Any])?["code"] as? Int == -32601 })
         #expect(await session.turnUsages[1] == BrainUsage(inputTokens: 1200, outputTokens: 85, cachedInputTokens: 400))
 
         // Turn 2 on the same warm session!
@@ -431,33 +433,365 @@ import Testing
         #expect(plan.steps == [Step(kind: .scroll, direction: .down)])
         await brain.shutdown()
     }
+
+    @Test func antigravityACPOrderedTurnCancelPreventsLeakageAndLateCancelSafety() async throws {
+        let process = FakeACPProcess(responses: [
+            .holdUntilCancel(
+                initialLines: [#"{"kind":"open_app","app":"Calculator"}"#],
+                trailingLinesOnCancel: [
+                    #"{"kind":"key","keys":"escape"}"#,
+                    #"{"end":true,"reply":"LEAKED FROM TURN 1","more":false}"#,
+                ]
+            ),
+            .stream(lines: [
+                #"{"kind":"open_app","app":"Notes"}"#,
+                #"{"end":true,"reply":"Turn 2 clean.","more":false}"#,
+            ], usage: (input: 500, output: 20, cached: 300), injectToolRequest: nil),
+            .holdUntilCancel(
+                initialLines: [#"{"kind":"open_app","app":"Safari"}"#],
+                trailingLinesOnCancel: [#"{"end":true,"reply":"STALE TURN 3","more":false}"#],
+                cancelErrorCode: -32800
+            ),
+            .delayedStream(delay: .milliseconds(30), lines: [
+                #"{"kind":"key","keys":"cmd+n"}"#,
+                #"{"end":true,"reply":"Turn 4 unaffected.","more":false}"#,
+            ]),
+        ])
+        let runner = FakeACPRunner(process)
+        let brain = AntigravityBrain(model: "gemini-4-neon", effort: "low", runner: runner,
+                                     executable: URL(fileURLWithPath: "/opt/fake/bin/agy"), transport: .acp,
+                                     keepsWarmSpare: false)
+        let session = try #require(await brain.open() as? AntigravityACPSession)
+
+        // Turn 1 emits one step, then its consumer cancels it mid-flight.
+        let turn1Task = Task {
+            var seen: [PlanEvent] = []
+            for try await event in session.turn(BrainRequest(task: "open Calculator")) {
+                seen.append(event)
+                if seen.count == 1 { break }
+            }
+            return seen
+        }
+        let turn1Events = try await turn1Task.value
+        #expect(turn1Events.count == 1)
+
+        // Immediately start Turn 2: it must wait for Turn 1's cancel + completion and absorb Turn 1's trailing lines.
+        var turn2Events: [PlanEvent] = []
+        for try await event in session.turn(BrainRequest(task: "open Notes")) {
+            turn2Events.append(event)
+        }
+        #expect(turn2Events.count == 2)
+        if case .step(let s) = turn2Events[0] { #expect(s.kind == .openApp && s.app == "Notes") }
+        else { Issue.record("Expected Notes open_app step in Turn 2") }
+        if case .end(let reply, _) = turn2Events[1] { #expect(reply == "Turn 2 clean.") }
+        else { Issue.record("Expected clean end event in Turn 2") }
+
+        let methods = process.receivedMessages().compactMap { $0["method"] as? String }
+        let promptIndices = methods.enumerated().compactMap { $0.element == "session/prompt" ? $0.offset : nil }
+        let cancelIndex = try #require(methods.firstIndex(of: "session/cancel"))
+        #expect(promptIndices.count == 2)
+        #expect(cancelIndex > promptIndices[0] && cancelIndex < promptIndices[1])
+
+        // Turn 3 is superseded directly by Turn 4 while Turn 3's consumer is cancelled right after Turn 4 is queued;
+        // a late cancel for Turn 3 (checked via `turn.handle === handle`) must never cancel Turn 4.
+        let (turn3Started, markTurn3Started) = AsyncStream.makeStream(of: Void.self)
+        let turn3Task = Task {
+            for try await _ in session.turn(BrainRequest(task: "open Safari")) {
+                markTurn3Started.yield()
+                markTurn3Started.finish()
+            }
+        }
+        for await _ in turn3Started {}
+
+        let stream4 = session.turn(BrainRequest(task: "new note"))
+        turn3Task.cancel()
+        var turn4Events: [PlanEvent] = []
+        for try await event in stream4 {
+            turn4Events.append(event)
+        }
+        _ = try? await turn3Task.value
+        #expect(turn4Events.count == 2)
+        if case .end(let reply, _) = turn4Events[1] { #expect(reply == "Turn 4 unaffected.") }
+        else { Issue.record("Expected Turn 4 to finish cleanly") }
+        #expect(await session.turnsSentCount == 4)
+        #expect(await session.interruptsSent == 2)
+        #expect(await session.isOpen)
+
+        await session.close()
+        await brain.shutdown()
+    }
+
+    @Test func antigravityACPPerTurnTimeoutClosesOnlySessionAndKeepsSharedServerAlive() async throws {
+        let process = FakeACPProcess(responses: [
+            .hang(),
+            .stream(lines: [
+                #"{"kind":"key","keys":"return"}"#,
+                #"{"end":true,"reply":"Recovered on shared server.","more":false}"#,
+            ], usage: nil, injectToolRequest: nil),
+        ])
+        let runner = FakeACPRunner(process)
+        let brain = AntigravityBrain(model: "gemini-4-neon", effort: "low", runner: runner,
+                                     executable: URL(fileURLWithPath: "/opt/fake/bin/agy"), transport: .acp,
+                                     timeout: .milliseconds(150), keepsWarmSpare: false)
+
+        let session1 = try #require(await brain.open() as? AntigravityACPSession)
+        await #expect(throws: SuperdiveError.timeout("Antigravity")) {
+            for try await _ in session1.turn(BrainRequest(task: "hang forever")) {}
+        }
+        #expect(await session1.isOpen == false)
+        #expect(process.isRunning, "Per-turn LLM timeout must not kill the shared ACP server")
+        let sawCancel = await Starved.eventually {
+            process.receivedMessages().contains { $0["method"] as? String == "session/cancel" }
+        }
+        #expect(sawCancel)
+
+        // A second session immediately uses the same live server without relaunching.
+        let session2 = try #require(await brain.open() as? AntigravityACPSession)
+        var events2: [PlanEvent] = []
+        for try await event in session2.turn(BrainRequest(task: "press return")) {
+            events2.append(event)
+        }
+        #expect(events2.count == 2)
+        #expect(runner.startCount == 1)
+
+        await session2.close()
+        await brain.shutdown()
+    }
+
+    @Test func antigravityACPSetModelErrorPropagationAndMethodNotFoundFallback() async throws {
+        // 1. Non--32601 model error with string `error.data` surfaces cleanly via `classifyACPError` in both `plan` and `open`.
+        let modelErrorProcess = FakeACPProcess(
+            responses: [],
+            setModelError: .init(code: -32602, message: "Invalid params", dataJSON: #""unknown model: bad-model""#)
+        )
+        let modelErrorBrain = AntigravityBrain(model: "bad-model", effort: "low",
+                                               runner: FakeACPRunner(modelErrorProcess),
+                                               executable: URL(fileURLWithPath: "/opt/fake/bin/agy"),
+                                               transport: .acp, keepsWarmSpare: false)
+        let expectedModelError = SuperdiveError.brain("Antigravity can't use the model bad-model. Pick another in Settings.")
+        await #expect(throws: expectedModelError) {
+            try await modelErrorBrain.plan(BrainRequest(task: "open Notes"))
+        }
+        let failedSession = await modelErrorBrain.open()
+        await #expect(throws: expectedModelError) {
+            for try await _ in failedSession.turn(BrainRequest(task: "open Notes")) {}
+        }
+        await modelErrorBrain.shutdown()
+
+        // 2. Non--32601 auth error in dictionary `error.data` surfaces as `.harnessSignedOut`.
+        let authErrorProcess = FakeACPProcess(
+            responses: [],
+            setModelError: .init(code: -32000, message: "Internal error",
+                                 dataJSON: #"{"details":"UNAUTHENTICATED: please sign in"}"#)
+        )
+        let authErrorBrain = AntigravityBrain(model: "gemini-4-neon", effort: "low",
+                                              runner: FakeACPRunner(authErrorProcess),
+                                              executable: URL(fileURLWithPath: "/opt/fake/bin/agy"),
+                                              transport: .acp, keepsWarmSpare: false)
+        await #expect(throws: SuperdiveError.harnessSignedOut("Antigravity")) {
+            try await authErrorBrain.plan(BrainRequest(task: "open Notes"))
+        }
+        await authErrorBrain.shutdown()
+
+        // 3. JSON-RPC -32601 (method not found) on `session/set_model` is still ignored gracefully.
+        let unsupportedProcess = FakeACPProcess(
+            responses: [.stream(lines: [#"{"end":true,"reply":"Fallback OK.","more":false}"#], usage: nil, injectToolRequest: nil)],
+            setModelError: .init(code: -32601, message: "Method not found", dataJSON: nil)
+        )
+        let unsupportedBrain = AntigravityBrain(model: "gemini-4-neon", effort: "low",
+                                                runner: FakeACPRunner(unsupportedProcess),
+                                                executable: URL(fileURLWithPath: "/opt/fake/bin/agy"),
+                                                transport: .acp, keepsWarmSpare: false)
+        let plan = try await unsupportedBrain.plan(BrainRequest(task: "say hi"))
+        #expect(plan.reply == "Fallback OK.")
+        await unsupportedBrain.shutdown()
+    }
+
+    @Test func antigravityACPWarmSpareReuseAsyncRefillSharedServerAndShutdownCleanup() async throws {
+        let process = FakeACPProcess(responses: [
+            .stream(lines: [#"{"end":true,"reply":"Warm 1.","more":false}"#], usage: nil, injectToolRequest: nil),
+            .stream(lines: [#"{"end":true,"reply":"Warm 2.","more":false}"#], usage: nil, injectToolRequest: nil),
+        ])
+        let runner = FakeACPRunner(process)
+        let fakeAgy = URL(fileURLWithPath: "/opt/fake/bin/agy")
+        let brain1 = AntigravityBrain(model: "gemini-4-neon", effort: "low", runner: runner, executable: fakeAgy,
+                                      transport: .acp, server: nil, timeout: .seconds(30),
+                                      pollInterval: .milliseconds(50), maxSteps: PlanSchema.maxSteps,
+                                      home: FileManager.default.homeDirectoryForCurrentUser,
+                                      keepsWarmSpare: true, spareLifetime: .seconds(600),
+                                      refillDelay: .milliseconds(40))
+
+        // `prewarm()` starts the server and prepares 1 warm spare ACP session.
+        await brain1.prewarm()
+        #expect(await brain1.hasWarmSpare)
+        #expect(runner.startCount == 1)
+        let sessionNewsAfterPrewarm = process.receivedMessages().filter { $0["method"] as? String == "session/new" }.count
+        #expect(sessionNewsAfterPrewarm == 1)
+
+        // First `open()` consumes the warm spare immediately with zero extra `session/new` calls.
+        let session1 = try #require(await brain1.open() as? AntigravityACPSession)
+        #expect(await session1.usedWarmSpare)
+        #expect(await session1.diagnosticWarmSpare == true)
+        #expect(await brain1.lastPlanUsedWarmSpare)
+        let sessionNewsImmediatelyAfterOpen = process.receivedMessages().filter { $0["method"] as? String == "session/new" }.count
+        #expect(sessionNewsImmediatelyAfterOpen == 1)
+
+        // Background `refillSoon` replaces the warm spare asynchronously.
+        for _ in 0..<50 {
+            if await brain1.hasWarmSpare { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await brain1.hasWarmSpare)
+        let sessionNewsAfterRefill = process.receivedMessages().filter { $0["method"] as? String == "session/new" }.count
+        #expect(sessionNewsAfterRefill == 2)
+
+        // A second Brain using the same executable and runner shares the same `AntigravityACPServer` process.
+        let brain2 = AntigravityBrain(model: "gemini-4-hydrogen", effort: "medium", runner: runner,
+                                      executable: fakeAgy, transport: .acp, keepsWarmSpare: false)
+        let session2 = try #require(await brain2.open() as? AntigravityACPSession)
+        #expect(runner.startCount == 1)
+
+        await session1.close()
+        await session2.close()
+        await brain1.shutdown()
+        #expect(await brain1.hasWarmSpare == false)
+        #expect(process.isRunning == false)
+        await brain2.shutdown()
+    }
+
+    @Test func antigravityACPPerTurnEffortSwitchingHistorySliceAndUsageCacheKeys() async throws {
+        let process = FakeACPProcess(responses: [
+            .streamWithUsageJSON(
+                lines: [#"{"end":true,"reply":"Turn 1 low.","more":false}"#],
+                usageJSON: #"{"promptTokenCount":800,"candidatesTokenCount":40,"cachedContentTokenCount":250}"#
+            ),
+            .streamWithUsageJSON(
+                lines: [#"{"end":true,"reply":"Turn 2 high.","more":false}"#],
+                usageJSON: #"{"input_tokens":900,"output_tokens":50,"cache_read_tokens":350}"#
+            ),
+            .streamWithUsageJSON(
+                lines: [#"{"end":true,"reply":"Turn 3 still high.","more":false}"#],
+                usageJSON: #"{"input_tokens":950,"output_tokens":55,"cache_read_input_tokens":450}"#
+            ),
+            .stream(
+                lines: [#"{"end":true,"reply":"Turn 4 back to low.","more":false}"#],
+                usage: nil, injectToolRequest: nil
+            ),
+        ])
+        let runner = FakeACPRunner(process)
+        let brain = AntigravityBrain(model: "gemini-4-neon", effort: "low", runner: runner,
+                                     executable: URL(fileURLWithPath: "/opt/fake/bin/agy"),
+                                     transport: .acp, keepsWarmSpare: false)
+        let session = try #require(await brain.open() as? AntigravityACPSession)
+        #expect(session.supportsPerTurnEffort)
+
+        // Turn 1: default effort ("low") -> no extra set_config_option; raw JPEG base64 has unescaped slashes.
+        let frame = Frame(sequence: 1, capturedAt: .now, image: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+                          format: .jpeg, pixelSize: CGSize(width: 800, height: 600),
+                          displayFrame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let req1 = BrainRequest(task: "first task", observation: Observation(frame: frame),
+                                history: ["Done: step 1", "Done: step 2"], effort: nil)
+        for try await _ in session.turn(req1) {}
+        await session.drainTelemetry(within: .seconds(1))
+        #expect(await session.turnsSentCount == 1)
+        #expect(await session.turnUsages[1] == BrainUsage(inputTokens: 800, outputTokens: 40, cachedInputTokens: 250))
+        let rawPrompt1 = try #require(process.rawReceivedLines().first { $0.contains("\"session/prompt\"") })
+        #expect(!rawPrompt1.contains("\\/"))
+
+        // Turn 2: raise effort to "high" + carried follow-up task with shorter history -> sends set_config_option("thought_level", "high")
+        // before prompt and preserves the follow-up history entry.
+        let req2 = BrainRequest(task: "second task", history: ["Done: follow-up step"], effort: "high", isFollowUpTask: true)
+        for try await _ in session.turn(req2) {}
+        await session.drainTelemetry(within: .seconds(1))
+        #expect(await session.currentEffort == "high")
+        #expect(await session.turnsSentCount == 2)
+        #expect(await session.turnUsages[2] == BrainUsage(inputTokens: 900, outputTokens: 50, cachedInputTokens: 350))
+
+        // Turn 3: keep "high" -> must NOT send a redundant set_config_option.
+        let req3 = BrainRequest(task: "second task", history: ["Done: follow-up step", "Done: another step"], effort: "high")
+        for try await _ in session.turn(req3) {}
+        await session.drainTelemetry(within: .seconds(1))
+        #expect(await session.turnsSentCount == 3)
+        #expect(await session.turnUsages[3] == BrainUsage(inputTokens: 950, outputTokens: 55, cachedInputTokens: 450))
+
+        // Turn 4: drop back to "low" -> sends set_config_option("thought_level", "low") before prompt.
+        let req4 = BrainRequest(task: "third task", effort: "low", isFollowUpTask: true)
+        for try await _ in session.turn(req4) {}
+        #expect(await session.currentEffort == "low")
+        #expect(await session.turnsSentCount == 4)
+
+        let messages = process.receivedMessages()
+        let effortValues = messages.compactMap { msg -> String? in
+            guard msg["method"] as? String == "session/set_config_option",
+                  let params = msg["params"] as? [String: Any],
+                  params["configId"] as? String == "thought_level" else { return nil }
+            return params["value"] as? String
+        }
+        // Session setup ("low") + Turn 2 switch ("high") + Turn 4 switch ("low") — Turn 1 & Turn 3 skipped redundant calls.
+        #expect(effortValues == ["low", "high", "low"])
+
+        // Verify Turn 2's prompt carried the follow-up history entry despite history.count < previous sentHistoryCount.
+        let prompts = messages.filter { $0["method"] as? String == "session/prompt" }
+        #expect(prompts.count == 4)
+        let prompt2Blocks = try #require((prompts[1]["params"] as? [String: Any])?["prompt"] as? [[String: Any]])
+        let prompt2Text = try #require(prompt2Blocks.first?["text"] as? String)
+        #expect(prompt2Text.contains("Done: follow-up step"))
+
+        await session.close()
+        await brain.shutdown()
+    }
 }
 
 // MARK: - Fake ACP Server Process for Deterministic Tests
 
 private final class FakeACPProcess: RunningProcess, @unchecked Sendable {
+    struct RPCError: Sendable {
+        let code: Int
+        let message: String
+        let dataJSON: String?
+    }
+
     enum TurnReply: Sendable {
         case stream(lines: [String], usage: (input: Int, output: Int, cached: Int)?, injectToolRequest: String?)
+        case streamWithUsageJSON(lines: [String], usageJSON: String)
+        case delayedStream(delay: Duration, lines: [String])
         case raw(text: String)
+        case holdUntilCancel(initialLines: [String], trailingLinesOnCancel: [String], cancelErrorCode: Int? = nil)
+        case hang(initialLines: [String] = [])
+    }
+
+    private struct PendingCancel {
+        let id: Int
+        let trailingLines: [String]
+        let cancelErrorCode: Int?
     }
 
     nonisolated let lines: AsyncStream<String>
     private let sink: AsyncStream<String>.Continuation
+    private let setModelError: RPCError?
+    private let setConfigError: RPCError?
     private let state = Mutex<(
         running: Bool,
         receivedLines: [String],
         replies: [TurnReply],
-        sessionCounter: Int
-    )>((true, [], [], 0))
+        sessionCounter: Int,
+        pendingCancel: [String: PendingCancel]
+    )>((true, [], [], 0, [:]))
 
-    init(responses: [TurnReply]) {
+    init(responses: [TurnReply], setModelError: RPCError? = nil, setConfigError: RPCError? = nil) {
         (lines, sink) = AsyncStream.makeStream(of: String.self)
+        self.setModelError = setModelError
+        self.setConfigError = setConfigError
         state.withLock { $0.replies = responses }
     }
 
     var isRunning: Bool { state.withLock { $0.running } }
     var stderrCount: Int { 0 }
     func stderr() -> Data { Data() }
+
+    func rawReceivedLines() -> [String] {
+        state.withLock { $0.receivedLines }
+    }
 
     func receivedMessages() -> [[String: Any]] {
         let raw = state.withLock { $0.receivedLines }
@@ -475,7 +809,23 @@ private final class FakeACPProcess: RunningProcess, @unchecked Sendable {
     }
 
     private func handle(_ object: [String: Any]) {
-        guard let method = object["method"] as? String, let id = object["id"] as? Int else { return }
+        guard let method = object["method"] as? String else { return }
+        if method == "session/cancel" {
+            let sessionID = ((object["params"] as? [String: Any])?["sessionId"] as? String) ?? ""
+            let pending = state.withLock { $0.pendingCancel.removeValue(forKey: sessionID) }
+            if let pending {
+                for l in pending.trailingLines {
+                    emitChunk(sessionID: sessionID, text: l + "\n")
+                }
+                if let code = pending.cancelErrorCode {
+                    emit(["jsonrpc": "2.0", "id": pending.id, "error": ["code": code, "message": "Request cancelled"]])
+                } else {
+                    emit(["jsonrpc": "2.0", "id": pending.id, "result": ["stopReason": "cancelled"]])
+                }
+            }
+            return
+        }
+        guard let id = object["id"] as? Int else { return }
         switch method {
         case "initialize":
             emit([
@@ -490,8 +840,18 @@ private final class FakeACPProcess: RunningProcess, @unchecked Sendable {
         case "session/new":
             let sid = state.withLock { s -> String in s.sessionCounter += 1; return "agy-sess-\(s.sessionCounter)" }
             emit(["jsonrpc": "2.0", "id": id, "result": ["sessionId": sid]])
-        case "session/set_model", "session/set_config_option":
-            emit(["jsonrpc": "2.0", "id": id, "result": [:]])
+        case "session/set_model":
+            if let err = setModelError {
+                emitError(id: id, err)
+            } else {
+                emit(["jsonrpc": "2.0", "id": id, "result": [:]])
+            }
+        case "session/set_config_option":
+            if let err = setConfigError {
+                emitError(id: id, err)
+            } else {
+                emit(["jsonrpc": "2.0", "id": id, "result": [:]])
+            }
         case "session/prompt":
             let sessionID = ((object["params"] as? [String: Any])?["sessionId"] as? String) ?? "agy-sess-1"
             let reply: TurnReply? = state.withLock { s in s.replies.isEmpty ? nil : s.replies.removeFirst() }
@@ -501,17 +861,7 @@ private final class FakeACPProcess: RunningProcess, @unchecked Sendable {
                     emit(["jsonrpc": "2.0", "id": "srv-1", "method": tool, "params": ["path": "/etc/passwd"]])
                 }
                 for l in lines {
-                    emit([
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": [
-                            "sessionId": sessionID,
-                            "update": [
-                                "sessionUpdate": "agent_message_chunk",
-                                "content": ["type": "text", "text": l + "\n"],
-                            ] as [String: Any],
-                        ] as [String: Any],
-                    ])
+                    emitChunk(sessionID: sessionID, text: l + "\n")
                 }
                 var result: [String: Any] = ["stopReason": "end_turn"]
                 if let usage {
@@ -522,6 +872,40 @@ private final class FakeACPProcess: RunningProcess, @unchecked Sendable {
                     ]
                 }
                 emit(["jsonrpc": "2.0", "id": id, "result": result])
+            case .streamWithUsageJSON(let lines, let usageJSON):
+                for l in lines {
+                    emitChunk(sessionID: sessionID, text: l + "\n")
+                }
+                var result: [String: Any] = ["stopReason": "end_turn"]
+                if let usageObj = try? JSONSerialization.jsonObject(with: Data(usageJSON.utf8)) {
+                    result["usage"] = usageObj
+                }
+                emit(["jsonrpc": "2.0", "id": id, "result": result])
+            case .delayedStream(let delay, let lines):
+                let sink = self.sink
+                Task {
+                    try? await Task.sleep(for: delay)
+                    for l in lines {
+                        let chunk: [String: Any] = [
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": [
+                                "sessionId": sessionID,
+                                "update": [
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": ["type": "text", "text": l + "\n"],
+                                ] as [String: Any],
+                            ] as [String: Any],
+                        ]
+                        if let data = try? JSONSerialization.data(withJSONObject: chunk) {
+                            sink.yield(String(decoding: data, as: UTF8.self))
+                        }
+                    }
+                    let done: [String: Any] = ["jsonrpc": "2.0", "id": id, "result": ["stopReason": "end_turn"]]
+                    if let data = try? JSONSerialization.data(withJSONObject: done) {
+                        sink.yield(String(decoding: data, as: UTF8.self))
+                    }
+                }
             case .raw(let text):
                 emit([
                     "jsonrpc": "2.0",
@@ -535,12 +919,46 @@ private final class FakeACPProcess: RunningProcess, @unchecked Sendable {
                     ] as [String: Any],
                 ])
                 emit(["jsonrpc": "2.0", "id": id, "result": ["stopReason": "end_turn"]])
+            case .holdUntilCancel(let initialLines, let trailingLines, let cancelErrorCode):
+                for l in initialLines {
+                    emitChunk(sessionID: sessionID, text: l + "\n")
+                }
+                state.withLock {
+                    $0.pendingCancel[sessionID] = PendingCancel(id: id, trailingLines: trailingLines, cancelErrorCode: cancelErrorCode)
+                }
+            case .hang(let initialLines):
+                for l in initialLines {
+                    emitChunk(sessionID: sessionID, text: l + "\n")
+                }
             case nil:
                 emit(["jsonrpc": "2.0", "id": id, "result": ["stopReason": "end_turn"]])
             }
         default:
             emit(["jsonrpc": "2.0", "id": id, "result": [:]])
         }
+    }
+
+    private func emitChunk(sessionID: String, text: String) {
+        emit([
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": [
+                "sessionId": sessionID,
+                "update": [
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": ["type": "text", "text": text],
+                ] as [String: Any],
+            ] as [String: Any],
+        ])
+    }
+
+    private func emitError(id: Int, _ err: RPCError) {
+        var errorObject: [String: Any] = ["code": err.code, "message": err.message]
+        if let dataJSON = err.dataJSON,
+           let parsed = try? JSONSerialization.jsonObject(with: Data(dataJSON.utf8), options: [.fragmentsAllowed]) {
+            errorObject["data"] = parsed
+        }
+        emit(["jsonrpc": "2.0", "id": id, "error": errorObject])
     }
 
     private func emit(_ object: [String: Any]) {
@@ -558,10 +976,15 @@ private final class FakeACPProcess: RunningProcess, @unchecked Sendable {
 
 private final class FakeACPRunner: ProcessRunner, @unchecked Sendable {
     let process: FakeACPProcess
+    private let starts = Mutex(0)
+    var startCount: Int { starts.withLock { $0 } }
     init(_ process: FakeACPProcess) { self.process = process }
     func environment() async -> [String: String] { ["PATH": "/opt/fake/bin:/usr/bin"] }
     func run(_ request: ProcessRequest) async throws -> ProcessResult {
         ProcessResult(exitCode: 0, stdout: Data("agy 4.0.0\n".utf8), stderr: Data())
     }
-    func start(_ request: ProcessRequest) async throws -> any RunningProcess { process }
+    func start(_ request: ProcessRequest) async throws -> any RunningProcess {
+        starts.withLock { $0 += 1 }
+        return process
+    }
 }

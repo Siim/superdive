@@ -28,8 +28,13 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     }
     public nonisolated let model: String
     public nonisolated let effort: String
+    public nonisolated let speedTier: BrainSpeedTier
     public nonisolated var sessionFingerprint: BrainSessionFingerprint {
-        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort)
+        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort,
+                                speedTier: speedTier)
+    }
+    public nonisolated func preferredImageDetail(isFirstSessionTurn: Bool, sharpLook: Bool) -> FrameDetail {
+        .glance
     }
     /// Whether the most recent plan or session ran on the warm spare thread.
     public private(set) var lastPlanUsedWarmSpare = false
@@ -55,6 +60,10 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     private var spare: Spare?
     /// The spare being started, or waiting out `refillDelay`.
     private var refilling: Task<Void, Never>?
+    /// True while `refilling` is sleeping out `refillDelay` before calling `startSession()`.
+    private var refillingDelayed = false
+    /// Monotonic token so a cancelled delayed refill never clears a newer immediate refill's handle.
+    private var refillID = 0
     /// Bumped by `shutdown()`, so a spare that finishes starting afterwards is let go.
     private var spareGeneration = 0
 
@@ -78,21 +87,24 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     static let installHint = "Install Codex (developers.openai.com/codex), then run codex login in Terminal."
     static let signInHint = "Open Terminal and run codex login."
 
-    public init(model: String = "gpt-6-sol", effort: String = "low", runner: any ProcessRunner = FoundationProcessRunner(),
+    public init(model: String = "gpt-6-sol", effort: String = "low", speedTier: BrainSpeedTier = .standard,
+                runner: any ProcessRunner = FoundationProcessRunner(),
                 executable: URL? = nil, timeout: Duration = .seconds(120), maxSteps: Int = PlanSchema.maxSteps,
                 home: URL = FileManager.default.homeDirectoryForCurrentUser, transport: CodexTransport = .automatic,
                 keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60)) {
-        self.init(model: model, effort: effort, runner: runner, executable: executable, timeout: timeout,
-                  maxSteps: maxSteps, home: home, transport: transport, server: nil, keepsWarmSpare: keepsWarmSpare,
-                  spareLifetime: spareLifetime)
+        self.init(model: model, effort: effort, speedTier: speedTier, runner: runner, executable: executable,
+                  timeout: timeout, maxSteps: maxSteps, home: home, transport: transport, server: nil,
+                  keepsWarmSpare: keepsWarmSpare, spareLifetime: spareLifetime)
     }
 
     /// `server` replaces the shared app-server process.
-    init(model: String, effort: String, runner: any ProcessRunner, executable: URL?, timeout: Duration, maxSteps: Int,
-         home: URL, transport: CodexTransport, server: CodexAppServer?, keepsWarmSpare: Bool = true,
-         spareLifetime: Duration = .seconds(30 * 60), refillDelay: Duration = .seconds(2)) {
+    init(model: String, effort: String, speedTier: BrainSpeedTier = .standard, runner: any ProcessRunner,
+         executable: URL?, timeout: Duration, maxSteps: Int, home: URL, transport: CodexTransport,
+         server: CodexAppServer?, keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60),
+         refillDelay: Duration = .milliseconds(300)) {
         self.model = model
         self.effort = effort
+        self.speedTier = speedTier
         self.runner = runner
         self.executableOverride = executable
         self.timeout = timeout
@@ -112,7 +124,7 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     /// The exact argument list (after the executable). `--image` takes one or more files, so it goes before the
     /// other flags; placed right before the final `-`, Codex would read that `-` as a second image.
     public static func arguments(model: String, effort: String, cwd: URL, schemaFile: URL, lastMessageFile: URL,
-                                 imageFile: URL?) -> [String] {
+                                 imageFile: URL?, serviceTier: String? = nil) -> [String] {
         var arguments = [
             "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
             "--sandbox", "read-only", "--cd", cwd.path, "-m", model,
@@ -120,6 +132,9 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
             "-c", "web_search=\"disabled\"", "-c", "approval_policy=\"never\"", "-c", "mcp_servers={}",
             "-c", "developer_instructions=" + harnessTOMLString(BrainPrompt.system),
         ]
+        if let serviceTier, !serviceTier.isEmpty {
+            arguments += ["-c", "service_tier=" + harnessTOMLString(serviceTier)]
+        }
         if let imageFile { arguments += ["--image", imageFile.path] }
         arguments += ["--output-schema", schemaFile.path, "--output-last-message", lastMessageFile.path, "-"]
         return arguments
@@ -174,31 +189,31 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     }
 
     /// A session on the warm spare thread, or on a new thread, starting the app-server first when it isn't running (or
-    /// died). Either way a replacement spare starts `refillDelay` later when the spare was consumed.
+    /// died). Any requested effort reuses the warm spare (configuring its default effort before Turn 1) and schedules a
+    /// replacement spare `refillDelay` later.
     public func openSession(effort requested: String? = nil) async throws -> CodexSession {
         try ClaudeCodeBrain.checkModel(model)
         let targetEffort = requested.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
-        if targetEffort == effort {
-            if let warm = await takeSpare() {
-                await warm.markUsedWarmSpare()
-                lastPlanUsedWarmSpare = true
-                refillSoon()
-                return warm
+        if let warm = await takeSpare() {
+            if targetEffort != effort {
+                await warm.setDefaultEffort(targetEffort)
             }
-            lastPlanUsedWarmSpare = false
-            let session = try await startSession(effort: effort)
+            await warm.markUsedWarmSpare()
+            lastPlanUsedWarmSpare = true
             refillSoon()
-            return session
+            return warm
         }
         lastPlanUsedWarmSpare = false
-        return try await startSession(effort: targetEffort)
+        let session = try await startSession(effort: targetEffort)
+        refillSoon()
+        return session
     }
 
     private func startSession(effort sessionEffort: String? = nil) async throws -> CodexSession {
         let server = try await appServer()
         do {
             return try await CodexSession.open(on: server, model: model, effort: sessionEffort ?? effort,
-                                               timeout: timeout, maxSteps: maxSteps)
+                                               speedTier: speedTier, timeout: timeout, maxSteps: maxSteps)
         } catch {
             if case ProcessFailure.notFound = error { // moved or uninstalled: look again next time
                 executable = nil
@@ -213,6 +228,10 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     public func prewarm() async {
         guard (try? await usesAppServer()) == true, let server = try? await appServer() else { return }
         try? await server.ready()
+        if let candidate = spare, !(await isValid(candidate)) {
+            if spare?.session === candidate.session { spare = nil }
+            await candidate.session.close()
+        }
         await refillSoon(after: .zero)?.value
     }
 
@@ -220,7 +239,10 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     /// runner). Its sessions end; the next `open()` starts a new process.
     public func shutdown() async {
         spareGeneration += 1
+        refillID += 1
         refilling?.cancel()
+        refilling = nil
+        refillingDelayed = false
         if let spare {
             self.spare = nil
             await spare.session.close()
@@ -231,36 +253,67 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     /// Whether a spare thread is ready for the next session. For diagnostics and tests.
     var hasWarmSpare: Bool { spare != nil }
 
+    private func isValid(_ candidate: Spare) async -> Bool {
+        guard await candidate.session.isOpen else { return false }
+        guard let server, await server.isRunning else { return false }
+        return ContinuousClock.now - candidate.startedAt < spareLifetime
+            && Calendar.current.isDate(candidate.startedOn, inSameDayAs: Date())
+    }
+
     /// The spare when its server is up, it is younger than `spareLifetime` and it was started today; else nil, and a
     /// spare that can't be used is let go. The process is checked too: a session learns that it ended a moment later.
     private func takeSpare() async -> CodexSession? {
         guard let spare else { return nil }
         self.spare = nil
-        if await spare.session.isOpen, await server?.isRunning == true,
-           ContinuousClock.now - spare.startedAt < spareLifetime, Calendar.current.isDate(spare.startedOn, inSameDayAs: Date()) {
+        if await isValid(spare) {
             return spare.session
         }
         await spare.session.close()
         return nil
     }
 
-    /// Starts a spare thread after `delay` unless one is ready or on its way. Returns the start in flight.
+    /// Starts a spare thread after `delay` unless one is ready or on its way. Passing `.zero` cancels any sleeping
+    /// delayed refill so `prewarm()` starts immediately. Returns the start in flight.
     @discardableResult
     private func refillSoon(after delay: Duration? = nil) -> Task<Void, Never>? {
         guard keepsWarmSpare, spare == nil else { return nil }
-        if let refilling { return refilling }
         let delay = delay ?? refillDelay
+        if let refilling {
+            if delay == .zero && refillingDelayed {
+                refilling.cancel()
+                self.refilling = nil
+                self.refillingDelayed = false
+            } else {
+                return refilling
+            }
+        }
+        refillID += 1
+        let id = refillID
+        let delayed = delay > .zero
+        refillingDelayed = delayed
         let task = Task { [weak self] in
-            if delay > .zero { try? await Task.sleep(for: delay) }
-            await self?.refill()
+            if delayed {
+                do { try await Task.sleep(for: delay) } catch {
+                    await self?.clearRefill(id: id)
+                    return
+                }
+            }
+            await self?.refill(id: id)
         }
         refilling = task
         return task
     }
 
+    private func clearRefill(id: Int) {
+        guard refillID == id else { return }
+        refilling = nil
+        refillingDelayed = false
+    }
+
     /// A failed start leaves no spare: the next session starts cold and reports why.
-    private func refill() async {
-        defer { refilling = nil }
+    private func refill(id: Int) async {
+        if refillID == id { refillingDelayed = false }
+        defer { clearRefill(id: id) }
         let generation = spareGeneration
         guard !Task.isCancelled, spare == nil, let session = try? await startSession() else { return }
         guard spare == nil, generation == spareGeneration, !Task.isCancelled else { return await session.close() }
@@ -340,7 +393,8 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
         let processRequest = ProcessRequest(
             executable: executable,
             arguments: Self.arguments(model: model, effort: targetEffort, cwd: workspace.cwd, schemaFile: schemaFile,
-                                      lastMessageFile: lastMessageFile, imageFile: imageFile),
+                                      lastMessageFile: lastMessageFile, imageFile: imageFile,
+                                      serviceTier: speedTier.codexServiceTier),
             environment: environment, workingDirectory: workspace.cwd, stdin: Data(prompt.utf8), timeout: timeout)
         let result: ProcessResult
         do { result = try await runner.run(processRequest) } catch ProcessFailure.timedOut(let stdout, let stderr) {
@@ -510,7 +564,10 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
         }
         let error = HarnessErrors.classify(messages.joined(separator: "\n"), kind: .codex, model: model, markers: .codex)
         if case .harnessSignedOut = error { return error }
-        if case .brain(let message) = error, message.contains("network") || message.contains("usage limit") { return error }
+        if case .brain(let message) = error,
+           message.contains("network") || message.contains("usage limit") || message.contains("can't use the model") {
+            return error
+        }
         return .timeout(HarnessKind.codex.label)
     }
 

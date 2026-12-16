@@ -12,6 +12,11 @@ public enum ScribeCodec {
     public static let maxKeytermWords = 5
     /// Characters Scribe refuses inside a keyterm.
     static let forbiddenKeytermCharacters = Set("<>{}[]\\")
+    /// Trailing parenthetical release-channel tags stripped from app names for speech recognition keyterms.
+    private static let channelSuffixWords: Set<String> = [
+        "nightly", "beta", "canary", "preview", "dev", "alpha", "insiders", "insider", "staging",
+    ]
+    private static let channelQualifierWords: Set<String> = ["build", "edition", "channel"]
 
     // MARK: URL
 
@@ -27,8 +32,19 @@ public enum ScribeCodec {
                            ScribeConfig.vadSilenceRange.upperBound)
             items.append(("vad_silence_threshold_secs", format(secs)))
         }
-        if let language = config.languageCode?.trimmingCharacters(in: .whitespaces), !language.isEmpty {
-            items.append(("language_code", language))
+        let primaryLanguage = config.languageCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !primaryLanguage.isEmpty {
+            items.append(("language_code", primaryLanguage))
+        }
+        if config.model == ScribeConfig.v3LiveModel {
+            if !primaryLanguage.isEmpty {
+                for code in secondaryLanguages(config.secondaryLanguages, excluding: primaryLanguage) {
+                    items.append(("secondary_languages", code))
+                }
+            }
+            if config.multilangMode {
+                items.append(("multilang_mode", "true"))
+            }
         }
         if config.includeTimestamps {
             items.append(("include_timestamps", "true"))
@@ -40,6 +56,23 @@ public enum ScribeCodec {
         var components = URLComponents(url: config.endpoint, resolvingAgainstBaseURL: false)!
         components.percentEncodedQuery = items.map { "\(encode($0.0))=\(encode($0.1))" }.joined(separator: "&")
         return components.url!
+    }
+
+    /// Cleans `codes` for `secondary_languages`: trims whitespace, lowercases, drops blanks and entries matching
+    /// `primary` (case-insensitively), deduplicates preserving order, and caps at
+    /// `ScribeConfig.maxSecondaryLanguages`.
+    public static func secondaryLanguages(_ codes: [String], excluding primary: String) -> [String] {
+        let primaryLower = primary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !primaryLower.isEmpty else { return [] }
+        var kept: [String] = []
+        var seen: Set<String> = [primaryLower]
+        for raw in codes {
+            guard kept.count < ScribeConfig.maxSecondaryLanguages else { break }
+            let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !code.isEmpty, seen.insert(code).inserted else { continue }
+            kept.append(code)
+        }
+        return kept
     }
 
     /// Cleans `terms` and keeps as many as fit Scribe's limits, in order: whitespace collapsed, forbidden characters
@@ -61,6 +94,39 @@ public enum ScribeCodec {
             total += term.count
         }
         return kept
+    }
+
+    /// Builds speech-recognition keyterms from installed app names: keeps `extra` terms (defaulting to `"Superdive"`)
+    /// first so the wake word is never crowded out, strips trailing parenthetical release-channel suffixes like
+    /// `(Nightly)` or `(Beta)` so keyterms match spoken names and save character budget, deduplicates
+    /// case-insensitively, and enforces every `keyterms(_:)` limit.
+    public static func speechKeyterms(apps: [String], extra: [String] = ["Superdive"]) -> [String] {
+        keyterms(extra + apps.map(stripChannelSuffix))
+    }
+
+    /// Strips trailing parenthetical release-channel suffixes (e.g. `(Nightly)`, `(Beta)`, `(Canary)`, `(Preview)`,
+    /// `(Dev)`, `(Alpha)`, `(Insiders)`, `(Insider)`, `(Staging)`) from an app name while leaving non-channel
+    /// parentheticals intact.
+    static func stripChannelSuffix(_ name: String) -> String {
+        var current = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        while current.hasSuffix(")"), let open = current.lastIndex(of: "(") {
+            let innerStart = current.index(after: open)
+            let innerEnd = current.index(before: current.endIndex)
+            let inner = current[innerStart..<innerEnd]
+            let words = inner.split(whereSeparator: \.isWhitespace).map { $0.lowercased() }
+            guard !words.isEmpty,
+                  words.contains(where: { channelSuffixWords.contains($0) }),
+                  words.allSatisfy({
+                      channelSuffixWords.contains($0)
+                          || channelQualifierWords.contains($0)
+                          || $0.allSatisfy { $0.isNumber || $0 == "." }
+                  })
+            else { break }
+            let prefix = current[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prefix.isEmpty else { break }
+            current = prefix
+        }
+        return current
     }
 
     private static let queryValueAllowed: CharacterSet = {

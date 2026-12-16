@@ -36,17 +36,42 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private let now: @Sendable () -> ContinuousClock.Instant
     private let sleep: @Sendable (Duration) async throws -> Void
     private let hudFocusedCheck = Mutex<(@Sendable () -> Bool)?>(nil)
+    private let syntheticPointerCallback = Mutex<(@Sendable (CGPoint) -> Void)?>(nil)
+    private let clickWindowServer: (any WindowServerReads)?
+    private let ownPID: Int32
+    private let activatePID: (@Sendable (Int32) async throws -> Void)?
     private let lastPost = Mutex<ContinuousClock.Instant?>(nil)
 
     /// How often `type(_:into:)` polls Accessibility for focus to settle after clicking a field, and its cap.
     static let focusPollInterval: Duration = .milliseconds(5)
     static let focusPollTimeout: Duration = .milliseconds(60)
+    /// Shorter focus-settle cap when clicking inside an already-focused editable field (repositioning the caret).
+    static let sameEditableFieldFocusPollTimeout: Duration = .milliseconds(15)
+    /// Accessibility roles representing editable text inputs (mirrors `Pilot.editableRoles`).
+    static let editableRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXTokenField", "AXSecureTextField",
+    ]
+    /// How often `scroll(.top/.bottom)` polls the scroll pane after `Home`/`End`, and its cap.
+    static let scrollEndPollInterval: Duration = .milliseconds(20)
+    static let scrollEndPollTimeout: Duration = .milliseconds(120)
+    /// Poll interval and Accessibility nudge delay when waiting for an activated app to come to the front.
+    static let frontmostPollInterval: Duration = .milliseconds(15)
+    static let frontmostNudgeDelay: Duration = .milliseconds(150)
+    /// Maximum wait for a non-frontmost normal-layer window's app to become frontmost before clicking it.
+    static let clickActivationTimeout: Duration = .milliseconds(400)
 
     /// Returns true while the HUD text field holds keyboard focus (`KeepFocusMode.automatic`), so `scroll(.top/.bottom)`
     /// uses wheel gestures instead of posting `Home`/`End`/`cmd+arrow` key events into the HUD.
     public var isHUDFocused: (@Sendable () -> Bool)? {
         get { hudFocusedCheck.withLock { $0 } }
         set { hudFocusedCheck.withLock { $0 = newValue } }
+    }
+
+    /// Called right before posting a synthetic pointer event (`mouseMoved`, clicks, drags) so `TakeoverMonitor` can
+    /// absorb WindowServer-coalesced micro-jitter at that position instead of firing a false takeover.
+    public var onSyntheticPointer: (@Sendable (CGPoint) -> Void)? {
+        get { syntheticPointerCallback.withLock { $0 } }
+        set { syntheticPointerCallback.withLock { $0 = newValue } }
     }
 
     /// How quickly and visibly pointer movement, clicks, typing, and key presses are paced.
@@ -78,23 +103,30 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     public var lastPosted: ContinuousClock.Instant? { lastPost.withLock { $0 } }
 
     public convenience init(accessibility: AXAccessibility = .shared, apps: any AppCatalog = InstalledApps.shared,
-                            actionSpeed: ActionSpeed = .balanced, brake: ActionBrake? = nil) {
+                            actionSpeed: ActionSpeed = .balanced, brake: ActionBrake? = nil,
+                            onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.init(accessibility: accessibility, apps: apps, actionSpeed: actionSpeed, brake: brake,
                   poster: HIDEventPoster(), pointer: { Self.cursorLocation() },
                   reduceMotion: { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
-                  pause: nil, secureFocus: nil)
+                  pause: nil, secureFocus: nil, onSyntheticPointer: onSyntheticPointer,
+                  clickWindowServer: LiveWindowServer(), ownPID: ProcessInfo.processInfo.processIdentifier,
+                  activatePID: nil)
     }
 
     public convenience init(accessibility: AXAccessibility = .shared, apps: any AppCatalog = InstalledApps.shared,
-                            speed: CursorSpeed, brake: ActionBrake? = nil) {
-        self.init(accessibility: accessibility, apps: apps, actionSpeed: ActionSpeed(cursorSpeed: speed), brake: brake)
+                            speed: CursorSpeed, brake: ActionBrake? = nil,
+                            onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
+        self.init(accessibility: accessibility, apps: apps, actionSpeed: ActionSpeed(cursorSpeed: speed), brake: brake,
+                  onSyntheticPointer: onSyntheticPointer)
     }
 
     /// `poster` receives every event; `pointer` says where the pointer is; `reduceMotion` reports macOS Reduce Motion;
     /// `pause` overrides `Task.sleep` in deterministic pacing tests; `secureFocus` says whether a password field has the
     /// focus, `unaimedScroll` where a scroll with no point goes, `scrollPane` what scroll area is at a point,
-    /// `focusedElement` what has keyboard focus (nil: ask Accessibility), and `now`/`sleep` drive post-click focus
-    /// polling. Tests replace them.
+    /// `focusedElement` what has keyboard focus (nil: ask Accessibility), `now`/`sleep` drive post-click focus and
+    /// scroll-end polling, `onSyntheticPointer` reports synthetic pointer coordinates before posting, and
+    /// `clickWindowServer`/`ownPID`/`activatePID` activate non-frontmost normal-layer windows before clicking (nil in
+    /// tests so fake posters never touch live WindowServer state).
     init(accessibility: AXAccessibility, apps: any AppCatalog, actionSpeed: ActionSpeed, brake: ActionBrake?,
          poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
          reduceMotion: @escaping @Sendable () -> Bool = { false },
@@ -103,7 +135,11 @@ public final class CGEventHands: Hands, @unchecked Sendable {
          scrollPane: (@Sendable (CGPoint) async -> ScrollPane?)? = nil,
          focusedElement: (@Sendable () async -> UIElement?)? = nil,
          now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
-         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil,
+         clickWindowServer: (any WindowServerReads)? = nil,
+         ownPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+         activatePID: (@Sendable (Int32) async throws -> Void)? = nil) {
         self.accessibility = accessibility
         self.apps = apps
         self.brake = brake
@@ -117,6 +153,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         self.focusedElement = focusedElement
         self.now = now
         self.sleep = sleep
+        self.clickWindowServer = clickWindowServer
+        self.ownPID = ownPID
+        self.activatePID = activatePID
+        syntheticPointerCallback.withLock { $0 = onSyntheticPointer }
         actionSpeedSetting = Mutex(actionSpeed)
         let source = CGEventSource(stateID: .privateState)
         // Don't hold back the user's hardware events after ours: takeover must see them at once.
@@ -210,6 +250,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         let interval = Duration.seconds(1 / CursorPath.rate)
         let clock = ContinuousClock()
         var deadline = clock.now
+        var previous = start
         for (index, step) in path.enumerated() {
             if index > 0 {
                 if let pauseOverride {
@@ -220,8 +261,62 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 }
             }
             try checkpoint(stroke)
-            try post(mouse: .mouseMoved, at: step, button: .left)
+            try post(mouse: .mouseMoved, at: step, button: .left, from: previous)
+            previous = step
         }
+    }
+
+    /// Returns the owner PID of the topmost window at `point` only when it is a normal-layer (`layer == 0`) window
+    /// belonging to another process (`pid != ownPID` and `pid != frontmostPID`).
+    ///
+    /// Skips Superdive's own windows, transparent windows, the cursor layer, Dock overlays, and full-screen system
+    /// layers. Returns `nil` whenever a non-normal-layer window (menu bar `layer >= 24`, open menu, popover, or
+    /// floating overlay) sits at `point`, so clicks on system UI or popovers never activate an unrelated window behind.
+    static func clickActivationTargetPID(
+        at point: CGPoint,
+        in windows: [WindowRecord],
+        frontmostPID: Int32?,
+        ownPID: Int32,
+        screens: [CGRect] = []
+    ) -> Int32? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        for window in windows {
+            guard window.isOnScreen, window.pid > 0, window.pid != ownPID, window.alpha > 0 else { continue }
+            guard window.bounds.contains(point) else { continue }
+            if window.ownerName == "Dock" && window.layer == TakeoverMonitor.dockLayer { continue }
+            if window.layer > 0,
+               window.layer >= VisibleArea.cursorLayer
+                   || screens.contains(where: { window.bounds.insetBy(dx: -1, dy: -1).contains($0) }) {
+                continue
+            }
+            guard window.layer == 0 else { return nil }
+            guard window.pid != frontmostPID else { return nil }
+            return window.pid
+        }
+        return nil
+    }
+
+    /// Activates the owning regular app of a non-frontmost normal-layer window under `point` before clicking so views
+    /// with `acceptsFirstMouse == false` don't swallow the first click just to focus the window.
+    private func activateWindowIfNeeded(at point: CGPoint, stroke: Stroke) async throws {
+        guard let windowServer = clickWindowServer else { return }
+        try checkpoint(stroke)
+        let windows = windowServer.onScreenWindows()
+        let screens = windowServer.screens()
+        let frontPID = windowServer.frontmostPID()
+        guard let targetPID = Self.clickActivationTargetPID(
+            at: point, in: windows, frontmostPID: frontPID, ownPID: ownPID, screens: screens
+        ) else { return }
+        try checkpoint(stroke)
+        if let activatePID {
+            try await activatePID(targetPID)
+            return
+        }
+        guard let running = NSRunningApplication(processIdentifier: targetPID),
+              running.activationPolicy == .regular else { return }
+        running.activate()
+        await accessibility.raise(pid: targetPID)
+        try await waitUntilFrontmost(pid: targetPID, timeout: Self.clickActivationTimeout, stroke: stroke)
     }
 
     public func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1) async throws {
@@ -230,10 +325,16 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     private func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1, stroke: Stroke) async throws {
         try validate(point)
+        try await activateWindowIfNeeded(at: point, stroke: stroke)
         let pacing = self.pacing
         let here = pointer()
         if hypot(here.x - point.x, here.y - point.y) > 0.5 {
             try await move(to: point, stroke: stroke)
+            try checkpoint(stroke)
+            if pacing.postMoveDwell > .zero {
+                try await sleep(for: pacing.postMoveDwell)
+                try checkpoint(stroke)
+            }
         }
         let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = button == .right
             ? (.rightMouseDown, .rightMouseUp, .right)
@@ -308,15 +409,19 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         guard point.x.isFinite, point.y.isFinite else { throw SuperdiveError.invalidOutput("a click point off the screen") }
     }
 
-    /// `previous`: where the last move of a drag left the pointer, which its delta fields say it moved from.
+    /// `previous`: where the last move or drag step left the pointer, which its delta fields say it moved from.
     private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1,
                       from previous: CGPoint? = nil) throws {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
         else { throw SuperdiveError.permission(Permission.accessibility.title) }
+        event.flags = []
         if type != .mouseMoved { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
         if let previous {
             event.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - previous.x).rounded()))
             event.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - previous.y).rounded()))
+        }
+        if let notify = syntheticPointerCallback.withLock({ $0 }) {
+            notify(point)
         }
         post(event)
     }
@@ -391,10 +496,15 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     /// Polls Accessibility after clicking a field to focus it, returning as soon as focus lands on a different element
     /// (or a password field, which `type` then refuses) and capping cleanly at `focusPollTimeout` if focus never
-    /// changes. Transient `nil` readings while focus moves from one field to another keep polling rather than typing
+    /// changes — or at `sameEditableFieldFocusPollTimeout` (15 ms) when clicking inside an already-focused editable
+    /// field. Transient `nil` readings while focus moves from one field to another keep polling rather than typing
     /// before the target field accepts keys.
-    private func waitForFocusChange(from before: FocusToken?, stroke: Stroke) async throws {
-        let deadline = now() + Self.focusPollTimeout
+    private func waitForFocusChange(from before: FocusToken?, clicked point: CGPoint, stroke: Stroke) async throws {
+        let alreadyFocusedEditable = before.map {
+            Self.editableRoles.contains($0.role) && $0.frame.contains(point)
+        } ?? false
+        let timeout = alreadyFocusedEditable ? Self.sameEditableFieldFocusPollTimeout : Self.focusPollTimeout
+        let deadline = now() + timeout
         while true {
             try checkpoint(stroke)
             if let after = await currentFocus() {
@@ -414,7 +524,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             try checkpoint(stroke)
             let beforeFocus = await currentFocus()
             try await click(at: point, stroke: stroke)
-            try await waitForFocusChange(from: beforeFocus, stroke: stroke)
+            try await waitForFocusChange(from: beforeFocus, clicked: point, stroke: stroke)
         }
         if await isSecureFocus() {
             throw SuperdiveError.refused("Superdive doesn't type into password fields.")
@@ -550,13 +660,29 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 return try await wheelToEnd(toTop, at: location, from: pane?.position, stroke: stroke)
             }
             try await press(KeyChord(key: toTop ? "home" : "end"), stroke: stroke)
-            try await Task.sleep(for: .milliseconds(120))
+            let position = try await waitForScrollEnd(toTop: toTop, at: location, stroke: stroke)
             // Home/End don't reach every view (web text fields, some lists). When the scroll position is readable and
             // didn't get there, use cmd+arrow. When it isn't readable, stop: cmd+up means "enclosing folder" in Finder.
-            if let position = await scrollPane(at: location)?.position,
-               toTop ? position > 0.01 : position < 0.99 {
+            if let position, toTop ? position > 0.01 : position < 0.99 {
                 try await press(KeyChord(modifiers: [.command], key: toTop ? "up" : "down"), stroke: stroke)
             }
+        }
+    }
+
+    /// Polls `scrollPane(at:)` after `Home`/`End` every `scrollEndPollInterval` up to `scrollEndPollTimeout`, exiting
+    /// as soon as the pane reaches the requested end (`<= 0.01` for top, `>= 0.99` for bottom).
+    private func waitForScrollEnd(toTop: Bool, at location: CGPoint, stroke: Stroke) async throws -> Double? {
+        let deadline = now() + Self.scrollEndPollTimeout
+        var position: Double?
+        while true {
+            try checkpoint(stroke)
+            position = await scrollPane(at: location)?.position
+            if let position, toTop ? position <= 0.01 : position >= 0.99 {
+                return position
+            }
+            let remaining = now().duration(to: deadline)
+            guard remaining > .zero else { return position }
+            try await sleep(min(Self.scrollEndPollInterval, remaining))
         }
     }
 
@@ -633,7 +759,43 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         try await waitUntilFrontmost(pid: app.processIdentifier, timeout: .seconds(3))
     }
 
-    /// The bundle URL `name` means: a bundle ID, then a fuzzy match over the catalog, then a folder scan.
+    struct RunningAppRecord: Sendable {
+        var localizedName: String?
+        var bundleName: String?
+        var bundleURL: URL?
+    }
+
+    /// Pure matching core for `resolveApp(_:)`: checks running apps (matching both `localizedName` and bundle
+    /// filename) + cached catalog names first, invoking `scanFolders` only on cache miss.
+    static func matchAppURL(
+        query: String,
+        running: [RunningAppRecord],
+        catalogNames: [String],
+        cachedURL: (String) -> URL?,
+        scanFolders: () -> [String: URL]
+    ) -> URL? {
+        func runningURL(for match: String) -> URL? {
+            let key = match.lowercased()
+            return running.first { app in
+                app.localizedName?.lowercased() == key
+                    || app.bundleName?.lowercased() == key
+            }?.bundleURL
+        }
+        let runningNames = running.flatMap { [$0.localizedName, $0.bundleName].compactMap { $0 } }
+        if let match = fuzzyMatchApp(query, in: runningNames + catalogNames) {
+            if let found = runningURL(for: match) { return found }
+            if let found = cachedURL(match) { return found }
+        }
+        let installed = scanFolders()
+        let everything = runningNames + installed.values.map { $0.deletingPathExtension().lastPathComponent }
+        if let match = fuzzyMatchApp(query, in: everything) {
+            let key = match.lowercased()
+            return runningURL(for: match) ?? installed[key]
+        }
+        return nil
+    }
+
+    /// The bundle URL `name` means: a bundle ID, then running apps + the cached catalog, then a fresh folder scan.
     public func resolveApp(_ name: String) async -> URL? {
         var query = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.lowercased().hasSuffix(".app") { query = String(query.dropLast(4)) }
@@ -642,35 +804,48 @@ public final class CGEventHands: Hands, @unchecked Sendable {
            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) {
             return url
         }
-        let installed = InstalledApps.scanFolders()
-        let running = InstalledApps.runningRegularApps()
-        func url(for match: String) -> URL? {
-            let key = match.lowercased()
-            return running.first { $0.localizedName?.lowercased() == key }?.bundleURL ?? installed[key]
+        let running = InstalledApps.runningRegularApps().map { app in
+            RunningAppRecord(
+                localizedName: app.localizedName,
+                bundleName: app.bundleURL?.deletingPathExtension().lastPathComponent,
+                bundleURL: app.bundleURL
+            )
         }
-        if let match = fuzzyMatchApp(query, in: await apps.appNames()), let found = url(for: match) { return found }
-        let everything = running.compactMap(\.localizedName) + installed.values.map { $0.deletingPathExtension().lastPathComponent }
-        if let match = fuzzyMatchApp(query, in: everything), let found = url(for: match) { return found }
-        return nil
+        let catalogNames = await apps.appNames()
+        let installedApps = (apps as? InstalledApps) ?? InstalledApps.shared
+        return Self.matchAppURL(
+            query: query,
+            running: running,
+            catalogNames: catalogNames,
+            cachedURL: { installedApps.url(forAppNamed: $0) },
+            scanFolders: { InstalledApps.scanFolders() }
+        )
     }
 
     /// Waits for the app just opened to come to the front, nudging it once. Taken over meanwhile, it stops waiting and
     /// never nudges: the user's app stays in front. Opening again only brings the app forward, so nothing landed that a
     /// second try would repeat (`ActionInterrupted.partial` is false).
     func waitUntilFrontmost(pid: pid_t, timeout: Duration) async throws {
+        try await waitUntilFrontmost(pid: pid, timeout: timeout, stroke: Stroke())
+    }
+
+    private func waitUntilFrontmost(pid: pid_t, timeout: Duration, stroke: Stroke) async throws {
         let clock = ContinuousClock()
-        let deadline = clock.now + timeout
+        let started = clock.now
+        let deadline = started + timeout
         var nudged = false
         while clock.now < deadline {
             if await accessibility.frontmostApp()?.pid == pid { return }
-            try checkpoint(Stroke())
+            try checkpoint(stroke)
             // A background process may not be allowed to activate apps; after a moment, ask through Accessibility.
-            if !nudged, deadline - clock.now < timeout - .milliseconds(500) {
+            if !nudged, started.duration(to: clock.now) >= Self.frontmostNudgeDelay {
                 nudged = true
                 NSRunningApplication(processIdentifier: pid)?.activate()
                 await accessibility.raise(pid: pid)
             }
-            try await Task.sleep(for: .milliseconds(50))
+            let remaining = clock.now.duration(to: deadline)
+            guard remaining > .zero else { break }
+            try await Task.sleep(for: min(Self.frontmostPollInterval, remaining))
         }
     }
 }

@@ -1624,7 +1624,7 @@ import Testing
         #expect(!CodexBrain.supportsAppServer(fakeResult("Usage: codex app-server [OPTIONS]\n  -c, --config <key=value>\n")))
     }
 
-    @Test func openWithHigherEffortStartsAThreadAtThatEffortAndPreservesTheWarmSpare() async throws {
+    @Test func openWithHigherEffortReusesTheWarmSpareAndConfiguresItsEffort() async throws {
         let process = CodexServerProcess(turns: [
             CodexWire.turn(Self.calculatorLines.map { $0 + "\n" }),
         ])
@@ -1635,20 +1635,133 @@ import Testing
         #expect(await brain.hasWarmSpare)
 
         let high = try #require(await brain.open(effort: "high") as? CodexSession)
-        #expect(high.effort == "high")
-        #expect(await !brain.lastPlanUsedWarmSpare)
-        #expect(await brain.hasWarmSpare)
-        _ = await brainCollect(high.turn(BrainRequest(task: "hard task", effort: "high",
+        #expect(high.threadID == "thread-1")
+        #expect(await high.currentDefaultEffort == "high")
+        #expect(await high.usedWarmSpare)
+        #expect(await brain.lastPlanUsedWarmSpare)
+        _ = await brainCollect(high.turn(BrainRequest(task: "hard task", effort: nil,
                                                       routeContext: RouteContext(intent: .task, targetApp: "Numbers", complexity: .complex))))
         #expect(process.params("turn/start").first?["effort"] as? String == "high")
         #expect(process.prompt(0)?.contains("Router context (hint from fast classifier): intent: task, target app: Numbers, complexity: complex") == true)
 
+        // A replacement warm spare was refilled for the next session.
+        #expect(await brainEventually { await brain.hasWarmSpare })
         let low = try #require(await brain.open(effort: "low") as? CodexSession)
-        #expect(low.effort == "low")
+        #expect(low.threadID == "thread-2")
+        #expect(await low.currentDefaultEffort == "low")
         #expect(await brain.lastPlanUsedWarmSpare)
         await high.close()
         await low.close()
         await brain.shutdown()
+    }
+
+    @Test func fastAndUltrafastServiceTiersFlowToThreadTurnAndExec() async throws {
+        for (tier, expectedWire) in [(BrainSpeedTier.fast, "priority"), (.ultrafast, "ultrafast")] {
+            let process = CodexServerProcess(turns: [CodexWire.turn(Self.calculatorLines.map { $0 + "\n" })])
+            let runner = CodexServerRunner(process)
+            let brain = CodexBrain(model: "gpt-6.3-astra", effort: "xhigh", speedTier: tier, runner: runner,
+                                   executable: Self.codex, transport: .appServer, keepsWarmSpare: false)
+            #expect(brain.sessionFingerprint.speedTier == tier)
+            #expect(brain.preferredImageDetail(isFirstSessionTurn: true, sharpLook: true) == .glance)
+
+            let session = try await brain.openSession()
+            #expect(session.speedTier == tier)
+            #expect(session.supportsPerTurnEffort)
+            _ = await brainCollect(session.turn(BrainRequest(task: "solve it")))
+            #expect(await session.turnsSentCount == 1)
+
+            #expect(process.params("thread/start").first?["serviceTier"] as? String == expectedWire)
+            #expect(process.params("turn/start").first?["serviceTier"] as? String == expectedWire)
+            #expect(process.params("turn/start").first?["effort"] as? String == "xhigh")
+            await session.close()
+            await brain.shutdown()
+
+            // `codex exec` fallback also passes `-c service_tier="..."`.
+            let execRunner = FakeRunner(respond: { _ in fakeResult(BrainFixtures.codexSuccessStdout) })
+            let execBrain = CodexBrain(model: "gpt-6.3-astra", effort: "xhigh", speedTier: tier, runner: execRunner,
+                                       executable: Self.codex, transport: .exec)
+            _ = try await execBrain.plan(BrainRequest(task: "solve it"))
+            let args = try #require(execRunner.runs.first?.arguments)
+            #expect(args.contains("service_tier=\"\(expectedWire)\""))
+        }
+    }
+
+    @Test func perTurnEffortAppliesOnTurnOneAndFollowUpTasksWhileMidTaskReplansStayFast() async throws {
+        let process = CodexServerProcess(turns: [
+            CodexWire.turn(Self.calculatorLines.map { $0 + "\n" }, turn: "turn-1"),
+            CodexWire.turn(Self.escapeLines, turn: "turn-2"),
+            CodexWire.turn(Self.escapeLines, turn: "turn-3"),
+        ])
+        let (session, _) = try await Self.open(process)
+        #expect(session.supportsPerTurnEffort)
+
+        // Turn 1 honors requested effort without marking it ignored.
+        _ = await brainCollect(session.turn(BrainRequest(task: "first task", effort: "high")))
+        #expect(await session.ignoredEffort == nil)
+        // Mid-task re-plan stays at default effort ("low") and records higher effort as ignored.
+        _ = await brainCollect(session.turn(BrainRequest(task: "first task", replanReason: "retry", effort: "xhigh")))
+        #expect(await session.ignoredEffort == "xhigh")
+        // Carried warm follow-up task honors per-turn effort (including `.ultra`).
+        _ = await brainCollect(session.turn(BrainRequest(task: "second task", effort: "ultra", isFollowUpTask: true)))
+
+        #expect(process.params("turn/start").map { $0["effort"] as? String } == ["high", "low", "ultra"])
+        #expect(await session.turnsSentCount == 3)
+        await session.close()
+    }
+
+    @Test func serverUsesDeterministicCacheStableWorkingDirectoryAcrossRestarts() async throws {
+        let processes = [CodexServerProcess(), CodexServerProcess()]
+        let runner = CodexServerRunner(make: { processes[$0] })
+        let server = CodexAppServer(executable: Self.codex, runner: runner)
+        let first = try await Self.session(on: server)
+        await first.close()
+        await server.shutdown()
+
+        let second = try await Self.session(on: server)
+        await second.close()
+        await server.shutdown()
+
+        #expect(runner.starts.count == 2)
+        #expect(runner.starts[0].workingDirectory == runner.starts[1].workingDirectory)
+        #expect(runner.starts[0].workingDirectory.path.hasSuffix("/Superdive-brain/codex-app-server/cwd"))
+    }
+
+    @Test func prewarmDiscardsExpiredSpareAndCancelsDelayedRefill() async throws {
+        let process = CodexServerProcess()
+        let brain = Self.spareBrain(CodexServerRunner(process), spareLifetime: .milliseconds(80), refillDelay: .seconds(30))
+        await brain.prewarm()
+        #expect(process.params("thread/start").count == 1)
+        try await Task.sleep(for: .milliseconds(120))
+        // Prewarm validates and discards the expired spare, then refills immediately.
+        await brain.prewarm()
+        #expect(process.params("thread/start").count == 2)
+        #expect(await brain.hasWarmSpare)
+
+        // Taking the spare schedules a 30 s delayed refill; `prewarm()` cancels that sleep and refills immediately.
+        let session = try await brain.openSession()
+        #expect(await !brain.hasWarmSpare)
+        await brain.prewarm()
+        #expect(await brain.hasWarmSpare)
+        #expect(process.params("thread/start").count == 3)
+        await session.close()
+        await brain.shutdown()
+    }
+
+    @Test func errorInfoAndDataClassifyModelErrorsBefore403AndOnTimeout() {
+        // `error.info` alone classifies modelNotFound.
+        let modelByInfo = CodexSession.classify(CodexTurnError(message: "Request failed.", info: "modelNotFound"), model: "gpt-6.3-astra")
+        #expect(modelByInfo == .brain("Codex can't use the model gpt-6.3-astra. Pick another in Settings."))
+        // HTTP 403 with model-access message classifies as model error rather than signed out.
+        let model403 = CodexSession.classify(
+            CodexTurnError(message: "Account does not have access to this model.", info: "other", httpStatus: 403),
+            model: "gpt-6.3-astra"
+        )
+        #expect(model403 == .brain("Codex can't use the model gpt-6.3-astra. Pick another in Settings."))
+        // Retried model errors surface on timeout too.
+        let timeoutModel = CodexSession.timeoutError(
+            CodexTurnError(message: "Invalid model", info: "modelNotFound"), model: "gpt-6.3-astra"
+        )
+        #expect(timeoutModel == .brain("Codex can't use the model gpt-6.3-astra. Pick another in Settings."))
     }
 
     @Test func routeContextArrivingAfterTurnOneIsSentOnceOnFollowUp() async throws {

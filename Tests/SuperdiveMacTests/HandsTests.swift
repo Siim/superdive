@@ -204,7 +204,9 @@ import Testing
             var type: UInt32
             var location: CGPoint
             var keyCode: Int64
+            var flags: UInt64
             var text: String
+            var delta: CGPoint
         }
 
         let entries = Mutex<[Entry]>([])
@@ -217,9 +219,15 @@ import Testing
             var units = [UniChar](repeating: 0, count: 24)
             event.keyboardGetUnicodeString(maxStringLength: 24, actualStringLength: &length, unicodeString: &units)
             entries.withLock {
-                $0.append(Entry(type: event.type.rawValue, location: event.location,
-                                keyCode: event.getIntegerValueField(.keyboardEventKeycode),
-                                text: String(utf16CodeUnits: units, count: length)))
+                $0.append(Entry(
+                    type: event.type.rawValue,
+                    location: event.location,
+                    keyCode: event.getIntegerValueField(.keyboardEventKeycode),
+                    flags: event.flags.rawValue,
+                    text: String(utf16CodeUnits: units, count: length),
+                    delta: CGPoint(x: Double(event.getIntegerValueField(.mouseEventDeltaX)),
+                                   y: Double(event.getIntegerValueField(.mouseEventDeltaY)))
+                ))
             }
         }
 
@@ -286,7 +294,7 @@ import Testing
             let (hands, poster, sleeps) = makeHands(actionSpeed: speed, start: start, reduceMotion: false)
             try await hands.perform(.click(at: target, button: .left, count: 2))
             moveCounts[speed] = poster.count(of: .mouseMoved)
-            // After the glide steps (interval 1/120 s), the click sleeps are clickHold, multiClickGap, clickHold.
+            // After the glide steps (interval 1/120 s), the click sleeps are postMoveDwell, clickHold, multiClickGap, clickHold.
             let nonGlide = sleeps.durations.dropFirst(max(0, poster.count(of: .mouseMoved) - 1))
             clickSleeps[speed] = Array(nonGlide)
         }
@@ -295,18 +303,358 @@ import Testing
         #expect(moveCounts[.balanced]! > moveCounts[.fast]!)
         #expect(moveCounts[.fast] == 1, "fast jumps straight to the target")
 
+        #expect(ActionPacing.deliberate.postMoveDwell == .milliseconds(25))
+        #expect(ActionPacing.balanced.postMoveDwell == .milliseconds(18))
+        #expect(ActionPacing.fast.postMoveDwell == .milliseconds(12))
+        #expect(ActionPacing.fast.clickHold == .milliseconds(15))
+        #expect(ActionPacing.balanced.glideBase == .milliseconds(25))
+        #expect(ActionPacing.balanced.glideMax == .milliseconds(65))
+        #expect(ActionPacing.balanced.typingInterval == .milliseconds(4))
+        #expect(ActionPacing.balanced.interKeyDelay == .milliseconds(4))
+        #expect(ActionPacing.balanced.keyTapDuration == .milliseconds(10))
+
         for speed in ActionSpeed.allCases {
             let expected = speed.pacing(reduceMotion: false)
-            #expect(clickSleeps[speed] == [expected.clickHold, expected.multiClickGap, expected.clickHold], "\(speed)")
+            #expect(clickSleeps[speed] == [expected.postMoveDwell, expected.clickHold, expected.multiClickGap, expected.clickHold],
+                    "\(speed)")
         }
 
-        // Reduce Motion disables pointer glide animation while keeping deliberate click hold & double-click pacing.
+        // Reduce Motion disables pointer glide animation while keeping deliberate post-move dwell & click pacing.
         let (reducedHands, reducedPoster, reducedSleeps) = makeHands(actionSpeed: .deliberate, start: start, reduceMotion: true)
         try await reducedHands.perform(.click(at: target, button: .left, count: 2))
         #expect(reducedPoster.count(of: .mouseMoved) == 1, "Reduce Motion skips pointer glide")
-        #expect(reducedSleeps.durations == [ActionPacing.deliberate.clickHold,
+        #expect(reducedSleeps.durations == [ActionPacing.deliberate.postMoveDwell,
+                                            ActionPacing.deliberate.clickHold,
                                             ActionPacing.deliberate.multiClickGap,
                                             ActionPacing.deliberate.clickHold])
+    }
+
+    @Test func clickPostMoveDwellOnlyRunsWhenPointerMovedAndRespectsBrake() async throws {
+        let target = CGPoint(x: 400, y: 300)
+
+        // Already over target (distance <= 0.5): no move and no postMoveDwell.
+        let (stillHands, stillPoster, stillSleeps) = makeHands(actionSpeed: .balanced, start: target)
+        try await stillHands.perform(.click(at: target, button: .left, count: 1))
+        #expect(stillPoster.count(of: .mouseMoved) == 0)
+        #expect(stillSleeps.durations == [ActionPacing.balanced.clickHold])
+
+        // Moved to target: sleeps postMoveDwell after mouseMoved and before leftMouseDown; engaging brake during the
+        // dwell prevents mouseDown from landing.
+        let poster = CapturingPoster(start: CGPoint(x: 100, y: 100))
+        let brake = ActionBrake()
+        let dwellRecorded = Mutex<Bool>(false)
+        let hands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: brake,
+            poster: poster,
+            pointer: { poster.pointer },
+            pause: { duration in
+                if duration == ActionPacing.fast.postMoveDwell {
+                    dwellRecorded.withLock { $0 = true }
+                    #expect(poster.count(of: .mouseMoved) == 1)
+                    #expect(poster.count(of: .leftMouseDown) == 0)
+                    brake.engage()
+                }
+            },
+            secureFocus: { false }
+        )
+        await #expect(throws: ActionInterrupted(partial: false)) {
+            try await hands.perform(.click(at: target, button: .left, count: 1))
+        }
+        #expect(dwellRecorded.withLock { $0 })
+        #expect(poster.count(of: .leftMouseDown) == 0, "brake during postMoveDwell keeps the click from landing")
+    }
+
+    @Test func mouseEventsHaveCleanFlagsAccurateDeltasAndNotifySyntheticPointer() async throws {
+        let start = CGPoint(x: 20, y: 30)
+        let target = CGPoint(x: 120, y: 80)
+        let poster = CapturingPoster(start: start)
+        let notified = Mutex<[CGPoint]>([])
+        let hands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: poster,
+            pointer: { poster.pointer },
+            pause: { _ in },
+            secureFocus: { false },
+            onSyntheticPointer: { point in notified.withLock { $0.append(point) } }
+        )
+        try await hands.perform(.click(at: target, button: .left, count: 1))
+
+        let events = poster.events
+        #expect(events.count == 3, "mouseMoved, leftMouseDown, leftMouseUp")
+        #expect(events.allSatisfy { $0.flags == 0 }, "synthetic mouse events never inherit stale modifier flags")
+        #expect(events[0].type == CGEventType.mouseMoved.rawValue)
+        #expect(events[0].delta == CGPoint(x: 100, y: 50), "mouseMoved carries accurate delta from previous position")
+        #expect(notified.withLock { $0 } == [target, target, target])
+
+        // Animated balanced glide reports non-zero incremental deltas on mouseMoved steps.
+        let glidePoster = CapturingPoster(start: start)
+        let glideNotified = Mutex<[CGPoint]>([])
+        let glideHands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .balanced,
+            brake: nil,
+            poster: glidePoster,
+            pointer: { glidePoster.pointer },
+            pause: { _ in },
+            secureFocus: { false }
+        )
+        glideHands.onSyntheticPointer = { point in glideNotified.withLock { $0.append(point) } }
+        try await glideHands.move(to: target)
+        let moves = glidePoster.events.filter { $0.type == CGEventType.mouseMoved.rawValue }
+        #expect(moves.count > 1)
+        #expect(moves.allSatisfy { $0.flags == 0 })
+        #expect(moves.first!.delta.x > 0 && moves.first!.delta.y > 0)
+        #expect(glideNotified.withLock { $0 } == moves.map(\.location))
+    }
+
+    @Test func clickActivationTargetPIDOnlyActivatesNonFrontmostNormalLayerWindows() async throws {
+        let ownPID: Int32 = 10
+        let frontPID: Int32 = 100
+        let bgPID: Int32 = 200
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+
+        let ownOverlay = WindowRecord(id: 1, pid: ownPID, layer: Int(CGWindowLevelForKey(.screenSaverWindow)),
+                                      bounds: screen, ownerName: "Superdive")
+        let cursor = WindowRecord(id: 2, pid: 1, layer: VisibleArea.cursorLayer,
+                                  bounds: CGRect(x: 900, y: 400, width: 32, height: 32), ownerName: "Window Server")
+        let dock = WindowRecord(id: 3, pid: 70, layer: TakeoverMonitor.dockLayer, bounds: screen, ownerName: "Dock")
+        let notifCenter = WindowRecord(id: 4, pid: 71, layer: 25, bounds: screen, ownerName: "Notification Center")
+        let menuBar = WindowRecord(id: 5, pid: 72, layer: 24, bounds: CGRect(x: 0, y: 0, width: 1728, height: 24),
+                                   ownerName: "Window Server")
+        let popover = WindowRecord(id: 6, pid: frontPID, layer: 101,
+                                   bounds: CGRect(x: 820, y: 120, width: 180, height: 140), ownerName: "Safari")
+        let transparent = WindowRecord(id: 7, pid: 73, layer: 0, bounds: screen, alpha: 0, ownerName: "Hidden")
+        let frontWindow = WindowRecord(id: 8, pid: frontPID, layer: 0,
+                                       bounds: CGRect(x: 0, y: 24, width: 700, height: 900), ownerName: "Safari")
+        let bgWindow = WindowRecord(id: 9, pid: bgPID, layer: 0,
+                                    bounds: CGRect(x: 400, y: 0, width: 900, height: 900), ownerName: "Notes")
+        let windows = [ownOverlay, cursor, dock, notifCenter, menuBar, popover, transparent, frontWindow, bgWindow]
+
+        // Exposed area of background normal-layer window -> returns bgPID.
+        #expect(CGEventHands.clickActivationTargetPID(
+            at: CGPoint(x: 950, y: 450), in: windows, frontmostPID: frontPID, ownPID: ownPID, screens: [screen]
+        ) == bgPID)
+        // Frontmost window -> nil (already frontmost).
+        #expect(CGEventHands.clickActivationTargetPID(
+            at: CGPoint(x: 500, y: 450), in: windows, frontmostPID: frontPID, ownPID: ownPID, screens: [screen]
+        ) == nil)
+        // Menu bar (layer >= 24) above bgWindow -> nil (never touch menu bar).
+        #expect(CGEventHands.clickActivationTargetPID(
+            at: CGPoint(x: 900, y: 12), in: windows, frontmostPID: frontPID, ownPID: ownPID, screens: [screen]
+        ) == nil)
+        // Popover / open menu (layer > 0) above bgWindow -> nil (never dismiss popover by activating window behind).
+        #expect(CGEventHands.clickActivationTargetPID(
+            at: CGPoint(x: 900, y: 180), in: windows, frontmostPID: frontPID, ownPID: ownPID, screens: [screen]
+        ) == nil)
+        // Empty desktop strip -> nil.
+        #expect(CGEventHands.clickActivationTargetPID(
+            at: CGPoint(x: 1600, y: 500), in: windows, frontmostPID: frontPID, ownPID: ownPID, screens: [screen]
+        ) == nil)
+
+        // End-to-end click activation ordering: activates bgPID BEFORE posting any mouse event.
+        let server = FakeWindowServer()
+        server.screenRects = [screen]
+        server.frontmost = frontPID
+        server.windows = windows
+        let poster = CapturingPoster(start: CGPoint(x: 100, y: 100))
+        let activated = Mutex<[(pid: Int32, eventsBefore: Int)]>([])
+        let hands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: poster,
+            pointer: { poster.pointer },
+            pause: { _ in },
+            secureFocus: { false },
+            clickWindowServer: server,
+            ownPID: ownPID,
+            activatePID: { pid in
+                activated.withLock { $0.append((pid, poster.events.count)) }
+                server.frontmost = pid
+            }
+        )
+        try await hands.perform(.click(at: CGPoint(x: 950, y: 450), button: .left, count: 1))
+        let calls = activated.withLock { $0 }
+        #expect(calls.count == 1 && calls[0].pid == bgPID && calls[0].eventsBefore == 0)
+
+        // Clicking the menu bar does not trigger activation.
+        server.frontmost = frontPID
+        try await hands.perform(.click(at: CGPoint(x: 900, y: 12), button: .left, count: 1))
+        #expect(activated.withLock { $0 }.count == 1)
+    }
+
+    @Test func typeIntoAlreadyFocusedEditableFieldCapsFocusWaitAt15ms() async throws {
+        let fieldFrame = CGRect(x: 100, y: 200, width: 400, height: 30)
+        let insideField = CGPoint(x: 250, y: 215)
+        let editableField = UIElement(id: 1, snapshot: 1, role: "AXTextField", label: "Message", frame: fieldFrame)
+        let groupElement = UIElement(id: 2, snapshot: 1, role: "AXGroup", label: "Panel", frame: fieldFrame)
+
+        func runFocusPoll(before: UIElement) async throws -> [Duration] {
+            let poster = CapturingPoster(start: insideField)
+            let clock = Mutex<ContinuousClock.Instant>(.now)
+            let slept = Mutex<[Duration]>([])
+            let hands = CGEventHands(
+                accessibility: AXAccessibility(),
+                apps: NoApps(),
+                actionSpeed: .fast,
+                brake: nil,
+                poster: poster,
+                pointer: { poster.pointer },
+                pause: { _ in },
+                secureFocus: { false },
+                focusedElement: { before },
+                now: { clock.withLock { $0 } },
+                sleep: { duration in
+                    clock.withLock { $0 += duration }
+                    slept.withLock { $0.append(duration) }
+                }
+            )
+            try await hands.perform(.type("hi", into: insideField))
+            return slept.withLock { $0 }
+        }
+
+        let editableSleeps = try await runFocusPoll(before: editableField)
+        #expect(editableSleeps.reduce(.zero, +) == CGEventHands.sameEditableFieldFocusPollTimeout)
+        #expect(editableSleeps.count == 3, "3 × 5 ms = 15 ms cap when clicking inside already-focused editable field")
+
+        let nonEditableSleeps = try await runFocusPoll(before: groupElement)
+        #expect(nonEditableSleeps.reduce(.zero, +) == CGEventHands.focusPollTimeout)
+        #expect(nonEditableSleeps.count == 12, "non-editable role keeps full 60 ms cap")
+    }
+
+    @Test func scrollTopAndBottomPollsEvery20msAndExitsEarlyOnceAtEnd() async throws {
+        let list = CGPoint(x: 500, y: 400)
+        let endCode = Int64(KeyCodes.code(for: "end")!)
+        let downCode = Int64(KeyCodes.code(for: "down")!)
+        let homeCode = Int64(KeyCodes.code(for: "home")!)
+
+        // Scroll to bottom: pane reaches 1.0 after 1 poll (20 ms) -> exits early without pressing cmd+down.
+        let fastPoster = CapturingPoster(start: list)
+        let fastClock = Mutex<ContinuousClock.Instant>(.now)
+        let fastSlept = Mutex<[Duration]>([])
+        let fastReads = Mutex(0)
+        let fastHands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: fastPoster,
+            pointer: { fastPoster.pointer },
+            pause: { _ in },
+            secureFocus: { false },
+            scrollPane: { _ in
+                let call = fastReads.withLock { count -> Int in count += 1; return count }
+                // Call 1: pre-End check (0.5). Call 2: first post-End poll (still 0.5). Call 3: after 20 ms (1.0).
+                return ScrollPane(position: call <= 2 ? 0.5 : 1.0, holdsFocus: true)
+            },
+            now: { fastClock.withLock { $0 } },
+            sleep: { duration in
+                fastClock.withLock { $0 += duration }
+                fastSlept.withLock { $0.append(duration) }
+            }
+        )
+        try await fastHands.perform(.scroll(.bottom, at: list))
+        #expect(fastSlept.withLock { $0 } == [.milliseconds(20)])
+        let fastKeys = fastPoster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.keyCode)
+        #expect(fastKeys == [endCode], "reached bottom early so cmd+down is not needed")
+
+        // Scroll to bottom when End doesn't move it: polls up to 120 ms, then falls back to cmd+down.
+        let fallbackPoster = CapturingPoster(start: list)
+        let fallbackClock = Mutex<ContinuousClock.Instant>(.now)
+        let fallbackSlept = Mutex<[Duration]>([])
+        let fallbackHands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: fallbackPoster,
+            pointer: { fallbackPoster.pointer },
+            pause: { _ in },
+            secureFocus: { false },
+            scrollPane: { _ in ScrollPane(position: 0.5, holdsFocus: true) },
+            now: { fallbackClock.withLock { $0 } },
+            sleep: { duration in
+                fallbackClock.withLock { $0 += duration }
+                fallbackSlept.withLock { $0.append(duration) }
+            }
+        )
+        try await fallbackHands.perform(.scroll(.bottom, at: list))
+        #expect(fallbackSlept.withLock { $0 } == Array(repeating: .milliseconds(20), count: 6))
+        let fallbackKeys = fallbackPoster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.keyCode)
+        #expect(fallbackKeys.contains(endCode) && fallbackKeys.contains(downCode))
+
+        // Scroll to top exits immediately at <= 0.01 without sleeping.
+        let topPoster = CapturingPoster(start: list)
+        let topSlept = Mutex<[Duration]>([])
+        let topHands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: topPoster,
+            pointer: { topPoster.pointer },
+            pause: { _ in },
+            secureFocus: { false },
+            scrollPane: { _ in ScrollPane(position: 0.005, holdsFocus: true) },
+            now: { .now },
+            sleep: { duration in topSlept.withLock { $0.append(duration) } }
+        )
+        try await topHands.perform(.scroll(.top, at: list))
+        #expect(topSlept.withLock { $0 }.isEmpty)
+        #expect(topPoster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.keyCode) == [homeCode])
+    }
+
+    @Test func matchAppURLUsesRunningBundleNamesAndCacheBeforeScanningFolders() {
+        let t3URL = URL(fileURLWithPath: "/Applications/T3 Code (Nightly).app")
+        let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
+        let newAppURL = URL(fileURLWithPath: "/Applications/FreshApp.app")
+        let running = [
+            CGEventHands.RunningAppRecord(localizedName: "T3 Code", bundleName: "T3 Code (Nightly)", bundleURL: t3URL),
+        ]
+
+        // Running app hit via localizedName AND via bundle filename avoids folder scan completely.
+        var scanCalls = 0
+        for query in ["T3 Code", "T3 Code Nightly", "T3 Code (Nightly)"] {
+            let found = CGEventHands.matchAppURL(
+                query: query,
+                running: running,
+                catalogNames: ["Safari"],
+                cachedURL: { _ in nil },
+                scanFolders: { scanCalls += 1; return [:] }
+            )
+            #expect(found == t3URL, "\(query)")
+        }
+        #expect(scanCalls == 0)
+
+        // Cached catalog hit avoids folder scan completely.
+        let cachedHit = CGEventHands.matchAppURL(
+            query: "safari",
+            running: running,
+            catalogNames: ["Safari"],
+            cachedURL: { $0 == "Safari" ? safariURL : nil },
+            scanFolders: { scanCalls += 1; return [:] }
+        )
+        #expect(cachedHit == safariURL)
+        #expect(scanCalls == 0)
+
+        // Cache miss falls back to scanning folders once.
+        let missHit = CGEventHands.matchAppURL(
+            query: "freshapp",
+            running: running,
+            catalogNames: ["Safari"],
+            cachedURL: { _ in nil },
+            scanFolders: { scanCalls += 1; return ["freshapp": newAppURL] }
+        )
+        #expect(missHit == newAppURL)
+        #expect(scanCalls == 1)
     }
 
     @Test func typingAndKeyChordsHonorActionPacingWithoutAddingExtraSingleCharDelay() async throws {

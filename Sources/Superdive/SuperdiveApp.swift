@@ -55,6 +55,20 @@ struct MenuBarLabel: View {
 struct MenuContent: View {
     let app: AppModel
 
+    private var speakAnswers: Binding<Bool> {
+        Binding(
+            get: { app.settings.app.voiceReply.enabled },
+            set: { app.settings.app.voiceReply.enabled = $0 }
+        )
+    }
+
+    private var floatingSubtitles: Binding<Bool> {
+        Binding(
+            get: { app.settings.app.subtitlesEnabled },
+            set: { app.settings.app.subtitlesEnabled = $0 }
+        )
+    }
+
     var body: some View {
         Button(AppMenuItem.talk.title) { app.talk() }
             .keyboardShortcut(app.settings.app.talkShortcut.keyboardShortcut)
@@ -69,6 +83,9 @@ struct MenuContent: View {
             if app.session.screenObserved { Text("Screen is being observed") }
             if app.session.computerAudioOn { Text("Computer audio is on") }
         }
+        Divider()
+        Toggle("Speak Answers", isOn: speakAnswers)
+        Toggle("Floating Subtitles", isOn: floatingSubtitles)
         Divider()
         Button(AppMenuItem.forgetRecentTasks.title) { app.forgetRecentTasks() }
         Divider()

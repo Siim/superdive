@@ -1,9 +1,11 @@
+import AppKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
 import ScreenCaptureKit
 import SuperdiveCore
+import Synchronization
 
 /// One screenshot of one window, in RAM only.
 struct WindowShot: Sendable {
@@ -28,6 +30,8 @@ protocol WindowShotSource: Sendable {
     func frame(of windowID: UInt32) -> CGRect?
     /// Whether the window server shows the window on screen now (a minimized one never is); nil once it is gone.
     func isOnScreen(_ windowID: UInt32) -> Bool?
+    /// Combined window-server read returning both frame and on-screen status in a single call; nil once gone.
+    func windowGeometry(of windowID: UInt32) -> (frame: CGRect, isOnScreen: Bool)?
     /// Finds the window and builds its capture filter, once until `reset`. Throws without Screen Recording permission,
     /// or when the window is gone.
     func prepare(_ windowID: UInt32, appName: String) async throws
@@ -35,6 +39,74 @@ protocol WindowShotSource: Sendable {
     func shot(of windowID: UInt32, appName: String, frame: CGRect, maxLongSide: Int) async throws -> WindowShot
     /// Forgets the cached window and filter.
     func reset() async
+}
+
+extension WindowShotSource {
+    func windowGeometry(of windowID: UInt32) -> (frame: CGRect, isOnScreen: Bool)? {
+        guard let frame = frame(of: windowID) else { return nil }
+        return (frame, isOnScreen(windowID) ?? false)
+    }
+}
+
+/// Process-wide cache of active display bounds and backing scales for `ScreenshotWindowSource.liveBackingScale(of:)`,
+/// invalidated whenever macOS screen parameters change.
+private final class DisplayScaleCache: Sendable {
+    static let shared = DisplayScaleCache()
+
+    private struct Entry: Sendable {
+        var bounds: CGRect
+        var scale: Double
+    }
+
+    private let cached = Mutex<[Entry]?>(nil)
+    private let observer = Mutex<SendableObserverToken?>(nil)
+
+    private init() {
+        let token = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidate()
+        }
+        observer.withLock { $0 = SendableObserverToken(token: token) }
+    }
+
+    deinit {
+        if let token = observer.withLock({ $0 }) {
+            NotificationCenter.default.removeObserver(token.token)
+        }
+    }
+
+    func invalidate() {
+        cached.withLock { $0 = nil }
+    }
+
+    func displays() -> [(bounds: CGRect, scale: Double)] {
+        if let existing = cached.withLock({ $0 }) {
+            return existing.map { ($0.bounds, $0.scale) }
+        }
+        let fresh = Self.queryActiveDisplays()
+        if !fresh.isEmpty {
+            cached.withLock { state in
+                if state == nil {
+                    state = fresh
+                }
+            }
+        }
+        return fresh.map { ($0.bounds, $0.scale) }
+    }
+
+    private static func queryActiveDisplays() -> [Entry] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).compactMap { id -> Entry? in
+            guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.pixelWidth > 0 else { return nil }
+            return Entry(bounds: CGDisplayBounds(id), scale: Double(mode.pixelWidth) / Double(mode.width))
+        }
+    }
 }
 
 /// Single-window screenshots through `SCScreenshotManager` (docs/background-mode.md, BG3).
@@ -81,6 +153,11 @@ actor ScreenshotWindowSource: WindowShotSource {
 
     nonisolated func isOnScreen(_ windowID: UInt32) -> Bool? {
         server.window(windowID)?.isOnScreen
+    }
+
+    nonisolated func windowGeometry(of windowID: UInt32) -> (frame: CGRect, isOnScreen: Bool)? {
+        guard let window = server.window(windowID) else { return nil }
+        return (window.bounds, window.isOnScreen)
     }
 
     func prepare(_ windowID: UInt32, appName: String) async throws {
@@ -148,16 +225,10 @@ actor ScreenshotWindowSource: WindowShotSource {
         return best?.scale
     }
 
-    /// `backingScale` over the active displays now: each display mode's pixels per point.
+    /// `backingScale` over the active displays now: each display mode's pixels per point (cached until display change).
     static func liveBackingScale(of frame: CGRect) -> Double? {
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return nil }
-        let displays = ids.prefix(Int(count)).compactMap { id -> (bounds: CGRect, scale: Double)? in
-            guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.pixelWidth > 0 else { return nil }
-            return (CGDisplayBounds(id), Double(mode.pixelWidth) / Double(mode.width))
-        }
+        let displays = DisplayScaleCache.shared.displays()
+        guard !displays.isEmpty else { return nil }
         return backingScale(of: frame, displays: displays)
     }
 

@@ -684,13 +684,101 @@ import Testing
         #expect(runner.starts.count == 1)
         let session = try #require(await brain.open() as? ClaudeSession)
         #expect(session.usedWarmSpare)
-        #expect(runner.starts.count == 2)
+        #expect(await brainEventually { runner.starts.count == 2 })
         #expect(runner.starts.allSatisfy { $0.arguments == ClaudeCodeBrain.arguments(model: "claude-sonnet-5-5", effort: "low") })
         await session.close()
         #expect(runner.processes[0].terminated)
         #expect(!runner.processes[1].terminated)
         await brain.shutdown()
         #expect(runner.processes[1].terminated)
+    }
+
+    @Test func fastModePassesSettingsFlagAndAsyncRefillCanBeCancelledByShutdown() async throws {
+        #expect(ClaudeCodeBrain.arguments(model: "claude-sonnet-5-5", effort: "low", fastMode: true)
+                == ClaudeCodeBrain.arguments(model: "claude-sonnet-5-5", effort: "low") + ["--settings", #"{"fastMode":true}"#])
+
+        let runner = FakeRunner(makeProcess: { _ in FakeProcess(reply: []) })
+        let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", speedTier: .ultrafast, runner: runner,
+                                    executable: Self.claude, timeout: .seconds(5), keepsWarmSpare: true,
+                                    spareLifetime: .seconds(30 * 60), sessionLifetime: .seconds(30 * 60),
+                                    refillDelay: .seconds(30), maxSteps: PlanSchema.maxSteps,
+                                    home: FileManager.default.homeDirectoryForCurrentUser)
+        #expect(brain.sessionFingerprint.speedTier == .fast)
+        await brain.prewarm()
+        #expect(runner.starts.count == 1)
+        #expect(runner.starts[0].arguments.suffix(2) == ["--settings", #"{"fastMode":true}"#])
+
+        // `open()` returns immediately without waiting for the 30 s delayed refill, and `shutdown()` cancels it.
+        let session = try #require(await brain.open() as? ClaudeSession)
+        #expect(session.usedWarmSpare)
+        #expect(!session.supportsPerTurnEffort)
+        #expect(await session.turnsSentCount == 0)
+        #expect(runner.starts.count == 1)
+        await brain.shutdown()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(runner.starts.count == 1)
+        await session.close()
+    }
+
+    @Test func prewarmReplacesDeadSpareAndSharpLookFitsTo1024px() async throws {
+        let dead = FakeProcess(reply: [], alive: false)
+        let alive = FakeProcess(reply: [])
+        let count = BrainCounter()
+        let runner = FakeRunner(makeProcess: { _ in count.next() == 0 ? dead : alive })
+        let brain = Self.brain(runner, spare: true)
+        await brain.prewarm()
+        #expect(runner.starts.count == 1)
+        await brain.prewarm()
+        #expect(runner.starts.count == 2)
+        #expect(dead.terminated)
+        await brain.shutdown()
+        #expect(alive.terminated)
+
+        // Turn 1 fits oversized PNG to 1024 px JPEG; follow-up with `sharpLook: true` keeps 1024 px; normal follow-up fits 768 px.
+        let process = SessionProcess(turns: [
+            ClaudeStream.turn([#"{"end":true,"reply":null,"more":true}"#]),
+            ClaudeStream.turn([#"{"end":true,"reply":null,"more":true}"#]),
+            ClaudeStream.turn([#"{"end":true,"reply":"done","more":false}"#]),
+        ])
+        let (session, _) = try await Self.session(process)
+        let big = Observation(frame: Self.pngFrame(width: 1600, height: 1000))
+        _ = await brainCollect(session.turn(BrainRequest(task: "read small text", observation: big)))
+        _ = await brainCollect(session.turn(BrainRequest(task: "read small text", observation: big, replanReason: "zoom", sharpLook: true)))
+        _ = await brainCollect(session.turn(BrainRequest(task: "read small text", observation: big, replanReason: "retry", sharpLook: false)))
+        #expect(await session.turnsSentCount == 3)
+        let img0 = try #require(Data(base64Encoded: process.image(0)?["data"] as? String ?? ""))
+        let img1 = try #require(Data(base64Encoded: process.image(1)?["data"] as? String ?? ""))
+        let img2 = try #require(Data(base64Encoded: process.image(2)?["data"] as? String ?? ""))
+        #expect(Self.pixelSize(img0) == CGSize(width: 1024, height: 640))
+        #expect(Self.pixelSize(img1) == CGSize(width: 1024, height: 640))
+        #expect(Self.pixelSize(img2) == CGSize(width: 768, height: 480))
+        await session.close()
+    }
+
+    @Test func resultErrorJoinsAllSourcesAndUsageIncludesCacheWrite() {
+        let joined = ClaudeCodeBrain.resultError(
+            ["is_error": true, "subtype": "error_during_execution", "result": "API Error", "errors": ["rate_limit_error: slow down"]],
+            stderr: Data(),
+            model: "claude-sonnet-5-5"
+        )
+        #expect(joined == .brain("Claude Code hit its usage limit. Try again later or switch the Brain."))
+
+        let model403 = ClaudeCodeBrain.resultError(
+            ["is_error": true, "api_error_status": 403, "result": "Request rejected", "errors": ["Your account does not have access to this model"]],
+            stderr: Data(),
+            model: "claude-opus-5-5"
+        )
+        #expect(model403 == .brain("Claude Code can't use the model claude-opus-5-5. Pick another in Settings."))
+
+        let usage = ClaudeCodeBrain.usage(in: [
+            "usage": [
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 500,
+                "output_tokens": 50,
+            ],
+        ])
+        #expect(usage == BrainUsage(inputTokens: 900, outputTokens: 50, cachedInputTokens: 500, cacheWriteInputTokens: 300))
     }
 
     @Test(.enabled(if: !ClaudeCodeBrain.knownPaths.contains { $0.hasPrefix("/") && FileManager.default.fileExists(atPath: $0) }))

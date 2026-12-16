@@ -77,18 +77,35 @@ public final class WarmBrainSessionPool: Sendable {
     /// Whether an unexpired warm session matching `key` is currently held, without taking or evicting it.
     public func matches(_ key: WarmBrainSessionKey) async -> Bool {
         await prune()
-        return state.withLock { $0.slot?.key == key }
+        return state.withLock { state in
+            guard let slot = state.slot else { return false }
+            return Self.keysMatch(slot, with: key)
+        }
     }
 
     /// The parked session's `taskEffort` if an unexpired session matching `brain` and `instructions` is held,
-    /// without taking or evicting it.
+    /// without taking or evicting it. Sessions with `supportsPerTurnEffort == true` always report `nil`.
     public func matchingEffort(brain: BrainSessionFingerprint, instructions: String?) async -> String?? {
         await prune()
         return state.withLock { state in
             guard let slot = state.slot,
                   slot.key.brain == brain,
                   slot.key.instructions == instructions else { return nil }
-            return .some(slot.key.taskEffort)
+            return .some(slot.session.supportsPerTurnEffort ? nil : slot.key.taskEffort)
+        }
+    }
+
+    /// The parked session's effective `taskEffort` and per-turn effort capability if an unexpired session matching
+    /// `brain` and `instructions` is held, without taking or evicting it.
+    public func matchingSession(brain: BrainSessionFingerprint,
+                                instructions: String?) async -> (taskEffort: String?, supportsPerTurnEffort: Bool)? {
+        await prune()
+        return state.withLock { state in
+            guard let slot = state.slot,
+                  slot.key.brain == brain,
+                  slot.key.instructions == instructions else { return nil }
+            let perTurn = slot.session.supportsPerTurnEffort
+            return (perTurn ? nil : slot.key.taskEffort, perTurn)
         }
     }
 
@@ -101,6 +118,10 @@ public final class WarmBrainSessionPool: Sendable {
             await clear()
             return
         }
+        var storedKey = key
+        if session.supportsPerTurnEffort {
+            storedKey.taskEffort = nil
+        }
         let parkedAt = now()
         let ttl = self.ttl
         let replaced = state.withLock { state -> (any BrainSession)? in
@@ -108,7 +129,7 @@ public final class WarmBrainSessionPool: Sendable {
             state.expiryTask?.cancel()
             state.nextToken &+= 1
             let token = state.nextToken
-            state.slot = Entry(token: token, session: session, key: key, parkedAt: parkedAt)
+            state.slot = Entry(token: token, session: session, key: storedKey, parkedAt: parkedAt)
             state.expiryTask = Task { [weak self] in
                 do {
                     try await Task.sleep(for: ttl, clock: .continuous)
@@ -130,7 +151,7 @@ public final class WarmBrainSessionPool: Sendable {
             state.slot = nil
             state.expiryTask?.cancel()
             state.expiryTask = nil
-            let usable = !isExpired(entry, at: now()) && entry.key == key
+            let usable = !isExpired(entry, at: now()) && Self.keysMatch(entry, with: key)
             return (entry, usable)
         }
         guard let taken else { return nil }
@@ -184,5 +205,11 @@ public final class WarmBrainSessionPool: Sendable {
 
     private func isExpired(_ entry: Entry, at current: ContinuousClock.Instant) -> Bool {
         entry.parkedAt.duration(to: current) >= ttl
+    }
+
+    private static func keysMatch(_ entry: Entry, with key: WarmBrainSessionKey) -> Bool {
+        guard entry.key.brain == key.brain, entry.key.instructions == key.instructions else { return false }
+        if entry.session.supportsPerTurnEffort { return true }
+        return entry.key.taskEffort == key.taskEffort
     }
 }

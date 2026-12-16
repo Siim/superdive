@@ -22,6 +22,15 @@ enum ListenCommand {
             service.brainEffort = effort
             service.speedPreset = .custom
         }
+        if let tier = options.speedTierOverride {
+            if service.speedPreset != .custom {
+                service.brainModel = service.effectiveBrainModel
+                let effectiveEffort = service.effectiveBrainEffort
+                if !effectiveEffort.isEmpty { service.brainEffort = effectiveEffort }
+            }
+            service.brainSpeedTier = tier.effective(for: service.brain)
+            service.speedPreset = .custom
+        }
         let actionSpeed: ActionSpeed
         if let configured = options.flags["action-speed"].flatMap(ActionSpeed.init(rawValue:)) {
             actionSpeed = configured

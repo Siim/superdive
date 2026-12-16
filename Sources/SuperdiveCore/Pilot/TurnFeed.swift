@@ -61,6 +61,7 @@ final class TurnFeed: Sendable {
         var droppedIDs: Set<Int> = []
         var trailer: Trailer?
         var failure: String?
+        var fatalFailure = false
         var live: Bool
         var cancelled = false
         /// When the turn last sent something (a step or its trailer), or started.
@@ -212,6 +213,9 @@ final class TurnFeed: Sendable {
 
     /// Why the turn died, or nil while it is alive or after it ended cleanly.
     var failure: String? { state.withLock { $0.failure } }
+
+    /// Whether the turn died with a non-retryable Brain error (such as an invalid model, sign-out or usage limit).
+    var isFatalFailure: Bool { state.withLock { $0.fatalFailure } }
 
     var hasEnded: Bool { state.withLock { $0.trailer != nil } }
 
@@ -394,6 +398,7 @@ final class TurnFeed: Sendable {
             if let error {
                 let detail = (error as? SuperdiveError)?.description ?? "\(error)"
                 state.failure = "The Brain stopped mid-plan (\(detail))."
+                state.fatalFailure = (error as? SuperdiveError)?.isNonRetryableBrainError == true
             } else {
                 state.failure = "The plan was cut off before it finished."
             }

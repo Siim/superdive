@@ -217,7 +217,8 @@ import Testing
         let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
                            plans: [Plan(steps: [click]), Plan(steps: [click])])
         _ = await rig.run("export it, then close it")
-        #expect(rig.reflexes.asks.get().count >= 9)
+        // Static-screen miss deduplication stops after 2 identical misses per locate (4 locates = 8 Jev asks).
+        #expect(rig.reflexes.asks.get().count >= 8)
         #expect(rig.brain.requests.get().count == 3)
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export button.")
         // Scrolling to reveal the target is the only thing that happens; the click never fires.
@@ -271,8 +272,14 @@ import Testing
         }
         let clicked = Action.click(at: CGPoint(x: 510, y: 500), button: .left, count: 1)
 
-        // No other method: a web control is clicked either way, a double-click is a double-click. Never a second one.
-        #expect(await run(step, element: button(1, "Next", frame, web: true)).hands.actions.get() == [clicked])
+        // Semantic web/Electron controls (`AXButton`) refire once via AXPress; generic web containers (`AXGroup`)
+        // and double-clicks have no alternate method and never fire a second time.
+        let webButton = button(1, "Next", frame, web: true)
+        #expect(await run(step, element: webButton).hands.actions.get()
+                == [clicked, .press(webButton, clickIfFails: false)])
+        let webGroup = UIElement(id: 1, role: "AXGroup", label: "Next", frame: frame,
+                                 actions: ["AXPress"], inWebArea: true)
+        #expect(await run(step, element: webGroup).hands.actions.get() == [clicked])
         var double = step
         double.kind = .doubleClick
         #expect(await run(double, element: button(1, "Next", frame)).hands.actions.get()

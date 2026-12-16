@@ -159,7 +159,7 @@ public struct Verdict: Sendable, Equatable {
 
 /// Reasoning effort levels accepted by Brain harnesses, ordered from lowest to highest.
 public enum BrainEffort: String, Sendable, CaseIterable, Equatable, Codable, Comparable {
-    case low, medium, high, xhigh, max
+    case low, medium, high, xhigh, max, ultra
 
     private var rank: Int {
         switch self {
@@ -168,6 +168,7 @@ public enum BrainEffort: String, Sendable, CaseIterable, Equatable, Codable, Com
         case .high: 2
         case .xhigh: 3
         case .max: 4
+        case .ultra: 5
         }
     }
 

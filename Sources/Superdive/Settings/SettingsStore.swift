@@ -7,12 +7,15 @@ import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
+import enum SuperdiveCore.BrainSpeedTier
 import struct SuperdiveCore.MemoryEntry
 import class SuperdiveCore.MemoryStore
 import struct SuperdiveCore.OnScreenTextStyle
 import struct SuperdiveCore.SoundTriggerSettings
 import enum SuperdiveCore.SpeedPreset
+import struct SuperdiveCore.T3CodeSettings
 import enum SuperdiveCore.VoiceMode
+import struct SuperdiveCore.VoiceReplySettings
 import enum SuperdiveMac.CursorSpeed
 
 /// App-level choices that aren't part of the Pilot or service settings.
@@ -31,6 +34,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var voiceMode: VoiceMode = .openMic
     /// Scribe's `language_code`: "" follows the system language, "auto" lets Scribe detect it, else an ISO 639-1 code.
     var voiceLanguage = ""
+    /// Optional second language for Scribe v3 Live (`secondary_languages`): "" means none, else an ISO 639-1 code.
+    var secondaryVoiceLanguage = ""
     /// Standing preferences sent to the Brain with every new request ("Use Apple Mail for email"). At most
     /// `customInstructionsLimit` characters.
     var customInstructions = "" {
@@ -45,6 +50,12 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var panelAnchor: PanelAnchor = .topCenter
     /// Custom colors and text size for Superdive's on-screen replies and overlay callouts.
     var textStyle = OnScreenTextStyle()
+    /// ElevenLabs spoken answers (TTS) preferences. Off by default.
+    var voiceReply = VoiceReplySettings()
+    /// Floating bottom-center subtitles for live captions and spoken answers. On by default.
+    var subtitlesEnabled = true
+    /// Direct T3 Code server connection preferences (bearer token lives only in macOS Keychain).
+    var t3Code = T3CodeSettings()
 
     static let customInstructionsLimit = 1000
 
@@ -53,8 +64,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
         /// Legacy key from builds before `ActionSpeed`: migrated on decode when `actionSpeed` is absent.
         case cursorSpeed
         case listenToComputerAudio, talkShortcut, typeShortcut, showDebugStrip
-        case autoResume, autoResumeSeconds, voiceMode, voiceLanguage
+        case autoResume, autoResumeSeconds, voiceMode, voiceLanguage, secondaryVoiceLanguage
         case customInstructions, showInDock, panelAnchor, textStyle
+        case voiceReply, subtitlesEnabled, t3Code
     }
 
     init() {}
@@ -79,6 +91,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         // An unknown mode (from a newer build) falls back to the default rather than losing every preference.
         voiceMode = (try? container.decodeIfPresent(VoiceMode.self, forKey: .voiceMode)) ?? defaults.voiceMode
         voiceLanguage = try container.decodeIfPresent(String.self, forKey: .voiceLanguage) ?? defaults.voiceLanguage
+        secondaryVoiceLanguage = try container.decodeIfPresent(String.self, forKey: .secondaryVoiceLanguage)
+            ?? defaults.secondaryVoiceLanguage
         customInstructions = Self.clampInstructions(
             try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions)
         showInDock = try container.decodeIfPresent(Bool.self, forKey: .showInDock) ?? defaults.showInDock
@@ -86,6 +100,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
         panelAnchor = (try? container.decodeIfPresent(PanelAnchor.self, forKey: .panelAnchor)) ?? defaults.panelAnchor
         // A corrupted or newer text style falls back to defaults rather than losing every other preference.
         textStyle = (try? container.decodeIfPresent(OnScreenTextStyle.self, forKey: .textStyle)) ?? defaults.textStyle
+        // Corrupted or newer voice reply, subtitle, or T3 Code preferences fall back to defaults cleanly.
+        voiceReply = (try? container.decodeIfPresent(VoiceReplySettings.self, forKey: .voiceReply)) ?? defaults.voiceReply
+        subtitlesEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabled)) ?? defaults.subtitlesEnabled
+        t3Code = (try? container.decodeIfPresent(T3CodeSettings.self, forKey: .t3Code)) ?? defaults.t3Code
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -99,10 +117,14 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(autoResumeSeconds, forKey: .autoResumeSeconds)
         try container.encode(voiceMode, forKey: .voiceMode)
         try container.encode(voiceLanguage, forKey: .voiceLanguage)
+        try container.encode(secondaryVoiceLanguage, forKey: .secondaryVoiceLanguage)
         try container.encode(customInstructions, forKey: .customInstructions)
         try container.encode(showInDock, forKey: .showInDock)
         try container.encode(panelAnchor, forKey: .panelAnchor)
         try container.encode(textStyle, forKey: .textStyle)
+        try container.encode(voiceReply, forKey: .voiceReply)
+        try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)
+        try container.encode(t3Code, forKey: .t3Code)
     }
 
     /// The custom instructions as the Brain gets them: trimmed, nil when there are none.
@@ -209,6 +231,7 @@ final class SettingsStore {
         if !efforts.isEmpty, !efforts.contains(service.brainEffort) {
             service.brainEffort = BrainFactory.defaultEffort(for: harness)
         }
+        service.brainSpeedTier = service.brainSpeedTier.effective(for: harness)
     }
 
     /// Saves a custom Brain model override and switches the speed preset to `.custom`.
@@ -216,6 +239,7 @@ final class SettingsStore {
         if service.speedPreset != .custom {
             let effectiveEffort = service.effectiveBrainEffort
             if !effectiveEffort.isEmpty { service.brainEffort = effectiveEffort }
+            service.brainSpeedTier = service.effectiveBrainSpeedTier
             service.speedPreset = .custom
         }
         service.brainModel = model
@@ -225,9 +249,21 @@ final class SettingsStore {
     func setCustomBrainEffort(_ effort: String) {
         if service.speedPreset != .custom {
             service.brainModel = service.effectiveBrainModel
+            service.brainSpeedTier = service.effectiveBrainSpeedTier
             service.speedPreset = .custom
         }
         service.brainEffort = effort
+    }
+
+    /// Saves a custom Brain speed tier override and switches the speed preset to `.custom`.
+    func setCustomBrainSpeedTier(_ tier: BrainSpeedTier) {
+        if service.speedPreset != .custom {
+            service.brainModel = service.effectiveBrainModel
+            let effectiveEffort = service.effectiveBrainEffort
+            if !effectiveEffort.isEmpty { service.brainEffort = effectiveEffort }
+            service.speedPreset = .custom
+        }
+        service.brainSpeedTier = tier.effective(for: service.brain)
     }
 
     /// Saves a custom settle quiet duration and switches the speed preset to `.custom`.
@@ -236,6 +272,7 @@ final class SettingsStore {
             service.brainModel = service.effectiveBrainModel
             let effectiveEffort = service.effectiveBrainEffort
             if !effectiveEffort.isEmpty { service.brainEffort = effectiveEffort }
+            service.brainSpeedTier = service.effectiveBrainSpeedTier
             service.speedPreset = .custom
         }
         service.settleQuietDuration = duration

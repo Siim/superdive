@@ -17,19 +17,27 @@ import Testing
 
     @Test func jitterIsIgnoredButRealMovesAreNot() {
         var filter = TakeoverFilter()
+        #expect(filter.jitter == 8)
         filter.reset(anchor: CGPoint(x: 100, y: 100))
         #expect(filter.handle(move(102, 101)) == .ignore)
-        #expect(filter.handle(move(101, 102)) == .ignore)
-        #expect(filter.handle(move(103, 100)) == .ignore, "exactly 3 pt is still jitter")
-        #expect(filter.handle(move(103.1, 100)) == .takeover)
+        #expect(filter.handle(move(105, 104)) == .ignore)
+        #expect(filter.handle(move(108, 100)) == .ignore, "exactly 8 pt is still jitter")
+        #expect(filter.handle(move(108.1, 100)) == .takeover)
+
+        // Custom jitter remains configurable.
+        var tight = TakeoverFilter(jitter: 3)
+        tight.reset(anchor: CGPoint(x: 100, y: 100))
+        #expect(tight.handle(move(103, 100)) == .ignore)
+        #expect(tight.handle(move(103.1, 100)) == .takeover)
     }
 
     @Test func slowDriftAddsUp() {
         var filter = TakeoverFilter()
         filter.reset(anchor: .zero)
-        #expect(filter.handle(move(2, 0)) == .ignore)
-        #expect(filter.handle(move(3, 0)) == .ignore)
-        #expect(filter.handle(move(4, 0)) == .takeover)
+        #expect(filter.handle(move(3, 0, at: 1.00)) == .ignore)
+        #expect(filter.handle(move(6, 0, at: 1.02)) == .ignore)
+        #expect(filter.handle(move(8, 0, at: 1.04)) == .ignore)
+        #expect(filter.handle(move(9, 0, at: 1.06)) == .takeover)
     }
 
     @Test func firstMoveWithoutAnchorOnlySetsIt() {
@@ -82,7 +90,7 @@ import Testing
         filter.reset(anchor: CGPoint(x: 5, y: 5))
         #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 5, y: 5), time: 0)) == .takeover)
         #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 5, y: 5), time: 0)) == .takeover)
-        #expect(filter.handle(.init(kind: .flagsChanged, time: 0)) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 0, flags: [.maskCommand])) == .takeover)
     }
 
     @Test func doubleEscapeWithinOneSecond() {
@@ -229,7 +237,7 @@ import Testing
         #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 300, y: 200), time: 2.0)) == .takeover)
         #expect(filter.handle(.init(kind: .scroll, location: CGPoint(x: 300, y: 200), time: 3.0)) == .takeover)
         #expect(filter.handle(key(0, at: 4.0)) == .takeover)
-        #expect(filter.handle(.init(kind: .flagsChanged, time: 5.0)) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 5.0, flags: [.maskCommand])) == .takeover)
         #expect(filter.lastPassiveInput == nil)
         #expect(filter.handle(key(escape, at: 6.0)) == .ignore)
         #expect(filter.handle(key(escape, at: 6.2)) == .doubleEscape)
@@ -389,13 +397,128 @@ import Testing
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 1.1,
                                     flags: [.maskAlternate, .maskShift])) == .ignore)
 
-        // Unrelated modifiers, bare Shift, empty flags, and non-matching keys still trigger takeover immediately.
+        // Unrelated modifiers, bare Shift, and non-matching keys still trigger takeover immediately; releasing a
+        // modifier key (empty flags) does not.
         #expect(filter.handle(.init(kind: .flagsChanged, time: 2.0, flags: [.maskCommand])) == .takeover)
         #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, flags: [.maskShift])) == .takeover)
-        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.2, flags: [])) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.2, flags: [])) == .ignore)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 2.3, flags: [])) == .takeover)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 2.4,
                                     flags: [.maskAlternate, .maskShift])) == .takeover)
+    }
+
+    @Test func modifierKeyUpCapsLockAndFnDoNotTriggerTakeover() {
+        var filter = TakeoverFilter()
+        // Pressing a modifier DOWN takes over; releasing it does not.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.0, flags: [.maskCommand])) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.1, flags: [.maskCommand, .maskShift])) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.2, flags: [.maskCommand])) == .ignore, "Shift key-up")
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.3, flags: [])) == .ignore, "Command key-up")
+
+        // Caps Lock and Fn alone never trigger takeover.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.0, flags: [.maskAlphaShift])) == .ignore, "Caps Lock down")
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, flags: [])) == .ignore, "Caps Lock up")
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.2, flags: [.maskSecondaryFn])) == .ignore, "Fn down")
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.3, flags: [])) == .ignore, "Fn up")
+
+        // Releasing modifiers that were already held when the filter reset never takes over.
+        filter.reset(anchor: .zero, modifiers: [.maskCommand, .maskShift])
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 3.0, flags: [.maskCommand])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 3.1, flags: [])) == .ignore)
+
+        // Pressing a fresh modifier afterward still takes over immediately.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 3.2, flags: [.maskControl])) == .takeover)
+    }
+
+    @Test func multipleIgnoredShortcutsAndConvenienceAlias() {
+        let typeShortcut = TakeoverFilter.ShortcutMatch(keyCode: 49, modifiers: [.maskAlternate, .maskShift]) // ⌥⇧Space
+        let talkShortcut = TakeoverFilter.ShortcutMatch(keyCode: 9, modifiers: [.maskCommand, .maskShift]) // ⌘⇧V
+        var filter = TakeoverFilter()
+        filter.ignoredShortcuts = [typeShortcut, talkShortcut]
+        #expect(filter.ignoredShortcut == typeShortcut)
+
+        // First shortcut (press + keyDown + modifier key-up).
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.0, flags: [.maskAlternate])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.05, flags: [.maskAlternate, .maskShift])) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 1.1,
+                                    flags: [.maskAlternate, .maskShift])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.15, flags: [.maskAlternate])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 1.2, flags: [])) == .ignore)
+
+        // Second shortcut (press + keyDown + modifier key-up).
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.0, flags: [.maskCommand])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.05, flags: [.maskCommand, .maskShift])) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 9, isRepeat: false), time: 2.1,
+                                    flags: [.maskCommand, .maskShift])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.15, flags: [.maskCommand])) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.2, flags: [])) == .ignore)
+
+        // Unrelated modifier or non-matching key still takes over.
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 3.0, flags: [.maskControl])) == .takeover)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 3.1,
+                                    flags: [.maskCommand, .maskShift])) == .takeover)
+
+        // Convenience alias updates and clears `ignoredShortcuts`.
+        filter.ignoredShortcut = talkShortcut
+        #expect(filter.ignoredShortcuts == [talkShortcut])
+        filter.ignoredShortcut = nil
+        #expect(filter.ignoredShortcuts.isEmpty)
+    }
+
+    @Test func syntheticPointerCoalescingGraceAbsorbsMicroJitterWithoutMissingRealInput() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: CGPoint(x: 100, y: 100))
+        let t0 = ContinuousClock.now
+        filter.noteSyntheticPointer(at: CGPoint(x: 500, y: 500), at: t0)
+
+        // Tiny resting jitter at the old anchor before the synthetic move lands stays ignored (anchor not clobbered).
+        #expect(filter.handle(move(102, 100, at: 1.0), now: t0 + .milliseconds(1)) == .ignore)
+
+        // WindowServer-coalesced untagged mouseMoved within 40 ms and 3 pt of the synthetic target is absorbed.
+        #expect(filter.handle(move(502, 501, at: 1.015), now: t0 + .milliseconds(15)) == .ignore)
+        #expect(filter.anchor == CGPoint(x: 502, y: 501))
+        #expect(filter.lastUserInput == nil, "coalesced synthetic jitter does not count as user input")
+
+        // A real move afterward from the updated anchor still triggers takeover.
+        #expect(filter.handle(move(520, 501, at: 1.03), now: t0 + .milliseconds(30)) == .takeover)
+
+        // Beyond 3 pt radius -> not absorbed.
+        var radiusFilter = TakeoverFilter()
+        radiusFilter.reset(anchor: CGPoint(x: 100, y: 100))
+        radiusFilter.noteSyntheticPointer(at: CGPoint(x: 500, y: 500), at: t0)
+        #expect(radiusFilter.handle(move(504, 500, at: 1.01), now: t0 + .milliseconds(10)) == .takeover)
+
+        // Beyond 40 ms window -> not absorbed.
+        var expiredFilter = TakeoverFilter()
+        expiredFilter.reset(anchor: CGPoint(x: 100, y: 100))
+        expiredFilter.noteSyntheticPointer(at: CGPoint(x: 500, y: 500), at: t0)
+        #expect(expiredFilter.handle(move(501, 500, at: 1.041), now: t0 + .milliseconds(41)) == .takeover)
+
+        // Mouse down at the synthetic target is NEVER absorbed (user clicking still takes over immediately).
+        var clickFilter = TakeoverFilter()
+        clickFilter.reset(anchor: CGPoint(x: 100, y: 100))
+        clickFilter.noteSyntheticPointer(at: CGPoint(x: 500, y: 500), at: t0)
+        #expect(clickFilter.handle(.init(kind: .mouseDown, location: CGPoint(x: 500, y: 500), time: 1.01),
+                                   now: t0 + .milliseconds(10)) == .takeover)
+    }
+
+    @Test func idleAnchorDecayPreventsIsolatedVibrationsFromAccumulating() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: .zero)
+
+        // Repeated 4 pt trackpad vibrations separated by >= 250 ms reset the anchor and never accumulate to takeover.
+        #expect(filter.handle(move(4, 0, at: 1.00)) == .ignore)
+        #expect(filter.handle(move(8, 0, at: 1.30)) == .ignore)
+        #expect(filter.anchor == CGPoint(x: 8, y: 0))
+        #expect(filter.handle(move(12, 0, at: 1.60)) == .ignore)
+        #expect(filter.anchor == CGPoint(x: 12, y: 0))
+        #expect(filter.handle(move(16, 0, at: 1.90)) == .ignore)
+        #expect(filter.anchor == CGPoint(x: 16, y: 0))
+        #expect(filter.lastUserInput == nil, "resting vibrations never bump lastUserInput")
+
+        // A real move (> 8 pt from resting position) after an idle gap still triggers takeover on the first event.
+        #expect(filter.handle(move(30, 0, at: 2.30)) == .takeover)
+        #expect(filter.lastUserInput == 2.30)
     }
 }
 
@@ -430,6 +553,30 @@ import Testing
         monitor.reviewing = false
         monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 600, y: 500)))
         #expect(!brake.isEngaged, "no task: nothing to brake")
+    }
+
+    @Test func monitorAbsorbsSyntheticPointerJitterAndSupportsMultipleIgnoredShortcuts() {
+        let monitor = TakeoverMonitor()
+        let brake = ActionBrake()
+        monitor.brake = brake
+        let takeovers = Mutex(0)
+        monitor.onTakeover = { takeovers.withLock { $0 += 1 } }
+
+        let t0 = ContinuousClock.now
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 100, y: 100)), now: t0)
+        monitor.noteSyntheticPointer(at: CGPoint(x: 500, y: 500), at: t0 + .milliseconds(5))
+        // Coalesced untagged mouseMoved within 40 ms & 3 pt does not fire takeover or engage brake.
+        monitor.handle(type: .mouseMoved, event: moved(to: CGPoint(x: 501, y: 502)), now: t0 + .milliseconds(20))
+        #expect(!brake.isEngaged)
+        #expect(takeovers.withLock { $0 } == 0)
+        #expect(monitor.userInputAt == nil)
+
+        // Multiple ignored shortcuts exposed cleanly on TakeoverMonitor.
+        let s1 = TakeoverFilter.ShortcutMatch(keyCode: 49, modifiers: [.maskAlternate, .maskShift])
+        let s2 = TakeoverFilter.ShortcutMatch(keyCode: 9, modifiers: [.maskCommand, .maskShift])
+        monitor.ignoredShortcuts = [s1, s2]
+        #expect(monitor.ignoredShortcuts == [s1, s2])
+        #expect(monitor.ignoredShortcut == s1)
     }
 }
 
@@ -507,9 +654,10 @@ import Testing
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 36, isRepeat: false), time: 1.1, frontPID: userPID)) == .ignore)
         #expect(filter.handle(.init(kind: .flagsChanged, time: 1.2, frontPID: userPID)) == .ignore)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 1.3, frontPID: nil)) == .ignore)
-        // Keys and modifiers while the target app is frontmost pause immediately.
+        // Keys and modifiers while the target app is frontmost pause immediately; modifier key-up does not.
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 2.0, frontPID: targetPID)) == .takeover)
-        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, frontPID: targetPID)) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.1, frontPID: targetPID, flags: [.maskCommand])) == .takeover)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 2.2, frontPID: targetPID, flags: [])) == .ignore)
     }
 
     @Test func activatingTargetAppPausesImmediately() {

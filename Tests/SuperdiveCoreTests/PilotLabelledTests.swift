@@ -603,14 +603,15 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
     }
 
     @Test func aWindowControlNamedAfterTheMenuBarStillScrolls() async {
-        // "Show Menu Bar" is a checkbox in a settings window, not something in the menu bar: no label lookup, and a
-        // missing one is still scrolled for twice before the re-plan, like any window control. (Its first miss goes
-        // back to the Brain, which asks for it again: the second miss is the one scrolled for.)
+        // "Show Menu Bar" is a checkbox in a settings window, not something in the menu bar: Wave 2 runs one parallel
+        // AX lookup on attempt 1 of each locate (never on retries), and a missing one is still scrolled for twice
+        // before the re-plan, like any window control. (Its first miss goes back to the Brain, which asks for it
+        // again: the second miss is the one scrolled for.)
         let target = "the Show Menu Bar checkbox"
         let step = Step(kind: .click, target: target)
         let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [step]), Plan(steps: [step])])
         _ = await rig.run("tick the show menu bar box, then stop")
-        #expect(rig.ax.labelledCalls.get().isEmpty)
+        #expect(rig.ax.labelledCalls.get() == Array(repeating: FakeAccessibility.LabelledCall(target: target, near: nil), count: 4))
         #expect(rig.hands.actions.get().filter { if case .scroll = $0 { true } else { false } }.count == 2)
     }
 
@@ -625,14 +626,15 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
     }
 
     @Test func aStatusBarTargetIsNotAMenuBarTargetButNeverScrolls() async {
-        // "Status bar" means the window's bottom bar here (VS Code): the app's Run menu is not it, so it isn't looked
-        // up by label. Scrolling the window's content can't reveal a status bar of either kind.
+        // "Status bar" means the window's bottom bar here (VS Code): Wave 2 runs one parallel AX lookup on attempt 1,
+        // but `chooseWindowFallback` excludes menu-bar items so the app's Run menu is never clicked. Scrolling the
+        // window's content can't reveal a status bar of either kind.
         let target = "the Run button in the status bar"
         let rig = PilotRig(reflexes: unsureReflexes(), plans: [Plan(steps: [Step(kind: .click, target: target)])])
         rig.ax.find([menuItem(1, "Run", x: 300)])
         _ = await rig.run("run it from the status bar, then stop")
         #expect(rig.hands.actions.get().isEmpty)
-        #expect(rig.ax.labelledCalls.get().isEmpty)
+        #expect(rig.ax.labelledCalls.get() == [.init(target: target, near: nil)])
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).")
     }
 
@@ -693,9 +695,9 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
     }
 
     @Test func aMenuTitleNamedLikeAWindowControlOrPlacedElsewhereIsNeverTaken() async {
-        // Menu titles go by the names of window buttons, and every app has one named after itself. The window's
-        // control may be missing from the lookup (its walk is cut short at 60 ms) or not drawn yet: the menu title,
-        // the one full fit, is not it. Each is missed and goes back to the Brain that planned it, with no lookup.
+        // Menu titles go by the names of window buttons, and every app has one named after itself. Even though Wave 2
+        // runs a parallel AX lookup on attempt 1, `chooseWindowFallback` excludes `AXMenuBarItem` for window targets
+        // so the menu title is never taken. Each is missed and goes back to the Brain that planned it.
         let cases: [(target: String, title: String)] = [
             ("the Run button in the toolbar", "Run"),
             ("the Edit button", "Edit"),
@@ -711,7 +713,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
             _ = await rig.run("do it, then stop")
             #expect(rig.hands.actions.get().isEmpty, "\(target)")
             #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find \(target).", "\(target)")
-            #expect(rig.ax.labelledCalls.get().isEmpty, "\(target)")
+            #expect(rig.ax.labelledCalls.get() == [.init(target: target, near: nil)], "\(target)")
         }
     }
 
@@ -796,13 +798,15 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Apple menu.")
     }
 
-    @Test func aMenuBarItemJevBoxesIsNeverLookedUpByLabel() async {
-        // The lookup runs only when Jev gives no usable box: a box on the Apple menu costs no AX walk.
+    @Test func aMenuBarItemJevBoxesUsesTheBoxWithoutAFallbackLookup() async {
+        // Attempt 1 runs one parallel AX lookup while Jev answers; a usable box on the Apple menu grounds directly on
+        // the box without issuing a follow-up fallback lookup.
         let rig = boxing(Self.appleMenu.frame)
         rig.ax.find([Self.appleMenu])
         #expect(await rig.run("Show me the Apple menu") == .done(nil))
         #expect(rig.events.get().contains(.annotation(Self.appleMenu.frame, label: "the Apple menu")))
-        #expect(rig.ax.labelledCalls.get().isEmpty)
+        #expect(!rig.events.get().contains(.note("Found Apple by its label")))
+        #expect(rig.ax.labelledCalls.get() == [.init(target: "the Apple menu", near: nil)])
     }
 
     // MARK: Jev's screen verdicts stay in charge
@@ -1168,41 +1172,44 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         rig.ax.find([button(7, "Archive", CGRect(x: 530, y: 480, width: 40, height: 40))])
         _ = await rig.run("click the Archive button")
         #expect(rig.hands.actions.get() == [clicked(550, 500)])
-        #expect(rig.ax.labelledCalls.get() == [.init(target: "the Archive button", near: CGPoint(x: 500, y: 500))])
+        // Reuses the parallel attempt-1 lookup without issuing a second serial `near:` lookup.
+        #expect(rig.ax.labelledCalls.get() == [.init(target: "the Archive button", near: nil)])
         #expect(rig.events.get().contains(.note("Snapped to Archive instead of Reply")))
     }
 
     @Test func aHitLabelledAtMoreLengthIsNotReplacedByALabelLookup() async {
         // "Delete Message" names part of "the Delete button": it is likely the control meant. A neighbouring "Delete"
-        // must not take over a step the Guard may have cleared for this one.
+        // returned by the parallel attempt-1 lookup must not take over a step the Guard may have cleared for this one.
         let rig = PilotRig(reflexes: centredReflexes())
         rig.ax.elements.set([button(1, "Delete Message", CGRect(x: 470, y: 480, width: 60, height: 40))])
         rig.ax.find([button(7, "Delete", CGRect(x: 530, y: 480, width: 40, height: 40))])
         _ = await rig.run("click the Delete button")
         #expect(rig.hands.actions.get() == [clicked(500, 500)])
-        #expect(rig.ax.labelledCalls.get().isEmpty)
+        #expect(rig.ax.labelledCalls.get() == [.init(target: "the Delete button", near: nil)])
     }
 
     @Test func aBoxBelowTheMenuBarIsNeverSnappedToAMenuTitle() async {
         // Nothing under a toolbar box just below the menu bar; the box's slack reaches the app's "Format" menu.
+        // The parallel attempt-1 lookup is reused without a second `near:` lookup, and the menu title is ignored.
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target != nil ? .found(obs, x: 0.34375, y: 0.078125, size: 0.0625) : .done(obs)
         })
         rig.ax.find([menuItem(1, "Format", x: 330)])
         _ = await rig.run("click the Format button")
-        #expect(rig.ax.labelledCalls.get().count == 1)
+        #expect(rig.ax.labelledCalls.get() == [.init(target: "the Format button", near: nil)])
         #expect(rig.hands.actions.get() == [clicked(343.75, 78.125)])
     }
 
-    @Test func aSiblingWhoseLabelFitsWinsWithoutALabelLookup() async {
-        // Label correction comes first, and when it finds the sibling there is no lookup at all.
+    @Test func aSiblingWhoseLabelFitsWinsOverTheParallelLabelLookup() async {
+        // Label correction comes first: even though attempt 1's parallel lookup returned another "Archive" button,
+        // the sibling wins and no extra `near:` lookup runs.
         let rig = PilotRig(reflexes: centredReflexes())
         rig.ax.elements.set([button(1, "Reply", CGRect(x: 470, y: 480, width: 60, height: 40)),
                              button(2, "Archive", CGRect(x: 540, y: 480, width: 60, height: 40))])
         rig.ax.find([button(7, "Archive", CGRect(x: 420, y: 480, width: 40, height: 40))])
         _ = await rig.run("click the Archive button")
         #expect(rig.hands.actions.get() == [clicked(570, 500)])
-        #expect(rig.ax.labelledCalls.get().isEmpty)
+        #expect(rig.ax.labelledCalls.get() == [.init(target: "the Archive button", near: nil)])
         // The check before firing watches Jev's box (475–525) and the sibling clicked (540–600), grown by 8.
         let watched = rig.eyes.changedRegions.get().first ?? nil
         #expect(watched.map { abs($0.minX - 467) < 0.01 && abs($0.maxX - 608) < 0.01 } == true)
@@ -1321,7 +1328,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
                         button(8, "Reply", CGRect(x: 530, y: 880, width: 40, height: 40))])
         _ = await window.run("reply to it, then stop")
         #expect(window.hands.actions.get().isEmpty)
-        #expect(window.ax.labelledCalls.get().isEmpty)
+        #expect(window.ax.labelledCalls.get() == [.init(target: target, near: nil)])
         #expect(window.brain.requests.get().last?.replanReason == "Several things match \(target). Describe it more specifically.")
 
         // The same for a menu-bar box, though the lookup made while Jev answered found Dropbox in the slack.
@@ -1339,7 +1346,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         hit.ax.find([button(7, "Archive", CGRect(x: 530, y: 480, width: 40, height: 40))])
         _ = await hit.run("click the Archive button")
         #expect(!hit.hands.actions.get().contains(clicked(550, 500)))
-        #expect(hit.ax.labelledCalls.get().isEmpty)
+        #expect(hit.ax.labelledCalls.get() == [.init(target: "the Archive button", near: nil)])
     }
 
     @Test func aRiskyControlFoundByLabelNearTheBoxStillAsksTheGuard() async {
@@ -1383,7 +1390,7 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         rig.ax.find([UIElement(id: 1, role: "AXMenuBarItem", label: "View", frame: CGRect(x: 160, y: 0, width: 36, height: 24),
                                actions: ["AXPress"])])
         _ = await rig.run("click the View button")
-        #expect(rig.ax.labelledCalls.get().count == 1)
+        #expect(rig.ax.labelledCalls.get() == [.init(target: "the View button", near: nil)])
         #expect(rig.hands.actions.get() == [clicked(171.875, 46.875)])
         #expect(!rig.events.get().contains(.note("Found View by its label")))
     }
@@ -1535,14 +1542,45 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
         #expect(unboxed.hands.actions.get() == [clicked(852, 12)])
     }
 
-    @Test func aTargetJevCannotSeeOutsideTheMenuBarIsNotLookedUp() async {
-        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
-                           plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
-        rig.ax.find([button(1, "Export", CGRect(x: 100, y: 100, width: 80, height: 30))])
-        _ = await rig.run("export it, then close it")
-        #expect(rig.hands.actions.get().isEmpty)
-        #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export button.")
-        #expect(rig.ax.labelledCalls.get().isEmpty)
+    @Test func aWindowButtonJevCannotSeeUsesSafeWindowFallbackAndFailsClosedWhenAmbiguousOrWeak() async {
+        // Wave 2 runs a parallel AX lookup on attempt 1 and uses `Grounding.chooseWindowFallback` when Jev gives no
+        // usable box: a unique exact window button is clicked immediately on look 1...
+        let unique = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
+                              plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
+        unique.ax.find([button(1, "Export", CGRect(x: 100, y: 100, width: 80, height: 30))])
+        #expect(await unique.run("export it, then close it") == .done(nil))
+        #expect(unique.hands.actions.get() == [clicked(140, 115)])
+        #expect(unique.events.get().contains(.note("Found Export by its label")))
+        #expect(unique.ax.labelledCalls.get() == [.init(target: "the Export button", near: nil)])
+        #expect(unique.brain.requests.get().count == 1)
+
+        // ...while two matching window buttons stay ambiguous and fail closed back to the Brain...
+        let ambiguous = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
+                                 plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
+        ambiguous.ax.find([button(1, "Export", CGRect(x: 100, y: 100, width: 80, height: 30)),
+                           button(2, "Export", CGRect(x: 300, y: 100, width: 80, height: 30))])
+        _ = await ambiguous.run("export it, then close it")
+        #expect(ambiguous.hands.actions.get().isEmpty)
+        #expect(ambiguous.brain.requests.get().last?.replanReason == "Couldn't find the Export button.")
+        #expect(ambiguous.ax.labelledCalls.get() == [.init(target: "the Export button", near: nil)])
+
+        // ...and partial or unlabelled controls also fail closed.
+        let partial = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
+                               plans: [Plan(steps: [Step(kind: .click, target: "the Export All button")])])
+        partial.ax.find([button(1, "Export", CGRect(x: 100, y: 100, width: 80, height: 30))])
+        _ = await partial.run("export all of it, then close it")
+        #expect(partial.hands.actions.get().isEmpty)
+        #expect(partial.brain.requests.get().last?.replanReason == "Couldn't find the Export All button.")
+        #expect(partial.ax.labelledCalls.get() == [.init(target: "the Export All button", near: nil)])
+
+        let unlabelled = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, visible: 0.2) },
+                                  plans: [Plan(steps: [Step(kind: .click, target: "the Export button")])])
+        unlabelled.ax.find([UIElement(id: 1, role: "AXButton", label: nil, frame: CGRect(x: 100, y: 100, width: 80, height: 30),
+                                      actions: ["AXPress"])])
+        _ = await unlabelled.run("export it, then close it")
+        #expect(unlabelled.hands.actions.get().isEmpty)
+        #expect(unlabelled.brain.requests.get().last?.replanReason == "Couldn't find the Export button.")
+        #expect(unlabelled.ax.labelledCalls.get() == [.init(target: "the Export button", near: nil)])
     }
 
     @Test func aWindowControlJevCannotSeeIsNotTakenFromALabelLookup() async {
@@ -1556,18 +1594,20 @@ private func opened(_ gate: Gate, within limit: Duration) async -> Bool {
             _ = await rig.run("export it, then close it")
             #expect(rig.hands.actions.get().isEmpty)
             #expect(rig.brain.requests.get().last?.replanReason == "Couldn't find the Export icon.")
-            // Looked up once over the step's three looks, on the first miss.
+            // Looked up once in parallel on attempt 1 and reused on the first miss.
             #expect(rig.ax.labelledCalls.get() == [.init(target: "the Export icon", near: nil)])
         }
     }
 
-    @Test func aHitWhoseLabelFitsNeverLooksUpLabels() async {
+    @Test func aHitWhoseLabelFitsKeepsTheBoxedControlWithoutExtraLookups() async {
+        // Attempt 1 runs one parallel AX lookup while Jev answers, but a boxed hit whose label fits stands without
+        // triggering a serial `near:` lookup or jumping to a distant match from the parallel lookup.
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.15, y: 0.12) : .done(obs) })
         rig.ax.elements.set([button(1, "Compose", CGRect(x: 120, y: 100, width: 80, height: 40))])
         rig.ax.find([button(2, "Compose", CGRect(x: 600, y: 600, width: 80, height: 40))])
         _ = await rig.run("click the Compose button")
         #expect(rig.hands.actions.get() == [clicked(160, 120)])
-        #expect(rig.ax.labelledCalls.get().isEmpty)
+        #expect(rig.ax.labelledCalls.get() == [.init(target: "the Compose button", near: nil)])
     }
 
     // MARK: Pure choices

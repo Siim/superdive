@@ -81,7 +81,9 @@ enum TapAudio {
     }
 }
 
-private let dspQueue = DispatchQueue(label: "superdive.tests.mac.dsp", qos: .background)
+// Utility QoS (not `.background`): keeps heavy DSP off Swift's cooperative pool without Darwin background throttling
+// or QoS priority inversion when Swift Testing tasks await `offPool` under heavy CPU load or idle sleep.
+private let dspQueue = DispatchQueue(label: "superdive.tests.mac.dsp", qos: .utility)
 
 /// Runs blocking or CPU-heavy synchronous work off Swift's cooperative thread pool so it cannot starve concurrent tests.
 private func offPool<T: Sendable>(on queue: DispatchQueue = dspQueue,
@@ -145,7 +147,13 @@ func sayFile(_ phrase: String, name: String) async throws -> URL {
     return url
 }
 
-@Suite(.serialized) struct AudioPipelineGateTests {
+private func countChunks(_ chunks: AsyncStream<Data>) async -> Int {
+    var count = 0
+    for await _ in chunks { count += 1 }
+    return count
+}
+
+@Suite(.serialized, .timeLimit(.minutes(1))) struct AudioPipelineGateTests {
     @Test func onlySpeechWithItsPreRollAndHangIsResampledAndSent() async {
         // 2 s of room noise, 1 s of speech, 3 s of room noise, in 100 ms stereo tap buffers.
         let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
@@ -292,17 +300,17 @@ func sayFile(_ phrase: String, name: String) async throws -> URL {
         let source = FileAudioSource(url: url, leadIn: .seconds(1), trailing: .seconds(3), pace: 25)
         let capture = try await source.start()
         var voice: [VoiceActivity] = []
-        let reader = Task { var count = 0; for await _ in capture.chunks { count += 1 }; return count }
+        async let chunkCount = countChunks(capture.chunks)
         for await event in capture.voice { voice.append(event) }
-        let chunks = await reader.value
+        let chunks = await chunkCount
+        await source.stop()
         #expect(voice.contains(.gateOpened) && voice.contains(.gateClosed))
         // The speech (about 0.7 s), 0.4 s of pre-roll and the 2 s hang; not the leading second of silence.
         #expect((60...100).contains(chunks), "\(chunks) chunks")
-        await source.stop()
     }
 }
 
-@Suite struct EngineRestarterTests {
+@Suite(.timeLimit(.minutes(1))) struct EngineRestarterTests {
     private final class Counter: Sendable {
         let rebuilds = Mutex(0)
         let gaveUp = Mutex(0)
@@ -329,7 +337,7 @@ func sayFile(_ phrase: String, name: String) async throws -> URL {
         if ContinuousClock.now - start < .milliseconds(350) {
             #expect(counter.rebuilds.withLock { $0 } == 0, "still settling")
         }
-        for _ in 0..<200 where counter.rebuilds.withLock({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(await Starved.eventually { counter.rebuilds.withLock { $0 } > 0 })
         #expect(ContinuousClock.now - lastChange >= .milliseconds(400), "the debounce runs from the last change")
         try await Task.sleep(for: .milliseconds(100))
         #expect(counter.rebuilds.withLock { $0 } == 1, "once for the whole burst")
@@ -365,7 +373,7 @@ func sayFile(_ phrase: String, name: String) async throws -> URL {
     }
 }
 
-@Suite struct OutputRouteTests {
+@Suite(.timeLimit(.minutes(1))) struct OutputRouteTests {
     @Test func routesFromTransportAndDataSource() {
         let builtIn = UInt32(kAudioDeviceTransportTypeBuiltIn)
         #expect(OutputRouteReader.route(transport: builtIn, dataSource: OutputRouteReader.fourCC("ispk")) == .builtInSpeakers)
@@ -405,16 +413,16 @@ private extension Duration {
     var seconds: Double { Double(components.seconds) + Double(components.attoseconds) / 1e18 }
 }
 
-@Suite struct GateCostTests {
+@Suite(.timeLimit(.minutes(1))) struct GateCostTests {
     /// What the closed gate costs on the audio thread: one minute of 48 kHz room noise in 100 ms tap buffers, folded to
     /// mono and judged, with nothing resampled or sent. Printed as a share of one core (debug builds are slower).
     @Test func aMinuteOfRoomNoiseCostsAFractionOfACore() async {
         let (pipeline, capture) = AudioPipeline.make(gate: SpeechGateConfig())
-        let drain = Task { var count = 0; for await _ in capture.chunks { count += 1 }; return count }
+        async let drain = countChunks(capture.chunks)
         let cpuNanos = await offPool {
             let buffers = (0..<10).map { index in TapAudio.buffer([TapAudio.noise(4800, dbfs: -50, seed: UInt64(index + 1))]) }
             let start = ContinuousClock.now
-            // Thread CPU time, not wall clock: `offPool` runs at background QoS and can be preempted while other tests run.
+            // Thread CPU time, not wall clock: `offPool` runs at utility QoS and can be preempted while other tests run.
             let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             for index in 0..<600 {
                 pipeline.process(buffers[index % buffers.count], end: start + .milliseconds(100 * (index + 1)))
@@ -423,7 +431,7 @@ private extension Duration {
             pipeline.finish()
             return cpuElapsed
         }
-        let sent = await drain.value
+        let sent = await drain
         let share = Double(cpuNanos) / 1e9
         print(String(format: "── closed gate: %.1f ms of CPU for 60 s of audio = %.3f%% of a core, %d chunks sent", share * 1000,
                      share / 60 * 100, sent))

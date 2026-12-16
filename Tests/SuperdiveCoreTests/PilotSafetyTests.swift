@@ -1390,8 +1390,8 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(destructive.guardian.steps.get().isEmpty)
         #expect(destructive.hands.actions.get().isEmpty)
 
-        // Key steps (Return, Cmd+Return, Cmd+Shift+D) in Apple Mail compose body still ask Guard.
-        for keys in ["return", "cmd+return", "cmd+shift+d"] {
+        // Real send shortcuts (Cmd+Return, Cmd+Shift+D) in Apple Mail compose body still ask Guard.
+        for keys in ["cmd+return", "cmd+shift+d"] {
             let keyRig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys)])])
             keyRig.eyes.app.set(mail)
             keyRig.ax.front.set(mail)
@@ -1401,18 +1401,32 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             #expect(keyRig.guardian.steps.get().map(\.keys) == [keys], "\(keys)")
             #expect(keyRig.hands.actions.get().isEmpty, "\(keys)")
         }
+
+        // Plain Return in a chat app still asks Guard.
+        let messages = AppInfo(name: "Messages", bundleID: "com.apple.MobileSMS", pid: 15, ownerBundleID: "com.apple.MobileSMS")
+        let chatKeyRig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])])
+        chatKeyRig.eyes.app.set(messages)
+        chatKeyRig.ax.front.set(messages)
+        chatKeyRig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "iMessage", frame: bodyFrame,
+                                            ownerBundleID: "com.apple.MobileSMS"))
+        chatKeyRig.guardian.answer.set(false)
+        #expect(await chatKeyRig.run("message Anna") == .stopped("Stopped. Nothing sent."))
+        #expect(chatKeyRig.guardian.steps.get().map(\.keys) == ["return"])
+        #expect(chatKeyRig.hands.actions.get().isEmpty)
     }
 
-    // Negative control 1: Gmail / webmail in ANY browser MUST still ask "Type it?" for line breaks.
+    // Positive: Gmail "Message Body" (AXWebArea & AXTextArea) across browsers types multi-line drafts hands-free and verifies value.
     @Test(arguments: [
-        ("Safari", "com.apple.Safari"),
-        ("Google Chrome", "com.google.Chrome"),
-        ("Arc", "company.thebrowser.Browser"),
-        ("Firefox", "org.mozilla.firefox"),
-        ("Brave Browser", "com.brave.Browser"),
-        ("Microsoft Edge", "com.microsoft.edgemac"),
-    ] as [(String, String)])
-    func gmailInAnyBrowserStillAsksForLineBreaks(name: String, bundleID: String) async {
+        ("Safari", "com.apple.Safari", "com.apple.WebKit.WebContent"),
+        ("Safari", "com.apple.Safari", "com.apple.Safari"),
+        ("Google Chrome", "com.google.Chrome", "com.google.Chrome"),
+        ("Arc", "company.thebrowser.Browser", "company.thebrowser.Browser"),
+        ("Firefox", "org.mozilla.firefox", "org.mozilla.firefox"),
+        ("Brave Browser", "com.brave.Browser", "com.brave.Browser"),
+        ("Microsoft Edge", "com.microsoft.edgemac", "com.microsoft.edgemac"),
+    ] as [(String, String, String)])
+    func gmailInAnyBrowserTypesMultiLineDraftWithoutACardAndVerifiesValue(name: String, bundleID: String,
+                                                                          elementOwner: String) async {
         let browser = AppInfo(name: name, bundleID: bundleID, pid: 14, ownerBundleID: bundleID)
         for role in ["AXWebArea", "AXTextArea"] {
             let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
@@ -1420,11 +1434,255 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             rig.ax.front.set(browser)
             rig.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
             rig.ax.focused.set(UIElement(id: 1, role: role, label: "Message Body", frame: bodyFrame,
-                                         inWebArea: true, ownerBundleID: bundleID))
+                                         inWebArea: true, ownerBundleID: elementOwner))
+            let readsAtFire = Locked<Int?>(nil)
+            rig.hands.onPerform.set { [value = rig.ax.value, reads = rig.access.focusedReads] action in
+                if case .type(let typed, _) = action {
+                    readsAtFire.set(reads.get())
+                    value.set(typed)
+                }
+            }
+            let outcome = await rig.run("write Anna an email in Gmail")
+            #expect(outcome == .done(nil), "\(name) \(role) \(elementOwner)")
+            #expect(rig.guardian.steps.get().isEmpty, "no review card for Gmail Message Body (\(name) \(role))")
+            #expect(rig.hands.actions.get() == [.type(paragraph, into: nil)], "\(name) \(role)")
+            #expect((readsAtFire.get() ?? 0) >= 4, "re-checked focus right before firing (\(name) \(role))")
+            #expect(rig.access.focusedValueReads.get() == 1, "verified text landed via AXValue (\(name) \(role))")
+        }
+    }
+
+    @Test func gmailComposeBodyReplansWhenTabTitleOrFocusShiftsBeforeOrDuringTyping() async {
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 14,
+                             ownerBundleID: "com.google.Chrome")
+        let gmailBody = UIElement(id: 1, role: "AXTextArea", label: "Message Body", frame: bodyFrame,
+                                  inWebArea: true, ownerBundleID: "com.google.Chrome")
+        let gmailSubject = UIElement(id: 2, role: "AXTextField", label: "Subject",
+                                     frame: CGRect(x: 100, y: 180, width: 500, height: 24),
+                                     inWebArea: true, ownerBundleID: "com.google.Chrome")
+
+        // 1) Focus shifts from Gmail Message Body to Subject right before firing -> aborts, replans, and asks Guard.
+        let focusShift = SafetyRig(plans: [
+            Plan(steps: [Step(kind: .type, text: paragraph)]),
+            Plan(steps: [Step(kind: .type, text: paragraph)]),
+        ])
+        focusShift.eyes.app.set(chrome)
+        focusShift.ax.front.set(chrome)
+        focusShift.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+        focusShift.ax.focused.set(gmailBody)
+        focusShift.guardian.answer.set(false)
+        focusShift.access.onFocusedElement.set { [focused = focusShift.ax.focused] count in
+            if count == 4 { focused.set(gmailSubject) }
+        }
+        _ = await focusShift.run("write Anna an email in Gmail")
+        #expect(focusShift.hands.actions.get().isEmpty)
+        #expect(focusShift.brain.requests.get().last?.replanReason == Pilot.driftedReason)
+        #expect(focusShift.guardian.steps.get().count == 1)
+
+        // 2) Tab switches from Gmail to Slack while Brain is planning -> Guard MUST be asked.
+        let planned = Gate(), written = Gate()
+        let streaming = StreamingBrain([[.mark(planned), .hold(written), .step(Step(kind: .type, text: paragraph)), .end()]])
+        let tabShift = SafetyRig(streaming: streaming)
+        tabShift.eyes.app.set(chrome)
+        tabShift.ax.front.set(chrome)
+        tabShift.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+        tabShift.ax.focused.set(gmailBody)
+        tabShift.guardian.answer.set(false)
+        let run = Task { await tabShift.run("write Anna an email in Gmail") }
+        await planned.wait()
+        tabShift.ax.windowTitle.set("general - Acme - Slack")
+        written.open()
+        #expect(await run.value == .stopped("Stopped. Nothing sent."))
+        #expect(tabShift.guardian.steps.get().count == 1)
+        #expect(tabShift.hands.actions.get().isEmpty)
+
+        // 3) Slow typing in Gmail Message Body stops immediately before newline if tab switches to Google Chat mid-text.
+        let slowShift = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Hi\nBye")]), Plan(steps: [])]) {
+            $0.slowTypingApps = ["com.google.Chrome"]
+        }
+        slowShift.eyes.app.set(chrome)
+        slowShift.ax.front.set(chrome)
+        slowShift.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+        slowShift.ax.focused.set(gmailBody)
+        slowShift.hands.onPerform.set { [title = slowShift.ax.windowTitle] action in
+            if action == .type("i", into: nil) { title.set("Google Chat - Gmail") }
+        }
+        _ = await slowShift.run("write Anna an email in Gmail")
+        #expect(slowShift.guardian.steps.get().isEmpty)
+        #expect(slowShift.hands.actions.get() == [.type("H", into: nil), .type("i", into: nil)], "stopped before newline")
+        #expect(slowShift.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
+    }
+
+    // Positive: Plain Return in Gmail To/Cc/Bcc/Subject/Message Body and Apple Mail To/Subject/Message body skips Guard.
+    @Test func plainReturnInGmailAndAppleMailComposeFieldsSkipsGuard() async {
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 14,
+                             ownerBundleID: "com.google.Chrome")
+        let gmailFields: [(String, String)] = [
+            ("AXTextField", "To"),
+            ("AXComboBox", "To recipients"),
+            ("AXTextField", "Cc"),
+            ("AXTextField", "Bcc"),
+            ("AXTextField", "Subject"),
+            ("AXTextArea", "Message Body"),
+            ("AXWebArea", "Message Body"),
+        ]
+        for (role, label) in gmailFields {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])])
+            rig.eyes.app.set(chrome)
+            rig.ax.front.set(chrome)
+            rig.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+            rig.ax.focused.set(UIElement(id: 1, role: role, label: label,
+                                         frame: CGRect(x: 100, y: 120, width: 500, height: 24),
+                                         inWebArea: true, ownerBundleID: "com.google.Chrome"))
             rig.guardian.answer.set(false)
-            #expect(await rig.run("write Anna an email in Gmail") == .stopped("Stopped. Nothing sent."), "\(name) \(role)")
-            #expect(rig.guardian.steps.get().count == 1, "\(name) \(role)")
-            #expect(rig.hands.actions.get().isEmpty, "\(name) \(role)")
+            #expect(await rig.run("confirm recipient in Gmail") == .done(nil), "Gmail \(role) \(label)")
+            #expect(rig.guardian.steps.get().isEmpty, "no card for plain Return in Gmail \(label)")
+            #expect(rig.hands.actions.get() == [pressed("return")], "Gmail \(role) \(label)")
+            // Confirming a To chip must not falsely record a "Sent" entry in the follow-up send ledger.
+            if label == "To" {
+                rig.reflexes.followUpHandler.set { _, _ in
+                    FollowUpClassification(route: .sentStatus, probability: 0.96, confidence: 0.94, acts: 0.02)
+                }
+                let followUp = await rig.run("Did you send it?")
+                #expect(rig.reflexes.followUpCalls.get().last?.recent.sentSteps.isEmpty == true,
+                        "plain Return in Gmail To must not log a Sent step")
+                if case .done(let reply?) = followUp {
+                    #expect(reply.localizedCaseInsensitiveContains("no") || reply.localizedCaseInsensitiveContains("not"),
+                            "expected negative ledger reply, got: \(reply)")
+                } else {
+                    Issue.record("expected quick follow-up reply, got \(followUp)")
+                }
+            }
+        }
+
+        let appleMailFields: [(String, String?)] = [
+            ("AXTextField", "To:"),
+            ("AXTokenField", "To recipients"),
+            ("AXTextField", "Cc:"),
+            ("AXTextField", "Subject:"),
+            ("AXWebArea", "Message body"),
+            ("AXTextArea", "Message body"),
+        ]
+        for (role, label) in appleMailFields {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])])
+            rig.eyes.app.set(mail)
+            rig.ax.front.set(mail)
+            rig.ax.windowTitle.set("New Message")
+            rig.ax.focused.set(UIElement(id: 1, role: role, label: label,
+                                         frame: CGRect(x: 100, y: 120, width: 500, height: 24),
+                                         inWebArea: role == "AXWebArea", ownerBundleID: "com.apple.mail"))
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("confirm field in Mail") == .done(nil), "Mail \(role) \(label ?? "nil")")
+            #expect(rig.guardian.steps.get().isEmpty, "no card for plain Return in Mail \(label ?? "nil")")
+            #expect(rig.hands.actions.get() == [pressed("return")], "Mail \(role) \(label ?? "nil")")
+        }
+    }
+
+    // Negative controls for Gmail: real send shortcuts, clicking Send, multi-line header typing, risky flag & refusals still keep guards.
+    @Test func gmailSendShortcutsClickingSendAndHeaderNewlinesStillAskGuard() async {
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 14,
+                             ownerBundleID: "com.google.Chrome")
+        let gmailBody = UIElement(id: 1, role: "AXTextArea", label: "Message Body", frame: bodyFrame,
+                                  inWebArea: true, ownerBundleID: "com.google.Chrome")
+
+        // 1) cmd+return and modified return chords in Gmail still ask Guard.
+        for keys in ["cmd+return", "shift+return", "option+return", "ctrl+return"] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys)])])
+            rig.eyes.app.set(chrome)
+            rig.ax.front.set(chrome)
+            rig.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+            rig.ax.focused.set(gmailBody)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("send the email in Gmail") == .stopped("Stopped. Nothing sent."), "\(keys)")
+            #expect(rig.guardian.steps.get().map(\.keys) == [keys], "\(keys)")
+            #expect(rig.hands.actions.get().isEmpty, "\(keys)")
+        }
+
+        // 2) Clicking "Send" in Gmail still asks Guard.
+        let sendClick = SafetyRig(plans: [Plan(steps: [Step(kind: .click, target: "the Send button")])])
+        sendClick.eyes.app.set(chrome)
+        sendClick.ax.front.set(chrome)
+        sendClick.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+        sendClick.ax.elements.set([button(1, "Send", CGRect(x: 470, y: 480, width: 80, height: 40), web: true)])
+        sendClick.guardian.answer.set(false)
+        #expect(await sendClick.run("send the email in Gmail") == .stopped("Stopped. Nothing sent."))
+        #expect(sendClick.guardian.steps.get().count == 1)
+        #expect(sendClick.hands.actions.get().isEmpty)
+
+        // 3) Multi-line typing into Gmail To or Subject still asks Guard.
+        for (role, label) in [("AXTextField", "To"), ("AXComboBox", "To recipients"),
+                              ("AXTextArea", "To"), ("AXTextField", "Subject")] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
+            rig.eyes.app.set(chrome)
+            rig.ax.front.set(chrome)
+            rig.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+            rig.ax.focused.set(UIElement(id: 1, role: role, label: label,
+                                         frame: CGRect(x: 100, y: 120, width: 500, height: 24),
+                                         inWebArea: true, ownerBundleID: "com.google.Chrome"))
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("write Anna an email in Gmail") == .stopped("Stopped. Nothing sent."), "\(role) \(label)")
+            #expect(rig.guardian.steps.get().count == 1, "\(role) \(label)")
+            #expect(rig.hands.actions.get().isEmpty, "\(role) \(label)")
+        }
+
+        // 4) Explicit risky flag and destructive shell text in Gmail Message Body still keep guards/refusals.
+        for riskyStep in [Step(kind: .type, text: paragraph, risky: true), Step(kind: .key, keys: "return", risky: true)] {
+            let riskyRig = SafetyRig(plans: [Plan(steps: [riskyStep])])
+            riskyRig.eyes.app.set(chrome)
+            riskyRig.ax.front.set(chrome)
+            riskyRig.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+            riskyRig.ax.focused.set(gmailBody)
+            riskyRig.guardian.answer.set(false)
+            #expect(await riskyRig.run("write Anna an email in Gmail") == .stopped("Stopped. Nothing sent."),
+                    "\(riskyStep.summary)")
+            #expect(riskyRig.guardian.steps.get().count == 1, "\(riskyStep.summary)")
+            #expect(riskyRig.hands.actions.get().isEmpty, "\(riskyStep.summary)")
+        }
+
+        let destructive = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Hi\nsudo rm -rf /")])])
+        destructive.eyes.app.set(chrome)
+        destructive.ax.front.set(chrome)
+        destructive.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+        destructive.ax.focused.set(gmailBody)
+        guard case .failed(let message) = await destructive.run("write Anna an email in Gmail") else {
+            Issue.record("destructive text in Gmail not refused")
+            return
+        }
+        #expect(message.hasPrefix("Superdive won't"))
+        #expect(destructive.guardian.steps.get().isEmpty)
+        #expect(destructive.hands.actions.get().isEmpty)
+    }
+
+    // Negative control: Non-mail browser tabs and embedded chat tabs MUST still ask Guard for both multi-line type and plain Return.
+    @Test(arguments: [
+        ("Google Chrome", "com.google.Chrome", "Chat — Google Chrome"),
+        ("Arc", "company.thebrowser.Browser", "Slack — Arc"),
+        ("Safari", "com.apple.Safari", "Untitled — Safari"),
+        ("Google Chrome", "com.google.Chrome", "Google Chat - Gmail"),
+        ("Google Chrome", "com.google.Chrome", "Hangouts - Gmail"),
+        ("Google Chrome", "com.google.Chrome", "Messenger - Facebook"),
+    ] as [(String, String, String)])
+    func nonMailAndChatBrowserTabsStillAskGuardForNewlinesAndPlainReturn(name: String, bundleID: String,
+                                                                         title: String) async {
+        let browser = AppInfo(name: name, bundleID: bundleID, pid: 14, ownerBundleID: bundleID)
+        let bodyField = UIElement(id: 1, role: "AXTextArea", label: "Message Body", frame: bodyFrame,
+                                  inWebArea: true, ownerBundleID: bundleID)
+        let toField = UIElement(id: 2, role: "AXTextField", label: "To",
+                                frame: CGRect(x: 100, y: 120, width: 500, height: 24),
+                                inWebArea: true, ownerBundleID: bundleID)
+        for (step, field) in [
+            (Step(kind: .type, text: paragraph), bodyField),
+            (Step(kind: .key, keys: "return"), bodyField),
+            (Step(kind: .key, keys: "return"), toField),
+        ] {
+            let rig = SafetyRig(plans: [Plan(steps: [step])])
+            rig.eyes.app.set(browser)
+            rig.ax.front.set(browser)
+            rig.ax.windowTitle.set(title)
+            rig.ax.focused.set(field)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("write a message") == .stopped("Stopped. Nothing sent."), "\(title) \(step.summary)")
+            #expect(rig.guardian.steps.get().count == 1, "\(title) \(step.summary)")
+            #expect(rig.hands.actions.get().isEmpty, "\(title) \(step.summary)")
         }
     }
 
@@ -1457,7 +1715,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(rig.hands.actions.get().isEmpty, "\(role) \(label ?? "")")
     }
 
-    // Negative control 3: Chat apps MUST still ask for line breaks.
+    // Negative control 3: Native chat apps MUST still ask for both line breaks and plain Return.
     @Test(arguments: [
         ("Messages", "com.apple.MobileSMS"),
         ("Slack", "com.tinyspeck.slackmacgap"),
@@ -1468,15 +1726,18 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
     ] as [(String, String)])
     func chatAppsStillAskForLineBreaks(name: String, bundleID: String) async {
         let chat = AppInfo(name: name, bundleID: bundleID, pid: 15, ownerBundleID: bundleID)
-        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
-        rig.eyes.app.set(chat)
-        rig.ax.front.set(chat)
-        rig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Message", frame: bodyFrame,
-                                     ownerBundleID: bundleID))
-        rig.guardian.answer.set(false)
-        #expect(await rig.run("message Anna about lunch") == .stopped("Stopped. Nothing sent."), "\(name)")
-        #expect(rig.guardian.steps.get().count == 1, "\(name)")
-        #expect(rig.hands.actions.get().isEmpty, "\(name)")
+        for step in [Step(kind: .type, text: paragraph), Step(kind: .key, keys: "return")] {
+            let rig = SafetyRig(plans: [Plan(steps: [step])])
+            rig.eyes.app.set(chat)
+            rig.ax.front.set(chat)
+            rig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Message", frame: bodyFrame,
+                                         ownerBundleID: bundleID))
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("message Anna about lunch") == .stopped("Stopped. Nothing sent."),
+                    "\(name) \(step.summary)")
+            #expect(rig.guardian.steps.get().count == 1, "\(name) \(step.summary)")
+            #expect(rig.hands.actions.get().isEmpty, "\(name) \(step.summary)")
+        }
     }
 
     // Negative control 4: Unknown or mixed owners fail closed and MUST still ask.
@@ -1517,6 +1778,56 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(!SafetyRules.isAppleMailComposeBody(app: mail, field: body, focusOwner: "com.apple.mail",
                                                     owners: ["com.apple.mail", "com.google.Chrome"]))
         #expect(!SafetyRules.isAppleMailComposeBody(app: mail, field: nil, focusOwner: "com.apple.mail"))
+    }
+
+    @Test func isWebmailComposeBodyAndReturnFieldFailClosed() {
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 14,
+                             ownerBundleID: "com.google.Chrome")
+        let safari = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 15, ownerBundleID: "com.apple.Safari")
+        let gmailTitle = "Inbox - anna@gmail.com - Gmail"
+        let chromeBody = UIElement(id: 1, role: "AXTextArea", label: "Message Body", frame: bodyFrame,
+                                   inWebArea: true, ownerBundleID: "com.google.Chrome")
+        let safariWebKitBody = UIElement(id: 2, role: "AXWebArea", label: "Sõnumi sisu", frame: bodyFrame,
+                                         inWebArea: true, ownerBundleID: "com.apple.WebKit.WebContent")
+        let chromeTo = UIElement(id: 3, role: "AXComboBox", label: "To recipients",
+                                 frame: CGRect(x: 100, y: 120, width: 500, height: 24),
+                                 inWebArea: true, ownerBundleID: "com.google.Chrome")
+
+        #expect(SafetyRules.isWebmailComposeBody(app: chrome, windowTitle: gmailTitle, field: chromeBody,
+                                                 focusOwner: "com.google.Chrome.helper",
+                                                 owners: ["com.google.Chrome"]))
+        #expect(SafetyRules.isWebmailComposeBody(app: safari, windowTitle: "Inbox | Proton Mail",
+                                                 field: safariWebKitBody, focusOwner: "com.apple.WebKit.WebContent",
+                                                 owners: ["com.apple.Safari"]))
+        #expect(SafetyRules.isMailComposeBody(app: chrome, windowTitle: gmailTitle, field: chromeBody,
+                                              focusOwner: "com.google.Chrome"))
+        #expect(SafetyRules.isMailComposeReturnField(app: chrome, windowTitle: gmailTitle, field: chromeTo,
+                                                     focusOwner: "com.google.Chrome", owners: ["com.google.Chrome"]))
+
+        // Fail closed on missing/chat window title, non-webArea, foreign/nil owners, non-body labels, search/from/send headers.
+        #expect(!SafetyRules.isWebmailComposeBody(app: chrome, windowTitle: nil, field: chromeBody,
+                                                  focusOwner: "com.google.Chrome"))
+        #expect(!SafetyRules.isWebmailComposeBody(app: chrome, windowTitle: "Google Chat - Gmail", field: chromeBody,
+                                                  focusOwner: "com.google.Chrome"))
+        #expect(!SafetyRules.isWebmailComposeBody(app: chrome, windowTitle: gmailTitle, field: chromeBody,
+                                                  focusOwner: "com.apple.WebKit.WebContent"),
+                "WebKit helper only accepted for Safari")
+        #expect(!SafetyRules.isWebmailComposeBody(app: chrome, windowTitle: gmailTitle, field: chromeBody,
+                                                  focusOwner: "com.google.Chrome", owners: [nil]))
+        let notInWebArea = UIElement(id: 4, role: "AXTextArea", label: "Message Body", frame: bodyFrame,
+                                     inWebArea: false, ownerBundleID: "com.google.Chrome")
+        #expect(!SafetyRules.isWebmailComposeBody(app: chrome, windowTitle: gmailTitle, field: notInWebArea,
+                                                  focusOwner: "com.google.Chrome"))
+        let chatLabel = UIElement(id: 5, role: "AXTextArea", label: "Message", frame: bodyFrame,
+                                  inWebArea: true, ownerBundleID: "com.google.Chrome")
+        #expect(!SafetyRules.isWebmailComposeBody(app: chrome, windowTitle: gmailTitle, field: chatLabel,
+                                                  focusOwner: "com.google.Chrome"))
+        for badHeader in ["Search Mail", "Find", "From:", "Send", "Submit"] {
+            let field = UIElement(id: 6, role: "AXTextField", label: badHeader, frame: bodyFrame,
+                                  inWebArea: true, ownerBundleID: "com.google.Chrome")
+            #expect(!SafetyRules.isMailComposeReturnField(app: chrome, windowTitle: gmailTitle, field: field,
+                                                          focusOwner: "com.google.Chrome"), "\(badHeader)")
+        }
     }
 }
 

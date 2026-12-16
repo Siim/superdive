@@ -42,6 +42,21 @@ final class OverlayModel {
         var shown: Bool
     }
 
+    struct Subtitle: Equatable, Sendable {
+        enum Kind: String, Equatable, Sendable {
+            case listening
+            case reply
+            case status
+        }
+
+        var id: Int
+        var text: String
+        var kind: Kind
+        var speaking: Bool
+        /// False while it fades out (120 ms).
+        var shown: Bool
+    }
+
     /// Computes the visible global CG rectangles of a background target window, excluding overlay panel window IDs.
     typealias VisibleRegionReader = @MainActor (_ target: TargetWindow, _ excludedWindowIDs: Set<UInt32>) -> [CGRect]
     /// Waits one refresh tick (10 Hz / 100 ms by default). Returns false to stop refreshing. Injectable for tests.
@@ -53,8 +68,19 @@ final class OverlayModel {
     private(set) var drawings: [Drawing] = []
     /// The drawing currently hovered by the user's pointer (showing its upper-left `X` dismiss button).
     private(set) var hoveredDrawingID: Int?
-    /// Current on-screen text style applied to overlay callout labels.
+    /// Current on-screen text style applied to overlay callout labels and floating subtitles.
     var textStyle = OnScreenTextStyle()
+    /// Active floating Skydive-style subtitle banner, if any.
+    private(set) var subtitle: Subtitle?
+    /// Whether floating subtitles are shown. Disabling immediately clears any active subtitle.
+    var subtitlesEnabled: Bool = true {
+        didSet {
+            if !subtitlesEnabled { clearSubtitle() }
+        }
+    }
+    /// Optional global CG point (e.g. pointer or HUD position) selecting which display shows the subtitle banner.
+    /// When nil, the subtitle renders on the primary display (`screens.first`).
+    var subtitleScreenAnchor: CGPoint?
     private(set) var venue: Venue = .foreground
     private(set) var agentCursor: AgentCursor?
     /// Visible global CG rectangles of the background target window. Empty when foreground or fully covered.
@@ -72,7 +98,7 @@ final class OverlayModel {
         return clipRegion.map { !$0.isEmpty } ?? true
     }
 
-    var isEmpty: Bool { target == nil && annotation == nil && drawings.isEmpty && agentCursor == nil }
+    var isEmpty: Bool { target == nil && annotation == nil && drawings.isEmpty && agentCursor == nil && subtitle == nil }
 
     /// Called when a foreground target, annotation or drawing is shown, so the HUD can move out of its way.
     @ObservationIgnored var onTarget: (CGRect) -> Void = { _ in }
@@ -89,10 +115,14 @@ final class OverlayModel {
     /// Rendered sizes of label/text callout cards reported by SwiftUI, for exact upper-left `X` placement.
     @ObservationIgnored private(set) var measuredTextSizes: [Int: CGSize] = [:]
     @ObservationIgnored private var cursorTask: Task<Void, Never>?
+    @ObservationIgnored private var subtitleTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshGeneration = 0
+    /// How long a `.reply` subtitle remains visible after TTS speech finishes before fading out.
+    @ObservationIgnored var postSpeechSubtitleAutoHide: Duration = OverlayModel.defaultPostSpeechAutoHide
 
     static let fade: Duration = .milliseconds(120)
+    static let defaultPostSpeechAutoHide: Duration = .milliseconds(2400)
     /// 10 Hz refresh while a background overlay element is shown, so dragging a covering window updates within 100 ms.
     static let defaultRefreshInterval: Duration = .milliseconds(100)
 
@@ -240,10 +270,64 @@ final class OverlayModel {
         fadeAnnotation()
     }
 
-    /// Clears everything including all persistent drawings (when the session ends).
+    /// Shows or updates the floating bottom-center subtitle banner.
+    /// Live `.listening` partials update in place without incrementing `id` to avoid transition flicker.
+    func showSubtitle(_ text: String, kind: Subtitle.Kind, speaking: Bool = false, autoHide: Duration? = nil) {
+        guard subtitlesEnabled else {
+            clearSubtitle()
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        cancelSubtitleTask()
+
+        let activeID: Int
+        if kind == .listening, var current = subtitle, current.kind == .listening {
+            current.text = trimmed
+            current.speaking = speaking
+            current.shown = true
+            subtitle = current
+            activeID = current.id
+        } else {
+            nextID += 1
+            activeID = nextID
+            subtitle = Subtitle(id: activeID, text: trimmed, kind: kind, speaking: speaking, shown: true)
+        }
+
+        if let autoHide {
+            scheduleSubtitleAutoHide(id: activeID, after: autoHide)
+        }
+    }
+
+    /// Updates the speaking indicator on an active `.reply` subtitle.
+    /// Keeps the subtitle visible while speaking and schedules auto-hide once speech finishes.
+    func setSubtitleSpeaking(_ speaking: Bool) {
+        guard var current = subtitle, current.kind == .reply else { return }
+        current.speaking = speaking
+        if speaking {
+            current.shown = true
+            subtitle = current
+            cancelSubtitleTask()
+        } else {
+            subtitle = current
+            if current.shown {
+                scheduleSubtitleAutoHide(id: current.id, after: postSpeechSubtitleAutoHide)
+            }
+        }
+    }
+
+    /// Cancels any pending subtitle auto-hide task and clears the active subtitle.
+    func clearSubtitle() {
+        cancelSubtitleTask()
+        subtitle = nil
+    }
+
+    /// Clears everything including all persistent drawings and any active subtitle (when the session ends).
     func clearAll() {
         clear()
         clearDrawings()
+        clearSubtitle()
     }
 
     private var shouldRefreshVisibleRegion: Bool {
@@ -294,6 +378,27 @@ final class OverlayModel {
     private func cancelCursorTask() {
         cursorTask?.cancel()
         cursorTask = nil
+    }
+
+    private func scheduleSubtitleAutoHide(id: Int, after delay: Duration) {
+        cancelSubtitleTask()
+        subtitleTask = Task { [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self, var current = self.subtitle, current.id == id else { return }
+            current.shown = false
+            self.subtitle = current
+            try? await Task.sleep(for: Self.fade)
+            guard !Task.isCancelled, self.subtitle?.id == id else { return }
+            self.subtitle = nil
+            self.subtitleTask = nil
+        }
+    }
+
+    private func cancelSubtitleTask() {
+        subtitleTask?.cancel()
+        subtitleTask = nil
     }
 
     private func syncRefreshLoop() {

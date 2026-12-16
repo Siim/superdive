@@ -29,6 +29,8 @@ extension JevReflexes {
         the Mac, a question for it, or a correction or follow-up to `active_task` or a very recent command \
         (small `seconds_since_last_command`)? \
         Answer no for words said to another person in the room or on a call, thinking aloud, or speech from a video, \
-        podcast, music or TV.
+        podcast, music or TV. \
+        `utterance` may be in any language (such as English, Estonian, or mixed-language commands); judge it by intent \
+        regardless of language.
         """
 }

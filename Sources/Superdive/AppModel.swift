@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import SuperdiveMac
 import SwiftUI
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.RequestOrigin
@@ -55,6 +56,9 @@ final class AppModel {
     @ObservationIgnored private var feedbackLog = FeedbackLog()
     /// Whether the Dock icon was last shown (nil before launch set it).
     @ObservationIgnored private var dockShown: Bool?
+    /// Dedicated ElevenLabs TTS speaker used by Settings' "Test voice" button.
+    @ObservationIgnored private let previewSpeaker = ElevenLabsSpeaker()
+    @ObservationIgnored private var voiceTestTask: Task<Void, Never>?
 
     private init() {
         let settings = self.settings
@@ -79,8 +83,11 @@ final class AppModel {
         self.overlayController = overlayController
         hud.onReset = { [weak self] in self?.overlay.clear() }
         hud.onSessionEnd = { [weak self] in self?.overlay.clearAll() }
+        hud.onOpenSettings = { [weak self] in self?.showSettings() }
         overlay.onTarget = { [weak hudController] rect in hudController?.avoid(target: rect) }
         if let live = session as? LiveSessionController {
+            live.overlay = overlay
+            live.hud = hud
             live.onNeedsSetup = { [weak self] in self?.showSetup() }
             // The Pilot's clicks never land on the HUD: it moves off the point first.
             live.moveHUDAside = { [weak hudController] point in hudController?.moveAside(from: point) }
@@ -137,6 +144,12 @@ final class AppModel {
             let style = self.settings.app.textStyle
             if self.overlay.textStyle != style { self.overlay.textStyle = style }
         }
+        // Keep floating subtitles enabled state in sync with Settings and menu bar toggles.
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let enabled = self.settings.app.subtitlesEnabled
+            if self.overlay.subtitlesEnabled != enabled { self.overlay.subtitlesEnabled = enabled }
+        }
         setStatusItemTooltip()
         if let panel = options.panel { hud.openSession(minimized: panel == .orb) }
 
@@ -155,6 +168,8 @@ final class AppModel {
 
     /// Shuts down any live engine and warm Brain subprocesses as the app quits.
     func shutdown() {
+        voiceTestTask?.cancel()
+        voiceTestTask = nil
         (session as? LiveSessionController)?.shutdown()
     }
 
@@ -302,6 +317,28 @@ final class AppModel {
         session.forgetRecentTasks(confirm: true)
     }
 
+    /// Speaks a short ElevenLabs voice preview using the current voice reply settings and primary language.
+    func testVoiceReply() {
+        guard let apiKey = KeyStore().key(.elevenLabs) else {
+            overlay.showSubtitle("Add your ElevenLabs key in Setup to test voice replies.",
+                                 kind: .status, autoHide: .seconds(4))
+            return
+        }
+        let voiceSettings = settings.app.voiceReply
+        let language = VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
+        let sample = language == "et"
+            ? "Superdive häälvastused on valmis."
+            : "Superdive voice replies are ready."
+        let speaker = previewSpeaker
+        voiceTestTask?.cancel()
+        voiceTestTask = Task { [weak self] in
+            self?.overlay.showSubtitle(sample, kind: .reply, speaking: true)
+            await speaker.speak(sample, settings: voiceSettings, languageCode: language, apiKey: apiKey)
+            guard !Task.isCancelled else { return }
+            self?.overlay.setSubtitleSpeaking(false)
+        }
+    }
+
     /// Send Feedback…: opens a prefilled GitHub issue with the versions, the settings with nothing personal in them and
     /// the redacted log (kinds of events plus timings and counts, never words). Never keys, requests, transcripts or
     /// custom instructions (`FeedbackReport`).
@@ -376,7 +413,8 @@ final class AppModel {
                                     computerAudioProblem: { [weak self] in
                                         (self?.session as? LiveSessionController)?.computerAudioProblem
                                     },
-                                    forgetRecentTasks: { [weak self] in self?.forgetRecentTasks() })
+                                    forgetRecentTasks: { [weak self] in self?.forgetRecentTasks() },
+                                    onTestVoice: { [weak self] in self?.testVoiceReply() })
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.

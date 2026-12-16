@@ -217,7 +217,7 @@ public struct JevReflexes: Reflexes {
     // MARK: - Route
 
     public func route(_ request: String, apps: [String]) async throws -> Route {
-        let questions = Self.routeQuestions(apps: apps)
+        let questions = Self.routeQuestions(for: request, apps: apps)
         let reply = try await client.ask(state: ["request": .string(request)], questions: questions)
         try Self.requireAnswers(questions, in: reply)
 
@@ -252,9 +252,24 @@ public struct JevReflexes: Reflexes {
 
     static let noneLabel = "none"
     static let maxApps = JevQuestion.maxOptions - 1
+    /// Maximum apps sent in a live Router request (`app` + `app_reversed`).
+    /// Keeps large installed-app catalogs compact so Jev evaluates fewer options with sharper probabilities.
+    static let routerMaxApps = 40
 
     /// Ordered: intent, single, complexity, app, app_reversed (only with apps), direction, keys.
     static func routeQuestions(apps: [String]) -> [JevNamedQuestion] {
+        buildRouteQuestions(appOptions: Self.appOptions(apps))
+    }
+
+    /// Ordered: intent, single, complexity, app, app_reversed (only with apps), direction, keys.
+    /// Shortlists catalogs larger than `routerMaxApps` using `request` so matching apps stay at the front
+    /// followed by the leading running/user apps.
+    static func routeQuestions(for request: String, apps: [String]) -> [JevNamedQuestion] {
+        let shortlisted = Self.shortlistApps(for: request, apps: apps, limit: routerMaxApps)
+        return buildRouteQuestions(appOptions: Self.appOptions(shortlisted, limit: routerMaxApps))
+    }
+
+    private static func buildRouteQuestions(appOptions: [JevOption]) -> [JevNamedQuestion] {
         var questions = [
             JevNamedQuestion("intent", .choice(instructions: "What does `request` ask the computer to do?",
                                                options: intentOptions)),
@@ -264,7 +279,6 @@ public struct JevReflexes: Reflexes {
                 instructions: "How complex is `request` for an assistant operating the computer?",
                 options: complexityOptions)),
         ]
-        let appOptions = Self.appOptions(apps)
         if !appOptions.isEmpty {
             let none = JevOption(noneLabel, "The request does not name an app")
             let instructions = "Which app does `request` name?"
@@ -341,17 +355,398 @@ public struct JevReflexes: Reflexes {
         JevOption(noneLabel, "The request does not ask to press a key or shortcut"),
     ]
 
-    /// Trimmed, de-duplicated (case-insensitively) app names, at most 254, in the catalog's order.
-    static func appOptions(_ apps: [String]) -> [JevOption] {
+    /// Trimmed, de-duplicated (case-insensitively) app names, at most `limit` (default 254), in catalog order.
+    /// Apps with a trailing parenthetical channel/variant suffix (e.g. `"T3 Code (Nightly)"`) keep their exact
+    /// name as the option label and include a spoken base-name hint in the description when the bare name is absent.
+    static func appOptions(_ apps: [String], limit: Int = maxApps) -> [JevOption] {
+        let names = cleanAppNames(apps, limit: limit)
+        let loweredNames = Set(names.map { $0.lowercased() })
+        return names.map { name in
+            if let alias = spokenAppAlias(for: name), !loweredNames.contains(alias.lowercased()) {
+                return JevOption(name, "\(name) (also called \(alias))")
+            }
+            return JevOption(name, name)
+        }
+    }
+
+    /// Extracts the spoken base name when an app has a trailing parenthetical suffix, e.g. `"T3 Code (Nightly)"` -> `"T3 Code"`.
+    static func spokenAppAlias(for appName: String) -> String? {
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix(")"), let open = trimmed.lastIndex(of: "(") else { return nil }
+        let insideStart = trimmed.index(after: open)
+        let insideEnd = trimmed.index(before: trimmed.endIndex)
+        guard insideStart < insideEnd else { return nil }
+        let inside = trimmed[insideStart..<insideEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inside.isEmpty, !inside.contains("("), !inside.contains(")") else { return nil }
+        let base = trimmed[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, base.lowercased() != noneLabel else { return nil }
+        return base
+    }
+
+    /// Selects up to `limit` apps for a Router call. When the cleaned catalog already fits within `limit`,
+    /// every app is kept in its original catalog order. When it exceeds `limit`, apps matching `request`
+    /// (by exact/compact phrase, token overlap, initials, character n-grams or edit similarity) are ranked first,
+    /// followed by the leading remaining catalog entries (running apps first).
+    static func shortlistApps(for request: String, apps: [String], limit: Int = routerMaxApps) -> [String] {
+        guard limit > 0 else { return [] }
+        let deduped = cleanAppNames(apps, limit: Int.max)
+        guard deduped.count > limit else { return deduped }
+
+        let query = RouterAppQuery(request: request)
+        guard !query.rawTokens.isEmpty else { return Array(deduped.prefix(limit)) }
+
+        var scored: [(index: Int, score: Double)] = []
+        scored.reserveCapacity(16)
+        for (index, app) in deduped.enumerated() {
+            let score = scoreApp(app, against: query)
+            if score > 0 {
+                scored.append((index, score))
+            }
+        }
+        guard !scored.isEmpty else { return Array(deduped.prefix(limit)) }
+
+        scored.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.index < rhs.index
+        }
+
+        // Preserve a small floor for top-of-catalog (running) apps if a broad request matches many apps.
+        let reservedCatalog = min(8, limit / 4)
+        let maxMatched = max(1, limit - reservedCatalog)
+        let matchedCount = min(scored.count, maxMatched)
+
+        var selected: [String] = []
+        selected.reserveCapacity(limit)
+        var pickedIndices = Set<Int>(minimumCapacity: limit)
+        for entry in scored.prefix(matchedCount) {
+            selected.append(deduped[entry.index])
+            pickedIndices.insert(entry.index)
+        }
+        if selected.count < limit {
+            for (index, app) in deduped.enumerated() where !pickedIndices.contains(index) {
+                selected.append(app)
+                if selected.count == limit { break }
+            }
+        }
+        return selected
+    }
+
+    private static func cleanAppNames(_ apps: [String], limit: Int) -> [String] {
+        guard limit > 0 else { return [] }
         var seen = Set<String>()
-        var options: [JevOption] = []
+        var names: [String] = []
         for app in apps {
             let name = app.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, name.lowercased() != noneLabel, seen.insert(name.lowercased()).inserted else { continue }
-            options.append(JevOption(name, name))
-            if options.count == maxApps { break }
+            let lowered = name.lowercased()
+            guard !name.isEmpty, lowered != noneLabel, seen.insert(lowered).inserted else { continue }
+            names.append(name)
+            if names.count == limit { break }
         }
-        return options
+        return names
+    }
+
+    private struct RouterAppQuery {
+        struct FuzzyPhrase {
+            let text: String
+            let chars: [Character]
+            let spanWeight: Double
+        }
+
+        let rawTokens: [String]
+        let rawPhrases: Set<String>
+        let contentTokens: [String]
+        let tokenSet: Set<String>
+        let phrases: Set<String>
+        let fuzzyPhrases: [FuzzyPhrase]
+        let fuzzyTokens: [[Character]]
+
+        init(request: String) {
+            let raw = JevReflexes.alphanumericTokens(request)
+            self.rawTokens = raw
+            self.rawPhrases = Set(JevReflexes.compactPhrases(from: raw).keys)
+
+            let normalizedRaw = raw.map { JevReflexes.spokenDigitWords[$0] ?? $0 }
+            let content = raw.filter { !JevReflexes.routerStopWords.contains($0) }
+            let normalizedContent = normalizedRaw.filter { !JevReflexes.routerStopWords.contains($0) }
+            self.contentTokens = content
+
+            var phraseSpans = JevReflexes.compactPhrases(from: content)
+            for (phrase, span) in JevReflexes.compactPhrases(from: normalizedContent) {
+                phraseSpans[phrase] = max(phraseSpans[phrase] ?? 0, span)
+            }
+            self.phrases = Set(phraseSpans.keys)
+
+            var tokens = Set<String>(content)
+            tokens.formUnion(normalizedContent)
+            Self.insertShortAdjacentJoins(from: content, into: &tokens)
+            Self.insertShortAdjacentJoins(from: normalizedContent, into: &tokens)
+            self.tokenSet = tokens
+
+            let totalContent = max(1, min(max(content.count, normalizedContent.count), 16))
+            self.fuzzyPhrases = phraseSpans.compactMap { phrase, span in
+                guard phrase.count >= 4 else { return nil }
+                let coverage = min(1.0, Double(span) / Double(totalContent))
+                let weight = 0.5 + 0.5 * coverage
+                return FuzzyPhrase(text: phrase, chars: Array(phrase), spanWeight: weight)
+            }
+            self.fuzzyTokens = tokens.filter { $0.count >= 4 }.map(Array.init)
+        }
+
+        private static func insertShortAdjacentJoins(from tokens: [String], into set: inout Set<String>) {
+            guard tokens.count >= 2 else { return }
+            let limit = min(tokens.count - 1, 16)
+            for idx in 0..<limit {
+                if tokens[idx].count <= 2 || tokens[idx + 1].count <= 2 {
+                    set.insert(tokens[idx] + tokens[idx + 1])
+                }
+            }
+        }
+    }
+
+    private static let routerStopWords: Set<String> = [
+        "a", "an", "and", "app", "application", "ask", "at", "bring", "can", "click", "close",
+        "could", "focus", "for", "from", "go", "hey", "hide", "how", "in", "into", "is", "it",
+        "just", "launch", "me", "my", "of", "on", "only", "open", "or", "please", "point",
+        "press", "quit", "read", "run", "scroll", "send", "show", "start", "superdive",
+        "switch", "tap", "tell", "that", "the", "then", "this", "to", "type", "up", "use",
+        "what", "where", "window", "with", "would", "write", "you",
+        // Estonian
+        "aken", "ava", "ja", "keri", "kirjuta", "kliki", "klõpsa", "kuule", "kus", "käivita",
+        "mulle", "ning", "palun", "rakendus", "saada", "seda", "see", "siis", "vajuta", "äpp",
+    ]
+
+    private static let ambiguousTwoLetterInitials: Set<String> = [
+        "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "if", "in", "is",
+        "it", "me", "my", "no", "of", "ok", "on", "or", "so", "to", "up", "us", "we",
+    ]
+
+    private static let spokenDigitWords: [String: String] = [
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+        "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+        "null": "0", "üks": "1", "kaks": "2", "kolm": "3", "neli": "4",
+        "viis": "5", "kuus": "6", "seitse": "7", "kaheksa": "8", "üheksa": "9", "kümme": "10",
+    ]
+
+    private static func scoreApp(_ app: String, against query: RouterAppQuery) -> Double {
+        let baseName = spokenAppAlias(for: app) ?? app
+        let baseTokens = alphanumericTokens(baseName)
+        guard !baseTokens.isEmpty else { return 0 }
+        let baseTokenSet = Set(baseTokens)
+        let fullTokens = alphanumericTokens(app)
+        let baseCompact = baseTokens.joined()
+        let fullCompact = fullTokens.joined()
+
+        var score = 0.0
+
+        // 1. Exact base or full compact phrase match (e.g. "open T3 Code", "open T 3 code", "open one password").
+        let exactBaseMatch: Bool
+        if baseCompact.count == 1 {
+            exactBaseMatch = query.contentTokens.contains(baseCompact)
+        } else {
+            exactBaseMatch = query.phrases.contains(baseCompact)
+                || (baseCompact.count >= 3 && !routerStopWords.contains(baseCompact) && query.rawPhrases.contains(baseCompact))
+        }
+        let exactFullMatch = fullCompact.count >= 2 && (query.phrases.contains(fullCompact)
+            || (fullCompact.count >= 3 && !routerStopWords.contains(fullCompact) && query.rawPhrases.contains(fullCompact)))
+        if exactBaseMatch { score += 1000 }
+        if exactFullMatch { score += exactBaseMatch ? 50 : 1050 }
+
+        guard !query.tokenSet.isEmpty else { return score }
+
+        // 2. Base-name compact prefix match (e.g. "open iTerm" -> "iTerm2", "open Final Cut" -> "Final Cut Pro").
+        if baseCompact.count >= 3 {
+            var bestPrefix = 0.0
+            for phrase in query.phrases where phrase.count >= 3 && phrase != baseCompact {
+                if baseCompact.hasPrefix(phrase) || phrase.hasPrefix(baseCompact) {
+                    let ratio = Double(min(phrase.count, baseCompact.count)) / Double(max(phrase.count, baseCompact.count))
+                    bestPrefix = max(bestPrefix, 400.0 * ratio)
+                }
+            }
+            score += bestPrefix
+        }
+
+        // 3. Base & variant token overlap and token prefixes.
+        var matchedBaseTokens = 0
+        var prefixTokenScore = 0.0
+        for appToken in baseTokens {
+            if appToken.count >= 2, query.tokenSet.contains(appToken) {
+                matchedBaseTokens += 1
+            } else if appToken.count >= 4 {
+                var best = 0.0
+                for reqToken in query.tokenSet where reqToken.count >= 3 && appToken.hasPrefix(reqToken) {
+                    best = max(best, 150.0 * Double(reqToken.count) / Double(appToken.count))
+                }
+                prefixTokenScore += best
+            }
+        }
+        if matchedBaseTokens > 0 {
+            let coverage = Double(matchedBaseTokens) / Double(baseTokens.count)
+            score += 200.0 * coverage + 120.0 * Double(matchedBaseTokens)
+        }
+        score += prefixTokenScore
+
+        if fullTokens.count > baseTokens.count {
+            for extraToken in fullTokens[baseTokens.count...] where extraToken.count >= 2 && query.tokenSet.contains(extraToken) {
+                score += 80
+            }
+        }
+
+        // 4. Initials / acronym matches (e.g. "vsc" or "vs code" -> "Visual Studio Code").
+        if baseTokens.count >= 2 {
+            let initials = String(baseTokens.compactMap(\.first))
+            if initials.count >= 3, query.tokenSet.contains(initials) {
+                score += 350
+            } else if initials.count == 2, !ambiguousTwoLetterInitials.contains(initials), query.tokenSet.contains(initials) {
+                score += 180
+            }
+            if baseTokens.count >= 3 {
+                for split in 2..<baseTokens.count {
+                    let prefixInitials = String(baseTokens[..<split].compactMap(\.first))
+                    guard prefixInitials.count >= 2, query.tokenSet.contains(prefixInitials) else { continue }
+                    let tailMatches = baseTokens[split...].allSatisfy { $0.count >= 2 && query.tokenSet.contains($0) }
+                    if tailMatches {
+                        score += 450
+                        break
+                    }
+                    if baseTokens[split...].contains(where: { $0.count >= 2 && query.tokenSet.contains($0) }) {
+                        score += 250
+                        break
+                    }
+                }
+            }
+        }
+
+        // 5. Character n-gram & bounded edit-distance similarity for ASR mishearings (e.g. "tree code" -> "T3 Code").
+        if baseCompact.count >= 4, !query.fuzzyPhrases.isEmpty {
+            let baseChars = Array(baseCompact)
+            var bestPhraseFuzzy = 0.0
+            for phrase in query.fuzzyPhrases {
+                // Skip single base tokens of multi-word apps so they don't overshadow full-phrase matches.
+                if baseTokens.count >= 2 && baseTokenSet.contains(phrase.text) { continue }
+                let phraseChars = phrase.chars
+                let maxLen = max(phraseChars.count, baseChars.count)
+                let minLen = min(phraseChars.count, baseChars.count)
+                guard minLen * 2 >= maxLen else { continue }
+
+                var rawFuzzy = 0.0
+                let maxDist = Int(Double(maxLen) * 0.38)
+                if maxDist > 0, let dist = boundedEditDistance(phraseChars, baseChars, maxDistance: maxDist) {
+                    let sim = 1.0 - Double(dist) / Double(maxLen)
+                    if sim >= 0.62 {
+                        rawFuzzy = max(rawFuzzy, 350.0 * sim)
+                    }
+                }
+                let tri = nGramDice(phraseChars, baseChars, n: 3)
+                if tri >= 0.50 {
+                    rawFuzzy = max(rawFuzzy, 220.0 * tri)
+                }
+                let bi = nGramDice(phraseChars, baseChars, n: 2)
+                if bi >= 0.65 {
+                    rawFuzzy = max(rawFuzzy, 180.0 * bi)
+                }
+                if rawFuzzy > 0 {
+                    let initialBonus = phraseChars.first == baseChars.first ? 40.0 : 0.0
+                    bestPhraseFuzzy = max(bestPhraseFuzzy, rawFuzzy * phrase.spanWeight + initialBonus)
+                }
+            }
+            score += bestPhraseFuzzy
+        }
+
+        if baseTokens.count >= 2, !query.fuzzyTokens.isEmpty {
+            for appToken in baseTokens where appToken.count >= 4 && !query.tokenSet.contains(appToken) {
+                let appChars = Array(appToken)
+                var bestTokenSim = 0.0
+                for reqChars in query.fuzzyTokens {
+                    let maxLen = max(reqChars.count, appChars.count)
+                    let maxDist = Int(Double(maxLen) * 0.28)
+                    if maxDist > 0, let dist = boundedEditDistance(reqChars, appChars, maxDistance: maxDist) {
+                        let sim = 1.0 - Double(dist) / Double(maxLen)
+                        if sim >= 0.72 {
+                            bestTokenSim = max(bestTokenSim, 180.0 * sim)
+                        }
+                    }
+                }
+                score += bestTokenSim
+            }
+        }
+
+        return score
+    }
+
+    private static func alphanumericTokens(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for scalar in text.precomposedStringWithCanonicalMapping.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                tokens.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
+    private static func compactPhrases(from tokens: [String], maxSpan: Int = 4) -> [String: Int] {
+        let count = min(tokens.count, 16)
+        var phrases: [String: Int] = [:]
+        for start in 0..<count {
+            var joined = ""
+            let end = min(count, start + maxSpan)
+            for idx in start..<end {
+                joined += tokens[idx]
+                let span = idx - start + 1
+                phrases[joined] = max(phrases[joined] ?? 0, span)
+            }
+        }
+        return phrases
+    }
+
+    private static func boundedEditDistance(_ lhs: [Character], _ rhs: [Character], maxDistance: Int) -> Int? {
+        guard maxDistance >= 0 else { return nil }
+        let m = lhs.count
+        let n = rhs.count
+        if abs(m - n) > maxDistance { return nil }
+        if m == 0 { return n }
+        if n == 0 { return m }
+
+        var prev = Array(0...n)
+        var curr = Array(repeating: 0, count: n + 1)
+        for i in 1...m {
+            curr[0] = i
+            var rowMin = curr[0]
+            let a = lhs[i - 1]
+            for j in 1...n {
+                let cost = a == rhs[j - 1] ? 0 : 1
+                let value = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                curr[j] = value
+                if value < rowMin { rowMin = value }
+            }
+            if rowMin > maxDistance { return nil }
+            swap(&prev, &curr)
+        }
+        return prev[n] <= maxDistance ? prev[n] : nil
+    }
+
+    private static func nGramDice(_ lhs: [Character], _ rhs: [Character], n: Int) -> Double {
+        guard lhs.count >= n, rhs.count >= n else { return 0 }
+        let lhsTotal = lhs.count - n + 1
+        var lhsCounts: [String: Int] = [:]
+        lhsCounts.reserveCapacity(lhsTotal)
+        for i in 0..<lhsTotal {
+            lhsCounts[String(lhs[i..<(i + n)]), default: 0] += 1
+        }
+        let rhsTotal = rhs.count - n + 1
+        var overlap = 0
+        for i in 0..<rhsTotal {
+            let gram = String(rhs[i..<(i + n)])
+            if let remaining = lhsCounts[gram], remaining > 0 {
+                overlap += 1
+                lhsCounts[gram] = remaining - 1
+            }
+        }
+        return Double(2 * overlap) / Double(lhsTotal + rhsTotal)
     }
 
     // MARK: - Follow-up

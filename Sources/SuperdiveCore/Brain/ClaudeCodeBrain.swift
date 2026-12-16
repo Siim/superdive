@@ -15,8 +15,10 @@ public actor ClaudeCodeBrain: HarnessBrain {
     public nonisolated var supportsStreaming: Bool { true }
     public nonisolated let model: String
     public nonisolated let effort: String
+    public nonisolated let speedTier: BrainSpeedTier
     public nonisolated var sessionFingerprint: BrainSessionFingerprint {
-        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort)
+        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort,
+                                speedTier: speedTier.effective(for: .claudeCode))
     }
     /// Whether the most recent plan or session ran on a warm spare.
     public private(set) var lastPlanUsedWarmSpare = false
@@ -28,9 +30,16 @@ public actor ClaudeCodeBrain: HarnessBrain {
     private let keepsWarmSpare: Bool
     private let spareLifetime: Duration
     private let sessionLifetime: Duration
+    private let refillDelay: Duration
     private let maxSteps: Int
     private var executable: URL?
     private var spare: Spare?
+    /// The spare being started, or waiting out `refillDelay`.
+    private var refilling: Task<Void, Never>?
+    /// True while `refilling` is sleeping out `refillDelay` before spawning.
+    private var refillingDelayed = false
+    /// Monotonic token so a cancelled delayed refill never clears a newer immediate refill's handle.
+    private var refillID = 0
     /// Bumped by `shutdown()`, so a spare that finishes starting afterwards is discarded.
     private var generation = 0
 
@@ -70,37 +79,52 @@ public actor ClaudeCodeBrain: HarnessBrain {
     static let installHint = "Install Claude Code from claude.com/code, then run claude once in Terminal to sign in."
     static let signInHint = "Open Terminal, run claude, and sign in."
 
-    public init(model: String = "claude-sonnet-5-5", effort: String = "low",
+    public init(model: String = "claude-sonnet-5-5", effort: String = "low", speedTier: BrainSpeedTier = .standard,
                 runner: any ProcessRunner = FoundationProcessRunner(), executable: URL? = nil,
                 timeout: Duration = .seconds(90), keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60),
                 sessionLifetime: Duration = .seconds(30 * 60), maxSteps: Int = PlanSchema.maxSteps,
                 home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.init(model: model, effort: effort, speedTier: speedTier, runner: runner, executable: executable,
+                  timeout: timeout, keepsWarmSpare: keepsWarmSpare, spareLifetime: spareLifetime,
+                  sessionLifetime: sessionLifetime, refillDelay: .milliseconds(250), maxSteps: maxSteps, home: home)
+    }
+
+    init(model: String, effort: String, speedTier: BrainSpeedTier = .standard, runner: any ProcessRunner,
+         executable: URL?, timeout: Duration, keepsWarmSpare: Bool, spareLifetime: Duration,
+         sessionLifetime: Duration, refillDelay: Duration, maxSteps: Int, home: URL) {
         self.model = model
         self.effort = effort
+        self.speedTier = speedTier
         self.runner = runner
         self.executableOverride = executable
         self.timeout = timeout
         self.keepsWarmSpare = keepsWarmSpare
         self.spareLifetime = spareLifetime
         self.sessionLifetime = sessionLifetime
+        self.refillDelay = refillDelay
         self.maxSteps = maxSteps
         self.home = home
     }
 
-    deinit {
+    isolated deinit {
+        refilling?.cancel()
         spare?.process.terminate()
         spare?.workspace.remove()
     }
 
     /// The exact argument list (after the executable). No `--json-schema`: it turns the answer into one
     /// StructuredOutput tool call that arrives all at once, while plain text lines stream.
-    public static func arguments(model: String, effort: String) -> [String] {
-        [
+    public static func arguments(model: String, effort: String, fastMode: Bool = false) -> [String] {
+        var arguments = [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--system-prompt", BrainPrompt.streamingSystem, "--tools", "",
             "--no-session-persistence", "--safe-mode", "--model", model, "--effort", effort,
             "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
         ]
+        if fastMode {
+            arguments += ["--settings", #"{"fastMode":true}"#]
+        }
+        return arguments
     }
 
     /// `base` with non-essential background traffic, IDE auto-connect/install and inherited editor/telemetry bridges
@@ -176,7 +200,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
             let (current, warm) = try await take()
             let session = ClaudeSession(process: current.process, workspace: current.workspace, model: model, effort: effort,
                                         usedWarmSpare: warm, timeout: timeout, maxSteps: maxSteps)
-            if keepsWarmSpare { await refill() }
+            if keepsWarmSpare { refillSoon() }
             return session
         }
         lastPlanUsedWarmSpare = false
@@ -211,15 +235,27 @@ public actor ClaudeCodeBrain: HarnessBrain {
 
     public func prewarm() async {
         guard keepsWarmSpare else { return }
-        await refill()
+        if let existing = spare, !isValid(existing) {
+            spare = nil
+            existing.process.terminate()
+            existing.workspace.remove()
+        }
+        await refillSoon(after: .zero)?.value
     }
 
     public func shutdown() async {
         generation += 1
+        refillID += 1
+        refilling?.cancel()
+        refilling = nil
+        refillingDelayed = false
         spare?.process.terminate()
         spare?.workspace.remove()
         spare = nil
     }
+
+    /// Whether a spare process is currently ready. For diagnostics and tests.
+    var hasWarmSpare: Bool { spare != nil }
 
     public func status() async -> HarnessStatus {
         let environment = Self.environment(await runner.environment())
@@ -280,7 +316,8 @@ public actor ClaudeCodeBrain: HarnessBrain {
         let workspace = try HarnessWorkspace.make()
         do {
             let process = try await runner.start(ProcessRequest(
-                executable: executable, arguments: Self.arguments(model: model, effort: sessionEffort ?? effort),
+                executable: executable,
+                arguments: Self.arguments(model: model, effort: sessionEffort ?? effort, fastMode: speedTier.claudeFastMode),
                 environment: environment, workingDirectory: workspace.cwd, timeout: spareLifetime + sessionLifetime))
             return Spare(process: process, workspace: workspace, startedAt: .now)
         } catch {
@@ -290,11 +327,15 @@ public actor ClaudeCodeBrain: HarnessBrain {
         }
     }
 
+    private func isValid(_ candidate: Spare) -> Bool {
+        candidate.process.isRunning && ContinuousClock.now - candidate.startedAt < spareLifetime
+    }
+
     /// The warm spare when it's alive and younger than `spareLifetime`, else a cold start.
     private func take() async throws -> (Spare, warm: Bool) {
         if let spare {
             self.spare = nil
-            if spare.process.isRunning, ContinuousClock.now - spare.startedAt < spareLifetime {
+            if isValid(spare) {
                 lastPlanUsedWarmSpare = true
                 return (spare, true)
             }
@@ -305,10 +346,48 @@ public actor ClaudeCodeBrain: HarnessBrain {
         return (try await spawn(), false)
     }
 
-    private func refill() async {
+    @discardableResult
+    private func refillSoon(after delay: Duration? = nil) -> Task<Void, Never>? {
+        guard keepsWarmSpare, spare == nil else { return nil }
+        let delay = delay ?? refillDelay
+        if let refilling {
+            if delay == .zero && refillingDelayed {
+                refilling.cancel()
+                self.refilling = nil
+                self.refillingDelayed = false
+            } else {
+                return refilling
+            }
+        }
+        refillID += 1
+        let id = refillID
+        let delayed = delay > .zero
+        refillingDelayed = delayed
+        let task = Task { [weak self] in
+            if delayed {
+                do { try await Task.sleep(for: delay) } catch {
+                    await self?.clearRefill(id: id)
+                    return
+                }
+            }
+            await self?.refill(id: id)
+        }
+        refilling = task
+        return task
+    }
+
+    private func clearRefill(id: Int) {
+        guard refillID == id else { return }
+        refilling = nil
+        refillingDelayed = false
+    }
+
+    private func refill(id: Int) async {
+        if refillID == id { refillingDelayed = false }
+        defer { clearRefill(id: id) }
         let started = generation
-        guard spare == nil, let fresh = try? await spawn() else { return }
-        if spare == nil, generation == started {
+        guard !Task.isCancelled, spare == nil, let fresh = try? await spawn() else { return }
+        if spare == nil, generation == started, !Task.isCancelled {
             spare = fresh
         } else {
             fresh.process.terminate()
@@ -326,8 +405,8 @@ public actor ClaudeCodeBrain: HarnessBrain {
         let text = object["result"] as? String
         let errors = (object["errors"] as? [Any])?.compactMap { $0 as? String }.joined(separator: "\n")
         let stderrText = String(decoding: stderr, as: UTF8.self)
-        let message = [text, errors, HarnessErrors.firstLine(stderrText)].compactMap { $0 }.first { !$0.isEmpty }
-            ?? (subtype == "success" ? "" : subtype)
+        let parts = [text, errors, HarnessErrors.firstLine(stderrText)].compactMap { $0 }.filter { !$0.isEmpty }
+        let message = parts.isEmpty ? (subtype == "success" ? "" : subtype) : parts.joined(separator: "\n")
         return HarnessErrors.classify(message, status: HarnessJSON.int(object["api_error_status"]), kind: .claudeCode,
                                       model: model, markers: .claude)
     }
@@ -344,7 +423,8 @@ public actor ClaudeCodeBrain: HarnessBrain {
         guard input != nil || cacheCreation != nil || cacheRead != nil || output != nil else { return nil }
         return BrainUsage(inputTokens: (input ?? 0) + (cacheCreation ?? 0) + (cacheRead ?? 0),
                           outputTokens: output ?? 0,
-                          cachedInputTokens: cacheRead ?? 0)
+                          cachedInputTokens: cacheRead ?? 0,
+                          cacheWriteInputTokens: cacheCreation ?? 0)
     }
 
     /// Turn duration from a `{"type":"result",…}` event (`duration_ms`), or nil when absent.

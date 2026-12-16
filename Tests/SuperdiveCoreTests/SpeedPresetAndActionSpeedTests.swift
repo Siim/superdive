@@ -7,7 +7,7 @@ import Testing
     @Test func defaultPresetResolvesBalancedModelEffortSizingAndSettlePerHarness() {
         for (harness, expectedModel, expectedEffort) in [
             (HarnessKind.claudeCode, "claude-sonnet-5-5", "low"),
-            (.codex, "gpt-6-sol", "low"),
+            (.codex, "gpt-6.3-astra", "low"),
             (.antigravity, "gemini-4-neon", "low"),
         ] {
             var service = ServiceSettings()
@@ -28,12 +28,14 @@ import Testing
             #expect(profile.preset == .default)
             #expect(profile.model == expectedModel, "\(harness)")
             #expect(profile.effort == expectedEffort, "\(harness)")
+            #expect(profile.speedTier == .standard, "\(harness)")
             #expect(profile.lookPixels == 1024)
             #expect(profile.glancePixels == 768)
             #expect(profile.locateDetail == .look)
             #expect(profile.verificationDetail == .glance)
             #expect(profile.settleQuietDuration == .milliseconds(85))
             #expect(profile.settleTimeout == .milliseconds(600))
+            #expect(!profile.summary(for: harness).contains("Fast"))
 
             let effectivePilot = service.effectivePilotSettings(from: pilot)
             #expect(effectivePilot.locateDetail == .look)
@@ -45,7 +47,7 @@ import Testing
     @Test func fastestPresetResolvesFasterModelLowEffortGlanceFramesAndShorterSettle() {
         for (harness, expectedModel, expectedEffort) in [
             (HarnessKind.claudeCode, "claude-haiku-5-5", "low"),
-            (.codex, "gpt-6-astra", "low"),
+            (.codex, "gpt-6.2-sol", "low"),
             (.antigravity, "gemini-4-hydrogen", "low"),
         ] {
             var service = ServiceSettings()
@@ -65,6 +67,9 @@ import Testing
             #expect(profile.preset == .fastest)
             #expect(profile.model == expectedModel, "\(harness)")
             #expect(profile.effort == expectedEffort, "\(harness)")
+            let expectedTier: BrainSpeedTier = harness == .antigravity ? .standard : .fast
+            #expect(profile.speedTier == expectedTier, "\(harness)")
+            #expect(profile.summary(for: harness).contains(", Fast,") == (expectedTier == .fast))
             #expect(profile.lookPixels == 768)
             #expect(profile.glancePixels == 768)
             #expect(profile.locateDetail == .glance)
@@ -95,6 +100,7 @@ import Testing
         service.speedPreset = .custom
         service.brainModel = "claude-opus-5-5"
         service.brainEffort = "high"
+        service.brainSpeedTier = .fast
         service.lookPixels = 1280
         service.glancePixels = 640
         service.settleQuietDuration = .milliseconds(115)
@@ -106,16 +112,20 @@ import Testing
         // Switching to `.fastest` then `.default` then back to `.custom` never loses custom values.
         service.speedPreset = .fastest
         #expect(service.effectiveBrainModel == "claude-haiku-5-5")
+        #expect(service.effectiveBrainSpeedTier == .fast)
         #expect(service.effectiveSettleQuietDuration == .milliseconds(40))
 
         service.speedPreset = .default
         #expect(service.effectiveBrainModel == "claude-sonnet-5-5")
+        #expect(service.effectiveBrainSpeedTier == .standard)
         #expect(service.effectiveSettleQuietDuration == .milliseconds(85))
 
         service.speedPreset = .custom
         let profile = service.resolvedSpeed(pilot: pilot)
         #expect(profile.model == "claude-opus-5-5")
         #expect(profile.effort == "high")
+        #expect(profile.speedTier == .fast)
+        #expect(profile.summary(for: .claudeCode).contains("Fast"))
         #expect(profile.lookPixels == 1280)
         #expect(profile.glancePixels == 640)
         #expect(profile.settleQuietDuration == .milliseconds(115))
@@ -131,7 +141,7 @@ import Testing
         service.speedPreset = .custom
         service.brainModel = "   "
         service.brainEffort = "  "
-        #expect(service.effectiveBrainModel == "gpt-6-sol")
+        #expect(service.effectiveBrainModel == "gpt-6.3-astra")
         #expect(service.effectiveBrainEffort == "low")
 
         service.brain = .antigravity
@@ -150,20 +160,48 @@ import Testing
         let fastClaude = BrainFactory.make(settings: claude, runner: runner) as? ClaudeCodeBrain
         #expect(fastClaude?.model == "claude-haiku-5-5")
         #expect(fastClaude?.effort == "low")
+        #expect(fastClaude?.speedTier == .fast)
+        #expect(fastClaude?.sessionFingerprint.speedTier == .fast)
 
         var codex = ServiceSettings()
         codex.brain = .codex
         codex.speedPreset = .fastest
         let fastCodex = BrainFactory.make(settings: codex, runner: runner) as? CodexBrain
-        #expect(fastCodex?.model == "gpt-6-astra")
+        #expect(fastCodex?.model == "gpt-6.2-sol")
         #expect(fastCodex?.effort == "low")
+        #expect(fastCodex?.speedTier == .fast)
+        #expect(fastCodex?.sessionFingerprint.speedTier == .fast)
 
         codex.speedPreset = .custom
-        codex.brainModel = "gpt-6-luna"
-        codex.brainEffort = "high"
+        codex.brainModel = "gpt-6.3-astra"
+        codex.brainEffort = "xhigh"
+        codex.brainSpeedTier = .ultrafast
         let customCodex = BrainFactory.make(settings: codex, runner: runner) as? CodexBrain
-        #expect(customCodex?.model == "gpt-6-luna")
-        #expect(customCodex?.effort == "high")
+        #expect(customCodex?.model == "gpt-6.3-astra")
+        #expect(customCodex?.effort == "xhigh")
+        #expect(customCodex?.speedTier == .ultrafast)
+        #expect(customCodex?.sessionFingerprint.speedTier == .ultrafast)
+    }
+
+    @Test func brainSpeedTierSupportAndMappingAcrossHarnesses() {
+        #expect(BrainSpeedTier.supported(for: .codex) == [.standard, .fast, .ultrafast])
+        #expect(BrainSpeedTier.supported(for: .claudeCode) == [.standard, .fast])
+        #expect(BrainSpeedTier.supported(for: .antigravity) == [.standard])
+
+        #expect(BrainSpeedTier.standard.codexServiceTier == nil)
+        #expect(BrainSpeedTier.fast.codexServiceTier == "priority")
+        #expect(BrainSpeedTier.ultrafast.codexServiceTier == "ultrafast")
+        #expect(!BrainSpeedTier.standard.claudeFastMode)
+        #expect(BrainSpeedTier.fast.claudeFastMode)
+        #expect(BrainSpeedTier.ultrafast.claudeFastMode)
+
+        #expect(BrainSpeedTier.ultrafast.effective(for: .codex) == .ultrafast)
+        #expect(BrainSpeedTier.ultrafast.effective(for: .claudeCode) == .fast)
+        #expect(BrainSpeedTier.fast.effective(for: .antigravity) == .standard)
+
+        #expect(BrainEffort.max < .ultra)
+        #expect(BrainEffort.higher("max", "ultra") == "ultra")
+        #expect(ServiceSettings().framesPerSecond == 60)
     }
 
     @Test func eyesGeometryEncodesLookFramesAtGlanceSizeForFastest() {
@@ -242,15 +280,15 @@ import Testing
 
         // Old JSON with default Codex settings (no `speedPreset` key) -> stays `.default`.
         let oldDefaultCodex = try JSONDecoder().decode(ServiceSettings.self, from: Data("""
-        {"brain":"codex","brainModel":"gpt-6-sol","brainEffort":"low"}
+        {"brain":"codex","brainModel":"gpt-6.3-astra","brainEffort":"low"}
         """.utf8))
         #expect(oldDefaultCodex.speedPreset == .default)
-        #expect(oldDefaultCodex.effectiveBrainModel == "gpt-6-sol")
+        #expect(oldDefaultCodex.effectiveBrainModel == "gpt-6.3-astra")
 
         // Old JSON with Codex harness only (no model key) -> stays `.default` with Codex's default model.
         let oldCodexOnly = try JSONDecoder().decode(ServiceSettings.self, from: Data(#"{"brain":"codex"}"#.utf8))
         #expect(oldCodexOnly.speedPreset == .default)
-        #expect(oldCodexOnly.brainModel == "gpt-6-sol")
+        #expect(oldCodexOnly.brainModel == "gpt-6.3-astra")
 
         // Old JSON with default Antigravity settings -> stays `.default`.
         let oldDefaultAntigravity = try JSONDecoder().decode(ServiceSettings.self, from: Data("""
@@ -272,11 +310,19 @@ import Testing
         #expect(oldCustomEffort.speedPreset == .custom)
         #expect(oldCustomEffort.effectiveBrainEffort == "high")
 
-        // Unknown future `speedPreset` falls back to `.default` without losing other keys.
+        // Old JSON with custom speedTier (no `speedPreset` key) -> migrates to `.custom` and preserves it.
+        let oldCustomTier = try JSONDecoder().decode(ServiceSettings.self, from: Data("""
+        {"brain":"codex","brainModel":"gpt-6.3-astra","brainEffort":"low","brainSpeedTier":"fast"}
+        """.utf8))
+        #expect(oldCustomTier.speedPreset == .custom)
+        #expect(oldCustomTier.effectiveBrainSpeedTier == .fast)
+
+        // Unknown future `speedPreset` and `brainSpeedTier` fall back cleanly without losing other keys.
         let futurePreset = try JSONDecoder().decode(ServiceSettings.self, from: Data("""
-        {"brain":"codex","speedPreset":"warp","framesPerSecond":30}
+        {"brain":"codex","speedPreset":"warp","brainSpeedTier":"ludicrous","framesPerSecond":30}
         """.utf8))
         #expect(futurePreset.speedPreset == .default)
+        #expect(futurePreset.brainSpeedTier == .standard)
         #expect(futurePreset.brain == .codex)
         #expect(futurePreset.framesPerSecond == 30)
 
@@ -286,6 +332,7 @@ import Testing
         saved.speedPreset = .fastest
         saved.brainModel = "gpt-6-luna"
         saved.brainEffort = "xhigh"
+        saved.brainSpeedTier = .ultrafast
         saved.lookPixels = 1200
         saved.glancePixels = 600
         saved.settleQuietDuration = .milliseconds(55)
@@ -316,16 +363,23 @@ import Testing
         }
         #expect(deliberate.glideDuration(forDistance: 100) >= .milliseconds(400))
         #expect(deliberate.glideDuration(forDistance: 5000) == .milliseconds(600))
-        #expect(balanced.glideDuration(forDistance: 100) <= .milliseconds(100))
-        #expect(balanced.glideDuration(forDistance: 5000) == .milliseconds(100))
+        #expect(balanced.glideDuration(forDistance: 100) <= .milliseconds(65))
+        #expect(balanced.glideDuration(forDistance: 5000) == .milliseconds(65))
         // Sub-point move is always zero.
         #expect(deliberate.glideDuration(forDistance: 0.5) == .zero)
         #expect(balanced.glideDuration(forDistance: 1.0) == .zero)
 
-        // Click hold, multi-click gap, typing interval, key tap, and inter-key delay.
+        // Post-move dwell, click hold, multi-click gap, typing interval, key tap, and inter-key delay.
+        #expect(deliberate.postMoveDwell == .milliseconds(25))
+        #expect(balanced.postMoveDwell == .milliseconds(18))
+        #expect(fast.postMoveDwell == .milliseconds(12))
+        #expect(deliberate.postMoveDwell > balanced.postMoveDwell)
+        #expect(balanced.postMoveDwell > fast.postMoveDwell)
+        #expect(fast.postMoveDwell > .zero)
+
         #expect(deliberate.clickHold > balanced.clickHold)
         #expect(balanced.clickHold > fast.clickHold)
-        #expect(fast.clickHold > .zero)
+        #expect(fast.clickHold == .milliseconds(15))
 
         #expect(deliberate.multiClickGap > balanced.multiClickGap)
         #expect(balanced.multiClickGap > fast.multiClickGap)
@@ -350,6 +404,7 @@ import Testing
             let reduced = speed.pacing(reduceMotion: true)
             #expect(reduced.reduceMotion)
             #expect(reduced.glideDuration(forDistance: 1500) == .zero, "\(speed) glide must be zero under Reduce Motion")
+            #expect(reduced.postMoveDwell == normal.postMoveDwell)
             #expect(reduced.clickHold == normal.clickHold)
             #expect(reduced.multiClickGap == normal.multiClickGap)
             #expect(reduced.typingInterval == normal.typingInterval)

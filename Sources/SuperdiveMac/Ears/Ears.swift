@@ -425,6 +425,21 @@ public actor Ears: Overhearing {
         return listening.pendingSpeech || listening.sentSinceCommit
     }
 
+    /// Replaces the active microphone session's speech-recognition keyterms: sends `update_keyterms` on the live
+    /// Scribe socket when one is connected, drops any unused spare created with the previous keyterms, and keeps
+    /// the updated list for future reconnects.
+    public func updateKeyterms(_ terms: [String]) async {
+        guard let current = listening, !current.stopping else { return }
+        guard current.config.keyterms != terms else { return }
+        listening?.config.keyterms = terms
+        if let session = current.session as? ScribeSession {
+            await session.updateKeyterms(terms)
+        } else if current.session == nil, let spare = current.spare {
+            listening?.spare = nil
+            await spare.close()
+        }
+    }
+
     /// Stop during a task, with the open mic staying open: the words in flight never run. Their socket closes without a
     /// commit (and their partial goes), every chunk captured before now is dropped (also those still queued behind a
     /// socket that is connecting), and while the user is still talking the rest of that speech is dropped too, up to
@@ -536,6 +551,7 @@ public actor Ears: Overhearing {
         }
         let started = ContinuousClock.now
         let session: any SpeechSession
+        let initialKeyterms = current.config.keyterms
         do {
             if let spare = current.spare {
                 listening?.spare = nil
@@ -573,6 +589,12 @@ public actor Ears: Overhearing {
         }
         listening?.tasks.append(pump)
         watchIdle(id: id, token: token)
+        if let latestKeyterms = listening?.config.keyterms,
+           latestKeyterms != initialKeyterms,
+           let scribeSession = session as? ScribeSession {
+            await scribeSession.updateKeyterms(latestKeyterms)
+            guard listening?.id == id, listening?.sessionToken == token else { return nil }
+        }
         return session
     }
 

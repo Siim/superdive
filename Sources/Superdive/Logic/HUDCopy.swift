@@ -22,6 +22,8 @@ enum HUDCopy {
     static let planning = "Planning your request…"
     static let paused = "You're in control."
     static let pausedDetail = "Superdive will look at the screen again before it continues."
+    static let pausedReviewWaiting = "Review waiting — Resume to answer"
+    static let showReview = "Show review"
     static let correctionPrompt = "What should change?"
     static let correctionPlaceholder = "Type a correction…"
     static let requestPlaceholder = "What should Superdive do?"

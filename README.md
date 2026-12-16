@@ -6,13 +6,14 @@
 
 | Part | What it does |
 |---|---|
-| **Ears**: ElevenLabs Scribe v3 Live | Streams your voice (and, if you turn it on, your computer's audio) to text in about 150 ms |
+| **Ears**: ElevenLabs Scribe v3 Live | Streams your voice (with primary + secondary language or automatic multilingual code-switching, plus optional computer audio) to text in about 150 ms |
 | **Reflexes**: TypeSafe Jev | Fast typed decisions over a live view of the screen: where is the target, is it visible, is the step done, is the screen ready, is the action risky. Each decision takes about 200 ms |
-| **Brain**: Claude Code, Codex or Antigravity | Your own frontier model plans multi-step tasks and writes every piece of text. Jev picks the box; the Brain writes what goes in it |
-| **Eyes**: ScreenCaptureKit | 24 fps capture with hardware JPEG in about 2 ms, sent only when a decision needs a frame |
+| **Brain**: Claude Code, Codex or Antigravity | Your own frontier model plans multi-step tasks and writes every piece of text (with Fast and Ultrafast speed tiers on Codex, and Fast mode on Claude Code). Jev picks the box; the Brain writes what goes in it |
+| **Eyes**: ScreenCaptureKit | 60 fps capture with hardware JPEG in about 2 ms, sent only when a decision needs a frame |
 | **Hands**: CGEvent + Accessibility | Clicks land at the centre of the real control under Jev's box |
+| **Voice & captions**: ElevenLabs v4 + floating subtitles | Optional streaming spoken replies (`eleven_v4_turbo`) and Skydive-style bottom-center floating subtitles (customizable by voice in English or Estonian) |
 
-Simple commands ("open Safari", "click Compose", "scroll down", "press command N") skip the Brain and finish in about one Jev round trip. Multi-step tasks call the Brain once, then run at Jev speed.
+Simple commands ("open Safari", "click Compose", "scroll down", "press command N") skip the Brain and finish in about one Jev round trip. Multi-step tasks call the Brain once, then run at Jev speed. Superdive also pairs directly with a running [T3 Code](docs/user-guide.md#t3-code) server (via pairing URL, auth code or on-screen QR scan) so you can list, start and steer T3 Code threads by voice.
 
 ## Guides
 

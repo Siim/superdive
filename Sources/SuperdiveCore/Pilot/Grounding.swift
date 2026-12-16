@@ -131,15 +131,39 @@ public enum Grounding {
         !LabelMatch(target).content.isDisjoint(with: LabelMatch.keys(label ?? ""))
     }
 
-    /// Whether a hit-test at `chosen`'s centre found `chosen`: the same frame, or the control whose label `chosen` is
-    /// (a link around its text: containing it, at most 4 times its area, its own label fitting `target`). Anything
-    /// else there means a click wouldn't land on `chosen`: a sheet, a toolbar or another window covering it, a
-    /// different control inside it, or a status item hidden behind the notch where AX still places it.
+    /// Roles that are passive visual content inside an enclosing control (e.g. an `AXButton`'s inner text or icon in
+    /// Electron/Chromium) rather than a separate interactive control covering it.
+    static let passiveChildRoles: Set<String> = ["AXStaticText", "AXImage"]
+    static let passiveWrapperRoles: Set<String> = ["AXGroup", "AXUnknown"]
+
+    /// Whether a hit-test at `chosen`'s centre found `chosen`: the same frame, the control whose label `chosen` is
+    /// (a link or button around its text: containing it within 2 pt rounding tolerance, at most 4 times its area, its
+    /// own label fitting `target`), or `chosen`'s own passive inner child (`AXStaticText`, `AXImage`, or unlabelled
+    /// `AXGroup`/`AXUnknown`) inside `chosen`'s frame (within 2 pt rounding tolerance) in the same app without
+    /// contradicting `target`. Anything else there means a click wouldn't land on `chosen`: a sheet, a toolbar or
+    /// another window covering it, a different control inside it, or a status item hidden behind the notch where AX
+    /// still places it.
     public static func lands(_ hit: UIElement, on chosen: UIElement, target: String) -> Bool {
         if hit.frame == chosen.frame { return true }
         let area = { (rect: CGRect) in rect.width * rect.height }
-        return hit.frame.contains(chosen.frame) && area(hit.frame) <= 4 * area(chosen.frame)
-            && LabelMatch(target).score(label: hit.label) > 0
+        let match = LabelMatch(target)
+        let hitLabel = hit.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasHitLabel = !(hitLabel?.isEmpty ?? true)
+        if hit.ownerBundleID == chosen.ownerBundleID,
+           hit.frame.insetBy(dx: -2, dy: -2).contains(chosen.frame),
+           area(hit.frame) <= 4 * area(chosen.frame),
+           match.score(label: hit.label) > 0 {
+            return true
+        }
+        if !passiveChildRoles.contains(chosen.role),
+           hit.frame.width > 0, hit.frame.height > 0,
+           chosen.frame.insetBy(dx: -2, dy: -2).contains(hit.frame),
+           hit.ownerBundleID == chosen.ownerBundleID,
+           !match.contradicts(hit.label) {
+            if passiveChildRoles.contains(hit.role) { return true }
+            if passiveWrapperRoles.contains(hit.role), !hasHitLabel { return true }
+        }
+        return false
     }
 
     /// Which control found by label to act on when Jev gave no usable box.
@@ -159,6 +183,34 @@ public enum Grounding {
         let full = candidates.filter { fit($0, match) >= fullFit - tolerance }
         guard let first = full.first else { return .none }
         return full.count == 1 ? .one(first) : .several
+    }
+
+    /// Minimum superset score for `chooseWindowFallback(byLabel:target:)` to accept a window control whose aria-label
+    /// adds concise context around every content word of `target` (e.g. "Send message (⌘↩)" → 0.79 for "the Send
+    /// button", "New thread in skyclone" → 0.82 for "the New Thread button").
+    public static let strongSupersetFit = 0.78
+
+    /// Window-button fallback when Jev gives no usable box: excludes `AXMenuBarItem` unless the description names or
+    /// may name a menu-bar item, checks exact/full fits first (`>= fullFit`), and only if none exist falls back to
+    /// strong superset fits (`!match.content.isEmpty`, `>= strongSupersetFit`, covering every content word of `target`).
+    public static func chooseWindowFallback(byLabel candidates: [UIElement], target: String) -> LabelChoice {
+        let match = LabelMatch(target)
+        let allowMenuBar = match.mentionsMenuBar || match.mayNameMenuBarItem
+        let eligible = allowMenuBar ? candidates : candidates.filter { $0.role != "AXMenuBarItem" }
+        let scored = eligible.map { element -> (element: UIElement, fit: Double) in
+            let score = element.role == "AXMenuBarItem" ? fit(element, match) : match.score(label: element.label)
+            return (element, score)
+        }
+        let full = scored.filter { $0.fit >= fullFit - tolerance }
+        if let first = full.first {
+            return full.count == 1 ? .one(first.element) : .several
+        }
+        guard !match.content.isEmpty else { return .none }
+        let superset = scored.filter {
+            $0.fit >= strongSupersetFit - tolerance && match.coversContent(label: $0.element.label)
+        }
+        guard let first = superset.first else { return .none }
+        return superset.count == 1 ? .one(first.element) : .several
     }
 
     static let labelMargin = 0.1

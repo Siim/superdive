@@ -148,7 +148,7 @@ final class GatedSession: BrainSession, @unchecked Sendable {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 for beat in beats {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled && !ended.get() { break }
                     switch beat {
                     case .step(let step): continuation.yield(.step(step))
                     case .replace(let index, let step): continuation.yield(.replace(index: index, step))

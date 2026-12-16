@@ -3,8 +3,8 @@ import Foundation
 /// Picks the installed app a spoken or typed name means.
 ///
 /// Tiers, first hit wins: an exact match, then a prefix match ("note" → "Notes"), then a token match where every
-/// query word starts a word of the name ("chrome" → "Google Chrome"). Case, diacritics, a trailing ".app" and extra
-/// spaces are ignored. Within a tier, several hits are resolved to the one with the fewest words
+/// query word starts a word of the name ("chrome" → "Google Chrome"). Case, diacritics, punctuation, a trailing
+/// ".app" and extra spaces are ignored. Within a tier, several hits are resolved to the one with the fewest words
 /// ("chrome" → "Google Chrome" over "Google Chrome Canary"). A remaining tie is ambiguous and returns nil.
 public func fuzzyMatchApp(_ query: String, in names: [String]) -> String? {
     let wanted = AppNameKey(query)
@@ -39,7 +39,7 @@ struct AppNameKey {
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasSuffix(".app") { text.removeLast(4) }
-        let words = text.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" || $0 == "." })
+        let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
         tokens = words
         normalized = words.joined(separator: " ")

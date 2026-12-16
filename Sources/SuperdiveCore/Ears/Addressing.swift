@@ -23,37 +23,81 @@ public enum VoiceMode: String, Sendable, Equatable, Codable, CaseIterable {
 }
 
 /// A short spoken command that acts at once while a task runs, with no addressee check: stopping or pausing is never
-/// the wrong way to be safe.
+/// the wrong way to be safe, and standalone resume phrases ("resume", "continue", "go ahead") resume a paused task
+/// when no review card is waiting.
 public enum SpokenControl: Sendable, Equatable {
     case stop
     case pause
+    case resume
 
     /// The control that `utterance` is (the whole utterance, punctuation and case ignored), or nil. Panic comes out in
     /// many ways ("stop stop stop", "no, stop", "okay stop please", "wait a second"): an utterance counts when every
-    /// word is a stop or wait word or a filler around one. A stop word wins over a wait word. Anything else in it ("stop
-    /// the music", "wait for the page") makes it a request.
+    /// word is a stop or wait word or a filler around one. A stop word wins over a wait word. Resume phrases are
+    /// matched strictly as standalone short utterances (at most 4 words, fillers stripped) so requests like
+    /// "continue to checkout" or "go ahead and open Mail" never collide. Anything else in it ("stop the music",
+    /// "wait for the page") makes it a request.
     public static func parse(_ utterance: String) -> SpokenControl? {
         let words = EchoFilter.normalized(utterance)
+        guard !words.isEmpty else { return nil }
         let phrase = words.joined(separator: " ")
         if stopPhrases.contains(phrase) { return .stop }
         if pausePhrases.contains(phrase) { return .pause }
-        guard !words.isEmpty, words.count <= 6,
-              words.allSatisfy({ stopWords.contains($0) || pauseWords.contains($0) || fillers.contains($0) }) else {
-            return nil
+        if words.count <= 6,
+           words.allSatisfy({ stopWords.contains($0) || pauseWords.contains($0) || fillers.contains($0) }) {
+            if words.contains(where: stopWords.contains) { return .stop }
+            if words.contains(where: pauseWords.contains) { return .pause }
         }
-        if words.contains(where: stopWords.contains) { return .stop }
-        if words.contains(where: pauseWords.contains) { return .pause }
+        if words.count <= 4, isResume(words) { return .resume }
         return nil
     }
 
-    static let stopPhrases: Set<String> = ["never mind", "nevermind"]
-    static let pausePhrases: Set<String> = ["one second", "one sec", "one moment", "one minute", "just a second",
-                                            "just a sec", "just a moment", "just a minute"]
-    static let stopWords: Set<String> = ["stop", "cancel", "abort"]
-    static let pauseWords: Set<String> = ["wait", "pause", "hold", "hang"]
+    private static func isResume(_ words: [String]) -> Bool {
+        var slice = words[...]
+        while let first = slice.first, resumeLeadingFillers.contains(first) {
+            slice = slice.dropFirst()
+        }
+        while let last = slice.last, resumeTrailingFillers.contains(last) {
+            slice = slice.dropLast()
+        }
+        guard !slice.isEmpty else { return false }
+        return resumePhrases.contains(slice.joined(separator: " "))
+    }
+
+    static let stopPhrases: Set<String> = [
+        "never mind", "nevermind",
+        "ära tee", "jäta pooleli", "unusta ära",
+    ]
+    static let pausePhrases: Set<String> = [
+        "one second", "one sec", "one moment", "one minute", "just a second",
+        "just a sec", "just a moment", "just a minute",
+        "üks hetk", "hetkeks", "oota hetk", "üks sekund", "oota korra", "üks moment",
+    ]
+    static let resumePhrases: Set<String> = [
+        "resume", "continue", "go ahead", "keep going", "carry on", "resume task", "keep working",
+        "jätka", "mine edasi", "lase edasi", "tee edasi",
+    ]
+    static let resumeLeadingFillers: Set<String> = [
+        "okay", "ok", "please", "hey", "superdive", "now", "just",
+        "okei", "palun", "kuule", "nüüd", "kohe",
+    ]
+    static let resumeTrailingFillers: Set<String> = [
+        "please", "now", "superdive",
+        "palun", "kohe", "nüüd",
+    ]
+    static let stopWords: Set<String> = [
+        "stop", "cancel", "abort",
+        "peata", "stopp", "katkesta", "lõpeta", "tühista", "seis",
+    ]
+    static let pauseWords: Set<String> = [
+        "wait", "pause", "hold", "hang",
+        "oota", "paus", "hoia",
+    ]
     /// Words said around a stop or wait that don't make it a request.
-    static let fillers: Set<String> = ["no", "please", "okay", "ok", "oh", "hey", "just", "now", "it", "that", "on", "a",
-                                       "one", "second", "sec", "minute", "moment", "superdive"]
+    static let fillers: Set<String> = [
+        "no", "please", "okay", "ok", "oh", "hey", "just", "now", "it", "that", "on", "a",
+        "one", "second", "sec", "minute", "moment", "superdive",
+        "ei", "palun", "okei", "kuule", "kohe", "korra", "hetk", "nüüd", "see", "seda",
+    ]
 }
 
 /// The wake phrase: "Superdive, open Notes" or "Hey Superdive open Notes".

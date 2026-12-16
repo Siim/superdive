@@ -18,6 +18,7 @@ struct OverlayView: View {
 
     var body: some View {
         let localDisplay = CGRect(origin: .zero, size: screen.size)
+        let reduce = reduceMotionOverride ?? reduceMotion
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.drawings.isEmpty {
@@ -28,6 +29,7 @@ struct OverlayView: View {
                                 drawing: localDrawing(entry.drawing),
                                 display: localDisplay,
                                 isHovered: model.hoveredDrawingID == entry.id,
+                                textStyle: model.textStyle,
                                 onTextSize: { size in model.setMeasuredTextSize(size, for: entry.id) }
                             )
                             .id(entry.id)
@@ -35,7 +37,7 @@ struct OverlayView: View {
                         }
                     }
                 }
-                .animation(reduceMotion ? .easeOut(duration: 0.1) : .easeOut(duration: 0.14), value: model.drawings.map(\.id))
+                .animation(reduce ? .easeOut(duration: 0.1) : .easeOut(duration: 0.14), value: model.drawings.map(\.id))
             }
             if let clip = model.clipRegion {
                 let localClip = VisibleRegionShape.localRects(from: clip, inScreen: screen)
@@ -75,6 +77,28 @@ struct OverlayView: View {
                 )
                 .id(annotation.id)
             }
+            ZStack(alignment: .topLeading) {
+                if let subtitle = model.subtitle,
+                   SubtitleLayout.showsSubtitle(on: screen, screens: screens, anchor: model.subtitleScreenAnchor) {
+                    SubtitleBannerView(
+                        subtitle: subtitle,
+                        textStyle: model.textStyle,
+                        display: localDisplay,
+                        reduceMotionOverride: reduceMotionOverride,
+                        increasedContrastOverride: increasedContrastOverride
+                    )
+                    .id(subtitle.id)
+                    .transition(
+                        reduce
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom))
+                    )
+                }
+            }
+            .animation(
+                reduce ? .easeOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.86),
+                value: model.subtitle?.id
+            )
         }
         .frame(width: screen.width, height: screen.height, alignment: .topLeading)
         .allowsHitTesting(false)
@@ -109,6 +133,7 @@ struct OverlayDrawingView: View {
     let drawing: OverlayDrawing
     let display: CGRect
     let isHovered: Bool
+    var textStyle = OnScreenTextStyle()
     var onTextSize: (CGSize) -> Void = { _ in }
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -178,7 +203,7 @@ struct OverlayDrawingView: View {
             }
             if let label = drawing.label, !label.isEmpty {
                 let labelRect = AnnotationLayout.label(size: labelSize, ring: frame, display: display)
-                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong)
+                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong, textStyle: textStyle)
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { labelSize = $0 }
                     .offset(x: labelRect.minX, y: labelRect.minY)
             }
@@ -203,7 +228,7 @@ struct OverlayDrawingView: View {
                 .offset(x: frame.minX, y: frame.minY)
             if let label = drawing.label, !label.isEmpty {
                 let labelRect = AnnotationLayout.label(size: labelSize, ring: frame, display: display)
-                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong)
+                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong, textStyle: textStyle)
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { labelSize = $0 }
                     .offset(x: labelRect.minX, y: labelRect.minY)
             }
@@ -258,7 +283,7 @@ struct OverlayDrawingView: View {
 
             if let label = drawing.label, !label.isEmpty {
                 let labelRect = DrawingLayout.arrowLabelRect(start: start, end: end, size: labelSize, display: display)
-                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong)
+                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong, textStyle: textStyle)
                     .onGeometryChange(for: CGSize.self) { $0.size } action: {
                         labelSize = $0
                         onTextSize($0)
@@ -283,7 +308,7 @@ struct OverlayDrawingView: View {
             if let label = drawing.label, !label.isEmpty {
                 let bounds = DrawingLayout.visualBounds(of: drawing, display: display)
                 let labelRect = AnnotationLayout.label(size: labelSize, ring: bounds, display: display)
-                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong)
+                DrawingLabelPill(text: label, borderColor: primaryColor, strong: strong, textStyle: textStyle)
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { labelSize = $0 }
                     .offset(x: labelRect.minX, y: labelRect.minY)
             }
@@ -294,7 +319,7 @@ struct OverlayDrawingView: View {
     private func textCalloutView(anchor: CGRect) -> some View {
         let text = drawing.label ?? ""
         let cardRect = DrawingLayout.textCalloutRect(anchor: anchor, size: labelSize, display: display)
-        DrawingLabelPill(text: text, borderColor: primaryColor, strong: strong, lineLimit: 6, fontSize: 13.5)
+        DrawingLabelPill(text: text, borderColor: primaryColor, strong: strong, lineLimit: 6, fontSize: 13.5, textStyle: textStyle)
             .onGeometryChange(for: CGSize.self) { $0.size } action: {
                 labelSize = $0
                 onTextSize($0)
@@ -310,20 +335,32 @@ struct DrawingLabelPill: View {
     let strong: Bool
     var lineLimit: Int = 3
     var fontSize: CGFloat = 13
+    var textStyle = OnScreenTextStyle()
 
     var body: some View {
+        let resolved = textStyle.resolved(
+            defaultBackground: OnScreenTextStyle.defaultOverlayBackground,
+            defaultFontSize: Double(fontSize)
+        )
+        let resolvedFontSize = CGFloat(resolved.fontSize)
+        let maxWidth = max(320, resolvedFontSize * 24)
+        let fill: Color = if let background = resolved.backgroundColor {
+            background.swiftUIColor
+        } else {
+            Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: strong ? 1 : 0.96)
+        }
         Text(text)
-            .font(.system(size: fontSize, weight: .medium))
-            .foregroundStyle(.white)
+            .font(.system(size: resolvedFontSize, weight: .medium))
+            .foregroundStyle(resolved.textColor.swiftUIColor)
             .lineLimit(lineLimit)
             .multilineTextAlignment(.leading)
-            .frame(maxWidth: 320, alignment: .leading)
+            .frame(maxWidth: maxWidth, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 11)
             .padding(.vertical, 7)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: strong ? 1 : 0.96))
+                    .fill(fill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)

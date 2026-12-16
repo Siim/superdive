@@ -67,11 +67,20 @@ enum HarnessLocator {
 // MARK: - Private workspace
 
 /// A private 0700 temporary folder: `cwd` is the CLI's empty working directory, `io` holds schema, output
-/// and image files. Removed when the call returns.
+/// and image files. Ephemeral workspaces are removed when the call returns; stable workspaces (`isStable == true`)
+/// are reused across server restarts so the CLI's `<environment_context><cwd>` stays cache-stable.
 struct HarnessWorkspace: Sendable {
     let root: URL
     let cwd: URL
     let io: URL
+    let isStable: Bool
+
+    init(root: URL, cwd: URL, io: URL, isStable: Bool = false) {
+        self.root = root
+        self.cwd = cwd
+        self.io = io
+        self.isStable = isStable
+    }
 
     static func make(in base: URL = FileManager.default.temporaryDirectory) throws -> HarnessWorkspace {
         let manager = FileManager.default
@@ -91,7 +100,32 @@ struct HarnessWorkspace: Sendable {
         return workspace
     }
 
-    func remove() { try? FileManager.default.removeItem(at: root) }
+    /// A deterministic private 0700 workspace (`Superdive-brain/<name>/cwd` and `io`), reused across server restarts.
+    static func makeStable(named name: String, in base: URL = FileManager.default.temporaryDirectory) throws -> HarnessWorkspace {
+        let manager = FileManager.default
+        let parent = base.appendingPathComponent("Superdive-brain", isDirectory: true)
+        let root = parent.appendingPathComponent(name, isDirectory: true)
+        let workspace = HarnessWorkspace(root: root, cwd: root.appendingPathComponent("cwd", isDirectory: true),
+                                         io: root.appendingPathComponent("io", isDirectory: true), isStable: true)
+        do {
+            for dir in [parent, root, workspace.cwd, workspace.io] {
+                if let attrs = try? manager.attributesOfItem(atPath: dir.path),
+                   (attrs[.type] as? FileAttributeType) != .typeDirectory {
+                    try manager.removeItem(at: dir)
+                }
+                try manager.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            }
+        } catch {
+            throw SuperdiveError.brain("Couldn't create a private working folder.")
+        }
+        return workspace
+    }
+
+    func remove() {
+        guard !isStable else { return }
+        try? FileManager.default.removeItem(at: root)
+    }
 
     /// Writes a file only this user can read.
     func write(_ data: Data, named name: String) throws -> URL {
@@ -122,21 +156,30 @@ struct HarnessErrorMarkers: Sendable {
 
     static let claude = HarnessErrorMarkers(
         auth: ["Not logged in", "/login", "Invalid API key", "OAuth token", "authentication_error"],
-        limit: ["usage limit", "rate limit", "limit reached"],
+        limit: ["usage limit", "rate limit", "rate_limit_error", "limit reached", "hit your limit"],
         overload: ["overloaded", "529"],
-        model: ["model_not_found", "not_found_error", "model not found", "issue with the selected model"])
+        model: [
+            "model_not_found", "not_found_error", "model not found", "issue with the selected model",
+            "invalid model", "unsupported model", "unknown model", "not available", "does not have access",
+        ])
 
     static let codex = HarnessErrorMarkers(
         auth: ["401", "Unauthorized", "Not logged in"],
-        limit: ["usage limit", "rate limit", "429"],
+        limit: ["usage limit", "rate limit", "rate_limit_error", "hit your limit", "usageLimitExceeded", "rateLimitExceeded", "429"],
         overload: ["overloaded"],
-        model: ["model_not_found", "modelNotFound", "model not found", "does not exist", "not supported"])
+        model: [
+            "model_not_found", "modelNotFound", "model not found", "does not exist", "not supported",
+            "invalid model", "unsupported model", "unknown model", "not available", "does not have access",
+        ])
 
     static let antigravity = HarnessErrorMarkers(
-        auth: ["not logged in", "unauthenticated", "sign in", "401", "403"],
-        limit: ["quota", "rate limit", "resource_exhausted", "429"],
+        auth: ["not logged in", "unauthenticated", "sign in", "401"],
+        limit: ["quota", "rate limit", "rate_limit_error", "hit your limit", "resource_exhausted", "429"],
         overload: ["overloaded", "unavailable", "503"],
-        model: ["model not found", "unknown model", "invalid model"])
+        model: [
+            "model not found", "unknown model", "invalid model", "unsupported model",
+            "not available", "does not have access",
+        ])
 }
 
 enum HarnessErrors {
@@ -146,10 +189,13 @@ enum HarnessErrors {
                          markers: HarnessErrorMarkers) -> SuperdiveError {
         func has(_ list: [String]) -> Bool { list.contains { message.localizedCaseInsensitiveContains($0) } }
         let name = kind.label
-        if [401, 403].contains(status ?? 0) || has(markers.auth) { return .harnessSignedOut(name) }
+        if status == 401 || has(markers.auth) { return .harnessSignedOut(name) }
         if status == 429 || has(markers.limit) { return .brain("\(name) hit its usage limit. Try again later or switch the Brain.") }
         if status == 529 || has(markers.overload) { return .brain("\(name) is overloaded. Try again in a moment.") }
         if has(markers.model) { return .brain("\(name) can't use the model \(safe(model, limit: 60)). Pick another in Settings.") }
+        if status == 403 || (kind == .antigravity && message.localizedCaseInsensitiveContains("403")) {
+            return .harnessSignedOut(name)
+        }
         if has(markers.network) { return .brain("\(name) can't reach the network.") }
         let line = firstLine(message)
         return .brain(line.isEmpty ? "\(name) stopped without a plan." : "\(name): \(safe(line, limit: 200))")
@@ -172,6 +218,45 @@ enum HarnessErrors {
         case ProcessFailure.outputTooLarge: SuperdiveError.invalidOutput("\(kind.label) wrote too much output.")
         default: SuperdiveError.brain("\(kind.label) couldn't be started.")
         }
+    }
+}
+
+extension SuperdiveError {
+    /// Whether retrying or re-planning the Brain turn cannot fix this failure (such as a missing/signed-out CLI,
+    /// invalid/unsupported model, usage limit, missing permission or key, or an explicit refusal).
+    public var isNonRetryableBrainError: Bool {
+        switch self {
+        case .harnessMissing, .harnessSignedOut, .permission, .refused, .missingKey:
+            true
+        case .brain(let message):
+            Self.isNonRetryableBrainMessage(message)
+        case .jev, .scribe, .invalidOutput, .timeout:
+            false
+        }
+    }
+
+    /// Whether a Brain error message indicates a permanent configuration or account failure rather than a transient
+    /// interruption.
+    public static func isNonRetryableBrainMessage(_ message: String) -> Bool {
+        let markers = [
+            "can't use the model",
+            "pick another in settings",
+            "pick one in settings",
+            "model name isn't valid",
+            "model_not_found",
+            "model not found",
+            "usage limit",
+            "api key",
+            "not signed in",
+            "signed out",
+            "logged out",
+            "not logged in",
+            "isn't installed",
+        ]
+        if markers.contains(where: { message.localizedCaseInsensitiveContains($0) }) {
+            return true
+        }
+        return message.range(of: #"\bsign in\b"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 }
 

@@ -164,6 +164,14 @@ public actor Pilot {
     private var lastPickedControl: (target: String, chosen: String)?
     /// True when the current run was answered via a zero-action quick Jev follow-up (never shadows `recent`).
     private var answeredQuickly = false
+    /// True when the current run terminated immediately due to a non-retryable Brain configuration/account error
+    /// (invalid model, signed out, quota/usage limit, missing CLI/key): skips polluting `recentTasks`.
+    private var fatalBrainError = false
+    /// Prioritized installed app names for the current run (candidate matches first, deduplicated up to
+    /// `BrainPrompt.maxInstalledApps`).
+    private var taskInstalledApps: [String] = []
+    /// True when the current run repeats a recent failed or zero-step request within 120 s (or is a correction).
+    private var isRepeatedRequest = false
     private var usage = Usage()
     /// Effort for Brain calls in this task (from Jev's complexity score when routed, or "think hard" when the Router is
     /// skipped or unavailable); nil means the harness default.
@@ -315,6 +323,8 @@ public actor Pilot {
     private var telemetryTask: Task<Void, Never>?
     /// Carried warm session slot (120 s idle TTL by default) for `.done` follow-up reuse.
     private let warmPool: WarmBrainSessionPool
+    /// Maximum turns accumulated on a carried warm session before the next task starts a fresh conversation.
+    static let maxWarmCarryOverTurns = 8
     /// Bumped on every invalidation (lock, sleep, mute, settings/instructions change, stop, forget): a session opened
     /// before an invalidation is never parked into `warmPool` when its task ends.
     private var warmGeneration = 0
@@ -766,7 +776,7 @@ public actor Pilot {
             let step = command.step
             guard SpeculationPrefix.isSideEffectFree(step) else { return }
             // Speculative execution requires active screen capture.
-            guard let (observation, place) = try? await brainObservation(after: nil, detail: settings.locateDetail) else { return }
+            guard let (observation, place) = try? await brainObservation(after: nil, detail: .glance) else { return }
             guard !superseded() else { return }
             let front: AppInfo? = if let seen = observation.app { seen } else { await ports.accessibility.frontmostApp() }
             let window: String? = if let seen = observation.window { seen } else { await ports.accessibility.focusedWindowTitle() }
@@ -806,7 +816,9 @@ public actor Pilot {
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
         let after = carriedOver.last?.finishedAt
-        guard let (observation, place) = try? await brainObservation(after: after, detail: settings.locateDetail) else { return }
+        let specDetail = Self.cappedDetail(ports.brain.preferredImageDetail(isFirstSessionTurn: true, sharpLook: false),
+                                           maxDetail: settings.locateDetail)
+        guard let (observation, place) = try? await brainObservation(after: after, detail: specDetail) else { return }
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
@@ -827,9 +839,11 @@ public actor Pilot {
         }
         let recent = recentTasks()
         let prefixHistory = carriedOver.map { HistoryEntry("Done: \($0.step.summary)") }
+        let specInstalledApps = Self.prioritizedInstalledApps(for: task, from: apps)
         let request = BrainRequest(task: task, observation: observation, history: prefixHistory, heard: heard,
                                    effort: effort, instructions: instructions,
-                                   recent: recent, memory: memory)
+                                   recent: recent, memory: memory,
+                                   installedApps: specInstalledApps)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: Self.isRaisedEffort(request.effort), emit: emitter)
         let look = TurnLook(frame: observation.frame, window: await windowFrame)
@@ -1398,6 +1412,9 @@ public actor Pilot {
         lastActedLabel = nil
         lastPickedControl = nil
         answeredQuickly = false
+        fatalBrainError = false
+        taskInstalledApps = []
+        isRepeatedRequest = false
         let isCorrection = (asked != request) || (task != nil && lastRun?.task == task)
         var effectiveOrigin = origin
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
@@ -1487,7 +1504,7 @@ public actor Pilot {
             diagnosticsRun = nil
             await run.sink.flush()
         }
-        if !ranMemoryCommand && !answeredQuickly {
+        if !ranMemoryCommand && !answeredQuickly && !fatalBrainError {
             remember(TaskCorrection.asked(original: asked, corrections: appliedSteers), outcome: outcome,
                      task: task, origin: taskOrigin)
         }
@@ -1506,6 +1523,8 @@ public actor Pilot {
             let apps = await ports.apps.appNames()
             let (task, deep) = Self.deepRequest(request)
             let normalized = Grammar.normalize(request)
+            taskInstalledApps = Self.prioritizedInstalledApps(for: task, from: apps)
+            isRepeatedRequest = isCorrection || detectRepeatedRequest(task)
             if settings.backgroundMode, let stage = ports.stage {
                 await chooseInitialVenue(for: request, apps: apps, stage: stage)
             }
@@ -1643,6 +1662,7 @@ public actor Pilot {
             return .failed(limit.message)
         } catch let error as SuperdiveError {
             recordPendingSendBlocked()
+            if error.isNonRetryableBrainError { fatalBrainError = true }
             return Task.isCancelled ? stopped() : .failed(error.description)
         } catch let error as PlanError {
             recordPendingSendBlocked()
@@ -1684,8 +1704,16 @@ public actor Pilot {
         feed = nil
         activeTurn = nil
         if answeredQuickly, session == nil { return }
+        if session == nil, case .done = outcome, !touchedSensitive, !ranMemoryCommand, !Task.isCancelled, turns == 0 {
+            if isSensitive(await ports.accessibility.frontmostApp(), owners: []) {
+                touchedSensitive = true
+                await warmPool.clear()
+            }
+            return
+        }
         guard case .done = outcome, turns > 0, venue == .foreground, !touchedSensitive, !ranMemoryCommand, !Task.isCancelled,
               sessionGeneration == warmGeneration, let currentSession = session, currentSession.supportsWarmCarryOver,
+              sessionTurnsStarted < Self.maxWarmCarryOverTurns,
               !lastFeedFailed, lastFeedEnded else {
             await closeSession(draining: !Task.isCancelled)
             await warmPool.clear()
@@ -1717,7 +1745,9 @@ public actor Pilot {
         sessionTurnMap = [:]
         telemetryTask?.cancel()
         telemetryTask = nil
-        await warmPool.store(currentSession, key: warmSessionKey(effort: taskEffort))
+        await warmPool.store(currentSession,
+                             key: warmSessionKey(effort: taskEffort,
+                                                 perTurnEffort: currentSession.supportsPerTurnEffort))
     }
 
     /// Closes the task's Brain session, if one is open. The next turn opens a fresh one.
@@ -1760,10 +1790,10 @@ public actor Pilot {
         }
     }
 
-    private func warmSessionKey(effort: String?) -> WarmBrainSessionKey {
+    private func warmSessionKey(effort: String?, perTurnEffort: Bool = false) -> WarmBrainSessionKey {
         let fingerprint = ports.brain.sessionFingerprint
         let defaultEffort = fingerprint.effort ?? BrainEffort.low.rawValue
-        let normalizedEffort = (effort == defaultEffort) ? nil : effort
+        let normalizedEffort = (perTurnEffort || effort == defaultEffort) ? nil : effort
         return WarmBrainSessionKey(brain: fingerprint, taskEffort: normalizedEffort, instructions: instructions)
     }
 
@@ -1791,13 +1821,15 @@ public actor Pilot {
     }
 
     /// Whether Turn 1 may race concurrently with the Jev Router: requires a streaming Brain and either no parked
-    /// warm session or one matching the current Brain/instructions at default (`low`) or `medium` effort.
+    /// warm session or one matching the current Brain/instructions that supports per-turn effort or is at default
+    /// (`low`) or `medium` effort.
     private func canRaceRouter() async -> Bool {
         guard await ports.brain.supportsStreaming else { return false }
         if await !warmPool.hasSession { return true }
-        guard let parked = await warmPool.matchingEffort(brain: ports.brain.sessionFingerprint,
-                                                         instructions: instructions) else { return false }
-        guard let effort = parked else { return true }
+        guard let parked = await warmPool.matchingSession(brain: ports.brain.sessionFingerprint,
+                                                          instructions: instructions) else { return false }
+        if parked.supportsPerTurnEffort { return true }
+        guard let effort = parked.taskEffort else { return true }
         let level = BrainEffort(rawValue: effort) ?? .low
         return level <= .medium
     }
@@ -1941,25 +1973,27 @@ public actor Pilot {
         let recentSnapshot = self.recentTasks()
         let memorySnapshot = await relevantMemory(for: task)
         let sensitiveSnapshot = self.allSensitiveApps
-        let detail = self.settings.locateDetail
+        let installedAppsSnapshot = self.taskInstalledApps
+        let repeatedRequestSnapshot = self.isRepeatedRequest
+        let locateDetail = self.settings.locateDetail
         let maxSteps = self.settings.maxSteps
         let emitter = self.emitter
         let mark = self.markNow
         let clock = self.clockNow
 
-        // Adopt a matching warm session up front (at default `nil` or `medium` effort) so follow-up tasks also race
-        // Turn 1 against Jev Router at t ≈ 0 instead of serializing a ~400 ms routing wait before starting Turn 1.
-        let parkedEffort = await warmPool.matchingEffort(brain: ports.brain.sessionFingerprint,
-                                                         instructions: instructions)
-        let speculativeEffort: String? = parkedEffort.flatMap { $0 }
-        let warmKey = warmSessionKey(effort: speculativeEffort)
+        // Adopt a matching warm session up front (per-turn effort, or default `nil` / `medium` effort) so follow-up
+        // tasks also race Turn 1 against Jev Router at t ≈ 0 instead of serializing a ~400 ms routing wait before Turn 1.
+        let parked = await warmPool.matchingSession(brain: ports.brain.sessionFingerprint,
+                                                    instructions: instructions)
+        let speculativeEffort: String? = parked?.taskEffort
+        let warmKey = warmSessionKey(effort: speculativeEffort, perTurnEffort: parked?.supportsPerTurnEffort == true)
         let takeGeneration = warmGeneration
         var adoptedWarm: (any BrainSession)?
         var warmPriorTurns = 0
         if !touchedSensitive, let warm = await warmPool.take(matching: warmKey) {
             if takeGeneration == warmGeneration {
                 adoptedWarm = warm
-                warmPriorTurns = await warm.turnUsages.keys.max() ?? 0
+                warmPriorTurns = await warm.turnsSentCount
             } else {
                 await warm.close()
             }
@@ -1967,6 +2001,8 @@ public actor Pilot {
         let carriedWarm = adoptedWarm
         let isWarmCarry = carriedWarm != nil
         let effectiveSpecEffort = isWarmCarry ? speculativeEffort : nil
+        let preferredDetail = ports.brain.preferredImageDetail(isFirstSessionTurn: !isWarmCarry, sharpLook: false)
+        let detail = Self.cappedDetail(preferredDetail, maxDetail: locateDetail)
 
         let routerTask = Task<(route: Route?, elapsed: Duration), Never> {
             let asked = clock()
@@ -2001,7 +2037,10 @@ public actor Pilot {
                                             replanReason: nil, heard: heard, effort: nil,
                                             instructions: instructionsSnapshot, recent: recentSnapshot,
                                             venue: .foreground, memory: memorySnapshot,
-                                            isFollowUpTask: isWarmCarry)
+                                            isFollowUpTask: isWarmCarry,
+                                            installedApps: installedAppsSnapshot,
+                                            repeatedRequest: repeatedRequestSnapshot,
+                                            sharpLook: false)
             let feed = TurnFeed.streaming(opened.turn(brainRequest), live: false, maxSteps: maxSteps,
                                           patient: false, carriedSession: isWarmCarry, emit: emitter)
             if Task.isCancelled {
@@ -2069,12 +2108,19 @@ public actor Pilot {
 
         if Self.needsEffortUpgrade(speculativeEffort: effectiveSpecEffort, resolvedEffort: taskEffort) {
             brainTask.cancel()
+            var canReuseWarm = false
             if let spec = await brainTask.value {
                 await spec.feed.cancelAndWait()
-                await spec.session.close()
+                if isWarmCarry, spec.session.supportsPerTurnEffort, spec.feed.failure == nil,
+                   await spec.session.isOpen {
+                    await warmPool.store(spec.session, key: warmKey)
+                    canReuseWarm = true
+                } else {
+                    await spec.session.close()
+                }
             }
             return try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort,
-                                       turnReason: .initial, allowWarmCarryOver: false)
+                                       turnReason: .initial, allowWarmCarryOver: canReuseWarm)
         }
 
         let spec = await withTaskCancellationHandler {
@@ -2149,48 +2195,82 @@ public actor Pilot {
                                   detail: FrameDetail,
                                   propagateWindowClosed: Bool = false,
                                   display: Int? = nil) async throws -> (observation: Observation, place: Focus)? {
-        var observation: Observation
-        do {
-            observation = try await eyes.observe(after: after, detail: detail, display: display)
-        } catch let error as SuperdiveError {
-            if propagateWindowClosed, case .refused(let message) = error,
-               message.localizedCaseInsensitiveContains("closed") {
-                throw error
-            }
-            return nil
-        } catch {
-            return nil
-        }
-        let accessibility = self.accessibility
-        observation.elements = await accessibility.summary(limit: 120)
-        if observation.app == nil {
-            if case .background(let target) = venue {
-                observation.app = target.app
-            } else {
-                observation.app = await accessibility.frontmostApp()
-            }
-        }
-        return await Self.enrichBrainObservation(observation, accessibility: accessibility,
-                                                 sensitiveApps: allSensitiveApps)
+        let backgroundApp: AppInfo? = if case .background(let target) = venue { target.app } else { nil }
+        return try await Self.captureAndEnrichBrainObservation(
+            eyes: eyes,
+            accessibility: accessibility,
+            after: after,
+            detail: detail,
+            display: display,
+            backgroundApp: backgroundApp,
+            sensitiveApps: allSensitiveApps,
+            propagateWindowClosed: propagateWindowClosed
+        )
     }
 
     private static func captureBrainObservation(ports: PilotPorts, after: ContinuousClock.Instant?,
                                                 detail: FrameDetail,
                                                 sensitiveApps: [String]) async -> (observation: Observation, place: Focus)? {
-        guard var observation = try? await ports.eyes.observe(after: after, detail: detail) else { return nil }
-        let accessibility = ports.accessibility
-        observation.elements = await accessibility.summary(limit: 120)
-        if observation.app == nil { observation.app = await accessibility.frontmostApp() }
-        return await enrichBrainObservation(observation, accessibility: accessibility, sensitiveApps: sensitiveApps)
+        try? await captureAndEnrichBrainObservation(
+            eyes: ports.eyes,
+            accessibility: ports.accessibility,
+            after: after,
+            detail: detail,
+            display: nil,
+            backgroundApp: nil,
+            sensitiveApps: sensitiveApps,
+            propagateWindowClosed: false
+        )
     }
 
-    private static func enrichBrainObservation(_ initial: Observation, accessibility: any Accessibility,
-                                               sensitiveApps: [String]) async -> (observation: Observation, place: Focus) {
-        var observation = initial
-        let reading = await readPlace(accessibility: accessibility)
+    private static func observeResult(eyes: any Eyes, after: ContinuousClock.Instant?, detail: FrameDetail,
+                                      display: Int?) async -> Result<Observation, any Error> {
+        do {
+            return .success(try await eyes.observe(after: after, detail: detail, display: display))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func captureAndEnrichBrainObservation(
+        eyes: any Eyes,
+        accessibility: any Accessibility,
+        after: ContinuousClock.Instant?,
+        detail: FrameDetail,
+        display: Int?,
+        backgroundApp: AppInfo?,
+        sensitiveApps: [String],
+        propagateWindowClosed: Bool
+    ) async throws -> (observation: Observation, place: Focus)? {
+        let secureBefore = accessibility.isSecureInputActive()
+        async let observedTask = observeResult(eyes: eyes, after: after, detail: detail, display: display)
+        async let elementsTask = accessibility.summary(limit: 120)
+        async let readingTask = readPlace(accessibility: accessibility)
+        async let pointerTask = accessibility.pointerLocation()
+        async let selectedTask: String? = secureBefore ? nil : accessibility.selectedText()
+
+        var observation: Observation
+        switch await observedTask {
+        case .success(let value):
+            observation = value
+        case .failure(let error):
+            if propagateWindowClosed, let superdiveError = error as? SuperdiveError,
+               case .refused(let message) = superdiveError,
+               message.localizedCaseInsensitiveContains("closed") {
+                throw superdiveError
+            }
+            return nil
+        }
+
+        let (elements, reading, pointer, selected) = await (elementsTask, readingTask, pointerTask, selectedTask)
+        observation.elements = elements
+        if observation.app == nil {
+            observation.app = backgroundApp ?? reading.app
+        }
         observation.window = reading.focus.window
         observation.focus = reading.element
-        if let pointer = await accessibility.pointerLocation(), pointer.x.isFinite, pointer.y.isFinite {
+
+        if let pointer, pointer.x.isFinite, pointer.y.isFinite {
             observation.pointer = pointer
             if let hovered = await accessibility.elementUnderPointer(at: pointer), !hovered.isSecure {
                 let frontOwner = observation.app?.ownerBundleID ?? observation.app?.bundleID
@@ -2201,12 +2281,12 @@ public actor Pilot {
                 if !hoveredIsForeignSensitive { observation.elementUnderPointer = hovered }
             }
         }
-        let secureFocus = accessibility.isSecureInputActive() || reading.element?.isSecure == true
+
+        let secureFocus = secureBefore || accessibility.isSecureInputActive() || reading.element?.isSecure == true
         let sensitiveFocus = isSensitive(observation.app, owners: [reading.focus.owner, reading.focus.app],
                                          sensitiveApps: sensitiveApps)
         if !secureFocus, !sensitiveFocus,
-           let selected = await accessibility.selectedText(),
-           !accessibility.isSecureInputActive(),
+           let selected,
            !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             observation.selectedText = selected
         }
@@ -2228,8 +2308,24 @@ public actor Pilot {
         await recordActiveTurnIfNeeded()
         await syncSessionBrainUsage()
         emit(.state(.planning))
+        if let open = session, await !open.isOpen {
+            // It broke between turns (its process died, or ended at its lifetime cap): a turn on it would fail at
+            // once and cost a re-plan, so this turn runs on a fresh session, which gets the whole history.
+            await closeSession()
+        }
+        let willReuseWarm: Bool
+        if session == nil, allowWarmCarryOver, !touchedSensitive {
+            willReuseWarm = await warmPool.matches(warmSessionKey(effort: effort))
+        } else {
+            willReuseWarm = false
+        }
+        let isFirstSessionTurn = (session == nil && !willReuseWarm)
+        let wantsSharpLook = turnReason == .locateAsk || (isReplan && detail == .look)
+        let preferredDetail = ports.brain.preferredImageDetail(isFirstSessionTurn: isFirstSessionTurn,
+                                                               sharpLook: wantsSharpLook)
+        let observationDetail = Self.cappedDetail(preferredDetail, maxDetail: detail)
         let mark = markNow
-        let looked = try await brainObservation(after: lastAction, detail: detail,
+        let looked = try await brainObservation(after: lastAction, detail: observationDetail,
                                                 propagateWindowClosed: venue != .foreground, display: display)
         let observation = looked?.observation
         if let observation { noteObserved(observation) }
@@ -2241,8 +2337,6 @@ public actor Pilot {
         let heard = await ports.overhearing?.recentTranscript()
         try Task.checkCancellation()
         if let open = session, await !open.isOpen {
-            // It broke between turns (its process died, or ended at its lifetime cap): a turn on it would fail at
-            // once and cost a re-plan, so this turn runs on a fresh session, which gets the whole history.
             await closeSession()
         }
         let conversation: any BrainSession
@@ -2267,7 +2361,7 @@ public actor Pilot {
                 conversation = adopted
                 session = adopted
                 watchTelemetry(of: adopted)
-                sessionTurnsStarted = await adopted.turnUsages.keys.max() ?? 0
+                sessionTurnsStarted = await adopted.turnsSentCount
                 sessionTurnMap = [:]
                 sessionIsCarried = true
                 sessionGeneration = warmGeneration
@@ -2302,7 +2396,10 @@ public actor Pilot {
                                    screenUnchanged: unchanged, heard: heard, effort: effort,
                                    instructions: instructions, recent: recent,
                                    venue: venue, memory: memory, isFollowUpTask: followUpTask,
-                                   routeContext: taskRouteContext)
+                                   routeContext: taskRouteContext,
+                                   installedApps: taskInstalledApps,
+                                   repeatedRequest: isRepeatedRequest,
+                                   sharpLook: wantsSharpLook)
         // Raised efforts (medium/high/xhigh/max) think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: Self.isRaisedEffort(effort), carriedSession: sessionIsCarried, emit: emitter)
@@ -2473,6 +2570,12 @@ public actor Pilot {
                 prefetchedLocate = nil
                 currentStepIndex = nil
                 await recordActiveTurnIfNeeded()
+                if current.isFatalFailure || SuperdiveError.isNonRetryableBrainMessage(reason) {
+                    fatalBrainError = true
+                    current.cancel()
+                    await closeSession()
+                    return .failed(Self.cleanFatalReason(reason))
+                }
                 // A carried warm session that died before any step executed falls back transparently to a fresh
                 // session with recap, without spending a re-plan or polluting history.
                 if sessionIsCarried, index == 0, executed == 0, !carriedFallbackUsed {
@@ -2578,6 +2681,15 @@ public actor Pilot {
                     return .failed(message)
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     prefetchedLocate = nil
+                    if let failure = current.failure,
+                       current.isFatalFailure || SuperdiveError.isNonRetryableBrainMessage(failure) {
+                        fatalBrainError = true
+                        currentStepIndex = nil
+                        current.cancel()
+                        await recordActiveTurnIfNeeded()
+                        await closeSession()
+                        return .failed(Self.cleanFatalReason(failure))
+                    }
                     // A carried warm session whose turn died before any step fired (e.g. while waiting for a risky
                     // step's trailer) falls back cleanly to a fresh session with recap.
                     if current.failure != nil, sessionIsCarried, index == 0, executed == 0, !carriedFallbackUsed {
@@ -2814,15 +2926,17 @@ public actor Pilot {
             return .replan(reason, look: true)
         }
 
-        // A target below the fold: scroll down and look again, up to twice. Scrolling a window's content can't reveal
-        // a menu-bar item, nor anything in a status bar (the menu bar's status items, or a window's bottom bar). Nor is
-        // a drag's area, a draw step, or a multi-target batch scrolled for: drags stay on the turn's screenshot, draw
-        // steps never act, and a multi-target batch belongs to one static screen.
+        // A target below the fold: scroll down and look again (once for Grammar commands before escalating to Brain
+        // `locateAsk`, up to twice for Brain-planned repeats). Scrolling a window's content can't reveal a menu-bar
+        // item, nor anything in a status bar (the menu bar's status items, or a window's bottom bar). Nor is a drag's
+        // area, a draw step, or a multi-target batch scrolled for: drags stay on the turn's screenshot, draw steps
+        // never act, and a multi-target batch belongs to one static screen.
         var scrolls = 0
+        let maxScrolls = userDirected ? 1 : 2
         let place = LabelMatch(targetKey)
         let scrolling = venue == .foreground && !place.mentionsMenuBar && !place.mentionsStatusBar
             && step.kind != .drag && step.kind != .draw && step.targets == nil
-        while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
+        while case .blocked(_, missing: true) = result, scrolling, scrolls < maxScrolls {
             if !pendingSteers.isEmpty { return .steered }
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
@@ -2863,7 +2977,13 @@ public actor Pilot {
             try checkLimits()
             result = try await attempt(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         }
-        if case .blocked(let reason, let missing) = result { return .replan(reason, look: missing) }
+        if case .blocked(let reason, let missing) = result {
+            if missing, userDirected, [.click, .doubleClick, .rightClick].contains(step.kind),
+               locateAsks < Self.maxLocateAsks, turns < settings.maxTurns, askedToLocate.insert(locateKey).inserted {
+                locateAsk = true
+            }
+            return .replan(reason, look: missing)
+        }
         return result
     }
 
@@ -3307,19 +3427,36 @@ public actor Pilot {
                 throw SuperdiveError.refused(refusal)
             }
             // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is; never in
-            // a browser's own address bar (`loadsAddress`) when that is also where the step was decided, so a focus
-            // that passes through it on its way back to a composer isn't let through.
+            // a browser's own address bar (`loadsAddress`) or in an Apple Mail / verified webmail compose field
+            // (`mailComposeReturn`) when that is also where the step was decided, so a focus that shifts to another
+            // tab or field isn't let through.
             let loadsAddress = Self.loadsAddress(chord, focus: focused, front: front)
                 && Focus(element: focused, window: place.window, pid: place.pid, app: place.app).isSamePlace(as: place)
             let isSearch = chord.key == "return" && focused.map {
                 ($0.role == "AXSearchField" || $0.subrole == "AXSearchField" || !$0.inWebArea)
                     && ScopeGuard.isSearchField($0, target: nil)
             } == true
-            let sends = chord.key == "return" && !loadsAddress && !isSearch
+            let mailComposeReturn: Bool
+            if chord == KeyChord(key: "return"), !loadsAddress, !isSearch,
+               !RiskWords.describesSendResult(step.doneWhen),
+               !isSensitive(front, owners: [place.owner, focus]),
+               SafetyRules.normalizedBundleID(front?.bundleID) == SafetyRules.mail || SendApps.isBrowser(front?.name) {
+                let liveWindowTitle = await accessibility.focusedWindowTitle()
+                let liveFocus = Focus(element: focused, window: liveWindowTitle, pid: front?.pid,
+                                      app: front?.ownerBundleID ?? front?.bundleID)
+                mailComposeReturn = liveFocus.isSamePlace(as: place)
+                    && SafetyRules.isMailComposeReturnField(
+                        app: front, windowTitle: liveWindowTitle, field: focused,
+                        focusOwner: place.owner, owners: [focused?.ownerBundleID, place.app]
+                    )
+            } else {
+                mailComposeReturn = false
+            }
+            let sends = chord.key == "return" && !loadsAddress && !isSearch && !mailComposeReturn
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
             let isSend = sends || [front?.bundleID, focus].contains { SafetyRules.isSendChord(chord, app: $0) }
             let payment: Bool
-            if SafetyRules.mayConfirmPayment(step: step, label: focused?.label) {
+            if !mailComposeReturn, SafetyRules.mayConfirmPayment(step: step, label: focused?.label) {
                 let windowTitle: String?
                 if let existing = place.window {
                     windowTitle = existing
@@ -3359,7 +3496,7 @@ public actor Pilot {
             let editorTerminal = SafetyRules.isEditorTerminal(focused)
             let explicitly = many != nil || payment || newRecipient || editorTerminal || hasSensitive || drift != nil
             let sensitive = explicitly || isSensitive(front, owners: [place.owner])
-            let sendApp = chord.key == "return" && !loadsAddress
+            let sendApp = chord.key == "return" && !loadsAddress && !mailComposeReturn
                 ? await isSendApp(app: front, owners: [place.owner]) : false
             let trackSend = isSend || sendApp || (risky && RiskWords.describesSendResult(step.doneWhen))
             let sendRecord = trackSend ? Self.keySendStep(step, chord: chord, app: front) : nil
@@ -4509,36 +4646,41 @@ public actor Pilot {
                                                          keyWindow: true))
             if case .foreground(let reason) = decision { throw NeedsForeground(reason: reason) }
         }
-        // A typed newline sends in chat apps, as Return does (`mightSend`), except in Apple Mail's own multi-line
-        // compose body where line breaks only add paragraphs (`SafetyRules.isAppleMailComposeBody`).
+        // A typed newline sends in chat apps, as Return does (`mightSend`), except in Apple Mail's or a verified
+        // webmail multi-line compose body where line breaks only add paragraphs (`SafetyRules.isMailComposeBody`).
         // Any line break (\n, \r, \r\n, U+2028 …) becomes a Return press.
         let breaksLine = text.contains(where: \.isNewline)
         var mailBodySnapshot: MailComposeBody?
-        if breaksLine, !step.risky,
-           SafetyRules.normalizedBundleID(app?.bundleID) == SafetyRules.mail,
+        if breaksLine, !step.risky, !RiskWords.describesSendResult(step.doneWhen),
+           SafetyRules.normalizedBundleID(app?.bundleID) == SafetyRules.mail || SendApps.isBrowser(app?.name),
            !isSensitive(app, owners: owners), !SafetyRules.isEditorTerminal(field) {
             if located != nil {
                 let current = await readPlace()
                 if let liveApp = current.app, let liveElement = current.element,
                    app?.pid == liveApp.pid, let targetField = field,
+                   given.window == nil || Focus.steadyTitle(current.focus.window) == given.window,
                    Focus(element: liveElement, window: nil).isSamePlace(as: Focus(element: targetField, window: nil)),
-                   SafetyRules.isAppleMailComposeBody(
-                       app: app, field: targetField, focusOwner: current.focus.owner,
+                   SafetyRules.isMailComposeBody(
+                       app: app, windowTitle: given.window, field: targetField, focusOwner: current.focus.owner,
                        owners: owners + given.owners + [current.focus.app]
                    ),
-                   SafetyRules.isAppleMailComposeBody(
-                       app: liveApp, field: liveElement, focusOwner: current.focus.owner,
+                   SafetyRules.isMailComposeBody(
+                       app: liveApp, windowTitle: current.focus.window, field: liveElement,
+                       focusOwner: current.focus.owner,
                        owners: [liveElement.ownerBundleID, current.focus.app] + owners + given.owners
                    ) {
-                    mailBodySnapshot = MailComposeBody(element: liveElement, focus: current.focus, app: liveApp)
+                    mailBodySnapshot = MailComposeBody(element: liveElement, focus: current.focus, app: liveApp,
+                                                       windowTitle: current.focus.window)
                 }
             } else if let current = initialPlace, let liveApp = current.app, let liveElement = current.element,
                       let decided = place, current.focus.isSamePlace(as: decided),
-                      SafetyRules.isAppleMailComposeBody(
-                          app: liveApp, field: liveElement, focusOwner: decided.owner,
+                      SafetyRules.isMailComposeBody(
+                          app: liveApp, windowTitle: current.focus.window, field: liveElement,
+                          focusOwner: decided.owner,
                           owners: owners + [current.focus.owner, current.focus.app, decided.app]
                       ) {
-                mailBodySnapshot = MailComposeBody(element: liveElement, focus: current.focus, app: liveApp)
+                mailBodySnapshot = MailComposeBody(element: liveElement, focus: current.focus, app: liveApp,
+                                                   windowTitle: current.focus.window)
             }
         }
         let mailComposeBody = mailBodySnapshot != nil
@@ -4629,10 +4771,10 @@ public actor Pilot {
             return try await typeStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected,
                                       explicitOnly: explicitOnly, moved: moved + 1)
         }
-        // Pre-fire re-check when the newline-send guard was skipped for Apple Mail's compose body: focus must still be
-        // in that exact same Apple Mail multi-line compose body (same app, owner, element identity, role and place).
+        // Pre-fire re-check when the newline-send guard was skipped for a mail compose body: focus must still be in
+        // that exact same Apple Mail or verified webmail compose body (same app, tab title, owner, element and place).
         if let expected = mailBodySnapshot,
-           !(await isSameAppleMailComposeBody(expected, decided: place, located: located)) {
+           !(await isSameMailComposeBody(expected, decided: place, located: located)) {
             if let located {
                 report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
             }
@@ -4689,30 +4831,32 @@ public actor Pilot {
         return .done
     }
 
-    /// Snapshot of the Apple Mail multi-line compose body that qualified to skip the newline-send guard, re-checked
-    /// right before firing (`isSameAppleMailComposeBody`) and between characters during slow typing.
+    /// Snapshot of the Apple Mail or verified webmail multi-line compose body that qualified to skip the newline-send
+    /// guard, re-checked right before firing (`isSameMailComposeBody`) and between characters during slow typing.
     private struct MailComposeBody: Equatable {
         var element: UIElement
         var focus: Focus
         var app: AppInfo
+        var windowTitle: String?
     }
 
-    /// Re-checks live that focus is still in the exact same Apple Mail multi-line compose body: same app and pid,
-    /// same element identity/role/subrole/place, and every owner still `com.apple.mail`.
-    private func isSameAppleMailComposeBody(_ expected: MailComposeBody, decided: Focus?,
-                                            located: Located?) async -> Bool {
+    /// Re-checks live that focus is still in the exact same Apple Mail or verified webmail multi-line compose body:
+    /// same app and pid, same element identity/role/subrole/place, same steady window title, and all owners still valid.
+    private func isSameMailComposeBody(_ expected: MailComposeBody, decided: Focus?,
+                                       located: Located?) async -> Bool {
         let now = await readPlace()
         guard let currentApp = now.app, let currentElement = now.element,
               currentApp.pid == expected.app.pid,
               currentElement.id == expected.element.id,
               currentElement.role == expected.element.role,
               currentElement.subrole == expected.element.subrole,
+              Focus.steadyTitle(now.focus.window) == Focus.steadyTitle(expected.windowTitle),
               now.focus.isSamePlace(as: expected.focus) else { return false }
         if let decided, !now.focus.isSamePlace(as: decided) { return false }
         var checkOwners: [String?] = [currentElement.ownerBundleID, now.focus.owner, now.focus.app]
         if let located { checkOwners.append(contentsOf: await self.owners(of: located)) }
-        return SafetyRules.isAppleMailComposeBody(app: currentApp, field: currentElement,
-                                                  focusOwner: now.focus.owner, owners: checkOwners)
+        return SafetyRules.isMailComposeBody(app: currentApp, windowTitle: now.focus.window, field: currentElement,
+                                             focusOwner: now.focus.owner, owners: checkOwners)
     }
 
     /// Types `text` at the focus, or into `into` (clicked first): in one action, or for an app that drops fast input
@@ -4721,7 +4865,7 @@ public actor Pilot {
     /// rest is one action under way, as fast typing is one event: a Brain turn that dies meanwhile doesn't cut it off
     /// (`fire`). The focus is read between characters: moved into a password field, a macOS prompt, or an editor's
     /// terminal or a sensitive app the step's OK didn't cover (`cleared`: an OK for Terminal isn't one for 1Password,
-    /// nor one for VS Code's "Terminal 1" one for its "Terminal 2"), or away from an Apple Mail compose body whose
+    /// nor one for VS Code's "Terminal 1" one for its "Terminal 2"), or away from a mail compose body whose
     /// newline guard was skipped (`mailComposeBody`), the rest isn't typed and the step re-plans.
     /// Another field of the same kind (a code form moving on to its next box) takes the rest.
     private func type(_ text: String, into: CGPoint?, slow: Bool, cleared: (apps: [String], terminal: UIElement?),
@@ -4738,7 +4882,7 @@ public actor Pilot {
             if typed > 0 {
                 try await Task.sleep(for: TypingPace.slowGap)
                 if let expected = mailComposeBody {
-                    guard await isSameAppleMailComposeBody(expected, decided: nil, located: nil) else {
+                    guard await isSameMailComposeBody(expected, decided: nil, located: nil) else {
                         throw PartlyDone(reason: Self.focusMovedMidTextReason)
                     }
                 } else {
@@ -4856,14 +5000,17 @@ public actor Pilot {
                                              "AXSecureTextField"]
 
     /// What typing at `point` would press instead of focusing a field: `element` (the control found there) or what a
-    /// hit-test at the point finds now, when either isn't a field (`editableRoles` or Apple Mail's compose body).
-    /// The hit counts however grounding went, even one it didn't take (a Send bar too large for the box): the click
-    /// lands on it all the same.
+    /// hit-test at the point finds now, when either isn't a field (`editableRoles` or an Apple Mail / verified webmail
+    /// compose body). The hit counts however grounding went, even one it didn't take (a Send bar too large for the
+    /// box): the click lands on it all the same.
     private func notAField(_ element: UIElement?, at point: CGPoint, in app: AppInfo?) async -> UIElement? {
         let hit = await accessibility.actionableElement(at: point)
-        return [element, hit].compactMap { $0 }.first { candidate in
-            !Self.editableRoles.contains(candidate.role)
-                && !SafetyRules.isAppleMailComposeBody(app: app, field: candidate, focusOwner: candidate.ownerBundleID)
+        let candidates = [element, hit].compactMap { $0 }.filter { !Self.editableRoles.contains($0.role) }
+        guard !candidates.isEmpty else { return nil }
+        let windowTitle = await accessibility.focusedWindowTitle()
+        return candidates.first { candidate in
+            !SafetyRules.isMailComposeBody(app: app, windowTitle: windowTitle, field: candidate,
+                                           focusOwner: candidate.ownerBundleID)
         }
     }
 
@@ -4883,10 +5030,12 @@ public actor Pilot {
         /// For a target not placed in the menu bar: whether the lookup by label made on a miss has run (once per
         /// locate), and whether it found the menu-bar item meant where a click wouldn't land on it.
         var lookedUp = false, coveredInMenuBar = false
+        var lastMissFrameSequence: UInt64?
         var lookAttempt = 0
         let maxLocateAttempts = max(settings.maxRetries * 4, 20)
         while true {
             try await waitIfPaused()
+            if !pendingSteers.isEmpty { return .result(.steered) }
             try checkTime()
             lookAttempt += 1
             if lookAttempt > maxLocateAttempts {
@@ -4901,6 +5050,7 @@ public actor Pilot {
             let reflexTime: Duration
             let answered: ContinuousClock.Instant
             let labelled: [UIElement]
+            let didParallelLookup: Bool
             let wasPrefetched: Bool
             if let prefetched = await consumePrefetchedLocate(for: step, target: target) {
                 mark = prefetched.pauseMark
@@ -4911,6 +5061,7 @@ public actor Pilot {
                 reflexTime = .zero
                 answered = now()
                 labelled = prefetched.labelled
+                didParallelLookup = false
                 wasPrefetched = true
             } else {
                 mark = pauseCount
@@ -4920,17 +5071,21 @@ public actor Pilot {
                 observation = try await observe(after: lastAction, detail: settings.locateDetail, display: step.display)
                 noteObserved(observation)
                 let observed = now()
-                // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
-                async let lookedUpMenuBar: [UIElement] = menuBar ? accessibility.labelled(target, near: nil) : []
+                // Run AX label lookup concurrently with Jev on menu-bar targets and on the first look attempt (0 ms
+                // added latency since Jev takes ~190 ms while AX window walk is <= 80 ms).
+                let runParallelLookup = menuBar || lookAttempt == 1
+                async let parallelLabelled: [UIElement] = runParallelLookup ? accessibility.labelled(target, near: nil) : []
                 let ask = ReflexAsk(doneWhen: askDone ? step.doneWhen : nil, target: target, screen: true,
                                     risk: askRisk ? "\(step.summary), the control as it appears in `screen`" : nil, count: true)
                 verdict = try await ports.reflexes.verdict(ask, in: observation)
-                answered = now()
                 usage = usage + verdict.usage
+                if !pendingSteers.isEmpty { return .result(.steered) }
+                answered = now()
                 observeTime = start.duration(to: observed)
                 diagObserveTime = afterSettle.duration(to: observed)
                 reflexTime = observed.duration(to: answered)
-                labelled = await lookedUpMenuBar
+                labelled = await parallelLabelled
+                didParallelLookup = runParallelLookup
                 wasPrefetched = false
             }
             let answeredSpent = spentTime(at: answered)
@@ -5001,10 +5156,11 @@ public actor Pilot {
                 case .none: return (choice, nil)
                 }
             }
-            /// Counts a miss, and gives up after `maxRetries`. Scrolling a window can't uncover a menu-bar item.
-            func missed() -> Locating? {
+            /// Counts a miss, and gives up after `maxRetries` (or earlier when `forceGiveUp` indicates an unchanged
+            /// static screen). Scrolling a window can't uncover a menu-bar item.
+            func missed(forceGiveUp: Bool = false) -> Locating? {
                 misses += 1
-                guard misses >= settings.maxRetries else { return nil }
+                guard forceGiveUp || misses >= settings.maxRetries else { return nil }
                 // For the trace: how sure Jev was on the last look, which the reason the Brain hears leaves out.
                 emit(.note(String(format: "Not found after %d looks: visible %.2f, box confidence %.2f, count %@",
                                   misses, verdict.targetVisible ?? 0, verdict.targetConfidence ?? 0,
@@ -5072,7 +5228,7 @@ public actor Pilot {
                 /// clicked on the spot's word alone. The opposite control re-plans as anywhere (`located`).
                 let misfit = control.flatMap { control in
                     control.label.flatMap { label in
-                        !label.isEmpty && place.score(label: label) == 0 && opposite(control) == nil ? label : nil
+                        !label.isEmpty && !place.allowsSpot(label: label) && opposite(control) == nil ? label : nil
                     }
                 }
                 if let misfit, let control {
@@ -5104,21 +5260,48 @@ public actor Pilot {
                 // No usable box: a menu-bar item found by label is used when it alone names everything the
                 // description names and a click at its centre lands on it.
                 if menuBar, let pick = await chooseByLabel(labelled).pick { return pick }
-                // A menu-bar item named without placing it there ("the Apple menu"): looked up once, only now, and
-                // taken only when it is a menu title or status item (always visible) of the kind the description
-                // names (`LabelMatch.mayName`) and alone names everything it names. Not for a description of a window
-                // control or of somewhere else ("the Edit button", "the Safari icon in the Dock"): window content stays
-                // Jev's to find. A window control with the same label makes it `.several`: scrolled for, as before.
+                // A menu-bar item named without placing it there ("the Apple menu"): looked up once (reusing the
+                // parallel lookup from attempt 1), and taken only when it is a menu title or status item of the kind
+                // the description names (`LabelMatch.mayName`) and alone names everything it names.
                 if place.mayNameMenuBarItem, !lookedUp {
                     lookedUp = true
-                    let candidates = Grounding.actionable(await accessibility.labelled(target, near: nil), display: display)
+                    let raw = didParallelLookup ? labelled : await accessibility.labelled(target, near: nil)
+                    let candidates = Grounding.actionable(raw, display: display)
                     if case .one(let item) = Grounding.choose(byLabel: candidates, target: target),
                        place.mayName(item, front: observation.app?.bundleID) {
                         if let pick = await foundByLabel(item) { return pick }
                         coveredInMenuBar = true
                     }
                 }
-                if let gaveUp = missed() { return gaveUp }
+                // Window-button AX fallback when Jev gave no usable box: reuses the parallel lookup from attempt 1 and
+                // takes a unique exact or strong-superset window control (`Grounding.chooseWindowFallback`), excluding
+                // menu-bar titles and falling through on `.several` so Brain/scroll can disambiguate.
+                if !menuBar, !place.mayNameMenuBarItem, !lookedUp {
+                    lookedUp = true
+                    let raw = didParallelLookup ? labelled : await accessibility.labelled(target, near: nil)
+                    if !raw.isEmpty {
+                        let candidates = Grounding.actionable(raw, display: display)
+                        if case .one(let item) = Grounding.chooseWindowFallback(byLabel: candidates, target: target),
+                           let pick = await foundByLabel(item) {
+                            return pick
+                        }
+                    }
+                }
+                // Stop repeating identical Jev `locate` calls on an unchanged static screen.
+                let staticMiss: Bool
+                if blocker(verdict) == nil, misses >= 1, let prev = lastMissFrameSequence {
+                    let moved = await eyes.changed(nil, since: prev)
+                    if moved {
+                        noteScreenChanged()
+                        staticMiss = false
+                    } else {
+                        staticMiss = (observation.frame.sequence == prev) || (misses + 1 >= 2)
+                    }
+                } else {
+                    staticMiss = false
+                }
+                lastMissFrameSequence = observation.frame.sequence
+                if let gaveUp = missed(forceGiveUp: staticMiss) { return gaveUp }
                 continue
             }
 
@@ -5216,9 +5399,11 @@ public actor Pilot {
                     point = corrected.frame.center
                     snapped = true
                 } else if !ambiguous, !Grounding.label(hitLabel, overlaps: target),
-                          let found = await nearestByLabel(menuBar ? labelled
-                                                                   : await accessibility.labelled(target, near: boxRect.center),
-                                                           box: boxRect, in: observation.frame, target: target),
+                          let found = await nearestByLabel(
+                              (menuBar || (didParallelLookup && !Grounding.inMenuBar(boxRect, display: display)))
+                                  ? labelled
+                                  : await accessibility.labelled(target, near: boxRect.center),
+                              box: boxRect, in: observation.frame, target: target),
                           found.control.frame != hit.frame {
                     emit(.note("Snapped to \(found.item.label ?? found.item.role) instead of \(hitLabel)"))
                     element = found.control
@@ -5235,8 +5420,11 @@ public actor Pilot {
                 point = found.item.frame.center
                 byLabel = true
             } else if element == nil, !menuBar, !ambiguous,
-                      let found = await nearestByLabel(await accessibility.labelled(target, near: boxRect.center),
-                                                       box: boxRect, in: observation.frame, target: target) {
+                      let found = await nearestByLabel(
+                          (didParallelLookup && !Grounding.inMenuBar(boxRect, display: display))
+                              ? labelled
+                              : await accessibility.labelled(target, near: boxRect.center),
+                          box: boxRect, in: observation.frame, target: target) {
                 emit(.note("Found \(found.item.label ?? target) by its label"))
                 element = found.control
                 point = found.item.frame.center
@@ -5367,14 +5555,39 @@ public actor Pilot {
         var focus: Focus
     }
 
+    private static func framesMatch(_ a: CGRect, _ b: CGRect, slack: CGFloat = Focus.frameSlack) -> Bool {
+        abs(a.minX - b.minX) <= slack && abs(a.minY - b.minY) <= slack
+            && abs(a.width - b.width) <= slack && abs(a.height - b.height) <= slack
+    }
+
+    private static func resolvedRefireAction(_ refire: Refire, freshHit: UIElement) -> Action? {
+        if case .press(_, let clickIfFails) = refire.action, !clickIfFails {
+            guard freshHit.actions.contains("AXPress") else { return nil }
+            return .press(freshHit, clickIfFails: false)
+        }
+        return refire.action
+    }
+
     /// Whether what a click was fired on still stands for its re-fire: the same app in front, the focus where it was
-    /// before the click, and the same control at the point. Anything else may be the click's doing, or the user's.
-    private func stands(_ refire: Refire) async -> Bool {
+    /// before the click (or moved onto the clicked control itself, as Electron/web buttons do on mousedown), and the
+    /// same control at the point (within `Focus.frameSlack`). Returns the fresh control handle so `AXPress` never
+    /// fires on a stale pre-click handle. Anything else may be the click's doing, or the user's.
+    private func stands(_ refire: Refire) async -> UIElement? {
         guard await !frontmostChanged(from: refire.located.observation.app),
-              await readFocus().isSamePlace(as: refire.focus),
               let element = refire.located.element,
-              let hit = await accessibility.actionableElement(at: refire.located.point) else { return false }
-        return hit.role == element.role && hit.label == element.label && hit.frame == element.frame
+              let hit = await accessibility.actionableElement(at: refire.located.point),
+              hit.role == element.role, hit.label == element.label,
+              Self.framesMatch(hit.frame, element.frame) else { return nil }
+        let nowFocus = await readFocus()
+        let focusUnchanged = nowFocus.isSamePlace(as: refire.focus)
+        let focusOnClickedControl = nowFocus.pid == refire.focus.pid
+            && Focus.steadyTitle(nowFocus.window) == Focus.steadyTitle(refire.focus.window)
+            && nowFocus.role == hit.role
+            && nowFocus.label == hit.label
+            && nowFocus.owner == hit.ownerBundleID
+            && nowFocus.frame.map { Self.framesMatch($0, hit.frame) } == true
+        guard focusUnchanged || focusOnClickedControl else { return nil }
+        return hit
     }
 
     /// Whether `next` is eligible for non-risky lookahead locate combined inside step N's verify Jev call.
@@ -5443,7 +5656,10 @@ public actor Pilot {
               candidate.actionEpoch == lastAction else {
             return nil
         }
-        if await eyes.changed(nil, since: candidate.observation.frame.sequence) { return nil }
+        let region = candidate.verdict.target.map {
+            Grounding.rect(of: $0, in: candidate.observation.frame).insetBy(dx: -8, dy: -8)
+        }
+        if await eyes.changed(region, since: candidate.observation.frame.sequence) { return nil }
         if await frontmostChanged(from: candidate.observation.app) { return nil }
         guard candidate.pauseMark == pauseCount, !paused, candidate.actionEpoch == lastAction else { return nil }
         return candidate
@@ -5456,6 +5672,8 @@ public actor Pilot {
         }
         // Where the action left the task (its app and the focus), before any pause while it is checked.
         try await settleAfterAction()
+        let verifyStarted = spentTime
+        var postClickSequence: UInt64?
         var needsSettle = false
         var refired = false
         var poll = 0
@@ -5481,6 +5699,9 @@ public actor Pilot {
             let observation = try await observe(after: lastAction,
                                                 detail: lookahead != nil ? settings.locateDetail : settings.verifyDetail,
                                                 display: step.display)
+            if postClickSequence == nil {
+                postClickSequence = observation.frame.sequence
+            }
             noteObserved(observation)
             saw(observation.app, mark: mark)
             let observed = now()
@@ -5522,40 +5743,55 @@ public actor Pilot {
             if loading, current < loadingDeadline {
                 deadline = max(deadline, min(current + .milliseconds(500), loadingDeadline))
             }
-            if current < deadline {
-                // Throttle verify polls when the screen hasn't changed instead of hammering Jev 20+ times in 2.5 s.
-                let remaining = deadline - current
-                let pause = min(loading ? .milliseconds(150) : .milliseconds(220), remaining)
-                if pause > .zero { try await Task.sleep(for: pause) }
-                continue
-            }
-            // One re-fire, only for clicks that visibly did nothing, using the other actuation method. Never after a pause
-            // since the target was found, nor once the app, the focus or the control there changed (`stands`): the user
-            // may have changed the screen, so what was found no longer stands.
-            if let refire, !refired, refire.located.pauseMark == pauseCount {
-                let moved = await eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)
-                if moved {
-                    noteScreenChanged()
-                } else if await stands(refire) {
-                    refired = true
-                    do {
-                        try await fire(refire.action, pauseMark: refire.located.pauseMark)
-                        report(Self.timingKind(step), act: lastActDuration)
-                        diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex,
-                                                     act: lastActDuration, risky: false, refire: true,
-                                                     appClass: classify(refire.located.observation.app ?? taskApp))
-                    } catch is Interrupted {
-                        // Paused just before the re-fire: it doesn't happen.
+            let shouldEarlyRefire = refire != nil && !refired && poll >= 2 && !loading
+                && (verdict.done ?? 0) < settings.notDoneThreshold
+                && current - verifyStarted >= .milliseconds(500)
+            if shouldEarlyRefire || current >= deadline {
+                // One re-fire, only for clicks that visibly did nothing, using the other actuation method. Never after
+                // a pause since the target was found, nor once the app, the focus or the control there changed
+                // (`stands`): the user may have changed the screen, so what was found no longer stands.
+                if let refire, !refired, refire.located.pauseMark == pauseCount {
+                    let sinceSequence = postClickSequence ?? refire.located.observation.frame.sequence
+                    let moved = await eyes.changed(refire.located.box, since: sinceSequence)
+                    if moved {
+                        noteScreenChanged()
+                        refired = true
+                    } else if let freshHit = await stands(refire),
+                              let refireAction = Self.resolvedRefireAction(refire, freshHit: freshHit) {
+                        refired = true
+                        do {
+                            try await fire(refireAction, pauseMark: refire.located.pauseMark)
+                            report(Self.timingKind(step), act: lastActDuration)
+                            diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex,
+                                                         act: lastActDuration, risky: false, refire: true,
+                                                         appClass: classify(refire.located.observation.app ?? taskApp))
+                        } catch is Interrupted {
+                            // Paused just before the re-fire: it doesn't happen.
+                        }
+                        postClickSequence = nil
+                        deadline = spentTime + settings.verifyTimeout
+                        continue
+                    } else if shouldEarlyRefire {
+                        refired = true
                     }
-                    deadline = spentTime + settings.verifyTimeout
+                }
+                if current < deadline {
+                    let remaining = deadline - current
+                    let pause = min(loading ? .milliseconds(150) : .milliseconds(220), remaining)
+                    if pause > .zero { try await Task.sleep(for: pause) }
                     continue
                 }
+                doneCheckFailed = true
+                failedCondition = doneWhen
+                if loading { loadingReplan = true }
+                failedDisplay = step.display
+                return .replan("Did \"\(step.summary)\", but \"\(doneWhen)\" didn't happen (outcome unknown).")
             }
-            doneCheckFailed = true
-            failedCondition = doneWhen
-            if loading { loadingReplan = true }
-            failedDisplay = step.display
-            return .replan("Did \"\(step.summary)\", but \"\(doneWhen)\" didn't happen (outcome unknown).")
+            // Throttle verify polls when the screen hasn't changed instead of hammering Jev 20+ times in 2.5 s.
+            let remaining = deadline - current
+            let pause = min(loading ? .milliseconds(150) : .milliseconds(220), remaining)
+            if pause > .zero { try await Task.sleep(for: pause) }
+            continue
         }
     }
 
@@ -6344,11 +6580,10 @@ public actor Pilot {
     private func notePlace() async {
         let mark = pauseCount
         guard isCurrent(mark) else { return }
-        let app = await accessibility.frontmostApp()
-        let place = await readFocus()
+        let current = await readPlace()
         guard isCurrent(mark) else { return }
-        if let app { taskApp = app }
-        focus = place
+        if let app = current.app { taskApp = app }
+        focus = current.focus
         unsettled = false
     }
 
@@ -6883,17 +7118,29 @@ public actor Pilot {
         { [sink] event in sink.yield(event) }
     }
 
+    /// Semantic web/Electron roles that support `AXPress` as a single re-fire alternative when a synthetic click
+    /// produced no visible effect. Generic containers (`AXGroup`, `AXStaticText`, `AXWebArea`) never use `AXPress`.
+    static let webPressableRoles: Set<String> = [
+        "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXTab", "AXMenuItem", "AXPopUpButton",
+        "AXDisclosureTriangle",
+    ]
+
     static func clickAction(_ kind: StepKind, point: CGPoint, element: UIElement?, preferPress: Bool) -> Action {
         switch kind {
         case .doubleClick: return .click(at: point, button: .left, count: 2)
         case .rightClick: return .click(at: point, button: .right, count: 1)
         default:
-            // Synthetic clicks by default. AXPress for menu items, and as the re-fire alternative on native controls.
-            // That re-fire is AX only: it follows a click that went, so a press that doesn't take never turns into a
-            // second click. A menu item's press is its first actuation, so where AX can't press it, it is clicked.
-            if let element, !element.inWebArea, element.actions.contains("AXPress"),
-               preferPress || element.role == "AXMenuItem" {
-                return .press(element, clickIfFails: element.role == "AXMenuItem")
+            // Synthetic clicks by default. AXPress for native menu items, and as the re-fire alternative on native
+            // controls and semantic web/Electron controls (`webPressableRoles`). That re-fire is AX only: it follows
+            // a click that went, so a press that doesn't take never turns into a second click. A native menu item's
+            // press is its first actuation, so where AX can't press it, it is clicked.
+            if let element, element.actions.contains("AXPress") {
+                if !element.inWebArea, preferPress || element.role == "AXMenuItem" {
+                    return .press(element, clickIfFails: element.role == "AXMenuItem")
+                }
+                if element.inWebArea, preferPress, Self.webPressableRoles.contains(element.role) {
+                    return .press(element, clickIfFails: false)
+                }
             }
             return .click(at: point, button: .left, count: 1)
         }
@@ -6924,8 +7171,13 @@ public actor Pilot {
     }
 
     static func sameApp(_ a: String, _ b: String) -> Bool {
-        let left = a.lowercased(), right = b.lowercased()
-        return left == right || left.contains(right) || right.contains(left)
+        let left = AppMatcher.clean(a), right = AppMatcher.clean(b)
+        guard !left.isEmpty, !right.isEmpty else { return false }
+        if left == right || left.contains(right) || right.contains(left) { return true }
+        let leftBase = AppMatcher.clean(AppMatcher.stripEditionSuffix(a))
+        let rightBase = AppMatcher.clean(AppMatcher.stripEditionSuffix(b))
+        guard !leftBase.isEmpty, !rightBase.isEmpty else { return false }
+        return leftBase == rightBase || leftBase.contains(rightBase) || rightBase.contains(leftBase)
     }
 
     /// Whether `doneWhen` only checks that `app` is open / frontmost with a visible window (not specific page content
@@ -6933,8 +7185,12 @@ public actor Pilot {
     static func isTrivialAppInFrontCondition(_ doneWhen: String, app: String) -> Bool {
         let lower = doneWhen.lowercased()
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        let appLower = app.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lower.isEmpty, !appLower.isEmpty, lower.contains(appLower) else { return false }
+        let cleanDone = AppMatcher.clean(doneWhen)
+        let appFull = AppMatcher.clean(app)
+        let appBase = AppMatcher.clean(AppMatcher.stripEditionSuffix(app))
+        guard !lower.isEmpty, !cleanDone.isEmpty, !appFull.isEmpty else { return false }
+        let mentionsApp = cleanDone.contains(appFull) || (!appBase.isEmpty && cleanDone.contains(appBase))
+        guard mentionsApp else { return false }
         let richStateMarkers = [
             "shows", "showing", "shown", "display", "displays", "displaying", "contains", "containing",
             "loaded", "loading", "with ", "page", "tab", "url", "note", "draft", "compose", "dialog",
@@ -6947,6 +7203,73 @@ public actor Pilot {
             "window is open", "window is visible", "window is active", "window is in front",
         ]
         return appInFrontPhrases.contains(where: { lower.contains($0) })
+    }
+
+    /// Caps a Brain's preferred screenshot detail by the caller's configured `maxDetail` (`.glance` never upgrades to `.look`).
+    static func cappedDetail(_ preferred: FrameDetail, maxDetail: FrameDetail) -> FrameDetail {
+        (preferred == .look && maxDetail == .look) ? .look : .glance
+    }
+
+    /// Strips `TurnFeed`'s `"The Brain stopped mid-plan (<detail>)."` wrapper around a fatal Brain error so the HUD
+    /// shows the direct actionable message (e.g. `"Brain error: Codex can't use the model …"`).
+    static func cleanFatalReason(_ reason: String) -> String {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "The Brain stopped mid-plan ("
+        if trimmed.hasPrefix(prefix) {
+            var inner = String(trimmed.dropFirst(prefix.count))
+            if inner.hasSuffix(").") {
+                inner.removeLast(2)
+            } else if inner.hasSuffix(")") {
+                inner.removeLast()
+            }
+            let cleaned = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return trimmed
+    }
+
+    /// Ranks likely app matches for `request` first, followed by the remaining installed apps deduplicated
+    /// case-insensitively up to `BrainPrompt.maxInstalledApps`.
+    static func prioritizedInstalledApps(for request: String, from apps: [String]) -> [String] {
+        guard !apps.isEmpty else { return [] }
+        let candidates = AppMatcher.candidates(for: request, in: apps, limit: 8)
+        var seen: Set<String> = []
+        var result: [String] = []
+        result.reserveCapacity(min(apps.count, BrainPrompt.maxInstalledApps))
+        for name in candidates + apps {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+                if result.count >= BrainPrompt.maxInstalledApps { break }
+            }
+        }
+        return result
+    }
+
+    /// Whether `current` repeats `previous` (exact normalized match or Jaccard word overlap >= 0.70).
+    static func looksLikeRepeat(_ current: String, of previous: String) -> Bool {
+        let left = Grammar.normalize(current)
+        let right = Grammar.normalize(previous)
+        guard !left.isEmpty, !right.isEmpty else { return false }
+        if left == right { return true }
+        let leftWords = Set(left.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        let rightWords = Set(right.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        guard !leftWords.isEmpty, !rightWords.isEmpty else { return false }
+        let unionCount = leftWords.union(rightWords).count
+        guard unionCount > 0 else { return false }
+        return Double(leftWords.intersection(rightWords).count) / Double(unionCount) >= 0.70
+    }
+
+    private func detectRepeatedRequest(_ task: String) -> Bool {
+        let recaps = recentTasks()
+        guard let last = recaps.last,
+              last.secondsAgo >= 0, last.secondsAgo <= 120,
+              !last.isTombstone,
+              last.outcome.hasPrefix("failed:") || last.steps.isEmpty else {
+            return false
+        }
+        return Self.looksLikeRepeat(task, of: last.request)
     }
 
     static func squash(_ text: String) -> String {

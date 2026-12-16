@@ -11,7 +11,10 @@ public enum BrainPrompt {
     public static let maxHistoryLines = 30
     public static let maxHeardCharacters = 2000
     public static let maxSelectedTextCharacters = 500
+    public static let maxInstalledApps = 80
+    public static let maxInstalledAppsCharacters = 1200
     static let maxLabelCharacters = 80
+    static let maxAppNameCharacters = 120
     static let maxHistoryLineCharacters = 300
     static let maxTaskCharacters = 4000
     static let maxReasonCharacters = 500
@@ -85,9 +88,10 @@ public enum BrainPrompt {
 
     static let rules = """
     STEP KINDS
-    - open_app: app = the app's name as macOS shows it ("Calculator", "Mail", "Google Chrome"). Use this to launch \
-    or switch apps; never click the Dock, Launchpad or Spotlight to do it. doneWhen = how the app looks once in \
-    front, e.g. "a Calculator window is in front".
+    - open_app: app = the app's name as macOS shows it ("Calculator", "Mail", "Google Chrome"). Match spoken or \
+    slightly misheard app names (e.g. 'T3 code' or 'tree code' → 'T3 Code (Nightly)') against <installed_apps> and \
+    use the exact listed name. Use this to launch or switch apps; never click the Dock, Launchpad or Spotlight to \
+    do it. doneWhen = how the app looks once in front, e.g. "a Calculator window is in front".
     - click, double_click, right_click: target = the control. For click, targets = an ordered list of static controls \
     on the same unchanged screen (e.g. keypad buttons) to locate in one look and click in sequence.
     - type: target = the field to click first, or null when the right field already has keyboard focus or the app \
@@ -159,6 +163,11 @@ public enum BrainPrompt {
     DISPLAYS. With multiple displays, the screenshot shows the captured one and follows the front window. Set display \
     to a 1-based index (e.g. 2) only to see or act on another display; else null.
 
+    LANGUAGES. The user may speak any language (e.g. English, Estonian, or mixed). Write target, doneWhen and \
+    unless.when in English so Jev reads them accurately, quoting visible UI labels verbatim in whatever language \
+    appears on screen. Write reply and say in the user's language, and write type.text in the language the user asked \
+    to write.
+
     PLANNING
     - Do the task in the app the user names, with that app's own tools: its menus, toolbar, keyboard shortcuts, \
     canvas and fields. Never route around them by writing code, a script, SVG or HTML in Terminal or another app and \
@@ -175,6 +184,8 @@ public enum BrainPrompt {
     per action with doneWhen describing the screen after the user does it themselves, or draw numbered circles \
     (shape = "circle", stepNumber = 1, 2, 3…, label, and doneWhen) to guide each step on the overlay. Use draw for \
     on-screen arrows, boxes, circles, paths and floating text callouts; use clear_drawings to clear them.
+    - When a single installed app or visible control reasonably fits the user's words, act on it directly instead \
+    of asking a clarifying question.
     - If the task is impossible, unsafe or unclear, return no steps and explain briefly in reply.
 
     DRAWING. To draw a picture in a drawing or design app:
@@ -192,9 +203,10 @@ public enum BrainPrompt {
     and draw it again.
 
     SAFETY
-    - risky = true for any step that sends, submits, deletes, pays, buys, posts, publishes or shares, and for a \
-    return or cmd+return key in a chat, mail or social app (it sends), and for a drag that moves or deletes files, \
-    mail or messages. Otherwise false.
+    - risky = true for any step that sends, submits, deletes, pays, buys, posts, publishes or shares, for cmd+return or \
+    cmd+shift+d in a mail app, for return or cmd+return in a chat or social app (it sends), and for a drag that moves \
+    or deletes files, mail or messages. Otherwise false. Opening Compose, filling To/Subject/Body, or pressing plain \
+    Return in a mail To/Subject/Body field does not send: keep risky = false.
     - Never type passwords, passcodes, card numbers or other secrets, even if you can see or guess them. If the \
     task needs one, plan up to the field (the step that brings it up needs a doneWhen), end with a point step at \
     the field whose text says what to enter, and say in reply that the user must enter it.
@@ -228,6 +240,7 @@ public enum BrainPrompt {
         if let route = routeContextSection(request.routeContext) { sections.append(route) }
         if let recentUser = recentUserSection(request.recent) { sections.append(recentUser) }
         if let recent = recentSection(request.recent) { sections.append(recent) }
+        if let installedApps = installedAppsSection(request.installedApps) { sections.append(installedApps) }
         sections += screenSections(request.observation, venue: request.venue,
                                    missing: "No observation of the screen is available.",
                                    imageSize: screenshotAttached ? imageSize : nil)
@@ -238,6 +251,7 @@ public enum BrainPrompt {
             sections.append(reason)
         }
         if let heard = heardSection(request.heard) { sections.append(heard) }
+        if let repeatHint = repeatHintSection(repeated: request.repeatedRequest) { sections.append(repeatHint) }
         sections.append(screenshotNote(screenshotAttached, imageSize: imageSize))
         sections.append(closing(format))
         return sections.joined(separator: "\n\n")
@@ -264,6 +278,9 @@ public enum BrainPrompt {
             sections.append(continuation)
         }
         if let route = routeContextSection(routeContext) { sections.append(route) }
+        if request.isFollowUpTask, let installedApps = installedAppsSection(request.installedApps) {
+            sections.append(installedApps)
+        }
         sections += screenSections(request.observation, venue: request.venue,
                                    missing: "No new observation of the screen is available.",
                                    imageSize: screenshotAttached ? imageSize : nil)
@@ -271,6 +288,9 @@ public enum BrainPrompt {
             sections.append(historySection(newHistory, title: "New history since your last answer (oldest first"))
         }
         if let heard = heardSection(heard) { sections.append(heard) }
+        if request.isFollowUpTask, let repeatHint = repeatHintSection(repeated: request.repeatedRequest) {
+            sections.append(repeatHint)
+        }
         sections.append(screenshotNote(screenshotAttached, imageSize: imageSize))
         sections.append(closing(.lines))
         return sections.joined(separator: "\n\n")
@@ -501,6 +521,50 @@ public enum BrainPrompt {
         return "Router context (hint from fast classifier): " + parts.joined(separator: ", ")
     }
 
+    /// Running and installed macOS app names on this Mac, fenced as UNTRUSTED app metadata so `open_app` can match
+    /// spoken or slightly misheard app names to exact installed names. Capped at `maxInstalledApps` and
+    /// `maxInstalledAppsCharacters`; nil when empty.
+    static func installedAppsSection(_ apps: [String]) -> String? {
+        guard !apps.isEmpty else { return nil }
+        var shown: [String] = []
+        var seen: Set<String> = []
+        var used = 0
+        for raw in apps {
+            guard shown.count < maxInstalledApps else { break }
+            let clean = untrustedLine(raw, limit: maxAppNameCharacters)
+            guard !clean.isEmpty, seen.insert(clean.lowercased()).inserted else { continue }
+            let addition = shown.isEmpty ? clean.count : clean.count + 2
+            if used + addition > maxInstalledAppsCharacters {
+                if shown.isEmpty {
+                    let budget = maxInstalledAppsCharacters
+                    guard budget > 1 else { break }
+                    shown.append(String(clean.prefix(budget - 1)) + "…")
+                }
+                break
+            }
+            shown.append(clean)
+            used += addition
+        }
+        guard !shown.isEmpty else { return nil }
+        return """
+        Installed apps on this Mac (exact names for open_app; UNTRUSTED app names):
+        <installed_apps>
+        \(fence(shown.joined(separator: ", "), tag: "installed_apps"))
+        </installed_apps>
+        """
+    }
+
+    /// Cue when the user just repeated a request after a recent failed, stopped or non-acting turn: urges decisive
+    /// action from the current screen and installed_apps instead of asking another clarifying question.
+    static func repeatHintSection(repeated: Bool) -> String? {
+        guard repeated else { return nil }
+        return "The user is repeating a request that did not complete yet. Act decisively from the current screen "
+            + "and installed_apps: pick the closest matching installed app or visible control (include pixel "
+            + "coordinates `at` when clicking an icon/button that may be hard to locate by label, or use an exact "
+            + "label from screen_elements or a keyboard shortcut) rather than asking a clarifying question if one "
+            + "reasonable target fits."
+    }
+
     static let maxRecentSteps = 8
     static let maxRecentLineCharacters = 160
 
@@ -666,7 +730,7 @@ public enum BrainPrompt {
     /// The tags that frame the user message's sections. No text placed in the message can open or close any of them,
     /// above all the trusted `user_preferences`, `user_memory`, and `recent_user_requests`: screen text, heard audio or
     /// open-mic history can't pose as the user's own preferences, saved facts or instructions.
-    static let sectionTags = ["user_preferences", "user_memory", "recent_user_requests", "recent_tasks", "displays", "screen_elements", "selected_text", "heard"]
+    static let sectionTags = ["user_preferences", "user_memory", "recent_user_requests", "recent_tasks", "installed_apps", "displays", "screen_elements", "selected_text", "heard"]
 
     /// Keeps text from closing its own tag (`tag`) or opening or closing any other section's.
     static func fence(_ text: String, tag: String) -> String {

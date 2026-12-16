@@ -29,6 +29,8 @@ protocol SessionController: AnyObject {
     var computerAudioOn: Bool { get }
     /// Total transmitted Scribe audio seconds (microphone + computer audio) in this session.
     var scribeSeconds: Double { get }
+    /// True while ElevenLabs TTS is actively speaking a reply.
+    var isSpeakingReply: Bool { get }
 
     /// True from a request until its task is over or stopped, including while the task is still being prepared (before
     /// the Pilot's first state arrives).
@@ -105,6 +107,10 @@ protocol SessionController: AnyObject {
     func forgetRecentTasks(confirm: Bool)
     /// An API key changed in Setup: clears recent-task memory and any carried warm Brain session immediately.
     func keysChanged()
+    /// Toggles ElevenLabs spoken answers on or off, stopping any active speech immediately when turned off.
+    func toggleVoiceReplies()
+    /// Immediately stops any in-flight or playing spoken reply (TTS barge-in).
+    func stopSpeaking()
 }
 
 extension SessionController {
@@ -121,6 +127,7 @@ extension SessionController {
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
     var scribeSeconds: Double { 0 }
+    var isSpeakingReply: Bool { false }
 
     func submit(_ request: String, origin: RequestOrigin) { submit(request) }
 
@@ -160,4 +167,6 @@ extension SessionController {
     func forgetRecentTasks(confirm: Bool) {}
     func forgetRecentTasks() { forgetRecentTasks(confirm: false) }
     func keysChanged() {}
+    func toggleVoiceReplies() {}
+    func stopSpeaking() {}
 }

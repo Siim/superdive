@@ -142,23 +142,25 @@ public actor CodexAppServer {
     /// thread, so a server removed since an earlier read would fail the thread, and one added since would start with it.
     /// A caller that is cancelled (Stop) stops waiting at once with `CancellationError`; Codex's answers can't be
     /// cancelled, so the start goes on by itself and lets its thread go when Codex answers.
-    func startThread(model: String) async throws -> StartedThread {
+    func startThread(model: String, serviceTier: String? = nil) async throws -> StartedThread {
         try await ready()
         let (answer, waiter) = AsyncThrowingStream.makeStream(of: StartedThread.self)
-        Task { await self.startThread(model: model, answering: waiter) }
+        Task { await self.startThread(model: model, serviceTier: serviceTier, answering: waiter) }
         for try await started in answer { return started }
         throw CancellationError()
     }
 
     typealias StartedThread = (id: String, events: AsyncStream<CodexEvent>, instructionSources: [String])
 
-    private func startThread(model: String, answering waiter: AsyncThrowingStream<StartedThread, any Error>.Continuation) async {
+    private func startThread(model: String, serviceTier: String?,
+                             answering waiter: AsyncThrowingStream<StartedThread, any Error>.Continuation) async {
         do {
             guard let cwd = workspace?.cwd.path else { throw CodexRPCError.unavailable }
             let generation = generation
             let mcpServers = try await mcpServerNames(cwd: cwd)
             guard generation == self.generation else { throw CodexRPCError.unavailable }
-            let params = CodexProtocol.threadStart(model: model, cwd: cwd, mcpServers: mcpServers)
+            let params = CodexProtocol.threadStart(model: model, cwd: cwd, mcpServers: mcpServers,
+                                                   serviceTier: serviceTier)
             let result = try await call("thread/start", params: params, timeout: handshakeTimeout)
             // The answer came, but its process went before this resumed: the thread went with it.
             guard generation == self.generation else { throw CodexRPCError.unavailable }
@@ -253,7 +255,7 @@ public actor CodexAppServer {
         if let stale = process { letGo(stale, end: .died(stderr: recentStderr(stale))) }
         let environment = await runner.environment()
         if Task.isCancelled { throw CodexRPCError.unavailable } // shut down
-        let workspace = try HarnessWorkspace.make()
+        let workspace = try HarnessWorkspace.makeStable(named: "codex-app-server")
         let process: any RunningProcess
         do {
             process = try await runner.start(ProcessRequest(
@@ -379,8 +381,20 @@ public actor CodexAppServer {
             sink.yield(event)
         } else if let id = HarnessJSON.int(object["id"]) {
             if let error = object["error"] as? [String: Any] {
+                var message = error["message"] as? String ?? ""
+                if let data = error["data"], !(data is NSNull) {
+                    let detail: String
+                    if let string = data as? String {
+                        detail = string
+                    } else {
+                        detail = String(decoding: CodexProtocol.json(data), as: UTF8.self)
+                    }
+                    if !detail.isEmpty {
+                        message = message.isEmpty ? detail : "\(message)\n\(detail)"
+                    }
+                }
                 settle(id, .failure(CodexRPCError.response(code: HarnessJSON.int(error["code"]) ?? 0,
-                                                           message: error["message"] as? String ?? "")))
+                                                           message: message)))
             } else {
                 if let process { stderrMark = process.stderrCount } // it works: earlier stderr explains nothing
                 settle(id, .success(CodexProtocol.json(object["result"] ?? NSNull())))
@@ -561,20 +575,25 @@ enum CodexProtocol {
     """
 
     /// An ephemeral thread with `baseInstructions`, no developer instructions and the user's MCP servers disabled.
-    static func threadStart(model: String, cwd: String, mcpServers: [String]) -> Data {
+    static func threadStart(model: String, cwd: String, mcpServers: [String], serviceTier: String? = nil) -> Data {
         var config: [String: Any] = [:]
         for name in mcpServers where !name.isEmpty && !name.contains(".") { config["mcp_servers.\(name).enabled"] = false }
-        return json([
+        var params: [String: Any] = [
             "model": model, "cwd": cwd, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true,
             "baseInstructions": baseInstructions, "developerInstructions": "", "config": config,
-        ])
+        ]
+        if let serviceTier, !serviceTier.isEmpty { params["serviceTier"] = serviceTier }
+        return json(params)
     }
 
     /// The prompt, then the screenshot as a `data:` URL when there is one (dynamic content last).
-    static func turnStart(thread: String, text: String, imageURL: String?, effort: String) -> Data {
+    static func turnStart(thread: String, text: String, imageURL: String?, effort: String,
+                          serviceTier: String? = nil) -> Data {
         var input: [[String: Any]] = [["type": "text", "text": text, "text_elements": [Any]()]]
         if let imageURL { input.append(["type": "image", "url": imageURL]) }
-        return json(["threadId": thread, "input": input, "effort": effort, "summary": "none"])
+        var params: [String: Any] = ["threadId": thread, "input": input, "effort": effort, "summary": "none"]
+        if let serviceTier, !serviceTier.isEmpty { params["serviceTier"] = serviceTier }
+        return json(params)
     }
 
     static func interrupt(thread: String, turn: String) -> Data { json(["threadId": thread, "turnId": turn]) }

@@ -1,0 +1,222 @@
+import CoreGraphics
+import Foundation
+import SuperdiveCore
+import Testing
+@testable import SuperdiveMac
+
+/// Deterministic tests for deep Electron/Chromium AX traversal, summary prioritization,
+/// Electron/CEF preparation detection, and window-first labelled search routing.
+/// Pure: no live Accessibility IPC.
+@Suite struct AXElectronTraversalTests {
+    private func element(_ id: Int, role: String, subrole: String? = nil, label: String? = nil,
+                         actions: [String] = [], inWebArea: Bool = true,
+                         frame: CGRect = CGRect(x: 10, y: 10, width: 80, height: 28)) -> UIElement {
+        UIElement(id: id, snapshot: 1, role: role, subrole: subrole, label: label,
+                  frame: frame, actions: actions, inWebArea: inWebArea)
+    }
+
+    private func makeBundle(name: String = "TestApp.app", directories: [String] = []) throws -> URL {
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sd-electron-ax-\(UUID().uuidString)", isDirectory: true)
+        let bundle = parent.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Contents"),
+                                                withIntermediateDirectories: true)
+        for relative in directories {
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent(relative),
+                                                    withIntermediateDirectories: true)
+        }
+        return bundle
+    }
+
+    // MARK: Summary Prioritization
+
+    @Test func prioritizeSummaryPreventsStaticTextFromStarvingDeepControls() {
+        // Simulate a React/Electron DOM where 140 static text & labelled group wrappers appear
+        // shallowly before the interactive composer controls deeper in the tree.
+        var input: [UIElement] = []
+        for i in 0..<100 {
+            input.append(element(i, role: "AXStaticText", label: "Message line \(i)", inWebArea: true))
+        }
+        for i in 100..<140 {
+            input.append(element(i, role: "AXGroup", label: "Wrapper \(i)", inWebArea: true))
+        }
+        // Web fallback leaves (text/image inside a clickable ancestor).
+        input.append(element(140, role: "AXStaticText", label: "Clickable span", actions: ["AXPress"], inWebArea: true))
+        input.append(element(141, role: "AXImage", label: "Avatar", actions: ["AXPress"], inWebArea: true))
+        // Deep interactive controls (composer textarea, Send button, clickable div, link, tab).
+        input.append(element(142, role: "AXTextArea", label: "Ask anything", inWebArea: true))
+        input.append(element(143, role: "AXButton", label: "Send", actions: ["AXPress"], inWebArea: true))
+        input.append(element(144, role: "AXGroup", label: "New Thread", actions: ["AXPress"], inWebArea: true))
+        input.append(element(145, role: "AXGroup", subrole: "AXLink", label: "Docs", inWebArea: true))
+        input.append(element(146, role: "AXRadioButton", subrole: "AXTabButton", label: "Terminal", inWebArea: true))
+
+        let summary = AXAccessibility.prioritizeSummary(input, limit: 10)
+        #expect(summary.count == 10)
+        // First 5 slots: all actionable controls in encounter order.
+        #expect(summary.prefix(5).map(\.id) == [142, 143, 144, 145, 146])
+        // Next 2 slots: web fallback controls in encounter order.
+        #expect(summary[5..<7].map(\.id) == [140, 141])
+        // Remaining 3 slots: labelled static context in encounter order.
+        #expect(summary[7..<10].map(\.id) == [0, 1, 2])
+    }
+
+    @Test func prioritizeSummaryTruncatesActionableToLimitAndHandlesEdgeCases() {
+        #expect(AXAccessibility.prioritizeSummary([], limit: 10).isEmpty)
+        let buttons = (0..<15).map { element($0, role: "AXButton", label: "Btn \($0)", actions: ["AXPress"]) }
+        #expect(AXAccessibility.prioritizeSummary(buttons, limit: 0).isEmpty)
+        #expect(AXAccessibility.prioritizeSummary(buttons, limit: -5).isEmpty)
+
+        let capped = AXAccessibility.prioritizeSummary(buttons, limit: 5)
+        #expect(capped.map(\.id) == [0, 1, 2, 3, 4])
+
+        // When no actionable controls exist, fallbacks and context fill up to limit in order.
+        let contextOnly = [
+            element(10, role: "AXStaticText", label: "Heading", inWebArea: false),
+            element(11, role: "AXStaticText", label: "Link text", actions: ["AXPress"], inWebArea: true),
+            element(12, role: "AXHeading", label: "Subheading", inWebArea: true),
+        ]
+        #expect(AXAccessibility.prioritizeSummary(contextOnly, limit: 2).map(\.id) == [11, 10])
+    }
+
+    // MARK: Electron & Chromium Detection
+
+    @Test func isElectronDetectsAppAndNestedHelperBundles() throws {
+        let app = try makeBundle(name: "T3Test.app", directories: [
+            "Contents/Frameworks/Electron Framework.framework",
+            "Contents/Frameworks/T3Test Helper (Renderer).app/Contents",
+        ])
+        defer { try? FileManager.default.removeItem(at: app.deletingLastPathComponent()) }
+
+        let helper = app.appendingPathComponent("Contents/Frameworks/T3Test Helper (Renderer).app", isDirectory: true)
+        #expect(AXAccessibility.isElectron(bundleURL: app))
+        #expect(AXAccessibility.isElectron(bundleURL: helper))
+
+        let attrs = AXAccessibility.preparationAttributes(bundleID: "com.t3tools.t3code", bundleURL: app)
+        #expect(attrs == ["AXManualAccessibility", "AXEnhancedUserInterface"])
+        #expect(AXAccessibility.preparationAttributes(bundleID: "com.t3tools.t3code.helper", bundleURL: helper)
+                == ["AXManualAccessibility", "AXEnhancedUserInterface"])
+    }
+
+    @Test func preparationAttributesCoversChromiumCEFAndSkipsNativeAppKit() throws {
+        // Known Chromium browsers by bundle ID alone.
+        #expect(AXAccessibility.preparationAttributes(bundleID: "com.google.Chrome", bundleURL: nil)
+                == ["AXEnhancedUserInterface"])
+        #expect(AXAccessibility.preparationAttributes(bundleID: "company.thebrowser.Browser", bundleURL: nil)
+                == ["AXEnhancedUserInterface"])
+
+        // CEF app (Spotify / OBS style) without being in chromiumBundleIDs.
+        let cef = try makeBundle(name: "CEFApp.app", directories: [
+            "Contents/Frameworks/Chromium Embedded Framework.framework",
+        ])
+        defer { try? FileManager.default.removeItem(at: cef.deletingLastPathComponent()) }
+        #expect(!AXAccessibility.isElectron(bundleURL: cef))
+        #expect(AXAccessibility.preparationAttributes(bundleID: "com.example.cef", bundleURL: cef)
+                == ["AXEnhancedUserInterface"])
+
+        // Unlisted Chromium browser shipping a renderer helper.
+        let browser = try makeBundle(name: "Nova.app", directories: [
+            "Contents/Frameworks/Nova Framework.framework/Helpers/Nova Helper (Renderer).app",
+        ])
+        defer { try? FileManager.default.removeItem(at: browser.deletingLastPathComponent()) }
+        #expect(!AXAccessibility.isElectron(bundleURL: browser))
+        #expect(AXAccessibility.preparationAttributes(bundleID: "com.example.nova", bundleURL: browser)
+                == ["AXEnhancedUserInterface"])
+
+        // Plain native AppKit app gets no Chromium/Electron flags.
+        let native = try makeBundle(name: "NativeNotes.app")
+        defer { try? FileManager.default.removeItem(at: native.deletingLastPathComponent()) }
+        #expect(!AXAccessibility.isElectron(bundleURL: native))
+        #expect(AXAccessibility.preparationAttributes(bundleID: "com.example.native", bundleURL: native).isEmpty)
+    }
+
+    @Test func t3CodeBundleIsRecognizedAsElectronWhenInstalled() {
+        let t3Code = URL(fileURLWithPath: "/Applications/T3 Code (Nightly).app", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: t3Code.path) else { return }
+        #expect(AXAccessibility.isElectron(bundleURL: t3Code))
+        #expect(AXAccessibility.preparationAttributes(bundleID: "com.t3tools.t3code", bundleURL: t3Code)
+                == ["AXManualAccessibility", "AXEnhancedUserInterface"])
+    }
+
+    // MARK: Window-First Labelled Search Ordering
+
+    @Test func windowTargetsSkipMenuBarScanningCompletely() {
+        let screens = [CGRect(x: 0, y: 0, width: 1728, height: 1117)]
+        for target in [
+            "the Send button",
+            "the Submit button",
+            "the Edit button",
+            "the Search field",
+            "the Show Menu Bar checkbox",
+            "the 7 key",
+        ] {
+            let match = LabelMatch(target)
+            #expect(AXAccessibility.labelledSearchOrder(for: match, near: nil, screens: screens) == [.focusedWindow],
+                    "window target without near: \(target)")
+            #expect(AXAccessibility.labelledSearchOrder(for: match, near: CGPoint(x: 900, y: 820), screens: screens)
+                    == [.focusedWindow], "window target with window near: \(target)")
+        }
+    }
+
+    @Test func menuBarTargetsAndMenuBarStripNearKeepMenuBarFirst() {
+        let primary = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let secondary = CGRect(x: 1728, y: -200, width: 2560, height: 1440)
+        let screens = [primary, secondary]
+
+        // Explicit menu-bar targets skip the focused window altogether.
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("the Apple logo in the menu bar"),
+                                                    near: nil, screens: screens) == [.menuBar])
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("the Wi-Fi icon in the menu bar"),
+                                                    near: CGPoint(x: 1500, y: 16), screens: screens) == [.menuBar])
+
+        // Targets that may name a menu-bar item search menu bar first when near is absent or in the bar.
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("the File menu"),
+                                                    near: nil, screens: screens) == [.menuBar, .focusedWindow])
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("the Wi-Fi icon"),
+                                                    near: nil, screens: screens) == [.menuBar, .focusedWindow])
+
+        // Plain label with `near` inside the top menu-bar strip (on primary or secondary display).
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("Control Center"),
+                                                    near: CGPoint(x: 1620, y: 16), screens: screens)
+                == [.menuBar, .focusedWindow])
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("Control Center"),
+                                                    near: CGPoint(x: 2400, y: -180), screens: screens)
+                == [.menuBar, .focusedWindow])
+
+        // `mayNameMenuBarItem` with `near` inside the window searches the focused window FIRST.
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("the Share icon"),
+                                                    near: CGPoint(x: 800, y: 500), screens: screens)
+                == [.focusedWindow, .menuBar])
+
+        // Status bar targets search the focused window FIRST (VS Code / Finder bottom bar), menu bar fallback second.
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("the Run button in the status bar"),
+                                                    near: nil, screens: screens) == [.focusedWindow, .menuBar])
+        #expect(AXAccessibility.labelledSearchOrder(for: LabelMatch("the Dropbox icon in the status bar"),
+                                                    near: CGPoint(x: 600, y: 1080), screens: screens)
+                == [.focusedWindow, .menuBar])
+    }
+
+    @Test func menuBarStripDetectionRespectsDisplayBounds() {
+        let primary = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let secondary = CGRect(x: 1728, y: -200, width: 2560, height: 1440)
+        let screens = [primary, secondary]
+
+        #expect(AXAccessibility.isInMenuBarStrip(CGPoint(x: 20, y: 0), screens: screens))
+        #expect(AXAccessibility.isInMenuBarStrip(CGPoint(x: 1620, y: 39), screens: screens))
+        #expect(!AXAccessibility.isInMenuBarStrip(CGPoint(x: 1620, y: 40), screens: screens))
+        #expect(!AXAccessibility.isInMenuBarStrip(CGPoint(x: 900, y: 500), screens: screens))
+        #expect(AXAccessibility.isInMenuBarStrip(CGPoint(x: 2000, y: -161), screens: screens))
+        #expect(!AXAccessibility.isInMenuBarStrip(CGPoint(x: 2000, y: -160), screens: screens))
+        #expect(!AXAccessibility.isInMenuBarStrip(CGPoint(x: 20, y: 10), screens: []))
+    }
+
+    // MARK: Deep Traversal Budgets
+
+    @Test func traversalBoundsAccommodateDeepElectronDOMs() {
+        #expect(AXAccessibility.summaryMaxDepth >= 18)
+        #expect(AXAccessibility.summaryMinMaxNodes >= 600)
+        #expect(AXAccessibility.summaryNodesPerLimit >= 8)
+        #expect(AXAccessibility.labelledWindowMaxDepth >= 22)
+        #expect(AXAccessibility.labelledWindowMaxNodes >= 1200)
+        #expect(AXAccessibility.defaultMaxChildrenPerNode >= 100)
+    }
+}

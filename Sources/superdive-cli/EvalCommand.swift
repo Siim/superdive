@@ -47,6 +47,7 @@ struct EvalOptions: Equatable, Sendable {
     var noBrain: Bool = false
     var model: String? = nil
     var effort: String? = nil
+    var speedTier: BrainSpeedTier? = nil
     var cursor: CursorSpeed = .instant
 
     /// Standalone `--reaction` (without explicit `--mode` or `--filter`) runs only the reaction bench; combining
@@ -131,6 +132,10 @@ struct EvalOptions: Equatable, Sendable {
                 options.model = try takeValue(for: flag, inline: inlineValue)
             case "--effort":
                 options.effort = try takeValue(for: flag, inline: inlineValue)
+            case "--fast":
+                options.speedTier = .fast
+            case "--ultrafast":
+                options.speedTier = .ultrafast
             case "--cursor":
                 let value = try takeValue(for: flag, inline: inlineValue)
                 guard let speed = CursorSpeed(rawValue: value.lowercased()) else {
@@ -155,7 +160,7 @@ struct EvalOptions: Equatable, Sendable {
 enum EvalCommand {
     static let usage = """
       eval [--mode superdive|baseline|both] [--filter <id|category>] [--reaction] [--samples N]
-          [--json|--markdown] [--dry-run] [--list] [--brain …] [--model M] [--effort E]
+          [--json|--markdown] [--dry-run] [--list] [--brain …] [--model M] [--effort E] [--fast|--ultrafast]
                                          Run the 26-task macOS eval suite, baseline comparison & reaction bench.
                                          --dry-run runs completely offline without API keys or touching user files
     """
@@ -197,8 +202,18 @@ enum EvalCommand {
             service.brain = brain
             service.brainModel = BrainFactory.defaultModel(for: brain)
         }
-        if let model = options.model { service.brainModel = model }
-        if let effort = options.effort { service.brainEffort = effort }
+        if let model = options.model {
+            service.brainModel = model
+            service.speedPreset = .custom
+        }
+        if let effort = options.effort {
+            service.brainEffort = effort
+            service.speedPreset = .custom
+        }
+        if let tier = options.speedTier {
+            service.brainSpeedTier = tier.effective(for: service.brain)
+            service.speedPreset = .custom
+        }
 
         let jevKey = DevKeys.jev
         let services = Services(service: service, jevKey: jevKey, cursor: options.cursor)

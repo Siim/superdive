@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import SuperdiveMac
 // Selective: SuperdiveCore's `Observation` struct would shadow the Observation framework if imported whole.
+import enum SuperdiveCore.BrainSpeedTier
 import enum SuperdiveCore.HarnessKind
 
 /// Clears recent-task memory whenever the session or trust boundary changes:
@@ -17,6 +18,8 @@ final class RecentTasksLifecycle {
     struct Identity: Equatable {
         var brain: HarnessKind
         var brainModel: String
+        var brainSpeedTier: BrainSpeedTier
+        var effectiveSpeedTier: BrainSpeedTier
         var jevKey: String?
         var elevenLabsKey: String?
     }
@@ -27,6 +30,7 @@ final class RecentTasksLifecycle {
         case micMute
         case brainChanged
         case modelChanged
+        case speedTierChanged
         case keyChanged
         case userRequested
     }
@@ -71,6 +75,8 @@ final class RecentTasksLifecycle {
             guard let self, self.started else { return }
             _ = self.settings.service.brain
             _ = self.settings.service.brainModel
+            _ = self.settings.service.brainSpeedTier
+            _ = self.settings.service.speedPreset
             self.checkIdentity()
         }
     }
@@ -105,6 +111,8 @@ final class RecentTasksLifecycle {
             clear(.brainChanged)
         } else if next.brainModel != old.brainModel {
             clear(.modelChanged)
+        } else if next.brainSpeedTier != old.brainSpeedTier || next.effectiveSpeedTier != old.effectiveSpeedTier {
+            clear(.speedTierChanged)
         } else {
             clear(.keyChanged)
         }
@@ -121,6 +129,8 @@ final class RecentTasksLifecycle {
 
     private static func currentIdentity(settings: SettingsStore, readKey: (KeyKind) -> String?) -> Identity {
         Identity(brain: settings.service.brain, brainModel: settings.service.brainModel,
+                 brainSpeedTier: settings.service.brainSpeedTier,
+                 effectiveSpeedTier: settings.service.effectiveBrainSpeedTier,
                  jevKey: readKey(.jev), elevenLabsKey: readKey(.elevenLabs))
     }
 }

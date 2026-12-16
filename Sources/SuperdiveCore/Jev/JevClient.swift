@@ -12,7 +12,9 @@ public struct JevClient: Sendable {
 
     public let model: String
     public let baseURL: URL
-    private let apiKey: String?
+    private let authHeader: String?
+    private let systemOneURL: URL
+    private let modelsURL: URL
     private let transport: any HTTPTransport
     private let sleep: @Sendable (Duration) async throws -> Void
 
@@ -25,10 +27,16 @@ public struct JevClient: Sendable {
     /// `sleep` is injectable so tests can observe retry delays.
     init(apiKey: String?, model: String, transport: any HTTPTransport, baseURL: URL,
          sleep: @escaping @Sendable (Duration) async throws -> Void) {
-        self.apiKey = apiKey
+        if let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            self.authHeader = "Bearer \(trimmed)"
+        } else {
+            self.authHeader = nil
+        }
         self.model = model
         self.transport = transport
         self.baseURL = baseURL
+        self.systemOneURL = baseURL.appending(path: "v1/systemone")
+        self.modelsURL = baseURL.appending(path: "v1/models")
         self.sleep = sleep
     }
 
@@ -37,8 +45,8 @@ public struct JevClient: Sendable {
     /// Asks `questions` (in order) about `state`. When `image` is set, `state` must contain `.image` where the
     /// image belongs, and questions refer to it by that key (e.g. `screen`).
     public func ask(state: JevValue, image: Frame? = nil, questions: [JevNamedQuestion]) async throws -> JevResponse {
-        let key = try requireKey()
-        let request = try makeRequest(state: state, image: image, questions: questions, key: key)
+        let authorization = try requireAuthorization()
+        let request = try makeRequest(state: state, image: image, questions: questions, authorization: authorization)
         let clock = ContinuousClock()
         let start = clock.now
         var attempts = 1
@@ -60,14 +68,14 @@ public struct JevClient: Sendable {
     /// Opens the connection early with a cheap GET /v1/models. Never throws; returns whether it got a 200.
     @discardableResult
     public func prewarm() async -> Bool {
-        guard let key = try? requireKey() else { return false }
-        guard let (_, response) = try? await send(modelsRequest(key: key)) else { return false }
+        guard let authorization = authHeader else { return false }
+        guard let (_, response) = try? await send(modelsRequest(authorization: authorization)) else { return false }
         return response.statusCode == 200
     }
 
     /// Model aliases this key can use, e.g. ["jev-latest", "jev-preview"].
     public func models() async throws -> [String] {
-        let (data, response) = try await send(modelsRequest(key: try requireKey()))
+        let (data, response) = try await send(modelsRequest(authorization: try requireAuthorization()))
         guard response.statusCode == 200 else {
             throw SuperdiveError.jev(status: response.statusCode, message: Self.errorMessage(status: response.statusCode, body: data))
         }
@@ -84,19 +92,32 @@ public struct JevClient: Sendable {
     // MARK: - Request building
 
     func makeRequest(state: JevValue, image: Frame?, questions: [JevNamedQuestion], key: String) throws -> URLRequest {
+        try makeRequest(state: state, image: image, questions: questions, authorization: "Bearer \(key)")
+    }
+
+    private func makeRequest(state: JevValue, image: Frame?, questions: [JevNamedQuestion], authorization: String) throws -> URLRequest {
         guard !questions.isEmpty else { throw SuperdiveError.invalidOutput("no Jev questions to ask") }
-        var seen = Set<String>()
+        var seen = Set<String>(minimumCapacity: questions.count)
+        var hasBox = false
         for item in questions {
             guard !item.name.isEmpty, seen.insert(item.name).inserted else {
                 throw SuperdiveError.invalidOutput("duplicate or empty Jev question name")
             }
-            if case .choice(_, let options) = item.question {
+            switch item.question {
+            case .choice(_, let options):
                 guard (2...JevQuestion.maxOptions).contains(options.count) else {
                     throw SuperdiveError.invalidOutput("Jev choice \(item.name) needs 2 to \(JevQuestion.maxOptions) options")
                 }
-                guard Set(options.map(\.label)).count == options.count else {
-                    throw SuperdiveError.invalidOutput("Jev choice \(item.name) has duplicate options")
+                var labels = Set<String>(minimumCapacity: options.count)
+                for option in options {
+                    guard labels.insert(option.label).inserted else {
+                        throw SuperdiveError.invalidOutput("Jev choice \(item.name) has duplicate options")
+                    }
                 }
+            case .box:
+                hasBox = true
+            case .noul, .score:
+                break
             }
         }
         guard (image != nil) == state.containsImage else {
@@ -114,6 +135,9 @@ public struct JevClient: Sendable {
         var form = MultipartForm(boundary: boundary)
         if let image, let imageRef {
             try Self.validate(image)
+            guard image.image.count < Self.maxBodyBytes else {
+                throw SuperdiveError.invalidOutput("Jev request is larger than 32 MiB")
+            }
             body.append(JevField("assets", [imageRef: ["type": "image", "part": "screen"]]))
             form.json = try JevValue.object(body).encoded(imageRef: imageRef)
             form.files = [MultipartForm.File(name: "screen", filename: "screen.\(image.format.rawValue)",
@@ -126,15 +150,18 @@ public struct JevClient: Sendable {
             throw SuperdiveError.invalidOutput("Jev request is larger than 32 MiB")
         }
 
-        var request = URLRequest(url: baseURL.appending(path: "v1/systemone"))
+        var request = URLRequest(url: systemOneURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 3
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.httpShouldHandleCookies = false
+        request.networkServiceType = .responsiveData
+        request.assumesHTTP3Capable = true
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
-        if image != nil || questions.contains(where: { $0.question.isBox }) {
+        if image != nil || hasBox {
             request.setValue("true", forHTTPHeaderField: "TypeSafe-Danger-Zone-Images")
         }
         request.httpBody = data
@@ -150,20 +177,22 @@ public struct JevClient: Sendable {
         guard !frame.image.isEmpty else { throw SuperdiveError.invalidOutput("frame has no image data") }
     }
 
-    private func modelsRequest(key: String) -> URLRequest {
-        var request = URLRequest(url: baseURL.appending(path: "v1/models"))
+    private func modelsRequest(authorization: String) -> URLRequest {
+        var request = URLRequest(url: modelsURL)
         request.httpMethod = "GET"
         request.timeoutInterval = 3
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.networkServiceType = .responsiveData
+        request.assumesHTTP3Capable = true
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return request
     }
 
-    private func requireKey() throws -> String {
-        guard let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
-            throw SuperdiveError.missingKey("Jev")
-        }
-        return key
+    private func requireAuthorization() throws -> String {
+        guard let authHeader else { throw SuperdiveError.missingKey("Jev") }
+        return authHeader
     }
 
     // MARK: - Transport and errors
@@ -269,21 +298,36 @@ struct MultipartForm {
     var files: [File] = []
 
     func encoded() -> Data {
+        let boundaryCount = boundary.utf8.count
+        var estimatedBytes = boundaryCount * (files.count + 2) + json.utf8.count + 128
+        for file in files {
+            estimatedBytes += file.name.utf8.count + file.filename.utf8.count
+                + file.contentType.utf8.count + file.data.count + 96
+        }
         var data = Data()
-        func append(_ text: String) { data.append(contentsOf: Array(text.utf8)) }
-        append("--\(boundary)\r\n")
-        append("Content-Disposition: form-data; name=\"request\"\r\n")
-        append("Content-Type: application/json\r\n\r\n")
+        data.reserveCapacity(estimatedBytes)
+        func append(_ text: String) { data.append(contentsOf: text.utf8) }
+        append("--")
+        append(boundary)
+        append("\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n")
         append(json)
         append("\r\n")
         for file in files {
-            append("--\(boundary)\r\n")
-            append("Content-Disposition: form-data; name=\"\(file.name)\"; filename=\"\(file.filename)\"\r\n")
-            append("Content-Type: \(file.contentType)\r\n\r\n")
+            append("--")
+            append(boundary)
+            append("\r\nContent-Disposition: form-data; name=\"")
+            append(file.name)
+            append("\"; filename=\"")
+            append(file.filename)
+            append("\"\r\nContent-Type: ")
+            append(file.contentType)
+            append("\r\n\r\n")
             data.append(file.data)
             append("\r\n")
         }
-        append("--\(boundary)--\r\n")
+        append("--")
+        append(boundary)
+        append("--\r\n")
         return data
     }
 }

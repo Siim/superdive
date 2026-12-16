@@ -5,6 +5,7 @@ import SuperdiveMac
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import protocol SuperdiveCore.AppCatalog
 import enum SuperdiveCore.AudioLevel
+import enum SuperdiveCore.ScribeCodec
 import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.ScribeErrorKind
 import struct SuperdiveCore.SoundTriggerEngine
@@ -266,10 +267,13 @@ final class Listener {
         let stream: AsyncStream<TranscriptEvent>
         do {
             // Turn prediction with a 1.5 s silence threshold, in the user's language (G7).
-            let config = ScribeConfig.openMic(model: settings.service.scribeModel,
-                                              languageCode: VoiceRouting.languageCode(setting: settings.app.voiceLanguage))
+            let config = VoiceRouting.openMicConfig(
+                model: settings.service.scribeModel,
+                primarySetting: settings.app.voiceLanguage,
+                secondarySetting: settings.app.secondaryVoiceLanguage
+            )
             await ears.setListenConfig(config)
-            let keyterms = await apps.appNames()
+            let keyterms = ScribeCodec.speechKeyterms(apps: await apps.appNames())
             // Stopped or replaced meanwhile: a late `listen` would replace the newer session in Ears.
             guard state.session == id, state.micLive else { return }
             stream = try await ears.listen(keyterms: keyterms)

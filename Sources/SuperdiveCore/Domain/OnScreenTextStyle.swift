@@ -141,6 +141,44 @@ public struct StyleColor: Sendable, Equatable, Hashable {
         .black, .charcoal, .navy, .indigo, .slate, .darkGreen, .maroon, .white, .cream, .beige,
     ]
 
+    /// Estonian nominative color names (merged into `namedTable` and also used for safe Estonian inflection parsing).
+    static let estonianNamedTable: [String: StyleColor] = [
+        "must": .black,
+        "valge": .white,
+        "kollane": .yellow,
+        "kuldne": .gold,
+        "oranž": .orange,
+        "oranz": .orange,
+        "punane": .red,
+        "tumepunane": .darkRed,
+        "tume punane": .darkRed,
+        "roheline": .green,
+        "tumeroheline": .darkGreen,
+        "tume roheline": .darkGreen,
+        "sinine": .blue,
+        "tumesinine": .navy,
+        "tume sinine": .navy,
+        "helesinine": .lightBlue,
+        "hele sinine": .lightBlue,
+        "taevasinine": .skyBlue,
+        "lilla": .purple,
+        "roosa": .pink,
+        "hall": .gray,
+        "tumehall": .darkGray,
+        "tume hall": .darkGray,
+        "helehall": .lightGray,
+        "hele hall": .lightGray,
+        "pruun": .brown,
+        "tsüaan": .cyan,
+        "tsuaan": .cyan,
+        "türkiis": .teal,
+        "turkiis": .teal,
+        "beež": .beige,
+        "beez": .beige,
+        "kreem": .cream,
+        "hõbedane": .silver,
+    ]
+
     static let namedTable: [String: StyleColor] = {
         var table: [String: StyleColor] = [:]
         let all: [(String, StyleColor)] = [
@@ -196,6 +234,7 @@ public struct StyleColor: Sendable, Equatable, Hashable {
             ("silver", .silver),
         ]
         for (key, value) in all { table[key] = value }
+        for (key, value) in estonianNamedTable { table[key] = value }
         return table
     }()
 }
@@ -514,20 +553,44 @@ public struct TextStyleChange: Sendable, Equatable, Hashable {
         let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lower.isEmpty else { return nil }
 
-        // Whole-clause reset forms.
-        if ["reset", "reset all", "reset style", "reset text style", "default", "defaults", "default style"].contains(lower) {
+        // Whole-clause reset forms (English + Estonian + subtitle/caption forms).
+        if [
+            "reset", "reset all", "reset style", "reset text style", "default", "defaults", "default style",
+            "reset subtitles", "reset subtitle style", "reset subtitles style", "reset captions", "reset caption style",
+            "default subtitles", "default subtitle style", "default captions", "default caption style",
+            "taasta stiil", "taasta teksti stiil", "taasta subtiitrite stiil", "taasta subtiitrid",
+            "taasta vaikimisi stiil", "vaikimisi stiil", "lähtesta stiil", "lähtesta subtiitrid", "lähtesta",
+        ].contains(lower) {
             return .reset
         }
-        if ["reset colors", "reset colours", "reset text colors", "reset text colours", "default colors", "default colours"].contains(lower) {
+        if [
+            "reset colors", "reset colours", "reset text colors", "reset text colours",
+            "default colors", "default colours",
+            "reset subtitle colors", "reset subtitle colours", "reset caption colors", "reset caption colours",
+            "taasta värvid", "vaikimisi värvid",
+        ].contains(lower) {
             return TextStyleChange(textColor: .reset, backgroundColor: .reset)
         }
-        if ["reset text color", "reset text colour", "reset color", "reset colour", "default text color", "default text colour"].contains(lower) {
+        if [
+            "reset text color", "reset text colour", "reset color", "reset colour",
+            "default text color", "default text colour",
+            "reset subtitle color", "reset subtitle colour", "reset caption color", "reset caption colour",
+            "taasta värv", "taasta teksti värv", "taasta subtiitrite värv",
+        ].contains(lower) {
             return TextStyleChange(textColor: .reset)
         }
-        if ["reset background", "reset background color", "reset background colour", "default background"].contains(lower) {
+        if [
+            "reset background", "reset background color", "reset background colour", "default background",
+            "reset subtitle background", "reset caption background",
+            "taasta taust", "taasta taustavärv", "vaikimisi taust",
+        ].contains(lower) {
             return TextStyleChange(backgroundColor: .reset)
         }
-        if ["reset size", "reset text size", "reset font size", "default size", "default text size"].contains(lower) {
+        if [
+            "reset size", "reset text size", "reset font size", "default size", "default text size",
+            "reset subtitle size", "reset subtitles size", "reset caption size", "reset captions size",
+            "taasta suurus", "taasta teksti suurus", "taasta subtiitrite suurus", "vaikimisi suurus",
+        ].contains(lower) {
             return TextStyleChange(size: .reset)
         }
 
@@ -610,13 +673,8 @@ public struct TextStyleChange: Sendable, Equatable, Hashable {
             guard let range = text.range(of: separator) else { continue }
             var left = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
             var right = String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-            // Strip optional nouns like "yellow text" or "black background".
-            for suffix in [" text color", " text colour", " text", " font", " foreground"] where left.hasSuffix(suffix) {
-                left = String(left.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-            }
-            for prefix in ["the ", "a ", "an ", "text color ", "text colour ", "text ", "font color ", "font colour "] where left.hasPrefix(prefix) {
-                left = String(left.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            }
+            // Strip optional nouns like "yellow text", "yellow subtitles", or "black background".
+            left = stripForegroundNouns(from: left)
             // For "with ...", right side must end with "background" (or "bg") to avoid matching unrelated "with" phrases.
             if separator.contains("with") {
                 var strippedBg = false
@@ -627,77 +685,220 @@ public struct TextStyleChange: Sendable, Equatable, Hashable {
                 }
                 guard strippedBg else { continue }
             } else {
-                for suffix in [" background color", " background colour", " background", " bg", " text"] where right.hasSuffix(suffix) {
+                for suffix in [" background color", " background colour", " background", " bg", " text", " subtitles", " subtitle", " captions", " caption"] where right.hasSuffix(suffix) {
                     right = String(right.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
                 }
             }
-            if let fg = StyleColor(parsing: left), let bg = StyleColor(parsing: right) {
+            if let fg = parseColor(left), let bg = parseColor(right) {
+                return (fg, bg)
+            }
+        }
+        // Estonian adessive / background pairs: "kollane mustal", "valge tumesinisel", "kollased subtiitrid mustal taustal",
+        // "valge tumesinise taustaga".
+        if let pair = parseEstonianColorPair(text) {
+            return pair
+        }
+        return nil
+    }
+
+    private static func stripForegroundNouns(from raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespaces)
+        var changed = true
+        while changed {
+            changed = false
+            for suffix in [
+                " text color", " text colour", " subtitle color", " subtitle colour",
+                " subtitles color", " subtitles colour", " caption color", " caption colour",
+                " captions color", " captions colour", " subtitles", " subtitle",
+                " captions", " caption", " subtiitrid", " subtiitreid", " subtiiter",
+                " tekst", " kiri", " text", " font", " foreground",
+            ] where value.hasSuffix(suffix) {
+                value = String(value.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                changed = true
+                break
+            }
+            for prefix in [
+                "the ", "a ", "an ",
+                "text color ", "text colour ", "font color ", "font colour ",
+                "subtitle color ", "subtitle colour ", "subtitles color ", "subtitles colour ",
+                "caption color ", "caption colour ", "captions color ", "captions colour ",
+                "subtitles ", "subtitle ", "captions ", "caption ",
+                "subtiitrite värv ", "teksti värv ", "subtiitrite ", "subtiitrid ", "subtiitreid ", "subtiiter ",
+                "teksti ", "tekst ", "text ",
+            ] where value.hasPrefix(prefix) {
+                value = String(value.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                changed = true
+                break
+            }
+        }
+        return value
+    }
+
+    private static func parseEstonianColorPair(_ raw: String) -> (text: StyleColor, background: StyleColor)? {
+        var text = raw.trimmingCharacters(in: .whitespaces)
+        var allowsGenitiveBg = false
+        for suffix in [" taustaga", " peal"] where text.hasSuffix(suffix) {
+            text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            allowsGenitiveBg = true
+            break
+        }
+        if !allowsGenitiveBg, text.hasSuffix(" taustal") {
+            text = String(text.dropLast(" taustal".count)).trimmingCharacters(in: .whitespaces)
+        }
+        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard words.count >= 2 else { return nil }
+
+        // Try splitting off the trailing 1 or 2 words as the Estonian background color (e.g. "mustal", "tumesinisel", "tume sinisel").
+        for rightCount in [2, 1] where words.count > rightCount {
+            let leftRaw = words.dropLast(rightCount).joined(separator: " ")
+            let rightRaw = words.suffix(rightCount).joined(separator: " ")
+            let left = stripForegroundNouns(from: leftRaw)
+            guard !left.isEmpty, let fg = parseColor(left) else { continue }
+            if let bg = parseEstonianAdessiveColor(rightRaw) {
+                return (fg, bg)
+            }
+            if allowsGenitiveBg, let bg = parseColor(rightRaw) {
                 return (fg, bg)
             }
         }
         return nil
     }
 
+    private static func parseEstonianAdessiveColor(_ raw: String) -> StyleColor? {
+        let key = StyleColor.normalizedName(raw)
+        guard !key.isEmpty, key.hasSuffix("l") else { return nil }
+        let replacements: [(suffix: String, replacement: String)] = [
+            ("sel", "ne"), // tumesinisel -> tumesinine, kollasel -> kollane, kuldsel -> kuldne
+            ("al", ""),    // mustal -> must
+            ("il", ""),    // hallil -> hall, tumehallil -> tumehall, pruunil -> pruun, oranžil -> oranž
+            ("l", ""),     // valgel -> valge, lillal -> lilla, roosal -> roosa
+        ]
+        for (suffix, replacement) in replacements where key.hasSuffix(suffix) && key.count > suffix.count {
+            let candidate = String(key.dropLast(suffix.count)) + replacement
+            if let matched = StyleColor.estonianNamedTable[candidate] {
+                return matched
+            }
+        }
+        return nil
+    }
+
+    private static func parseColor(_ raw: String) -> StyleColor? {
+        if let direct = StyleColor(parsing: raw) { return direct }
+        let key = StyleColor.normalizedName(raw)
+        guard !key.isEmpty else { return nil }
+        let replacements: [(suffix: String, replacement: String)] = [
+            ("sed", "ne"),
+            ("ad", ""),
+            ("id", ""),
+            ("d", ""),
+            ("seks", "ne"),
+            ("aks", ""),
+            ("iks", ""),
+            ("ks", ""),
+            ("se", "ne"),
+            ("a", ""),
+            ("i", ""),
+        ]
+        for (suffix, replacement) in replacements where key.hasSuffix(suffix) && key.count > suffix.count {
+            let candidate = String(key.dropLast(suffix.count)) + replacement
+            if let matched = StyleColor.estonianNamedTable[candidate] {
+                return matched
+            }
+        }
+        return nil
+    }
+
     private static func parseBackgroundOnly(_ text: String) -> StyleValue<StyleColor>? {
-        for prefix in ["background color ", "background colour ", "background ", "bg "] where text.hasPrefix(prefix) {
+        for prefix in [
+            "subtitle background color ", "subtitle background colour ", "subtitle background ",
+            "subtitles background color ", "subtitles background colour ", "subtitles background ",
+            "caption background color ", "caption background colour ", "caption background ",
+            "captions background color ", "captions background colour ", "captions background ",
+            "background color ", "background colour ", "background ", "bg ",
+            "subtiitrite taustavärv ", "subtiitrite taust ", "taustavärv ", "taust ",
+        ] where text.hasPrefix(prefix) {
             var rest = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
             for lead in ["to ", "as ", "a ", "an "] where rest.hasPrefix(lead) {
                 rest = String(rest.dropFirst(lead.count)).trimmingCharacters(in: .whitespaces)
             }
-            if ["default", "reset", "glass", "none"].contains(rest) { return .reset }
-            if let color = StyleColor(parsing: rest) { return .set(color) }
+            if ["default", "reset", "glass", "none", "vaikimisi", "klaas"].contains(rest) { return .reset }
+            if let color = parseColor(rest) { return .set(color) }
         }
-        for suffix in [" background color", " background colour", " background", " bg"] where text.hasSuffix(suffix) {
+        for suffix in [
+            " background color", " background colour", " background", " bg",
+            " taustavärv", " taustal", " taustaga", " taust",
+        ] where text.hasSuffix(suffix) {
             var rest = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
             for lead in ["a ", "an ", "the "] where rest.hasPrefix(lead) {
                 rest = String(rest.dropFirst(lead.count)).trimmingCharacters(in: .whitespaces)
             }
-            if ["default", "reset", "glass"].contains(rest) { return .reset }
-            if let color = StyleColor(parsing: rest) { return .set(color) }
+            if ["default", "reset", "glass", "vaikimisi", "klaas"].contains(rest) { return .reset }
+            if suffix == " taustal", let color = parseEstonianAdessiveColor(rest) { return .set(color) }
+            if let color = parseColor(rest) { return .set(color) }
         }
         return nil
     }
 
     private static func parseForegroundOnly(_ text: String) -> StyleValue<StyleColor>? {
-        var value = text
-        for prefix in ["text color ", "text colour ", "text ", "foreground ", "fg "] where value.hasPrefix(prefix) {
+        var value = stripForegroundNouns(from: text)
+        for prefix in ["foreground ", "fg "] where value.hasPrefix(prefix) {
             value = String(value.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-        }
-        for suffix in [" text color", " text colour", " text", " font"] where value.hasSuffix(suffix) {
-            value = String(value.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
         }
         for lead in ["a ", "an ", "to "] where value.hasPrefix(lead) {
             value = String(value.dropFirst(lead.count)).trimmingCharacters(in: .whitespaces)
         }
-        if ["default", "reset"].contains(value) { return .reset }
-        return StyleColor(parsing: value).map(StyleValue.set)
+        if ["default", "reset", "vaikimisi"].contains(value) { return .reset }
+        return parseColor(value).map(StyleValue.set)
     }
 
     static func parseSizeToken(_ raw: String) -> TextSizeChange? {
         var text = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["font size ", "text size ", "size "] where text.hasPrefix(prefix) {
+        for prefix in [
+            "subtitles ", "subtitle ", "captions ", "caption ",
+            "subtiitrite ", "subtiitrid ", "subtiitreid ", "subtiiter ",
+            "teksti ", "tekst ",
+        ] where text.hasPrefix(prefix) {
+            text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            break
+        }
+        for prefix in ["font size ", "text size ", "size ", "kirja suurus ", "suurus "] where text.hasPrefix(prefix) {
             text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
         }
         for prefix in ["to "] where text.hasPrefix(prefix) {
             text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
         }
-        for suffix in [" text", " font", " size"] where text.hasSuffix(suffix) {
-            text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+        var strippedSuffix = true
+        while strippedSuffix {
+            strippedSuffix = false
+            for suffix in [
+                " subtitles", " subtitle", " captions", " caption",
+                " subtiitrid", " subtiitreid", " subtiiter",
+                " tekst", " kiri", " text", " font", " size", " suurus",
+            ] where text.hasSuffix(suffix) {
+                text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                strippedSuffix = true
+                break
+            }
         }
         switch text {
-        case "bigger", "larger", "increase", "up", "larger size", "bigger size":
+        case "bigger", "larger", "increase", "up", "larger size", "bigger size",
+             "suurem", "suuremaks", "suuremad", "suurenda":
             return .bigger
-        case "smaller", "tiny", "decrease", "down", "smaller size":
+        case "smaller", "tiny", "decrease", "down", "smaller size",
+             "väiksem", "väiksemaks", "väiksemad", "vähenda",
+             "vaiksem", "vaiksemaks", "vaiksemad":
             return .smaller
-        case "small", "compact", "sm":
+        case "small", "compact", "sm", "väike", "väikesed", "vaike", "vaikesed":
             return .preset(.small)
-        case "regular", "normal", "medium", "standard":
+        case "regular", "normal", "medium", "standard",
+             "tavaline", "tavalised", "keskmine", "keskmised", "normaalne", "normaalsed":
             return .preset(.regular)
-        case "large", "big", "lg":
+        case "large", "big", "lg", "suur", "suured":
             return .preset(.large)
-        case "extra large", "extra-large", "extralarge", "xlarge", "xl", "huge", "very large", "very big":
+        case "extra large", "extra-large", "extralarge", "xlarge", "xl", "huge", "very large", "very big",
+             "väga suur", "väga suured", "ülisuur", "ülisuured":
             return .preset(.extraLarge)
-        case "default", "reset":
+        case "default", "reset", "vaikimisi", "taasta":
             return .reset
         default:
             break
@@ -741,6 +942,9 @@ public struct OnScreenTextStyle: Sendable, Equatable, Hashable {
     /// Starting size for relative "bigger"/"smaller" adjustments when `fontSize` is nil.
     public static let defaultStepBaseFontSize: Double = 14
     public static let fontSizeStep: Double = 3
+    public static let minSubtitleFontSize: Double = 16
+    public static let maxSubtitleFontSize: Double = 44
+    public static let defaultSubtitleFontSize: Double = 20
 
     /// Reference dark surface matching `HUDColor.tint` (`rgb(30, 32, 38)`).
     public static let defaultBackground = StyleColor(red: 30.0 / 255.0, green: 32.0 / 255.0, blue: 38.0 / 255.0,
@@ -773,6 +977,15 @@ public struct OnScreenTextStyle: Sendable, Equatable, Hashable {
     /// True when every setting is at its default (`nil`).
     public var isDefault: Bool {
         textColor == nil && backgroundColor == nil && fontSize == nil
+    }
+
+    /// Scaled point size for the bottom-center Skydive-style cinema subtitle banner.
+    /// Defaults to ~20 pt when `fontSize` is nil and scales smoothly as the user adjusts text size
+    /// ("bigger", "smaller", "size 24", etc.), clamped into `16...44` pt.
+    public var subtitleFontSize: Double {
+        guard let fontSize else { return Self.defaultSubtitleFontSize }
+        let scaled = (fontSize * 1.45).rounded()
+        return min(max(scaled, Self.minSubtitleFontSize), Self.maxSubtitleFontSize)
     }
 
     /// Clamps a finite point size into `11...32` pt.

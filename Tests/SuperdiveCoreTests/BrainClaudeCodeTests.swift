@@ -6,9 +6,16 @@ import Testing
 @Suite struct BrainClaudeCodeTests {
     static let claude = URL(fileURLWithPath: "/opt/fake/bin/claude")
 
-    static func brain(_ runner: FakeRunner, spare: Bool = false, timeout: Duration = .seconds(5)) -> ClaudeCodeBrain {
-        ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: claude, timeout: timeout,
-                        keepsWarmSpare: spare)
+    static func brain(_ runner: FakeRunner, spare: Bool = false, timeout: Duration = .seconds(5),
+                      refillDelay: Duration? = nil) -> ClaudeCodeBrain {
+        if let refillDelay {
+            return ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: claude,
+                                   timeout: timeout, keepsWarmSpare: spare, spareLifetime: .seconds(30 * 60),
+                                   sessionLifetime: .seconds(30 * 60), refillDelay: refillDelay,
+                                   maxSteps: PlanSchema.maxSteps, home: FileManager.default.homeDirectoryForCurrentUser)
+        }
+        return ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner, executable: claude,
+                               timeout: timeout, keepsWarmSpare: spare)
     }
 
     static let expectedPlan = Plan(reply: "Opening Calculator and computing 12 × 7 (84).", steps: [
@@ -120,17 +127,18 @@ import Testing
 
     @Test func warmSpareServesTheNextPlanAndIsReplaced() async throws {
         let runner = FakeRunner(makeProcess: { _ in FakeProcess(reply: brainFixtureLines(BrainFixtures.claudeStream)) })
-        let brain = Self.brain(runner, spare: true)
+        let brain = Self.brain(runner, spare: true, refillDelay: .zero)
         _ = try await brain.plan(BrainRequest(task: "a"))
         #expect(await brain.lastPlanUsedWarmSpare == false)
-        #expect(runner.starts.count == 2) // the cold process plus a spare
+        // Warm-spare refill runs asynchronously after `openSession()` hands out a process.
+        try #require(await brainEventually { await brain.hasWarmSpare && runner.starts.count == 2 })
         let spare = runner.processes[1]
         #expect(spare.writes.isEmpty)
         _ = try await brain.plan(BrainRequest(task: "b"))
         #expect(await brain.lastPlanUsedWarmSpare)
         #expect(spare.writes.count == 1)
         #expect(String(decoding: spare.writes[0], as: UTF8.self).contains("Task: b"))
-        #expect(runner.starts.count == 3)
+        try #require(await brainEventually { await brain.hasWarmSpare && runner.starts.count == 3 })
         await brain.shutdown()
         #expect(runner.processes[2].terminated)
     }

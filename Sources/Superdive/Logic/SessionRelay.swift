@@ -1,3 +1,4 @@
+import enum SuperdiveCore.BrainSpeedTier
 import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
@@ -129,11 +130,13 @@ enum Correction {
 }
 
 /// Configuration fingerprint that an idle carried warm Brain session depends on.
-/// Any change (harness, model, effort, custom instructions, or API keys) immediately invalidates the warm session.
+/// Any change (harness, model, effort, speed tier, custom instructions, or API keys) immediately invalidates the warm session.
 struct WarmSessionConfig: Equatable, Sendable {
     var brain: HarnessKind
     var model: String
     var effort: String
+    var brainSpeedTier: BrainSpeedTier
+    var effectiveSpeedTier: BrainSpeedTier
     var instructions: String?
     var jevKey: String?
     var elevenLabsKey: String?
@@ -142,6 +145,8 @@ struct WarmSessionConfig: Equatable, Sendable {
         brain = service.brain
         model = service.brainModel
         effort = service.brainEffort
+        brainSpeedTier = service.brainSpeedTier
+        effectiveSpeedTier = service.effectiveBrainSpeedTier
         self.instructions = instructions
         self.jevKey = jevKey
         self.elevenLabsKey = elevenLabsKey

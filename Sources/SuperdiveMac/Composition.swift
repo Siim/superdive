@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import SuperdiveCore
 import Synchronization
@@ -26,14 +27,16 @@ public final class Services: Sendable {
     private static let appClassCache = Mutex<[AppClassKey: AppClass]>([:])
 
     public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, actionSpeed: ActionSpeed = .balanced,
-                jevTransport: any HTTPTransport = URLSessionTransport()) {
+                jevTransport: any HTTPTransport = URLSessionTransport(),
+                onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.service = service
         eyes = ScreenCaptureEyes(settings: service)
         accessibility = .shared
         apps = .shared
         let brake = ActionBrake()
         self.brake = brake
-        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake)
+        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake,
+                             onSyntheticPointer: onSyntheticPointer)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: jevTransport)
         reflexes = JevReflexes(client: jev)
         backgroundClickSelfTest = SimulatedBackgroundClickSelfTest(poster: LivePrivateClickPoster(),
@@ -41,9 +44,10 @@ public final class Services: Sendable {
     }
 
     public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed,
-                            jevTransport: any HTTPTransport = URLSessionTransport()) {
+                            jevTransport: any HTTPTransport = URLSessionTransport(),
+                            onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.init(service: service, jevKey: jevKey, actionSpeed: ActionSpeed(cursorSpeed: cursor),
-                  jevTransport: jevTransport)
+                  jevTransport: jevTransport, onSyntheticPointer: onSyntheticPointer)
     }
 
     /// Cached `AppClassifier.appClass` lookup so diagnostic logging doesn't re-read app Info.plists on every event.

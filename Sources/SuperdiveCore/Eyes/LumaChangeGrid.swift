@@ -226,23 +226,29 @@ public struct FrameChangeRecord: Sendable, Equatable {
     public var changedCells: CellChangeMask
     /// Localized dirty rectangles in global CoreGraphics points, as reported by ScreenCaptureKit.
     public var dirtyRects: [CGRect]
+    /// 64×40 luma grid snapshot for this frame, when available, enabling baseline-to-latest net diffing.
+    public var grid: LumaGrid?
 
     public init(
         sequence: UInt64,
         displayFrame: CGRect,
         changedCells: CellChangeMask,
-        dirtyRects: [CGRect] = []
+        dirtyRects: [CGRect] = [],
+        grid: LumaGrid? = nil
     ) {
         self.sequence = sequence
         self.displayFrame = displayFrame
         self.changedCells = changedCells
         self.dirtyRects = dirtyRects
+        self.grid = grid
     }
 }
 
 /// Ring buffer holding the last `capacity` (~48) frames of changed-cell bitmasks and `dirtyRects`,
 /// plus a lightweight per-cell `lastChangedSequence` map so queries older than `capacity` frames stay accurate.
 public struct ChangeHistory: Sendable {
+    private static let localizedDirtyAreaFraction: Double = 0.15
+
     public let capacity: Int
     private var entries: [FrameChangeRecord] = []
     public private(set) var lastAnyChangeSequence: UInt64 = 0
@@ -280,7 +286,6 @@ public struct ChangeHistory: Sendable {
         }
         entries.append(entry)
 
-        let hasDirty = entry.dirtyRects.contains { $0.width > 0 && $0.height > 0 }
         if !entry.changedCells.isEmpty {
             lastAnyChangeSequence = max(lastAnyChangeSequence, entry.sequence)
             for row in 0..<CellChangeMask.rows {
@@ -293,19 +298,16 @@ public struct ChangeHistory: Sendable {
                     word &= word - 1
                 }
             }
-        } else if hasDirty {
-            // Track localized dirty rects (e.g., isoluminant hue change or sub-cell glyph update)
-            let displayArea = max(1.0, entry.displayFrame.width * entry.displayFrame.height)
-            let dirtyArea = entry.dirtyRects.reduce(0.0) { $0 + max(0, $1.width) * max(0, $1.height) }
-            if dirtyArea < displayArea * 0.5 {
-                lastAnyChangeSequence = max(lastAnyChangeSequence, entry.sequence)
-                for dirty in entry.dirtyRects {
-                    if let bounds = CellChangeMask.cellBounds(for: dirty, in: entry.displayFrame) {
-                        for row in bounds.minRow...bounds.maxRow {
-                            let rowBase = row * CellChangeMask.columns
-                            for col in bounds.minCol...bounds.maxCol {
-                                cellLastChangedSequence[rowBase + col] = entry.sequence
-                            }
+        } else {
+            // Track localized non-caret dirty rects for per-region eviction fallback (e.g. isoluminant hue change),
+            // without updating `lastAnyChangeSequence` so excluded-HUD WindowServer damage never fakes whole-screen motion.
+            let localizedDirty = Self.localizedDirtyRects(for: entry)
+            for dirty in localizedDirty {
+                if let bounds = CellChangeMask.cellBounds(for: dirty, in: entry.displayFrame) {
+                    for row in bounds.minRow...bounds.maxRow {
+                        let rowBase = row * CellChangeMask.columns
+                        for col in bounds.minCol...bounds.maxCol {
+                            cellLastChangedSequence[rowBase + col] = entry.sequence
                         }
                     }
                 }
@@ -323,7 +325,7 @@ public struct ChangeHistory: Sendable {
         }
     }
 
-    /// Returns `true` when no cells or localized dirty rects changed anywhere on screen since `sequence`.
+    /// Returns `true` when no luma cells changed anywhere on screen since `sequence`.
     public func isQuiet(since sequence: UInt64) -> Bool {
         !hasChanged(in: nil, since: sequence)
     }
@@ -333,6 +335,31 @@ public struct ChangeHistory: Sendable {
     public func hasChanged(in region: CGRect?, since sequence: UInt64) -> Bool {
         if lastDisplaySwitchSequence > sequence {
             return true
+        }
+
+        // When both the baseline frame at `sequence` and the latest frame are retained with luma grids,
+        // compare `latestGrid.diff(from: baselineGrid)` so transient `A -> B -> A` blinks cancel out
+        // while preserving real pixel diffs (and isoluminant localized dirty rects for region queries).
+        if let latest = entries.last, latest.sequence > sequence,
+           let latestGrid = latest.grid,
+           let baseline = entries.first(where: { $0.sequence == sequence }),
+           let baselineGrid = baseline.grid,
+           baseline.displayFrame == latest.displayFrame {
+            let netDiff = latestGrid.diff(from: baselineGrid)
+            if let region {
+                if netDiff.intersects(region: region, in: latest.displayFrame) {
+                    return true
+                }
+                for entry in entries.reversed() {
+                    if entry.sequence <= sequence { break }
+                    if entry.changedCells.isEmpty && dirtyRectsChanged(entry, in: region) {
+                        return true
+                    }
+                }
+                return false
+            } else {
+                return !netDiff.isEmpty
+            }
         }
 
         // Fast check across the retained ring buffer (~48 frames).
@@ -364,40 +391,55 @@ public struct ChangeHistory: Sendable {
         return false
     }
 
+    private static func isCaretSized(_ rect: CGRect) -> Bool {
+        let w = Double(rect.width)
+        let h = Double(rect.height)
+        return min(w, h) <= 6.0 && (w * h) < 250.0
+    }
+
+    private static func localizedDirtyRects(for entry: FrameChangeRecord) -> [CGRect] {
+        guard !entry.dirtyRects.isEmpty else { return [] }
+        let displayArea = max(1.0, Double(entry.displayFrame.width * entry.displayFrame.height))
+        let maxLocalizedArea = displayArea * localizedDirtyAreaFraction
+        var nonCaret: [CGRect] = []
+        var totalArea = 0.0
+        for dirty in entry.dirtyRects {
+            let std = dirty.standardized
+            let area = Double(std.width * std.height)
+            guard area > 0 else { continue }
+            if isCaretSized(std) { continue }
+            totalArea += area
+            if totalArea >= maxLocalizedArea {
+                return []
+            }
+            nonCaret.append(std)
+        }
+        return nonCaret
+    }
+
+    private func dirtyRectsChanged(_ entry: FrameChangeRecord, in region: CGRect) -> Bool {
+        let localizedDirty = Self.localizedDirtyRects(for: entry)
+        guard !localizedDirty.isEmpty else { return false }
+        let standardizedRegion = region.standardized
+        return localizedDirty.contains { $0.intersects(standardizedRegion) }
+    }
+
     private func entryChanged(_ entry: FrameChangeRecord, in region: CGRect?) -> Bool {
         if let region {
             if entry.changedCells.intersects(region: region, in: entry.displayFrame) {
                 return true
             }
-            // Also honor localized dirtyRects (avoids false positives from full-frame redundant repaints
-            // when luma diff is 0, while catching small isoluminant or sub-cell updates).
-            if !entry.dirtyRects.isEmpty {
-                let displayArea = max(1.0, entry.displayFrame.width * entry.displayFrame.height)
-                for dirty in entry.dirtyRects {
-                    let area = max(0, dirty.width) * max(0, dirty.height)
-                    guard area > 0 else { continue }
-                    let isLocalized = area < displayArea * 0.5
-                    if (isLocalized || !entry.changedCells.isEmpty) && dirty.intersects(region.standardized) {
-                        // When luma diff already pinpointed cells, only trust dirtyRect if it's localized
-                        if isLocalized {
-                            return true
-                        }
-                    }
-                }
+            // Only honor localized non-caret dirtyRects when luma diff is empty (isoluminant color updates);
+            // when `changedCells` is non-empty, luma diff already pinpointed the changed cells and coarse
+            // Chromium bounding dirty rects must not poison unrelated regions.
+            if entry.changedCells.isEmpty {
+                return dirtyRectsChanged(entry, in: region)
             }
             return false
         } else {
-            if !entry.changedCells.isEmpty {
-                return true
-            }
-            if !entry.dirtyRects.isEmpty {
-                let displayArea = max(1.0, entry.displayFrame.width * entry.displayFrame.height)
-                let dirtyArea = entry.dirtyRects.reduce(0.0) { $0 + max(0, $1.width) * max(0, $1.height) }
-                if dirtyArea > 0 && dirtyArea < displayArea * 0.5 {
-                    return true
-                }
-            }
-            return false
+            // Whole-screen queries ignore dirtyRects-only frames so excluded-HUD WindowServer damage
+            // never fakes screen motion.
+            return !entry.changedCells.isEmpty
         }
     }
 }

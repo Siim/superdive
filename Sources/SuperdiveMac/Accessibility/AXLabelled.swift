@@ -5,26 +5,75 @@ import Foundation
 import SuperdiveCore
 import Synchronization
 
-/// Finding tiny controls by label: the menu bar, menu-bar extras (status items) and the focused window.
+/// Finding controls by label: the menu bar, menu-bar extras (status items) and the focused window.
 ///
-/// Sources, in order, sharing one `walkDeadline` (60 ms by default):
-/// 1. The frontmost app's AXMenuBar → AXMenuBarItem. The Apple menu is the first item, titled "Apple".
-/// 2. Menu-bar extras (read in parallel with 1, waited for until the deadline): the AXExtrasMenuBar of the system hosts (MenuBarAgent, which holds Wi‑Fi, Battery and
-///    Control Center on macOS 26 and later; SystemUIServer; ControlCenter; TextInputMenuAgent) and of third-party apps
-///    already known to own one. Read in parallel, one short messaging timeout per app.
-/// 3. The focused window, with the bounded walk. Skipped when the description says "menu bar".
+/// Sources share one `walkDeadline` (80 ms by default), routed by `labelledSearchOrder(for:near:screens:)`:
+/// - Menu-bar descriptions (`mentionsMenuBar`): the frontmost app's AXMenuBar and menu-bar extras only.
+/// - Targets that may name a menu-bar item (`mayNameMenuBarItem`, or `near` inside the top 40 pt menu-bar strip):
+///   menu bar + extras first, then the focused window with the remaining budget.
+/// - Focused-window controls (everything else, e.g. "the Send button"): the focused window FIRST with the full
+///   `walkDeadline` (up to depth 22 / 1200 nodes for deep Electron/Chromium DOMs), skipping menu-bar and extras
+///   scanning altogether (or falling back only if a status bar was mentioned and time remains).
 ///
 /// Finding which third-party apps own extras means asking every running app (about 200 ms cold), so it runs in the
-/// background and is remembered: the first lookup sees Apple's extras, later ones see everyone's.
+/// background and is remembered: the first menu-bar lookup sees Apple's extras, later ones see everyone's.
 /// Only titles and descriptions are read; values of secure fields never are.
 extension AXAccessibility {
+    /// The sources `labelled(_:near:)` searches, in priority order.
+    enum LabelledSource: Equatable, Sendable {
+        case menuBar
+        case focusedWindow
+    }
+
+    /// Focused-window traversal bounds for `labelled(_:near:)`. Deep enough for Electron/Chromium `AXWebArea` DOMs.
+    static let labelledWindowMaxDepth = 22
+    static let labelledWindowMaxNodes = 1200
+
+    /// Height of the top menu-bar strip on a display (matches `Grounding.menuBarStrip`).
+    static let menuBarStripHeight: CGFloat = 40
+
+    /// Whether `point` lies in the top menu-bar strip of any active display.
+    static func isInMenuBarStrip(_ point: CGPoint, screens: [CGRect]) -> Bool {
+        screens.contains { screen in
+            point.x >= screen.minX && point.x <= screen.maxX
+                && point.y >= screen.minY && point.y < screen.minY + menuBarStripHeight
+        }
+    }
+
+    /// Decides which sources `labelled(_:near:)` searches and in what order.
+    ///
+    /// Window controls (`!mentionsMenuBar && !mayNameMenuBarItem`) skip menu-bar and extras scanning altogether
+    /// (unless `near` points inside the top menu-bar strip, or the description mentions a status bar, where the
+    /// focused window still runs first with the full budget).
+    static func labelledSearchOrder(for match: LabelMatch, near: CGPoint? = nil,
+                                    screens: [CGRect] = []) -> [LabelledSource] {
+        if match.mentionsMenuBar {
+            return [.menuBar]
+        }
+        if let near, !screens.isEmpty {
+            if isInMenuBarStrip(near, screens: screens) {
+                return [.menuBar, .focusedWindow]
+            }
+            return match.mayNameMenuBarItem || match.mentionsStatusBar ? [.focusedWindow, .menuBar] : [.focusedWindow]
+        }
+        if match.mayNameMenuBarItem {
+            return [.menuBar, .focusedWindow]
+        }
+        if match.mentionsStatusBar {
+            return [.focusedWindow, .menuBar]
+        }
+        return [.focusedWindow]
+    }
+
     public func labelled(_ target: String, near: CGPoint?) async -> [UIElement] {
         let match = LabelMatch(target)
         guard !match.keys.isEmpty else { return [] }
-        let found = await onQueue { self.findLabelled(match, near: near) }
+        let result = await onQueue { self.findLabelled(match, near: near) }
         // After the lookup, so the discovery's burst of AX messages never slows the lookup itself.
-        refreshExtrasOwnersInBackground()
-        return found
+        if result.searchedMenuBar {
+            refreshExtrasOwnersInBackground()
+        }
+        return result.elements
     }
 
     /// Warms up `labelled`: opens the AX connections to the frontmost app's menu bar and the system's status-item
@@ -48,13 +97,56 @@ extension AXAccessibility {
 
     // MARK: Search (on `queue`)
 
-    private func findLabelled(_ match: LabelMatch, near: CGPoint?) -> [UIElement] {
+    private struct LabelledResult: Sendable {
+        let elements: [UIElement]
+        let searchedMenuBar: Bool
+    }
+
+    private func findLabelled(_ match: LabelMatch, near: CGPoint?) -> LabelledResult {
         let deadline = ContinuousClock.now + walkDeadline
         let snapshot = newSnapshot()
-        let screens = AX.screensBounds()
+        let activeScreens = Self.screens()
+        let screens = activeScreens.isEmpty ? AX.screensBounds() : activeScreens.reduce(CGRect.null) { $0.union($1) }
+        let searchScreens = activeScreens.isEmpty ? [screens] : activeScreens
+        let order = Self.labelledSearchOrder(for: match, near: near, screens: searchScreens)
         var found: [LabelledHit] = []
+        var searchedMenuBar = false
 
-        // 2 starts first: extras are read in parallel, off this queue, while this queue reads the menu bar.
+        for source in order {
+            switch source {
+            case .menuBar:
+                // When the focused window ran first, only fall back to the menu bar if nothing matched
+                // and time still remains in the budget.
+                if order.first == .focusedWindow, (!found.isEmpty || ContinuousClock.now >= deadline) {
+                    continue
+                }
+                searchedMenuBar = true
+                searchMenuBar(match: match, screens: screens, deadline: deadline,
+                              allowColdWait: order.first == .menuBar, into: &found)
+            case .focusedWindow:
+                guard ContinuousClock.now < deadline else { continue }
+                searchFocusedWindow(match: match, screens: screens, deadline: deadline, into: &found)
+            }
+        }
+
+        // Register only what is reported, under one snapshot, so Hands can AXPress it.
+        let candidates = found.enumerated().map { index, hit in
+            (element: UIElement(id: index, snapshot: snapshot, role: hit.info.role, label: hit.label,
+                                frame: hit.info.frame ?? .zero), score: hit.score)
+        }
+        // Each reported item gets its owner from `makeElement` (menu-bar extras belong to their own apps, not the
+        // frontmost one).
+        let elements = LabelMatch.rank(candidates, near: near, limit: Self.labelledLimit).map { ranked in
+            let hit = found[ranked.id]
+            return makeElement(hit.element, info: hit.info, snapshot: snapshot, id: ranked.id, inWebArea: hit.inWebArea,
+                               label: .some(hit.label))
+        }
+        return LabelledResult(elements: elements, searchedMenuBar: searchedMenuBar)
+    }
+
+    private func searchMenuBar(match: LabelMatch, screens: CGRect, deadline: ContinuousClock.Instant,
+                               allowColdWait: Bool, into found: inout [LabelledHit]) {
+        // Extras are read in parallel, off this queue, while this queue reads the menu bar.
         let extras = PendingExtras()
         let owners = extrasOwnerList()
         DispatchQueue.global(qos: .userInteractive).async {
@@ -74,41 +166,29 @@ extension AXAccessibility {
         // 2. Menu-bar extras, waited for until the deadline; a late read is dropped. The first read in a process opens
         // the connections to the hosts (about 50 ms more), so it gets longer rather than coming back empty.
         let warm = extrasOwners.withLock { $0.hasReadExtras }
-        let extrasDeadline = warm ? deadline : max(deadline, ContinuousClock.now + Self.coldExtrasWait)
+        let extrasDeadline = (warm || !allowColdWait) ? deadline : max(deadline, ContinuousClock.now + Self.coldExtrasWait)
         for hit in extras.wait(until: extrasDeadline) {
             consider(hit.element, values: hit.values, appName: hit.appName, inWebArea: false, match: match,
                      screens: screens, into: &found)
         }
+    }
 
-        // 3. The focused window, with what's left of the budget.
-        if !match.mentionsMenuBar, ContinuousClock.now < deadline, let window = focusedWindow() {
-            var visible = screens
-            if let frame = AXNodeInfo(window).frame, frame.width > 0, frame.height > 0 { visible = visible.intersection(frame) }
-            var seen = Set<AXUIElement>()
-            walk(roots: [window], inWebArea: false, clip: visible, maxNodes: 600, maxDepth: 12, deadline: deadline,
-                 seen: &seen) { node in
-                guard !AXRules.structuralRoles.contains(node.info.role), !node.info.isSecure else { return true }
-                guard let label = self.label(node.element, info: node.info) else { return true }
-                let score = match.score(label: label)
-                if score > 0, let frame = node.info.frame, frame.width > 0, frame.height > 0 {
-                    found.append(LabelledHit(element: node.element, info: node.info, label: label, score: score,
-                                             inWebArea: node.inWebArea))
-                }
-                return true
+    private func searchFocusedWindow(match: LabelMatch, screens: CGRect, deadline: ContinuousClock.Instant,
+                                     into found: inout [LabelledHit]) {
+        guard let window = focusedWindow() else { return }
+        var visible = screens
+        if let frame = AXNodeInfo(window).frame, frame.width > 0, frame.height > 0 { visible = visible.intersection(frame) }
+        var seen = Set<AXUIElement>()
+        walk(roots: [window], inWebArea: false, clip: visible, maxNodes: Self.labelledWindowMaxNodes,
+             maxDepth: Self.labelledWindowMaxDepth, deadline: deadline, seen: &seen) { node in
+            guard !AXRules.structuralRoles.contains(node.info.role), !node.info.isSecure else { return true }
+            guard let label = self.label(node.element, info: node.info) else { return true }
+            let score = match.score(label: label)
+            if score > 0, let frame = node.info.frame, frame.width > 0, frame.height > 0 {
+                found.append(LabelledHit(element: node.element, info: node.info, label: label, score: score,
+                                         inWebArea: node.inWebArea))
             }
-        }
-
-        // Register only what is reported, under one snapshot, so Hands can AXPress it.
-        let candidates = found.enumerated().map { index, hit in
-            (element: UIElement(id: index, snapshot: snapshot, role: hit.info.role, label: hit.label,
-                                frame: hit.info.frame ?? .zero), score: hit.score)
-        }
-        // Each reported item gets its owner from `makeElement` (menu-bar extras belong to their own apps, not the
-        // frontmost one).
-        return LabelMatch.rank(candidates, near: near, limit: Self.labelledLimit).map { ranked in
-            let hit = found[ranked.id]
-            return makeElement(hit.element, info: hit.info, snapshot: snapshot, id: ranked.id, inWebArea: hit.inWebArea,
-                               label: .some(hit.label))
+            return true
         }
     }
 

@@ -62,12 +62,16 @@ final class OverlayController {
             }
         } else {
             hideTask?.cancel()
+            // Canvas panels (targets, annotations, drawings, and subtitles) stay strictly click-through at all times.
+            for panel in panels { panel.ignoresMouseEvents = true }
             if !ordered {
                 ordered = true
                 for panel in panels { panel.orderFrontRegardless() }
             }
         }
 
+        // Only persistent drawings need hover-X hit-testing; subtitle-only overlays stay completely click-through
+        // with no mouse monitors and no dismiss panel.
         if hasDrawings {
             installHoverMonitors()
             updateHover()

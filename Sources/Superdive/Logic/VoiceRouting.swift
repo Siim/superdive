@@ -3,6 +3,7 @@ import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.RequestOrigin
+import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.SpokenControl
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveCore.WakePhrase
@@ -85,6 +86,8 @@ enum VoiceRouting {
         case stopTask
         /// "Wait" during a task.
         case pauseTask
+        /// "Resume" / "continue" / "go ahead" while a task is paused and no review card is showing.
+        case resumeTask
         /// "Stop" or "wait" with no task, while sentences are still being checked: those don't run. The mic stays
         /// open, as it does for any other sentence.
         case cancelChecks
@@ -95,10 +98,11 @@ enum VoiceRouting {
 
     /// `taskRunning`: a task runs and isn't being stopped. `checking`: open-mic sentences are still being checked.
     static func heard(_ sentence: String, mode: VoiceMode, taskRunning: Bool, checking: Bool,
-                      explicit: Bool = false) -> SpokenAction {
+                      explicit: Bool = false, taskPaused: Bool = false, reviewWaiting: Bool = false) -> SpokenAction {
         switch route(sentence, mode: mode, busy: taskRunning || checking, explicit: explicit) {
         case .control(.stop): taskRunning ? .stopTask : .cancelChecks
         case .control(.pause): taskRunning ? .pauseTask : .cancelChecks
+        case .control(.resume): taskRunning && taskPaused && !reviewWaiting ? .resumeTask : .ignore
         case .run(let text): .run(text)
         case .check(let text): .check(text)
         case .ignore: .ignore
@@ -132,15 +136,55 @@ enum VoiceRouting {
     }
 
     /// Said when a spoken sentence came while a review card waited.
-    static let reviewWaitingNotice = "Answer the review first, then say that again."
+    static let reviewWaitingNotice =
+        "Review waiting — click to approve or press Escape to cancel, then say that again."
     /// Said when a spoken correction is held with the task paused.
     static let correctionPausedNotice = "Got your correction. Press Resume to go on."
+    /// Said briefly when the user repeats the active task's request while it is already running.
+    static let stillWorkingNotice = "Still working on that…"
+
+    /// Whether `candidate` repeats the active task's original request or most recent correction.
+    static func isRepeat(_ candidate: String, request: String?, lastCorrection: String? = nil) -> Bool {
+        if let request, sameWords(candidate, request) { return true }
+        if let lastCorrection, sameWords(candidate, lastCorrection) { return true }
+        return false
+    }
+
+    /// What repeating the active task's request or latest correction does while that task is running.
+    enum ActiveRepeat: Equatable {
+        /// Paused with no waiting or held review: resume the task instead of stacking another paused correction.
+        case resume
+        /// Actively running: keep the current run alive and show a brief notice instead of restarting.
+        case stillWorking
+        /// A review card is waiting or held: do not restart or resume past it.
+        case holdForReview
+    }
+
+    static func activeRepeat(paused: Bool, reviewWaiting: Bool, reviewHeld: Bool) -> ActiveRepeat {
+        if reviewWaiting || reviewHeld { return .holdForReview }
+        return paused ? .resume : .stillWorking
+    }
+
+    /// Whether a new open-mic correction while paused should start paused: true when the user switched away from the
+    /// task's app or a review is waiting/held; false when the task's app is still in front (e.g. an accidental
+    /// trackpad nudge) and no review is waiting or held.
+    static func shouldStayPausedOnCorrection(sameApp: Bool, reviewHeld: Bool, reviewWaiting: Bool = false) -> Bool {
+        !sameApp || reviewHeld || reviewWaiting
+    }
 
     /// Whether a task that ended with `outcome` (nil: it never ran) ended by itself, finished or failed, so a sentence
     /// just after it may carry it on. A stopped task (Stop, Escape twice, a declined review) was ended by the user.
     static func endedOnItsOwn(_ outcome: Outcome?, stopping: Bool) -> Bool {
         if stopping { return false }
         if case .stopped? = outcome { return false }
+        return true
+    }
+
+    /// Whether a task that ended with `outcome` can be carried on cleanly as `.continueLast`: only a task that finished
+    /// cleanly (`.done`, never `.failed`, `.stopped`, `nil`, or user-stopped), since failed or stopped runs have no warm
+    /// Brain session to carry on and should let the next command run fresh on the Grammar/Router fast path.
+    static func canContinue(after outcome: Outcome?, stopping: Bool) -> Bool {
+        guard !stopping, case .done? = outcome else { return false }
         return true
     }
 
@@ -184,6 +228,39 @@ enum VoiceRouting {
         guard let first = preferred.first else { return nil }
         let code = Locale(identifier: first).language.languageCode?.identifier ?? String(first.prefix(2))
         return code.isEmpty ? nil : code.lowercased()
+    }
+
+    /// The `secondary_languages` Scribe v3 Live gets alongside the primary `language_code`: empty when primary
+    /// resolves to `nil` (`"auto"`), when `secondarySetting` is blank or `"auto"`, or when it matches the resolved
+    /// primary language.
+    static func secondaryLanguages(
+        primarySetting: String,
+        secondarySetting: String,
+        preferred: [String] = Locale.preferredLanguages
+    ) -> [String] {
+        guard let primary = languageCode(setting: primarySetting, preferred: preferred) else { return [] }
+        let normalizedSecondary = secondarySetting.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedSecondary.isEmpty,
+              normalizedSecondary != autoLanguage,
+              normalizedSecondary != primary
+        else { return [] }
+        return [normalizedSecondary]
+    }
+
+    /// The open-mic `ScribeConfig` for Settings' primary and secondary language choices.
+    static func openMicConfig(
+        model: String,
+        primarySetting: String,
+        secondarySetting: String,
+        preferred: [String] = Locale.preferredLanguages
+    ) -> ScribeConfig {
+        let primary = languageCode(setting: primarySetting, preferred: preferred)
+        let secondary = secondaryLanguages(
+            primarySetting: primarySetting,
+            secondarySetting: secondarySetting,
+            preferred: preferred
+        )
+        return ScribeConfig.openMic(model: model, languageCode: primary, secondaryLanguages: secondary)
     }
 
     static let autoLanguage = "auto"
@@ -279,6 +356,63 @@ extension VoiceRouting {
         guard let head = first.first else { return false }
         return ["and", "then", "also"].contains(head) || first.elementsEqual(["after", "that"])
     }
+
+    private static let standaloneBlockers: Set<String> = [
+        "and", "then", "also", "actually", "instead", "rather", "wait", "no", "nope", "sorry",
+        "not", "don't", "dont", "never", "nevermind", "else", "more", "again", "too", "either", "still", "yet",
+        "it", "it's", "that", "that's", "this", "them", "those", "these", "there", "here",
+        "same", "other", "another", "next", "previous", "second", "first", "last",
+    ]
+
+    /// Whether `sentence` is an independent single-action command (such as `"Open T3 Code"`, `"Click the Send button"`,
+    /// `"Scroll down"`, or `"Press command S"`) with no joining word, correction cue, or deictic reference to a prior
+    /// task — so if the previous task finished while Jev checked it, it runs as a fresh `.newTask` (taking the Grammar
+    /// fast path) instead of `.continueLast`.
+    static func isStandaloneCommand(_ sentence: String) -> Bool {
+        guard !startsWithJoiningWord(sentence) else { return false }
+        let tokens = stripCommandFillers(words(sentence))
+        guard !tokens.isEmpty else { return false }
+        if tokens.contains(where: standaloneBlockers.contains) { return false }
+        if ["open", "launch", "start"].contains(tokens[0]), tokens.count >= 2 { return true }
+        if tokens.count >= 3,
+           (tokens[0] == "switch" && tokens[1] == "to")
+               || (tokens[0] == "bring" && tokens[1] == "up")
+               || (tokens[0] == "go" && tokens[1] == "to") {
+            return true
+        }
+        if ["click", "tap", "press", "hit", "push", "select"].contains(tokens[0]), tokens.count >= 2 { return true }
+        if tokens.count >= 3, ["double", "right", "control"].contains(tokens[0]), ["click", "tap"].contains(tokens[1]) {
+            return true
+        }
+        if tokens[0] == "scroll", tokens.count >= 2,
+           ["up", "down", "left", "right", "top", "bottom"].contains(tokens[1])
+               || (tokens.count >= 3 && tokens[1] == "to" && ["top", "bottom"].contains(tokens[2])) {
+            return true
+        }
+        if tokens.count == 1, ["copy", "paste", "undo", "redo", "save", "cut", "quit", "escape"].contains(tokens[0]) {
+            return true
+        }
+        return false
+    }
+
+    private static func stripCommandFillers(_ tokens: [String]) -> [String] {
+        var slice = tokens[...]
+        var changed = true
+        while changed, !slice.isEmpty {
+            changed = false
+            if slice.prefix(2).elementsEqual(["hey", "superdive"])
+                || slice.prefix(2).elementsEqual(["can", "you"])
+                || slice.prefix(2).elementsEqual(["could", "you"])
+                || slice.prefix(2).elementsEqual(["would", "you"]) {
+                slice = slice.dropFirst(2)
+                changed = true
+            } else if let first = slice.first, ["superdive", "please", "ok", "okay", "now"].contains(first) {
+                slice = slice.dropFirst()
+                changed = true
+            }
+        }
+        return Array(slice)
+    }
 }
 
 /// What the voice session owns besides the microphone, as a pure state: the typed draft carried into voice (G16), the
@@ -359,12 +493,13 @@ struct SpokenInput: Equatable {
         lastTask = nil
     }
 
-    /// A sentence heard at `now` with no task running carries on the last task: it ended on its own within
-    /// `continuationWindow`, and the sentence starts with a joining word or was a correction to it (`wasCorrection`: it
-    /// was checked while that task ran).
+    /// A sentence heard at `now` with no task running carries on the last task: it finished cleanly within
+    /// `continuationWindow`, and either starts with a joining word or was a non-standalone correction to it
+    /// (`wasCorrection`: it was checked while that task ran).
     func continues(_ sentence: String, wasCorrection: Bool, at now: ContinuousClock.Instant) -> Bool {
         guard let lastTask, !lastTask.stopped, now - lastTask.ended < VoiceRouting.continuationWindow else { return false }
-        return wasCorrection || VoiceRouting.startsWithJoiningWord(sentence)
+        if VoiceRouting.startsWithJoiningWord(sentence) { return true }
+        return wasCorrection && !VoiceRouting.isStandaloneCommand(sentence)
     }
 
     static func == (a: Self, b: Self) -> Bool {

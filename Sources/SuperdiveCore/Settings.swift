@@ -41,11 +41,63 @@ public enum SpeedPreset: String, Sendable, Equatable, Codable, CaseIterable {
     public static let customSettleQuietRangeMs = 20...200
 }
 
-/// Effective model, effort, frame-sizing, and settle parameters resolved from `SpeedPreset` and user overrides.
+/// Priority / fast-mode tier requested from the Brain harness, independent of reasoning effort.
+public enum BrainSpeedTier: String, Sendable, Equatable, Codable, CaseIterable {
+    /// Standard service tier.
+    case standard
+    /// Priority / fast mode (Codex `serviceTier: "priority"`, Claude Code `fastMode: true`).
+    case fast
+    /// Codex ultrafast service tier (`serviceTier: "ultrafast"`); maps to `.fast` on Claude Code.
+    case ultrafast
+
+    public var label: String {
+        switch self {
+        case .standard: "Standard"
+        case .fast: "Fast"
+        case .ultrafast: "Ultrafast"
+        }
+    }
+
+    /// Codex `serviceTier` / `service_tier` value, or nil for the standard tier.
+    public var codexServiceTier: String? {
+        switch self {
+        case .standard: nil
+        case .fast: "priority"
+        case .ultrafast: "ultrafast"
+        }
+    }
+
+    /// Whether Claude Code enables Fast mode (`--settings '{"fastMode":true}'`).
+    public var claudeFastMode: Bool {
+        switch self {
+        case .standard: false
+        case .fast, .ultrafast: true
+        }
+    }
+
+    public static func supported(for kind: HarnessKind) -> [BrainSpeedTier] {
+        switch kind {
+        case .codex: [.standard, .fast, .ultrafast]
+        case .claudeCode: [.standard, .fast]
+        case .antigravity: [.standard]
+        }
+    }
+
+    public func effective(for kind: HarnessKind) -> BrainSpeedTier {
+        switch kind {
+        case .codex: self
+        case .claudeCode: self == .ultrafast ? .fast : self
+        case .antigravity: .standard
+        }
+    }
+}
+
+/// Effective model, effort, speed tier, frame-sizing, and settle parameters resolved from `SpeedPreset` and user overrides.
 public struct SpeedProfile: Sendable, Equatable {
     public var preset: SpeedPreset
     public var model: String
     public var effort: String
+    public var speedTier: BrainSpeedTier
     public var lookPixels: Int
     public var glancePixels: Int
     public var locateDetail: FrameDetail
@@ -57,6 +109,7 @@ public struct SpeedProfile: Sendable, Equatable {
         preset: SpeedPreset,
         model: String,
         effort: String,
+        speedTier: BrainSpeedTier = .standard,
         lookPixels: Int,
         glancePixels: Int,
         locateDetail: FrameDetail,
@@ -67,6 +120,7 @@ public struct SpeedProfile: Sendable, Equatable {
         self.preset = preset
         self.model = model
         self.effort = effort
+        self.speedTier = speedTier
         self.lookPixels = lookPixels
         self.glancePixels = glancePixels
         self.locateDetail = locateDetail
@@ -82,6 +136,10 @@ public struct SpeedProfile: Sendable, Equatable {
         var parts = [model]
         if !effort.isEmpty, BrainFactory.efforts[harness]?.isEmpty == false {
             parts.append("\(effort) effort")
+        }
+        let effectiveTier = speedTier.effective(for: harness)
+        if effectiveTier != .standard {
+            parts.append(effectiveTier.label)
         }
         parts.append("\(lookPixels) px")
         parts.append("\(quietMs) ms settle")
@@ -127,6 +185,8 @@ public struct ActionPacing: Sendable, Equatable {
     public var glideMax: Duration
     /// Distance divisor (points per ms added above `glideBase`); 0 when moves are instant.
     public var glidePointsPerMillisecond: Double
+    /// Brief settle pause after moving the pointer before clicking so hover/hit-test state updates cleanly.
+    public var postMoveDwell: Duration
     /// How long a mouse button stays down in a click.
     public var clickHold: Duration
     /// Pause between consecutive clicks in a double or triple click.
@@ -144,6 +204,7 @@ public struct ActionPacing: Sendable, Equatable {
         glideBase: Duration,
         glideMax: Duration,
         glidePointsPerMillisecond: Double,
+        postMoveDwell: Duration = .milliseconds(18),
         clickHold: Duration,
         multiClickGap: Duration,
         typingInterval: Duration,
@@ -154,6 +215,7 @@ public struct ActionPacing: Sendable, Equatable {
         self.glideBase = glideBase
         self.glideMax = glideMax
         self.glidePointsPerMillisecond = glidePointsPerMillisecond
+        self.postMoveDwell = postMoveDwell
         self.clickHold = clickHold
         self.multiClickGap = multiClickGap
         self.typingInterval = typingInterval
@@ -162,11 +224,12 @@ public struct ActionPacing: Sendable, Equatable {
         self.reduceMotion = reduceMotion
     }
 
-    /// Deliberate pacing: ~400–600 ms cursor glide, 40 ms click hold, 30 ms typing interval, 30 ms key tap.
+    /// Deliberate pacing: ~400–600 ms cursor glide, 25 ms post-move dwell, 40 ms click hold, 30 ms typing interval, 30 ms key tap.
     public static let deliberate = ActionPacing(
         glideBase: .milliseconds(400),
         glideMax: .milliseconds(600),
         glidePointsPerMillisecond: 10,
+        postMoveDwell: .milliseconds(25),
         clickHold: .milliseconds(40),
         multiClickGap: .milliseconds(60),
         typingInterval: .milliseconds(30),
@@ -174,24 +237,26 @@ public struct ActionPacing: Sendable, Equatable {
         interKeyDelay: .milliseconds(25)
     )
 
-    /// Balanced pacing (default): ~40–100 ms cursor glide, 18 ms click hold, 8 ms typing interval, 12 ms key tap.
+    /// Balanced pacing (default): ~25–65 ms cursor glide, 18 ms post-move dwell, 18 ms click hold, 4 ms typing interval, 10 ms key tap.
     public static let balanced = ActionPacing(
-        glideBase: .milliseconds(40),
-        glideMax: .milliseconds(100),
+        glideBase: .milliseconds(25),
+        glideMax: .milliseconds(65),
         glidePointsPerMillisecond: 25,
+        postMoveDwell: .milliseconds(18),
         clickHold: .milliseconds(18),
         multiClickGap: .milliseconds(35),
-        typingInterval: .milliseconds(8),
-        keyTapDuration: .milliseconds(12),
-        interKeyDelay: .milliseconds(8)
+        typingInterval: .milliseconds(4),
+        keyTapDuration: .milliseconds(10),
+        interKeyDelay: .milliseconds(4)
     )
 
-    /// Fast pacing: instant pointer moves (0 ms), 10 ms click hold, 2 ms typing interval, 6 ms key tap.
+    /// Fast pacing: instant pointer moves (0 ms), 12 ms post-move dwell, 15 ms click hold, 2 ms typing interval, 6 ms key tap.
     public static let fast = ActionPacing(
         glideBase: .zero,
         glideMax: .zero,
         glidePointsPerMillisecond: 0,
-        clickHold: .milliseconds(10),
+        postMoveDwell: .milliseconds(12),
+        clickHold: .milliseconds(15),
         multiClickGap: .milliseconds(25),
         typingInterval: .milliseconds(2),
         keyTapDuration: .milliseconds(6),
@@ -459,20 +524,22 @@ public struct ServiceSettings: Sendable, Equatable, Codable {
     public var brainModel: String = "claude-sonnet-5-5"
     /// Custom Brain effort override (preserved across preset switches; used when `speedPreset == .custom`).
     public var brainEffort: String = "low"
+    /// Custom Brain speed tier override (preserved across preset switches; used when `speedPreset == .custom`).
+    public var brainSpeedTier: BrainSpeedTier = .standard
     public var scribeModel: String = "scribe_v3_live"
     /// Custom long side in pixels for `FrameDetail.look` and `.glance` (used when `speedPreset == .custom`).
     public var lookPixels: Int = SpeedPreset.defaultLookPixels
     public var glancePixels: Int = SpeedPreset.defaultGlancePixels
     /// Custom quiet window required before reporting the screen settled (used when `speedPreset == .custom`).
     public var settleQuietDuration: Duration = SpeedPreset.defaultSettleQuietDuration
-    public var framesPerSecond: Int = 24
+    public var framesPerSecond: Int = 60
 
     public init() {}
 }
 
 extension ServiceSettings {
     /// Reads saved service settings. Missing keys keep their defaults; an older copy without `speedPreset` that saved
-    /// custom model, effort, image-size, or settle overrides migrates to `.custom` so those choices are preserved.
+    /// custom model, effort, speed tier, image-size, or settle overrides migrates to `.custom` so those choices are preserved.
     public init(from decoder: any Decoder) throws {
         self.init()
         let saved = try decoder.container(keyedBy: CodingKeys.self)
@@ -489,6 +556,13 @@ extension ServiceSettings {
         }
         let savedEffort = try saved.decodeIfPresent(String.self, forKey: .brainEffort)
         if let savedEffort { brainEffort = savedEffort }
+        let savedSpeedTier: BrainSpeedTier?
+        if saved.contains(.brainSpeedTier) {
+            savedSpeedTier = try? saved.decode(BrainSpeedTier.self, forKey: .brainSpeedTier)
+            if let savedSpeedTier { brainSpeedTier = savedSpeedTier }
+        } else {
+            savedSpeedTier = nil
+        }
         try read(.scribeModel, &scribeModel)
         try read(.lookPixels, &lookPixels)
         try read(.glancePixels, &glancePixels)
@@ -510,14 +584,15 @@ extension ServiceSettings {
                 let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
                 return !trimmed.isEmpty && trimmed != defaultEffort
             } ?? false)
+            let customSpeedTier = (savedSpeedTier ?? .standard) != .standard
             let customSizing = lookPixels != SpeedPreset.defaultLookPixels
                 || glancePixels != SpeedPreset.defaultGlancePixels
                 || settleQuietDuration != SpeedPreset.defaultSettleQuietDuration
-            speedPreset = (customModel || customEffort || customSizing) ? .custom : .default
+            speedPreset = (customModel || customEffort || customSpeedTier || customSizing) ? .custom : .default
         }
     }
 
-    /// Resolves effective model, effort, image sizing, and settle timings for the active `speedPreset`.
+    /// Resolves effective model, effort, speed tier, image sizing, and settle timings for the active `speedPreset`.
     public func resolvedSpeed(pilot: PilotSettings = PilotSettings()) -> SpeedProfile {
         let harnessHasEffort = BrainFactory.efforts[brain]?.isEmpty == false
         switch speedPreset {
@@ -526,6 +601,7 @@ extension ServiceSettings {
                 preset: .default,
                 model: BrainFactory.defaultModel(for: brain),
                 effort: BrainFactory.defaultEffort(for: brain),
+                speedTier: .standard,
                 lookPixels: SpeedPreset.defaultLookPixels,
                 glancePixels: SpeedPreset.defaultGlancePixels,
                 locateDetail: .look,
@@ -538,6 +614,7 @@ extension ServiceSettings {
                 preset: .fastest,
                 model: BrainFactory.fastestModel(for: brain),
                 effort: BrainFactory.fastestEffort(for: brain),
+                speedTier: BrainFactory.fastestSpeedTier(for: brain),
                 lookPixels: SpeedPreset.fastestLookPixels,
                 glancePixels: SpeedPreset.fastestGlancePixels,
                 locateDetail: .glance,
@@ -554,6 +631,7 @@ extension ServiceSettings {
                 preset: .custom,
                 model: model,
                 effort: effort,
+                speedTier: brainSpeedTier.effective(for: brain),
                 lookPixels: lookPixels,
                 glancePixels: glancePixels,
                 locateDetail: pilot.locateDetail,
@@ -567,6 +645,7 @@ extension ServiceSettings {
     public var resolvedSpeed: SpeedProfile { resolvedSpeed(pilot: PilotSettings()) }
     public var effectiveBrainModel: String { resolvedSpeed.model }
     public var effectiveBrainEffort: String { resolvedSpeed.effort }
+    public var effectiveBrainSpeedTier: BrainSpeedTier { resolvedSpeed.speedTier }
     public var effectiveLookPixels: Int { resolvedSpeed.lookPixels }
     public var effectiveGlancePixels: Int { resolvedSpeed.glancePixels }
     public var effectiveSettleQuietDuration: Duration { resolvedSpeed.settleQuietDuration }

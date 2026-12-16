@@ -179,6 +179,10 @@ public protocol BrainSession: Sendable {
     /// Whether this session keeps conversation context across turns and can be carried warm into a follow-up task.
     /// False for stateless one-shot wrappers (`OneShotSession`) and failed sessions. True by default.
     var supportsWarmCarryOver: Bool { get }
+    /// Whether this session applies per-turn `BrainRequest.effort` overrides natively without opening a new session.
+    var supportsPerTurnEffort: Bool { get }
+    /// Total number of turns sent on this session so far.
+    var turnsSentCount: Int { get async }
 }
 
 extension BrainSession {
@@ -189,6 +193,8 @@ extension BrainSession {
     public var diagnosticWarmSpare: Bool? { get async { nil } }
     public var turnUsages: [Int: BrainUsage] { get async { [:] } }
     public var supportsWarmCarryOver: Bool { true }
+    public var supportsPerTurnEffort: Bool { false }
+    public var turnsSentCount: Int { get async { await turnUsages.keys.max() ?? 0 } }
 }
 
 /// Wraps a one-shot `Brain.plan` as a session whose turns arrive in one burst.
@@ -207,6 +213,10 @@ public final class OneShotSession: BrainSession, Sendable {
 
     public var turnUsages: [Int: BrainUsage] {
         get async { state.withLock { $0.usages } }
+    }
+
+    public var turnsSentCount: Int {
+        get async { state.withLock { $0.turns } }
     }
 
     public var supportsWarmCarryOver: Bool { false }

@@ -21,7 +21,7 @@ import Testing
                                                                       observation: Observation(frame: brainTestFrame())))
         #expect(plan.steps.count == 3)
         // input_tokens (2) + cache_creation_input_tokens (3199) + cache_read_input_tokens (0) = 3201.
-        #expect(usage == BrainUsage(inputTokens: 3201, outputTokens: 281, cachedInputTokens: 0))
+        #expect(usage == BrainUsage(inputTokens: 3201, outputTokens: 281, cachedInputTokens: 0, cacheWriteInputTokens: 3199))
     }
 
     @Test func claudeUsageHelperHandlesCacheReadsAndRejectsInvalidValues() {
@@ -34,7 +34,7 @@ import Testing
                 "output_tokens": 95,
             ],
         ]
-        #expect(ClaudeCodeBrain.usage(in: object) == BrainUsage(inputTokens: 4920, outputTokens: 95, cachedInputTokens: 4500))
+        #expect(ClaudeCodeBrain.usage(in: object) == BrainUsage(inputTokens: 4920, outputTokens: 95, cachedInputTokens: 4500, cacheWriteInputTokens: 300))
         #expect(ClaudeCodeBrain.duration(in: object) == .milliseconds(1850))
         #expect(ClaudeCodeBrain.usage(in: ["usage": ["input_tokens": true]]) == nil)
         #expect(ClaudeCodeBrain.usage(in: [:]) == nil)
@@ -71,12 +71,22 @@ import Testing
         }
         await session.drainTelemetry(within: .seconds(2))
         await delayed.value
-        #expect(await session.lastUsage == BrainUsage(inputTokens: 800, outputTokens: 45, cachedInputTokens: 500))
+        #expect(await session.lastUsage == BrainUsage(inputTokens: 800, outputTokens: 45, cachedInputTokens: 500, cacheWriteInputTokens: 200))
         await session.close()
 
         let telemetry = await collected.value
-        #expect(telemetry == [.usage(BrainUsage(inputTokens: 800, outputTokens: 45, cachedInputTokens: 500),
+        #expect(telemetry == [.usage(BrainUsage(inputTokens: 800, outputTokens: 45, cachedInputTokens: 500, cacheWriteInputTokens: 200),
                                      duration: .milliseconds(1420))])
+    }
+
+    @Test func brainUsageRoundTripsAndDecodesLegacyPayloadWithoutCacheWrite() throws {
+        let full = BrainUsage(inputTokens: 4920, outputTokens: 95, cachedInputTokens: 4500, cacheWriteInputTokens: 300)
+        let encoded = try JSONEncoder().encode(full)
+        #expect(try JSONDecoder().decode(BrainUsage.self, from: encoded) == full)
+
+        let legacyJSON = Data(#"{"input":800,"cachedInput":500,"output":45}"#.utf8)
+        let legacy = try JSONDecoder().decode(BrainUsage.self, from: legacyJSON)
+        #expect(legacy == BrainUsage(inputTokens: 800, outputTokens: 45, cachedInputTokens: 500, cacheWriteInputTokens: 0))
     }
 
     // MARK: Codex usage & rate-limit telemetry

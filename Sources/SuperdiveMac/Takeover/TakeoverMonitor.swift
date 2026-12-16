@@ -6,7 +6,7 @@ import Synchronization
 
 /// Watches the user's mouse and keyboard while Superdive acts, with a listen-only session event tap on its own thread.
 ///
-/// In `.foreground` scope (default): events tagged with `SuperdiveEventTag`, pointer jitter up to 3 pt and mouse events
+/// In `.foreground` scope (default): events tagged with `SuperdiveEventTag`, pointer jitter up to 8 pt and mouse events
 /// inside `excludedRects` or where `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape
 /// presses within 1 s call `onDoubleEscape` instead (the first Escape alone calls nothing). While `escapeOnly` (no task
 /// runs: the user is talking or typing a request in), only the double Escape counts and nothing else is watched for. While
@@ -204,10 +204,23 @@ public final class TakeoverMonitor: Sendable {
         set { state.withLock { $0.filter.hudFocused = newValue } }
     }
 
-    /// A global shortcut (the Type shortcut under `KeepFocusMode.automatic`) ignored instead of triggering takeover.
+    /// Global shortcuts (such as Type and Push-to-Talk) ignored instead of triggering takeover.
+    public var ignoredShortcuts: [TakeoverFilter.ShortcutMatch] {
+        get { state.withLock { $0.filter.ignoredShortcuts } }
+        set { state.withLock { $0.filter.ignoredShortcuts = newValue } }
+    }
+
+    /// Convenience single-shortcut view over `ignoredShortcuts`.
     public var ignoredShortcut: TakeoverFilter.ShortcutMatch? {
         get { state.withLock { $0.filter.ignoredShortcut } }
         set { state.withLock { $0.filter.ignoredShortcut = newValue } }
+    }
+
+    /// Records the target of an outgoing synthetic pointer event (`CGEventHands.onSyntheticPointer`) so a
+    /// WindowServer-coalesced untagged `.mouseMoved` within 40 ms and 3 pt is absorbed as synthetic jitter rather than
+    /// aborting an in-flight click.
+    public func noteSyntheticPointer(at point: CGPoint, at now: ContinuousClock.Instant = .now) {
+        state.withLock { $0.filter.noteSyntheticPointer(at: point, at: now) }
     }
 
     /// For at most `duration` from now, the pointer's one continuous trip back to the user's work after Approve or
@@ -253,8 +266,9 @@ public final class TakeoverMonitor: Sendable {
     /// Throws `SuperdiveError.permission(Permission.inputMonitoring.title)` when macOS refuses the tap.
     public func start() throws {
         let pointer = CGEvent(source: nil)?.location
+        let modifiers = CGEventSource.flagsState(.hidSystemState)
         state.withLock { state in
-            state.filter.reset(anchor: pointer)
+            state.filter.reset(anchor: pointer, modifiers: modifiers)
             state.windowCache = WindowListCache()
             state.passiveInputAt = nil
             state.userInputAt = nil
@@ -411,7 +425,7 @@ public final class TakeoverMonitor: Sendable {
                               now: ContinuousClock.Instant) -> (TakeoverFilter.Decision, Callback?) {
         let passiveBefore = state.filter.lastPassiveInput
         let inputBefore = state.filter.lastUserInput
-        let decision = state.filter.handle(input)
+        let decision = state.filter.handle(input, now: now)
         if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
         if state.filter.lastUserInput != inputBefore { state.userInputAt = now }
         switch decision {

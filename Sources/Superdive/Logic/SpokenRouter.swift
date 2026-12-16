@@ -49,6 +49,7 @@ protocol SpokenRouterHost: AnyObject {
     /// Stop, as the HUD's Stop button (which calls `SpokenRouter.stopPressed`).
     func stopTask()
     func pauseTask()
+    func resumeTask()
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin)
     /// Something was said to Superdive: the open mic's idle minute starts again.
     func heardAddressed()
@@ -111,13 +112,18 @@ final class SpokenRouter {
         if spoken.saidBeforeStop(committedAt: now()) { return host.dropUnusedPlanAhead() }
         let origin = VoiceRouting.origin(for: mode)
         switch VoiceRouting.heard(sentence, mode: mode, taskRunning: host.taskRunning, checking: spoken.checking,
-                                  explicit: explicit) {
+                                  explicit: explicit, taskPaused: host.taskPaused, reviewWaiting: host.reviewWaiting) {
         case .stopTask:
             host.dropUnusedPlanAhead()
             host.stopTask()
         case .pauseTask:
             host.dropUnusedPlanAhead()
             host.pauseTask()
+        case .resumeTask:
+            host.dropUnusedPlanAhead()
+            host.heardAddressed()
+            lastCommand = now()
+            host.resumeTask()
         case .cancelChecks:
             host.dropUnusedPlanAhead()
             cancelChecks()
@@ -141,10 +147,12 @@ final class SpokenRouter {
     /// task ran. `heardOnItsOwn`: the open mic took it as said to Superdive, with no Talk pressed.
     private func run(_ text: String, origin: RequestOrigin, wasCorrection: Bool = false, heardOnItsOwn: Bool = false) {
         guard let host else { return }
+        let candidate = VoiceRouting.join(spoken.draft, text)
+        let repeatedLast = host.lastRequest.map { VoiceRouting.sameWords(candidate, $0) } ?? false
         let decision = VoiceRouting.spokenRequest(
             taskRunning: host.taskRunning, paused: host.taskPaused, reviewWaiting: host.reviewWaiting,
-            continues: host.noTask && host.lastRequest != nil
-                && spoken.continues(text, wasCorrection: wasCorrection, at: now()),
+            continues: host.noTask && host.lastRequest != nil && !repeatedLast
+                && spoken.continues(candidate, wasCorrection: wasCorrection, at: now()),
             heardOnItsOwn: heardOnItsOwn)
         if decision == .holdForReview {
             host.dropUnusedPlanAhead()
@@ -202,7 +210,10 @@ final class SpokenRouter {
                 if probability == nil {
                     self.host?.showNotice(VoiceRouting.uncheckedNotice)
                 } else if let probability, probability >= VoiceRouting.borderlineAddressFloor {
-                    self.host?.showNotice(VoiceRouting.notAddressedNotice)
+                    let notice = duringReview && self.host?.reviewWaiting == true
+                        ? VoiceRouting.reviewWaitingNotice
+                        : VoiceRouting.notAddressedNotice
+                    self.host?.showNotice(notice)
                 }
                 self.host?.dropUnusedPlanAhead()
             }
@@ -222,7 +233,8 @@ final class SpokenRouter {
     /// A partial that held still while no task runs, in a session in `mode`.
     func steady(_ partial: String, mode: VoiceMode) {
         // Words that carry on the task just ended run as its continuation, never as the plan made for them alone.
-        if spoken.continues(partial, wasCorrection: false, at: now()) { return }
+        let candidate = VoiceRouting.join(spoken.draft, partial)
+        if spoken.continues(candidate, wasCorrection: false, at: now()) { return }
         switch VoiceRouting.planAhead(partial, mode: mode) {
         case .none:
             return
@@ -321,7 +333,7 @@ final class SpokenRouter {
 
     /// The task ended with `outcome` (nil: it never ran). `stopping`: Stop ended it.
     func taskEnded(_ outcome: Outcome?, stopping: Bool) {
-        spoken.taskEnded(at: now(), stopped: !VoiceRouting.endedOnItsOwn(outcome, stopping: stopping))
+        spoken.taskEnded(at: now(), stopped: !VoiceRouting.canContinue(after: outcome, stopping: stopping))
     }
 
     /// Recent-task memory was cleared (lock, sleep, mute, Brain/model/key change, or "Forget recent tasks"): stop

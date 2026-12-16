@@ -7,6 +7,9 @@ import Synchronization
 /// Immutable snapshot of the latest in-RAM frame captured by ScreenCaptureKit.
 internal struct StoredFrame: Sendable {
     var sequence: UInt64
+    /// Monotonic identifier for the underlying pixel buffer; incremented only on `ingestFrame`
+    /// and preserved across idle/static frame promotions so encoders can cache identical buffers.
+    var bufferID: UInt64
     var capturedAt: ContinuousClock.Instant
     var pixelBuffer: SendablePixelBuffer
     var bufferSize: PixelSize
@@ -36,7 +39,9 @@ internal final class FrameStore: Sendable {
     private struct State: Sendable {
         var isRunning: Bool = false
         var latest: StoredFrame?
+        var latestGrid: LumaGrid?
         var nextSequence: UInt64 = 0
+        var nextBufferID: UInt64 = 0
         var activeDisplayID: CGDirectDisplayID = 0
         var activeDisplayFrame: CGRect = .zero
 
@@ -82,6 +87,7 @@ internal final class FrameStore: Sendable {
         state.withLock { state in
             state.isRunning = true
             state.latest = nil
+            state.latestGrid = nil
             state.activeDisplayID = displayID
             state.activeDisplayFrame = displayFrame
             state.history.reset()
@@ -101,6 +107,7 @@ internal final class FrameStore: Sendable {
             state.activeDisplayID = displayID
             state.activeDisplayFrame = displayFrame
             state.latest = nil
+            state.latestGrid = nil
             // Sequence `nextSequence + 1` ensures `hasChanged(since:)` returns true for every frame handed out before
             // the switch, while the first frame from the new display receives `nextSequence + 1` and starts clean.
             let switchSeq = state.nextSequence + 1
@@ -114,6 +121,7 @@ internal final class FrameStore: Sendable {
         let (obsWaiters, setWaiters) = state.withLock { state -> ([ObserveWaiter], [SettleWaiter]) in
             state.isRunning = false
             state.latest = nil
+            state.latestGrid = nil
             state.fpsCounter.reset()
             state.settleMachine.reset()
             let ow = state.observeWaiters
@@ -141,6 +149,7 @@ internal final class FrameStore: Sendable {
         changedCells: CellChangeMask,
         dirtyRects: [CGRect],
         hasDirtyRects: Bool,
+        grid: LumaGrid? = nil,
         capturedAt now: ContinuousClock.Instant
     ) {
         let (satisfiedObs, satisfiedSettle) = state.withLock { state -> ([(ObserveWaiter, StoredFrame)], [SettleWaiter]) in
@@ -148,17 +157,22 @@ internal final class FrameStore: Sendable {
 
             state.nextSequence += 1
             let seq = state.nextSequence
+            state.nextBufferID += 1
+            let bufferID = state.nextBufferID
+            state.latestGrid = grid
 
             state.history.record(
                 FrameChangeRecord(
                     sequence: seq,
                     displayFrame: displayFrame,
                     changedCells: changedCells,
-                    dirtyRects: dirtyRects
+                    dirtyRects: dirtyRects,
+                    grid: grid
                 )
             )
             let stored = StoredFrame(
                 sequence: seq,
+                bufferID: bufferID,
                 capturedAt: now,
                 pixelBuffer: pixelBuffer,
                 bufferSize: bufferSize,
@@ -214,7 +228,8 @@ internal final class FrameStore: Sendable {
                             sequence: latest.sequence,
                             displayFrame: latest.displayFrame,
                             changedCells: CellChangeMask(),
-                            dirtyRects: []
+                            dirtyRects: [],
+                            grid: state.latestGrid
                         )
                     )
                     latest.lastChangeSequence = state.history.lastAnyChangeSequence
@@ -291,12 +306,17 @@ internal final class FrameStore: Sendable {
             case wait(hasLatest: Bool)
         }
 
+        let now = ContinuousClock.now
         let immediate: Immediate = state.withLock { state in
             guard state.isRunning else { return .notRunning }
             if let latest = state.latest {
                 if let after {
                     if latest.capturedAt > after {
                         return .ready(latest)
+                    }
+                    if canPromoteImmediatelyLocked(state, after: after, now: now, staticFallbackDelay: staticFallbackDelay),
+                       let promoted = promoteLatestLocked(&state, after: after, now: now) {
+                        return .ready(promoted)
                     }
                     return .wait(hasLatest: true)
                 } else {
@@ -336,8 +356,10 @@ internal final class FrameStore: Sendable {
         // Launch a timer task to enforce either static-screen stasis promotion or first-frame timeout.
         let timeoutTask = Task { [weak self] in
             if let after, hasLatestAtStart {
-                let target = max(ContinuousClock.now, after).advanced(by: staticFallbackDelay)
-                try? await Task.sleep(until: target, clock: .continuous)
+                let target = after.advanced(by: staticFallbackDelay)
+                if target > ContinuousClock.now {
+                    try? await Task.sleep(until: target, clock: .continuous)
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.promoteStaticFrameForWaiter(id: waiterID, after: after)
             } else {
@@ -357,6 +379,7 @@ internal final class FrameStore: Sendable {
                     case queued
                 }
 
+                let now = ContinuousClock.now
                 let action: Action = state.withLock { state in
                     guard state.isRunning else {
                         return .fail(SuperdiveError.refused("Screen capture is not running. Call start() first."))
@@ -365,6 +388,10 @@ internal final class FrameStore: Sendable {
                         if let after {
                             if latest.capturedAt > after {
                                 return .resume(latest)
+                            }
+                            if canPromoteImmediatelyLocked(state, after: after, now: now, staticFallbackDelay: staticFallbackDelay),
+                               let promoted = promoteLatestLocked(&state, after: after, now: now) {
+                                return .resume(promoted)
                             }
                         } else {
                             return .resume(latest)
@@ -391,30 +418,61 @@ internal final class FrameStore: Sendable {
         }
     }
 
+    private func canPromoteImmediatelyLocked(
+        _ state: State,
+        after: ContinuousClock.Instant,
+        now: ContinuousClock.Instant,
+        staticFallbackDelay: Duration
+    ) -> Bool {
+        let confirmedIdle: Bool
+        if state.settleMachine.isIdle, let lastIdleAt = state.settleMachine.lastIdleAt {
+            confirmedIdle = lastIdleAt >= after.advanced(by: state.settleMachine.config.minIdleConfirmationLag)
+        } else {
+            confirmedIdle = false
+        }
+        let confirmedSettled: Bool
+        if let lastSettledAt = state.settleMachine.lastSettledAt {
+            confirmedSettled = lastSettledAt >= after
+        } else {
+            confirmedSettled = false
+        }
+        return confirmedIdle || confirmedSettled || after.advanced(by: staticFallbackDelay) <= now
+    }
+
+    private func promoteLatestLocked(
+        _ state: inout State,
+        after: ContinuousClock.Instant,
+        now: ContinuousClock.Instant
+    ) -> StoredFrame? {
+        guard var latest = state.latest else { return nil }
+        let stamp = now > after ? now : after.advanced(by: .microseconds(1))
+        state.nextSequence += 1
+        latest.sequence = state.nextSequence
+        latest.capturedAt = stamp
+        state.history.record(
+            FrameChangeRecord(
+                sequence: latest.sequence,
+                displayFrame: latest.displayFrame,
+                changedCells: CellChangeMask(),
+                dirtyRects: [],
+                grid: state.latestGrid
+            )
+        )
+        latest.lastChangeSequence = state.history.lastAnyChangeSequence
+        state.latest = latest
+        return latest
+    }
+
     private func promoteStaticFrameForWaiter(id: UInt64, after: ContinuousClock.Instant) {
         let now = ContinuousClock.now
         let promoted: (ObserveWaiter, StoredFrame)? = state.withLock { state in
             guard state.isRunning,
                   let idx = state.observeWaiters.firstIndex(where: { $0.id == id }),
-                  var latest = state.latest else {
+                  let frame = promoteLatestLocked(&state, after: after, now: now) else {
                 return nil
             }
             let waiter = state.observeWaiters.remove(at: idx)
-            let stamp = now > after ? now : after.advanced(by: .microseconds(1))
-            state.nextSequence += 1
-            latest.sequence = state.nextSequence
-            latest.capturedAt = stamp
-            state.history.record(
-                FrameChangeRecord(
-                    sequence: latest.sequence,
-                    displayFrame: latest.displayFrame,
-                    changedCells: CellChangeMask(),
-                    dirtyRects: []
-                )
-            )
-            latest.lastChangeSequence = state.history.lastAnyChangeSequence
-            state.latest = latest
-            return (waiter, latest)
+            return (waiter, frame)
         }
         if let (waiter, frame) = promoted {
             waiter.continuation.resume(returning: frame)

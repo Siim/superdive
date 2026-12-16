@@ -50,7 +50,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         case skip
     }
 
-    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(60)) {
+    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(80)) {
         self.messagingTimeout = messagingTimeout
         self.walkDeadline = walkDeadline
         registry = ElementRegistry(capacity: registrySnapshots)
@@ -291,28 +291,53 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return app
     }
 
-    /// Turns on the AX tree of Chromium and Electron apps, once per pid. Returns true the first time.
+    /// Turns on the AX tree of Chromium, Electron and CEF apps, once per pid. Returns true the first time.
     @discardableResult
     private func prepare(_ pid: pid_t) -> Bool {
         guard pid > 0, pid != AX.ownPID, !preparedPIDs.contains(pid) else { return false }
         preparedPIDs.insert(pid)
         if preparedPIDs.count > 256 { preparedPIDs = [pid] }
         guard let running = NSRunningApplication(processIdentifier: pid) else { return false }
+        let attributes = Self.preparationAttributes(bundleID: running.bundleIdentifier, bundleURL: running.bundleURL)
+        guard !attributes.isEmpty else { return false }
         let app = appElement(pid)
-        if let bundleID = running.bundleIdentifier, Self.chromiumBundleIDs.contains(bundleID) {
-            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            return true
+        for attribute in attributes {
+            AXUIElementSetAttributeValue(app, attribute as CFString, kCFBooleanTrue)
         }
-        if let bundleURL = running.bundleURL, Self.isElectron(bundleURL: bundleURL) {
-            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            return true
+        return true
+    }
+
+    /// AX attributes to set to `true` on first contact so Chromium, Electron and CEF apps build their AX tree.
+    static func preparationAttributes(bundleID: String?, bundleURL: URL?) -> [String] {
+        if let bundleURL, isElectron(bundleURL: bundleURL) {
+            return ["AXManualAccessibility", "AXEnhancedUserInterface"]
         }
-        return false
+        if let bundleID, chromiumBundleIDs.contains(bundleID) {
+            return ["AXEnhancedUserInterface"]
+        }
+        if let bundleURL {
+            if AppClassifier.shipsChromium(bundleURL) {
+                return ["AXEnhancedUserInterface"]
+            }
+            if let outer = outermostApp(containing: bundleURL),
+               outer.standardizedFileURL.path != bundleURL.standardizedFileURL.path,
+               AppClassifier.shipsChromium(outer) {
+                return ["AXEnhancedUserInterface"]
+            }
+        }
+        return []
     }
 
     static func isElectron(bundleURL: URL) -> Bool {
-        let framework = bundleURL.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
-        return FileManager.default.fileExists(atPath: framework.path)
+        let manager = FileManager.default
+        let direct = bundleURL.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+        if manager.fileExists(atPath: direct.path) { return true }
+        if let outer = outermostApp(containing: bundleURL),
+           outer.standardizedFileURL.path != bundleURL.standardizedFileURL.path {
+            let outerFramework = outer.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+            if manager.fileExists(atPath: outerFramework.path) { return true }
+        }
+        return false
     }
 
     func focusedAppElement() -> AXUIElement? {
@@ -673,10 +698,15 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// Roles whose subtrees never hold anything worth reporting.
     static let skippedRoles: Set<String> = ["AXScrollBar", "AXSplitter", "AXGrowArea", "AXValueIndicator", "AXRuler"]
 
+    /// Cap on direct children enqueued from any single container so one huge list or chat transcript can't
+    /// consume the entire walk budget and starve sibling panes (like a composer or toolbar).
+    static let defaultMaxChildrenPerNode = 200
+
     /// Breadth-first walk under `roots`, pruning subtrees that are off-screen or outside their scroll area.
     /// `visit` returns false to stop. `seen` skips elements already walked.
     func walk(roots: [AXUIElement], inWebArea: Bool, clip: CGRect, maxNodes: Int, maxDepth: Int,
-                      deadline: ContinuousClock.Instant, seen: inout Set<AXUIElement>, visit: (WalkNode) -> Bool) {
+              maxChildrenPerNode: Int = AXAccessibility.defaultMaxChildrenPerNode, deadline: ContinuousClock.Instant,
+              seen: inout Set<AXUIElement>, visit: (WalkNode) -> Bool) {
         var frontier: [(element: AXUIElement, depth: Int, inWebArea: Bool, clip: CGRect)] =
             roots.map { ($0, 0, inWebArea, clip) }
         var head = 0
@@ -697,7 +727,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
             let childInWeb = item.inWebArea || info.role == "AXWebArea"
             let room = maxNodes - visited - (frontier.count - head)
             guard room > 0 else { continue }
-            for child in AX.children(item.element, limit: room) {
+            for child in AX.children(item.element, limit: min(room, maxChildrenPerNode)) {
                 frontier.append((child, item.depth + 1, childInWeb, childClip))
             }
         }
@@ -710,6 +740,39 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return (AX.attribute(app, AX.windows) as? [AnyObject])?.lazy.compactMap { AX.element($0) }.first
     }
 
+    /// Focused-window summary traversal bounds. Deep enough for Electron/Chromium `AXWebArea` DOMs.
+    static let summaryMaxDepth = 18
+    static let summaryMinMaxNodes = 600
+    static let summaryNodesPerLimit = 8
+
+    /// Orders summary elements so interactive `.actionable` controls come first, then `.fallback` web-leaf controls,
+    /// then labelled static context, preserving traversal order within each tier up to `limit`.
+    static func prioritizeSummary(_ elements: [UIElement], limit: Int) -> [UIElement] {
+        guard limit > 0, !elements.isEmpty else { return [] }
+        var actionable: [UIElement] = []
+        var fallback: [UIElement] = []
+        var context: [UIElement] = []
+        for element in elements {
+            switch AXRules.verdict(role: element.role, subrole: element.subrole, actions: element.actions,
+                                   inWebArea: element.inWebArea) {
+            case .actionable:
+                actionable.append(element)
+            case .fallback:
+                fallback.append(element)
+            case .no:
+                context.append(element)
+            }
+        }
+        var result: [UIElement] = []
+        result.reserveCapacity(min(limit, elements.count))
+        for bucket in [actionable, fallback, context] {
+            let remaining = limit - result.count
+            guard remaining > 0 else { break }
+            result.append(contentsOf: bucket.prefix(remaining))
+        }
+        return result
+    }
+
     private func walkFocusedWindow(limit: Int) -> [UIElement] {
         guard let window = focusedWindow() else { return [] }
         let deadline = ContinuousClock.now + walkDeadline
@@ -717,22 +780,82 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         var visible = AX.screensBounds()
         if let frame = AXNodeInfo(window).frame, frame.width > 0, frame.height > 0 { visible = visible.intersection(frame) }
         var seen = Set<AXUIElement>()
-        var result: [UIElement] = []
-        walk(roots: [window], inWebArea: false, clip: visible, maxNodes: max(limit * 4, 64), maxDepth: 6,
-             deadline: deadline, seen: &seen) { node in
-            let actions = AXRules.needsActions(role: node.info.role, inWebArea: node.inWebArea) ? AX.actions(node.element) : []
-            let verdict = AXRules.verdict(role: node.info.role, subrole: node.info.subrole, actions: actions,
-                                          inWebArea: node.inWebArea)
-            // Structural containers are context, not targets: report them only when they carry a label.
-            let label = AXRules.structuralRoles.contains(node.info.role) && node.info.role != "AXWindow"
-                ? node.info.label : self.label(node.element, info: node.info)
-            if verdict != .no || label != nil {
-                result.append(makeElement(node.element, info: node.info, snapshot: snapshot, id: result.count,
-                                          inWebArea: node.inWebArea, actions: actions, label: .some(label)))
-            }
-            return result.count < limit
+
+        struct Candidate {
+            let element: AXUIElement
+            let info: AXNodeInfo
+            let inWebArea: Bool
+            let actions: [String]
+            let label: String?
         }
-        return result
+
+        var candidates: [Candidate] = []
+        var uiCandidates: [UIElement] = []
+        var actionableCount = 0
+        var fallbackCount = 0
+        var contextCount = 0
+        let maxNodes = max(limit * Self.summaryNodesPerLimit, Self.summaryMinMaxNodes)
+
+        walk(roots: [window], inWebArea: false, clip: visible, maxNodes: maxNodes, maxDepth: Self.summaryMaxDepth,
+             deadline: deadline, seen: &seen) { node in
+            let role = node.info.role
+            let hasVisibleFrame = node.info.frame.map { $0.width >= 1 && $0.height >= 1 } ?? false
+
+            // Skip extra IPC on leaf text/image nodes that can never be `.actionable` once non-actionable
+            // tiers are already saturated (e.g. long Electron/web transcripts before the composer buttons).
+            if node.inWebArea, AXRules.webLeafRoles.contains(role), !AXRules.isLinkLike(node.info.subrole),
+               actionableCount + fallbackCount >= limit {
+                return true
+            }
+            if !node.inWebArea, role == "AXStaticText", actionableCount + fallbackCount + contextCount >= limit {
+                return true
+            }
+
+            let shouldReadActions = AXRules.needsActions(role: role, inWebArea: node.inWebArea)
+                && (hasVisibleFrame || node.info.label != nil || AXRules.actionableRoles.contains(role))
+            let actions = shouldReadActions ? AX.actions(node.element) : []
+            let verdict = AXRules.verdict(role: role, subrole: node.info.subrole, actions: actions,
+                                          inWebArea: node.inWebArea)
+
+            let label: String?
+            if verdict == .no, actionableCount + fallbackCount + contextCount >= limit {
+                label = nil
+            } else if AXRules.structuralRoles.contains(role) && role != "AXWindow" {
+                // Structural containers are context, not targets: report them only when they carry a label.
+                label = node.info.label
+            } else {
+                label = self.label(node.element, info: node.info)
+            }
+
+            let hasLabel = label.map { !$0.isEmpty } ?? false
+            if (verdict != .no || hasLabel) && (hasVisibleFrame || hasLabel) {
+                switch verdict {
+                case .actionable:
+                    actionableCount += 1
+                case .fallback:
+                    if actionableCount + fallbackCount >= limit { return true }
+                    fallbackCount += 1
+                case .no:
+                    if actionableCount + fallbackCount + contextCount >= limit { return true }
+                    contextCount += 1
+                }
+                let index = candidates.count
+                candidates.append(Candidate(element: node.element, info: node.info, inWebArea: node.inWebArea,
+                                            actions: actions, label: label))
+                uiCandidates.append(UIElement(id: index, snapshot: snapshot, role: role, subrole: node.info.subrole,
+                                              label: label, frame: node.info.frame ?? .zero, actions: actions,
+                                              isEnabled: node.info.enabled, isSecure: node.info.isSecure,
+                                              inWebArea: node.inWebArea))
+            }
+            return actionableCount < limit
+        }
+
+        let prioritized = Self.prioritizeSummary(uiCandidates, limit: limit)
+        return prioritized.enumerated().map { newID, chosen in
+            let candidate = candidates[chosen.id]
+            return makeElement(candidate.element, info: candidate.info, snapshot: snapshot, id: newID,
+                               inWebArea: candidate.inWebArea, actions: candidate.actions, label: .some(candidate.label))
+        }
     }
 
     private func findLookalikes(of target: UIElement) -> [UIElement] {

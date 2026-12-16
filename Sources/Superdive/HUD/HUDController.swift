@@ -46,6 +46,8 @@ final class HUDController {
     @ObservationIgnored private var snapTask: Task<Void, Never>?
     /// Whether the orb was showing at the last sync, to cross-fade the swap between it and the panel.
     @ObservationIgnored private var showedOrb = false
+    /// Last synced HUD phase, to detect transitions into `.needsYou` and re-front the panel.
+    @ObservationIgnored private var lastPhase: HUDPhase = .hidden
     /// When a new request brings the panel to the pointer's display.
     @ObservationIgnored private var pointerFollow = PointerFollow()
     @ObservationIgnored private var screen: NSScreen?
@@ -123,8 +125,11 @@ final class HUDController {
 
     private func sync() {
         let phase = model.phase
+        let enteredNeedsYou = phase == .needsYou && lastPhase != .needsYou
+        lastPhase = phase
         effect.layer?.cornerRadius = model.isRounded ? HUDMetrics.stripRadius : HUDMetrics.cardRadius
         if phase == .hidden { hide() } else { show() }
+        if enteredNeedsYou { panel.orderFrontRegardless() }
         if phase == .needsYou { installEscapeMonitors() } else { removeEscapeMonitors() }
         let orb = model.showsOrb
         if orb != showedOrb {

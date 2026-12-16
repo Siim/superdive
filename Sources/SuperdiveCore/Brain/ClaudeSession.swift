@@ -72,6 +72,8 @@ public actor ClaudeSession: BrainSession {
     private var sentHistoryCount = 0
     private var sentHeard: String?
     private var sentRouteContext: RouteContext?
+    /// `stderrCount` after the most recent successful turn, so earlier warnings never misclassify a later error or exit.
+    private var stderrMark = 0
     /// New turns and dropped streams in the order they happened, handled one at a time (each command's writes
     /// finish before the next command starts), so stdin gets messages and interrupts in that order.
     private nonisolated let commands: AsyncStream<Command>
@@ -101,7 +103,7 @@ public actor ClaudeSession: BrainSession {
         func drop() { flag.store(true, ordering: .releasing) }
     }
 
-    static let effortLevels = ["low", "medium", "high", "xhigh", "max"]
+    static let effortLevels = BrainEffort.allCases.map(\.rawValue)
     static let missingEndLine = SuperdiveError.invalidOutput("Claude Code's answer ended without its end line.")
 
     final class Turn {
@@ -174,6 +176,7 @@ public actor ClaudeSession: BrainSession {
     public var isOpen: Bool { !closed && failure == nil && process.isRunning }
 
     public nonisolated var diagnosticSessionKind: DiagnosticBrainSessionKind { .claudeStream }
+    public var turnsSentCount: Int { turnsSent }
     public var diagnosticWarmSpare: Bool? { usedWarmSpare }
     public var turnUsages: [Int: BrainUsage] { recordedTurnUsages }
 
@@ -345,8 +348,7 @@ public actor ClaudeSession: BrainSession {
         let taskChanged = request.isFollowUpTask || (sentTask != nil && sentTask != request.task)
         var image: (data: Data, format: ImageFormat, size: CGSize)?
         if let frame = request.observation?.frame {
-            image = first
-                ? (frame.image, frame.format, frame.pixelSize) : BrainImage.fitted(frame, maxSide: replanImageMaxSide)
+            image = BrainImage.fitted(frame, maxSide: (first || request.sharpLook) ? 1024 : replanImageMaxSide)
         }
         let prompt = first
             ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)
@@ -463,14 +465,22 @@ public actor ClaudeSession: BrainSession {
         continuation.finish()
     }
 
+    private func recentStderr() -> Data {
+        let kept = process.stderr()
+        let fresh = max(0, min(kept.count, process.stderrCount - stderrMark))
+        return Data(kept.suffix(fresh))
+    }
+
     private func result(_ object: [String: Any]) {
         guard !queue.isEmpty else { return }
         let turn = queue.removeFirst()
         turn.interruptTimer?.cancel()
         turn.interruptTimer = nil
         if turn.interrupted { interruptedResults.append(object["subtype"] as? String ?? "") }
+        let isError = (object["is_error"] as? Bool ?? false) || ((object["subtype"] as? String ?? "success") != "success")
+        let turnStderr = recentStderr()
+        if !isError { stderrMark = process.stderrCount }
         if let usage = ClaudeCodeBrain.usage(in: object) {
-            let isError = (object["is_error"] as? Bool ?? false) || ((object["subtype"] as? String ?? "success") != "success")
             if !isError || usage.inputTokens > 0 || usage.outputTokens > 0 {
                 lastUsage = usage
                 telemetrySink.yield(.usage(usage, duration: ClaudeCodeBrain.duration(in: object)))
@@ -481,7 +491,7 @@ public actor ClaudeSession: BrainSession {
         }
         if queue.isEmpty { wakeTelemetryWaiters() }
         guard turn.continuation != nil else { return } // already ended, failed, superseded or dropped
-        if let error = ClaudeCodeBrain.resultError(object, stderr: process.stderr(), model: model) {
+        if let error = ClaudeCodeBrain.resultError(object, stderr: turnStderr, model: model) {
             return finish(turn, throwing: error)
         }
         if let line = turn.assembler.flush() { handle(line, in: turn) }
@@ -508,7 +518,7 @@ public actor ClaudeSession: BrainSession {
 
     private func stdoutEnded() {
         guard !closed else { return }
-        let stderr = String(decoding: process.stderr(), as: UTF8.self)
+        let stderr = String(decoding: recentStderr(), as: UTF8.self)
         let error = HarnessErrors.classify(stderr, kind: .claudeCode, model: model, markers: .claude)
         failure = error
         for turn in queue {

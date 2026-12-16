@@ -136,4 +136,91 @@ import Testing
         history.record(FrameChangeRecord(sequence: 66, displayFrame: otherDisplay, changedCells: CellChangeMask()))
         #expect(history.isQuiet(since: 65))
     }
+
+    @Test func filtersCaretSizedAndOversizedDirtyRectsAndIgnoresDirtyOnlyOnWholeScreen() {
+        let display = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+        var history = ChangeHistory(capacity: 48)
+        history.record(FrameChangeRecord(sequence: 1, displayFrame: display, changedCells: CellChangeMask()))
+
+        // Caret-sized dirty rects (`min(w, h) <= 6 && w * h < 250`) must be ignored completely.
+        let caret = CGRect(x: 300, y: 200, width: 2, height: 18)
+        let thickCaret = CGRect(x: 320, y: 200, width: 6, height: 40) // area 240 < 250
+        let caretRegion = CGRect(x: 280, y: 180, width: 80, height: 80)
+        history.record(
+            FrameChangeRecord(sequence: 2, displayFrame: display, changedCells: CellChangeMask(), dirtyRects: [caret, thickCaret])
+        )
+        #expect(!history.hasChanged(in: caretRegion, since: 1))
+        #expect(!history.hasChanged(in: nil, since: 1))
+        #expect(history.lastAnyChangeSequence == 0)
+
+        // Dirty rect >= 15% of display area (320,000 / 1,600,000 = 20%) with zero luma diff is ignored.
+        let oversized = CGRect(x: 0, y: 0, width: 800, height: 400)
+        history.record(
+            FrameChangeRecord(sequence: 3, displayFrame: display, changedCells: CellChangeMask(), dirtyRects: [oversized])
+        )
+        #expect(!history.hasChanged(in: CGRect(x: 50, y: 50, width: 100, height: 100), since: 1))
+        #expect(!history.hasChanged(in: nil, since: 1))
+
+        // Localized non-caret dirty rect (< 15%) with 0 luma delta triggers region query (isoluminant update),
+        // but must NOT trigger whole-screen query (`region == nil`) or advance `lastAnyChangeSequence`.
+        let isoluminant = CGRect(x: 1350, y: 840, width: 50, height: 30)
+        let bottomRight = CGRect(x: 1300, y: 800, width: 200, height: 150)
+        history.record(
+            FrameChangeRecord(sequence: 4, displayFrame: display, changedCells: CellChangeMask(), dirtyRects: [isoluminant])
+        )
+        #expect(history.hasChanged(in: bottomRight, since: 1))
+        #expect(!history.hasChanged(in: nil, since: 1))
+        #expect(history.lastAnyChangeSequence == 0)
+    }
+
+    @Test func abaBlinkIsNeutralizedWhileRealPixelDiffIsPreserved() {
+        let display = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+        var history = ChangeHistory(capacity: 48)
+
+        let gridA = LumaGrid(repeating: 40)
+        var gridB = gridA
+        gridB.cells[10 * LumaGrid.columns + 10] = 220 // blink cell (10, 10) -> x: 250..275, y: 250..275
+        var gridC = gridA
+        gridC.cells[30 * LumaGrid.columns + 50] = 220 // real change cell (50, 30) -> x: 1250..1275, y: 750..775
+
+        let blinkRegion = CGRect(x: 245, y: 245, width: 35, height: 35)
+        let buttonRegion = CGRect(x: 1245, y: 745, width: 35, height: 35)
+
+        // Frame 1 (baseline A) -> Frame 2 (blink on B) -> Frame 3 (blink off A)
+        history.record(FrameChangeRecord(sequence: 1, displayFrame: display, changedCells: CellChangeMask(), grid: gridA))
+        history.record(FrameChangeRecord(sequence: 2, displayFrame: display, changedCells: gridB.diff(from: gridA), grid: gridB))
+        history.record(FrameChangeRecord(sequence: 3, displayFrame: display, changedCells: gridA.diff(from: gridB), grid: gridA))
+
+        #expect(!history.hasChanged(in: nil, since: 1))
+        #expect(!history.hasChanged(in: blinkRegion, since: 1))
+
+        // Frame 4 (real change C) -> Frame 5 (quiet C)
+        history.record(FrameChangeRecord(sequence: 4, displayFrame: display, changedCells: gridC.diff(from: gridA), grid: gridC))
+        history.record(FrameChangeRecord(sequence: 5, displayFrame: display, changedCells: CellChangeMask(), grid: gridC))
+
+        #expect(history.hasChanged(in: nil, since: 1))
+        #expect(history.hasChanged(in: buttonRegion, since: 1))
+        #expect(!history.hasChanged(in: blinkRegion, since: 1))
+        #expect(!history.hasChanged(in: nil, since: 4))
+    }
+
+    @Test func coarseBoundingDirtyRectWithLocalizedLumaChangeDoesNotPoisonUnrelatedRegion() {
+        let display = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+        var history = ChangeHistory(capacity: 48)
+        history.record(FrameChangeRecord(sequence: 1, displayFrame: display, changedCells: CellChangeMask()))
+
+        // Luma changed only in cell (2, 2) (x: 50..75, y: 50..75), while Chromium reports a coarse bounding
+        // dirty rect (< 15% of display) spanning across an unrelated button at (320, 240).
+        var changedMask = CellChangeMask()
+        changedMask.set(column: 2, row: 2)
+        let coarseChromiumDirty = CGRect(x: 40, y: 40, width: 400, height: 300) // 120k < 240k (15%)
+        history.record(
+            FrameChangeRecord(sequence: 2, displayFrame: display, changedCells: changedMask, dirtyRects: [coarseChromiumDirty])
+        )
+
+        let changedButton = CGRect(x: 50, y: 50, width: 40, height: 30)
+        let unrelatedButton = CGRect(x: 320, y: 240, width: 60, height: 40)
+        #expect(history.hasChanged(in: changedButton, since: 1))
+        #expect(!history.hasChanged(in: unrelatedButton, since: 1))
+    }
 }

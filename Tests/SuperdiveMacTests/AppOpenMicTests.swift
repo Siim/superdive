@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 import SuperdiveCore
+import SuperdiveMac
 
 // The open mic's app logic (G7, G16), compiled in through the AppUIShared*.swift symlinks.
 
@@ -276,6 +277,83 @@ import SuperdiveCore
         #expect(VoiceRouting.languageCode(setting: "", preferred: []) == nil)
     }
 
+    @Test func secondaryLanguagesFollowPrimaryAndExcludeDuplicates() {
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "en", preferred: ["en-US"]) == ["en"])
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "", secondarySetting: "en", preferred: ["et-EE", "en-US"]) == ["en"])
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "ET", secondarySetting: " EN ", preferred: ["en-US"]) == ["en"])
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "", secondarySetting: "et", preferred: ["et-EE", "en-US"]).isEmpty)
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "ET", preferred: ["en-US"]).isEmpty)
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "auto", secondarySetting: "en", preferred: ["et-EE"]).isEmpty)
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "", secondarySetting: "en", preferred: []).isEmpty)
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "", preferred: ["et-EE"]).isEmpty)
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "   ", preferred: ["et-EE"]).isEmpty)
+        #expect(VoiceRouting.secondaryLanguages(primarySetting: "et", secondarySetting: "auto", preferred: ["et-EE"]).isEmpty)
+    }
+
+    @Test func openMicConfigUsesV3LiveMultilingualRulesAndProtectsV2() {
+        let v3Auto = VoiceRouting.openMicConfig(
+            model: ScribeConfig.v3LiveModel,
+            primarySetting: "auto",
+            secondarySetting: "en",
+            preferred: ["et-EE"]
+        )
+        #expect(v3Auto.languageCode == nil)
+        #expect(v3Auto.secondaryLanguages.isEmpty)
+        #expect(v3Auto.multilangMode)
+        #expect(v3Auto.commitStrategy == .turnPrediction)
+        #expect(v3Auto.vadSilenceThresholdSecs == ScribeConfig.openMicSilence)
+
+        let v3Bilingual = VoiceRouting.openMicConfig(
+            model: ScribeConfig.v3LiveModel,
+            primarySetting: "et",
+            secondarySetting: "en",
+            preferred: ["en-US"]
+        )
+        #expect(v3Bilingual.languageCode == "et")
+        #expect(v3Bilingual.secondaryLanguages == ["en"])
+        #expect(!v3Bilingual.multilangMode)
+
+        let v3SystemBilingual = VoiceRouting.openMicConfig(
+            model: ScribeConfig.v3LiveModel,
+            primarySetting: "",
+            secondarySetting: "en",
+            preferred: ["et-EE", "en-US"]
+        )
+        #expect(v3SystemBilingual.languageCode == "et")
+        #expect(v3SystemBilingual.secondaryLanguages == ["en"])
+        #expect(!v3SystemBilingual.multilangMode)
+
+        let v3Duplicate = VoiceRouting.openMicConfig(
+            model: ScribeConfig.v3LiveModel,
+            primarySetting: "et",
+            secondarySetting: "et",
+            preferred: ["et-EE"]
+        )
+        #expect(v3Duplicate.languageCode == "et")
+        #expect(v3Duplicate.secondaryLanguages.isEmpty)
+        #expect(!v3Duplicate.multilangMode)
+
+        let v2Auto = VoiceRouting.openMicConfig(
+            model: "scribe_v2_realtime",
+            primarySetting: "auto",
+            secondarySetting: "en",
+            preferred: ["et-EE"]
+        )
+        #expect(v2Auto.languageCode == nil)
+        #expect(v2Auto.secondaryLanguages.isEmpty)
+        #expect(!v2Auto.multilangMode)
+
+        let v2Bilingual = VoiceRouting.openMicConfig(
+            model: "scribe_v2_realtime",
+            primarySetting: "et",
+            secondarySetting: "en",
+            preferred: ["et-EE"]
+        )
+        #expect(v2Bilingual.languageCode == "et")
+        #expect(v2Bilingual.secondaryLanguages.isEmpty)
+        #expect(!v2Bilingual.multilangMode)
+    }
+
     @Test func draftsAndSpokenWordsJoin() {
         #expect(VoiceRouting.join("open Safari and", " go to apple.com ") == "open Safari and go to apple.com")
         #expect(VoiceRouting.join("", "open Notes") == "open Notes")
@@ -302,8 +380,10 @@ import SuperdiveCore
     @Test func theOpenMicIsTheDefault() throws {
         #expect(AppPreferences().voiceMode == .openMic)
         #expect(AppPreferences().voiceLanguage == "")
+        #expect(AppPreferences().secondaryVoiceLanguage == "")
         let older = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"showDebugStrip": true}"#.utf8))
         #expect(older.voiceMode == .openMic, "preferences saved before the open mic")
+        #expect(older.secondaryVoiceLanguage == "", "older preferences without secondaryVoiceLanguage default to none")
         #expect(older.showDebugStrip)
         let unknown = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"voiceMode": "telepathy", "showDebugStrip": true}"#.utf8))
         #expect(unknown.voiceMode == .openMic)
@@ -311,9 +391,27 @@ import SuperdiveCore
         var saved = AppPreferences()
         saved.voiceMode = .pushToTalk
         saved.voiceLanguage = "et"
+        saved.secondaryVoiceLanguage = "en"
         let decoded = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(saved))
         #expect(decoded.voiceMode == .pushToTalk)
         #expect(decoded.voiceLanguage == "et")
+        #expect(decoded.secondaryVoiceLanguage == "en")
+    }
+
+    @Test func secondaryVoiceLanguageDecodesBackwardCompatibly() throws {
+        let legacy = try JSONDecoder().decode(
+            AppPreferences.self,
+            from: Data(#"{"voiceMode": "openMic", "voiceLanguage": "et"}"#.utf8)
+        )
+        #expect(legacy.voiceLanguage == "et")
+        #expect(legacy.secondaryVoiceLanguage == "")
+
+        let nullValue = try JSONDecoder().decode(
+            AppPreferences.self,
+            from: Data(#"{"voiceLanguage": "et", "secondaryVoiceLanguage": null}"#.utf8)
+        )
+        #expect(nullValue.voiceLanguage == "et")
+        #expect(nullValue.secondaryVoiceLanguage == "")
     }
 }
 
@@ -656,5 +754,100 @@ private func until(_ condition: () -> Bool) async {
         let editor = try #require(field.currentEditor())
         #expect(editor.selectedRange == NSRange(location: 15, length: 0),
                 "typing goes after the spoken words instead of replacing them")
+    }
+}
+
+private actor KeytermTestMic: AudioCaptureSource {
+    private var chunks: AsyncStream<Data>.Continuation?
+
+    func start() async throws -> AudioCapture {
+        stop()
+        let (chunkStream, chunks) = AsyncStream.makeStream(of: Data.self)
+        let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        levelSink.finish()
+        self.chunks = chunks
+        return AudioCapture(chunks: chunkStream, levels: levels)
+    }
+
+    func stop() {
+        chunks?.finish()
+        chunks = nil
+    }
+
+    func feed() { chunks?.yield(Data(repeating: 1, count: 1280)) }
+}
+
+private actor KeytermTestSocket: SpeechSession {
+    nonisolated let events: AsyncStream<TranscriptEvent>
+    private let continuation: AsyncStream<TranscriptEvent>.Continuation
+    let config: ScribeConfig
+
+    init(config: ScribeConfig) {
+        self.config = config
+        (events, continuation) = AsyncStream.makeStream(of: TranscriptEvent.self)
+    }
+
+    func connect() async throws {
+        continuation.yield(.started)
+    }
+
+    func send(pcm: Data) async {}
+    func commit() async {}
+    func close() async { continuation.finish() }
+    func drop() { continuation.finish() }
+}
+
+private actor KeytermSocketRecorder {
+    private(set) var sockets: [KeytermTestSocket] = []
+
+    func make(_ config: ScribeConfig) -> KeytermTestSocket {
+        let socket = KeytermTestSocket(config: config)
+        sockets.append(socket)
+        return socket
+    }
+}
+
+@Suite struct EarsDynamicKeytermsTests {
+    private func waitUntil(_ condition: () async -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + Starved.patience
+        while ContinuousClock.now < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return await condition()
+    }
+
+    @Test func updateKeytermsReplacesUnusedSpareAndAppliesToReconnect() async throws {
+        let mic = KeytermTestMic()
+        let recorder = KeytermSocketRecorder()
+        let ears = Ears(microphone: mic, computer: KeytermTestMic()) { config in
+            await recorder.make(config)
+        }
+
+        let stream = try await ears.listen(keyterms: ["Superdive", "Mail"])
+        let drain = Task { for await _ in stream {} }
+        defer { drain.cancel() }
+
+        #expect(await recorder.sockets.count == 1)
+        #expect(await recorder.sockets.first?.config.keyterms == ["Superdive", "Mail"])
+
+        // Updating before first speech drops the stale spare so first speech connects with new keyterms.
+        await ears.updateKeyterms(["Superdive", "Mail", "Tallinn"])
+        await mic.feed()
+        #expect(await waitUntil { await ears.isMicSocketOpen })
+        let firstConnected = try #require(await recorder.sockets.last)
+        #expect(firstConnected.config.keyterms == ["Superdive", "Mail", "Tallinn"])
+
+        // Updating while a socket is open persists for the next reconnect after a drop.
+        await ears.updateKeyterms(["Superdive", "Tartu"])
+        await firstConnected.drop()
+        #expect(await waitUntil { await !ears.isMicSocketOpen })
+        await mic.feed()
+        #expect(await waitUntil { await ears.isMicSocketOpen })
+        let reconnected = try #require(await recorder.sockets.last)
+        #expect(reconnected.config.keyterms == ["Superdive", "Tartu"])
+
+        await ears.stopListening(flush: false)
+        await drain.value
     }
 }

@@ -23,6 +23,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
         var sequence: UInt64
         /// When its capture was asked for: what it shows is at least that new.
         var capturedAt: ContinuousClock.Instant
+        /// When its capture completed: used for `reuseWithin` freshness checks.
+        var finishedAt: ContinuousClock.Instant
         var pixelBuffer: SendablePixelBuffer
         var bufferSize: PixelSize
         var displayFrame: CGRect
@@ -52,6 +54,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
     private let settings: ServiceSettings
     private let source: any WindowShotSource
     private let minimized: @Sendable () async -> Bool?
+    private let skipAXMinimizedWhenOnScreen: Bool
     private let encoder: HardwareJPEGEncoder
     private let state: Mutex<State>
     /// A look may reuse a capture at most this old (and newer than what it must postdate).
@@ -69,17 +72,20 @@ public final class WindowEyes: CapturingEyes, Sendable {
         let quiet = settings.effectiveSettleQuietDuration
         let settle = SettleConfig(quietDuration: quiet, minIdleConfirmationLag: min(.milliseconds(35), quiet))
         self.init(target: target, settings: settings, source: ScreenshotWindowSource(),
-                  minimized: { await scoped.isMinimized() }, settle: settle)
+                  minimized: { await scoped.isMinimized() }, settle: settle,
+                  skipAXMinimizedWhenOnScreen: true)
     }
 
     init(target: TargetWindow, settings: ServiceSettings = ServiceSettings(), source: any WindowShotSource,
          minimized: @escaping @Sendable () async -> Bool?, settle: SettleConfig = SettleConfig(),
          reuseWithin: Duration = .milliseconds(50), shotSpacing: Duration = .milliseconds(20),
-         maxLongSide: Int = 2 * EyesLimits.maxImageSide, historyCapacity: Int = 8) {
+         maxLongSide: Int = 2 * EyesLimits.maxImageSide, historyCapacity: Int = 8,
+         skipAXMinimizedWhenOnScreen: Bool = false) {
         self.target = target
         self.settings = settings
         self.source = source
         self.minimized = minimized
+        self.skipAXMinimizedWhenOnScreen = skipAXMinimizedWhenOnScreen
         self.reuseWithin = reuseWithin
         self.shotSpacing = shotSpacing
         self.maxLongSide = maxLongSide
@@ -135,6 +141,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
             if look != glance {
                 try? encoder.warmUp(width: look.width, height: look.height)
             }
+            try? encoder.warmUp(width: EyesLimits.minImageSide, height: EyesLimits.minImageSide)
         }
     }
 
@@ -151,7 +158,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
             state.history.reset()
             state.settle.reset()
         }
-        encoder.invalidateAll()
+        encoder.releaseScratchBuffers()
     }
 
     // MARK: Eyes
@@ -260,8 +267,9 @@ public final class WindowEyes: CapturingEyes, Sendable {
             let now = ContinuousClock.now
             let next: Next = state.withLock { state in
                 guard state.running else { return .fail(Self.notRunning) }
-                if let latest = state.latest, after.map({ latest.capturedAt > $0 }) ?? true,
-                   latest.capturedAt.duration(to: now) <= reuseWithin {
+                if reuseWithin > .zero, let latest = state.latest,
+                   after.map({ latest.capturedAt > $0 }) ?? true,
+                   latest.finishedAt.duration(to: now) <= reuseWithin {
                     return .ready(latest)
                 }
                 if let flight = state.flight { return .wait(flight.task) }
@@ -294,9 +302,24 @@ public final class WindowEyes: CapturingEyes, Sendable {
         let shot: WindowShot
         var shotTook = Duration.zero
         do {
-            try await checkNotMinimized()
-            guard let found = source.frame(of: target.windowID), found.width >= 1, found.height >= 1 else { throw closedError }
-            frame = found
+            if skipAXMinimizedWhenOnScreen {
+                guard let geometry = source.windowGeometry(of: target.windowID),
+                      geometry.frame.width >= 1, geometry.frame.height >= 1 else {
+                    throw closedError
+                }
+                // A window the window server shows on screen is never minimized, so skip slow AX IPC.
+                if !geometry.isOnScreen {
+                    try await checkNotMinimized(knownOnScreen: false)
+                }
+                frame = geometry.frame
+            } else {
+                let geometry = source.windowGeometry(of: target.windowID)
+                try await checkNotMinimized(knownOnScreen: geometry?.isOnScreen)
+                guard let geometry, geometry.frame.width >= 1, geometry.frame.height >= 1 else {
+                    throw closedError
+                }
+                frame = geometry.frame
+            }
             let asked = ContinuousClock.now
             shot = try await source.shot(of: target.windowID, appName: target.app.name, frame: frame, maxLongSide: maxLongSide)
             shotTook = asked.duration(to: .now)
@@ -317,7 +340,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
             let moved = state.latest.map { $0.displayFrame != frame } ?? false
             let mask = state.previousGrid.map { grid.diff(from: $0) } ?? CellChangeMask()
             // A moved or resized window records as a display switch: every cell counts as changed.
-            state.history.record(FrameChangeRecord(sequence: sequence, displayFrame: frame, changedCells: mask))
+            state.history.record(FrameChangeRecord(sequence: sequence, displayFrame: frame, changedCells: mask, grid: grid))
             if moved {
                 state.settle.onDisplaySwitch(at: finished)
             } else {
@@ -326,8 +349,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
             state.previousGrid = grid
             state.captureTimes.record(Self.milliseconds(took))
             state.shotTimes.record(Self.milliseconds(shotTook))
-            let stored = Stored(sequence: sequence, capturedAt: began, pixelBuffer: shot.pixelBuffer,
-                                bufferSize: shot.bufferSize, displayFrame: frame,
+            let stored = Stored(sequence: sequence, capturedAt: began, finishedAt: finished,
+                                pixelBuffer: shot.pixelBuffer, bufferSize: shot.bufferSize, displayFrame: frame,
                                 lastChangeSequence: state.history.lastAnyChangeSequence)
             state.latest = stored
             return stored
@@ -338,7 +361,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
     /// AXMinimized, read again once when Accessibility can't tell (an app busy right after an action can time out).
     /// Still unknown, a window the window server shows on screen isn't minimized; one it doesn't show may be, and the
     /// look refuses rather than hand out what may be an old image.
-    private func checkNotMinimized() async throws {
+    private func checkNotMinimized(knownOnScreen: Bool?) async throws {
         var state = await minimized()
         if state == nil { state = await minimized() }
         switch state {
@@ -347,7 +370,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
         case false?:
             return
         case nil:
-            guard let onScreen = source.isOnScreen(target.windowID) else { throw closedError }
+            guard let onScreen = knownOnScreen else { throw closedError }
             if !onScreen { throw minimizedUnknownError }
         }
     }

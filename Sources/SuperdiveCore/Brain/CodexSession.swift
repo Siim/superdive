@@ -29,6 +29,7 @@ import Synchronization
 public actor CodexSession: BrainSession {
     public nonisolated let model: String
     public nonisolated let effort: String
+    public nonisolated let speedTier: BrainSpeedTier
     public nonisolated let threadID: String
     /// The instruction files Codex loaded into the thread besides its base instructions, as `thread/start` reported
     /// them: the user's global `AGENTS.md` when they have one. No override keeps it out; the base instructions tell the
@@ -69,6 +70,9 @@ public actor CodexSession: BrainSession {
     private let settleTimeout: Duration
     private let maxSteps: Int
     private let imageMaxSide: Int
+    /// Default effort for turns on this session; initialized from `effort` and updatable before Turn 1 when a warm spare
+    /// is adopted for a different effort.
+    private var defaultEffort: String
     private var reader: Task<Void, Never>?
     /// The turn the thread runs: `turn/start` sent and `turn/completed` not seen. It stays here after it ended for
     /// its consumer (end line, failure, superseded, dropped) to absorb the rest of its notifications.
@@ -97,7 +101,7 @@ public actor CodexSession: BrainSession {
 
     static let label = HarnessKind.codex.label
     static let missingEndLine = SuperdiveError.invalidOutput("Codex's answer ended without its end line.")
-    static let effortLevels = ["low", "medium", "high", "xhigh", "max"]
+    static let effortLevels = BrainEffort.allCases.map(\.rawValue)
 
     enum Command: Sendable {
         case begin(PendingTurn)
@@ -161,6 +165,7 @@ public actor CodexSession: BrainSession {
     /// What a turn sends, and what it counts as sent once Codex accepted it.
     struct Outgoing {
         let params: Data
+        let effort: String
         let task: String
         let historyCount: Int
         let heard: String?
@@ -170,14 +175,16 @@ public actor CodexSession: BrainSession {
     }
 
     init(server: CodexAppServer, threadID: String, events: AsyncStream<CodexEvent>, instructionSources: [String],
-         model: String, effort: String, timeout: Duration, interruptTimeout: Duration, settleTimeout: Duration,
-         maxSteps: Int, imageMaxSide: Int) {
+         model: String, effort: String, speedTier: BrainSpeedTier = .standard, timeout: Duration,
+         interruptTimeout: Duration, settleTimeout: Duration, maxSteps: Int, imageMaxSide: Int) {
         self.server = server
         self.threadID = threadID
         self.events = events
         self.instructionSources = instructionSources
         self.model = model
         self.effort = effort
+        self.defaultEffort = effort
+        self.speedTier = speedTier
         self.timeout = timeout
         self.interruptTimeout = interruptTimeout
         self.settleTimeout = settleTimeout
@@ -189,12 +196,13 @@ public actor CodexSession: BrainSession {
 
     /// Starts the server if needed and a thread on it. `interruptTimeout` defaults to the smaller of `timeout` and 15 s:
     /// Codex completes an interrupted turn within milliseconds.
-    static func open(on server: CodexAppServer, model: String, effort: String, timeout: Duration,
-                     interruptTimeout: Duration? = nil, settleTimeout: Duration = .seconds(2), maxSteps: Int,
-                     imageMaxSide: Int = BrainImage.replanMaxSide) async throws -> CodexSession {
-        let (thread, events, sources) = try await server.startThread(model: model)
+    static func open(on server: CodexAppServer, model: String, effort: String, speedTier: BrainSpeedTier = .standard,
+                     timeout: Duration, interruptTimeout: Duration? = nil, settleTimeout: Duration = .seconds(2),
+                     maxSteps: Int, imageMaxSide: Int = BrainImage.replanMaxSide) async throws -> CodexSession {
+        let (thread, events, sources) = try await server.startThread(model: model,
+                                                                     serviceTier: speedTier.codexServiceTier)
         let session = CodexSession(server: server, threadID: thread, events: events, instructionSources: sources,
-                                   model: model, effort: effort, timeout: timeout,
+                                   model: model, effort: effort, speedTier: speedTier, timeout: timeout,
                                    interruptTimeout: interruptTimeout ?? min(timeout, .seconds(15)),
                                    settleTimeout: settleTimeout, maxSteps: maxSteps, imageMaxSide: imageMaxSide)
         await session.startReading()
@@ -228,10 +236,19 @@ public actor CodexSession: BrainSession {
     }
 
     public nonisolated var diagnosticSessionKind: DiagnosticBrainSessionKind { .codexAppServer }
+    public nonisolated var supportsPerTurnEffort: Bool { true }
+    public var turnsSentCount: Int { turnsSent }
     public var diagnosticWarmSpare: Bool? { usedWarmSpare }
     public var turnUsages: [Int: BrainUsage] { recordedTurnUsages }
+    var currentDefaultEffort: String { defaultEffort }
 
     func markUsedWarmSpare() { usedWarmSpare = true }
+
+    /// Updates the session's default effort while no turn has been sent yet (used when adopting a warm spare).
+    func setDefaultEffort(_ value: String) {
+        guard turnsSent == 0 else { return }
+        defaultEffort = value
+    }
 
     /// Whether the thread is running a turn, including a dropped one being absorbed.
     var isTurnRunning: Bool { current != nil }
@@ -314,14 +331,21 @@ public actor CodexSession: BrainSession {
         if pending.handle.dropped { return }
         let continuation = pending.continuation
         if let refusal = refusal() { return continuation.finish(throwing: refusal) }
-        noteEffort(pending.request.effort)
+        let outgoing: Outgoing
         if let older = current {
             finish(older, throwing: CancellationError())
+            if !older.ended { await interrupt(older) }
+            if let refusal = refusal() { return continuation.finish(throwing: refusal) }
+            if pending.handle.dropped { return }
+            // Fit the screenshot and build the turn payload while waiting for the older turn's completion.
+            outgoing = self.outgoing(for: pending.request)
             await settle(older)
             if let refusal = refusal() { return continuation.finish(throwing: refusal) }
             if pending.handle.dropped { return }
+        } else {
+            outgoing = self.outgoing(for: pending.request)
         }
-        let outgoing = outgoing(for: pending.request)
+        noteEffort(pending.request.effort, applied: outgoing.effort)
         turnNumbers += 1
         let turn = Turn(number: turnNumbers, handle: pending.handle, continuation: continuation,
                         imageSize: outgoing.imageSize)
@@ -455,8 +479,16 @@ public actor CodexSession: BrainSession {
                                    taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size,
                                    routeContext: routeChanged ? request.routeContext : nil)
         let url = image.map { "data:\($0.format.mimeType);base64,\($0.data.base64EncodedString())" }
-        return Outgoing(params: CodexProtocol.turnStart(thread: threadID, text: prompt, imageURL: url, effort: effort),
-                        task: request.task, historyCount: history.count, heard: heardChanged ? heard : nil,
+        let turnEffort: String
+        if first || turnsSent == 0 || request.isFollowUpTask {
+            turnEffort = request.effort.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? defaultEffort
+        } else {
+            turnEffort = defaultEffort
+        }
+        return Outgoing(params: CodexProtocol.turnStart(thread: threadID, text: prompt, imageURL: url,
+                                                        effort: turnEffort, serviceTier: speedTier.codexServiceTier),
+                        effort: turnEffort, task: request.task, historyCount: history.count,
+                        heard: heardChanged ? heard : nil,
                         routeContext: (first || routeChanged) ? request.routeContext : nil, imageSize: image?.size)
     }
 
@@ -467,9 +499,9 @@ public actor CodexSession: BrainSession {
         if let routeContext = outgoing.routeContext { sentRouteContext = routeContext }
     }
 
-    private func noteEffort(_ requested: String?) {
+    private func noteEffort(_ requested: String?, applied: String) {
         let levels = Self.effortLevels
-        guard let requested, let asked = levels.firstIndex(of: requested), let current = levels.firstIndex(of: effort),
+        guard let requested, let asked = levels.firstIndex(of: requested), let current = levels.firstIndex(of: applied),
               asked > current else { return }
         if let noted = ignoredEffort.flatMap(levels.firstIndex(of:)), noted >= asked { return }
         ignoredEffort = requested
@@ -643,7 +675,7 @@ public actor CodexSession: BrainSession {
     // MARK: Errors
 
     /// A failed turn's error: `codexErrorInfo` gives the status when it has one, and the message (which often embeds
-    /// the API error as JSON) and its details give the rest.
+    /// the API error as JSON), `codexErrorInfo` name, and details give the rest.
     static func classify(_ error: CodexTurnError, model: String) -> SuperdiveError {
         var status = error.httpStatus
         switch error.info {
@@ -652,15 +684,20 @@ public actor CodexSession: BrainSession {
         case "serverOverloaded": status = 529
         default: break
         }
-        return CodexBrain.classify(error.message, details: error.details, status: status, model: model)
+        let extra = [error.details, error.info].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        return CodexBrain.classify(error.message, details: extra.isEmpty ? nil : extra, status: status, model: model)
     }
 
-    /// A timeout still reports the cause when Codex was retrying because it is signed out, offline or out of quota.
+    /// A timeout still reports the cause when Codex was retrying because it is signed out, offline, out of quota, or
+    /// rejected the model.
     static func timeoutError(_ retry: CodexTurnError?, model: String) -> SuperdiveError {
         guard let retry else { return .timeout(label) }
         let error = classify(retry, model: model)
         if case .harnessSignedOut = error { return error }
-        if case .brain(let message) = error, message.contains("network") || message.contains("usage limit") { return error }
+        if case .brain(let message) = error,
+           message.contains("network") || message.contains("usage limit") || message.contains("can't use the model") {
+            return error
+        }
         return .timeout(label)
     }
 

@@ -187,11 +187,28 @@ private struct LiveDisplaySystem: DisplaySystem {
 /// - Settle detection combines `SCFrameStatus.idle`, `dirtyRects`, a 64×40 luma-plane changed-cell diff, and an 85 ms quiet timer.
 /// - Crops are cut directly from the in-RAM native capture buffer.
 public final class ScreenCaptureEyes: Eyes, Sendable {
+    private struct EncodedFrameKey: Hashable, Sendable {
+        let bufferID: UInt64
+        let width: Int
+        let height: Int
+        let qualityBits: UInt32
+    }
+
+    private struct EncodedFrameEntry: Sendable {
+        let key: EncodedFrameKey
+        let data: Data
+    }
+
+    private static let maxEncodedCacheEntries = 2
+
     private let settings: ServiceSettings
     internal let store: FrameStore
     internal let encoder: HardwareJPEGEncoder
+    private let system: any DisplaySystem
     private let captureQueue: DispatchQueue
     private let outputBridge: StreamOutputBridge
+    private let fastObserve: FastObserveBox
+    private let encodedCache = Mutex<[EncodedFrameEntry]>([])
     private let lifecycle: StreamLifecycle
 
     public convenience init(
@@ -220,7 +237,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
         let effectiveQuiet = quietDuration ?? settings.effectiveSettleQuietDuration
         let settleConfig = SettleConfig(
             quietDuration: effectiveQuiet,
-            minIdleConfirmationLag: min(.milliseconds(35), effectiveQuiet)
+            minIdleConfirmationLag: min(.milliseconds(25), effectiveQuiet)
         )
         let store = FrameStore(settleConfig: settleConfig)
         let encoder = HardwareJPEGEncoder(quality: jpegQuality)
@@ -230,17 +247,21 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             autoreleaseFrequency: .workItem
         )
         let outputBridge = StreamOutputBridge(store: store)
+        let fastObserve = FastObserveBox()
 
         self.store = store
         self.encoder = encoder
+        self.system = system
         self.captureQueue = captureQueue
         self.outputBridge = outputBridge
+        self.fastObserve = fastObserve
         self.lifecycle = StreamLifecycle(
             settings: settings,
             store: store,
             encoder: encoder,
             captureQueue: captureQueue,
             outputBridge: outputBridge,
+            fastObserve: fastObserve,
             system: system,
             installSystemObservers: installSystemObservers
         )
@@ -261,9 +282,11 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
         try await lifecycle.start()
     }
 
-    /// Stops capture immediately and releases in-RAM frames and cached encoder sessions.
+    /// Stops capture immediately and releases in-RAM frames, scratch buffers, and cached encoded frames
+    /// while keeping warm `VTCompressionSession`s alive for fast restarts.
     public func stop() async {
         await lifecycle.stop()
+        encodedCache.withLock { $0.removeAll(keepingCapacity: false) }
     }
 
     /// Returns achieved FPS, hardware JPEG encode latency p50/p95, and dropped frame counts.
@@ -312,7 +335,21 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             throw SuperdiveError.refused("Screen capture is not running. Call start() first.")
         }
 
-        let snapshot = await lifecycle.prepareForObserve(targetSelection: targetSelection)
+        let snapshot: StreamLifecycle.ObserveSnapshot
+        if case .keepCurrent = targetSelection,
+           let fastDisplays = fastObserve.singleDisplayIfReady() {
+            let frontApp = system.frontmostApp()
+            let frontPID = frontApp?.pid
+            let frontWindowDisplayID = (frontPID != nil && frontPID != system.ownPID) ? fastDisplays.first?.id : nil
+            snapshot = StreamLifecycle.ObserveSnapshot(
+                displays: fastDisplays,
+                frontApp: frontApp,
+                frontWindowDisplayID: frontWindowDisplayID
+            )
+        } else {
+            snapshot = await lifecycle.prepareForObserve(targetSelection: targetSelection)
+        }
+
         let stored = try await store.waitForFrame(after: after)
         let targetSize = EyesGeometry.encodeSize(
             sourcePixelSize: stored.bufferSize.cgSize,
@@ -320,12 +357,39 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             settings: settings
         )
 
-        let (jpegData, encodeMs) = try encoder.encode(
-            stored.pixelBuffer,
-            targetWidth: targetSize.width,
-            targetHeight: targetSize.height
+        let cacheKey = EncodedFrameKey(
+            bufferID: stored.bufferID,
+            width: targetSize.width,
+            height: targetSize.height,
+            qualityBits: encoder.defaultQuality.bitPattern
         )
-        store.recordEncodeLatency(encodeMs)
+        let jpegData: Data
+        if let cached = encodedCache.withLock({ entries -> Data? in
+            guard let idx = entries.firstIndex(where: { $0.key == cacheKey }) else { return nil }
+            let entry = entries.remove(at: idx)
+            entries.append(entry)
+            return entry.data
+        }) {
+            jpegData = cached
+        } else {
+            let (encoded, encodeMs) = try encoder.encode(
+                stored.pixelBuffer,
+                targetWidth: targetSize.width,
+                targetHeight: targetSize.height
+            )
+            store.recordEncodeLatency(encodeMs)
+            if store.isRunning {
+                encodedCache.withLock { entries in
+                    if let idx = entries.firstIndex(where: { $0.key == cacheKey }) {
+                        entries.remove(at: idx)
+                    } else if entries.count >= Self.maxEncodedCacheEntries {
+                        entries.removeFirst()
+                    }
+                    entries.append(EncodedFrameEntry(key: cacheKey, data: encoded))
+                }
+            }
+            jpegData = encoded
+        }
 
         let frame = Frame(
             sequence: stored.sequence,
@@ -538,6 +602,7 @@ internal final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDeleg
             changedCells: changedCells,
             dirtyRects: dirtyRects,
             hasDirtyRects: hasDirtyRects,
+            grid: currentGrid,
             capturedAt: now
         )
     }
@@ -632,6 +697,37 @@ internal final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDeleg
     }
 }
 
+// MARK: - Lock-free single-display fast-observe snapshot
+
+private struct FastObserveSnapshot: Sendable {
+    var displays: [DisplayDescriptor] = []
+    var isSingleDisplayReady: Bool = false
+}
+
+private final class FastObserveBox: Sendable {
+    private let state = Mutex<FastObserveSnapshot>(FastObserveSnapshot())
+
+    func update(displays: [DisplayDescriptor], isSingleDisplayReady: Bool) {
+        state.withLock {
+            $0.displays = displays
+            $0.isSingleDisplayReady = isSingleDisplayReady
+        }
+    }
+
+    func reset() {
+        state.withLock {
+            $0.displays.removeAll(keepingCapacity: false)
+            $0.isSingleDisplayReady = false
+        }
+    }
+
+    func singleDisplayIfReady() -> [DisplayDescriptor]? {
+        state.withLock {
+            $0.isSingleDisplayReady && $0.displays.count == 1 ? $0.displays : nil
+        }
+    }
+}
+
 // MARK: - Actor-serialized SCStream lifecycle & display switching (never on hot frame path)
 
 private actor StreamLifecycle {
@@ -651,6 +747,7 @@ private actor StreamLifecycle {
     internal let encoder: HardwareJPEGEncoder
     private let captureQueue: DispatchQueue
     private let outputBridge: StreamOutputBridge
+    private let fastObserve: FastObserveBox
     private let system: any DisplaySystem
     private let installSystemObservers: Bool
 
@@ -660,6 +757,7 @@ private actor StreamLifecycle {
     private var currentCaptureSize: PixelSize?
     private var pinnedDisplay: Int?
     private var cachedDisplayNames: [CGDirectDisplayID: String] = [:]
+    private var cachedDisplays: [DisplayDescriptor] = []
     private var workspaceObserver: SendableObserverToken?
     private var screenObserver: SendableObserverToken?
 
@@ -669,6 +767,7 @@ private actor StreamLifecycle {
         encoder: HardwareJPEGEncoder,
         captureQueue: DispatchQueue,
         outputBridge: StreamOutputBridge,
+        fastObserve: FastObserveBox,
         system: any DisplaySystem,
         installSystemObservers: Bool
     ) {
@@ -677,6 +776,7 @@ private actor StreamLifecycle {
         self.encoder = encoder
         self.captureQueue = captureQueue
         self.outputBridge = outputBridge
+        self.fastObserve = fastObserve
         self.system = system
         self.installSystemObservers = installSystemObservers
     }
@@ -701,18 +801,39 @@ private actor StreamLifecycle {
         }
 
         pinnedDisplay = nil
-        cachedDisplayNames = await system.displayNames()
 
-        let displays = decoratedDisplays(system.activeDisplays())
+        // Overlap MainActor display-name query with SCShareableContent / SCStream.startCapture().
+        let displaySystem = self.system
+        let namesTask = Task.detached(priority: .userInitiated) {
+            await displaySystem.displayNames()
+        }
+
+        let rawDisplays = system.activeDisplays()
         let frontApp = system.frontmostApp()
-        let windows = displays.count > 1 ? system.onScreenWindows() : []
-        let targetID = EyesGeometry.resolveTargetDisplay(
+        let windows = rawDisplays.count > 1 ? system.onScreenWindows() : []
+        let targetDisplay = EyesGeometry.resolveTargetDisplay(
             target: nil,
             frontmostPID: frontApp?.pid,
             ownPID: system.ownPID,
             windows: windows,
-            displays: displays
-        )?.id ?? CGMainDisplayID()
+            displays: rawDisplays
+        )
+        let targetID = targetDisplay?.id ?? CGMainDisplayID()
+
+        // Overlap VideoToolbox encoder session warmup with SCShareableContent / SCStream.startCapture().
+        let predictedCaptureSize: PixelSize? = targetDisplay.map { display in
+            let physical = CGSize(
+                width: display.frame.width * display.scaleFactor,
+                height: display.frame.height * display.scaleFactor
+            )
+            return EyesGeometry.captureSize(displayPixelSize: physical, maxLongSide: EyesLimits.maxImageSide)
+        }
+        let warmUpTask: Task<Void, Never>? = predictedCaptureSize.map { size in
+            Task.detached(priority: .userInitiated) { [encoder, settings] in
+                guard !Task.isCancelled else { return }
+                Self.warmUpEncoders(encoder: encoder, captureSize: size, settings: settings)
+            }
+        }
 
         let started: StartedDisplayStream
         do {
@@ -723,20 +844,31 @@ private actor StreamLifecycle {
                 outputBridge: outputBridge,
                 captureQueue: captureQueue,
                 beforeStart: { [store, outputBridge, encoder, settings] displayID, displayFrame, captureSize in
-                    Self.warmUpEncoders(encoder: encoder, captureSize: captureSize, settings: settings)
+                    if captureSize != predictedCaptureSize {
+                        Task.detached(priority: .userInitiated) {
+                            Self.warmUpEncoders(encoder: encoder, captureSize: captureSize, settings: settings)
+                        }
+                    }
                     outputBridge.configure(displayID: displayID, displayFrame: displayFrame)
                     store.markStarted(displayID: displayID, displayFrame: displayFrame, at: .now)
                 }
             )
         } catch {
+            namesTask.cancel()
+            warmUpTask?.cancel()
             store.markStopped()
+            fastObserve.reset()
             throw mapCaptureError(error)
         }
+
+        cachedDisplayNames = await namesTask.value
+        cachedDisplays = decoratedDisplays(rawDisplays)
 
         self.streamHandle = started.handle
         self.currentDisplayID = started.displayID
         self.currentDisplayFrame = started.displayFrame
         self.currentCaptureSize = started.captureSize
+        updateFastObserveSnapshot()
         system.streamDidActivate(
             started.handle,
             displayID: started.displayID,
@@ -756,13 +888,15 @@ private actor StreamLifecycle {
         currentDisplayFrame = .zero
         currentCaptureSize = nil
         pinnedDisplay = nil
+        cachedDisplays = []
+        fastObserve.reset()
 
         if let activeHandle {
             await system.stopStream(activeHandle, outputBridge: outputBridge)
         }
         outputBridge.reset()
         store.markStopped()
-        encoder.invalidateAll()
+        encoder.releaseScratchBuffers()
     }
 
     func switchDisplay(to display: Int?) async {
@@ -779,7 +913,7 @@ private actor StreamLifecycle {
 
     func switchDisplayIfNeeded(forRegion region: CGRect) async {
         guard let activeHandle = streamHandle, store.isRunning else { return }
-        let displays = decoratedDisplays(system.activeDisplays())
+        let displays = activeDisplaysForSync()
         guard displays.count > 1,
               let target = EyesGeometry.displayHolding(rect: region, in: displays),
               target.id != currentDisplayID else {
@@ -790,7 +924,9 @@ private actor StreamLifecycle {
 
     func handleScreenParametersChanged() async {
         cachedDisplayNames = await system.displayNames()
+        cachedDisplays = decoratedDisplays(system.activeDisplays())
         _ = await syncDisplay(reconfigureIfGeometryChanged: true)
+        updateFastObserveSnapshot()
     }
 
     func handleAppActivated() async {
@@ -799,8 +935,7 @@ private actor StreamLifecycle {
 
     @discardableResult
     private func syncDisplay(reconfigureIfGeometryChanged: Bool) async -> ObserveSnapshot {
-        let rawDisplays = system.activeDisplays()
-        let displays = decoratedDisplays(rawDisplays)
+        let displays = activeDisplaysForSync()
         let frontApp = system.frontmostApp()
         let frontPID = frontApp?.pid
 
@@ -841,6 +976,23 @@ private actor StreamLifecycle {
         )
     }
 
+    private func activeDisplaysForSync() -> [DisplayDescriptor] {
+        if installSystemObservers && !cachedDisplays.isEmpty {
+            return cachedDisplays
+        }
+        return decoratedDisplays(system.activeDisplays())
+    }
+
+    private func updateFastObserveSnapshot() {
+        let ready = installSystemObservers
+            && streamHandle != nil
+            && store.isRunning
+            && cachedDisplays.count == 1
+            && cachedDisplays[0].id == currentDisplayID
+            && cachedDisplays[0].frame == currentDisplayFrame
+        fastObserve.update(displays: ready ? cachedDisplays : [], isSingleDisplayReady: ready)
+    }
+
     private func performSwitch(to targetID: CGDirectDisplayID, activeHandle: any DisplayStreamHandle) async {
         do {
             let switched = try await system.switchStream(
@@ -861,6 +1013,7 @@ private actor StreamLifecycle {
             currentCaptureSize = switched.captureSize
             outputBridge.configure(displayID: switched.displayID, displayFrame: switched.displayFrame)
             store.markDisplaySwitched(displayID: switched.displayID, displayFrame: switched.displayFrame, at: .now)
+            updateFastObserveSnapshot()
             system.streamDidActivate(
                 activeHandle,
                 displayID: switched.displayID,
@@ -890,6 +1043,7 @@ private actor StreamLifecycle {
         if look != glance {
             try? encoder.warmUp(width: look.width, height: look.height)
         }
+        try? encoder.warmUp(width: EyesLimits.minImageSide, height: EyesLimits.minImageSide)
     }
 
     private func installObservers() {

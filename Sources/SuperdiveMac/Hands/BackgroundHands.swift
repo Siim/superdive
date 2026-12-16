@@ -409,7 +409,11 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         // Optional baseline capture sequence when caller didn't pass an explicit effect observer.
         let baselineSequence: UInt64?
         if verify == nil, let eyes {
-            baselineSequence = (try? await eyes.observe(after: nil, detail: .glance))?.frame.sequence
+            if let windowEyes = eyes as? WindowEyes {
+                baselineSequence = await windowEyes.captureSequence(after: nil)
+            } else {
+                baselineSequence = (try? await eyes.observe(after: nil, detail: .glance))?.frame.sequence
+            }
         } else {
             baselineSequence = nil
         }

@@ -811,4 +811,130 @@ private func until(_ condition: () -> Bool) async {
         hud.restore()
         #expect(hud.stripText == HUDCopy.controlComputer)
     }
+
+    @Test func failureOpensSettingsMatchesConfigModelKeyLimitAndSignInFailures() throws {
+        #expect(!hud.failureOpensSettings, "idle does not offer Open Settings")
+
+        // Ordinary UI failures only offer Try again.
+        apply(.state(.routing), .state(.acting), .state(.failed), .outcome(.failed("Couldn't find the Save button.")))
+        #expect(hud.phase == .failed)
+        #expect(!hud.failureOpensSettings)
+
+        // Config/model/key/limit/sign-in failures surface the Open Settings primary CTA.
+        for reason in [
+            "Open Settings to pick another harness.",
+            "Unknown model 'claude-opus-99'.",
+            "Invalid API key for Jev.",
+            "Codex usage limit reached for today.",
+            "Make sure you're signed in to Claude Code.",
+        ] {
+            apply(.state(.idle), .state(.failed), .outcome(.failed(reason)))
+            #expect(hud.phase == .failed)
+            #expect(hud.failureOpensSettings, "\(reason)")
+        }
+
+        var openedSettings = 0
+        hud.onOpenSettings = { openedSettings += 1 }
+        let cardRenderer = ImageRenderer(content: FailureCard(model: hud).frame(width: HUDMetrics.taskWidth))
+        cardRenderer.scale = 1
+        #expect(cardRenderer.cgImage != nil, "FailureCard renders with Open Settings CTA")
+
+        // Short failure strip (card == nil) also renders cleanly with Open Settings wired.
+        apply(.state(.idle), .state(.failed), .outcome(.failed("Invalid API key.")))
+        #expect(hud.card == nil)
+        #expect(hud.failureOpensSettings)
+        let stripRenderer = ImageRenderer(content: HUDStrip(model: hud).frame(width: HUDMetrics.taskWidth))
+        stripRenderer.scale = 1
+        #expect(stripRenderer.cgImage != nil)
+
+        hud.onOpenSettings?()
+        #expect(openedSettings == 1)
+
+        // AppModel.start() wires hud.onOpenSettings to showSettings().
+        let appModel = try AppSource("Sources/Superdive/AppModel.swift")
+        let start = try #require(appModel.body(of: "func start()"))
+        #expect(start.contains("hud.onOpenSettings = { [weak self] in self?.showSettings() }"))
+    }
+
+    @Test func reviewCardShowsSessionNoticeAndHeldReviewShowsClearPausedCopy() throws {
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        session.reviewPlace = ReviewPlace(app: "Mail", window: "New Message", recipient: "anna@a.example")
+        apply(.state(.routing), .state(.acting), .confirm(send), .state(.confirming))
+        #expect(hud.phase == .needsYou)
+        #expect(!hud.hasHeldReview)
+
+        // ReviewCard renders model.session.notice inline above the buttons when non-nil.
+        session.notice = nil
+        let withoutNotice = ImageRenderer(content: ReviewCard(model: hud).frame(width: HUDMetrics.taskWidth))
+        withoutNotice.scale = 1
+        let heightWithout = try #require(withoutNotice.cgImage).height
+
+        session.notice = VoiceRouting.reviewWaitingNotice
+        let withNotice = ImageRenderer(content: ReviewCard(model: hud).frame(width: HUDMetrics.taskWidth))
+        withNotice.scale = 1
+        let heightWith = try #require(withNotice.cgImage).height
+        #expect(heightWith > heightWithout + 10, "ReviewCard must visibly render session.notice")
+
+        // Stepping away from the review pauses with clear held-review copy and a "Show review" button.
+        session.notice = nil
+        apply(.state(.paused))
+        #expect(hud.phase == .paused)
+        #expect(hud.hasHeldReview)
+        #expect(hud.stripText == HUDCopy.pausedReviewWaiting)
+        #expect(hud.resumeButtonTitle == HUDCopy.showReview)
+
+        // Re-showing the card clears held-review paused copy and restores the review card.
+        apply(.confirm(send), .state(.confirming))
+        #expect(hud.phase == .needsYou)
+        #expect(!hud.hasHeldReview)
+        #expect(hud.resumeButtonTitle == "Resume")
+
+        // Takeover during a countdown also marks the review held until resumed or withdrawn.
+        hud.answer(true)
+        session.confirmMode = .countdown(.seconds(5))
+        apply(.confirm(send), .state(.confirming))
+        #expect(hud.countdown != nil)
+        apply(.state(.paused))
+        #expect(hud.countdown == nil)
+        #expect(hud.hasHeldReview)
+        #expect(hud.stripText == HUDCopy.pausedReviewWaiting)
+        #expect(hud.resumeButtonTitle == HUDCopy.showReview)
+
+        apply(.confirmWithdrawn)
+        #expect(!hud.hasHeldReview)
+        #expect(hud.stripText == HUDCopy.paused)
+        #expect(hud.resumeButtonTitle == "Resume")
+
+        // Verify ReviewCard keeps Return unbound, uses a breathing warning dot, and HUDController fronts on `.needsYou`.
+        let views = try AppSource("Sources/Superdive/HUD/HUDViews.swift")
+        #expect(views.text.contains("case .needsYou: StatusDot(color: HUDColor.warn, breathing: true)"))
+        #expect(views.text.contains("HUDColor.warn.opacity(0.65), lineWidth: 1.5"))
+        let reviewBody = try #require(views.body(of: "struct ReviewCard: View"))
+        #expect(!reviewBody.contains(".keyboardShortcut("), "Return must stay strictly unbound on ReviewCard")
+
+        let controller = try AppSource("Sources/Superdive/HUD/HUDController.swift")
+        let syncBody = try #require(controller.body(of: "private func sync()"))
+        #expect(syncBody.contains("panel.orderFrontRegardless()"))
+    }
+
+    @Test func actingAndPlanningStripShowsBriefSessionNotice() {
+        session.hasTask = true
+        session.tasksStarted = 1
+        apply(.state(.routing))
+        #expect(hud.phase == .planning)
+        #expect(hud.stripText == HUDCopy.planning)
+        session.notice = VoiceRouting.stillWorkingNotice
+        #expect(hud.stripText == VoiceRouting.stillWorkingNotice)
+        session.notice = nil
+        #expect(hud.stripText == HUDCopy.planning)
+
+        let click = Step(kind: .click, target: "the Send button")
+        apply(.step(index: 0, click), .state(.acting))
+        #expect(hud.phase == .acting)
+        #expect(hud.stripText == click.summary)
+        session.notice = VoiceRouting.stillWorkingNotice
+        #expect(hud.stripText == VoiceRouting.stillWorkingNotice)
+        session.notice = nil
+        #expect(hud.stripText == click.summary)
+    }
 }

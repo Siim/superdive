@@ -1,3 +1,4 @@
+import Foundation
 import SuperdiveCore
 import SuperdiveMac
 import SwiftUI
@@ -11,6 +12,8 @@ struct SettingsView: View {
     var computerAudioProblem: () -> String? = { nil }
     /// Clears recent-task memory immediately.
     var forgetRecentTasks: () -> Void = {}
+    /// Speaks a short sample phrase using the current ElevenLabs voice reply settings.
+    var onTestVoice: () -> Void = {}
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
     @State private var newRuleCommand = ""
@@ -18,17 +21,20 @@ struct SettingsView: View {
     @State private var confirmingMemoryReset = false
     @State private var forgotRecent = false
     @State private var forgotTask: Task<Void, Never>?
+    @State private var t3Paired = T3CodeTokenStore().hasToken
 
     var body: some View {
         Form {
             instructionsSection
             memorySection
             brainSection
+            t3CodeSection
             speedSection
             jevSection
             controlSection
             backgroundSection
             listeningSection
+            voiceRepliesSection
             soundTriggersSection
             onScreenTextSection
             shortcutsSection
@@ -44,7 +50,10 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520)
         .frame(maxHeight: .infinity)
-        .onAppear { Task { await settings.reloadMemory() } }
+        .onAppear {
+            t3Paired = T3CodeTokenStore().hasToken
+            Task { await settings.reloadMemory() }
+        }
     }
 
     // MARK: Custom instructions
@@ -153,18 +162,45 @@ struct SettingsView: View {
         })
     }
 
+    private var brainSpeedTierBinding: Binding<BrainSpeedTier> {
+        Binding(get: {
+            let raw = settings.service.speedPreset == .custom
+                ? settings.service.brainSpeedTier
+                : settings.service.effectiveBrainSpeedTier
+            return raw.effective(for: settings.service.brain)
+        }, set: { value in
+            let current = (settings.service.speedPreset == .custom
+                           ? settings.service.brainSpeedTier
+                           : settings.service.effectiveBrainSpeedTier).effective(for: settings.service.brain)
+            guard value != current else { return }
+            settings.setCustomBrainSpeedTier(value)
+        })
+    }
+
     private var brainSection: some View {
         Section {
             Picker("Brain", selection: Binding(get: { settings.service.brain }, set: { settings.selectHarness($0) })) {
                 ForEach(HarnessKind.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             SuggestedField(title: "Model", text: brainModelBinding,
-                           suggestions: BrainFactory.suggestedModels(for: settings.service.brain))
+                           suggestions: BrainFactory.liveSuggestedModels(for: settings.service.brain))
             let efforts = BrainFactory.efforts[settings.service.brain] ?? []
             if efforts.isEmpty {
                 LabeledContent("Effort") { Text("Not used by \(settings.service.brain.label)").foregroundStyle(.secondary) }
             } else {
                 SuggestedField(title: "Effort", text: brainEffortBinding, suggestions: efforts)
+            }
+            let speedTiers = BrainSpeedTier.supported(for: settings.service.brain)
+            if speedTiers.count > 1 {
+                Picker("Speed tier", selection: brainSpeedTierBinding) {
+                    ForEach(speedTiers, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .help("Fast mode uses a higher speed/priority tier when available on your account.")
+            } else {
+                LabeledContent("Speed tier") {
+                    Text("Not used by \(settings.service.brain.label)").foregroundStyle(.secondary)
+                }
             }
             LabeledContent("Recent tasks") {
                 HStack(spacing: 8) {
@@ -188,8 +224,80 @@ struct SettingsView: View {
         } header: {
             Text("Brain")
         } footer: {
-            Text("The Brain plans multi-step tasks and writes the text Superdive types. It runs through the CLI you're signed in to.")
+            Text("The Brain plans multi-step tasks and writes the text Superdive types. It runs through the CLI you're signed in to. Fast mode uses a higher speed/priority tier when available on your account.")
         }
+    }
+
+    // MARK: T3 Code
+
+    private var t3CodeSection: some View {
+        T3CodeSettingsSection(
+            settings: $settings.app.t3Code,
+            isPaired: t3Paired,
+            onPair: { link in await pairT3Code(with: link) },
+            onScanQR: { await scanT3CodeQR() },
+            onRefresh: { await refreshT3CodeSnapshot() },
+            onDisconnect: { disconnectT3Code() }
+        )
+    }
+
+    private func pairT3Code(with link: T3CodePairingLink) async -> Result<T3CodeSnapshot, any Error> {
+        let client = T3CodeClient()
+        let tokenStore = T3CodeTokenStore()
+        do {
+            let (serverURL, bearerToken) = try await client.pair(with: link)
+            try tokenStore.save(bearerToken)
+            settings.app.t3Code.serverURL = serverURL.absoluteString
+            if let label = link.label, !label.isEmpty,
+               settings.app.t3Code.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                settings.app.t3Code.label = label
+            }
+            settings.app.t3Code.enabled = true
+            t3Paired = true
+            let snapshot = try await client.snapshot(serverURL: serverURL, bearerToken: bearerToken)
+            return .success(snapshot)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func scanT3CodeQR() async -> Result<T3CodePairingLink, any Error> {
+        let rawFallback = settings.app.t3Code.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = rawFallback.isEmpty ? T3CodeSettings.defaultServerURLString : rawFallback
+        do {
+            guard let link = try await QRCodeScanner.scanScreenForPairingLink(fallbackServerURL: fallback) else {
+                return .failure(SuperdiveError.refused("No T3 Code pairing QR code is visible on screen. Open the pairing QR code in T3 Code and try again."))
+            }
+            return .success(link)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func refreshT3CodeSnapshot() async -> Result<T3CodeSnapshot, any Error> {
+        let tokenStore = T3CodeTokenStore()
+        guard let bearerToken = tokenStore.load() else {
+            t3Paired = false
+            return .failure(SuperdiveError.refused("Superdive is not paired with T3 Code yet. Pair in Settings."))
+        }
+        let rawURL = settings.app.t3Code.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let serverURL = rawURL.isEmpty
+            ? T3CodePairingLink.normalizeServerURL(T3CodeSettings.defaultServerURLString)
+            : settings.app.t3Code.normalizedServerURL else {
+            return .failure(SuperdiveError.refused("Enter a valid T3 Code server URL (e.g. \(T3CodeSettings.defaultServerURLString))."))
+        }
+        do {
+            let snapshot = try await T3CodeClient().snapshot(serverURL: serverURL, bearerToken: bearerToken)
+            return .success(snapshot)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func disconnectT3Code() {
+        try? T3CodeTokenStore().delete()
+        settings.app.t3Code.enabled = false
+        t3Paired = false
     }
 
     // MARK: Speed
@@ -322,6 +430,17 @@ struct SettingsView: View {
                 ForEach(VoiceRouting.languages, id: \.code) { Text($0.name).tag($0.code) }
             }
             .help("Telling ElevenLabs the language makes the first words come out right and commits sooner.")
+            let isAutoLanguage = settings.app.voiceLanguage == VoiceRouting.autoLanguage
+            Picker("Secondary language", selection: $settings.app.secondaryVoiceLanguage) {
+                Text("None").tag("")
+                ForEach(VoiceRouting.languages, id: \.code) { Text($0.name).tag($0.code) }
+            }
+            .disabled(isAutoLanguage)
+            .help(
+                isAutoLanguage
+                    ? "Unavailable while Language is set to Detect automatically — Scribe v3 Live automatically enables multilingual mode across all languages."
+                    : "Optional second language for mid-sentence code-switching. Picking e.g. Primary = Estonian and Secondary = English (or English + Estonian) restricts Scribe v3 Live strictly to those two languages for faster, cleaner code-switching."
+            )
             Toggle("Listen to computer audio", isOn: $settings.app.listenToComputerAudio)
         } header: {
             Text("Listening")
@@ -345,6 +464,83 @@ struct SettingsView: View {
         case .pushToTalk:
             "Talk opens the mic for one request: press it again to send, or hold it while you speak and let go. Good for noisy rooms."
         }
+    }
+
+    // MARK: Voice replies & Subtitles
+
+    private var voiceRepliesSection: some View {
+        Section {
+            Toggle("Floating subtitles", isOn: $settings.app.subtitlesEnabled)
+                .help("Shows live voice captions and spoken answers at the bottom of the screen. Style them anytime by voice, e.g. “yellow subtitles on black”, “bigger subtitles”, or “suuremad subtiitrid”.")
+
+            Toggle("Speak answers aloud (ElevenLabs)", isOn: $settings.app.voiceReply.enabled)
+                .help("Speaks Superdive's answers aloud with ElevenLabs. Toggle anytime by voice (“turn on voice”, “mute voice”, “hääl sisse”, “hääl välja”), the HUD speaker button, or the menu bar.")
+
+            Picker("Speech model", selection: $settings.app.voiceReply.modelID) {
+                ForEach(VoiceModelPreset.all) { preset in
+                    Text("\(preset.name) — \(preset.note)").tag(preset.id)
+                }
+                if VoiceModelPreset.find(id: settings.app.voiceReply.modelID) == nil {
+                    Text("Custom (\(settings.app.voiceReply.effectiveModelID))").tag(settings.app.voiceReply.modelID)
+                }
+            }
+            .help("Eleven v4 Turbo is the default with 90+ languages including Estonian and low latency.")
+
+            Picker("Voice", selection: $settings.app.voiceReply.voiceID) {
+                ForEach(VoicePreset.curated) { preset in
+                    Text("\(preset.name) — \(preset.note)").tag(preset.id)
+                }
+                if VoicePreset.find(id: settings.app.voiceReply.voiceID) == nil {
+                    Text("Custom").tag(settings.app.voiceReply.voiceID)
+                }
+            }
+
+            LabeledContent("Voice ID") {
+                TextField(
+                    "Voice ID",
+                    text: $settings.app.voiceReply.voiceID,
+                    prompt: Text(VoiceReplySettings.defaultVoiceID)
+                )
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .font(.callout.monospaced())
+                .autocorrectionDisabled()
+                .accessibilityLabel("Custom ElevenLabs voice ID")
+            }
+            .help("Enter any custom ElevenLabs cloned or library voice ID, or choose a curated voice above.")
+
+            LabeledContent("Speech speed") {
+                HStack(spacing: 8) {
+                    Slider(value: $settings.app.voiceReply.speed, in: VoiceReplySettings.speedRange, step: 0.05)
+                        .accessibilityLabel("Speech speed")
+                        .accessibilityValue(formattedSpeechSpeed)
+                    Text(formattedSpeechSpeed)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 42, alignment: .trailing)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Test voice") {
+                    onTestVoice()
+                }
+            }
+        } header: {
+            Text("Voice replies & Subtitles")
+        } footer: {
+            Text("Subtitles follow your On-screen text colors and size. Spoken answers use your ElevenLabs key and stop immediately whenever you start speaking.")
+        }
+    }
+
+    private var formattedSpeechSpeed: String {
+        let speed = settings.app.voiceReply.clampedSpeed
+        let hundredths = Int((speed * 100).rounded())
+        if hundredths % 10 == 0 {
+            return String(format: "%.1f×", Double(hundredths) / 100)
+        }
+        return String(format: "%.2f×", Double(hundredths) / 100)
     }
 
     // MARK: Sound triggers

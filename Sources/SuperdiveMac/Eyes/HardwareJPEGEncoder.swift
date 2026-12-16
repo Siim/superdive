@@ -40,10 +40,15 @@ internal final class HardwareJPEGEncoder: Sendable {
     }
 
     private struct State: Sendable {
+        /// Persistent sessions warmed via `warmUp` (e.g. `.glance`, `.look`, `(280, 280)` crops),
+        /// isolated from the dynamic crop LRU so arbitrary crops never evict warm full-frame sessions.
+        var pinnedSessions: [SessionEntry] = []
         var sessions: [SessionEntry] = []
         var cropBuffers: [CropBufferEntry] = []
         var nextPTS: Int64 = 1
     }
+
+    private static let maxPinnedSessions = 12
 
     /// Tiny thread-safe box to bridge the VideoToolbox C completion block cleanly under Swift 6.
     private final class EncodeResultBox: Sendable {
@@ -65,20 +70,29 @@ internal final class HardwareJPEGEncoder: Sendable {
         self.maxCachedCropBuffers = max(1, maxCachedCropBuffers)
     }
 
-    /// Pre-warms a persistent hardware JPEG `VTCompressionSession` for `(width, height)`.
-    /// Calling this on `start()` for `.glance` and `.look` removes cold-start latency on the first `observe()`.
+    /// Pre-warms and pins a persistent hardware JPEG `VTCompressionSession` for `(width, height)`.
+    /// Calling this on `start()` for `.glance`, `.look`, and `(280, 280)` removes cold-start latency
+    /// and protects those sessions from eviction by arbitrary crop sizes.
     func warmUp(width: Int, height: Int, quality: Float? = nil) throws {
         let q = min(max(quality ?? defaultQuality, 0.1), 1.0)
         let key = SessionKey(width: width, height: height, qualityBits: q.bitPattern)
         try state.withLock { state in
-            _ = try acquireSessionLocked(&state, key: key, quality: q)
+            _ = try acquireSessionLocked(&state, key: key, quality: q, pin: true)
+        }
+    }
+
+    /// Releases scratch crop pixel buffers while keeping warm `VTCompressionSession`s alive until `deinit`.
+    func releaseScratchBuffers() {
+        state.withLock { state in
+            state.cropBuffers.removeAll(keepingCapacity: false)
         }
     }
 
     /// Invalidates all cached `VTCompressionSession` instances and releases scratch crop buffers.
     func invalidateAll() {
         let evicted = state.withLock { state -> [ManagedCompressionSession] in
-            let old = state.sessions.map(\.managed)
+            let old = state.pinnedSessions.map(\.managed) + state.sessions.map(\.managed)
+            state.pinnedSessions.removeAll(keepingCapacity: false)
             state.sessions.removeAll(keepingCapacity: false)
             state.cropBuffers.removeAll(keepingCapacity: false)
             return old
@@ -167,20 +181,43 @@ internal final class HardwareJPEGEncoder: Sendable {
     private func acquireSessionLocked(
         _ state: inout State,
         key: SessionKey,
-        quality: Float
+        quality: Float,
+        pin: Bool = false
     ) throws -> ManagedCompressionSession {
+        if let idx = state.pinnedSessions.firstIndex(where: { $0.key == key }) {
+            let entry = state.pinnedSessions.remove(at: idx)
+            state.pinnedSessions.append(entry)
+            return entry.managed
+        }
+
         if let idx = state.sessions.firstIndex(where: { $0.key == key }) {
             let entry = state.sessions.remove(at: idx)
-            state.sessions.append(entry) // Mark most-recently-used
+            if pin {
+                if state.pinnedSessions.count >= Self.maxPinnedSessions {
+                    let evicted = state.pinnedSessions.removeFirst()
+                    evicted.managed.invalidate()
+                }
+                state.pinnedSessions.append(entry)
+            } else {
+                state.sessions.append(entry) // Mark most-recently-used
+            }
             return entry.managed
         }
 
         let created = try createSession(width: key.width, height: key.height, quality: quality)
-        if state.sessions.count >= maxCachedSessions {
-            let evicted = state.sessions.removeFirst()
-            evicted.managed.invalidate()
+        if pin {
+            if state.pinnedSessions.count >= Self.maxPinnedSessions {
+                let evicted = state.pinnedSessions.removeFirst()
+                evicted.managed.invalidate()
+            }
+            state.pinnedSessions.append(SessionEntry(key: key, managed: created))
+        } else {
+            if state.sessions.count >= maxCachedSessions {
+                let evicted = state.sessions.removeFirst()
+                evicted.managed.invalidate()
+            }
+            state.sessions.append(SessionEntry(key: key, managed: created))
         }
-        state.sessions.append(SessionEntry(key: key, managed: created))
         return created
     }
 

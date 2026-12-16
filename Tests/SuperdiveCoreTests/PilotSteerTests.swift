@@ -388,7 +388,7 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
             Plan(steps: [Step(kind: .type, text: "still in time")]),
         ]) { settings in
             settings.keepFocus = .automatic
-            settings.timeLimit = .milliseconds(140)
+            settings.timeLimit = .milliseconds(400)
         }
         rig.ax.front.set(notes)
         rig.ax.focused.set(editor)
@@ -401,7 +401,7 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
         }
         #expect(reachedStep)
         // Wait longer than `timeLimit` while HUD holds focus.
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: .milliseconds(500))
         await rig.pilot.setHUDFocused(false)
         let outcome = await runTask.value
         #expect(outcome == .done(nil))

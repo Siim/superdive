@@ -76,6 +76,8 @@ With push to talk, press Talk and speak. Your words appear in the HUD as you say
 
 To save time, Superdive starts planning while you are still talking, once your words have held still for a moment. If you then stop without a request, that plan is dropped.
 
+In **Settings… › Listening**, you can pick a **Secondary language** (for example Estonian + English) to constrain Scribe v3 Live to those two languages for faster, cleaner mid-sentence code-switching, or choose **Detect automatically** to enable automatic multilingual code-switching (`multilang_mode`) across languages.
+
 ### Typing
 
 Press Type, write the request and press Return. Shift-Return adds a line. Escape clears what you typed, and Escape twice closes the field. Before Superdive acts, the app you were using comes back to the front.
@@ -93,6 +95,9 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "scroll down", "scroll to the top" | Scrolls the front window |
 | "where is Export?", "show me the Wi-Fi menu" | Circles it on screen with a label, without clicking |
 | "remember my work email is …", "forget my work email", "clear memory" | Saves, removes or resets facts in local memory (opt-in in Settings › Memory) |
+| "make the text bigger", "make the text yellow on black", "subtiitrid suuremaks", "taasta subtiitrid" | Adjusts floating subtitle and reply text size or colours (English or Estonian) |
+| "turn on voice replies", "turn off voice replies", "be quiet", "lülita häälvastused sisse" | Toggles ElevenLabs v4 spoken replies or silences current speech (English or Estonian) |
+| "list t3 threads", "tell t3 code …", "new t3 thread: …", "open t3 thread …", "stop t3 thread …" | Controls a paired T3 Code server's threads directly (English or Estonian) |
 
 Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button.
 
@@ -122,6 +127,12 @@ The HUD is a small panel at the top of the screen, in the centre until you drag 
 While Superdive acts, an outline shows the control it is about to use.
 
 To get the HUD out of the way, hover over it and click its **X**: it shrinks to a small orb. Neither shortcut minimizes it. After 5 minutes of active running time (not counting time paused or on a review card), the HUD shows a dismissible reminder while the task keeps going.
+
+### Floating subtitles and spoken replies
+
+Skydive-style floating subtitles appear near the bottom centre of the display as a click-through pill, showing live captions while you speak along with Superdive's replies and status updates. Like the HUD, subtitles are excluded from screen captures. Change their size, text colour and background in **Settings… › On-screen text** (checked for 4.5:1 WCAG AA contrast), or ask by voice or typing in English or Estonian — for example `"make the text bigger"`, `"make the text yellow on black"`, `"reset text style"`, `"subtiitrid suuremaks"`, `"kollased subtiitrid mustal"` or `"taasta subtiitrid"`.
+
+Superdive can also speak replies aloud using ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, supporting 90+ languages including Estonian, with automatic fallback if unavailable on your workspace). Spoken replies are off by default and use your ElevenLabs API key. Toggle them in **Settings…**, with the HUD's speaker button, or by voice in English or Estonian (e.g. `"turn on voice replies"`, `"turn off voice replies"`, `"lülita häälvastused sisse"`, `"lülita häälvastused välja"`). Say `"be quiet"` or `"ole vait"` — or start speaking a new request — to silence playback right away.
 
 ## Review cards
 
@@ -166,6 +177,15 @@ With push to talk, click the HUD's microphone or press Talk: the task pauses whi
 
 After a task ends, **Try again** reruns it as it last ran, corrections included. A new request after Stop is a new task.
 
+## T3 Code
+
+Pair Superdive directly with a running T3 Code server in **Settings… › T3 Code** to control coding threads by voice or typing without switching windows:
+
+- **Pair by URL or code:** paste a pairing link (`t3code://pair?…` or `http(s)://…/pair#token=…`) or bare authorization code into **Pairing link or code** (with **Server URL**, defaulting to `http://127.0.0.1:3773`) and click **Pair**.
+- **Pair by QR code:** click **Scan QR on Screen** to scan and pair with a T3 Code pairing QR code visible on screen.
+
+Your bearer token is stored only in macOS Keychain. Once paired, you can choose a **Default project** and **Default thread**, click **Refresh Threads**, or **Disconnect** at any time. Say or type commands in English or Estonian such as `"list t3 threads"`, `"tell t3 code …"`, `"new t3 thread: …"`, `"open t3 thread …"` or `"stop t3 thread …"` (`"open T3 Code"` still opens the app itself).
+
 ## Settings
 
 Open **Settings…** from the menu bar. Changes are saved as you make them.
@@ -174,12 +194,15 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 |---|---|
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
 | Memory | Opt-in cross-session memory (off by default): remember facts you explicitly ask Superdive to save, inspect or delete individual facts, and **Reset memory** |
-| Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity) |
+| Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity); **Speed tier** (`Standard`, `Fast` or `Ultrafast` for Codex; `Standard` or `Fast` for Claude Code — uses a higher speed/priority tier when available on your account; not used by Antigravity) |
 | Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default). Applies to the next task |
-| Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (24 by default) |
+| Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (60 by default) |
 | Staying in control | Count down before risky steps (5 s by default), or ask every time; go on by itself after you let go of the mouse (off by default) |
 | Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |
-| Listening | Voice: open mic (the default), push to talk or wake phrase; the language; listen to computer audio, so you can say "reply to what she just said". What the computer says is kept in memory for 5 minutes only. |
+| Listening | Voice: open mic (the default), push to talk or wake phrase; primary **Language** (Mac default, specific language, or **Detect automatically**, which enables Scribe v3 Live automatic multilingual code-switching via `multilang_mode`); **Secondary language** (e.g. Estonian + English) to constrain Scribe v3 Live to two languages for faster mid-sentence code-switching; listen to computer audio, so you can say "reply to what she just said" (kept in memory for 5 minutes only). |
+| On-screen text | Text colour, background and size for replies, callouts and floating subtitles (WCAG AA 4.5:1 contrast checked; also adjustable by voice in English or Estonian) |
+| Spoken replies | Optional ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, off by default): enable or disable spoken answers, pick a voice, model and speed; also toggleable by voice or the HUD speaker button |
+| T3 Code | Direct T3 Code server pairing via pairing URL, authorization code or **Scan QR on Screen** (token kept in Keychain), plus default project and thread selection |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |
 | Advanced thresholds | How sure Jev must be before acting, the step budget (100), the time limit (600 s), the number of re-plans (5) and Brain turns (20) |

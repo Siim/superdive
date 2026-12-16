@@ -33,9 +33,10 @@ struct CLI {
 
           point "<thing>" [--repeat N]       Find a target on the live screen and show the control it snaps to
           run "<request>" [--brain claude-code|codex|antigravity|none] [--speed default|fastest|custom]
-              [--model M] [--effort E] [--action-speed deliberate|balanced|fast] [--background] [--takeover off]
+              [--model M] [--effort E] [--fast|--ultrafast] [--action-speed deliberate|balanced|fast]
+              [--background] [--takeover off]
                                              Do a task end to end; asks y/N before risky steps
-          listen [--brain …] [--language en|auto] [--audio-file f]
+          listen [--brain …] [--fast|--ultrafast] [--language en|auto] [--audio-file f]
                                              The open mic: each committed sentence runs as a task; say "stop" to stop it
           bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
                                              and click times (clicks only a pad of its own under the pointer)
@@ -48,9 +49,9 @@ struct CLI {
     }
 }
 
-/// `--flag value` options, boolean switches (`--background`), plus the remaining words.
+/// `--flag value` options, boolean switches (`--background`, `--fast`, `--ultrafast`), plus the remaining words.
 struct Options {
-    static let booleanFlags: Set<String> = ["background"]
+    static let booleanFlags: Set<String> = ["background", "fast", "ultrafast"]
 
     var flags: [String: String] = [:]
     var switches: Set<String> = []
@@ -91,6 +92,13 @@ struct Options {
 
     var text: String { words.joined(separator: " ") }
     var background: Bool { switches.contains("background") }
+    var fast: Bool { switches.contains("fast") }
+    var ultrafast: Bool { switches.contains("ultrafast") }
+    var speedTierOverride: BrainSpeedTier? {
+        if ultrafast { return .ultrafast }
+        if fast { return .fast }
+        return flags["speed-tier"].flatMap { BrainSpeedTier(rawValue: $0.lowercased()) }
+    }
     func int(_ name: String, default value: Int) -> Int { flags[name].flatMap(Int.init) ?? value }
 }
 
@@ -326,6 +334,15 @@ enum RunCommand {
         }
         if let effort = options.flags["effort"] {
             service.brainEffort = effort
+            service.speedPreset = .custom
+        }
+        if let tier = options.speedTierOverride {
+            if service.speedPreset != .custom {
+                service.brainModel = service.effectiveBrainModel
+                let effectiveEffort = service.effectiveBrainEffort
+                if !effectiveEffort.isEmpty { service.brainEffort = effectiveEffort }
+            }
+            service.brainSpeedTier = tier.effective(for: service.brain)
             service.speedPreset = .custom
         }
         let actionSpeed: ActionSpeed

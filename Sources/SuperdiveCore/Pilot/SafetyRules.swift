@@ -368,15 +368,18 @@ public enum SafetyRules {
         return focus.label?.lowercased().contains("terminal") ?? false
     }
 
-    // MARK: Apple Mail compose body
+    // MARK: Mail and webmail compose
 
-    /// Roles an Apple Mail multi-line compose body exposes (WebKit compose area or multi-line text area).
+    /// Roles an Apple Mail or webmail multi-line compose body exposes (WebKit compose area or multi-line text area).
     /// Single-line header fields (`AXTextField`, `AXComboBox`, `AXTokenField`, `AXSearchField`) and non-editing
     /// controls never qualify.
     static let mailComposeBodyRoles: Set<String> = ["AXWebArea", "AXTextArea"]
 
-    /// Header and search field labels that must never be treated as an Apple Mail multi-line compose body, even if
-    /// exposed with a multi-line role.
+    /// Roles a compose header field (To, Cc, Bcc, Subject, Recipients) exposes in Apple Mail or webmail.
+    static let mailComposeHeaderRoles: Set<String> = ["AXTextField", "AXComboBox", "AXTokenField", "AXTextArea"]
+
+    /// Header and search field labels that must never be treated as a multi-line compose body, even if exposed with a
+    /// multi-line role.
     static let nonBodyFieldLabels: Set<String> = [
         "to", "to recipient", "to recipients", "recipient", "recipients",
         "cc", "cc recipient", "cc recipients",
@@ -384,11 +387,80 @@ public enum SafetyRules {
         "from", "reply to", "subject", "search", "find",
     ]
 
+    /// Webmail provider names matched as whole words/phrases in browser window titles.
+    static let webmailWindowPhrases: [String] = Array(Set(SendApps.mail + [
+        "fastmail", "proton mail", "protonmail", "yahoo mail", "icloud mail", "hey mail", "webmail",
+    ]))
+
+    /// Messaging/chat provider names that disqualify a browser tab from being treated as mail-only webmail (even when
+    /// hosted inside a mail site, such as "Google Chat - Gmail").
+    static let webmailExcludedMessagingPhrases: [String] = Array(Set(SendApps.messaging + [
+        "google chat", "messenger", "hangouts", "wechat",
+    ]))
+
+    /// Explicit webmail compose body field labels (normalized letter words). Arbitrary web forms and chat boxes
+    /// ("Message", "Comment", nil) never qualify.
+    static let webmailBodyLabels: Set<String> = [
+        "message body", "compose", "compose body", "compose email", "compose mail", "compose message",
+        "email body", "mail body", "new message", "reply body", "body",
+        "sõnumi sisu", "kirja sisu",
+    ]
+
+    /// Unambiguous multi-word body label prefixes for webmail ARIA hints (e.g. "Message body, press Alt+F10 to exit").
+    static let webmailBodyPrefixes: [String] = [
+        "message body ", "compose body ", "email body ", "mail body ", "reply body ",
+        "sõnumi sisu ", "kirja sisu ",
+    ]
+
+    /// Words that disqualify a webmail body label.
+    static let webmailBodyDisallowedWords: Set<String> = ["chat", "search", "find", "send", "submit"]
+
+    /// Explicit compose header labels where plain Return confirms a recipient chip or advances rather than sending.
+    static let mailComposeHeaderLabels: Set<String> = [
+        "to", "to recipient", "to recipients", "to field", "to address", "to addresses",
+        "cc", "cc recipient", "cc recipients", "cc field", "cc address", "cc addresses",
+        "bcc", "bcc recipient", "bcc recipients", "bcc field", "bcc address", "bcc addresses",
+        "recipient", "recipients", "recipients field",
+        "subject", "subject field", "subject line",
+        "add a subject", "add subject", "add recipients", "add recipient",
+        "saaja", "saajad", "koopia", "pimekoopia", "teema",
+    ]
+
+    /// Words that disqualify a compose header label.
+    static let mailComposeHeaderDisallowedWords: Set<String> = [
+        "search", "find", "from", "send", "submit", "chat", "filter", "password",
+    ]
+
     /// Normalizes a bundle identifier for exact comparison: trims whitespace/newlines and lowercases.
     static func normalizedBundleID(_ bundleID: String?) -> String? {
         guard let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !trimmed.isEmpty else { return nil }
         return trimmed
+    }
+
+    /// Whether `owner` is non-nil and belongs to the browser with normalized bundle ID `browserID` (exact match,
+    /// `<browserID>.*` helper, or Safari's WebKit helper `com.apple.webkit` / `com.apple.webkit.*`).
+    static func belongsToBrowser(_ owner: String?, browserID: String) -> Bool {
+        guard let normalized = normalizedBundleID(owner) else { return false }
+        if normalized == browserID || normalized.hasPrefix(browserID + ".") { return true }
+        if (browserID == "com.apple.safari" || browserID == "com.apple.safaritechnologypreview"),
+           normalized == "com.apple.webkit" || normalized.hasPrefix("com.apple.webkit.") {
+            return true
+        }
+        return false
+    }
+
+    /// Whether `windowTitle` names a verified mail-only webmail tab and does NOT match any messaging/chat provider.
+    static func isWebmailWindowTitle(_ windowTitle: String?) -> Bool {
+        guard let windowTitle else { return false }
+        let trimmed = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if phrase(trimmed, containsAny: webmailExcludedMessagingPhrases) { return false }
+        let nonFileWords = trimmed.split(whereSeparator: \.isWhitespace)
+            .filter { !SendApps.isFileName($0) }
+            .joined(separator: " ")
+        guard !nonFileWords.isEmpty else { return false }
+        return phrase(nonFileWords, containsAny: webmailWindowPhrases)
     }
 
     /// Whether `label` names a single-line header or search field (To, Cc, Bcc, Subject, From, Reply-To, Search).
@@ -404,6 +476,50 @@ public enum SafetyRules {
             return true
         }
         return false
+    }
+
+    /// Whether `label` explicitly names a webmail compose body field (never nil, arbitrary web inputs or chat boxes).
+    static func isWebmailBodyLabel(_ label: String?) -> Bool {
+        guard let label else { return false }
+        let words = label.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard !words.isEmpty else { return false }
+        if words.contains(where: webmailBodyDisallowedWords.contains) { return false }
+        let joined = words.joined(separator: " ")
+        if webmailBodyLabels.contains(joined) { return true }
+        return webmailBodyPrefixes.contains { joined.hasPrefix($0) }
+    }
+
+    /// Whether `label` explicitly names an email compose header field (To, Cc, Bcc, Subject, Recipients), excluding
+    /// search, find, from, send and submit controls.
+    static func isMailComposeHeaderLabel(_ label: String?) -> Bool {
+        guard let label else { return false }
+        let words = label.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard !words.isEmpty else { return false }
+        if words.contains(where: mailComposeHeaderDisallowedWords.contains) { return false }
+        return mailComposeHeaderLabels.contains(words.joined(separator: " "))
+    }
+
+    private static func isAppleMailContext(app: AppInfo?, fieldOwner: String?, focusOwner: String?,
+                                           owners: [String?]) -> Bool {
+        guard normalizedBundleID(app?.bundleID) == mail else { return false }
+        if let appOwner = app?.ownerBundleID, normalizedBundleID(appOwner) != mail { return false }
+        guard normalizedBundleID(fieldOwner) == mail,
+              normalizedBundleID(focusOwner) == mail else { return false }
+        return owners.allSatisfy { normalizedBundleID($0) == mail }
+    }
+
+    private static func isVerifiedWebmailContext(app: AppInfo?, windowTitle: String?, fieldOwner: String?,
+                                                 focusOwner: String?, owners: [String?]) -> Bool {
+        guard let app, SendApps.isBrowser(app.name),
+              let browserID = normalizedBundleID(app.bundleID) else { return false }
+        if let appOwner = app.ownerBundleID {
+            guard let normalizedOwner = normalizedBundleID(appOwner),
+                  normalizedOwner == browserID || normalizedOwner.hasPrefix(browserID + ".") else { return false }
+        }
+        guard isWebmailWindowTitle(windowTitle) else { return false }
+        guard belongsToBrowser(fieldOwner, browserID: browserID),
+              belongsToBrowser(focusOwner, browserID: browserID) else { return false }
+        return owners.allSatisfy { belongsToBrowser($0, browserID: browserID) }
     }
 
     // MARK: Payments
@@ -681,15 +797,63 @@ public enum SafetyRules {
     ///   normalize to `com.apple.mail`. Any unknown or mixed owner fails closed.
     public static func isAppleMailComposeBody(app: AppInfo?, field: UIElement?, focusOwner: String?,
                                               owners: [String?] = []) -> Bool {
-        guard normalizedBundleID(app?.bundleID) == mail else { return false }
-        if let appOwner = app?.ownerBundleID, normalizedBundleID(appOwner) != mail { return false }
         guard let field, field.isEnabled, !field.isSecure,
               mailComposeBodyRoles.contains(field.role),
               field.subrole != "AXSearchField", field.subrole != "AXSecureTextField",
               !isNonBodyFieldLabel(field.label) else { return false }
-        guard normalizedBundleID(field.ownerBundleID) == mail,
-              normalizedBundleID(focusOwner) == mail else { return false }
-        return owners.allSatisfy { normalizedBundleID($0) == mail }
+        return isAppleMailContext(app: app, fieldOwner: field.ownerBundleID, focusOwner: focusOwner, owners: owners)
+    }
+
+    /// Whether `field` is a verified webmail multi-line compose body (e.g. Gmail's Message Body in a browser tab) where
+    /// typed line breaks insert paragraphs rather than sending the email.
+    ///
+    /// Fail-closed:
+    /// - `app` must be a known browser with a non-empty bundle ID (and matching `ownerBundleID` when present).
+    /// - `windowTitle` must match a mail webmail provider and must NOT match any messaging/chat provider.
+    /// - `field` must be enabled, non-secure, inside a web area (`inWebArea`), have role `AXWebArea` or `AXTextArea`,
+    ///   not have a search/secure subrole, not carry a header/search label, and carry an explicit compose body label.
+    /// - Every owner (`field.ownerBundleID`, `focusOwner`, and every entry in `owners`) must be non-nil and belong to
+    ///   the browser (or Safari's WebKit helper when the browser is Safari).
+    public static func isWebmailComposeBody(app: AppInfo?, windowTitle: String?, field: UIElement?,
+                                            focusOwner: String?, owners: [String?] = []) -> Bool {
+        guard let field, field.isEnabled, !field.isSecure, field.inWebArea,
+              mailComposeBodyRoles.contains(field.role),
+              field.subrole != "AXSearchField", field.subrole != "AXSecureTextField",
+              !isNonBodyFieldLabel(field.label),
+              isWebmailBodyLabel(field.label) else { return false }
+        return isVerifiedWebmailContext(app: app, windowTitle: windowTitle, fieldOwner: field.ownerBundleID,
+                                        focusOwner: focusOwner, owners: owners)
+    }
+
+    /// Whether `field` is either an Apple Mail or a verified webmail multi-line compose body.
+    public static func isMailComposeBody(app: AppInfo?, windowTitle: String?, field: UIElement?,
+                                         focusOwner: String?, owners: [String?] = []) -> Bool {
+        isAppleMailComposeBody(app: app, field: field, focusOwner: focusOwner, owners: owners)
+            || isWebmailComposeBody(app: app, windowTitle: windowTitle, field: field, focusOwner: focusOwner,
+                                    owners: owners)
+    }
+
+    /// Whether a plain `Return` press (with NO modifiers — never `cmd+return`, `cmd+shift+d`, `shift+return`, etc.) in
+    /// `field` only confirms a compose header chip (To, Cc, Bcc, Subject, Recipients) or inserts a newline in a compose
+    /// body rather than sending the email.
+    ///
+    /// Fail-closed: only Apple Mail (`com.apple.mail`) and verified mail-only webmail browser tabs qualify; chat apps,
+    /// non-mail browser tabs, unknown/mixed owners, buttons, search bars and non-header/non-body fields return `false`.
+    public static func isMailComposeReturnField(app: AppInfo?, windowTitle: String?, field: UIElement?,
+                                                focusOwner: String?, owners: [String?] = []) -> Bool {
+        if isMailComposeBody(app: app, windowTitle: windowTitle, field: field, focusOwner: focusOwner, owners: owners) {
+            return true
+        }
+        guard let field, field.isEnabled, !field.isSecure,
+              mailComposeHeaderRoles.contains(field.role),
+              field.subrole != "AXSearchField", field.subrole != "AXSecureTextField",
+              isMailComposeHeaderLabel(field.label) else { return false }
+        if isAppleMailContext(app: app, fieldOwner: field.ownerBundleID, focusOwner: focusOwner, owners: owners) {
+            return true
+        }
+        guard field.inWebArea else { return false }
+        return isVerifiedWebmailContext(app: app, windowTitle: windowTitle, fieldOwner: field.ownerBundleID,
+                                        focusOwner: focusOwner, owners: owners)
     }
 
     // MARK: Sensitive data (G20)

@@ -6,7 +6,7 @@ import ImageIO
 /// already cost a few hundred thinking tokens.
 enum BrainImage {
     static let replanMaxSide = 768
-    static let jpegQuality = 0.75
+    static let jpegQuality = Double(EyesLimits.defaultQuality)
 
     /// `frame`'s image as a JPEG whose long side is at most `maxSide` px, and its size in pixels. Passes the frame
     /// through when it already fits as a JPEG, and when it can't be decoded (the harness then sends what it has).

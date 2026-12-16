@@ -61,6 +61,7 @@ private final class FakeHost: SpokenRouterHost {
 
     func stopTask() { calls.append("stopTask") }
     func pauseTask() { calls.append("pauseTask") }
+    func resumeTask() { calls.append("resumeTask") }
     func heardAddressed() { calls.append("addressed") }
     func discardSpeech() { calls.append("discardSpeech") }
     func closeMic() { calls.append("closeMic") }
@@ -416,5 +417,223 @@ private func until(_ condition: () async -> Bool) async {
         #expect(otherHost.runs.isEmpty)
         #expect(otherHost.calls.contains("notice \(VoiceRouting.notAddressedNotice)"),
                 "borderline rejection explains why it didn't run")
+    }
+
+    @Test func failedOrUnstartedTaskDoesNotContinueIntoFollowUp() async {
+        #expect(!VoiceRouting.canContinue(after: .failed("No such app."), stopping: false))
+        #expect(!VoiceRouting.canContinue(after: .stopped("Stopped."), stopping: false))
+        #expect(!VoiceRouting.canContinue(after: nil, stopping: false))
+        #expect(!VoiceRouting.canContinue(after: .done("Done."), stopping: true))
+        #expect(VoiceRouting.canContinue(after: .done("Done."), stopping: false))
+
+        await say("Open Notes.")
+        host.taskDone()
+        router.taskEnded(.failed("Notes didn't come to the front."), stopping: false)
+        clock.advance(.seconds(2))
+        await say("And make a new note called groceries.")
+        #expect(host.runs.last == .newTask("And make a new note called groceries."),
+                "a failed task has no warm session to continue and must not force continuation")
+
+        host.taskDone()
+        router.taskEnded(nil, stopping: false)
+        clock.advance(.seconds(2))
+        await say("And make a new note called groceries.")
+        #expect(host.runs.last == .newTask("And make a new note called groceries."),
+                "an unstarted task must not force continuation")
+    }
+
+    @Test func standaloneCommandCheckedWhilePreviousTaskFinishesRunsAsNewTaskNotContinuation() async {
+        let localJev = FakeJev([
+            "Open Notes.": 0.92,
+            "Open T3 Code": 0.95,
+            "Click the Send button": 0.93,
+            "actually make it about snow": 0.90,
+        ])
+        let localHost = FakeHost(jev: localJev)
+        let localRouter = SpokenRouter(now: { [clock] in clock.now })
+        localRouter.host = localHost
+
+        // 1. Standalone "Open T3 Code" checked while "Open Notes." is finishing runs as .newTask (keeps Grammar fast path).
+        localRouter.heard("Open Notes.", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        await localJev.hold()
+        localRouter.heard("Open T3 Code", explicit: false, mode: .openMic)
+        await until { await localJev.asked.count == 2 }
+        localHost.taskDone()
+        localRouter.taskEnded(.done("Done."), stopping: false)
+        await localJev.release()
+        await localRouter.settled()
+        #expect(localHost.runs == [.newTask("Open Notes."), .newTask("Open T3 Code")])
+
+        // 2. Standalone "Click the Send button" checked while previous task finishes also runs as .newTask.
+        await localJev.hold()
+        localRouter.heard("Click the Send button", explicit: false, mode: .openMic)
+        await until { await localJev.asked.count == 3 }
+        localHost.taskDone()
+        localRouter.taskEnded(.done("Done."), stopping: false)
+        await localJev.release()
+        await localRouter.settled()
+        #expect(localHost.runs.last == .newTask("Click the Send button"))
+
+        // 3. Repeating the exact same command while it finishes runs as .newTask, never .continueLast.
+        await localJev.hold()
+        localRouter.heard("Click the Send button", explicit: false, mode: .openMic)
+        await until { await localJev.asked.count == 4 }
+        localHost.taskDone()
+        localRouter.taskEnded(.done("Done."), stopping: false)
+        await localJev.release()
+        await localRouter.settled()
+        #expect(localHost.runs.last == .newTask("Click the Send button"))
+
+        // 4. A real non-standalone correction checked while a task finishes still continues cleanly.
+        await localJev.hold()
+        localRouter.heard("actually make it about snow", explicit: false, mode: .openMic)
+        await until { await localJev.asked.count == 5 }
+        localHost.taskDone()
+        localRouter.taskEnded(.done("Done."), stopping: false)
+        await localJev.release()
+        await localRouter.settled()
+        #expect(localHost.runs.last == .continueLast("actually make it about snow"))
+    }
+
+    @Test func carriedDraftWithJoiningWordRunsAsNewTaskNotContinuation() async {
+        let localJev = FakeJev(["Open Notes.": 0.92, "and go to apple.com": 0.90])
+        let localHost = FakeHost(jev: localJev)
+        let localRouter = SpokenRouter(now: { [clock] in clock.now })
+        localRouter.host = localHost
+
+        localRouter.heard("Open Notes.", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        localHost.taskDone()
+        localRouter.taskEnded(.done("Done."), stopping: false)
+        clock.advance(.seconds(2))
+
+        localRouter.carry("open Safari")
+        localRouter.heard("and go to apple.com", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs.last == .newTask("open Safari and go to apple.com"))
+    }
+
+    @Test func reviewWaitingNoticeIsActionableAndBorderlineSpeechDuringReviewExplainsReview() async {
+        #expect(VoiceRouting.reviewWaitingNotice.localizedCaseInsensitiveContains("click"))
+        #expect(VoiceRouting.reviewWaitingNotice.localizedCaseInsensitiveContains("escape"))
+        #expect(!VoiceRouting.reviewWaitingNotice.localizedCaseInsensitiveContains("return"),
+                "Return never approves a review card")
+
+        let localJev = FakeJev([
+            "Open Notes.": 0.92,
+            "yes approve": 0.48,
+            "passing background chat": 0.14,
+        ])
+        let localHost = FakeHost(jev: localJev)
+        let localRouter = SpokenRouter(now: { [clock] in clock.now })
+        localRouter.host = localHost
+
+        localRouter.heard("Open Notes.", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        localHost.reviewWaiting = true
+
+        // Low chatter stays quiet even while a review card waits.
+        localRouter.heard("passing background chat", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(!localHost.calls.contains("notice \(VoiceRouting.reviewWaitingNotice)"))
+
+        // Borderline utterance while a review card waits tells the user how to answer the card (never auto-approves).
+        localRouter.heard("yes approve", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs == [.newTask("Open Notes.")], "never auto-approves or starts a new task")
+        #expect(localHost.calls.contains("notice \(VoiceRouting.reviewWaitingNotice)"))
+    }
+
+    @Test func spokenResumeControlParsesStandalonePhrasesWithoutCollidingWithRequests() {
+        for phrase in ["resume", "Continue.", "go ahead", "keep going", "carry on", "resume task", "keep working",
+                       "Okay, resume", "please go ahead", "Superdive, keep going", "Hey Superdive, carry on",
+                       "resume please", "continue now"] {
+            #expect(SpokenControl.parse(phrase) == .resume, "\(phrase)")
+        }
+        for nonControl in ["continue to checkout", "go ahead and open Mail", "go ahead open Mail",
+                           "resume playback", "resume the video", "keep going down", "continue reading",
+                           "okay", "please", "no, continue", "stop, resume", "okay please go ahead now please"] {
+            #expect(SpokenControl.parse(nonControl) == nil, "\(nonControl)")
+        }
+    }
+
+    @Test func spokenResumeRoutesOnlyWhenPausedAndNoReviewWaits() async {
+        // Pure VoiceRouting.heard checks across modes and states.
+        #expect(VoiceRouting.heard("resume", mode: .openMic, taskRunning: true, checking: false,
+                                   taskPaused: true, reviewWaiting: false) == .resumeTask)
+        #expect(VoiceRouting.heard("go ahead", mode: .wakePhrase, taskRunning: true, checking: false,
+                                   taskPaused: true, reviewWaiting: false) == .resumeTask)
+        #expect(VoiceRouting.heard("continue", mode: .pushToTalk, taskRunning: true, checking: false,
+                                   taskPaused: true, reviewWaiting: false) == .resumeTask)
+        #expect(VoiceRouting.heard("keep going", mode: .openMic, taskRunning: true, checking: false,
+                                   taskPaused: false, reviewWaiting: false) == .ignore,
+                "active unpaused task ignores resume")
+        #expect(VoiceRouting.heard("go ahead", mode: .openMic, taskRunning: true, checking: false,
+                                   taskPaused: true, reviewWaiting: true) == .ignore,
+                "never approves or resumes past a visible review card")
+        #expect(VoiceRouting.heard("continue", mode: .openMic, taskRunning: true, checking: false,
+                                   taskPaused: false, reviewWaiting: true) == .ignore)
+        #expect(VoiceRouting.heard("go ahead", mode: .openMic, taskRunning: false, checking: true,
+                                   taskPaused: false, reviewWaiting: false) == .ignore,
+                "never cancels pending checks when idle")
+
+        // End-to-end through SpokenRouter: skips Jev and calls resumeTask() only when paused without a waiting review.
+        let localJev = FakeJev(["Open Notes.": 0.92, "continue to checkout": 0.91])
+        let localHost = FakeHost(jev: localJev)
+        let localRouter = SpokenRouter(now: { [clock] in clock.now })
+        localRouter.host = localHost
+
+        localRouter.heard("Open Notes.", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        let askedAfterStart = await localJev.asked.count
+
+        // While actively running, "keep going" does nothing and never asks Jev.
+        localRouter.heard("keep going", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(!localHost.calls.contains("resumeTask"))
+        #expect(await localJev.asked.count == askedAfterStart)
+
+        // While paused with no waiting review, "go ahead" calls resumeTask() directly without asking Jev.
+        localHost.taskPaused = true
+        localRouter.heard("go ahead", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.calls.contains("resumeTask"))
+        #expect(localHost.runs == [.newTask("Open Notes.")], "resumes instead of spawning a correction")
+        #expect(await localJev.asked.count == askedAfterStart)
+
+        // While a review card is visible, "resume" / "go ahead" never calls resumeTask().
+        localHost.calls.removeAll()
+        localHost.reviewWaiting = true
+        localRouter.heard("resume", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(!localHost.calls.contains("resumeTask"))
+        #expect(localHost.runs == [.newTask("Open Notes.")])
+
+        // Non-control phrase starting with "continue" still routes normally as a correction.
+        localHost.reviewWaiting = false
+        localRouter.heard("continue to checkout", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs.last == .correctPaused("continue to checkout"))
+    }
+
+    @Test func repeatDedupAndSameAppPausedCorrectionDecisions() {
+        #expect(VoiceRouting.isRepeat("open safari", request: "Open Safari.", lastCorrection: nil))
+        #expect(VoiceRouting.isRepeat("use chrome instead", request: "Open Safari.", lastCorrection: "Use Chrome instead!"))
+        #expect(!VoiceRouting.isRepeat("open Mail", request: "Open Safari.", lastCorrection: "Use Chrome instead!"))
+
+        #expect(VoiceRouting.activeRepeat(paused: true, reviewWaiting: false, reviewHeld: false) == .resume)
+        #expect(VoiceRouting.activeRepeat(paused: false, reviewWaiting: false, reviewHeld: false) == .stillWorking)
+        #expect(VoiceRouting.activeRepeat(paused: true, reviewWaiting: true, reviewHeld: false) == .holdForReview)
+        #expect(VoiceRouting.activeRepeat(paused: true, reviewWaiting: false, reviewHeld: true) == .holdForReview)
+        #expect(VoiceRouting.activeRepeat(paused: false, reviewWaiting: true, reviewHeld: false) == .holdForReview)
+
+        #expect(!VoiceRouting.shouldStayPausedOnCorrection(sameApp: true, reviewHeld: false),
+                "accidental pause in the same app runs a genuine new correction immediately")
+        #expect(VoiceRouting.shouldStayPausedOnCorrection(sameApp: false, reviewHeld: false),
+                "switching to another app keeps the correction paused")
+        #expect(VoiceRouting.shouldStayPausedOnCorrection(sameApp: true, reviewHeld: true),
+                "a held review keeps the correction paused")
+        #expect(VoiceRouting.shouldStayPausedOnCorrection(sameApp: true, reviewHeld: false, reviewWaiting: true))
     }
 }
