@@ -94,7 +94,10 @@ final class AppModel {
             var typed = TypedTexts()
             for await event in events {
                 guard let self else { return }
-                if trace { EventTrace.write(EventTrace.line(event, typed: &typed)) }
+                if trace {
+                    EventTrace.write(EventTrace.line(event, typed: &typed,
+                                                     memories: self.settings.memoryStore.currentFacts))
+                }
                 if case .textStyle(let style) = event, self.settings.app.textStyle != style {
                     self.settings.app.textStyle = style
                 }
@@ -293,7 +296,8 @@ final class AppModel {
             version: FeedbackReport.version(info: Bundle.main.infoDictionary),
             system: "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
             settings: FeedbackReport.settingsLines(pilot: settings.pilot, service: settings.service, app: settings.app,
-                                                   soundTriggers: settings.soundTriggers),
+                                                   soundTriggers: settings.soundTriggers,
+                                                   memoryCount: settings.memories.count),
             log: feedbackLog.lines)
         NSWorkspace.shared.open(report.url)
     }

@@ -13,10 +13,12 @@ struct SettingsView: View {
     @State private var newRuleSound: SoundKind = .fingerSnap
     @State private var newRuleCommand = ""
     @State private var newRuleApp = ""
+    @State private var confirmingMemoryReset = false
 
     var body: some View {
         Form {
             instructionsSection
+            memorySection
             brainSection
             speedSection
             jevSection
@@ -38,6 +40,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520)
         .frame(maxHeight: .infinity)
+        .onAppear { Task { await settings.reloadMemory() } }
     }
 
     // MARK: Custom instructions
@@ -69,6 +72,60 @@ struct SettingsView: View {
                 Text("\(settings.app.customInstructions.count)/\(AppPreferences.customInstructionsLimit)")
                     .monospacedDigit()
             }
+        }
+    }
+
+    // MARK: Memory
+
+    private var memorySection: some View {
+        Section {
+            Toggle("Remember facts across sessions", isOn: $settings.pilot.memoryEnabled)
+                .help("Off by default. When on, facts you explicitly ask Superdive to remember are saved privately on this Mac and shared with the Brain when relevant.")
+            if settings.memories.isEmpty {
+                Text("No memories saved yet. Say or type “remember my work email is …” to save a fact.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(settings.memories) { entry in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(entry.fact)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(role: .destructive) {
+                            Task { await settings.removeMemory(id: entry.id) }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Delete memory")
+                        .accessibilityLabel("Delete \(entry.fact)")
+                    }
+                }
+            }
+            HStack {
+                Text(settings.memories.count == 1 ? "1 fact stored" : "\(settings.memories.count) facts stored")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Button("Reset memory", role: .destructive) {
+                    confirmingMemoryReset = true
+                }
+                .disabled(settings.memories.isEmpty)
+            }
+            .confirmationDialog("Reset memory?", isPresented: $confirmingMemoryReset, titleVisibility: .visible) {
+                Button("Reset memory", role: .destructive) {
+                    Task { await settings.resetMemory() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This permanently deletes all saved facts from this Mac.")
+            }
+        } header: {
+            Text("Memory")
+        } footer: {
+            Text("Saved privately on this Mac only (~/Library/Application Support/Superdive/memory.json). Superdive only saves facts you explicitly ask it to remember, never passwords or screen text.")
         }
     }
 

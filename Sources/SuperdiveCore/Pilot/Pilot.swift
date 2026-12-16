@@ -17,10 +17,13 @@ public struct PilotPorts: Sendable {
     public var classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)?
     /// Background venue stage. Nil keeps background mode off and leaves foreground behaviour unchanged.
     public var stage: (any Stage)?
+    /// Opt-in cross-session memory store. Nil leaves memory off.
+    public var memory: (any MemoryStoring)?
 
     public init(eyes: any Eyes, accessibility: any Accessibility, reflexes: any Reflexes, brain: any Brain,
                 hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog,
-                overhearing: (any Overhearing)? = nil, diagnostics: (any DiagnosticSink)? = nil,
+                overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
+                diagnostics: (any DiagnosticSink)? = nil,
                 classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil, stage: (any Stage)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
@@ -33,6 +36,7 @@ public struct PilotPorts: Sendable {
         self.diagnostics = diagnostics
         self.classifyApp = classifyApp
         self.stage = stage
+        self.memory = memory
     }
 }
 
@@ -104,6 +108,9 @@ public actor Pilot {
     /// This task was in, acted in or was asked about a sensitive app (`isSensitive`): its recap keeps only what was
     /// asked and how it ended.
     private var touchedSensitive = false
+    /// This task was an explicit memory command (remember/forget/reset): kept out of `recent` task recaps so a
+    /// forgotten or reset fact never lingers in the next task's recent-task context.
+    private var ranMemoryCommand = false
     /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
     /// the screen never confirmed (`finished`).
     private var workedSteps: [String] = []
@@ -257,6 +264,8 @@ public actor Pilot {
         /// The look its turn is planned on.
         var look: TurnLook
         var startedAt: ContinuousClock.Instant
+        var memoryEnabled: Bool
+        var memoryRevision: UInt64
         var session: any BrainSession
         var feed: TurnFeed
     }
@@ -290,8 +299,12 @@ public actor Pilot {
     }
 
     public func update(_ settings: PilotSettings) {
+        let memoryTurnedOff = self.settings.memoryEnabled && !settings.memoryEnabled
         self.settings = settings
         if taskRunning { scheduleReminder() }
+        if memoryTurnedOff, let dropped = takeSpeculation() {
+            Task { await dropped.session.close() }
+        }
     }
 
     /// The user's custom instructions (Settings), sent with every Brain request; nil or blank sends none.
@@ -440,9 +453,16 @@ public actor Pilot {
             return
         }
         let (task, deep) = Self.deepRequest(trimmed)
+        let memoryEnabled = settings.memoryEnabled
+        let memoryRevision = await ports.memory?.revision() ?? 0
+        let memory = await relevantMemory(for: task)
+        guard !superseded() else {
+            await opened.close()
+            return
+        }
         let request = BrainRequest(task: task, observation: observation, heard: heard,
                                    effort: deep ? settings.deepEffort : nil, instructions: instructions,
-                                   recent: recentTasks())
+                                   recent: recentTasks(), memory: memory)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: request.effort != nil, emit: emitter)
         let look = TurnLook(frame: observation.frame, window: await windowFrame)
@@ -452,7 +472,8 @@ public actor Pilot {
             return
         }
         speculation = Speculation(text: text, pid: front?.pid, app: observation.app, window: window, focus: place,
-                                  look: look, startedAt: began, session: opened, feed: buffered)
+                                  look: look, startedAt: began, memoryEnabled: memoryEnabled,
+                                  memoryRevision: memoryRevision, session: opened, feed: buffered)
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
@@ -481,12 +502,15 @@ public actor Pilot {
         let generation = speculationGeneration
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
+        let currentMemoryRevision = await ports.memory?.revision() ?? 0
         // Planned in the conversation in front then: another one now plans afresh. A stop or a lock
-        // (`forgetRecentTasks`) while it read drops it.
+        // (`forgetRecentTasks`) while it read drops it, and so does any change to memory settings or stored facts.
         let matches = generation == speculationGeneration && Grammar.normalize(request) == candidate.text
             && candidate.startedAt.duration(to: .now) < Self.speculationMaxAge
             && candidate.pid != nil && front?.pid == candidate.pid
             && Focus.steadyTitle(window) == Focus.steadyTitle(candidate.window)
+            && candidate.memoryEnabled == settings.memoryEnabled
+            && candidate.memoryRevision == currentMemoryRevision
             && candidate.feed.failure == nil
         guard matches, !Task.isCancelled else {
             candidate.feed.cancel()
@@ -590,6 +614,7 @@ public actor Pilot {
         lastAction = nil
         firedRisky = false
         touchedSensitive = false
+        ranMemoryCommand = false
         workedSteps = []
         lastPointed = nil
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
@@ -656,7 +681,7 @@ public actor Pilot {
             diagnosticsRun = nil
             await run.sink.flush()
         }
-        remember(asked, outcome: outcome, task: task)
+        if !ranMemoryCommand { remember(asked, outcome: outcome, task: task) }
         // Leave no background venue ports active after the task ends.
         if venue != .foreground, let stage = ports.stage {
             _ = stage.ports(for: .foreground)
@@ -679,6 +704,10 @@ public actor Pilot {
             if let command = Grammar.parse(request, apps: apps) {
                 await discardSpeculation()
                 diagnosticsRun?.fastPath = .grammar
+                if let memoryCommand = command.memoryCommand {
+                    ranMemoryCommand = true
+                    return await handleMemory(memoryCommand)
+                }
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
@@ -769,6 +798,25 @@ public actor Pilot {
 
     private func stopped() -> Outcome {
         .stopped(firedRisky ? "Stopped." : "Stopped. Nothing sent.")
+    }
+
+    private func relevantMemory(for task: String) async -> [String] {
+        guard settings.memoryEnabled, let store = ports.memory else { return [] }
+        return await store.relevant(for: task, maxEntries: BrainPrompt.maxMemoryEntries,
+                                    maxCharacters: BrainPrompt.maxMemoryCharacters)
+            .map(\.fact)
+    }
+
+    private func handleMemory(_ command: MemoryCommand) async -> Outcome {
+        guard let store = ports.memory else {
+            let reply = "Memory isn't available in this session."
+            emit(.reply(reply))
+            return .done(reply)
+        }
+        let outcome = await MemoryCommand.execute(command, in: store, enabled: settings.memoryEnabled)
+        if command == .reset { recent.removeAll() }
+        if case .done(let reply?) = outcome { emit(.reply(reply)) }
+        return outcome
     }
 
     /// Routes `request` via Jev. When the Router returns a high-confidence app choice for a non-open/non-teach task
@@ -983,9 +1031,10 @@ public actor Pilot {
         turns += 1
         sessionTurnsStarted += 1
         sessionTurnMap[sessionTurnsStarted] = turns
+        let memory = await relevantMemory(for: task)
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
                                    heard: heard, effort: effort, instructions: instructions, recent: recentTasks(),
-                                   venue: venue)
+                                   venue: venue, memory: memory)
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)

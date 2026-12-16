@@ -301,6 +301,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// User-editable bundle IDs or app names that always run in front even when background mode is on. Sensitive apps,
     /// games and remote displays (Screen Sharing, VMs) stay in front regardless.
     public var alwaysInFrontApps: [String] = []
+    /// Opt-in cross-session memory (`MemoryStore`): remembers user-confirmed facts locally across sessions.
+    /// Off by default; nothing is saved or sent to the Brain while off.
+    public var memoryEnabled: Bool = false
 
     /// Alias for `backgroundModeEnabled`.
     public var backgroundMode: Bool {
@@ -374,6 +377,7 @@ extension PilotSettings {
         try read(.backgroundModeEnabled, &backgroundModeEnabled)
         try read(.allowPrivateBackgroundClicks, &allowPrivateBackgroundClicks)
         try read(.alwaysInFrontApps, &alwaysInFrontApps)
+        try read(.memoryEnabled, &memoryEnabled)
         if let legacy = try? decoder.container(keyedBy: LegacyCodingKeys.self) {
             if !saved.contains(.backgroundModeEnabled),
                let value = try legacy.decodeIfPresent(Bool.self, forKey: .backgroundMode) {

@@ -68,11 +68,12 @@ public final class Services: Sendable {
     /// `TaskEyes` over it so capture can pause with the task; `hands` replaces `self.hands`, e.g. with `TaskHands`;
     /// `stage` enables background venue selection when `settings.backgroundMode` is on.
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
-                      overhearing: (any Overhearing)? = nil, eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
+                      overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
+                      eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
                       diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
-                                diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage),
+                                memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage),
               settings: service.effectivePilotSettings(from: settings))
     }
 

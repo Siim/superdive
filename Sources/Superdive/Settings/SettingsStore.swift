@@ -7,6 +7,8 @@ import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
+import struct SuperdiveCore.MemoryEntry
+import class SuperdiveCore.MemoryStore
 import struct SuperdiveCore.OnScreenTextStyle
 import struct SuperdiveCore.SoundTriggerSettings
 import enum SuperdiveCore.SpeedPreset
@@ -140,7 +142,12 @@ final class SettingsStore {
     var service: ServiceSettings { didSet { save(service, key: Keys.service) } }
     var app: AppPreferences { didSet { save(app, key: Keys.app) } }
     var soundTriggers: SoundTriggerSettings { didSet { save(soundTriggers, key: Keys.soundTriggers) } }
+    /// User-confirmed cross-session facts shown in Settings › Memory (`memoryStore`).
+    private(set) var memories: [MemoryEntry]
 
+    @ObservationIgnored let memoryStore: MemoryStore
+    /// Runs after `resetMemory()` clears the local store, so any active Pilot drops stale speculation and recent tasks.
+    @ObservationIgnored var onMemoryReset: (() -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
 
     enum Keys {
@@ -150,12 +157,29 @@ final class SettingsStore {
         static let soundTriggers = "superdive.soundTriggerSettings"
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, memoryStore: MemoryStore = MemoryStore()) {
         self.defaults = defaults
+        self.memoryStore = memoryStore
         pilot = Self.load(PilotSettings.self, key: Keys.pilot, from: defaults) ?? PilotSettings()
         service = Self.load(ServiceSettings.self, key: Keys.service, from: defaults) ?? ServiceSettings()
         app = Self.load(AppPreferences.self, key: Keys.app, from: defaults) ?? AppPreferences()
         soundTriggers = Self.load(SoundTriggerSettings.self, key: Keys.soundTriggers, from: defaults) ?? SoundTriggerSettings()
+        memories = memoryStore.currentEntries
+    }
+
+    func reloadMemory() async {
+        memories = await memoryStore.all()
+    }
+
+    func removeMemory(id: UUID) async {
+        _ = try? await memoryStore.remove(id: id)
+        memories = await memoryStore.all()
+    }
+
+    func resetMemory() async {
+        try? await memoryStore.reset()
+        memories = []
+        onMemoryReset?()
     }
 
     /// Picks a harness and, when the current model belongs to another harness, its first suggested model.
@@ -211,6 +235,7 @@ final class SettingsStore {
         pilot.backgroundModeEnabled = self.pilot.backgroundModeEnabled
         pilot.allowPrivateBackgroundClicks = self.pilot.allowPrivateBackgroundClicks
         pilot.alwaysInFrontApps = self.pilot.alwaysInFrontApps
+        pilot.memoryEnabled = self.pilot.memoryEnabled
         self.pilot = pilot
     }
 
