@@ -17,7 +17,7 @@ struct ReviewSummary: Equatable, Sendable {
     var approve: String
     /// "Cancel" for risky steps, "Not now" for bring-forward cards.
     var cancel: String = "Cancel"
-    /// "Sending" (as in "Sending in 8s")
+    /// "Sending" (as in "Sending in 5s")
     var countdownVerb: String
     var rows: [Row]
     /// Sensitive data findings detected in the step or earlier typed text for a send/pay step. Never holds raw secrets.
@@ -66,7 +66,7 @@ struct ReviewSummary: Equatable, Sendable {
             }?.text
         }
         let typedRecipient = typedInto(["to", "recipient", "recipients"])
-        let action = Verb.classify(step: step, app: app)
+        let action = Verb.classify(step: step, app: app, isPaymentPage: place?.isPaymentPage ?? false)
         /// Who the step really goes to, read off the screen. Only a step that sends has one: a To field elsewhere in the
         /// window says nothing about a Delete or a Pay.
         let recipient = action.takesRecipient ? place?.shownRecipient : nil
@@ -78,7 +78,7 @@ struct ReviewSummary: Equatable, Sendable {
         if let text = step.text {
             rawFindings.append(contentsOf: SensitiveDataScanner.scan(text).map(\.finding))
         }
-        if action.takesRecipient || action.approve == "Pay" || SafetyRules.sendsContent(label: nil, target: step.target) {
+        if action.takesRecipient || action.isPayment || SafetyRules.sendsContent(label: nil, target: step.target) {
             for earlierStep in typed {
                 if let text = earlierStep.text {
                     rawFindings.append(contentsOf: SensitiveDataScanner.scan(text).map(\.finding))
@@ -108,7 +108,10 @@ struct ReviewSummary: Equatable, Sendable {
         }
         if let safeSubject { rows.append(Row(label: "Subject", value: safeSubject)) }
         if let safeMessage { rows.append(Row(label: "Message", value: "“\(preview(safeMessage))”")) }
-        if let total = price(in: [step.target, displayStep.text, safeMessage].compactMap { $0 }) {
+        let total = price(in: [step.target, displayStep.text].compactMap { $0 })
+            ?? (action.isPayment ? place?.total.map(SensitiveDataScanner.redact(in:)) : nil)
+            ?? price(in: [safeMessage].compactMap { $0 })
+        if let total {
             rows.append(Row(label: "Total", value: total))
         }
         // Several items selected where a delete acts: the card says how many go.
@@ -124,6 +127,8 @@ struct ReviewSummary: Equatable, Sendable {
         let title: String
         if let safeRecipient, action.takesRecipient {
             title = "\(action.approve) to \(safeRecipient)?"
+        } else if action.isPayment, let total {
+            title = "\(action.approve) \(total)?"
         } else if let deletedItems {
             title = "\(action.approve) \(deletedItems) items?"
         } else if !findings.isEmpty {
@@ -151,15 +156,7 @@ struct ReviewSummary: Equatable, Sendable {
 
     /// The first amount of money in `texts`, e.g. "€24.90" or "$120".
     static func price(in texts: [String]) -> String? {
-        let pattern = #"([$€£¥]\s?\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s?(?:EUR|USD|GBP|€))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        for text in texts {
-            let range = NSRange(text.startIndex..., in: text)
-            if let match = regex.firstMatch(in: text, range: range), let found = Range(match.range, in: text) {
-                return String(text[found])
-            }
-        }
-        return nil
+        SafetyRules.price(in: texts)
     }
 
     private static func matchesWord(_ word: String, in text: String) -> Bool {
@@ -175,10 +172,13 @@ struct ReviewSummary: Equatable, Sendable {
         /// Deletes, trashes, removes or erases.
         var deletes: Bool { approve == "Delete" }
 
+        /// Pays, buys, checks out or confirms a payment page.
+        var isPayment: Bool { approve == "Pay" }
+
         static let messagingApps = SendApps.messaging
         static let mailApps = SendApps.mail
 
-        static func classify(step: Step, app: String?) -> Verb {
+        static func classify(step: Step, app: String?, isPaymentPage: Bool = false) -> Verb {
             // Only the control's description and the keys say what the action does. Typed text doesn't
             // ("send me the report" in a message body is not a Send button).
             let words = [step.target, step.keys].compactMap { $0 }.joined(separator: " ").lowercased()
@@ -190,6 +190,19 @@ struct ReviewSummary: Equatable, Sendable {
             let noun: String? = mailApps.contains(where: appName.contains) ? "email"
                 : messagingApps.contains(where: appName.contains) ? "message" : nil
 
+            // Explicit deletes always stay Delete even on a checkout/cart page ("Remove item").
+            if step.kind == .key, let chord = step.keys.flatMap(KeyChord.init(parsing:)), SafetyRules.deletes(chord) {
+                return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
+            }
+            if has("delete", "trash", "remove", "erase") {
+                return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
+            }
+            // Payment controls (Pay, Buy, Place order, Checkout, currency button) or confirming actions on a payment page.
+            if ([.click, .doubleClick, .rightClick, .drag].contains(step.kind)
+                    && SafetyRules.isPaymentControl(label: nil, target: step.target))
+                || (isPaymentPage && SafetyRules.mayConfirmPayment(step: step, label: nil)) {
+                return Verb(approve: "Pay", progressive: "Paying", takesRecipient: false, isGeneric: false)
+            }
             if step.kind == .key, let keys = step.keys?.lowercased(), keys.hasSuffix("return") || keys.hasSuffix("enter") {
                 // Return sends in mail and chat apps; elsewhere say what it is.
                 guard let noun else {
@@ -198,18 +211,8 @@ struct ReviewSummary: Equatable, Sendable {
                 }
                 return Verb(approve: "Send \(noun)", progressive: "Sending", takesRecipient: true, isGeneric: false)
             }
-            // Keys by what they press, not how the plan spelled them: "cmd+backspace", "⌘⌫" and "cmd+del" delete too.
-            if step.kind == .key, let chord = step.keys.flatMap(KeyChord.init(parsing:)), SafetyRules.deletes(chord) {
-                return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
-            }
             if has("send") {
                 return Verb(approve: noun.map { "Send \($0)" } ?? "Send", progressive: "Sending", takesRecipient: true, isGeneric: false)
-            }
-            if has("delete", "trash", "remove", "erase") {
-                return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
-            }
-            if has("buy", "pay", "purchase", "place order", "checkout", "check out", "subscribe", "order now") {
-                return Verb(approve: "Pay", progressive: "Paying", takesRecipient: false, isGeneric: false)
             }
             if has("post", "publish", "tweet", "share") {
                 return Verb(approve: "Post", progressive: "Posting", takesRecipient: true, isGeneric: false)
@@ -243,6 +246,10 @@ struct ReviewPlace: Equatable, Sendable {
     var recipient: String?
     /// How many items the focused list or view has selected (Finder's files): what a delete there deletes.
     var selectedItems: Int?
+    /// Visible payment total read from the payment/checkout page, when present.
+    var total: String?
+    /// Whether the front window looks like a payment or checkout page.
+    var isPaymentPage: Bool = false
 
     static let titleLimit = 60
     static let recipientLimit = 120

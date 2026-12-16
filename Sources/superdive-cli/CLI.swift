@@ -443,6 +443,7 @@ enum EventText {
         case .clearDrawings: return "  ✎ clear drawings"
         case .reply(let text): return "» \(clean(text, typed: redacted))"
         case .confirm: return nil
+        case .confirmWithdrawn: return "  (review withdrawn)"
         case .timing(let timing):
             if timing.kind == .brain {
                 return "  brain: first step \(timing.firstStep.map { f(ms($0)) } ?? "–") ms · end \(timing.turn.map { f(ms($0)) } ?? "–") ms"

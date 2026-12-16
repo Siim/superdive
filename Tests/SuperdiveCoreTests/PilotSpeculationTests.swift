@@ -44,7 +44,7 @@ import Testing
         #expect(brain.opened == 1)
         #expect(brain.closed == 1)
         #expect(rig.hands.actions.get().count == 2)
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.plans.last?.steps.count == 2)
         #expect(await !rig.pilot.isSpeculating)
     }

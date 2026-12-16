@@ -2,11 +2,14 @@ import CoreGraphics
 import Foundation
 
 public enum ApprovalMode: Sendable, Equatable, Codable {
-    /// Risky steps wait for an explicit OK. The default.
+    /// Risky steps wait for an explicit OK.
     case explicit
-    /// Risky steps go ahead after a countdown unless cancelled. Never used for steps first seen in a re-plan
-    /// or in sensitive apps.
+    /// Risky steps go ahead after a countdown unless cancelled. Never used for steps first seen in a re-plan,
+    /// in sensitive apps, for payments, for new recipients, or for deleting several items.
     case countdown(seconds: Int)
+
+    /// The Skydive-style default countdown for first-plan risky steps in non-sensitive apps (G11).
+    public static let defaultCountdownSeconds = 5
 }
 
 /// Model and loop speed preset (G17). Controls effective Brain model/effort, frame detail/size, and settle timings.
@@ -268,7 +271,7 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var verifyTimeout: Duration = .milliseconds(2500)
     /// How long a `wait` step may wait.
     public var waitTimeout: Duration = .seconds(15)
-    public var approval: ApprovalMode = .explicit
+    public var approval: ApprovalMode = .countdown(seconds: ApprovalMode.defaultCountdownSeconds)
     /// Brain effort when re-planning; nil keeps the task effort. Raising it on Claude forces slow thinking (measured).
     public var replanEffort: String? = nil
     /// Brain effort for requests that start with "think hard" or "carefully".
@@ -304,6 +307,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Opt-in cross-session memory (`MemoryStore`): remembers user-confirmed facts locally across sessions.
     /// Off by default; nothing is saved or sent to the Brain while off.
     public var memoryEnabled: Bool = false
+    /// Recipients the user has already trusted (names or email addresses, matched case-insensitively). Sending to any
+    /// recipient not in this list or already approved in the session always requires an explicit OK (no countdown).
+    public var knownRecipients: [String] = []
 
     /// Alias for `backgroundModeEnabled`.
     public var backgroundMode: Bool {
@@ -378,6 +384,7 @@ extension PilotSettings {
         try read(.allowPrivateBackgroundClicks, &allowPrivateBackgroundClicks)
         try read(.alwaysInFrontApps, &alwaysInFrontApps)
         try read(.memoryEnabled, &memoryEnabled)
+        try read(.knownRecipients, &knownRecipients)
         if let legacy = try? decoder.container(keyedBy: LegacyCodingKeys.self) {
             if !saved.contains(.backgroundModeEnabled),
                let value = try legacy.decodeIfPresent(Bool.self, forKey: .backgroundMode) {

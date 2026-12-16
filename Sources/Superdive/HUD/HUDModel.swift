@@ -520,6 +520,8 @@ final class HUDModel {
             reply = SensitiveDataScanner.redact(in: text)
         case .confirm(let step):
             showReview(for: step)
+        case .confirmWithdrawn:
+            clearReview()
         case .timing, .usage, .brainUsage, .note:
             break
         case .rateLimit(let status):

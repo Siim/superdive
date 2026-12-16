@@ -88,6 +88,9 @@ public enum PilotEvent: Sendable, Equatable {
     case clearDrawings
     case reply(String)
     case confirm(Step)
+    /// A review card shown while the Brain turn was still streaming was withdrawn because the rest of the turn
+    /// changed, dropped or failed that step.
+    case confirmWithdrawn
     case timing(Timing)
     case usage(Usage)
     /// Per-turn token usage reported by the Brain harness (additive across turns in a task).
