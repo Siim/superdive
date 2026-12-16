@@ -644,7 +644,6 @@ public actor Pilot {
                 case .declined:
                     return stopped()
                 case .replan(let reason, let look), .blocked(let reason, let look):
-                    emit(.note("Re-planning: \(reason)"))
                     history.append("Problem at \"\(step.summary)\": \(reason)")
                     replan = (reason, look)
                     if doneCheckFailed {
@@ -677,6 +676,8 @@ public actor Pilot {
             }
             // The first re-plan keeps the task's effort; later ones may think harder.
             let effort = replans >= 2 ? (taskEffort ?? settings.replanEffort) : taskEffort
+            // For the trace: why, whatever led here (a step, a turn that broke off, the user taking over).
+            emit(.note("Re-planning: \(replan.reason)"))
             emit(.note("Plan updated"))
             current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
                                           effort: effort)
@@ -770,6 +771,7 @@ public actor Pilot {
                     history.append("Done: \(branchStep.summary)")
                     if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
+                    emit(.note("Already true, skipped: \(branchStep.doneWhen ?? branchStep.summary)"))
                     history.append("Already true, skipped: \(branchStep.summary)")
                 case .declined:
                     return .declined
@@ -1067,9 +1069,11 @@ public actor Pilot {
         /// on top there since (Don't Save over Save, in the same app).
         var landed: Landing?
         var stale = 0
-        // A click that sends is never skipped as already done: what it sends shows before it is sent (live: X's
-        // composer holding the text read as "the feed shows the post", and the task said "Posting" with nothing posted).
-        let mayBeDone = step.kind != .point && !RiskWords.sends(step.target)
+        // A click on a control that sends (`sends`) is never skipped as already done while nothing risky has fired in
+        // this run: what it sends shows before it is sent (live: X's composer holding the text read as "the feed shows
+        // the post", and the task said "Posting" with nothing posted). Once something risky fired, a send planned again
+        // may have gone already: the look before it may still skip it, and otherwise it asks again, explicitly.
+        let mayBeDone = step.kind != .point && (firedRisky || !Self.sends(target))
         while true {
             let located: Located
             switch try await locate(step, target: target, askDone: mayBeDone, askRisk: step.kind != .point) {
@@ -2186,6 +2190,14 @@ public actor Pilot {
         if SendApps.matches(app?.name) || owners.contains(where: SendApps.matches) { return true }
         let title = await ports.accessibility.focusedWindowTitle()
         return SendApps.isBrowser(app?.name) ? SendApps.matches(title) : SendApps.names(title)
+    }
+
+    /// Whether `target` describes a control that sends (`RiskWords.sends`) by its own name, ahead of where it is ("the
+    /// Post button below the composer", never "the Like button under the post"), and not its opposite ("the Don't Send
+    /// button").
+    static func sends(_ target: String) -> Bool {
+        let head = Grounding.head(of: target)
+        return RiskWords.sends(head) && !Grounding.negated(Grounding.words(head))
     }
 
     /// How the Guard asks: a sensitive step, or any risky step from the second plan on, needs an explicit OK.

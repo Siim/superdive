@@ -131,6 +131,25 @@ import Testing
         #expect(outcome == .done("Posting it on X."))
     }
 
+    /// Only the control's own name makes it a send: "the Like button under the post" is no send, so a Like already on
+    /// is skipped as done rather than clicked off again.
+    @Test func aClickNearAPostIsStillSkippedAsAlreadyDone() async {
+        let plan = Plan(steps: [Step(kind: .click, target: "the Like button under the post", doneWhen: "the Like button is red")])
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, done: 0.93) }, plans: [plan])
+        _ = await rig.run("like that post")
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    /// Once something risky fired, a send planned again may have gone already: the look before it still skips it,
+    /// so it is never sent twice on a notice that came late.
+    @Test func aSendPlannedAgainAfterOneFiredIsSkippedWhenDone() async {
+        let send = Step(kind: .click, target: "the Send button", doneWhen: "the composer is empty", risky: true)
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, done: 0.93) },
+                           plans: [Plan(steps: [send, send])])
+        _ = await rig.run("send it")
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
     @Test func loadingWaitsThenActs() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, call in
             call == 1 ? .screen(obs, .loading) : ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
