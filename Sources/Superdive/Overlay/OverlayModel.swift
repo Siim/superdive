@@ -4,6 +4,7 @@ import struct SuperdiveCore.OverlayDrawing
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
+import struct SuperdiveCore.OnScreenTextStyle
 
 /// What the overlay draws, in global CG points. Driven by Pilot events.
 @MainActor
@@ -35,6 +36,8 @@ final class OverlayModel {
     private(set) var drawings: [Drawing] = []
     /// The drawing currently hovered by the user's pointer (showing its upper-left `X` dismiss button).
     private(set) var hoveredDrawingID: Int?
+    /// Current on-screen text style applied to overlay callout labels.
+    var textStyle = OnScreenTextStyle()
 
     var isEmpty: Bool { target == nil && annotation == nil && drawings.isEmpty }
 
@@ -75,6 +78,8 @@ final class OverlayModel {
             if state != .done && state != .idle { fadeAnnotation() }
         case .outcome(.failed), .outcome(.stopped):
             fadeAnnotation()
+        case .textStyle(let style):
+            textStyle = style
         default:
             break
         }

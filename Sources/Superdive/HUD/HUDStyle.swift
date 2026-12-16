@@ -1,4 +1,5 @@
 import AppKit
+import SuperdiveCore
 import SwiftUI
 
 /// HUD sizes. The strip is the Superscribe floater's: 340 × 44, fully rounded. Cards open to 16 pt corners.
@@ -84,6 +85,47 @@ struct HUDSurface: ViewModifier {
 
 extension View {
     func hudSurface(radius: CGFloat) -> some View { modifier(HUDSurface(radius: radius)) }
+}
+
+extension StyleColor {
+    var swiftUIColor: Color {
+        Color(.sRGB, red: red, green: green, blue: blue)
+    }
+
+    init?(swiftUIColor color: Color) {
+        guard let nsColor = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+        self.init(
+            red: Double(nsColor.redComponent),
+            green: Double(nsColor.greenComponent),
+            blue: Double(nsColor.blueComponent)
+        )
+    }
+}
+
+/// Wraps on-screen reply text in a solid rounded surface when a custom background color is set; keeps the default
+/// translucent HUD glass when `background` is `nil`.
+struct HUDTextBoxSurface: ViewModifier {
+    var background: StyleColor?
+
+    func body(content: Content) -> some View {
+        if let background {
+            content
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(background.swiftUIColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            WCAGContrast.bestReadableTextColor(on: background).swiftUIColor.opacity(0.2),
+                            lineWidth: 1
+                        )
+                )
+        } else {
+            content
+        }
+    }
 }
 
 /// The HUD's pill button. Blue starts something, red ends it, everything else is the surface chip.

@@ -18,6 +18,8 @@ public enum StepKind: String, Codable, Sendable, CaseIterable {
     /// Remove all persistent drawings from Superdive's overlay.
     case clearDrawings = "clear_drawings"
     case say
+    /// Changes Superdive's own on-screen text style (colors, size, or reset) without clicking anything.
+    case restyle
 
     /// Steps that need an on-screen target found by a Jev box.
     public var needsTarget: Bool { [.click, .doubleClick, .rightClick, .point, .drag].contains(self) }
@@ -151,6 +153,9 @@ public struct Step: Codable, Sendable, Equatable {
         case .draw: drawSummary
         case .clearDrawings: "Clear drawings"
         case .say: text ?? ""
+        case .restyle:
+            if let text, let change = TextStyleChange.parse(text) { change.summary }
+            else { "Restyle text\(text.map { ": \($0)" } ?? "")" }
         }
     }
 
@@ -299,6 +304,8 @@ public enum PlanError: Error, Equatable, Sendable {
     case badCoordinates(step: Int, field: String)
     /// A path came back for a turn that had no screenshot to place it on.
     case noScreenshot(step: Int)
+    /// A `restyle` step's `text` didn't parse as a valid style change.
+    case badStyle(step: Int, style: String)
 }
 
 extension Plan {
@@ -328,6 +335,9 @@ extension Plan {
             switch step.kind {
             case .type where (step.text ?? "").isEmpty: throw PlanError.missingField(step: index, field: "text")
             case .say where step.text == nil: throw PlanError.missingField(step: index, field: "text")
+            case .restyle:
+                guard let style = step.text else { throw PlanError.missingField(step: index, field: "text") }
+                guard TextStyleChange.parse(style) != nil else { throw PlanError.badStyle(step: index, style: style) }
             case .openApp where step.app == nil: throw PlanError.missingField(step: index, field: "app")
             case .scroll where step.direction == nil: step.direction = .down
             case .key:

@@ -402,6 +402,7 @@ enum EventText {
         case .venue(.background(let target)): return "venue: \(target.app.name) in the background (window \(target.windowID))"
         case .agentCursor(let point, let gesture): return "  agent cursor \(gesture.rawValue) at (\(f(point.x)), \(f(point.y)))"
         case .preview: return nil
+        case .textStyle(let style): return "  style: \(style.summary)"
         }
     }
 }

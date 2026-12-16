@@ -649,6 +649,7 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         (.wait, .background([])),
         (.say, .background([])),
         (.clearDrawings, .background([])),
+        (.restyle, .background([])),
     ])
     func stepsWithoutAControlTarget(kind: StepKind, expected: BackgroundPolicy.Decision) {
         for target in [BackgroundPolicy.Target.none, .element(ElementShape(hasPress: true))] {

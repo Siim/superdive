@@ -109,6 +109,8 @@ public enum BrainPrompt {
     optional seconds before it fades out (null keeps it until dismissed or cleared). Example: \
     {"kind":"draw","shape":"arrow","target":"the File menu","toTarget":"the Save button","label":"Start here"}
     - clear_drawings: remove every persistent drawing currently on Superdive's overlay.
+    - restyle: text = style change for Superdive's own on-screen text ("yellow on black", "white on #001f3f", \
+    "bigger", "smaller", "large", "size 18", "reset"). Never click Settings to restyle.
 
     TARGETS. A target is a literal, specific visual description of exactly one thing: its visible label text, \
     colour or icon, kind of control and region of the screen. Good: "the blue Send button at the top-right of the \
