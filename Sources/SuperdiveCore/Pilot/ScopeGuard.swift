@@ -713,7 +713,7 @@ public enum ScopeGuard {
     private static let readOnlyLeadWords: Set<String> = [
         "summarise", "summarize", "summary", "tldr", "read", "explain", "describe", "translate", "recap",
         "inspect", "view", "check", "look", "find", "search", "list", "count", "compare", "show", "point",
-        "scroll", "where", "what", "who", "when", "why", "which", "is", "are", "does", "do",
+        "scroll", "where", "what", "who", "when", "why", "which", "is", "are", "does",
     ]
 
     private static let mutatingVerbs: Set<String> = [
@@ -747,7 +747,9 @@ public enum ScopeGuard {
             return !hasMutatingVerb(tokens)
         }
         // "tell me ..." is read-only unless paired with a mutating verb.
-        let hasReadLead = readOnlyLeadWords.contains(tokens[0]) || normalized.hasPrefix("tell me ")
+        let isDoQuestion = tokens.first == "do" && tokens.count >= 2
+            && ["i", "you", "we", "they", "any", "these", "those"].contains(tokens[1])
+        let hasReadLead = readOnlyLeadWords.contains(tokens[0]) || isDoQuestion || normalized.hasPrefix("tell me ")
             || normalized.hasPrefix("give me a summary") || normalized.hasPrefix("can you see")
             || normalized.hasPrefix("scroll")
         guard hasReadLead else { return false }

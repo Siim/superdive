@@ -189,7 +189,11 @@ public final class TaskEyes: Eyes, Sendable {
     // MARK: Eyes
 
     public func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
-        try await look({ try await capture.observe(after: after, detail: detail) }, frame: \.frame)
+        var observation = try await look({ try await capture.observe(after: after, detail: detail) }, frame: \.frame)
+        if let stale = state.withLock({ $0.staleThrough }), let seq = observation.frame.lastChangeSequence {
+            observation.frame.lastChangeSequence = max(seq, stale + 1)
+        }
+        return observation
     }
 
     public func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {

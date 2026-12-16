@@ -91,7 +91,8 @@ struct BrainLiveTests {
         #expect(first.last.map { if case .end = $0 { true } else { false } } == true)
         let second = try await Self.timedTurn(session, BrainRequest(
             task: Self.task,
-            history: ["Opened Calculator", "Typed 12*7= but the display still shows 0"],
+            history: [HistoryEntry("Opened Calculator", elapsed: .milliseconds(500)),
+                      HistoryEntry("Typed 12*7= but the display still shows 0", elapsed: .seconds(2))],
             replanReason: "the Calculator display still shows 0 after typing"), label: "Claude session turn 2 (re-plan)")
         #expect(second.last.map { if case .end = $0 { true } else { false } } == true)
         #expect(await session.turnsSent == 2)
@@ -224,7 +225,8 @@ struct BrainLiveTests {
         // and the dropped-turn test.
         #expect((firstStep ?? .seconds(60)) < .seconds(4))
         let (second, secondStep, _, _) = try await Self.timedTurn(session, BrainRequest(
-            task: Self.task, observation: screen, history: ["Opened Calculator (no window came to the front)"],
+            task: Self.task, observation: screen,
+            history: [HistoryEntry("Opened Calculator (no window came to the front)", elapsed: .seconds(2))],
             replanReason: "the Calculator window did not come to the front"), label: "Codex session turn 2 (re-plan)")
         #expect(second.last.map { if case .end = $0 { true } else { false } } == true)
         #expect((secondStep ?? .seconds(60)) < .seconds(3))
@@ -367,7 +369,8 @@ struct BrainLiveTests {
         #expect(steps(turn1.events).contains { $0.kind == .openApp })
 
         // The full history every turn; the session sends only the lines Codex hasn't had.
-        let history = ["Opened Calculator", "Typed 12*7= but the display still shows 0"]
+        let history = [HistoryEntry("Opened Calculator", elapsed: .milliseconds(500)),
+                       HistoryEntry("Typed 12*7= but the display still shows 0", elapsed: .seconds(2))]
         let turn2 = try await Self.timedTurn(session, BrainRequest(
             task: Self.task, observation: screen, history: history,
             replanReason: "Typing didn't register. Click the keys instead."), label: "Codex real screen turn 2 (re-plan)")

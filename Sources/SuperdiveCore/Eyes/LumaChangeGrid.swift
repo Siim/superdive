@@ -245,7 +245,7 @@ public struct FrameChangeRecord: Sendable, Equatable {
 public struct ChangeHistory: Sendable {
     public let capacity: Int
     private var entries: [FrameChangeRecord] = []
-    private var lastAnyChangeSequence: UInt64 = 0
+    public private(set) var lastAnyChangeSequence: UInt64 = 0
     private var lastDisplaySwitchSequence: UInt64 = 0
     private var currentDisplayFrame: CGRect = .zero
     private var cellLastChangedSequence: [UInt64]

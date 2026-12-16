@@ -19,6 +19,8 @@ private final class FakeCapture: CapturingEyes {
         var failingStarts = 0
         /// The sequence of the frames looks hand out.
         var sequence: UInt64 = 7
+        /// Optional `lastChangeSequence` placed on frames handed out.
+        var lastChangeSequence: UInt64?
         /// A look takes this long, and hands its frame out even when capture stopped meanwhile.
         var lookDelay: Duration = .zero
         /// When the frames looks hand out were captured; nil for `observation`'s.
@@ -74,16 +76,18 @@ private final class FakeCapture: CapturingEyes {
     }
 
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {
-        let (hold, sequence, delay, capturedAt) = state.withLock { state in
+        let (hold, sequence, lastChange, delay, capturedAt) = state.withLock { state in
             state.looks += 1
             state.observedDisplays.append(display)
-            return (state.running ? state.holdLooks : nil, state.sequence, state.lookDelay, state.capturedAt)
+            return (state.running ? state.holdLooks : nil, state.sequence, state.lastChangeSequence,
+                    state.lookDelay, state.capturedAt)
         }
         guard let hold else { throw Self.stopped }
         if delay > .zero { try? await Task.sleep(for: delay) }
         guard hold else {
             var observation = Self.observation
             observation.frame.sequence = sequence
+            observation.frame.lastChangeSequence = lastChange
             if let capturedAt { observation.frame.capturedAt = capturedAt }
             return observation
         }
@@ -417,5 +421,30 @@ private func until(_ condition: () -> Bool) async {
 
         eyes.end()
         await eyes.settled()
+    }
+
+    @Test func pauseLiftsLastChangeSequenceAcrossCaptureRestart() async throws {
+        let fake = FakeCapture()
+        fake.set { $0.sequence = 10; $0.lastChangeSequence = 3 }
+        let eyes = TaskEyes(fake)
+        try await eyes.begin()
+        let before = try await eyes.observe(after: nil, detail: .look)
+        #expect(before.frame.lastChangeSequence == 3)
+
+        // Pause clears capture history, so frames after resume start a fresh baseline (> staleThrough).
+        eyes.pause()
+        eyes.resume()
+        fake.set { $0.sequence = 11; $0.lastChangeSequence = 0 }
+        let afterResume = try await eyes.observe(after: nil, detail: .look)
+        #expect(afterResume.frame.lastChangeSequence == 11)
+        // Still screen after resume stays on the same lifted baseline.
+        fake.set { $0.sequence = 12; $0.lastChangeSequence = 0 }
+        let stillAfterResume = try await eyes.observe(after: nil, detail: .look)
+        #expect(stillAfterResume.frame.lastChangeSequence == 11)
+        // A real pixel change after resume advances past it.
+        fake.set { $0.sequence = 13; $0.lastChangeSequence = 13 }
+        let changedAfterResume = try await eyes.observe(after: nil, detail: .look)
+        #expect(changedAfterResume.frame.lastChangeSequence == 13)
+        eyes.end()
     }
 }

@@ -109,14 +109,16 @@ import Testing
             task: "open Calculator and compute 12 times 7",
             observation: Observation(frame: brainTestFrame(), app: AppInfo(name: "Finder", bundleID: "com.apple.finder"),
                                      elements: [UIElement(id: 0, role: "AXButton", label: "Back", frame: CGRect(x: 1, y: 2, width: 3, height: 4))]),
-            history: ["Opened Finder"], heard: "the weather is nice")
+            history: [HistoryEntry("Opened Finder", elapsed: .milliseconds(400))], heard: "the weather is nice")
         #expect(await brainCollect(session.turn(first)).events == Self.calculatorEvents)
 
         let big = Self.pngFrame(width: 1600, height: 1000)
         let second = BrainRequest(
             task: first.task,
             observation: Observation(frame: big, app: AppInfo(name: "Calculator", bundleID: "com.apple.calculator")),
-            history: ["Opened Finder", "Opened Calculator", "Typed 12*7= (no change on screen)"],
+            history: [HistoryEntry("Opened Finder", elapsed: .milliseconds(400)),
+                      HistoryEntry("Opened Calculator", elapsed: .milliseconds(1200)),
+                      HistoryEntry("Typed 12*7= (no change on screen)", elapsed: .milliseconds(2500))],
             replanReason: "an unexpected dialog appeared", heard: "the weather is nice", effort: "high")
         let (events, error) = await brainCollect(session.turn(second))
         #expect(error == nil)
@@ -127,7 +129,7 @@ import Testing
         #expect(!process.stdinClosed)
         let one = try #require(process.prompt(0))
         #expect(one.hasPrefix("Task: open Calculator and compute 12 times 7"))
-        #expect(one.contains("- Opened Finder"))
+        #expect(one.contains("- [+0.4s] Opened Finder"))
         #expect(one.contains("<heard>"))
         #expect(one.hasSuffix("Reply with the step lines and the end line only."))
         #expect(process.image(0)?["data"] as? String == brainTestFrame().image.base64EncodedString())
@@ -136,7 +138,7 @@ import Testing
         #expect(two.hasPrefix("Re-plan reason: an unexpected dialog appeared"))
         #expect(!two.contains("Task:"))
         #expect(!two.contains("Opened Finder"))
-        #expect(two.contains("New history since your last answer (oldest first):\n- Opened Calculator\n- Typed 12*7= (no change on screen)"))
+        #expect(two.contains("New history since your last answer (oldest first):\n- [+1.2s] Opened Calculator\n- [+2.5s] Typed 12*7= (no change on screen)"))
         #expect(two.contains("Frontmost app: Calculator (com.apple.calculator)"))
         #expect(!two.contains("<heard>")) // unchanged
         #expect(!two.contains("THE PILOT'S EYES ARE JEV"))
@@ -524,22 +526,27 @@ import Testing
             ClaudeStream.turn(Self.escapeLines),
         ], holdingWrite: 0)
         let (session, _) = try await Self.session(process)
-        let first = session.turn(BrainRequest(task: "x", history: ["one"]))
+        let first = session.turn(BrainRequest(task: "x", history: [HistoryEntry("one", elapsed: .seconds(1))]))
         #expect(await brainEventually { process.isHoldingWrite })
         // Turn 2 waits behind turn 1's write, and its consumer gives up before it is written.
-        await Consumer(session.turn(BrainRequest(task: "x", history: ["one", "two"], replanReason: "second"))).cancel()
+        await Consumer(session.turn(BrainRequest(task: "x", history: [HistoryEntry("one", elapsed: .seconds(1)),
+                                                                      HistoryEntry("two", elapsed: .seconds(2))],
+                                                 replanReason: "second"))).cancel()
         process.releaseWrite()
 
         #expect(await brainCollect(first).events == Self.calculatorEvents) // not superseded
         #expect(await brainEventually { await session.unansweredTurns == 0 })
-        let third = await brainCollect(session.turn(BrainRequest(task: "x", history: ["one", "two", "three"],
+        let third = await brainCollect(session.turn(BrainRequest(task: "x",
+                                                                 history: [HistoryEntry("one", elapsed: .seconds(1)),
+                                                                           HistoryEntry("two", elapsed: .seconds(2)),
+                                                                           HistoryEntry("three", elapsed: .seconds(3))],
                                                                  replanReason: "third")))
         #expect(third.events == Self.escapeEvents)
         #expect(process.kinds == ["user", "user"])
         #expect(await session.turnsSent == 2)
         let prompt = try #require(process.prompt(1))
         #expect(prompt.hasPrefix("Re-plan reason: third"))
-        #expect(prompt.contains("- two\n- three")) // the dropped turn's history goes with the next message
+        #expect(prompt.contains("- [+2.0s] two\n- [+3.0s] three")) // the dropped turn's history goes with the next message
         await session.close()
     }
 

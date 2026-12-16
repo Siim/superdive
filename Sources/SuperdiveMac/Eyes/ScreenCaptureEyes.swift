@@ -334,7 +334,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             format: .jpeg,
             pixelSize: targetSize.cgSize,
             displayFrame: stored.displayFrame,
-            displayID: stored.displayID
+            displayID: stored.displayID,
+            lastChangeSequence: stored.lastChangeSequence
         )
         let layout = EyesGeometry.displayLayout(
             displays: snapshot.displays,
@@ -397,7 +398,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             format: .jpeg,
             pixelSize: plan.encodedPixelSize.cgSize,
             displayFrame: plan.coveredDisplayFrame,
-            displayID: stored.displayID
+            displayID: stored.displayID,
+            lastChangeSequence: stored.lastChangeSequence
         )
     }
 

@@ -277,7 +277,7 @@ import Testing
         let frame = BrainClaudeSessionTests.pngFrame(width: 1600, height: 1000)
         let request = BrainRequest(task: "open Calculator and compute 12 times 7",
                                    observation: Observation(frame: frame, app: AppInfo(name: "Finder", bundleID: "com.apple.finder")),
-                                   history: ["Opened Finder"])
+                                   history: [HistoryEntry("Opened Finder", elapsed: .milliseconds(400))])
         let (events, error) = await brainCollect(session.turn(request))
         #expect(error == nil)
         #expect(events == Self.calculatorEvents)
@@ -292,7 +292,7 @@ import Testing
         let prompt = try #require(process.prompt(0))
         #expect(prompt.hasPrefix("Task: open Calculator and compute 12 times 7"))
         #expect(prompt.contains("Frontmost app: Finder (com.apple.finder)"))
-        #expect(prompt.contains("- Opened Finder"))
+        #expect(prompt.contains("- [+0.4s] Opened Finder"))
         #expect(prompt.contains("A screenshot of the current screen is attached."))
         #expect(prompt.hasSuffix("Reply with the step lines and the end line only."))
         #expect(input[1]["type"] as? String == "image")
@@ -430,13 +430,15 @@ import Testing
         let first = BrainRequest(
             task: "open Calculator and compute 12 times 7",
             observation: Observation(frame: brainTestFrame(), app: AppInfo(name: "Finder", bundleID: "com.apple.finder")),
-            history: ["Opened Finder"], heard: "the weather is nice")
+            history: [HistoryEntry("Opened Finder", elapsed: .milliseconds(400))], heard: "the weather is nice")
         #expect(await brainCollect(session.turn(first)).events == Self.calculatorEvents)
         let second = BrainRequest(
             task: first.task,
             observation: Observation(frame: BrainClaudeSessionTests.pngFrame(width: 1600, height: 1000),
                                      app: AppInfo(name: "Calculator", bundleID: "com.apple.calculator")),
-            history: ["Opened Finder", "Opened Calculator", "Typed 12*7= (no change on screen)"],
+            history: [HistoryEntry("Opened Finder", elapsed: .milliseconds(400)),
+                      HistoryEntry("Opened Calculator", elapsed: .milliseconds(1200)),
+                      HistoryEntry("Typed 12*7= (no change on screen)", elapsed: .milliseconds(2500))],
             replanReason: "an unexpected dialog appeared", heard: "the weather is nice", effort: "high")
         let (events, error) = await brainCollect(session.turn(second))
         #expect(error == nil)
@@ -450,7 +452,7 @@ import Testing
         #expect(two.hasPrefix("Re-plan reason: an unexpected dialog appeared"))
         #expect(!two.contains("Task:"))
         #expect(!two.contains("Opened Finder"))
-        #expect(two.contains("New history since your last answer (oldest first):\n- Opened Calculator\n- Typed 12*7= (no change on screen)"))
+        #expect(two.contains("New history since your last answer (oldest first):\n- [+1.2s] Opened Calculator\n- [+2.5s] Typed 12*7= (no change on screen)"))
         #expect(two.contains("Frontmost app: Calculator (com.apple.calculator)"))
         #expect(!two.contains("<heard>")) // unchanged
         #expect(!two.contains("THE PILOT'S EYES ARE JEV")) // the system prompt is the thread's
@@ -527,20 +529,25 @@ import Testing
             CodexWire.turn([#"{"end":true,"reply":"done","more":false}"#], turn: "turn-3"),
         ])
         let (session, _) = try await Self.open(process)
-        let histories = [["alpha"], ["alpha", "bravo", "charlie"], ["alpha", "bravo", "charlie", "delta"]]
+        let alpha = HistoryEntry("alpha", elapsed: .seconds(1))
+        let bravo = HistoryEntry("bravo", elapsed: .seconds(2))
+        let charlie = HistoryEntry("charlie", elapsed: .seconds(3))
+        let delta = HistoryEntry("delta", elapsed: .seconds(4))
+        let histories = [[alpha], [alpha, bravo, charlie], [alpha, bravo, charlie, delta]]
         for (index, history) in histories.enumerated() {
             let request = BrainRequest(task: "t", history: history, replanReason: index == 0 ? nil : "again")
             #expect(await brainCollect(session.turn(request)).error == nil)
         }
         let prompts = (0..<3).compactMap(process.prompt)
         #expect(prompts.count == 3)
-        for name in ["alpha", "bravo", "charlie", "delta"] { // nothing lost, nothing sent twice
-            let sent = prompts.map { $0.components(separatedBy: "- " + name).count - 1 }.reduce(0, +)
-            #expect(sent == 1, "\(name) sent \(sent) times")
+        for entry in [alpha, bravo, charlie, delta] { // nothing lost, nothing sent twice
+            let line = "- [\(BrainPrompt.elapsedTag(entry.elapsed))] \(entry.text)"
+            let sent = prompts.map { $0.components(separatedBy: line).count - 1 }.reduce(0, +)
+            #expect(sent == 1, "\(entry.text) sent \(sent) times")
         }
-        #expect(prompts[0].contains("- alpha"))
-        #expect(prompts[1].contains("- bravo\n- charlie"))
-        #expect(prompts[2].contains("- delta"))
+        #expect(prompts[0].contains("- [+1.0s] alpha"))
+        #expect(prompts[1].contains("- [+2.0s] bravo\n- [+3.0s] charlie"))
+        #expect(prompts[2].contains("- [+4.0s] delta"))
         await session.close()
     }
 
@@ -553,17 +560,21 @@ import Testing
             CodexWire.turn([#"{"end":true,"reply":"done","more":false}"#], turn: "turn-3"),
         ])
         let (session, _) = try await Self.open(process)
-        let histories = [["alpha", "bravo"], ["charlie"], ["charlie", "delta"]]
+        let histories = [
+            [HistoryEntry("alpha", elapsed: .seconds(1)), HistoryEntry("bravo", elapsed: .seconds(2))],
+            [HistoryEntry("charlie", elapsed: .seconds(1))],
+            [HistoryEntry("charlie", elapsed: .seconds(1)), HistoryEntry("delta", elapsed: .seconds(2))],
+        ]
         for (index, history) in histories.enumerated() {
             let request = BrainRequest(task: "t", history: history, replanReason: index == 0 ? nil : "again")
             #expect(await brainCollect(session.turn(request)).error == nil)
         }
         let prompts = (0..<3).compactMap(process.prompt)
         #expect(prompts.count == 3)
-        #expect(prompts[0].contains("- alpha\n- bravo"))
-        #expect(prompts[1].contains("New history since your last answer (oldest first):\n- charlie"))
-        #expect(prompts[2].contains("New history since your last answer (oldest first):\n- delta"))
-        #expect(!prompts[2].contains("- charlie"))
+        #expect(prompts[0].contains("- [+1.0s] alpha\n- [+2.0s] bravo"))
+        #expect(prompts[1].contains("New history since your last answer (oldest first):\n- [+1.0s] charlie"))
+        #expect(prompts[2].contains("New history since your last answer (oldest first):\n- [+2.0s] delta"))
+        #expect(!prompts[2].contains("charlie"))
         await session.close()
     }
 
@@ -931,23 +942,28 @@ import Testing
             CodexWire.turn(Self.escapeLines, turn: "turn-2"),
         ], holdingTurnStart: 1)
         let (session, _) = try await Self.open(process)
-        let first = session.turn(BrainRequest(task: "x", history: ["one"]))
+        let first = session.turn(BrainRequest(task: "x", history: [HistoryEntry("one", elapsed: .seconds(1))]))
         #expect(await brainEventually { process.isHoldingTurnStart })
         // Turn 2 waits behind turn 1's turn/start, and its consumer gives up before it starts.
-        await Consumer(session.turn(BrainRequest(task: "x", history: ["one", "two"], replanReason: "second"))).cancel()
+        await Consumer(session.turn(BrainRequest(task: "x", history: [HistoryEntry("one", elapsed: .seconds(1)),
+                                                                      HistoryEntry("two", elapsed: .seconds(2))],
+                                                 replanReason: "second"))).cancel()
         process.releaseTurnStart()
 
         #expect(await brainCollect(first).events == Self.calculatorEvents) // not superseded
         #expect(await brainEventually { await !session.isTurnRunning })
-        let third = await brainCollect(session.turn(BrainRequest(task: "x", history: ["one", "two", "three"],
+        let third = await brainCollect(session.turn(BrainRequest(task: "x",
+                                                                 history: [HistoryEntry("one", elapsed: .seconds(1)),
+                                                                           HistoryEntry("two", elapsed: .seconds(2)),
+                                                                           HistoryEntry("three", elapsed: .seconds(3))],
                                                                  replanReason: "third")))
         #expect(third.events == Self.escapeEvents)
         #expect(process.turnMethods == ["turn/start", "turn/start"])
         #expect(await session.turnsSent == 2)
         let prompt = try #require(process.prompt(1))
         #expect(prompt.hasPrefix("Re-plan reason: third"))
-        #expect(prompt.contains("- two\n- three")) // the dropped turn's history goes with the next turn
-        #expect(!prompt.contains("- one"))
+        #expect(prompt.contains("- [+2.0s] two\n- [+3.0s] three")) // the dropped turn's history goes with the next turn
+        #expect(!prompt.contains("one"))
         await session.close()
     }
 
@@ -1103,16 +1119,19 @@ import Testing
             turns: [[], CodexWire.turn(Self.escapeLines, turn: "turn-2")],
             rejecting: { method, number in method == "turn/start" && number == 1 ? "You've hit your usage limit." : nil })
         let (session, _) = try await Self.open(process)
-        let (events, error) = await brainCollect(session.turn(BrainRequest(task: "x", history: ["one"])))
+        let (events, error) = await brainCollect(session.turn(BrainRequest(task: "x", history: [HistoryEntry("one", elapsed: .seconds(1))])))
         #expect(events.isEmpty)
         #expect(error as? SuperdiveError == .brain("Codex hit its usage limit. Try again later or switch the Brain."))
         #expect(await session.isOpen)
-        let next = await brainCollect(session.turn(BrainRequest(task: "x", history: ["one", "two"], replanReason: "r")))
+        let next = await brainCollect(session.turn(BrainRequest(task: "x",
+                                                                history: [HistoryEntry("one", elapsed: .seconds(1)),
+                                                                          HistoryEntry("two", elapsed: .seconds(2))],
+                                                                replanReason: "r")))
         #expect(next.error == nil)
         #expect(next.events == Self.escapeEvents)
         let prompt = try #require(process.prompt(1))
         #expect(prompt.hasPrefix("Task: x")) // still the first turn Codex took
-        #expect(prompt.contains("- one\n- two"))
+        #expect(prompt.contains("- [+1.0s] one\n- [+2.0s] two"))
         await session.close()
     }
 
