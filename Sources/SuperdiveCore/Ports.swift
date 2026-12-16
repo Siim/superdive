@@ -108,9 +108,12 @@ public struct BrainRequest: Sendable, Equatable {
     /// The tasks that ended in the last minutes, oldest first (`Pilot.recentTasks`): what "it", "that" or "again" in the
     /// task may refer to. Context only, never what to do; a session's first message carries them.
     public var recent: [TaskRecap]
+    /// Where the task runs: `.foreground` (today) or `.background(TargetWindow)`.
+    public var venue: Venue
 
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = []) {
+                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = [],
+                venue: Venue = .foreground) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -119,6 +122,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.effort = effort
         self.instructions = instructions
         self.recent = recent
+        self.venue = venue
     }
 }
 
@@ -225,6 +229,12 @@ extension ActionGuard {
 /// Installed app names, running apps first.
 public protocol AppCatalog: Sendable {
     func appNames() async -> [String]
+    /// Running app metadata (pid and bundle ID) for `name`, nil when not running or unknown.
+    func runningApp(named name: String) async -> AppInfo?
+}
+
+extension AppCatalog {
+    public func runningApp(named name: String) async -> AppInfo? { nil }
 }
 
 /// Recent computer audio, for the Brain.

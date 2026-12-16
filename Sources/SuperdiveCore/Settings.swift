@@ -74,10 +74,6 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
-    /// Opt-in gate for simulated native background clicks routed via `CGEvent.postToPid`, field 51 and private
-    /// `CGEventSetWindowLocation` (docs/background-mode.md, BG6). Off by default: when off, zero simulated mouse
-    /// events are posted and controls without AXPress ask to bring the app forward.
-    public var privateBackgroundClicksEnabled: Bool = false
     /// Work in another app's window behind the user's windows when possible, using Accessibility and per-process events.
     /// Off by default.
     public var backgroundModeEnabled: Bool = false
@@ -87,6 +83,18 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// User-editable bundle IDs or app names that always run in front even when background mode is on. Sensitive apps,
     /// games and remote displays (Screen Sharing, VMs) stay in front regardless.
     public var alwaysInFrontApps: [String] = []
+
+    /// Alias for `backgroundModeEnabled`.
+    public var backgroundMode: Bool {
+        get { backgroundModeEnabled }
+        set { backgroundModeEnabled = newValue }
+    }
+
+    /// Alias for `allowPrivateBackgroundClicks`.
+    public var privateBackgroundClicksEnabled: Bool {
+        get { allowPrivateBackgroundClicks }
+        set { allowPrivateBackgroundClicks = newValue }
+    }
 
     public init() {}
 
@@ -143,10 +151,24 @@ extension PilotSettings {
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
-        try read(.privateBackgroundClicksEnabled, &privateBackgroundClicksEnabled)
         try read(.backgroundModeEnabled, &backgroundModeEnabled)
         try read(.allowPrivateBackgroundClicks, &allowPrivateBackgroundClicks)
         try read(.alwaysInFrontApps, &alwaysInFrontApps)
+        if let legacy = try? decoder.container(keyedBy: LegacyCodingKeys.self) {
+            if !saved.contains(.backgroundModeEnabled),
+               let value = try legacy.decodeIfPresent(Bool.self, forKey: .backgroundMode) {
+                backgroundModeEnabled = value
+            }
+            if !saved.contains(.allowPrivateBackgroundClicks),
+               let value = try legacy.decodeIfPresent(Bool.self, forKey: .privateBackgroundClicksEnabled) {
+                allowPrivateBackgroundClicks = value
+            }
+        }
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case backgroundMode
+        case privateBackgroundClicksEnabled
     }
 }
 

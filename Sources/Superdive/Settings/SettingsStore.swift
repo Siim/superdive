@@ -160,7 +160,6 @@ final class SettingsStore {
         pilot.approval = self.pilot.approval
         pilot.sensitiveApps = self.pilot.sensitiveApps
         pilot.slowTypingApps = self.pilot.slowTypingApps
-        pilot.privateBackgroundClicksEnabled = self.pilot.privateBackgroundClicksEnabled
         pilot.backgroundModeEnabled = self.pilot.backgroundModeEnabled
         pilot.allowPrivateBackgroundClicks = self.pilot.allowPrivateBackgroundClicks
         pilot.alwaysInFrontApps = self.pilot.alwaysInFrontApps

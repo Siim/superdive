@@ -486,7 +486,6 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.deepEffort = "max"
         custom.sensitiveApps = ["com.example.vault"]
         custom.slowTypingApps = ["com.example.slow"]
-        custom.privateBackgroundClicksEnabled = true
         custom.backgroundModeEnabled = true
         custom.allowPrivateBackgroundClicks = true
         custom.alwaysInFrontApps = ["com.example.front"]
@@ -500,7 +499,6 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
 
         var older = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         older.removeValue(forKey: "turnStallTimeout")
-        older.removeValue(forKey: "privateBackgroundClicksEnabled")
         older.removeValue(forKey: "backgroundModeEnabled")
         older.removeValue(forKey: "allowPrivateBackgroundClicks")
         older.removeValue(forKey: "alwaysInFrontApps")
@@ -509,7 +507,6 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         let decoded = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
         var expected = custom
         expected.turnStallTimeout = .seconds(30)
-        expected.privateBackgroundClicksEnabled = false
         expected.backgroundModeEnabled = false
         expected.allowPrivateBackgroundClicks = false
         expected.alwaysInFrontApps = []

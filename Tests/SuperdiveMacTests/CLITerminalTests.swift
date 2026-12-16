@@ -196,4 +196,55 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
         #expect(await asking.value == false)
         #expect(!monitor.passive)
     }
+
+    /// `--background` is a boolean switch (default off) that works before, after or between other flags and never eats
+    /// the request text.
+    @Test func cliParsesBackgroundFlagWithoutEatingRequest() {
+        let off = Options(["in Calculator compute 12 times 7"])
+        #expect(!off.background)
+        #expect(off.text == "in Calculator compute 12 times 7")
+
+        let leading = Options(["--background", "in Calculator compute 12 times 7"])
+        #expect(leading.background)
+        #expect(leading.text == "in Calculator compute 12 times 7")
+
+        let trailing = Options(["in Calculator compute 12 times 7", "--background"])
+        #expect(trailing.background)
+        #expect(trailing.text == "in Calculator compute 12 times 7")
+
+        let mixed = Options(["--brain", "codex", "--background", "--effort", "low", "in Calculator compute 12 times 7"])
+        #expect(mixed.background)
+        #expect(mixed.flags["brain"] == "codex")
+        #expect(mixed.flags["effort"] == "low")
+        #expect(mixed.text == "in Calculator compute 12 times 7")
+
+        let explicitFalse = Options(["--background=false", "in Calculator compute 12 times 7"])
+        #expect(!explicitFalse.background)
+        #expect(explicitFalse.text == "in Calculator compute 12 times 7")
+
+        let explicitTrue = Options(["--background=true", "in Calculator compute 12 times 7"])
+        #expect(explicitTrue.background)
+        #expect(explicitTrue.text == "in Calculator compute 12 times 7")
+    }
+
+    /// `TerminalGuard.allowForeground` formats a clear `[y/N]` question, redacts on non-interactive output, and defaults
+    /// to declined when cancelled (never silently bringing an app forward).
+    @Test func terminalGuardAllowForegroundAsksExplicitlyAndDefaultsToNoOnCancel() async throws {
+        let terminal = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: true)
+        let redirected = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: false)
+        #expect(terminal.foregroundQuestion(app: "Calculator", reason: "dragging only works in front")
+                == "\n  ⚠︎ This step needs Calculator in front: dragging only works in front.\n    Bring forward? [y/N] ")
+        #expect(!redirected.foregroundQuestion(app: "Calculator", reason: "dragging only works in front").contains("Calculator"))
+
+        let monitor = TakeoverMonitor()
+        let guardian = TerminalGuard(lines: TerminalLines(), monitor: monitor)
+        let asking = Task {
+            await guardian.allowForeground(Step(kind: .rightClick, target: "the display"),
+                                           app: "Calculator", reason: "a right-click opens a menu")
+        }
+        #expect(await eventually { monitor.passive })
+        asking.cancel()
+        #expect(await asking.value == false)
+        #expect(!monitor.passive)
+    }
 }
