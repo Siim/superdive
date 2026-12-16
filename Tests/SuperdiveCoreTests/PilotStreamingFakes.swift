@@ -68,8 +68,13 @@ final class StreamingBrain: Brain, @unchecked Sendable {
     let sessions = Locked<[GatedSession]>([])
     /// For each `open()`, whether each session opened before it was closed by then.
     let closedAtOpen = Locked<[[Bool]]>([])
+    /// Session compatibility fingerprint; mutating this simulates a Brain harness/model/effort change.
+    let fingerprint = Locked(BrainSessionFingerprint(harness: .claudeCode, brainType: "StreamingBrain",
+                                                     model: "default", effort: "low"))
 
     init(_ turns: [[Beat]]) { turnScripts = Locked(turns) }
+
+    var sessionFingerprint: BrainSessionFingerprint { fingerprint.get() }
 
     func plan(_ request: BrainRequest) async throws -> Plan {
         throw BrainBroke(description: "StreamingBrain only streams")

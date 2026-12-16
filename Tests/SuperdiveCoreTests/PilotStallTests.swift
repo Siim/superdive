@@ -54,9 +54,11 @@ private struct SlowOneShotBrain: Brain {
         #expect(outcome == .done("ok"))
         #expect(rig.hands.actions.get() == [pressed("cmd+a")])
         #expect(brain.requests.get().last?.replanReason == "The Brain went quiet for 100 ms.")
-        // The quiet turn's stream was cancelled and its session closed; the re-plan runs on a fresh session.
+        // The quiet turn's stream was cancelled and its session closed; the re-plan runs on a fresh session, kept warm on `.done`.
         #expect(brain.sessions.get().first?.cancelledTurns.get() == 1)
         #expect(brain.opened == 2)
+        #expect(brain.sessions.get().map(\.isClosed) == [true, false])
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 2)
         #expect(brain.sessions.get().map { $0.requests.get().count } == [1, 1])
     }

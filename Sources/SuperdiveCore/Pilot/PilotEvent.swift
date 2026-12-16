@@ -49,11 +49,15 @@ public struct Timing: Sendable, Equatable {
     public var firstStep: Duration?
     /// A Brain turn: from asking to its end, once that arrived.
     public var turn: Duration?
+    /// A Brain turn: true when this turn ran on a carried warm session from a prior `.done` task, false when it ran on
+    /// a fresh (cold/recap) session. Nil for non-Brain decisions or synthetic timings without session metadata.
+    public var carriedSession: Bool?
     /// The Jev tokens the run has used so far, this decision's included. Nil when not reported (a Brain turn).
     public var usage: Usage?
 
     public init(_ kind: Kind = .click, observe: Duration = .zero, reflex: Duration = .zero, ground: Duration = .zero,
-                act: Duration = .zero, firstStep: Duration? = nil, turn: Duration? = nil, usage: Usage? = nil) {
+                act: Duration = .zero, firstStep: Duration? = nil, turn: Duration? = nil,
+                carriedSession: Bool? = nil, usage: Usage? = nil) {
         self.kind = kind
         self.observe = observe
         self.reflex = reflex
@@ -61,6 +65,7 @@ public struct Timing: Sendable, Equatable {
         self.act = act
         self.firstStep = firstStep
         self.turn = turn
+        self.carriedSession = carriedSession
         self.usage = usage
     }
 }

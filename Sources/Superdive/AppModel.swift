@@ -151,6 +151,11 @@ final class AppModel {
         if let request = options.run { session.submit(request, origin: .cli) }
     }
 
+    /// Shuts down any live engine and warm Brain subprocesses as the app quits.
+    func shutdown() {
+        (session as? LiveSessionController)?.shutdown()
+    }
+
     /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes (`EventTrace.sensors`).
     private func startTrace() {
         let session = session, hud = hud

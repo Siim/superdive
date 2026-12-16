@@ -35,6 +35,10 @@ private let request = "select everything and then bold it"
         #expect(counts.first == 1)
         #expect(counts.last == 2)
         #expect(brain.opened == 1)
+        // A clean `.done` task keeps its Brain session warm for follow-ups until cleared or expired.
+        #expect(await rig.pilot.hasWarmSession)
+        #expect(brain.closed == 0)
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 1)
         #expect(rig.reflexes.routeCalls.get() == 0)
     }
@@ -282,8 +286,10 @@ private let request = "select everything and then bold it"
         #expect(outcome == .done("Done now."))
         #expect(brain.requests.get().count == 2)
         #expect(brain.requests.get().last?.replanReason?.contains("cut off") == true)
-        // A dead turn's session is closed; the re-plan runs on a fresh one.
+        // A dead turn's session is closed before the fresh one opens; the clean `.done` session stays warm.
         #expect(brain.opened == 2)
+        #expect(brain.sessions.get().map(\.isClosed) == [true, false])
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 2)
 
         let failing = PilotRig(brain: StreamingBrain([[.step(keyStep("cmd+a"))]])) { $0.maxReplans = 0 }
@@ -348,11 +354,14 @@ private let request = "select everything and then bold it"
             [.step(post), .end(reply: "Posted.")],
         ])
         let rig = PilotRig(reflexes: readyReflexes(), brain: brain) { $0.approval = .countdown(seconds: 3) }
-        let outcome = await rig.run(request)
+        let outcome = await rig.run("select everything and post it")
         #expect(outcome == .done("Posted."))
         let requests = brain.requests.get()
         #expect(requests.count == 3)
         #expect(brain.opened == 1)
+        #expect(await rig.pilot.hasWarmSession)
+        #expect(brain.closed == 0)
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 1)
         // Every turn gets the whole history; the session sends only what it hasn't sent (`BrainRequest.history`).
         #expect(requests[0].history.isEmpty)
@@ -463,6 +472,9 @@ private let request = "select everything and then bold it"
         #expect(await outcome == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+b")])
         #expect(brain.opened == 1)
+        #expect(await rig.pilot.hasWarmSession)
+        #expect(brain.closed == 0)
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 1)
     }
 }

@@ -306,6 +306,28 @@ private final class Endpoint: KeyTestTransport {
         stats.receive(.usage(Usage()), at: at(0))
         #expect(stats.usage == Usage())
     }
+
+    @Test func warmBrainTurnsMarkStatsAndFitTheDebugStrip() {
+        let font = NSFont.monospacedSystemFont(ofSize: HUDMetrics.debugFontSize, weight: .regular)
+        let room = HUDMetrics.taskWidth - 2 * HUDMetrics.debugPadding
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        var stats = TaskStats()
+        stats.receive(.timing(Timing(.brain, firstStep: .milliseconds(350), turn: .milliseconds(900),
+                                     carriedSession: true)), at: at(0))
+        #expect(stats.brainCarriedSession == true)
+        #expect(stats.brainFirstStep == .milliseconds(350))
+        let row = HUDCopy.decision(stats)
+        #expect(row == "#1 brain · warm first 350 end 900 ms")
+        #expect(width(row) <= room)
+
+        // Even with long numbers and decision count, warm tag stays on one line.
+        for _ in 1..<999 {
+            stats.receive(.timing(Timing(.brain, firstStep: .milliseconds(99_999), turn: .milliseconds(99_999),
+                                         carriedSession: true)), at: at(10))
+        }
+        let maxRow = HUDCopy.decision(stats)
+        #expect(width(maxRow) <= room, "\(maxRow): \(width(maxRow)) pt in \(room)")
+    }
 }
 
 // AppPreferences comes from AppUISharedSettingsStore.swift. SettingsStore saves it as this JSON in UserDefaults; the

@@ -126,7 +126,8 @@ enum HUDCopy {
     static func timing(_ timing: Timing) -> String {
         if timing.kind == .brain {
             func shown(_ duration: Duration?) -> String { duration.map { String(milliseconds($0)) } ?? "–" }
-            return "first \(shown(timing.firstStep)) end \(shown(timing.turn)) ms"
+            let tag = timing.carriedSession == true ? "warm " : ""
+            return "\(tag)first \(shown(timing.firstStep)) end \(shown(timing.turn)) ms"
         }
         let stages = [("obs", timing.observe), ("jev", timing.reflex), ("hit", timing.ground),
                       ("act", timing.act)].filter { $0.1 > .zero }
