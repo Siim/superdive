@@ -980,8 +980,11 @@ public actor Pilot {
                 throw SuperdiveError.refused(refusal)
             }
             // Return (cmd+return, enter) sends in chat and mail apps (`mightSend`), there or where the focus is; never in
-            // a browser's own address bar (`loadsAddress`).
-            let sends = chord.key == "return" && !Self.loadsAddress(chord, focus: focused, front: front)
+            // a browser's own address bar (`loadsAddress`) when that is also where the step was decided, so a focus
+            // that passes through it on its way back to a composer isn't let through.
+            let loadsAddress = Self.loadsAddress(chord, focus: focused, front: front)
+                && Focus(element: focused, window: place.window, pid: place.pid, app: place.app).isSamePlace(as: place)
+            let sends = chord.key == "return" && !loadsAddress
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
             // Deletes and sends by key are risky by rule, whatever the plan says, in the app in front or the one with
             // the keyboard focus, and so is a delete after select-all unless it only clears a text field. Deleting
@@ -2180,14 +2183,20 @@ public actor Pilot {
         return SendApps.isBrowser(app?.name) ? SendApps.matches(title) : SendApps.names(title)
     }
 
-    /// Whether `chord` is a plain Return in a browser's own address or search field, outside the page (Chrome's "Address
-    /// and search bar"): it loads what was typed and sends nothing, so a plan's "Press return" after typing a URL goes
-    /// ahead without a card. A field of the page itself (a chat's message box), cmd+return, and any other app keep
+    /// How browsers label their own address field, lowercased: Chrome, Edge and Brave ("Address and search bar"),
+    /// Firefox ("Search with Google or enter address"), Safari ("Smart Search Field"), Arc ("Search or Enter URL…").
+    static let addressBarLabels = ["address and search bar", "enter address", "smart search field", "enter url"]
+
+    /// Whether `chord` is a plain Return in a browser's own address field (Chrome's "Address and search bar"): it loads
+    /// what was typed and sends nothing, so a plan's "Press return" after typing a URL goes ahead without a card. The
+    /// field must name itself one (`addressBarLabels`): being outside the page alone proves nothing, since a read that
+    /// fails says so too. A field of the page itself (a chat's message box), cmd+return, and any other app keep
     /// `mightSend`.
     static func loadsAddress(_ chord: KeyChord, focus: UIElement?, front: AppInfo?) -> Bool {
         guard chord == KeyChord(key: "return"), let focus, !focus.inWebArea, let front,
               ["AXTextField", "AXComboBox"].contains(focus.role) || focus.subrole == "AXSearchField",
-              focus.ownerBundleID != nil, focus.ownerBundleID == front.bundleID else { return false }
+              focus.ownerBundleID != nil, focus.ownerBundleID == front.bundleID,
+              let label = focus.label?.lowercased(), addressBarLabels.contains(where: label.contains) else { return false }
         return SendApps.isBrowser(front.name)
     }
 
@@ -2396,9 +2405,12 @@ public actor Pilot {
         guard let window = await accessibility.focusedWindowFrame(), window.width >= 1, window.height >= 1 else {
             return nil
         }
+        // A Dock icon over the window isn't the window: the window server doesn't count the Dock as on top
+        // (`windowOwner`), so the hit there is asked.
         if preferPointer, let pointer = await accessibility.pointerLocation(), window.contains(pointer),
            let front = await accessibility.frontmostApp()?.bundleID,
-           await accessibility.windowOwner(at: pointer) == front {
+           await accessibility.windowOwner(at: pointer) == front,
+           await accessibility.actionableElement(at: pointer)?.ownerBundleID != "com.apple.dock" {
             return pointer
         }
         return CGPoint(x: window.midX, y: window.midY)

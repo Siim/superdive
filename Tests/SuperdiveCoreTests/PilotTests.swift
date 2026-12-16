@@ -577,24 +577,27 @@ import Testing
         let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 7)
         let addressBar = UIElement(id: 1, role: "AXTextField", label: "Address and search bar",
                                    frame: CGRect(x: 158, y: 84, width: 995, height: 24), ownerBundleID: "com.google.Chrome")
-        let rig = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
-        rig.eyes.app.set(chrome)
-        rig.ax.front.set(chrome)
-        rig.ax.focused.set(addressBar)
-        _ = await rig.run("go to x.com in my browser")
-        #expect(rig.guardian.modes.get().isEmpty)
-        #expect(rig.hands.actions.get() == [.keys(KeyChord(key: "return"))])
+        /// The Guard's questions for a planned Return with `focus` focused in Chrome, and what was pressed.
+        func returnPressed(with focus: UIElement) async -> (asked: [ConfirmMode], pressed: [Action]) {
+            let rig = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
+            rig.eyes.app.set(chrome)
+            rig.ax.front.set(chrome)
+            rig.ax.focused.set(focus)
+            _ = await rig.run("go to x.com in my browser")
+            return (rig.guardian.modes.get(), rig.hands.actions.get())
+        }
+        let bar = await returnPressed(with: addressBar)
+        #expect(bar.asked.isEmpty)
+        #expect(bar.pressed == [.keys(KeyChord(key: "return"))])
 
-        var composer = addressBar
-        composer.role = "AXTextArea"
-        composer.label = "Post text"
-        composer.inWebArea = true
-        let page = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
-        page.eyes.app.set(chrome)
-        page.ax.front.set(chrome)
-        page.ax.focused.set(composer)
-        _ = await page.run("go to x.com in my browser")
-        #expect(page.guardian.modes.get() == [.countdown(.seconds(3))])
+        // The same field inside the page: a web composer, which may send.
+        var inPage = addressBar
+        inPage.inWebArea = true
+        #expect(await returnPressed(with: inPage).asked == [.countdown(.seconds(3))])
+        // A field outside the page that doesn't name itself an address bar: a read that failed looks the same.
+        var unnamed = addressBar
+        unnamed.label = "Message"
+        #expect(await returnPressed(with: unnamed).asked == [.countdown(.seconds(3))])
     }
 
     @Test func riskyStepNewInAReplanAlwaysNeedsExplicitApproval() async {
