@@ -13,6 +13,8 @@ public enum EyesLimits {
     public static let defaultQueueDepth: Int = 4
     /// Default settle quiet interval (~2 frames at 24 fps).
     public static let defaultQuietDuration: Duration = .milliseconds(85)
+    /// Shorter settle quiet interval used by `SpeedPreset.fastest` (~1 frame at 24 fps).
+    public static let fastestQuietDuration: Duration = .milliseconds(40)
     /// Default fraction of 64×40 cells that must change to count as a settle-resetting change (0.5%).
     public static let defaultSettleChangeFraction: Double = 0.005
     /// Default number of frames retained in the change history ring buffer.
@@ -180,7 +182,7 @@ public enum EyesGeometry {
         detail: FrameDetail,
         settings: ServiceSettings
     ) -> PixelSize {
-        let target = detail == .glance ? settings.glancePixels : settings.lookPixels
+        let target = detail == .glance ? settings.effectiveGlancePixels : settings.effectiveLookPixels
         return encodeSize(sourcePixelSize: sourcePixelSize, targetLongSide: target)
     }
 

@@ -32,8 +32,8 @@ struct CLI {
         usage: superdive <command> [options]
 
           point "<thing>" [--repeat N]       Find a target on the live screen and show the control it snaps to
-          run "<request>" [--brain claude-code|codex|antigravity|none] [--model M] [--effort E] [--cursor instant|fast|slow]
-              [--background] [--takeover off]
+          run "<request>" [--brain claude-code|codex|antigravity|none] [--speed default|fastest|custom]
+              [--model M] [--effort E] [--action-speed deliberate|balanced|fast] [--background] [--takeover off]
                                              Do a task end to end; asks y/N before risky steps
           listen [--brain …] [--language en|auto] [--audio-file f]
                                              The open mic: each committed sentence runs as a task; say "stop" to stop it
@@ -123,7 +123,10 @@ enum PointCommand {
         guard !target.isEmpty else { CLI.usage() }
         let runs = max(1, options.int("repeat", default: 1))
         var service = ServiceSettings()
-        service.lookPixels = options.int("look", default: service.lookPixels)
+        if let look = options.flags["look"].flatMap(Int.init) {
+            service.speedPreset = .custom
+            service.lookPixels = look
+        }
         let services = Services(service: service, jevKey: DevKeys.jev)
         try await services.eyes.start()
         await services.warmUp()
@@ -311,10 +314,26 @@ enum RunCommand {
             service.brain = brain
             service.brainModel = BrainFactory.defaultModel(for: brain)
         }
-        if let model = options.flags["model"] { service.brainModel = model }
-        if let effort = options.flags["effort"] { service.brainEffort = effort }
-        let cursor = options.flags["cursor"].flatMap(CursorSpeed.init(rawValue:)) ?? .instant
-        let services = Services(service: service, jevKey: DevKeys.jev, cursor: cursor)
+        if let speed = options.flags["speed"].flatMap(SpeedPreset.init(rawValue:)) {
+            service.speedPreset = speed
+        }
+        if let model = options.flags["model"] {
+            service.brainModel = model
+            service.speedPreset = .custom
+        }
+        if let effort = options.flags["effort"] {
+            service.brainEffort = effort
+            service.speedPreset = .custom
+        }
+        let actionSpeed: ActionSpeed
+        if let configured = options.flags["action-speed"].flatMap(ActionSpeed.init(rawValue:)) {
+            actionSpeed = configured
+        } else if let cursor = options.flags["cursor"].flatMap(CursorSpeed.init(rawValue:)) {
+            actionSpeed = ActionSpeed(cursorSpeed: cursor)
+        } else {
+            actionSpeed = .balanced
+        }
+        let services = Services(service: service, jevKey: DevKeys.jev, actionSpeed: actionSpeed)
         let brain = BrainChoice.make(options.flags["brain"] == "none" ? nil : service)
 
         let lines = TerminalLines()
@@ -477,7 +496,7 @@ enum BenchCommand {
                 observe.append(ms(start.duration(to: observed)))
                 jev.append(ms(observed.duration(to: .now)))
             }
-            let pixels = detail == .glance ? services.service.glancePixels : services.service.lookPixels
+            let pixels = detail == .glance ? services.service.effectiveGlancePixels : services.service.effectiveLookPixels
             print("\("\(pixels) px".padding(toLength: 9, withPad: " ", startingAt: 0))\(Int(size.width))×\(Int(size.height))  "
                   + "encode \(spread(encodes, digits: 2)) · observe p50 \(f(percentile(observe, 0.5), 1)) ms · "
                   + "jev \(spread(jev)) over \(samples)")

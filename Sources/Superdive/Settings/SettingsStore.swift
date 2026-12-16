@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import enum SuperdiveCore.ActionSpeed
 import class SuperdiveCore.Pilot
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.ServiceSettings
@@ -8,31 +9,14 @@ import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
 import struct SuperdiveCore.OnScreenTextStyle
 import struct SuperdiveCore.SoundTriggerSettings
+import enum SuperdiveCore.SpeedPreset
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveMac.CursorSpeed
 
-/// How the cursor travels to a target. Instant promises feedback (the outline), not a preview.
-extension CursorSpeed {
-    var label: String {
-        switch self {
-        case .instant: "Instant"
-        case .fast: "Fast"
-        case .slow: "Slow"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .instant: "Jumps straight to the target."
-        case .fast: "Glides there in 0.1 s."
-        case .slow: "Moves slowly enough to follow (about 0.6 s)."
-        }
-    }
-}
-
 /// App-level choices that aren't part of the Pilot or service settings.
 struct AppPreferences: Codable, Equatable, Sendable {
-    var cursorSpeed: CursorSpeed = .instant
+    /// How quickly and visibly pointer movement, clicks, typing, and key presses are paced. Balanced by default.
+    var actionSpeed: ActionSpeed = .balanced
     var listenToComputerAudio = false
     var talkShortcut: Shortcut = .talk
     var typeShortcut: Shortcut = .type
@@ -62,12 +46,27 @@ struct AppPreferences: Codable, Equatable, Sendable {
 
     static let customInstructionsLimit = 1000
 
+    private enum CodingKeys: String, CodingKey {
+        case actionSpeed
+        /// Legacy key from builds before `ActionSpeed`: migrated on decode when `actionSpeed` is absent.
+        case cursorSpeed
+        case listenToComputerAudio, talkShortcut, typeShortcut, showDebugStrip
+        case autoResume, autoResumeSeconds, voiceMode, voiceLanguage
+        case customInstructions, showInDock, panelAnchor, textStyle
+    }
+
     init() {}
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = AppPreferences()
-        cursorSpeed = try container.decodeIfPresent(CursorSpeed.self, forKey: .cursorSpeed) ?? defaults.cursorSpeed
+        if container.contains(.actionSpeed) {
+            actionSpeed = (try? container.decode(ActionSpeed.self, forKey: .actionSpeed)) ?? defaults.actionSpeed
+        } else if let legacy = try? container.decodeIfPresent(CursorSpeed.self, forKey: .cursorSpeed) {
+            actionSpeed = ActionSpeed(cursorSpeed: legacy)
+        } else {
+            actionSpeed = defaults.actionSpeed
+        }
         listenToComputerAudio = try container.decodeIfPresent(Bool.self, forKey: .listenToComputerAudio)
             ?? defaults.listenToComputerAudio
         talkShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .talkShortcut) ?? defaults.talkShortcut
@@ -85,6 +84,23 @@ struct AppPreferences: Codable, Equatable, Sendable {
         panelAnchor = (try? container.decodeIfPresent(PanelAnchor.self, forKey: .panelAnchor)) ?? defaults.panelAnchor
         // A corrupted or newer text style falls back to defaults rather than losing every other preference.
         textStyle = (try? container.decodeIfPresent(OnScreenTextStyle.self, forKey: .textStyle)) ?? defaults.textStyle
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(actionSpeed, forKey: .actionSpeed)
+        try container.encode(listenToComputerAudio, forKey: .listenToComputerAudio)
+        try container.encode(talkShortcut, forKey: .talkShortcut)
+        try container.encode(typeShortcut, forKey: .typeShortcut)
+        try container.encode(showDebugStrip, forKey: .showDebugStrip)
+        try container.encode(autoResume, forKey: .autoResume)
+        try container.encode(autoResumeSeconds, forKey: .autoResumeSeconds)
+        try container.encode(voiceMode, forKey: .voiceMode)
+        try container.encode(voiceLanguage, forKey: .voiceLanguage)
+        try container.encode(customInstructions, forKey: .customInstructions)
+        try container.encode(showInDock, forKey: .showInDock)
+        try container.encode(panelAnchor, forKey: .panelAnchor)
+        try container.encode(textStyle, forKey: .textStyle)
     }
 
     /// The custom instructions as the Brain gets them: trimmed, nil when there are none.
@@ -151,7 +167,39 @@ final class SettingsStore {
             service.brainModel = BrainFactory.defaultModel(for: harness)
         }
         let efforts = BrainFactory.efforts[harness] ?? []
-        if !efforts.isEmpty, !efforts.contains(service.brainEffort) { service.brainEffort = "low" }
+        if !efforts.isEmpty, !efforts.contains(service.brainEffort) {
+            service.brainEffort = BrainFactory.defaultEffort(for: harness)
+        }
+    }
+
+    /// Saves a custom Brain model override and switches the speed preset to `.custom`.
+    func setCustomBrainModel(_ model: String) {
+        if service.speedPreset != .custom {
+            let effectiveEffort = service.effectiveBrainEffort
+            if !effectiveEffort.isEmpty { service.brainEffort = effectiveEffort }
+            service.speedPreset = .custom
+        }
+        service.brainModel = model
+    }
+
+    /// Saves a custom Brain effort override and switches the speed preset to `.custom`.
+    func setCustomBrainEffort(_ effort: String) {
+        if service.speedPreset != .custom {
+            service.brainModel = service.effectiveBrainModel
+            service.speedPreset = .custom
+        }
+        service.brainEffort = effort
+    }
+
+    /// Saves a custom settle quiet duration and switches the speed preset to `.custom`.
+    func setCustomSettleQuietDuration(_ duration: Duration) {
+        if service.speedPreset != .custom {
+            service.brainModel = service.effectiveBrainModel
+            let effectiveEffort = service.effectiveBrainEffort
+            if !effectiveEffort.isEmpty { service.brainEffort = effectiveEffort }
+            service.speedPreset = .custom
+        }
+        service.settleQuietDuration = duration
     }
 
     func resetThresholds() {
@@ -216,7 +264,8 @@ extension Pilot: PilotSettingsTarget {}
 
 extension SettingsStore {
     var pilotSetup: PilotSetup {
-        PilotSetup(settings: pilot, instructions: app.brainInstructions, textStyle: app.textStyle)
+        PilotSetup(settings: service.effectivePilotSettings(from: pilot),
+                   instructions: app.brainInstructions, textStyle: app.textStyle)
     }
 }
 

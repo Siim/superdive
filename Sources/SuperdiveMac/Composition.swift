@@ -23,7 +23,7 @@ public final class Services: Sendable {
 
     private static let appClassCache = Mutex<[AppClassKey: AppClass]>([:])
 
-    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed = .instant,
+    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, actionSpeed: ActionSpeed = .balanced,
                 jevTransport: any HTTPTransport = URLSessionTransport()) {
         self.service = service
         eyes = ScreenCaptureEyes(settings: service)
@@ -31,9 +31,15 @@ public final class Services: Sendable {
         apps = .shared
         let brake = ActionBrake()
         self.brake = brake
-        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: cursor, brake: brake)
+        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: jevTransport)
         reflexes = JevReflexes(client: jev)
+    }
+
+    public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed,
+                            jevTransport: any HTTPTransport = URLSessionTransport()) {
+        self.init(service: service, jevKey: jevKey, actionSpeed: ActionSpeed(cursorSpeed: cursor),
+                  jevTransport: jevTransport)
     }
 
     /// Cached `AppClassifier.appClass` lookup so diagnostic logging doesn't re-read app Info.plists on every event.
@@ -67,7 +73,7 @@ public final class Services: Sendable {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage),
-              settings: settings)
+              settings: service.effectivePilotSettings(from: settings))
     }
 
     /// A macOS `Stage` over these foreground adapters for background mode (`superdive run --background`).
@@ -86,8 +92,7 @@ public final class Services: Sendable {
 public enum BrainChoice {
     public static func make(_ service: ServiceSettings?) -> any Brain {
         guard let service else { return NoBrain(reason: "Started with --brain none.") }
-        return BrainFactory.make(kind: service.brain, model: service.brainModel, effort: service.brainEffort,
-                                 runner: FoundationProcessRunner())
+        return BrainFactory.make(settings: service, runner: FoundationProcessRunner())
     }
 }
 

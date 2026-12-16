@@ -197,7 +197,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     public convenience init(
         settings: ServiceSettings = ServiceSettings(),
         jpegQuality: Float = EyesLimits.defaultQuality,
-        quietDuration: Duration = EyesLimits.defaultQuietDuration,
+        quietDuration: Duration? = nil,
         excludeOwnWindows: Bool = true
     ) {
         self.init(
@@ -212,12 +212,16 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     internal init(
         settings: ServiceSettings = ServiceSettings(),
         jpegQuality: Float = EyesLimits.defaultQuality,
-        quietDuration: Duration = EyesLimits.defaultQuietDuration,
+        quietDuration: Duration? = nil,
         system: any DisplaySystem,
         installSystemObservers: Bool = false
     ) {
         self.settings = settings
-        let settleConfig = SettleConfig(quietDuration: quietDuration)
+        let effectiveQuiet = quietDuration ?? settings.effectiveSettleQuietDuration
+        let settleConfig = SettleConfig(
+            quietDuration: effectiveQuiet,
+            minIdleConfirmationLag: min(.milliseconds(35), effectiveQuiet)
+        )
         let store = FrameStore(settleConfig: settleConfig)
         let encoder = HardwareJPEGEncoder(quality: jpegQuality)
         let captureQueue = DispatchQueue(
@@ -881,7 +885,9 @@ private actor StreamLifecycle {
         let glance = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .glance, settings: settings)
         let look = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .look, settings: settings)
         try? encoder.warmUp(width: glance.width, height: glance.height)
-        try? encoder.warmUp(width: look.width, height: look.height)
+        if look != glance {
+            try? encoder.warmUp(width: look.width, height: look.height)
+        }
     }
 
     private func installObservers() {
