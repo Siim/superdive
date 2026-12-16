@@ -94,6 +94,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
     private let apps: any AppCatalog
     private let resolveAppURL: (@Sendable (String) async -> URL?)?
     private let eyes: (any Eyes)?
+    private let simulatedClick: SimulatedBackgroundClick?
     private let frontmostTracker: FrontmostPIDTracker?
     private let userPIDsProvider: (@Sendable () async -> Set<Int32>)?
     private let ownPID: Int32
@@ -110,6 +111,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         brake: ActionBrake? = nil,
         clipboard: AgentClipboard = AgentClipboard(),
         config: Config = Config(),
+        simulatedClick: SimulatedBackgroundClick? = nil,
         userPIDs: (@Sendable () async -> Set<Int32>)? = nil,
         onFocusStolen: (@Sendable (FocusTheft) -> Void)? = nil
     ) {
@@ -128,6 +130,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             eyes: eyes,
             brake: brake,
             clipboard: clipboard,
+            simulatedClick: simulatedClick,
             frontmostTracker: tracker,
             userPIDs: userPIDs,
             ownPID: AX.ownPID,
@@ -151,6 +154,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         eyes: (any Eyes)? = nil,
         brake: ActionBrake? = nil,
         clipboard: AgentClipboard = AgentClipboard(),
+        simulatedClick: SimulatedBackgroundClick? = nil,
         frontmostTracker: FrontmostPIDTracker? = nil,
         userPIDs: (@Sendable () async -> Set<Int32>)? = nil,
         ownPID: Int32 = ProcessInfo.processInfo.processIdentifier,
@@ -169,6 +173,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         self.eyes = eyes
         self.brake = brake
         self.clipboard = clipboard
+        self.simulatedClick = simulatedClick
         self.frontmostTracker = frontmostTracker
         self.userPIDsProvider = userPIDs
         self.ownPID = ownPID
@@ -310,8 +315,9 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         }
     }
 
-    /// Grounding-based click: uses `axPress` when the point resolves to a safe pressable control; otherwise throws
-    /// `NeedsForeground` (no posted mouse clicks in BG5; right-click and double-click always ask).
+    /// Grounding-based click: uses `axPress` when the point resolves to a safe pressable control; otherwise delegates
+    /// to opt-in BG6 `SimulatedBackgroundClick` (when configured and enabled) or throws `NeedsForeground`. Right-click
+    /// and double-click always ask for foreground.
     private func click(at point: CGPoint, button: MouseButton, count: Int) async throws {
         try checkStaticGuard()
         if button == .right { throw NeedsForeground(reason: BackgroundPolicy.Reason.rightClick) }
@@ -320,10 +326,31 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             throw SuperdiveError.invalidOutput("a click point off the screen")
         }
         try await checkTargetNotUsers()
-        guard let element = await accessibility.actionableElement(at: point) else {
+        let element = await accessibility.actionableElement(at: point)
+        if let element, element.actions.contains("AXPress") {
+            try await press(element)
+            return
+        }
+        guard let simulatedClick else {
+            if let element {
+                try await press(element)
+                return
+            }
             throw NeedsForeground(reason: BackgroundPolicy.Reason.nativeClick)
         }
-        try await press(element)
+        let resolvedClass = appClass ?? AppClassifier.appClass(of: target.app, sensitiveApps: config.sensitiveApps)
+        let shape = element.map { ElementShape.of($0) }
+        let isKey = (await accessibility.isKeyWindow()) ?? false
+        let request = SimulatedBackgroundClickRequest(
+            target: target,
+            appClass: resolvedClass,
+            point: point,
+            verificationRegion: element?.frame,
+            elementShape: shape,
+            isKeyWindow: isKey
+        )
+        try await simulatedClick.click(request)
+        try await checkPostActionFocus()
     }
 
     // MARK: - Technique: axMenuItem

@@ -344,7 +344,8 @@ enum RunCommand {
         let diagnostics = DiagnosticLog.shared
         var pilotSettings = PilotSettings()
         pilotSettings.backgroundMode = options.background
-        let stage: (any Stage)? = options.background ? services.stage(sensitiveApps: pilotSettings.sensitiveApps) : nil
+        let frozenPilotSettings = pilotSettings
+        let stage: (any Stage)? = options.background ? services.stage(settings: { frozenPilotSettings }) : nil
         let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor),
                                    settings: pilotSettings, diagnostics: diagnostics, stage: stage)
 

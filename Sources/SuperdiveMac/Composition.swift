@@ -14,6 +14,8 @@ public final class Services: Sendable {
     public let jev: JevClient
     public let reflexes: JevReflexes
     public let service: ServiceSettings
+    /// Session-scoped self-test cache for opt-in BG6 simulated native background clicks (runs lazily on first attempt).
+    private let backgroundClickSelfTest: SimulatedBackgroundClickSelfTest
 
     private struct AppClassKey: Hashable {
         var pid: Int32
@@ -34,6 +36,8 @@ public final class Services: Sendable {
         hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: jevTransport)
         reflexes = JevReflexes(client: jev)
+        backgroundClickSelfTest = SimulatedBackgroundClickSelfTest(poster: LivePrivateClickPoster(),
+                                                                   runner: FixtureSelfTestRunner())
     }
 
     public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed,
@@ -77,15 +81,42 @@ public final class Services: Sendable {
               settings: service.effectivePilotSettings(from: settings))
     }
 
-    /// A macOS `Stage` over these foreground adapters for background mode (`superdive run --background`).
-    public func stage(sensitiveApps: [String] = PilotSettings.builtInSensitiveApps,
+    /// A macOS `Stage` over these foreground adapters for background mode (BG5 `BackgroundHands` + opt-in BG6
+    /// `SimulatedBackgroundClick` + BG7 `MacStage`). Background mode stays off unless `PilotSettings.backgroundModeEnabled`
+    /// is turned on, and private background clicks stay off unless `PilotSettings.allowPrivateBackgroundClicks` is on.
+    public func stage(settings: @escaping @Sendable () -> PilotSettings = { PilotSettings() },
+                      sensitiveApps: [String]? = nil,
                       eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
-                      backgroundHands: @escaping MacStage.BackgroundHandsFactory = { _, _, _ in
-                          MacStage.defaultUnavailableHands
-                      }) -> MacStage {
-        MacStage(foregroundEyes: eyes ?? self.eyes, foregroundAccessibility: accessibility,
-                 foregroundHands: hands ?? self.hands, service: service, sensitiveApps: sensitiveApps,
-                 backgroundHands: backgroundHands)
+                      backgroundHands: MacStage.BackgroundHandsFactory? = nil) -> MacStage {
+        let initialSensitive = sensitiveApps ?? settings().sensitiveApps
+        let targetFinder = TargetFinder()
+        let brake = self.brake
+        let selfTest = self.backgroundClickSelfTest
+        let factory: MacStage.BackgroundHandsFactory = backgroundHands ?? { target, scoped, windowEyes in
+            let liveSensitive = sensitiveApps ?? settings().sensitiveApps
+            let appClass = AppClassifier.appClass(of: target.app, sensitiveApps: liveSensitive)
+            let userPIDs: @Sendable () async -> Set<Int32> = { await targetFinder.userPIDs() }
+            let simulatedClick = SimulatedBackgroundClick(
+                eyes: windowEyes,
+                accessibility: scoped,
+                settings: settings,
+                selfTest: selfTest,
+                userPIDs: userPIDs
+            )
+            return BackgroundHands(
+                target: target,
+                accessibility: scoped,
+                appClass: appClass,
+                eyes: windowEyes,
+                brake: brake,
+                config: BackgroundHands.Config(sensitiveApps: liveSensitive),
+                simulatedClick: simulatedClick,
+                userPIDs: userPIDs
+            )
+        }
+        return MacStage(foregroundEyes: eyes ?? self.eyes, foregroundAccessibility: accessibility,
+                        foregroundHands: hands ?? self.hands, service: service, sensitiveApps: initialSensitive,
+                        targetFinder: targetFinder, backgroundHands: factory)
     }
 }
 

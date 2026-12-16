@@ -420,7 +420,11 @@ private func notes(_ rig: PilotRig) -> [String] {
             trailer.open()
         }
         #expect(await rig.run("go ahead and send it now") == .done("Recovered safely."))
-        #expect(rig.guardian.modes.get().isEmpty, "dead carried turn never reached Guard")
+        // With fast streamed review cards (G11), the review card opens immediately in explicit mode and is withdrawn
+        // as soon as the carried turn dies before its trailer; the risky action never fires and the fallback recovers.
+        #expect(rig.guardian.modes.get().allSatisfy { $0 == .explicit })
+        #expect(rig.events.get().contains { if case .confirmWithdrawn = $0 { true } else { false } },
+                "dying turn withdraws any streamed review card")
         #expect(rig.hands.actions.get().isEmpty)
         #expect(brain.opened == 2)
         #expect(brain.closedAtOpen.get() == [[], [true]])
@@ -561,7 +565,7 @@ private func notes(_ rig: PilotRig) -> [String] {
             "Task: select everything and then bold it\n\nNew follow-up task from the user (the previous task finished)."))
         #expect(first.image(1) != nil)
         let replanPrompt = try #require(first.prompt(2))
-        #expect(replanPrompt.contains("- Done: Press cmd+b"))
+        #expect(replanPrompt.contains("] Done: Press cmd+b"))
         #expect(!replanPrompt.contains("Press cmd+a"))
 
         // Process 1 dies while idle -> Task 3 seamlessly falls back to process 2 with recent recap.

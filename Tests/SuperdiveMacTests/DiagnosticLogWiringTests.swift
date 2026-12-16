@@ -25,7 +25,8 @@ import Testing
         let controller = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
         #expect(controller.text.contains("diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared"))
         #expect(controller.text.contains("diagnostics: diagnostics"))
-        #expect(controller.text.contains("pilot.run(text, asked: asked, task: task, sessionKind: sessionKind)"))
+        #expect(controller.text.contains("pilot.run(text, asked: asked, task: task, origin: origin,"))
+        #expect(controller.text.contains("isContinuation: isContinuation, sessionKind: sessionKind)"))
         for kind in [".appTyped", ".appVoice", ".appCorrection", ".appContinuation", ".appRetry"] {
             #expect(controller.text.contains(kind), "LiveSessionController missing session kind \(kind)")
         }
@@ -41,14 +42,14 @@ import Testing
         let runBody = try #require(cli.body(of: "enum RunCommand"))
         #expect(runBody.contains("DiagnosticLog.shared"))
         #expect(runBody.contains("diagnostics: diagnostics"))
-        #expect(runBody.contains("pilot.run(request, sessionKind: .cliRun)"))
+        #expect(runBody.contains("pilot.run(request, origin: .cli, sessionKind: .cliRun)"))
         #expect(runBody.contains("diagnostics.flushSync()"))
 
         let listen = try AppSource("Sources/superdive-cli/ListenCommand.swift")
         let listenBody = try #require(listen.body(of: "enum ListenCommand"))
         #expect(listenBody.contains("DiagnosticLog.shared"))
         #expect(listenBody.contains("diagnostics: diagnostics"))
-        #expect(listenBody.contains("pilot.run(heard, sessionKind: .cliListen)"))
+        #expect(listenBody.contains("pilot.run(heard, origin: .openMic, sessionKind: .cliListen)"))
         #expect(listenBody.contains("diagnostics.flushSync()"))
     }
 }

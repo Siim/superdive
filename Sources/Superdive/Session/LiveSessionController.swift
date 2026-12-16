@@ -232,6 +232,16 @@ final class LiveSessionController: SessionController {
         get { hudFocusBox.value }
         set { hudFocusBox.value = newValue }
     }
+    /// Thread-safe mirror of `settings.pilot`, read by `MacStage`/`SimulatedBackgroundClick` when background mode runs.
+    private final class PilotSettingsBox: Sendable {
+        private let storage: Mutex<PilotSettings>
+        init(_ initial: PilotSettings) { storage = Mutex(initial) }
+        var value: PilotSettings {
+            get { storage.withLock { $0 } }
+            set { storage.withLock { $0 = newValue } }
+        }
+    }
+    @ObservationIgnored private let pilotSettingsBox: PilotSettingsBox
     /// Bumped on every `setHUDFocused` transition so a stale release task cannot undo a subsequent open.
     @ObservationIgnored private var hudFocusGeneration = 0
     /// In-flight live steer delivery to `Pilot`: `setHUDFocused(false)` awaits it first so held stale keyboard steps
@@ -259,6 +269,7 @@ final class LiveSessionController: SessionController {
          warmUpServices: @escaping @Sendable (Services) async -> Void = { _ = await $0.warmUp() },
          diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared) {
         self.settings = settings
+        self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
         self.keys = keys
         brainOption = brain
         self.makeBrain = makeBrain
@@ -350,14 +361,14 @@ final class LiveSessionController: SessionController {
             lastWarmConfig = next
             self.invalidateWarmSession()
         }
-        // Keep TakeoverMonitor and any live Pilot synced with `Keep focus in Superdive` and the Type shortcut.
+        // Keep TakeoverMonitor, background-mode settings mirror, and any live Pilot synced with `settings.pilot` and the Type shortcut.
         observeChanges { [weak self] in
             guard let self else { return }
-            _ = self.settings.pilot.keepFocus
+            let updated = self.settings.pilot
+            self.pilotSettingsBox.value = updated
             _ = self.settings.app.typeShortcut
             self.updateMonitor()
             if let pilot = self.engine?.pilot {
-                let updated = self.settings.pilot
                 Task { await pilot.update(updated) }
             }
         }
@@ -1702,6 +1713,7 @@ final class LiveSessionController: SessionController {
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
              makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              diagnostics: (any DiagnosticSink)?, memory: any MemoryStoring,
+             readPilotSettings: @escaping @Sendable () -> PilotSettings,
              isHUDFocused: @escaping @Sendable () -> Bool,
              beforeAction: @escaping @Sendable (Action) async -> Bool,
              afterAction: @escaping @Sendable (Action) async -> Void) {
@@ -1712,8 +1724,9 @@ final class LiveSessionController: SessionController {
             eyes = TaskEyes(services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction, afterAction: afterAction)
             brain = makeBrain(config.brainOff ? nil : config.service)
+            let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
-                                   memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics)
+                                   memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage)
         }
 
         /// Only ever between tasks. Stopping the Pilot drops a plan it made ahead. Its events aren't cut off: the
@@ -1741,9 +1754,12 @@ final class LiveSessionController: SessionController {
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let hudFocusBox = self.hudFocusBox
+        let pilotSettingsBox = self.pilotSettingsBox
+        pilotSettingsBox.value = settings.pilot
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
                            makeBrain: makeBrain, jevTransport: jevTransport,
                            diagnostics: diagnostics, memory: settings.memoryStore,
+                           readPilotSettings: { [pilotSettingsBox] in pilotSettingsBox.value },
                            isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true },
                            afterAction: { [weak self] action in await self?.afterAction(action) })
