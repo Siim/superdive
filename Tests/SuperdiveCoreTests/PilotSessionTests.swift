@@ -71,7 +71,7 @@ enum TurnDeath: String, CaseIterable, Sendable {
         #expect(await run(rig) == .done("ok"))
         let first = ["Done: Press cmd+a", dialogLine]
         let second = ["Done: Press cmd+b", "Done: Press cmd+c", "Done: Press cmd+d", dialogLine]
-        #expect(brain.requests.get().map(\.history) == [[], first, first + second])
+        #expect(brain.requests.get().map { $0.history.map(\.text) } == [[], first, first + second])
         #expect(brain.opened == 1)
     }
 
@@ -106,7 +106,7 @@ enum TurnDeath: String, CaseIterable, Sendable {
         // The fresh session gets everything, including what the old one already sent.
         let reason = brain.requests.get().last?.replanReason ?? ""
         #expect(reason.contains(death.reason))
-        #expect(sessions.last?.requests.get().first?.history
+        #expect(sessions.last?.requests.get().first?.history.map(\.text)
                 == [dialogLine, "Done: Press cmd+a", "The plan broke off: \(reason)"])
     }
 
@@ -197,7 +197,7 @@ enum TurnDeath: String, CaseIterable, Sendable {
         #expect(brain.closedAtOpen.get() == [[], [true]])
         #expect(sessions.map { $0.requests.get().count } == [1, 1])
         // The fresh session gets the whole history, and the continuation's own reason.
-        #expect(sessions.last?.requests.get().first?.history == ["Done: Press cmd+a"])
+        #expect(sessions.last?.requests.get().first?.history.map(\.text) == ["Done: Press cmd+a"])
         #expect(sessions.last?.requests.get().first?.replanReason == Pilot.continueReason)
     }
 
@@ -221,6 +221,6 @@ enum TurnDeath: String, CaseIterable, Sendable {
         #expect(brain.opened == 2)
         #expect(brain.closedAtOpen.get() == [[], [true]])
         #expect(brain.sessions.get().map { $0.requests.get().count } == [1, 1])
-        #expect(brain.sessions.get().last?.requests.get().first?.history == [dialogLine])
+        #expect(brain.sessions.get().last?.requests.get().first?.history.map(\.text) == [dialogLine])
     }
 }

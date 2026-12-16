@@ -229,7 +229,9 @@ public enum BrainPrompt {
         if !request.history.isEmpty {
             sections.append(historySection(request.history, title: "History (oldest first"))
         }
-        if let reason = reasonSection(request.replanReason) { sections.append(reason) }
+        if let reason = reasonSection(request.replanReason, screenUnchanged: request.screenUnchanged) {
+            sections.append(reason)
+        }
         if let heard = heardSection(request.heard) { sections.append(heard) }
         sections.append(screenshotNote(screenshotAttached, imageSize: imageSize))
         sections.append(closing(format))
@@ -238,13 +240,20 @@ public enum BrainPrompt {
 
     /// A follow-up message on a session that already has the task and earlier context: only what changed.
     /// `newHistory` holds the lines added since the last message; `heard` is nil unless it changed.
-    public static func followUp(for request: BrainRequest, newHistory: [String], heard: String?, taskChanged: Bool,
+    public static func followUp(for request: BrainRequest, newHistory: [HistoryEntry], heard: String?, taskChanged: Bool,
                                 screenshotAttached: Bool, imageSize: CGSize? = nil) -> String {
         var sections: [String] = []
         if taskChanged { sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters)) }
         if case .background(let target) = request.venue { sections.append(backgroundSection(target)) }
-        sections.append(reasonSection(request.replanReason)
-            ?? "Continue: the steps from your last answer ran. Plan the next steps from the current screen.")
+        if let reason = reasonSection(request.replanReason, screenUnchanged: request.screenUnchanged) {
+            sections.append(reason)
+        } else {
+            var continuation = "Continue: the steps from your last answer ran. Plan the next steps from the current screen."
+            if let unchanged = screenUnchangedNote(request.screenUnchanged) {
+                continuation += "\nTiming: " + unchanged + "."
+            }
+            sections.append(continuation)
+        }
         sections += screenSections(request.observation, venue: request.venue,
                                    missing: "No new observation of the screen is available.",
                                    imageSize: screenshotAttached ? imageSize : nil)
@@ -382,16 +391,38 @@ public enum BrainPrompt {
         return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func historySection(_ history: [String], title: String) -> String {
-        let lines = history.suffix(maxHistoryLines).map { "- " + untrustedLine($0, limit: maxHistoryLineCharacters) }
+    static func historySection(_ history: [HistoryEntry], title: String) -> String {
+        let lines = history.suffix(maxHistoryLines).map { entry in
+            "- [\(elapsedTag(entry.elapsed))] " + untrustedLine(entry.text, limit: maxHistoryLineCharacters)
+        }
         let dropped = history.count - lines.count
         return title + (dropped > 0 ? ", \(dropped) earlier lines omitted" : "") + "):\n" + lines.joined(separator: "\n")
     }
 
-    static func reasonSection(_ reason: String?) -> String? {
+    /// Active elapsed seconds since task start, e.g. `"+2.4s"`. Clamps negative values to `"+0.0s"`.
+    static func elapsedTag(_ duration: Duration) -> String {
+        let clamped = max(.zero, duration)
+        let tenths = Int(((Double(clamped.components.seconds) * 10.0)
+                          + (Double(clamped.components.attoseconds) / 1e17)).rounded())
+        return "+\(tenths / 10).\(tenths % 10)s"
+    }
+
+    /// `"screen unchanged for N s"` when `duration` is at least 1 s, nil otherwise.
+    static func screenUnchangedNote(_ duration: Duration?) -> String? {
+        guard let duration, duration >= .seconds(1) else { return nil }
+        let seconds = Int((Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18).rounded())
+        guard seconds >= 1 else { return nil }
+        return "screen unchanged for \(seconds) s"
+    }
+
+    static func reasonSection(_ reason: String?, screenUnchanged: Duration? = nil) -> String? {
         guard let reason = reason.map({ untrustedLine($0, limit: maxReasonCharacters) }), !reason.isEmpty else { return nil }
-        return "Re-plan reason: " + reason
-            + "\nPlan the remaining steps from the current screen. Don't repeat steps that already worked."
+        var text = "Re-plan reason: " + reason
+        if let unchanged = screenUnchangedNote(screenUnchanged) {
+            text += "\nTiming: " + unchanged + "."
+        }
+        text += "\nPlan the remaining steps from the current screen. Don't repeat steps that already worked."
+        return text
     }
 
     /// The user's custom instructions (Settings), as trusted standing preferences. Lines are kept (it is a multi-line

@@ -15,6 +15,21 @@ final class Locked<Value>: @unchecked Sendable {
 let testDisplay = CGRect(x: 0, y: 0, width: 1000, height: 1000)
 let testApp = AppInfo(name: "TestApp", bundleID: "com.example.test", pid: 42)
 
+/// A deterministic clock for unit tests.
+final class FakeClock: Sendable {
+    private let current: Locked<ContinuousClock.Instant>
+
+    init(start: ContinuousClock.Instant = .now) {
+        current = Locked(start)
+    }
+
+    func now() -> ContinuousClock.Instant { current.get() }
+
+    func advance(by duration: Duration) {
+        current.mutate { $0 += duration }
+    }
+}
+
 final class FakeEyes: Eyes, @unchecked Sendable {
     let sequence = Locked<UInt64>(0)
     let observeCount = Locked(0)
@@ -23,6 +38,18 @@ final class FakeEyes: Eyes, @unchecked Sendable {
     let app = Locked<AppInfo?>(testApp)
     /// The detail asked for each frame, by sequence.
     let details = Locked<[UInt64: FrameDetail]>([:])
+    /// Monotonically bumped by `markScreenChanged()` to simulate pixels changing between observations.
+    let screenChangeSequence = Locked<UInt64>(0)
+    let now: @Sendable () -> ContinuousClock.Instant
+
+    init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        self.now = now
+    }
+
+    /// Simulates a visual change on screen so subsequent observations report a newer `Frame.lastChangeSequence`.
+    func markScreenChanged() {
+        screenChangeSequence.mutate { $0 += 1 }
+    }
 
     /// While set, every look throws it, as capture that isn't running does.
     let failure = Locked<SuperdiveError?>(nil)
@@ -73,8 +100,9 @@ final class FakeEyes: Eyes, @unchecked Sendable {
             displayID = nil
             displays = []
         }
-        let frame = Frame(sequence: next, capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
-                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: displayFrame, displayID: displayID)
+        let frame = Frame(sequence: next, capturedAt: now(), image: Data([0xFF, 0xD8]), format: .jpeg,
+                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: displayFrame, displayID: displayID,
+                          lastChangeSequence: screenChangeSequence.get())
         return Observation(frame: frame, app: app.get(), displays: displays)
     }
 
@@ -86,8 +114,9 @@ final class FakeEyes: Eyes, @unchecked Sendable {
     }
 
     func crop(_ region: CGRect) async throws -> Frame {
-        Frame(sequence: sequence.get(), capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
-              pixelSize: CGSize(width: 600, height: 600), displayFrame: region)
+        Frame(sequence: sequence.get(), capturedAt: now(), image: Data([0xFF, 0xD8]), format: .jpeg,
+              pixelSize: CGSize(width: 600, height: 600), displayFrame: region,
+              lastChangeSequence: screenChangeSequence.get())
     }
 
     /// Runs whenever `changed` answers true.
@@ -284,7 +313,7 @@ struct FakeApps: AppCatalog {
 
 /// Builds a Pilot over fakes with fast timeouts.
 struct PilotRig {
-    let eyes = FakeEyes()
+    let eyes: FakeEyes
     let ax = FakeAccessibility()
     let reflexes: ScriptedReflexes
     let brain: ScriptedBrain
@@ -294,13 +323,20 @@ struct PilotRig {
     let events = Locked<[PilotEvent]>([])
 
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
-         memory: (any MemoryStoring)? = nil, configure: (inout PilotSettings) -> Void = { _ in }) {
-        self.init(reflexes: reflexes, plans: plans, brain: brain, memory: memory, now: { .now }, configure: configure)
+         memory: (any MemoryStoring)? = nil, clock: FakeClock? = nil,
+         configure: (inout PilotSettings) -> Void = { _ in }) {
+        let now: @Sendable () -> ContinuousClock.Instant = if let clock {
+            { clock.now() }
+        } else {
+            { .now }
+        }
+        self.init(reflexes: reflexes, plans: plans, brain: brain, memory: memory, now: now, configure: configure)
     }
 
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
          memory: (any MemoryStoring)? = nil, now: @escaping @Sendable () -> ContinuousClock.Instant,
          configure: (inout PilotSettings) -> Void = { _ in }) {
+        self.eyes = FakeEyes(now: now)
         self.reflexes = reflexes
         self.brain = ScriptedBrain(plans)
         var settings = PilotSettings()

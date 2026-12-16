@@ -26,6 +26,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
         var pixelBuffer: SendablePixelBuffer
         var bufferSize: PixelSize
         var displayFrame: CGRect
+        var lastChangeSequence: UInt64
     }
 
     private struct State {
@@ -160,7 +161,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
         let size = EyesGeometry.encodeSize(sourcePixelSize: stored.bufferSize.cgSize, detail: detail, settings: settings)
         let (jpeg, _) = try encoder.encode(stored.pixelBuffer, targetWidth: size.width, targetHeight: size.height)
         let frame = Frame(sequence: stored.sequence, capturedAt: stored.capturedAt, image: jpeg, format: .jpeg,
-                          pixelSize: size.cgSize, displayFrame: stored.displayFrame)
+                          pixelSize: size.cgSize, displayFrame: stored.displayFrame,
+                          lastChangeSequence: stored.lastChangeSequence)
         return Observation(frame: frame, app: target.app, elements: [])
     }
 
@@ -204,7 +206,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
                                                targetWidth: plan.encodedPixelSize.width,
                                                targetHeight: plan.encodedPixelSize.height)
         return Frame(sequence: stored.sequence, capturedAt: stored.capturedAt, image: jpeg, format: .jpeg,
-                     pixelSize: plan.encodedPixelSize.cgSize, displayFrame: plan.coveredDisplayFrame)
+                     pixelSize: plan.encodedPixelSize.cgSize, displayFrame: plan.coveredDisplayFrame,
+                     lastChangeSequence: stored.lastChangeSequence)
     }
 
     /// Whether anything in `region` (global points; nil: anywhere in the window) changed in the window's captures
@@ -320,7 +323,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
             state.captureTimes.record(Self.milliseconds(took))
             state.shotTimes.record(Self.milliseconds(shotTook))
             let stored = Stored(sequence: sequence, capturedAt: began, pixelBuffer: shot.pixelBuffer,
-                                bufferSize: shot.bufferSize, displayFrame: frame)
+                                bufferSize: shot.bufferSize, displayFrame: frame,
+                                lastChangeSequence: state.history.lastAnyChangeSequence)
             state.latest = stored
             return stored
         }

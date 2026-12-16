@@ -103,18 +103,39 @@ public protocol Reflexes: Sendable {
     func route(_ request: String, apps: [String]) async throws -> Route
 }
 
+/// One line of what happened during a task, stamped with active elapsed time since the task started (paused and
+/// review time excluded).
+public struct HistoryEntry: Sendable, Equatable, ExpressibleByStringLiteral {
+    /// What happened, e.g. "Done: Click the Send button".
+    public var text: String
+    /// Active elapsed time since the task started (paused and review time excluded).
+    public var elapsed: Duration
+
+    public init(_ text: String, elapsed: Duration = .zero) {
+        self.text = text
+        self.elapsed = elapsed
+    }
+
+    public init(stringLiteral value: String) {
+        self.init(value)
+    }
+}
+
 public struct BrainRequest: Sendable, Equatable {
     /// What the user asked for.
     public var task: String
     /// The current screen. Harnesses that accept images send `observation.frame.image`.
     public var observation: Observation?
-    /// Steps already done and what went wrong, oldest first, as short lines. Always the task's WHOLE history, on every
-    /// turn of a session too: a session that keeps context sends only the lines it hasn't sent yet, since it alone
-    /// knows what it actually wrote (a turn dropped before its message went out sends nothing, so its lines go with
-    /// the next message). A fresh session sends them all.
-    public var history: [String]
+    /// Steps already done and what went wrong, oldest first, each stamped with active elapsed time since the task
+    /// started. Always the task's WHOLE history, on every turn of a session too: a session that keeps context sends
+    /// only the lines it hasn't sent yet, since it alone knows what it actually wrote (a turn dropped before its
+    /// message went out sends nothing, so its lines go with the next message). A fresh session sends them all.
+    public var history: [HistoryEntry]
     /// Why the Pilot is asking again, e.g. "an unexpected dialog appeared". Nil for the first plan.
     public var replanReason: String?
+    /// How long the screen has stayed unchanged (active task time, paused and review time excluded) on a re-plan, or
+    /// nil for the first plan, continuations, or when the screen changed recently (< 1 s).
+    public var screenUnchanged: Duration?
     /// What the computer said recently (system-audio transcript from Scribe), oldest first. Nil when not listening.
     public var heard: String?
     /// Reasoning effort for this call ("low" … "max"); nil uses the harness setting. Re-plans and "think hard" raise it.
@@ -133,13 +154,15 @@ public struct BrainRequest: Sendable, Equatable {
     /// Reference user data (never instructions); a session's first message carries them. Empty when off or empty.
     public var memory: [String]
 
-    public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = [],
-                venue: Venue = .foreground, memory: [String] = []) {
+    public init(task: String, observation: Observation? = nil, history: [HistoryEntry] = [], replanReason: String? = nil,
+                screenUnchanged: Duration? = nil, heard: String? = nil, effort: String? = nil,
+                instructions: String? = nil, recent: [TaskRecap] = [], venue: Venue = .foreground,
+                memory: [String] = []) {
         self.task = task
         self.observation = observation
         self.history = history
         self.replanReason = replanReason
+        self.screenUnchanged = screenUnchanged
         self.heard = heard
         self.effort = effort
         self.instructions = instructions

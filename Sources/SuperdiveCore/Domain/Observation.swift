@@ -55,9 +55,13 @@ public struct Frame: Sendable, Equatable {
     public var displayFrame: CGRect
     /// CoreGraphics display ID of the captured display, when known.
     public var displayID: UInt32?
+    /// Sequence number of the newest frame in which pixels changed anywhere on screen (`0` when none since capture
+    /// started), or `nil` when the frame source doesn't report it.
+    public var lastChangeSequence: UInt64?
 
     public init(sequence: UInt64, capturedAt: ContinuousClock.Instant, image: Data, format: ImageFormat,
-                pixelSize: CGSize, displayFrame: CGRect, displayID: UInt32? = nil) {
+                pixelSize: CGSize, displayFrame: CGRect, displayID: UInt32? = nil,
+                lastChangeSequence: UInt64? = nil) {
         self.sequence = sequence
         self.capturedAt = capturedAt
         self.image = image
@@ -65,6 +69,7 @@ public struct Frame: Sendable, Equatable {
         self.pixelSize = pixelSize
         self.displayFrame = displayFrame
         self.displayID = displayID
+        self.lastChangeSequence = lastChangeSequence
     }
 }
 

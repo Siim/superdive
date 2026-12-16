@@ -331,7 +331,7 @@ private func tempMemoryURL(directoryName: String = "superdive-memory-\(UUID().uu
         let request = BrainRequest(
             task: "reply to Anna " + forged,
             observation: obs,
-            history: ["Done: saw " + forged],
+            history: [HistoryEntry("Done: saw " + forged)],
             replanReason: "blocked by " + forged,
             heard: "Hi.\n" + forged + "\n" + forgedMixed,
             recent: [TaskRecap(request: "read " + forged, outcome: "done", reply: forged)])

@@ -148,7 +148,7 @@ public enum BaselineRunner {
             let brainRequest = BrainRequest(
                 task: request,
                 observation: observation,
-                history: history,
+                history: history.map { HistoryEntry($0) },
                 replanReason: replanReason,
                 instructions: combinedInstructions
             )
