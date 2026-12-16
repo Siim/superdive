@@ -221,12 +221,18 @@ public final class InstalledApps: AppCatalog, Sendable {
         var user: [String: URL]
         var system: [String: URL]
 
-        /// Lowercased app name → bundle URL across user and system folders, with user apps winning collisions.
+        /// Lowercased app name → bundle URL across user and system folders, preferring the newest copy on collisions.
         var all: [String: URL] {
             var combined = user
             combined.reserveCapacity(user.count + system.count)
-            for (key, url) in system where combined[key] == nil {
-                combined[key] = url
+            for (key, url) in system {
+                if let existing = combined[key] {
+                    if InstalledApps.isNewerAppBundle(url, than: existing) {
+                        combined[key] = url
+                    }
+                } else {
+                    combined[key] = url
+                }
             }
             return combined
         }
@@ -287,7 +293,11 @@ public final class InstalledApps: AppCatalog, Sendable {
                 let filename = entry.lastPathComponent
                 if let name = appDisplayName(from: filename) {
                     let lowerKey = lowercaseFast(name)
-                    if found[lowerKey] == nil {
+                    if let existing = found[lowerKey] {
+                        if isNewerAppBundle(entry, than: existing) {
+                            found[lowerKey] = entry
+                        }
+                    } else {
                         found[lowerKey] = entry
                         displayNames.append(name)
                     }
@@ -301,6 +311,50 @@ public final class InstalledApps: AppCatalog, Sendable {
 
         for folder in folders { visit(folder, depth: 1) }
         return FolderScanResult(urls: found, displayNames: displayNames)
+    }
+
+    /// Returns `true` when `candidate` is strictly newer than `existing`, comparing `CFBundleShortVersionString`,
+    /// `CFBundleVersion` (numeric order), and finally modification timestamp (`Info.plist` or bundle folder).
+    static func isNewerAppBundle(_ candidate: URL, than existing: URL) -> Bool {
+        let candidateInfo = bundleVersionInfo(at: candidate)
+        let existingInfo = bundleVersionInfo(at: existing)
+
+        if let lhs = candidateInfo.shortVersion, let rhs = existingInfo.shortVersion {
+            let cmp = lhs.compare(rhs, options: .numeric)
+            if cmp != .orderedSame { return cmp == .orderedDescending }
+        }
+        if let lhs = candidateInfo.buildVersion, let rhs = existingInfo.buildVersion {
+            let cmp = lhs.compare(rhs, options: .numeric)
+            if cmp != .orderedSame { return cmp == .orderedDescending }
+        }
+        if let lhs = candidateInfo.modifiedAt, let rhs = existingInfo.modifiedAt, lhs != rhs {
+            return lhs > rhs
+        }
+        return false
+    }
+
+    private static func bundleVersionInfo(at appURL: URL) -> (shortVersion: String?, buildVersion: String?, modifiedAt: Date?) {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
+        var shortVersion: String?
+        var buildVersion: String?
+        if let data = try? Data(contentsOf: plistURL),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            if let s = plist["CFBundleShortVersionString"] as? String, !s.isEmpty {
+                shortVersion = s
+            }
+            if let v = plist["CFBundleVersion"] as? String, !v.isEmpty {
+                buildVersion = v
+            }
+        }
+        let plistDate = try? plistURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let bundleDate = try? appURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let modifiedAt: Date? = switch (plistDate, bundleDate) {
+        case (let a?, let b?): max(a, b)
+        case (let a?, nil): a
+        case (nil, let b?): b
+        case (nil, nil): nil
+        }
+        return (shortVersion, buildVersion, modifiedAt)
     }
 
     /// Extracts the app display name when `filename` ends with `.app` (case-insensitive) without extra URL allocations.

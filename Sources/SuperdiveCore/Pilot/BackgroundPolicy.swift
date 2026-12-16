@@ -35,9 +35,23 @@ public struct ElementShape: Sendable, Equatable, Hashable {
     /// Roles whose press opens a menu.
     public static let menuOpeningRoles: Set<String> = ["AXMenuBarItem", "AXPopUpButton", "AXMenuButton", "AXMenuBar"]
 
+    /// Text-input roles on which AppKit/WebKit advertise `AXShowMenu` only for right-click context menus;
+    /// focusing or typing into them never opens a menu.
+    public static let contextMenuOnlyTextRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField"]
+
     /// Whether an element with this role and these actions opens a menu when pressed (or given keys).
-    public static func opensMenu(role: String, subrole: String? = nil, actions: [String]) -> Bool {
-        menuOpeningRoles.contains(role) || subrole == "AXMenuExtra" || actions.contains("AXShowMenu")
+    ///
+    /// WebKit exposes `AXShowMenu` on every DOM element inside an `AXWebArea` for Safari's right-click context
+    /// menu; only explicit menu-opening roles (like `<select>` / `AXPopUpButton`) open a menu on `AXPress` there.
+    public static func opensMenu(
+        role: String,
+        subrole: String? = nil,
+        actions: [String],
+        inWebArea: Bool = false
+    ) -> Bool {
+        if menuOpeningRoles.contains(role) || subrole == "AXMenuExtra" { return true }
+        if inWebArea { return false }
+        return actions.contains("AXShowMenu") && !contextMenuOnlyTextRoles.contains(role)
     }
 
     /// The subroles of a window's title-bar buttons, the same in every language.
@@ -49,7 +63,8 @@ public struct ElementShape: Sendable, Equatable, Hashable {
     /// element alone doesn't tell.
     public static func of(_ element: UIElement, isDocument: Bool = false) -> ElementShape {
         ElementShape(hasPress: element.actions.contains("AXPress"), inWebArea: element.inWebArea,
-                     opensMenu: opensMenu(role: element.role, subrole: element.subrole, actions: element.actions),
+                     opensMenu: opensMenu(role: element.role, subrole: element.subrole,
+                                          actions: element.actions, inWebArea: element.inWebArea),
                      isSecure: element.isSecure, isDocument: isDocument, isMenuItem: element.role == "AXMenuItem",
                      isWindowControl: element.subrole.map(windowControlSubroles.contains) ?? false)
     }

@@ -56,7 +56,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     static let scrollEndPollTimeout: Duration = .milliseconds(120)
     /// Poll interval and Accessibility nudge delay when waiting for an activated app to come to the front.
     static let frontmostPollInterval: Duration = .milliseconds(15)
-    static let frontmostNudgeDelay: Duration = .milliseconds(150)
+    static let frontmostNudgeDelay: Duration = .milliseconds(80)
     /// Maximum wait for a non-frontmost normal-layer window's app to become frontmost before clicking it.
     static let clickActivationTimeout: Duration = .milliseconds(400)
 

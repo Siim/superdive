@@ -270,7 +270,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             let subrole = AX.string(values[1]) ?? element.subrole
             let actions = reader.actions(live)
             if role == "AXMenuItem" { return .refused(BackgroundPolicy.Reason.menuItem) }
-            if ElementShape.opensMenu(role: role, subrole: subrole, actions: actions) {
+            if ElementShape.opensMenu(role: role, subrole: subrole, actions: actions, inWebArea: element.inWebArea) {
                 return .refused(BackgroundPolicy.Reason.opensMenu)
             }
             if subrole.map(ElementShape.windowControlSubroles.contains) == true {
@@ -536,7 +536,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             let subrole = AX.string(values[1]) ?? element.subrole
             let actions = reader.actions(live)
             if role == "AXMenuItem" { return .refused(BackgroundPolicy.Reason.menuItem) }
-            if ElementShape.opensMenu(role: role, subrole: subrole, actions: actions) {
+            if ElementShape.opensMenu(role: role, subrole: subrole, actions: actions, inWebArea: element.inWebArea) {
                 return .refused(BackgroundPolicy.Reason.opensMenu)
             }
             if subrole.map(ElementShape.windowControlSubroles.contains) == true {
@@ -638,7 +638,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             let subrole = AX.string(values[1]) ?? element.subrole
             let actions = reader.actions(live)
             if role == "AXMenuItem" { return .refused(BackgroundPolicy.Reason.menuItem) }
-            if ElementShape.opensMenu(role: role, subrole: subrole, actions: actions) {
+            if ElementShape.opensMenu(role: role, subrole: subrole, actions: actions, inWebArea: element.inWebArea) {
                 return .refused(BackgroundPolicy.Reason.opensMenu)
             }
             if subrole.map(ElementShape.windowControlSubroles.contains) == true {

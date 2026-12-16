@@ -183,8 +183,8 @@ final class OverlayModel {
             fadeAnnotation()
         case .state(let state):
             fadeTarget()
-            // A point that ends the task stays until the HUD is dismissed or the next task starts.
-            if state != .done && state != .idle { fadeAnnotation() }
+            // A teach point stays visible while waiting for the user ("Your turn") or once done/idle.
+            if state != .done && state != .idle && state != .waiting { fadeAnnotation() }
             switch state {
             case .routing, .paused, .done, .failed, .stopped, .idle:
                 fadeAgentCursor()

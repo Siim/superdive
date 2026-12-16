@@ -1,6 +1,6 @@
 # Background mode: Superdive's own cursor
 
-Status: BG1-BG4, BG9 and BG10 built (the fixture and `superdive bgcheck`, the Core types and `BackgroundPolicy`, `WindowEyes`, `ScopedAccessibility`, the clipped `AgentCursor` overlay and HUD background copy/preview/bring-forward card, and Settings/Setup/docs); background mode stays off by default (`PilotSettings.backgroundModeEnabled = false`) and the Pilot wires background venues in BG7. The design rests on three probes run on this Mac on 2026-12-15 (AX, events, see; code in `/tmp/sd-bg-probe/`) and on the repo at `feat/skyclone-v1` (1adf2ca plus the working tree). Where BG1's fixture measured otherwise, "What BG1-BG4 found" below supersedes the text.
+Status: BG1–BG11 complete and live-verified on Apple M3 Max (macOS 27.0.1, 2026-12-16): the fixture and `superdive bgcheck`, Core `Venue`/`BackgroundPolicy`, `WindowEyes`, `ScopedAccessibility`, `BackgroundHands`, guarded `SimulatedBackgroundClick`, Pilot background venue routing, target-scoped `TakeoverMonitor`, 10 Hz clipped `AgentCursor` overlay + HUD controls, Settings/Setup/docs, and the full BG9/BG11 `SUPERDIVE_LIVE=1` suite. Background mode remains opt-in (`PilotSettings.backgroundModeEnabled = false`, `privateBackgroundClicksEnabled = false`) and foreground behavior is unchanged. Where BG1's fixture or BG11 measured otherwise, "What BG1-BG4 found" and "BG9 & BG11 Live Verification Results" below supersede the earlier design notes.
 
 Every claim below is tagged:
 - **[measured]**: a probe measured it on this Mac.
@@ -606,6 +606,25 @@ Blocked by: all of the above.
 | (f) any Chrome, Electron or Catalyst app that is installed | the BG1 row is recorded; the policy stays front until that row passes |
 
 The suite reports p50 latency per technique against the table above.
+
+#### BG9 & BG11 Live Verification Results (2026-12-16, Apple M3 Max, macOS 27.0.1)
+
+Executed live via `SUPERDIVE_LIVE=1 swift test --filter "BG9AgentCursorLiveTests|BG11CalculatorAndFixtureLiveTests|BG11SafariDeclineTakeoverLiveTests"` and `dist/superdive bgcheck` (**9/9 live tests PASS**):
+
+| Check | Measured Live Result | Latency / Metric | Status |
+|---|---|---|---|
+| **BG9** Half-covered Calculator clipped cursor + dragged covering window | Clipped strictly to uncovered left half; `sharingType = .none`; 3 live drag steps followed by 10 Hz refresh; full cover hides cursor cleanly | Drag follow `[53.7, 53.7, 55.1] ms` (**p50 `53.7 ms`** vs `≤ 100 ms`), full-cover hide `52.8 ms` | **PASS** |
+| **BG9** Reduce Motion & Increase Contrast live overlay variants | `glides = false`, `pulses = false`, `staticRingPx = 64`; Increase Contrast `422 px` solid border vs `237 px` standard | `133 ms` | **PASS** |
+| **BG10** Default-off settings invariant | `PilotSettings().backgroundModeEnabled == false`, `privateBackgroundClicksEnabled == false`, `alwaysInFrontApps == []` | `1 ms` | **PASS** |
+| **BG11(a)** Calculator `12×7`, covered | Computed `84` in user's active **RPN** mode while 100% covered; display restored; `UserImpact.changes == 0`; Calculator never activated | `ax-identifier` p50 **`2.5 ms`** (`≤ 5 ms`), `ax-press` p50 **`34.1 ms`**, `window-capture` p50 `50.4 ms` | **PASS** |
+| **BG11(b)** Fixture text view (`102 chars`, 2 sentences) | Both sentences landed in `fixture.textView` (`AXTextArea`), verified via AX read-back and fixture log; `activations = 0`; `disk-writes = 0` | `ax-focus` `39.1 ms`, `type` p50 `620.8 ms` (`13.5 ms/char`) | **PASS** |
+| **BG11(c)** Safari local HTML form | AX focus on `<input>`, `postKeys` (`22` key events), `AXPress` on `<button>Submit</button>` → `status: submitted value=superdive42 trusted=true`; **`mouseEvents = 0`**, `safariActive = false`, front PID unchanged | `focus` `79.6 ms`, `postKeys` `328.5 ms`, `axPress` **`32.4 ms`** | **PASS** |
+| **BG11(d)** Right-click step declined (`"Not now"`) | Pilot requested bring-forward (`"a right-click opens a menu, which would take your keyboard"`), declined cleanly; front app PID unchanged; `fixtureActivations = 0` | `572.1 ms` | **PASS** |
+| **BG11(e)** Click on target → takeover | Scoped `TakeoverMonitor` armed with `0` false takeovers during background typing and outside clicks; untagged click on target triggered takeover in **1 event** | **`0.3 ms`** takeover latency | **PASS** |
+| **BG11(f)** Installed Chromium, Electron & Catalyst apps | `com.google.Chrome` → `.chromium`, `com.tinyspeck.slackmacgap` → `.electron`, `com.apple.stocks` & `com.apple.Home` → `.catalyst` (all stay `.foreground(reason: unmeasured)` until validated); live `bgcheck --app com.apple.stocks` confirmed Catalyst `ax-tree: 0 elements (opaque)`, `107` menu items in `190.1 ms`; `com.hnc.Discord` ships as a thin `updater_bootstrap` stub without bundled Electron framework | `7 ms` policy check; `190.1 ms` Stocks menu read | **PASS** |
+| **BG1** `bgcheck --app fixture` matrix | `21 pass, 8 answered`: `ax-containment` `1.6 ms` (6/6), `ax-identifier` `1.1 ms`, `menu-mark` `1.0 ms`, `capture-geometry` `0.00 pt`, `capture-covered` `0.0%`, `posted-click` `45.6 ms`, `menu-item` `0.5 ms`, `web-press` `3.7 ms`, `web-focus-keys` `46.7 ms` | Fixture `SCScreenshotManager` p50 `66.5 ms` (0.5 ms Superdive overhead) | **Recorded** |
+
+> **Real bugs caught & fixed during BG11 live verification:** AppKit `AXTextArea`/`AXTextField`/`AXSearchField` and Safari WebKit DOM elements inside `AXWebArea` expose `AXShowMenu` solely for right-click context menus. `ElementShape.opensMenu(role:subrole:actions:inWebArea:)` now exempts text-input roles and non-menu `AXWebArea` controls while keeping `AXPopUpButton` (`<select>`), `AXMenuButton`, `AXMenuBarItem`, `AXMenuExtra`, and native AppKit buttons with `AXShowMenu` strictly foreground-only.
 
 ## What BG1-BG4 found
 

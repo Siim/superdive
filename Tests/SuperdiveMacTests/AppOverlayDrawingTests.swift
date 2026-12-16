@@ -57,6 +57,24 @@ import struct SuperdiveCore.TypedTexts
     }
 
     @MainActor
+    @Test func teachRingAnnotationRemainsVisibleDuringWaitingState() {
+        let model = OverlayModel()
+        let ringRect = CGRect(x: 200, y: 150, width: 100, height: 80)
+        model.apply(.annotation(ringRect, label: "Your turn — click Dark"))
+        #expect(model.annotation?.shown == true)
+
+        // Pilot emits `.state(.waiting)` immediately after `.annotation` while waiting for the user to act.
+        model.apply(.state(.waiting))
+        #expect(model.annotation?.shown == true)
+        #expect(model.annotation?.rect == ringRect)
+        #expect(model.annotation?.label == "Your turn — click Dark")
+
+        // Moving to the next step or failing fades the teach ring.
+        model.apply(.state(.failed))
+        #expect(model.annotation?.shown == false)
+    }
+
+    @MainActor
     @Test func sessionEndClearsAllPersistentDrawings() {
         let session = HUDTestSession()
         let hud = HUDModel(session: session, settings: SettingsStore())

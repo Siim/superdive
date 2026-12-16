@@ -185,6 +185,38 @@ import Testing
         #expect(keyterms.count <= ScribeCodec.maxKeyterms)
         #expect(keyterms.reduce(0) { $0 + $1.count } <= ScribeCodec.maxKeytermCharactersTotal)
     }
+
+    @Test func scanFoldersPrefersNewestVersionWhenTwoCopiesShareAName() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superdive-dup-copy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let olderFolder = root.appendingPathComponent("FolderA-Older", isDirectory: true)
+        let newerFolder = root.appendingPathComponent("FolderB-Newer", isDirectory: true)
+
+        func makeVersionedApp(in folder: URL, shortVersion: String, buildVersion: String) throws -> URL {
+            let appURL = folder.appendingPathComponent("SuperdiveDup.app", isDirectory: true)
+            let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleName": "SuperdiveDup",
+                "CFBundleShortVersionString": shortVersion,
+                "CFBundleVersion": buildVersion,
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+            return appURL
+        }
+
+        let olderApp = try makeVersionedApp(in: olderFolder, shortVersion: "1.0", buildVersion: "100")
+        let newerApp = try makeVersionedApp(in: newerFolder, shortVersion: "2.0", buildVersion: "200")
+
+        // Even when olderFolder is scanned first, the newer version wins.
+        let scanned = InstalledApps.scanFolders([olderFolder, newerFolder])
+        #expect(scanned["superdivedup"]?.standardizedFileURL == newerApp.standardizedFileURL)
+        #expect(InstalledApps.isNewerAppBundle(newerApp, than: olderApp))
+        #expect(!InstalledApps.isNewerAppBundle(olderApp, than: newerApp))
+    }
 }
 
 @Suite struct PermissionTests {

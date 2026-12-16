@@ -698,6 +698,17 @@ private func menuItem(of request: BackgroundPolicy.Request) -> MenuCommand? {
         #expect(ElementShape.of(menuBarItem).opensMenu)
         let withShowMenu = UIElement(id: 0, role: "AXButton", frame: .zero, actions: ["AXPress", "AXShowMenu"])
         #expect(ElementShape.of(withShowMenu).opensMenu)
+        // AppKit text inputs and Safari/WebKit DOM controls advertise AXShowMenu only for right-click context menus.
+        let textArea = UIElement(id: 0, role: "AXTextArea", frame: .zero, actions: ["AXShowMenu"])
+        #expect(!ElementShape.of(textArea).opensMenu)
+        let textField = UIElement(id: 0, role: "AXTextField", frame: .zero, actions: ["AXShowMenu"])
+        #expect(!ElementShape.of(textField).opensMenu)
+        let webButtonWithContextMenu = UIElement(id: 0, role: "AXButton", frame: .zero,
+                                                 actions: ["AXPress", "AXShowMenu"], inWebArea: true)
+        #expect(!ElementShape.of(webButtonWithContextMenu).opensMenu)
+        let webSelectPopUp = UIElement(id: 0, role: "AXPopUpButton", frame: .zero,
+                                       actions: ["AXPress", "AXShowMenu"], inWebArea: true)
+        #expect(ElementShape.of(webSelectPopUp).opensMenu)
         let button = UIElement(id: 0, role: "AXButton", frame: .zero, actions: ["AXPress"], inWebArea: true)
         #expect(ElementShape.of(button) == ElementShape(hasPress: true, inWebArea: true))
         let secure = UIElement(id: 0, role: "AXTextField", subrole: "AXSecureTextField", frame: .zero, isSecure: true)
