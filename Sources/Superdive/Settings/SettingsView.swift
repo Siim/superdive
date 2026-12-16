@@ -22,6 +22,7 @@ struct SettingsView: View {
             controlSection
             listeningSection
             soundTriggersSection
+            onScreenTextSection
             shortcutsSection
             appSection
             Section {
@@ -252,6 +253,170 @@ struct SettingsView: View {
 
     private func removeStandingRule(id: UUID) {
         settings.soundTriggers.standingRules.removeAll { $0.id == id }
+    }
+
+    private var onScreenTextSection: some View {
+        let style = settings.app.textStyle
+        let resolved = style.resolved()
+        let rawRatio = style.contrastRatio
+        return Section {
+            // Live preview of reply text and overlay callout label.
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Preview")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    let ok = style.meetsContrastRequirement
+                    Label(
+                        ok ? "Contrast \(WCAGContrast.formatted(rawRatio)) · WCAG AA"
+                           : "Contrast \(WCAGContrast.formatted(rawRatio)) (< 4.5:1; adjusted)",
+                        systemImage: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(ok ? Color.green : Color.orange)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Here is the answer shown on screen.")
+                        .font(.system(size: CGFloat(resolved.fontSize)))
+                        .foregroundStyle(resolved.textColor.swiftUIColor)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Click Export…")
+                        .font(.system(size: CGFloat(resolved.fontSize), weight: .medium))
+                        .foregroundStyle(resolved.textColor.swiftUIColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(resolved.effectiveBackground.swiftUIColor)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(HUDColor.warn.opacity(0.7), lineWidth: 1)
+                        )
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(resolved.effectiveBackground.swiftUIColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
+                )
+                if !style.meetsContrastRequirement {
+                    HStack {
+                        Text("Selected colors have too little contrast; on-screen text adjusts to stay readable.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Fix contrast") {
+                            settings.app.textStyle = settings.app.textStyle.ensuringReadableContrast()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+
+            LabeledContent("Text color") {
+                HStack(spacing: 8) {
+                    Menu(style.textColor?.displayName.capitalized ?? "Default") {
+                        Button("Default") { settings.app.textStyle.textColor = nil }
+                        Divider()
+                        ForEach(StyleColor.textPresets, id: \.self) { preset in
+                            Button(preset.displayName.capitalized) { settings.app.textStyle.textColor = preset }
+                        }
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Text color preset")
+                    ColorPicker("Custom text color", selection: textColorBinding, supportsOpacity: false)
+                        .labelsHidden()
+                        .accessibilityLabel("Custom text color")
+                }
+            }
+
+            LabeledContent("Background") {
+                HStack(spacing: 8) {
+                    Menu(style.backgroundColor?.displayName.capitalized ?? "Default (glass)") {
+                        Button("Default (glass)") { settings.app.textStyle.backgroundColor = nil }
+                        Divider()
+                        ForEach(StyleColor.backgroundPresets, id: \.self) { preset in
+                            Button(preset.displayName.capitalized) { settings.app.textStyle.backgroundColor = preset }
+                        }
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Background color preset")
+                    ColorPicker("Custom background color", selection: backgroundColorBinding, supportsOpacity: false)
+                        .labelsHidden()
+                        .accessibilityLabel("Custom background color")
+                }
+            }
+
+            LabeledContent("Text size") {
+                HStack(spacing: 8) {
+                    Menu(textSizePresetLabel) {
+                        ForEach(TextSizePreset.allCases, id: \.self) { preset in
+                            Button(preset.label) { settings.app.textStyle.fontSize = preset.points }
+                        }
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Text size preset")
+                    Stepper(value: fontSizeBinding, in: OnScreenTextStyle.minFontSize...OnScreenTextStyle.maxFontSize, step: 1) {
+                        Text(style.fontSize.map { "\(Int($0.rounded())) pt" } ?? "Default")
+                            .monospacedDigit()
+                            .frame(minWidth: 52, alignment: .trailing)
+                    }
+                    .accessibilityLabel("Text size in points")
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Reset style") { settings.resetTextStyle() }
+                    .disabled(style.isDefault)
+            }
+        } header: {
+            Text("On-screen text")
+        } footer: {
+            Text("Colours and size for Superdive's replies and on-screen callouts (checked for at least 4.5:1 WCAG AA contrast). You can also ask by voice or typing, e.g. “make the text yellow on black”, “make the text bigger”, or “reset text style”.")
+        }
+    }
+
+    private var textColorBinding: Binding<Color> {
+        Binding(
+            get: { settings.app.textStyle.effectiveTextColor.swiftUIColor },
+            set: { color in
+                if let parsed = StyleColor(swiftUIColor: color) {
+                    settings.app.textStyle.textColor = parsed
+                }
+            }
+        )
+    }
+
+    private var backgroundColorBinding: Binding<Color> {
+        Binding(
+            get: { settings.app.textStyle.effectiveBackground.swiftUIColor },
+            set: { color in
+                if let parsed = StyleColor(swiftUIColor: color) {
+                    settings.app.textStyle.backgroundColor = parsed
+                }
+            }
+        )
+    }
+
+    private var fontSizeBinding: Binding<Double> {
+        Binding(
+            get: { settings.app.textStyle.fontSize ?? OnScreenTextStyle.defaultStepBaseFontSize },
+            set: { settings.app.textStyle.fontSize = OnScreenTextStyle.clampFontSize($0) }
+        )
+    }
+
+    private var textSizePresetLabel: String {
+        guard let size = settings.app.textStyle.fontSize else { return TextSizePreset.regular.label }
+        if let preset = TextSizePreset.allCases.first(where: { $0.points == size }) { return preset.label }
+        return "\(Int(size.rounded())) pt"
     }
 
     private var shortcutsSection: some View {

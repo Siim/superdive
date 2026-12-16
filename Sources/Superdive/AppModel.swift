@@ -95,6 +95,9 @@ final class AppModel {
             for await event in events {
                 guard let self else { return }
                 if trace { EventTrace.write(EventTrace.line(event, typed: &typed)) }
+                if case .textStyle(let style) = event, self.settings.app.textStyle != style {
+                    self.settings.app.textStyle = style
+                }
                 self.feedbackLog.record(event)
                 self.hud.apply(event)
                 self.overlay.apply(event)
@@ -120,6 +123,12 @@ final class AppModel {
             guard let self else { return }
             _ = self.settings.app.showInDock
             self.applyDockPresence()
+        }
+        // Keep overlay callout labels in sync with on-screen text style changes (from Settings or voice/type).
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let style = self.settings.app.textStyle
+            if self.overlay.textStyle != style { self.overlay.textStyle = style }
         }
         setStatusItemTooltip()
         if let panel = options.panel { hud.openSession(minimized: panel == .orb) }

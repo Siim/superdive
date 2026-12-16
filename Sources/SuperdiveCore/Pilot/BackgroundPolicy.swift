@@ -352,7 +352,7 @@ public enum BackgroundPolicy {
     /// The per-step table for a class that may run in the background.
     private static func table(_ request: Request) -> Decision {
         switch request.kind {
-        case .wait, .say, .clearDrawings:
+        case .wait, .say, .clearDrawings, .restyle:
             return .background([])
         case .openApp:
             // A launched app's window, like a new window or sheet of a running one, lands just behind the user's front

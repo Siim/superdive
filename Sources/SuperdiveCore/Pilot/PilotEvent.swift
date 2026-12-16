@@ -105,4 +105,6 @@ public enum PilotEvent: Sendable, Equatable {
     case agentCursor(CGPoint, AgentGesture)
     /// A crop of the background target around the control, for the review card: the user may not see the window.
     case preview(Frame)
+    /// Superdive's own on-screen text style changed (via Grammar fast path or Brain `restyle` step).
+    case textStyle(OnScreenTextStyle)
 }

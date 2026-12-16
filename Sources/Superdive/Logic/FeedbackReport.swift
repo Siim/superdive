@@ -94,6 +94,7 @@ struct FeedbackReport: Equatable {
             "sound triggers: \(onOff(soundTriggers.soundTriggersEnabled)) (\(soundTriggers.standingRules.count) rules)",
             "show in Dock: \(onOff(app.showInDock))",
             "panel: \(app.panelAnchor.rawValue)",
+            "text style: \(app.textStyle.isDefault ? "default" : "custom")",
             "debug strip: \(onOff(app.showDebugStrip))",
             "shortcuts: talk \(app.talkShortcut.display), type \(app.typeShortcut.display)",
             "custom instructions: " + (app.brainInstructions.map { "set (\($0.count) characters)" } ?? "none"),
@@ -183,6 +184,7 @@ struct FeedbackLog: Equatable {
         case .venue(.background): return "venue background"
         case .agentCursor(_, let gesture): return "agent cursor \(gesture.rawValue)"
         case .preview: return "preview"
+        case .textStyle(let style): return style.isDefault ? "text style default" : "text style custom"
         }
     }
 

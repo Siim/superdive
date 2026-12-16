@@ -6,6 +6,7 @@ import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
+import struct SuperdiveCore.OnScreenTextStyle
 import struct SuperdiveCore.SoundTriggerSettings
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveMac.CursorSpeed
@@ -56,6 +57,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var showInDock = false
     /// Where the session panel sits, remembered across sessions and relaunches.
     var panelAnchor: PanelAnchor = .topCenter
+    /// Custom colors and text size for Superdive's on-screen replies and overlay callouts.
+    var textStyle = OnScreenTextStyle()
 
     static let customInstructionsLimit = 1000
 
@@ -80,6 +83,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         showInDock = try container.decodeIfPresent(Bool.self, forKey: .showInDock) ?? defaults.showInDock
         // An anchor this build doesn't know (a newer one's) falls back to the default rather than losing every setting.
         panelAnchor = (try? container.decodeIfPresent(PanelAnchor.self, forKey: .panelAnchor)) ?? defaults.panelAnchor
+        // A corrupted or newer text style falls back to defaults rather than losing every other preference.
+        textStyle = (try? container.decodeIfPresent(OnScreenTextStyle.self, forKey: .textStyle)) ?? defaults.textStyle
     }
 
     /// The custom instructions as the Brain gets them: trimmed, nil when there are none.
@@ -159,6 +164,10 @@ final class SettingsStore {
         self.pilot = pilot
     }
 
+    func resetTextStyle() {
+        app.textStyle = OnScreenTextStyle()
+    }
+
     private func save<T: Encodable>(_ value: T, key: String) {
         guard let data = try? JSONEncoder().encode(value) else { return }
         defaults.set(data, forKey: key)
@@ -170,15 +179,23 @@ final class SettingsStore {
     }
 }
 
-/// What the Pilot takes from Settings before each task and each plan made ahead: its settings and the user's custom
-/// instructions, handed over together so neither can be left behind.
+/// What the Pilot takes from Settings before each task and each plan made ahead: its settings, the user's custom
+/// instructions and current on-screen text style, handed over together so none can be left behind.
 struct PilotSetup: Equatable, Sendable {
     var settings: PilotSettings
     var instructions: String?
+    var textStyle: OnScreenTextStyle
+
+    init(settings: PilotSettings, instructions: String?, textStyle: OnScreenTextStyle = OnScreenTextStyle()) {
+        self.settings = settings
+        self.instructions = instructions
+        self.textStyle = textStyle
+    }
 
     func apply(to pilot: some PilotSettingsTarget) async {
         await pilot.update(settings)
         await pilot.update(instructions: instructions)
+        await pilot.update(textStyle: textStyle)
     }
 }
 
@@ -186,10 +203,17 @@ struct PilotSetup: Equatable, Sendable {
 protocol PilotSettingsTarget: Actor {
     func update(_ settings: PilotSettings)
     func update(instructions: String?)
+    func update(textStyle: OnScreenTextStyle)
+}
+
+extension PilotSettingsTarget {
+    func update(textStyle: OnScreenTextStyle) {}
 }
 
 extension Pilot: PilotSettingsTarget {}
 
 extension SettingsStore {
-    var pilotSetup: PilotSetup { PilotSetup(settings: pilot, instructions: app.brainInstructions) }
+    var pilotSetup: PilotSetup {
+        PilotSetup(settings: pilot, instructions: app.brainInstructions, textStyle: app.textStyle)
+    }
 }

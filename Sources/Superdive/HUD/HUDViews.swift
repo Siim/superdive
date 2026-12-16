@@ -696,17 +696,23 @@ struct AnswerCard: View {
     let model: HUDModel
 
     var body: some View {
+        let resolved = model.settings.app.textStyle.resolved(
+            defaultBackground: OnScreenTextStyle.defaultBackground,
+            defaultFontSize: OnScreenTextStyle.defaultAnswerFontSize
+        )
+        let scrollMaxHeight = min(max(220, CGFloat(resolved.fontSize) * 14), 380)
         VStack(alignment: .leading, spacing: 10) {
             ScrollView(.vertical) {
                 Text(model.reply ?? model.outcomeText)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(HUDColor.foreground)
+                    .font(.system(size: CGFloat(resolved.fontSize)))
+                    .foregroundStyle(resolved.textColor.swiftUIColor)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxHeight: 220)
+            .frame(maxHeight: scrollMaxHeight)
             .fixedSize(horizontal: false, vertical: true)
+            .modifier(HUDTextBoxSurface(background: resolved.backgroundColor))
             HStack(spacing: 8) {
                 if let summary = HUDCopy.answerUsage(stats: model.stats, scribeSeconds: model.session.scribeSeconds) {
                     Text(summary)
@@ -727,12 +733,18 @@ struct FailureCard: View {
     let model: HUDModel
 
     var body: some View {
+        let resolved = model.settings.app.textStyle.resolved(
+            defaultBackground: OnScreenTextStyle.defaultBackground,
+            defaultFontSize: 13
+        )
         VStack(alignment: .leading, spacing: 10) {
             Text(model.outcomeText)
-                .font(.system(size: 13))
-                .foregroundStyle(HUDColor.foreground)
+                .font(.system(size: CGFloat(resolved.fontSize)))
+                .foregroundStyle(resolved.textColor.swiftUIColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+                .modifier(HUDTextBoxSurface(background: resolved.backgroundColor))
             HStack(spacing: 8) {
                 Spacer()
                 HUDPillButton(title: "Try again", tone: .primary) { model.tryAgain() }
