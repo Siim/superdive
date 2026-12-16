@@ -63,10 +63,10 @@ public struct LiveAXReader: AXReader {
     }
 
     public func element(in app: AXUIElement, at point: CGPoint) -> AXUIElement? {
-        guard point.x.isFinite, point.y.isFinite else { return nil }
+        guard point.x.isFinite, point.y.isFinite, !AX.isOwnProcess(app) else { return nil }
         var raw: AXUIElement?
         guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &raw) == .success else { return nil }
-        return raw
+        return raw.flatMap { AX.isOwnProcess($0) ? nil : $0 }
     }
 }
 

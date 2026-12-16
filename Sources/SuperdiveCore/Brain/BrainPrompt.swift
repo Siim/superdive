@@ -118,7 +118,9 @@ public enum BrainPrompt {
     read. The pilot checks every doneWhen and re-plans when the screen doesn't show it. doneWhen is REQUIRED on the \
     last step of every task whose result shows on screen (a computed value, a written or sent message, an opened \
     page, file or setting), and on every step whose effect must show before the next step can work (a window, sheet, \
-    field or page that must appear first). Otherwise use null.
+    field or page that must appear first). Otherwise use null. For a step that sends, posts or submits, doneWhen \
+    names what shows only once it went (the composer is empty again, a sent notice), never the text being sent: \
+    that is on screen before it goes.
 
     REPLY. You write reply before any step runs; the pilot shows it once the plan ends, and only if the last step's \
     doneWhen was seen (say steps, and point and open_app steps without doneWhen, don't count; a plan with no other \

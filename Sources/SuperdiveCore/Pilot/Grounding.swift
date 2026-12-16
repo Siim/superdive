@@ -261,7 +261,15 @@ public enum RiskWords {
                         "post", "publish", "tweet", "submit", "transfer", "confirm", "sign", "share", "reply all",
                         "unsubscribe", "empty", "format", "uninstall", "overwrite", "replace", "discard"]
 
-    public static func isRisky(_ label: String?) -> Bool {
+    /// The words of `words` for a control that sends what was written.
+    static let sendWords = ["send", "post", "publish", "tweet", "submit"]
+
+    public static func isRisky(_ label: String?) -> Bool { names(label, anyOf: words) }
+
+    /// Whether `label` (a control's label, or a step's description of it) names a control that sends: "the Post button".
+    public static func sends(_ label: String?) -> Bool { names(label, anyOf: sendWords) }
+
+    static func names(_ label: String?, anyOf words: [String]) -> Bool {
         guard let label = label?.lowercased(), !label.isEmpty else { return false }
         let tokens = label.components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
         let joined = tokens.joined(separator: " ")
