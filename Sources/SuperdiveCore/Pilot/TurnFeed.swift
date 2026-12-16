@@ -132,6 +132,33 @@ final class TurnFeed: Sendable {
 
     var hasEnded: Bool { state.withLock { $0.trailer != nil } }
 
+    /// Snapshot of timing and counts for diagnostic logging.
+    struct Stats: Sendable, Equatable {
+        var firstStep: Duration?
+        var turn: Duration?
+        var elapsed: Duration
+        var steps: Int
+        var more: Bool
+        var failed: Bool
+        var cancelled: Bool
+        var hasEnded: Bool
+    }
+
+    var stats: Stats {
+        state.withLock { state in
+            Stats(
+                firstStep: state.firstStepAt.map { state.startedAt.duration(to: $0) },
+                turn: state.endedAt.map { state.startedAt.duration(to: $0) },
+                elapsed: state.startedAt.duration(to: .now),
+                steps: state.steps.count,
+                more: state.trailer?.more ?? false,
+                failed: state.failure != nil,
+                cancelled: state.cancelled,
+                hasEnded: state.trailer != nil
+            )
+        }
+    }
+
     /// Since when the turn has been silent: its last event (a step or its trailer), or its start. `thinking` while a
     /// `patient` turn hasn't sent anything yet, so its silence may be thinking.
     var silence: (since: ContinuousClock.Instant, thinking: Bool) {

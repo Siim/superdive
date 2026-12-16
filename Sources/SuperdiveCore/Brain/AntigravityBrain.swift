@@ -6,9 +6,11 @@ import Foundation
 /// Flow: read the running hub (`~/.gemini/antigravity/daemon/hub_<port>.json`, live pid), run
 /// `agentapi new-conversation` with the hub's address and CSRF token in the environment, then poll the new
 /// conversation's transcript until the model's final `PLANNER_RESPONSE` is `DONE`.
-public actor AntigravityBrain: HarnessBrain {
+public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated let kind = HarnessKind.antigravity
     public nonisolated let model: String
+    /// Token usage of the most recent Antigravity plan, when reported in the transcript.
+    public private(set) var lastPlanUsage: BrainUsage?
 
     private let runner: any ProcessRunner
     private let home: URL
@@ -108,8 +110,10 @@ public actor AntigravityBrain: HarnessBrain {
                 environment: Self.environment(await runner.environment(), hub: hub), workingDirectory: workspace.cwd,
                 timeout: min(timeout, .seconds(20)), maxOutputBytes: 1 << 20))
             let conversation = try Self.conversationID(result, model: model)
+            let transcriptURL = Self.transcript(home, conversation: conversation)
             let (content, usage) = try await Self.pollReplyDetailed(
-                at: Self.transcript(home, conversation: conversation), until: deadline, every: pollInterval, model: model)
+                at: transcriptURL, until: deadline, every: pollInterval, model: model)
+            lastPlanUsage = usage
             guard let object = HarnessJSON.extractObject(content) else {
                 throw SuperdiveError.invalidOutput("Antigravity answered without a plan.")
             }
@@ -189,6 +193,8 @@ public actor AntigravityBrain: HarnessBrain {
         }
         return nil
     }
+
+    static func usage(ofTranscript text: String) -> BrainUsage? { usage(inTranscript: text) }
 
     /// Polls the transcript every `interval` until the reply is done or `deadline` passes.
     static func pollReply(at url: URL, until deadline: ContinuousClock.Instant, every interval: Duration,

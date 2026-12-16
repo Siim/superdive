@@ -20,7 +20,7 @@ public struct JevBox: Sendable, Equatable, Codable {
     public var height: Double { bottom - top }
 }
 
-public enum ScreenState: String, Sendable, CaseIterable, Equatable {
+public enum ScreenState: String, Codable, Sendable, CaseIterable, Equatable {
     case ready, loading, dialog, error
 }
 
@@ -106,7 +106,7 @@ public struct Verdict: Sendable, Equatable {
 }
 
 /// The fast-path intents the Router can pick.
-public enum Intent: String, Sendable, CaseIterable, Equatable {
+public enum Intent: String, Codable, Sendable, CaseIterable, Equatable {
     case openApp = "open_app"
     case click
     case typeText = "type_text"

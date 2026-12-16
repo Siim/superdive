@@ -1,23 +1,73 @@
 import Foundation
+import Synchronization
 
 /// Token usage of one Brain turn (or accumulated across a task), where the harness reports it.
-public struct BrainUsage: Sendable, Equatable {
-    /// Total input tokens (including cached input tokens, when the harness reports them separately).
+/// Token counts reported by a Brain harness (Claude Code, Codex, Antigravity) for a turn or task.
+public struct BrainUsage: Codable, Sendable, Equatable {
+    /// Total input tokens (including cached and cache-write input tokens, when reported).
     public var inputTokens: Int
     public var outputTokens: Int
     /// Subset of input tokens served from prompt cache.
     public var cachedInputTokens: Int
+    /// Input tokens written into prompt cache (Claude Code, Codex exec).
+    public var cacheWriteInputTokens: Int
 
-    public init(inputTokens: Int = 0, outputTokens: Int = 0, cachedInputTokens: Int = 0) {
+    public var input: Int {
+        get { inputTokens }
+        set { inputTokens = newValue }
+    }
+    public var output: Int {
+        get { outputTokens }
+        set { outputTokens = newValue }
+    }
+    public var cachedInput: Int {
+        get { cachedInputTokens }
+        set { cachedInputTokens = newValue }
+    }
+    public var cacheWriteInput: Int {
+        get { cacheWriteInputTokens }
+        set { cacheWriteInputTokens = newValue }
+    }
+
+    public init(inputTokens: Int = 0, outputTokens: Int = 0, cachedInputTokens: Int = 0, cacheWriteInputTokens: Int = 0) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cachedInputTokens = cachedInputTokens
+        self.cacheWriteInputTokens = cacheWriteInputTokens
+    }
+
+    public init(input: Int, cachedInput: Int = 0, cacheWriteInput: Int = 0, output: Int = 0) {
+        self.inputTokens = input
+        self.outputTokens = output
+        self.cachedInputTokens = cachedInput
+        self.cacheWriteInputTokens = cacheWriteInput
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case input, cachedInput, cacheWriteInput, output
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = try c.decodeIfPresent(Int.self, forKey: .input) ?? 0
+        cachedInputTokens = try c.decodeIfPresent(Int.self, forKey: .cachedInput) ?? 0
+        cacheWriteInputTokens = try c.decodeIfPresent(Int.self, forKey: .cacheWriteInput) ?? 0
+        outputTokens = try c.decodeIfPresent(Int.self, forKey: .output) ?? 0
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(inputTokens, forKey: .input)
+        try c.encode(cachedInputTokens, forKey: .cachedInput)
+        try c.encode(cacheWriteInputTokens, forKey: .cacheWriteInput)
+        try c.encode(outputTokens, forKey: .output)
     }
 
     public static func + (lhs: BrainUsage, rhs: BrainUsage) -> BrainUsage {
         BrainUsage(inputTokens: lhs.inputTokens + rhs.inputTokens,
                    outputTokens: lhs.outputTokens + rhs.outputTokens,
-                   cachedInputTokens: lhs.cachedInputTokens + rhs.cachedInputTokens)
+                   cachedInputTokens: lhs.cachedInputTokens + rhs.cachedInputTokens,
+                   cacheWriteInputTokens: lhs.cacheWriteInputTokens + rhs.cacheWriteInputTokens)
     }
 }
 
@@ -114,33 +164,62 @@ public protocol BrainSession: Sendable {
     var telemetry: AsyncStream<BrainTelemetry> { get }
     /// Waits briefly after a completed turn for trailing harness usage/result metadata before closing.
     func drainTelemetry(within timeout: Duration) async
+    /// Which session transport backs this conversation, for local diagnostics.
+    var diagnosticSessionKind: DiagnosticBrainSessionKind { get }
+    /// Whether this session was handed a pre-warmed spare process or thread, when applicable.
+    var diagnosticWarmSpare: Bool? { get async }
+    /// Token usage reported per 1-based turn index on this session, when the harness reports it.
+    var turnUsages: [Int: BrainUsage] { get async }
 }
 
 extension BrainSession {
     public var isOpen: Bool { get async { true } }
     public var telemetry: AsyncStream<BrainTelemetry> { AsyncStream { $0.finish() } }
     public func drainTelemetry(within timeout: Duration) async {}
+    public var diagnosticSessionKind: DiagnosticBrainSessionKind { .other }
+    public var diagnosticWarmSpare: Bool? { get async { nil } }
+    public var turnUsages: [Int: BrainUsage] { get async { [:] } }
 }
 
 /// Wraps a one-shot `Brain.plan` as a session whose turns arrive in one burst.
-public struct OneShotSession: BrainSession {
+public final class OneShotSession: BrainSession, Sendable {
     public let brain: any Brain
     public let telemetry: AsyncStream<BrainTelemetry>
     private let telemetrySink: AsyncStream<BrainTelemetry>.Continuation
+    private let state = Mutex<(turns: Int, usages: [Int: BrainUsage])>((0, [:]))
 
     public init(brain: any Brain) {
         self.brain = brain
         (telemetry, telemetrySink) = AsyncStream.makeStream(of: BrainTelemetry.self, bufferingPolicy: .unbounded)
     }
 
+    public var diagnosticSessionKind: DiagnosticBrainSessionKind { .oneShot }
+
+    public var turnUsages: [Int: BrainUsage] {
+        get async { state.withLock { $0.usages } }
+    }
+
     public func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
-        let brain = brain
-        let telemetrySink = telemetrySink
+        let turnNumber = state.withLock { state -> Int in
+            state.turns += 1
+            return state.turns
+        }
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            let task = Task { [self] in
                 do {
-                    let (plan, usage) = try await brain.planDetailed(request)
-                    if let usage { telemetrySink.yield(.usage(usage, duration: nil)) }
+                    let (plan, detailedUsage) = try await self.brain.planDetailed(request)
+                    let reportedUsage: BrainUsage?
+                    if let detailedUsage {
+                        reportedUsage = detailedUsage
+                    } else if let reporter = self.brain as? any UsageReportingBrain {
+                        reportedUsage = await reporter.lastPlanUsage
+                    } else {
+                        reportedUsage = nil
+                    }
+                    if let reportedUsage {
+                        self.state.withLock { $0.usages[turnNumber] = reportedUsage }
+                        self.telemetrySink.yield(.usage(reportedUsage, duration: nil))
+                    }
                     for step in plan.steps { continuation.yield(.step(step)) }
                     continuation.yield(.end(reply: plan.reply, more: plan.more))
                     continuation.finish()

@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-public enum PilotState: String, Sendable, Equatable {
+public enum PilotState: String, Codable, Sendable, Equatable, CaseIterable {
     case idle, routing, planning, acting, waiting, confirming, paused, done, failed, stopped
 }
 

@@ -175,6 +175,8 @@ public protocol Brain: Sendable {
     /// A session for one task. Harnesses that stream (Claude Code) return steps as they are written and keep
     /// context across turns; the default wraps `plan` in one burst per turn.
     func open() async -> any BrainSession
+    /// Which harness this Brain represents, for the numbers-and-enums-only diagnostic log.
+    var diagnosticBrainKind: DiagnosticBrainKind { get }
 }
 
 extension Brain {
@@ -183,6 +185,16 @@ extension Brain {
     }
 
     public func open() async -> any BrainSession { OneShotSession(brain: self) }
+
+    public var diagnosticBrainKind: DiagnosticBrainKind {
+        if let harness = self as? any HarnessBrain { return DiagnosticBrainKind(harness.kind) }
+        return .other
+    }
+}
+
+/// A one-shot Brain that exposes the token usage of its most recent `plan(_:)` call for `OneShotSession`.
+protocol UsageReportingBrain: Brain {
+    var lastPlanUsage: BrainUsage? { get async }
 }
 
 /// Synthetic input.
