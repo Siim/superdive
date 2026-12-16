@@ -698,7 +698,48 @@ import Testing
     @Test func oneShotBrainsUseTheBurstWrapper() async throws {
         let codex = CodexBrain(runner: FakeRunner(), executable: URL(fileURLWithPath: "/opt/fake/bin/codex"), transport: .exec)
         #expect(await codex.open() is OneShotSession)
-        #expect(await AntigravityBrain(runner: FakeRunner()).open() is OneShotSession)
+        #expect(await !codex.supportsStreaming)
+        let antigravity = AntigravityBrain(runner: FakeRunner())
+        #expect(await antigravity.open() is OneShotSession)
+        #expect(!antigravity.supportsStreaming)
+        let claude = Self.brain(FakeRunner())
+        #expect(claude.supportsStreaming)
+    }
+
+    @Test func openWithHigherEffortSpawnsAtRequestedEffortAndKeepsTheWarmSpare() async throws {
+        let runner = FakeRunner(makeProcess: { _ in FakeProcess(reply: []) })
+        let brain = Self.brain(runner, spare: true)
+        await brain.prewarm()
+        #expect(runner.starts.count == 1)
+        let high = try #require(await brain.open(effort: "high") as? ClaudeSession)
+        #expect(high.effort == "high")
+        #expect(!high.usedWarmSpare)
+        #expect(runner.starts.count == 2)
+        #expect(runner.starts[1].arguments == ClaudeCodeBrain.arguments(model: "claude-sonnet-5-5", effort: "high"))
+        // The low-effort warm spare is still untouched for the next low-effort session.
+        let low = try #require(await brain.open(effort: "low") as? ClaudeSession)
+        #expect(low.effort == "low")
+        #expect(low.usedWarmSpare)
+        await high.close()
+        await low.close()
+        await brain.shutdown()
+    }
+
+    @Test func routeContextArrivingAfterTurnOneIsSentOnceOnFollowUp() async throws {
+        let process = SessionProcess(turns: [
+            ClaudeStream.turn([#"{"end":true,"reply":null,"more":true}"#]),
+            ClaudeStream.turn([#"{"end":true,"reply":null,"more":true}"#]),
+            ClaudeStream.turn([#"{"end":true,"reply":"done","more":false}"#]),
+        ])
+        let (session, _) = try await Self.session(process)
+        let context = RouteContext(intent: .task, targetApp: "Notes", complexity: .standard)
+        _ = await brainCollect(session.turn(BrainRequest(task: "make a note")))
+        _ = await brainCollect(session.turn(BrainRequest(task: "make a note", routeContext: context)))
+        _ = await brainCollect(session.turn(BrainRequest(task: "make a note", routeContext: context)))
+        #expect(process.prompt(0)?.contains("Router context") == false)
+        #expect(process.prompt(1)?.contains("Router context (hint from fast classifier): intent: task, target app: Notes, complexity: standard") == true)
+        #expect(process.prompt(2)?.contains("Router context") == false)
+        await session.close()
     }
 
     // MARK: Images

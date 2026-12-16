@@ -89,7 +89,8 @@ public struct BrainRequest: Sendable, Equatable {
     public var replanReason: String?
     /// What the computer said recently (system-audio transcript from Scribe), oldest first. Nil when not listening.
     public var heard: String?
-    /// Reasoning effort for this call ("low" … "max"); nil uses the harness setting. Re-plans and "think hard" raise it.
+    /// Reasoning effort for this call ("low" … "max"); nil uses the harness setting. Chosen from Jev's complexity
+    /// score when routed, or from re-plans and "think hard" when the Router is skipped or unavailable.
     public var effort: String?
     /// The user's custom instructions from Settings ("Use Apple Mail for email"): standing preferences, trusted like the
     /// task. Set on every turn; the first message of a session carries them and follow-ups don't repeat them, since the
@@ -99,9 +100,12 @@ public struct BrainRequest: Sendable, Equatable {
     /// The tasks that ended in the last minutes, oldest first (`Pilot.recentTasks`): what "it", "that" or "again" in the
     /// task may refer to. Context only, never what to do; a session's first message carries them.
     public var recent: [TaskRecap]
+    /// Target app, intent and complexity extracted by the Jev Router, when known before this turn starts.
+    public var routeContext: RouteContext?
 
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = []) {
+                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = [],
+                routeContext: RouteContext? = nil) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -110,6 +114,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.effort = effort
         self.instructions = instructions
         self.recent = recent
+        self.routeContext = routeContext
     }
 }
 
@@ -148,10 +153,18 @@ public protocol Brain: Sendable {
     /// A session for one task. Harnesses that stream (Claude Code) return steps as they are written and keep
     /// context across turns; the default wraps `plan` in one burst per turn.
     func open() async -> any BrainSession
+    /// Opens a session configured for `effort` ("low" … "max"), falling back to the harness's default when nil.
+    /// Harnesses whose effort is fixed per session (Claude Code, Codex) honor this on fresh sessions; others use `open()`.
+    func open(effort: String?) async -> any BrainSession
+    /// Whether `open()` returns a streaming session whose in-flight turns can be cheaply interrupted while keeping
+    /// the process warm (used to race Turn 1 against the Jev Router). False by default (one-shot harnesses).
+    var supportsStreaming: Bool { get async }
 }
 
 extension Brain {
     public func open() async -> any BrainSession { OneShotSession(brain: self) }
+    public func open(effort: String?) async -> any BrainSession { await open() }
+    public var supportsStreaming: Bool { false }
 }
 
 /// Synthetic input.

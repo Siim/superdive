@@ -199,6 +199,7 @@ public enum BrainPrompt {
         sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters))
         // Trusted, from the user: right after the task and before any screen or audio data.
         if let preferences = instructionsSection(request.instructions) { sections.append(preferences) }
+        if let route = routeContextSection(request.routeContext) { sections.append(route) }
         if let recent = recentSection(request.recent) { sections.append(recent) }
         sections += screenSections(request.observation, missing: "No observation of the screen is available.")
         if !request.history.isEmpty {
@@ -214,11 +215,13 @@ public enum BrainPrompt {
     /// A follow-up message on a session that already has the task and earlier context: only what changed.
     /// `newHistory` holds the lines added since the last message; `heard` is nil unless it changed.
     public static func followUp(for request: BrainRequest, newHistory: [String], heard: String?, taskChanged: Bool,
-                                screenshotAttached: Bool, imageSize: CGSize? = nil) -> String {
+                                screenshotAttached: Bool, imageSize: CGSize? = nil,
+                                routeContext: RouteContext? = nil) -> String {
         var sections: [String] = []
         if taskChanged { sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters)) }
         sections.append(reasonSection(request.replanReason)
             ?? "Continue: the steps from your last answer ran. Plan the next steps from the current screen.")
+        if let route = routeContextSection(routeContext) { sections.append(route) }
         sections += screenSections(request.observation, missing: "No new observation of the screen is available.")
         if !newHistory.isEmpty {
             sections.append(historySection(newHistory, title: "New history since your last answer (oldest first"))
@@ -297,6 +300,20 @@ public enum BrainPrompt {
         \(fence(text, tag: "user_preferences"))
         </user_preferences>
         """
+    }
+
+    /// Fast-path Jev Router classification hint (intent, target app, complexity), when known before this turn starts.
+    /// `targetApp` comes from installed app names and is defanged like any line outside a fence.
+    static func routeContextSection(_ route: RouteContext?) -> String? {
+        guard let route else { return nil }
+        var parts = ["intent: \(route.intent.rawValue)"]
+        if let app = route.targetApp.map({ untrustedLine($0, limit: 120) }), !app.isEmpty {
+            parts.append("target app: \(app)")
+        }
+        if let complexity = route.complexity {
+            parts.append("complexity: \(complexity.rawValue)")
+        }
+        return "Router context (hint from fast classifier): " + parts.joined(separator: ", ")
     }
 
     static let maxRecentSteps = 8

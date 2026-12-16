@@ -62,6 +62,7 @@ public actor ClaudeSession: BrainSession {
     private var sentTask: String?
     private var sentHistoryCount = 0
     private var sentHeard: String?
+    private var sentRouteContext: RouteContext?
     /// New turns and dropped streams in the order they happened, handled one at a time (each command's writes
     /// finish before the next command starts), so stdin gets messages and interrupts in that order.
     private nonisolated let commands: AsyncStream<Command>
@@ -287,6 +288,7 @@ public actor ClaudeSession: BrainSession {
         let newHistory = history.count >= sentHistoryCount ? Array(history.dropFirst(sentHistoryCount)) : history
         let heard = request.heard?.trimmingCharacters(in: .whitespacesAndNewlines)
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
+        let routeChanged = request.routeContext != nil && request.routeContext != sentRouteContext
         let taskChanged = sentTask != nil && sentTask != request.task
         var image: (data: Data, format: ImageFormat, size: CGSize)?
         if let frame = request.observation?.frame {
@@ -296,11 +298,13 @@ public actor ClaudeSession: BrainSession {
         let prompt = first
             ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
-                                   taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size)
+                                   taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size,
+                                   routeContext: routeChanged ? request.routeContext : nil)
         let data = try ClaudeCodeBrain.message(prompt: prompt, attaching: image.map { ($0.data, $0.format) })
         sentTask = request.task
         sentHistoryCount = history.count
         if heardChanged { sentHeard = heard }
+        if first || routeChanged { sentRouteContext = request.routeContext }
         return (data, image?.size)
     }
 

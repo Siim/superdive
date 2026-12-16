@@ -178,6 +178,15 @@ final class TurnFeed: Sendable {
         consumer.withLock { $0?.cancel() }
     }
 
+    /// Stops reading the turn and waits for its stream consumer to exit, so the session's stream cancellation
+    /// handler (which interrupts the in-flight Brain turn) has deterministically run before returning.
+    func cancelAndWait() async {
+        cancel()
+        if let task = consumer.withLock({ $0 }) {
+            await task.value
+        }
+    }
+
     /// The reader gives up on the turn: unless it already finished, it fails with `reason` and the stream is no longer
     /// read (which cancels the Brain's turn).
     func abandon(_ reason: String) {

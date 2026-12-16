@@ -126,6 +126,11 @@ public struct JevReflexes: Reflexes {
         var route = Route(intent: intent, probability: intentAnswer.probabilities[label] ?? intentAnswer.confidence ?? 0,
                           confidence: intentAnswer.confidence ?? 0)
         route.single = reply["single"]?.noul
+        if let complexityAnswer = reply["complexity"], let complexityLabel = complexityAnswer.choice,
+           let complexity = TaskComplexity(rawValue: complexityLabel) {
+            route.complexity = complexity
+            route.complexityProbability = complexityAnswer.probabilities[complexityLabel] ?? complexityAnswer.confidence
+        }
         if let forward = reply["app"], let backward = reply["app_reversed"],
            let app = forward.choice, app != Self.noneLabel, backward.choice == app {
             route.app = app
@@ -147,13 +152,16 @@ public struct JevReflexes: Reflexes {
     static let noneLabel = "none"
     static let maxApps = JevQuestion.maxOptions - 1
 
-    /// Ordered: intent, single, app, app_reversed (only with apps), direction, keys.
+    /// Ordered: intent, single, complexity, app, app_reversed (only with apps), direction, keys.
     static func routeQuestions(apps: [String]) -> [JevNamedQuestion] {
         var questions = [
             JevNamedQuestion("intent", .choice(instructions: "What does `request` ask the computer to do?",
                                                options: intentOptions)),
             JevNamedQuestion("single", .noul(instructions:
                 "Does `request` ask for exactly one action, with nothing else to do after it?")),
+            JevNamedQuestion("complexity", .choice(
+                instructions: "How complex is `request` for an assistant operating the computer?",
+                options: complexityOptions)),
         ]
         let appOptions = Self.appOptions(apps)
         if !appOptions.isEmpty {
@@ -169,6 +177,13 @@ public struct JevReflexes: Reflexes {
             instructions: "Which key or keyboard shortcut does `request` ask to press?", options: keyOptions)))
         return questions
     }
+
+    /// `trivial` first on purpose: when Jev is unsure, the Brain stays fast (`low`) instead of forcing slower thinking.
+    static let complexityOptions: [JevOption] = [
+        JevOption("trivial", "One simple action or a direct question with no multi-step planning or writing needed"),
+        JevOption("standard", "A few routine steps, writing a short message or note, or navigating inside one app"),
+        JevOption("complex", "Many steps, coordinating across apps, drawing, detailed editing, or careful reasoning"),
+    ]
 
     /// `task` first on purpose: when Jev is unsure, the request goes to the Brain.
     static let intentOptions: [JevOption] = [

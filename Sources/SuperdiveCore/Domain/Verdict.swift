@@ -105,6 +105,63 @@ public struct Verdict: Sendable, Equatable {
     }
 }
 
+/// Reasoning effort levels accepted by Brain harnesses, ordered from lowest to highest.
+public enum BrainEffort: String, Sendable, CaseIterable, Equatable, Codable, Comparable {
+    case low, medium, high, xhigh, max
+
+    private var rank: Int {
+        switch self {
+        case .low: 0
+        case .medium: 1
+        case .high: 2
+        case .xhigh: 3
+        case .max: 4
+        }
+    }
+
+    public static func < (lhs: BrainEffort, rhs: BrainEffort) -> Bool {
+        lhs.rank < rhs.rank
+    }
+
+    /// Returns the higher of two effort strings, preferring `primary` when equal or unrecognized.
+    public static func higher(_ primary: String?, _ secondary: String?) -> String? {
+        guard let secondary else { return primary }
+        guard let primary else { return secondary }
+        guard let left = BrainEffort(rawValue: primary), let right = BrainEffort(rawValue: secondary) else {
+            return primary
+        }
+        return right > left ? secondary : primary
+    }
+}
+
+/// Jev's task complexity reading, used to pick the Brain's reasoning effort dynamically.
+public enum TaskComplexity: String, Sendable, CaseIterable, Equatable {
+    case trivial, standard, complex
+
+    /// Maps Jev's complexity choice to the corresponding Brain effort level.
+    public var brainEffort: BrainEffort {
+        switch self {
+        case .trivial: .low
+        case .standard: .medium
+        case .complex: .high
+        }
+    }
+}
+
+/// Target app, intent and complexity extracted by the Jev Router for the Brain.
+public struct RouteContext: Sendable, Equatable {
+    public var intent: Intent
+    /// Target app named in the request when both forward and reversed app choices agreed.
+    public var targetApp: String?
+    public var complexity: TaskComplexity?
+
+    public init(intent: Intent, targetApp: String? = nil, complexity: TaskComplexity? = nil) {
+        self.intent = intent
+        self.targetApp = targetApp
+        self.complexity = complexity
+    }
+}
+
 /// The fast-path intents the Router can pick.
 public enum Intent: String, Sendable, CaseIterable, Equatable {
     case openApp = "open_app"
@@ -124,7 +181,7 @@ public struct Route: Sendable, Equatable {
     public var probability: Double
     /// Jev's confidence in the intent answer.
     public var confidence: Double
-    /// Installed app name, when the intent could be `open_app`.
+    /// Installed app name, when the intent could be `open_app` or the request names a target app.
     public var app: String?
     public var appProbability: Double?
     public var direction: ScrollDirection?
@@ -133,12 +190,16 @@ public struct Route: Sendable, Equatable {
     public var keysProbability: Double?
     /// Companion Noul: probability the request is exactly one action with nothing after it.
     public var single: Double?
+    /// Task complexity choice used to select Brain effort dynamically.
+    public var complexity: TaskComplexity?
+    public var complexityProbability: Double?
     public var usage: Usage
     public var latency: Duration
 
     public init(intent: Intent, probability: Double, confidence: Double, app: String? = nil, appProbability: Double? = nil,
                 direction: ScrollDirection? = nil, keys: String? = nil, keysProbability: Double? = nil,
-                single: Double? = nil, usage: Usage = Usage(), latency: Duration = .zero) {
+                single: Double? = nil, complexity: TaskComplexity? = nil, complexityProbability: Double? = nil,
+                usage: Usage = Usage(), latency: Duration = .zero) {
         self.intent = intent
         self.probability = probability
         self.confidence = confidence
@@ -148,7 +209,17 @@ public struct Route: Sendable, Equatable {
         self.keys = keys
         self.keysProbability = keysProbability
         self.single = single
+        self.complexity = complexity
+        self.complexityProbability = complexityProbability
         self.usage = usage
         self.latency = latency
+    }
+
+    /// Brain reasoning effort mapped from `complexity`, or nil when Jev did not score complexity.
+    public var suggestedEffort: BrainEffort? { complexity?.brainEffort }
+
+    /// Extracted intent, target app and complexity context to pass to the Brain.
+    public var context: RouteContext {
+        RouteContext(intent: intent, targetApp: app, complexity: complexity)
     }
 }

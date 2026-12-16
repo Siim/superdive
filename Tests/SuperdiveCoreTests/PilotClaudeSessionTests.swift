@@ -65,10 +65,13 @@ private func eventually(within limit: Duration = .seconds(2), _ condition: () ->
 /// the next of `processes`. It holds every session it opened, so a session's process ends only when the session is
 /// closed, never because it was released.
 final class ClaudeProcessBrain: Brain, @unchecked Sendable {
+    var supportsStreaming: Bool { true }
     let processes: [SessionProcess]
     let sessions = Locked<[ClaudeSession]>([])
     /// `open()` calls, including any with no process left.
     let opens = Locked(0)
+    /// The effort passed to each `open(effort:)` call, in order.
+    let openedEfforts = Locked<[String?]>([])
     /// For each `open()`, whether each earlier process had been terminated by then.
     let terminatedAtOpen = Locked<[[Bool]]>([])
     private let timeout: Duration
@@ -83,6 +86,11 @@ final class ClaudeProcessBrain: Brain, @unchecked Sendable {
     }
 
     func open() async -> any BrainSession {
+        await open(effort: nil)
+    }
+
+    func open(effort: String?) async -> any BrainSession {
+        openedEfforts.mutate { $0.append(effort) }
         let index = opens.mutate { count -> Int in
             defer { count += 1 }
             return count
@@ -92,7 +100,7 @@ final class ClaudeProcessBrain: Brain, @unchecked Sendable {
             return FailedBrainSession(error: .brain("No Claude Code process left for session \(index + 1)."))
         }
         let session = ClaudeSession(process: processes[index], workspace: workspace, model: "claude-sonnet-5-5",
-                                    effort: "low", usedWarmSpare: false, timeout: timeout, maxSteps: PlanSchema.maxSteps)
+                                    effort: effort ?? "low", usedWarmSpare: false, timeout: timeout, maxSteps: PlanSchema.maxSteps)
         sessions.mutate { $0.append(session) }
         return session
     }
