@@ -52,6 +52,7 @@ public actor Pilot {
     public nonisolated let events: AsyncStream<PilotEvent>
     private let sink: AsyncStream<PilotEvent>.Continuation
     private let ports: PilotPorts
+    private let clockNow: @Sendable () -> ContinuousClock.Instant
     public private(set) var settings: PilotSettings
 
     private var current: Task<Outcome, Never>?
@@ -59,13 +60,19 @@ public actor Pilot {
     private var runTicket = 0
     private var paused = false
     private var pauseCount = 0
-    private var pausedSince: ContinuousClock.Instant?
+    private var inReview = false
+    /// When the current excluded stretch (paused or waiting on a review) began.
+    private var excludedSince: ContinuousClock.Instant?
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     // Per task.
     private var startedAt = ContinuousClock.now
     /// Time paused or waiting on a review, which doesn't count against the time limit.
     private var excluded: Duration = .zero
+    private var taskRunning = false
+    private var reminded = false
+    private var reminderTask: Task<Void, Never>?
+    private var reminderGeneration = 0
     /// When the last action finished posting its input. Observations must come after it (the epoch rule).
     private var lastAction: ContinuousClock.Instant?
     private var lastActDuration: Duration = .zero
@@ -154,6 +161,9 @@ public actor Pilot {
     /// The re-plan under way is the user's doing: they cut an action off part-way (`replan(after:)`). It doesn't count
     /// against `maxReplans`.
     private var replanByUser = false
+    /// The re-plan under way came from waiting out `loadingCap` on a heavy page: it doesn't count against `maxReplans`
+    /// (`maxTurns` and `timeLimit` still bound it).
+    private var loadingReplan = false
 
     /// What the Pilot knew of the screen when it went stale.
     private struct Known {
@@ -205,14 +215,26 @@ public actor Pilot {
     static let speculationMaxAge: Duration = .seconds(10)
 
     public init(ports: PilotPorts, settings: PilotSettings = PilotSettings()) {
+        self.init(ports: ports, settings: settings, now: { .now })
+    }
+
+    init(ports: PilotPorts, settings: PilotSettings = PilotSettings(),
+         now: @escaping @Sendable () -> ContinuousClock.Instant) {
         (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
         self.ports = ports
         self.settings = settings
+        self.clockNow = now
     }
 
-    deinit { sink.finish() }
+    deinit {
+        reminderTask?.cancel()
+        sink.finish()
+    }
 
-    public func update(_ settings: PilotSettings) { self.settings = settings }
+    public func update(_ settings: PilotSettings) {
+        self.settings = settings
+        if taskRunning { scheduleReminder() }
+    }
 
     /// The user's custom instructions (Settings), sent with every Brain request; nil or blank sends none.
     public private(set) var instructions: String?
@@ -284,7 +306,7 @@ public actor Pilot {
         guard current != nil, !paused else { return }
         paused = true
         markStale()
-        pausedSince = .now
+        freezeTime()
         emit(.state(.paused))
     }
 
@@ -292,8 +314,7 @@ public actor Pilot {
     public func resume() {
         guard paused else { return }
         paused = false
-        if let since = pausedSince { excluded += since.duration(to: .now) }
-        pausedSince = nil
+        unfreezeTime()
         releaseWaiters()
         emit(.state(.acting))
     }
@@ -302,7 +323,9 @@ public actor Pilot {
     /// every later task's time as a fixed negative amount, which turns the time limit off.
     private func endPause() {
         paused = false
-        pausedSince = nil
+        inReview = false
+        excludedSince = nil
+        cancelReminder()
         releaseWaiters()
     }
 
@@ -469,10 +492,18 @@ public actor Pilot {
     // MARK: - Task
 
     private func drive(_ request: String, asked: String, task: Int?) async -> Outcome {
-        startedAt = .now
+        startedAt = clockNow()
         excluded = .zero
+        inReview = false
         // Only a pause begun for this task (after `run`, before it started) carries in, and only from its start.
-        pausedSince = paused ? startedAt : nil
+        excludedSince = paused ? startedAt : nil
+        reminded = false
+        taskRunning = true
+        defer {
+            taskRunning = false
+            inReview = false
+            cancelReminder()
+        }
         lastAction = nil
         firedRisky = false
         touchedSensitive = false
@@ -497,6 +528,7 @@ public actor Pilot {
         riskyInFlight = false
         selectedAll = false
         replanByUser = false
+        loadingReplan = false
         taskEffort = nil
         executed = 0
         history = []
@@ -506,9 +538,12 @@ public actor Pilot {
         askedToLocate = []
         // Grammar and Router plans have no look; a Brain turn sets one.
         turnLook = nil
+        scheduleReminder()
         // Where the user is as they ask: where a command the Grammar or the Router plans goes.
         await notePlace()
         let outcome = await plan(request)
+        taskRunning = false
+        cancelReminder()
         await endConversation()
         remember(asked, outcome: outcome, task: task)
         return outcome
@@ -704,6 +739,7 @@ public actor Pilot {
                 history.append("The plan broke off: \(reason)")
                 replan = (reason, false)
                 locateAsk = false
+                loadingReplan = false
             case .step(let step):
                 try checkLimits()
                 emit(.step(index: index, step))
@@ -757,6 +793,10 @@ public actor Pilot {
                 // and the turn still counts against `maxTurns`).
                 locateAsk = false
                 locateAsks += 1
+            } else if loadingReplan {
+                // Waiting out `loadingCap` on a heavy page: the plan didn't fail, so this re-plan doesn't use up
+                // `maxReplans` (`maxTurns` and `timeLimit` still bound it).
+                loadingReplan = false
             } else {
                 guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
                 replans += 1
@@ -852,6 +892,7 @@ public actor Pilot {
     private func runStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         branchSaid = nil
         locateAsk = false
+        loadingReplan = false
         var result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         guard case .blocked = result else { return result }
 
@@ -945,6 +986,7 @@ public actor Pilot {
     /// it (an outcome the screen didn't show), counts once against `maxSteps`. A pass blocked before it acted doesn't,
     /// so a step retried after one counts once.
     private func attempt(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        loadingReplan = false
         stepInFlight = step
         defer {
             stepInFlight = nil
@@ -1464,6 +1506,7 @@ public actor Pilot {
             case .result(.blocked(_, missing: true)), .result(.replan(_, look: true)):
                 // It scrolls anyway, so the Brain isn't asked to locate the place: a re-plan after it is counted.
                 locateAsk = false
+                loadingReplan = false
                 emit(.note("Couldn't find \(target): scrolling the front window"))
                 return nil
             case .result(let result): return result
@@ -1859,6 +1902,7 @@ public actor Pilot {
                     ? !(await ports.eyes.changed(nil, since: from)) : false
                 guard isStill else {
                     if since.duration(to: answered) > settings.loadingCap {
+                        loadingReplan = true
                         return .result(.replan("\(observation.app?.name ?? "The app") kept loading."))
                     }
                     waiting = true
@@ -2204,7 +2248,8 @@ public actor Pilot {
                 return .done
             }
             let now = ContinuousClock.now
-            if blocker(verdict) == .loading, now < loadingDeadline {
+            let loading = blocker(verdict) == .loading
+            if loading, now < loadingDeadline {
                 deadline = max(deadline, min(now + .milliseconds(500), loadingDeadline))
             }
             guard now >= deadline else { continue }
@@ -2226,6 +2271,7 @@ public actor Pilot {
             }
             doneCheckFailed = true
             failedCondition = doneWhen
+            if loading { loadingReplan = true }
             return .replan("Did \"\(step.summary)\", but \"\(doneWhen)\" didn't happen (outcome unknown).")
         }
     }
@@ -2238,6 +2284,7 @@ public actor Pilot {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
             try await waitIfPaused()
+            try checkTime()
             let mark = pauseCount
             let start = ContinuousClock.now
             let observation = try await ports.eyes.observe(after: nil, detail: .glance)
@@ -2280,9 +2327,11 @@ public actor Pilot {
         let mode = confirmMode(sensitive: sensitive, explicitOnly: explicitOnly)
         emit(.confirm(step))
         emit(.state(.confirming))
-        let started = ContinuousClock.now
+        inReview = true
+        freezeTime()
         let approved = await ports.guardian.confirm(step, mode: mode)
-        excluded += started.duration(to: .now)
+        inReview = false
+        unfreezeTime(reschedule: approved)
         try Task.checkCancellation()
         emit(.state(.acting))
         return approved
@@ -2756,6 +2805,7 @@ public actor Pilot {
                 let since = loadingSince ?? answered
                 loadingSince = since
                 if since.duration(to: answered) > settings.loadingCap {
+                    loadingReplan = true
                     return .problem(.replan("\(observation.app?.name ?? "The app") kept loading."))
                 }
                 emit(.state(.waiting))
@@ -2809,13 +2859,92 @@ public actor Pilot {
     private func checkTime() throws {
         try Task.checkCancellation()
         if spentTime > settings.timeLimit { throw LimitReached(message: "Took longer than the time limit.") }
+        checkRunningReminder()
+    }
+
+    private var isTimeFrozen: Bool { paused || inReview }
+
+    private func freezeTime() {
+        if excludedSince == nil { excludedSince = clockNow() }
+        cancelReminder()
+    }
+
+    private func unfreezeTime(reschedule: Bool = true) {
+        guard !isTimeFrozen else { return }
+        if let since = excludedSince { excluded += since.duration(to: clockNow()) }
+        excludedSince = nil
+        if reschedule { scheduleReminder() }
     }
 
     /// Task time so far. Time paused or waiting on a review doesn't count.
     private var spentTime: Duration {
-        var spent = startedAt.duration(to: .now) - excluded
-        if let pausedSince { spent -= pausedSince.duration(to: .now) }
-        return spent
+        let now = clockNow()
+        var spent = startedAt.duration(to: now) - excluded
+        if let excludedSince { spent -= excludedSince.duration(to: now) }
+        return max(.zero, spent)
+    }
+
+    private func scheduleReminder() {
+        cancelReminder()
+        let threshold = settings.runningReminder
+        guard threshold > .zero, !reminded, taskRunning, !isTimeFrozen,
+              current?.isCancelled == false, !Task.isCancelled else { return }
+        let remaining = threshold - spentTime
+        if remaining <= .zero {
+            emitRunningReminder()
+            return
+        }
+        let generation = reminderGeneration
+        reminderTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: remaining)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.reminderTimerFired(generation: generation)
+        }
+    }
+
+    private func cancelReminder() {
+        reminderGeneration += 1
+        reminderTask?.cancel()
+        reminderTask = nil
+    }
+
+    private func reminderTimerFired(generation: Int) {
+        guard generation == reminderGeneration else { return }
+        reminderTask = nil
+        let threshold = settings.runningReminder
+        guard threshold > .zero, !reminded, taskRunning, !isTimeFrozen, current?.isCancelled == false else { return }
+        if spentTime >= threshold {
+            emitRunningReminder()
+        } else {
+            scheduleReminder()
+        }
+    }
+
+    private func checkRunningReminder() {
+        let threshold = settings.runningReminder
+        guard threshold > .zero, !reminded, taskRunning, !isTimeFrozen,
+              current?.isCancelled == false, spentTime >= threshold else { return }
+        emitRunningReminder()
+    }
+
+    private func emitRunningReminder() {
+        reminded = true
+        cancelReminder()
+        emit(.reminder(Self.runningReminderMessage(for: settings.runningReminder)))
+    }
+
+    /// The gentle HUD reminder shown once a task has been actively running for `duration`.
+    public static func runningReminderMessage(for duration: Duration) -> String {
+        let seconds = duration.components.seconds
+        if seconds >= 60 {
+            let minutes = max(1, Int((Double(seconds) / 60).rounded()))
+            return "Still working (\(minutes) min) — Stop anytime"
+        }
+        return "Still working (\(spoken(duration))) — Stop anytime"
     }
 
     /// Waits on `turn` with `read` (given a deadline), but never past the task's time limit, and gives a streaming

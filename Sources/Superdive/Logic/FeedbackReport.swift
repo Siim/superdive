@@ -156,6 +156,7 @@ struct FeedbackLog: Equatable {
                 + "ground \(ms(timing.ground)), act \(ms(timing.act)) ms"
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
         case .note: return "note"
+        case .reminder: return "reminder"
         case .outcome(let outcome):
             switch outcome {
             case .done: return "outcome done"

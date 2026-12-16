@@ -947,3 +947,268 @@ import Testing
         #expect(request?.task == "plan my week in Calendar")
     }
 }
+
+/// Issue #28 (G10): Skydive-class task caps, loading-wait re-plan budget, and 5-minute running HUD reminder.
+@Suite struct PilotTaskCapTests {
+    @Test func defaultTaskCapsAreSizedForLongTasks() {
+        let defaults = PilotSettings()
+        #expect(defaults.maxSteps == 100)
+        #expect(defaults.timeLimit == .seconds(600))
+        #expect(defaults.maxReplans == 5)
+        #expect(defaults.maxTurns == 20)
+        #expect(defaults.runningReminder == .seconds(300))
+        #expect(Pilot.runningReminderMessage(for: defaults.runningReminder) == "Still working (5 min) — Stop anytime")
+    }
+
+    @Test func loadingWaitReplanDoesNotConsumeMaxReplans() async {
+        // Locate loading cap: two loading-cap re-plans succeed even with maxReplans == 0.
+        let pay = Step(kind: .click, target: "the Pay button")
+        let locateRig = PilotRig(
+            reflexes: ScriptedReflexes { _, obs, _ in .screen(obs, .loading) },
+            plans: [Plan(steps: [pay]), Plan(steps: [pay]), Plan(reply: "Loaded.", steps: [])]
+        ) {
+            $0.maxReplans = 0
+            $0.maxTurns = 5
+            $0.loadingCap = .milliseconds(40)
+            $0.stillLoadingGrace = .seconds(10)
+        }
+        #expect(await locateRig.run("pay my invoice now please and thanks") == .done("Loaded."))
+        #expect(locateRig.brain.requests.get().count == 3)
+        #expect(locateRig.brain.requests.get().dropFirst().allSatisfy { $0.replanReason == "TestApp kept loading." })
+
+        // Verify loading cap: a step whose doneWhen waits out loadingCap while still loading doesn't consume maxReplans.
+        let verifyBrain = StreamingBrain([
+            [.step(keyStep("cmd+r", doneWhen: "the dashboard is visible")), .end()],
+            [.end(reply: "Dashboard loaded.")],
+        ])
+        let verifyStreamingRig = PilotRig(
+            reflexes: ScriptedReflexes { _, obs, _ in
+                verifyBrain.requests.get().count >= 2 ? .done(obs) : .screen(obs, .loading, done: 0.1)
+            },
+            brain: verifyBrain
+        ) {
+            $0.maxReplans = 0
+            $0.maxTurns = 5
+            $0.verifyTimeout = .milliseconds(20)
+            $0.loadingCap = .milliseconds(40)
+        }
+        #expect(await verifyStreamingRig.run("reload the dashboard and tell me when ready") == .done("Dashboard loaded."))
+        #expect(verifyBrain.requests.get().count == 2)
+
+        // Reobserve loading cap (after a pause before an unaimed step): also does not consume maxReplans.
+        let resumed = Gate()
+        let reobserveBrain = StreamingBrain([
+            [.step(keyStep("cmd+a")), .hold(resumed), .step(keyStep("cmd+b")), .end()],
+            [.end(reply: "Ready after loading.")],
+        ])
+        let reobserveRig = PilotRig(
+            reflexes: ScriptedReflexes { _, obs, _ in .screen(obs, .loading) },
+            brain: reobserveBrain
+        ) {
+            $0.maxReplans = 0
+            $0.maxTurns = 5
+            $0.loadingCap = .milliseconds(40)
+        }
+        let reobservePilot = reobserveRig.pilot
+        reobserveRig.hands.onPerform.set { action in
+            guard action == pressed("cmd+a") else { return }
+            Task {
+                await reobservePilot.pause()
+                await reobservePilot.resume()
+                resumed.open()
+            }
+        }
+        #expect(await reobserveRig.run("select all and then bold it") == .done("Ready after loading."))
+        #expect(reobserveBrain.requests.get().count == 2)
+        #expect(reobserveBrain.requests.get().last?.replanReason == "TestApp kept loading.")
+    }
+
+    @Test func loadingWaitReplansAreStillBoundedByMaxTurns() async {
+        let pay = Step(kind: .click, target: "the Pay button")
+        let rig = PilotRig(
+            reflexes: ScriptedReflexes { _, obs, _ in .screen(obs, .loading) },
+            plans: Array(repeating: Plan(steps: [pay]), count: 5)
+        ) {
+            $0.maxReplans = 0
+            $0.maxTurns = 3
+            $0.loadingCap = .milliseconds(40)
+            $0.stillLoadingGrace = .seconds(10)
+        }
+        #expect(await rig.run("pay my invoice now please and thanks") == .failed("Stopped after 3 Brain turns."))
+        #expect(rig.brain.requests.get().count == 3)
+    }
+
+    @Test func loadingWaitFreeReplanDoesNotLeakToSubsequentFailure() async {
+        let pay = Step(kind: .click, target: "the Pay button")
+        let archive = Step(kind: .click, target: "the Archive button")
+        let rig = PilotRig(
+            reflexes: ScriptedReflexes { ask, obs, _ in
+                ask.target == pay.target ? .screen(obs, .loading) : .screen(obs, .dialog, visible: 0.1)
+            },
+            plans: [Plan(steps: [pay]), Plan(steps: [archive]), Plan(reply: "Never reached", steps: [])]
+        ) {
+            $0.maxReplans = 0
+            $0.maxTurns = 5
+            $0.loadingCap = .milliseconds(40)
+            $0.stillLoadingGrace = .seconds(10)
+        }
+        #expect(await rig.run("pay and archive it now") == .failed("Couldn't finish: An unexpected dialog appeared."))
+        #expect(rig.brain.requests.get().count == 2)
+    }
+
+    @Test func runningReminderFiresAtFiveMinutesAndExcludesPausedAndReviewTime() async {
+        let now = Locked(ContinuousClock.now)
+        let advance: @Sendable (Duration) -> Void = { delta in now.mutate { $0 += delta } }
+        let pausedAndResumed = Gate()
+        let brain = StreamingBrain([[
+            .step(keyStep("cmd+a")),
+            .hold(pausedAndResumed),
+            .step(Step(kind: .key, keys: "cmd+b", risky: true)),
+            .step(keyStep("cmd+c")),
+            .step(keyStep("cmd+d")),
+            .step(keyStep("cmd+e", doneWhen: "the fifth step worked")),
+            .end(reply: "All done."),
+        ]])
+        let rig = PilotRig(
+            reflexes: ScriptedReflexes { _, obs, _ in .done(obs) },
+            brain: brain,
+            now: { now.get() }
+        )
+        let pilot = rig.pilot
+        // Review waits 400 s: excluded from both the 5-min reminder and the 600 s time limit.
+        rig.guardian.onConfirm.set { _ in advance(.seconds(400)) }
+        rig.hands.onPerform.set { action in
+            switch action {
+            case pressed("cmd+a"):
+                // 120 s active, then 400 s paused (wall = 520 s > 300 s, active still 120 s).
+                advance(.seconds(120))
+                Task {
+                    await pilot.pause()
+                    advance(.seconds(400))
+                    await pilot.resume()
+                    pausedAndResumed.open()
+                }
+            case pressed("cmd+b"):
+                // After review (wall = 920 s, active = 120 s), advance +179 s -> 299 s active (wall = 1099 s > 600 s).
+                advance(.seconds(179))
+            case pressed("cmd+c"):
+                // Advance +1 s -> 300 s active: triggers the 5-min reminder before step 4.
+                advance(.seconds(1))
+            case pressed("cmd+d"):
+                // Advance +50 s -> 350 s active: reminder must fire only once.
+                advance(.seconds(50))
+            default:
+                break
+            }
+        }
+
+        let outcome = await rig.run("select all and run five steps")
+        #expect(outcome == .done("All done."))
+        #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+b"), pressed("cmd+c"), pressed("cmd+d"), pressed("cmd+e")])
+
+        let events = rig.events.get()
+        let expected = PilotEvent.reminder("Still working (5 min) — Stop anytime")
+        let reminderIndices = events.indices.filter { events[$0] == expected }
+        #expect(reminderIndices.count == 1)
+        if let reminderAt = reminderIndices.first,
+           let step3Finished = events.firstIndex(of: .stepFinished(index: 2)),
+           let step4Started = events.firstIndex(of: .step(index: 3, keyStep("cmd+d"))) {
+            // Did not fire during the 400 s pause, the 400 s review, or at 299 s active; fired right at 300 s active.
+            #expect(reminderAt > step3Finished)
+            #expect(reminderAt < step4Started)
+            // The reminder never paused the task.
+            #expect(!events[reminderAt...].contains(.state(.paused)))
+        } else {
+            Issue.record("Missing expected step or reminder events: \(events)")
+        }
+    }
+
+    @Test func runningReminderFiresWhileWaitingOnATurnWithoutInterrupting() async {
+        let hold = Gate()
+        let brain = StreamingBrain([[.step(keyStep("cmd+a")), .hold(hold), .step(keyStep("cmd+b")), .end(reply: "ok")]])
+        let rig = PilotRig(brain: brain) { $0.runningReminder = .milliseconds(80) }
+        let run = Task { await rig.run("select all and bold it") }
+        let fired = await Starved.eventually {
+            rig.events.get().contains { if case .reminder = $0 { true } else { false } }
+        }
+        #expect(fired)
+        #expect(await !rig.pilot.isPaused)
+        hold.open()
+        #expect(await run.value == .done(nil))
+        #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+b")])
+        let reminders = rig.events.get().filter { if case .reminder = $0 { true } else { false } }
+        #expect(reminders.count == 1)
+    }
+
+    @Test func runningReminderTimerExcludesPausedAndReviewTime() async {
+        let now = Locked(ContinuousClock.now)
+        let advance: @Sendable (Duration) -> Void = { delta in now.mutate { $0 += delta } }
+        let afterPause = Gate()
+        let afterReview = Gate()
+        let remindedDuringPause = Locked(false)
+        let remindedDuringReview = Locked(false)
+        let brain = StreamingBrain([
+            [
+                .step(keyStep("cmd+a")),
+                .hold(afterPause),
+                .step(Step(kind: .key, keys: "cmd+b", risky: true)),
+                .end(more: true),
+            ],
+            [
+                .hold(afterReview),
+                .end(reply: "ok"),
+            ],
+        ])
+        // Threshold is shorter than the pause and review sleeps; neither may trigger the reminder, and active time
+        // after review re-arms the background timer.
+        let threshold = Duration.milliseconds(100)
+        let rig = PilotRig(brain: brain, now: { now.get() }) { $0.runningReminder = threshold }
+        let pilot = rig.pilot
+        let events = rig.events
+        let hasReminder: @Sendable () -> Bool = {
+            events.get().contains { if case .reminder = $0 { true } else { false } }
+        }
+        rig.guardian.waitBeforeConfirm.set { _ in
+            advance(.milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(150))
+            remindedDuringReview.set(hasReminder())
+        }
+        rig.hands.onPerform.set { action in
+            guard action == pressed("cmd+a") else { return }
+            Task {
+                await pilot.pause()
+                advance(.milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(150))
+                remindedDuringPause.set(hasReminder())
+                afterPause.open()
+                await pilot.resume()
+            }
+        }
+        let run = Task { await rig.run("select all and bold it") }
+        let reachedTurn2 = await Starved.eventually { events.get().contains(.note("Looking again")) }
+        #expect(reachedTurn2)
+        #expect(!remindedDuringPause.get())
+        #expect(!remindedDuringReview.get())
+        #expect(!hasReminder())
+
+        // Once active again on turn 2, reaching the threshold fires the re-armed background timer without a step.
+        advance(threshold)
+        #expect(await Starved.eventually { hasReminder() })
+        afterReview.open()
+        #expect(await run.value == .done("ok"))
+        let reminders = events.get().filter { if case .reminder = $0 { true } else { false } }
+        #expect(reminders.count == 1)
+    }
+
+    @Test func zeroRunningReminderDisablesTheReminder() async {
+        let now = Locked(ContinuousClock.now)
+        let rig = PilotRig(
+            plans: [Plan(steps: [keyStep("cmd+a"), keyStep("cmd+b")])],
+            now: { now.get() }
+        ) { $0.runningReminder = .zero }
+        rig.hands.onPerform.set { _ in now.mutate { $0 += .seconds(200) } }
+        #expect(await rig.run("select all and bold it") == .done(nil))
+        let reminders = rig.events.get().filter { if case .reminder = $0 { true } else { false } }
+        #expect(reminders.isEmpty)
+    }
+}

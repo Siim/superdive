@@ -28,13 +28,16 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var singleThreshold: Double = 0.7
     /// Boxes narrower or shorter than this fraction of the frame get a crop-refine when no element matches.
     public var refineBelow: Double = 0.03
-    public var maxSteps: Int = 25
-    public var timeLimit: Duration = .seconds(180)
+    public var maxSteps: Int = 100
+    public var timeLimit: Duration = .seconds(600)
     /// Fresh-frame grounding retries before re-planning.
     public var maxRetries: Int = 3
-    public var maxReplans: Int = 2
+    public var maxReplans: Int = 5
     /// Brain turns per task, counting the first plan, re-plans and continuations.
-    public var maxTurns: Int = 6
+    public var maxTurns: Int = 20
+    /// Active running time after which the Pilot emits a gentle HUD reminder, excluding time paused or waiting on a
+    /// review. Zero or less turns the reminder off.
+    public var runningReminder: Duration = .seconds(300)
     /// A streaming Brain turn that sends nothing (no step, no trailer) for this long is given up and re-planned.
     /// Streaming keeps the harness process alive, so its own timeout never fires. A turn at raised effort ("think
     /// hard", a raised re-plan effort) gets three times this before its first step, since it thinks before writing.
@@ -97,6 +100,7 @@ extension PilotSettings {
         try read(.maxRetries, &maxRetries)
         try read(.maxReplans, &maxReplans)
         try read(.maxTurns, &maxTurns)
+        try read(.runningReminder, &runningReminder)
         try read(.turnStallTimeout, &turnStallTimeout)
         try read(.loadingCap, &loadingCap)
         try read(.stillLoadingGrace, &stillLoadingGrace)

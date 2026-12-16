@@ -72,6 +72,10 @@ import struct SuperdiveCore.Usage
         #expect(lines == ["venue front", "venue background", "agent cursor press", "preview"])
     }
 
+    @Test func reminderEventLogsWithoutText() {
+        #expect(FeedbackLog.line(.reminder("Still working (5 min) — Stop anytime")) == "reminder")
+    }
+
     @Test func timingsKeepTheirNumbers() {
         let line = FeedbackLog.line(.timing(Timing(.click, observe: .milliseconds(41), reflex: .milliseconds(286),
                                                    ground: .milliseconds(3), act: .milliseconds(18))))

@@ -365,6 +365,7 @@ enum EventText {
             return "  \(timing.kind.rawValue): observe \(f(ms(timing.observe), 1)) ms · jev \(f(ms(timing.reflex))) ms · ground \(f(ms(timing.ground), 1)) ms · act \(f(ms(timing.act), 1)) ms"
         case .usage(let usage): return "jev usage: \(usage.input) in / \(usage.output) out tokens"
         case .note(let note): return "  (\(Step.redacting(typed, in: note)))"
+        case .reminder(let message): return "  (\(Step.redacting(typed, in: message)))"
         case .outcome(let outcome):
             switch outcome {
             case .done(let reply): return "DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")

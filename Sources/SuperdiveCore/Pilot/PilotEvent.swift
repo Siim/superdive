@@ -87,6 +87,9 @@ public enum PilotEvent: Sendable, Equatable {
     case timing(Timing)
     case usage(Usage)
     case note(String)
+    /// Gentle notice for a long-running task (for example, after 5 minutes of active running time). Never pauses or
+    /// interrupts the task.
+    case reminder(String)
     case outcome(Outcome)
     /// Where the task runs from now on (background mode). The HUD, overlay, takeover and capture follow it.
     case venue(Venue)

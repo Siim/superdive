@@ -93,12 +93,15 @@ Helpers inside these apps count too: anything under `com.apple.Passwords.`, for 
 
 | Limit | Default | Setting |
 |---|---|---|
-| Steps per task, across re-plans | 25 | Advanced thresholds › Step budget |
-| Time per task, not counting time paused or on a review card | 180 s | Advanced thresholds › Time limit |
-| Re-plans | 2 | Advanced thresholds › Re-plans |
-| Brain turns per task (first plan, re-plans and continuations) | 6 | Not in Settings |
+| Steps per task, across re-plans | 100 | Advanced thresholds › Step budget |
+| Time per task, not counting time paused or on a review card | 600 s | Advanced thresholds › Time limit |
+| Re-plans | 5 | Advanced thresholds › Re-plans |
+| Brain turns per task (first plan, re-plans and continuations) | 20 | Advanced thresholds › Brain turns |
 | Waiting for a loading screen before re-planning | 8 s | Not in Settings |
+| Running task reminder, not counting time paused or on a review card | 300 s (5 min) | Not in Settings |
 | A Brain turn that sends nothing | 30 s, then it re-plans (90 s for "think hard") | Not in Settings |
+
+Waiting out the 8 s loading limit re-plans without using up the re-plan budget (Brain turns and the time limit still apply). After 5 minutes of active running time, the HUD shows a dismissible reminder while the task keeps going.
 
 When a step says what should show, the screen is checked for it before the next step. A click that didn't take effect may be tried once more, by the other method (a click instead of an Accessibility press or the other way round), only if it isn't risky and the target and focus haven't changed. Nothing else is repeated, typed text included: it is never selected and typed over by itself. If Superdive detects missing characters, or any other result can't be seen, the Brain re-plans from the screen.
 

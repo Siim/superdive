@@ -143,6 +143,9 @@ final class HUDModel {
     private(set) var stats = TaskStats()
     private(set) var planUpdated = false
     private(set) var hasAnnotation = false
+    /// Gentle reminder shown after a task has been actively running past the reminder threshold (e.g. 5 min).
+    /// Dismissible without pausing or stopping the task; cleared when the task ends or a new task starts.
+    private(set) var runningReminder: String?
 
     // HUD-driven state
     var planExpanded = false
@@ -269,6 +272,8 @@ final class HUDModel {
         // Telling a running task what to change, in the field or by voice, is the user's turn: Stop, Resume, the plan and
         // what they're saying stay in sight.
         if isComposing { return nil }
+        // A gentle running-task reminder brings the panel back into view until dismissed.
+        if runningReminder != nil, isTaskActive { return nil }
         // At rest: the ring while the open mic listens on through a stop or a plain Done.
         let rest: OrbState = session.micLive ? .listening : .idle
         switch phase {
@@ -289,7 +294,11 @@ final class HUDModel {
 
     /// The hover X and VoiceOver's Minimize: whenever the orb can stand in for the panel, and on a paused task, since a
     /// mouse user's trip to the X pauses a running task (takeover). Never over a review, a teach step or the text field.
-    var canMinimize: Bool { !showsOrb && !isComposing && (orbState != nil || phase == .paused) }
+    var canMinimize: Bool {
+        !showsOrb && !isComposing
+            && (orbState != nil || phase == .paused
+                || (runningReminder != nil && (phase == .planning || phase == .acting || phase == .waiting)))
+    }
 
     /// The orb's menu: Open always; Stop whenever something is going on (a task, or listening), so a task running in
     /// the orb stops without the panel coming back first, and Resume for a task paused in the orb; Close (the session
@@ -334,7 +343,7 @@ final class HUDModel {
     }
 
     var isRounded: Bool {
-        showsOrb || (card == nil && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2)
+        showsOrb || (card == nil && runningReminder == nil && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2)
     }
 
     var outcomeText: String { outcome.map(HUDCopy.outcome) ?? "" }
@@ -420,11 +429,16 @@ final class HUDModel {
             showReview(for: step)
         case .timing, .usage, .note:
             break
+        case .reminder(let message):
+            guard isTaskActive else { break }
+            runningReminder = message
+            Announcer.announce(message)
         case .venue, .agentCursor, .preview:
             // Background mode (BG7 and BG9 wire these); the Pilot doesn't emit them yet.
             break
         case .outcome(let value):
             outcome = value
+            runningReminder = nil
             clearReview()
             scheduleAutoHide()
         }
@@ -459,6 +473,7 @@ final class HUDModel {
             debouncer.reset()
             shownState = nil
         }
+        if terminal.contains(state) { runningReminder = nil }
         if terminal.contains(state), isComposing { cancelComposing() }
         if state == .paused { cancelCountdown() }
         if state != .confirming, review != nil, state != .paused { clearReview() }
@@ -493,6 +508,7 @@ final class HUDModel {
         stats = TaskStats()
         planExpanded = expandsPlanByDefault
         hasAnnotation = false
+        runningReminder = nil
         dismissed = false
         // A task opens the session panel, however it was asked for (Setup's Try it, a --run launch).
         sessionOpen = true
@@ -561,9 +577,15 @@ final class HUDModel {
         }
     }
 
+    /// Dismisses the long-running task reminder without pausing or interrupting the task.
+    func dismissReminder() {
+        runningReminder = nil
+    }
+
     func dismiss() {
         flushTask?.cancel()
         dismissed = true
+        runningReminder = nil
         hideTask?.cancel()
         debouncer.reset()
         shownState = nil
@@ -665,6 +687,7 @@ final class HUDModel {
     func minimize() {
         guard sessionOpen || phase != .hidden else { return }
         if isComposing { cancelComposing() }
+        runningReminder = nil
         sessionOpen = true
         minimized = true
         if phase == .paused { pausedInOrb = true }

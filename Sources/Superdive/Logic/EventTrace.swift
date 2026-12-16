@@ -41,6 +41,7 @@ enum EventTrace {
                 + (timing.usage.map { ", jev \($0.input) in / \($0.output) out" } ?? "")
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
         case .note(let note): return "note: \(Step.redacting(typed, in: note))"
+        case .reminder(let message): return "reminder: \(Step.redacting(typed, in: message))"
         case .outcome(let outcome):
             switch outcome {
             case .done(let reply): return "outcome DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")
