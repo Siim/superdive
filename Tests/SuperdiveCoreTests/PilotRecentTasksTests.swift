@@ -121,6 +121,35 @@ import Testing
         #expect(recap?.app == nil)
     }
 
+    /// The Brain saw a sensitive app though the user paused the task during its look (the Pilot then keeps nothing of
+    /// that look): its reply may quote it, so the task is kept bare.
+    @Test func aSensitiveAppTheBrainSawDuringAPauseIsKeptBare() async {
+        let rig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Your last command was ls ~/secrets.", steps: []),
+            Plan(reply: "ok", steps: []),
+        ])
+        rig.ax.front.set(Self.notes)
+        rig.eyes.app.set(Self.terminal)
+        let pilot = rig.pilot
+        let paused = Locked(false)
+        rig.eyes.onObserve.set {
+            guard !paused.mutate({ old -> Bool in defer { old = true }; return old }) else { return }
+            await pilot.pause()
+            Task {
+                try? await Task.sleep(for: .milliseconds(30))
+                await pilot.resume()
+            }
+        }
+        _ = await rig.run("what was my last command")
+        #expect(paused.get())
+        rig.eyes.onObserve.set {}
+        _ = await rig.run("and the next one")
+        let recap = rig.brain.requests.get().last?.recent.first
+        #expect(recap?.request == "what was my last command")
+        #expect(recap?.reply == nil)
+        #expect(recap?.app == nil)
+    }
+
     /// A correction is one task with the run it replaced, in the user's words (never the done steps its request lists,
     /// which may quote what was typed), and as sensitive as either run. The replaced run is gone as the correction
     /// starts: its Brain doesn't hear of it as another task, and a lock meanwhile can't undo the sensitivity.
@@ -164,6 +193,26 @@ import Testing
         #expect(separate.brain.requests.get().last?.recent.map(\.request) == [
             "send it", "open my notes (then: the work ones)",
         ])
+
+        // A lock between a run and its correction forgets the run, not that it was sensitive.
+        let locked = PilotRig(reflexes: Self.finds, plans: [
+            Plan(steps: [Step(kind: .click, target: "the Send button", risky: true)]),
+            Plan(reply: "Sent it to Mark.", steps: []), Plan(reply: "ok", steps: []),
+        ])
+        locked.eyes.app.set(Self.terminal)
+        locked.ax.front.set(Self.terminal)
+        locked.guardian.answer.set(false)
+        _ = await locked.pilot.run("send it", task: 1)
+        await locked.pilot.forgetRecentTasks()
+        locked.eyes.app.set(Self.notes)
+        locked.ax.front.set(Self.notes)
+        locked.guardian.answer.set(true)
+        _ = await locked.pilot.run(correction, asked: "send it (then: send it to Mark)", task: 1)
+        _ = await locked.run("what next")
+        let afterLock = locked.brain.requests.get().last?.recent
+        #expect(afterLock?.map(\.request) == ["send it (then: send it to Mark)"])
+        #expect(afterLock?.first?.reply == nil)
+        #expect(afterLock?.first?.app == nil)
     }
 
     @Test func onlyTheLastThreeInTenMinutesAreKeptAndALockForgetsThem() async {
@@ -196,5 +245,26 @@ import Testing
         #expect(brain.requests.get().last?.recent.count == 1)
         await rig.pilot.forgetRecentTasks()
         #expect(await !rig.pilot.isSpeculating)
+    }
+
+    /// A lock while a task is taking up the turn planned ahead (reading where the user is) drops it too.
+    @Test func aLockWhileATaskTakesUpATurnPlannedAheadDropsIt() async {
+        let brain = StreamingBrain([[.end(reply: "planned ahead")], [.end(reply: "planned afresh")]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        await rig.pilot.prepare("write a haiku about the sea")
+        await brain.sessions.get().last?.turnFinished.wait()
+        #expect(await rig.pilot.isSpeculating)
+        let pilot = rig.pilot
+        let locked = Locked(false)
+        // Taken from the buffer, not yet adopted: the screen locks.
+        rig.ax.onFrontmost.set {
+            guard await !pilot.isSpeculating, !locked.mutate({ old -> Bool in defer { old = true }; return old }) else {
+                return
+            }
+            await pilot.forgetRecentTasks()
+        }
+        #expect(await rig.run("write a haiku about the sea") == .done("planned afresh"))
+        #expect(locked.get())
+        #expect(brain.requests.get().count == 2)
     }
 }

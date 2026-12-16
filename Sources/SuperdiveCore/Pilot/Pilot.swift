@@ -74,14 +74,15 @@ public actor Pilot {
     private struct Remembered {
         var recap: TaskRecap
         var endedAt: ContinuousClock.Instant
-        /// The user's task it ran for (`run`'s `task`): a later run for the same task takes its place, and is as
-        /// sensitive as it was (`drive`).
+        /// The user's task it ran for (`run`'s `task`): a later run for the same task takes its place (`drive`).
         var task: Int?
-        var sensitive: Bool
     }
 
     /// The tasks that ended in the last `recentWindow`, newest last, at most `recentLimit` (`recentTasks`).
     private var recent: [Remembered] = []
+    /// The last run's task and whether it was sensitive, which a lock doesn't forget: a later run for that task (a
+    /// correction) is as sensitive (`drive`).
+    private var lastRun: (task: Int, sensitive: Bool)?
     /// This task was in, acted in or was asked about a sensitive app (`isSensitive`): its recap keeps only what was
     /// asked and how it ended.
     private var touchedSensitive = false
@@ -384,10 +385,12 @@ public actor Pilot {
         guard let candidate = speculation else { return nil }
         speculation = nil
         speculationGeneration += 1
+        let generation = speculationGeneration
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
-        // Planned in the conversation in front then: another one now plans afresh.
-        let matches = Grammar.normalize(request) == candidate.text
+        // Planned in the conversation in front then: another one now plans afresh. A stop or a lock
+        // (`forgetRecentTasks`) while it read drops it.
+        let matches = generation == speculationGeneration && Grammar.normalize(request) == candidate.text
             && candidate.startedAt.duration(to: .now) < Self.speculationMaxAge
             && candidate.pid != nil && front?.pid == candidate.pid
             && Focus.steadyTitle(window) == Focus.steadyTitle(candidate.window)
@@ -458,7 +461,8 @@ public actor Pilot {
             recap.window = focus?.window
             if !stopped { recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps)) }
         }
-        recent.append(Remembered(recap: recap, endedAt: .now, task: task, sensitive: sensitive))
+        recent.append(Remembered(recap: recap, endedAt: .now, task: task))
+        lastRun = task.map { ($0, sensitive) }
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
     }
 
@@ -475,9 +479,9 @@ public actor Pilot {
         workedSteps = []
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
         // task once, as this run, which is as sensitive as that one was.
-        if let task, let last = recent.last, last.task == task {
-            recent.removeLast()
-            touchedSensitive = last.sensitive
+        if let task, let lastRun, lastRun.task == task {
+            touchedSensitive = lastRun.sensitive
+            if recent.last?.task == task { recent.removeLast() }
         }
         usage = Usage()
         pauseCount = 0
@@ -2593,6 +2597,8 @@ public actor Pilot {
     /// step without a target compares with: the Brain planned for the screen as the user left it, a dialog they opened
     /// included.
     private func plannedOn(_ observation: Observation, place: Focus, mark: Int) {
+        // The Brain saw that app, paused or not: its reply may quote it.
+        if isSensitive(observation.app, owners: []) { touchedSensitive = true }
         guard mark == pauseCount, !paused else { return }
         if let app = observation.app { taskApp = app }
         // The turn's steps are planned for this focus, wherever an earlier pause left it.
