@@ -34,6 +34,7 @@ import enum SuperdiveCore.SafetyRules
 import enum SuperdiveCore.SendApps
 import struct SuperdiveCore.ServiceSettings
 import struct SuperdiveCore.SoundTriggerMatch
+import enum SuperdiveCore.SpeculationPrefix
 import enum SuperdiveCore.StandingRuleCommand
 import enum SuperdiveCore.StandingRuleGrammar
 import enum SuperdiveCore.SuperdiveError
@@ -189,6 +190,9 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var noticeTimer: Task<Void, Never>?
     /// A partial has been handed to the Pilot to plan ahead, and no request has taken it up yet.
     @ObservationIgnored private var planningAhead = false
+    /// Generation counter for `prepareAhead`/`abandonPlanAhead` so an older `prepareAhead` waiting on a prior
+    /// `dropPlanAhead` cannot resurrect speculation after Stop, Takeover, Lock, contradiction, or commit.
+    @ObservationIgnored private var planAheadGeneration = 0
     /// Drops a plan made ahead for words that never became a request. The next run waits for it, so it can't stop that run.
     @ObservationIgnored private var dropPlanAhead: Task<Void, Never>?
     /// A recent-task forget in flight on the Pilot: the next run and plan-ahead wait for it so ordering is deterministic.
@@ -252,6 +256,7 @@ final class LiveSessionController: SessionController {
             guard let self else { return }
             self.voice.steady(partial, mode: self.listener.mode)
         }
+        listener.onSpeculationContradicted = { [weak self] in self?.voice.speculationContradicted() }
         listener.onEnd = { [weak self] problem in
             // A draft carried into voice that no sentence took goes back to the text field (Stop, mute and the screen
             // locking have dropped it already).
@@ -494,11 +499,14 @@ final class LiveSessionController: SessionController {
         // The open mic stays open through Stop when there is a task to stop: Stop is for the task. What was being said
         // goes either way, and so do sentences still being checked: nothing said before Stop acts after it.
         voice.stopPressed()
+        let wasPlanningAhead = planningAhead
+        dropUnusedPlanAhead()
         endReview()
         resetAutoResume()
         clearNotice()
         onStop?()
         guard let runner else {
+            if wasPlanningAhead { engine?.services.brake.stopped() }
             invalidateWarmSession()
             return
         }
@@ -1106,7 +1114,11 @@ final class LiveSessionController: SessionController {
     /// (`armAutoResume`).
     private func tookOver() {
         armAutoResume()
-        guard runner != nil, !watch.paused else { return }
+        if runner == nil {
+            dropUnusedPlanAhead()
+            return
+        }
+        guard !watch.paused else { return }
         pausePending = true
     }
 
@@ -1135,6 +1147,7 @@ final class LiveSessionController: SessionController {
     /// The screen locked while a task runs: the action in flight stops at its next event, and the task pauses until the
     /// user unlocks and presses Resume. It never goes on by itself meanwhile, and the HUD says why until then.
     private func screenLocked() {
+        dropUnusedPlanAhead()
         // Whoever unlocks starts afresh: the next task's Brain hears of no earlier ones.
         clearRecentTasks()
         guard runner != nil, !stopping, let engine else { return }
@@ -1460,25 +1473,36 @@ final class LiveSessionController: SessionController {
         Task { await setup.apply(to: pilot) }
     }
 
-    /// A partial that held still while no task runs: the Pilot starts planning it, with the screen. Capture starts now,
-    /// and the screen indicator with it: a plan made without the screen would be adopted all the same, where the request
-    /// typed would be planned with it. Capture stops again when no request follows (`listeningEnded`).
+    /// A partial that held still while no task runs: the Pilot starts planning it, with the screen, and may run
+    /// side-effect-free leading steps (`open_app`) once capture is active. Capture starts now, and the screen
+    /// indicator with it: a plan made without the screen would be adopted blind, and speculative execution requires
+    /// active capture. Capture stops again when no request follows (`listeningEnded`).
     func prepareAhead(_ partial: String) {
-        // Without a Jev key the request can't run, so the Brain isn't asked for nothing. The Pilot plans only partials
-        // of 3 words or more: capture doesn't start for less.
-        guard runner == nil, let engine, engine.config.jevKey != nil,
+        // Without a Jev key or on a locked Mac the request can't run, so nothing is planned or acted on ahead.
+        // Eligible partials are 3+ words or a 2-word app-opening prefix ("open Numbers").
+        guard runner == nil, !ScreenLock.isLocked(), let engine, engine.config.jevKey != nil,
               Grammar.parseStandingRule(partial) == nil,
               Grammar.memoryCommand(partial) == nil,
-              partial.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
+              SpeculationPrefix.isEligiblePartial(partial) else { return }
+        // Release any brake left over from a previous paused task so a side-effect-free leading `open_app` isn't held.
+        engine.services.brake.runStarted()
         planningAhead = true
+        planAheadGeneration &+= 1
+        let generation = planAheadGeneration
         engine.eyes.beginEarly()
         screenObserved = true
         let pilot = engine.pilot
         let forget = pendingForget
-        // A drop asked for later reaches the Pilot after this and supersedes it. Should one ever overtake it, the
-        // Pilot's next `prepare`, `run` or `stop` drops the stale plan, and it is never adopted after 10 s.
-        Task {
+        let pendingDrop = dropPlanAhead
+        // Wait for any earlier forget or abandon to finish before preparing, so its `stop()` can't cancel this speculation.
+        // Re-check `planAheadGeneration` afterwards so an abandon, Stop, Takeover, Lock, or commit that happened in the
+        // meantime cannot be resurrected.
+        Task { [weak self] in
             await forget?.value
+            await pendingDrop?.value
+            guard let self, self.planAheadGeneration == generation, self.planningAhead, self.runner == nil else {
+                return
+            }
             await pilot.prepare(partial)
         }
     }
@@ -1495,6 +1519,7 @@ final class LiveSessionController: SessionController {
     /// No request took up the plan made ahead: it goes, and so does the capture started for it, without discarding a
     /// carried warm Brain session.
     private func abandonPlanAhead() {
+        planAheadGeneration &+= 1
         guard let engine else { return }
         let pilot = engine.pilot
         dropPlanAhead = Task { await pilot.discardSpeculation() }

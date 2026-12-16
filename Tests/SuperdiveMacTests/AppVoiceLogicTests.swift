@@ -255,15 +255,39 @@ import Testing
         #expect(due == "email Anna that I'm")
     }
 
-    @Test func fewerThanThreeWordsAreNotPlanned() {
+    @Test func shortNonOpenAppPartialsAreNotPlannedWhileTwoWordOpenAppPrefixesAre() {
         var timer = SpeculationTimer()
-        timer.heard("open Mail", at: at(0))
+        timer.heard("scroll down", at: at(0))
         #expect(timer.deadline == nil)
-        timer.heard("open the Mail", at: at(100))
+        timer.heard("open the", at: at(50))
+        #expect(timer.deadline == nil, "incomplete open phrase waits for an app name")
+        timer.heard("open Mail", at: at(100))
+        #expect(timer.deadline == at(350), "2-word app-opening prefix is eligible for side-effect-free speculation")
         timer.heard("", at: at(200))
         #expect(timer.deadline == nil, "an emptied partial drops the pending one")
         let due = timer.fire(at: at(1000), busy: false)
         #expect(due == nil)
+    }
+
+    @Test func extendingPrefixKeepsPreparedSpeculationWhileContradictionFlagsDrop() {
+        var timer = SpeculationTimer()
+        let firstHeard = timer.heard("open Numbers", at: at(0))
+        #expect(!firstHeard)
+        let firstFired = timer.fire(at: at(250), busy: false)
+        #expect(firstFired == "open Numbers")
+
+        // Extending the prefix does not contradict what already ran, and schedules the longer partial.
+        let extended = timer.heard("open Numbers and make a table", at: at(400))
+        #expect(!extended)
+        #expect(timer.deadline == at(650))
+
+        // Diverging or retracting flags contradiction immediately so callers drop speculation before commit.
+        let diverged = timer.heard("open Notes instead", at: at(500))
+        #expect(diverged)
+        let secondFired = timer.fire(at: at(750), busy: false)
+        #expect(secondFired == "open Notes instead")
+        let retracted = timer.heard("open Notes, actually never mind", at: at(800))
+        #expect(retracted)
     }
 
     @Test func nothingIsPlannedWhileATaskRuns() {

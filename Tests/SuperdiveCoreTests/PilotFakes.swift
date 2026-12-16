@@ -315,7 +315,7 @@ final class FakeGuard: ActionGuard, @unchecked Sendable {
 }
 
 struct FakeApps: AppCatalog {
-    var names = ["Notes", "Safari", "Mail", "Calculator", "Google Chrome"]
+    var names = ["Notes", "Numbers", "Safari", "Mail", "Calculator", "Google Chrome"]
     func appNames() async -> [String] { names }
 }
 

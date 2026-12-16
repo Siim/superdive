@@ -4,6 +4,7 @@ import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.RequestOrigin
+import enum SuperdiveCore.SpeculationPrefix
 import enum SuperdiveCore.VoiceMode
 
 /// What a spoken request does to the task (`SpokenRouterHost.runSpoken`).
@@ -234,7 +235,9 @@ final class SpokenRouter {
             Task { [weak self] in
                 guard let probability = await answer.value, AddressPolicy.isAddressed(probability, context: context),
                       let self, self.spoken.isCurrent(generation), self.host?.speakersMayEcho != true,
-                      VoiceRouting.sameWords(self.host?.wordsShowing ?? "", words) else { return }
+                      SpeculationPrefix.relation(prefix: words, committed: self.host?.wordsShowing ?? "") != .contradiction else {
+                    return
+                }
                 self.host?.prepareAhead(words)
             }
         }
@@ -256,6 +259,13 @@ final class SpokenRouter {
     /// The open mic's words showing went without a commit (echo, a lost socket): their check asked ahead and the plan
     /// made ahead for them go.
     func wordsLost() {
+        addressAhead?.answer.cancel()
+        addressAhead = nil
+        host?.dropUnusedPlanAhead()
+    }
+
+    /// Live speech contradicted the partial planned ahead: cancel its addressee check and drop the speculative plan.
+    func speculationContradicted() {
         addressAhead?.answer.cancel()
         addressAhead = nil
         host?.dropUnusedPlanAhead()
