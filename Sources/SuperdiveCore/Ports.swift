@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// How sharp a frame the caller needs. Jev reads small text better at higher detail but answers faster at lower.
-public enum FrameDetail: Sendable, Equatable {
+public enum FrameDetail: String, Sendable, Equatable, Codable {
     /// About 768 px on the long side. For `done` and screen-state questions.
     case glance
     /// About 1024 px on the long side. For Box questions.

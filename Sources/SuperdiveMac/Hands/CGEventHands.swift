@@ -17,16 +17,18 @@ import Synchronization
 /// first); a stop throws `CancellationError`, or `ActionInterrupted(partial: true)` once something with an effect
 /// landed (the Return that sent a message's first line), so the Pilot never reports that nothing was sent.
 public final class CGEventHands: Hands, @unchecked Sendable {
-    // @unchecked: `source` is only used to create events (thread-safe in CoreGraphics); `speed` is behind a Mutex.
+    // @unchecked: `source` is only used to create events (thread-safe in CoreGraphics); `actionSpeedSetting` is behind a Mutex.
 
     public let accessibility: AXAccessibility
     public let apps: any AppCatalog
     /// Engaged by a takeover: the action in flight stops at its next event.
     public let brake: ActionBrake?
     private let source: CGEventSource?
-    private let speedSetting: Mutex<CursorSpeed>
+    private let actionSpeedSetting: Mutex<ActionSpeed>
     private let poster: any EventPoster
     private let pointer: @Sendable () -> CGPoint
+    private let reduceMotion: @Sendable () -> Bool
+    private let pauseOverride: (@Sendable (Duration) async throws -> Void)?
     private let secureFocus: (@Sendable () async -> Bool)?
     private let unaimedScroll: (@Sendable () async -> CGPoint?)?
     private let scrollPaneAt: (@Sendable (CGPoint) async -> ScrollPane?)?
@@ -39,14 +41,25 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     static let focusPollInterval: Duration = .milliseconds(5)
     static let focusPollTimeout: Duration = .milliseconds(60)
 
-    /// How visibly the pointer travels.
-    public var speed: CursorSpeed {
-        get { speedSetting.withLock { $0 } }
-        set { speedSetting.withLock { $0 = newValue } }
+    /// How quickly and visibly pointer movement, clicks, typing, and key presses are paced.
+    public var actionSpeed: ActionSpeed {
+        get { actionSpeedSetting.withLock { $0 } }
+        set { actionSpeedSetting.withLock { $0 = newValue } }
     }
 
-    /// How long the button stays down in a click.
-    public let clickHold: Duration = .milliseconds(10)
+    /// Concrete pacing parameters for the current `actionSpeed` and macOS Reduce Motion preference.
+    public var pacing: ActionPacing {
+        actionSpeed.pacing(reduceMotion: reduceMotion())
+    }
+
+    /// Legacy cursor-travel view of `actionSpeed`.
+    public var speed: CursorSpeed {
+        get { CursorSpeed(actionSpeed: actionSpeed) }
+        set { actionSpeed = ActionSpeed(cursorSpeed: newValue) }
+    }
+
+    /// How long the button stays down in a click for the current `actionSpeed`.
+    public var clickHold: Duration { pacing.clickHold }
 
     /// How long a drag holds the button down before it moves, and still at its last point before it lets go: apps
     /// read a quick press-and-move as a click. Tuned live.
@@ -57,17 +70,27 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     public var lastPosted: ContinuousClock.Instant? { lastPost.withLock { $0 } }
 
     public convenience init(accessibility: AXAccessibility = .shared, apps: any AppCatalog = InstalledApps.shared,
-                            speed: CursorSpeed = .instant, brake: ActionBrake? = nil) {
-        self.init(accessibility: accessibility, apps: apps, speed: speed, brake: brake, poster: HIDEventPoster(),
-                  pointer: { Self.cursorLocation() }, secureFocus: nil)
+                            actionSpeed: ActionSpeed = .balanced, brake: ActionBrake? = nil) {
+        self.init(accessibility: accessibility, apps: apps, actionSpeed: actionSpeed, brake: brake,
+                  poster: HIDEventPoster(), pointer: { Self.cursorLocation() },
+                  reduceMotion: { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
+                  pause: nil, secureFocus: nil)
     }
 
-    /// `poster` receives every event; `pointer` says where the pointer is; `secureFocus` says whether a password field
-    /// has the focus, `unaimedScroll` where a scroll with no point goes, `scrollPane` what scroll area is at a point,
+    public convenience init(accessibility: AXAccessibility = .shared, apps: any AppCatalog = InstalledApps.shared,
+                            speed: CursorSpeed, brake: ActionBrake? = nil) {
+        self.init(accessibility: accessibility, apps: apps, actionSpeed: ActionSpeed(cursorSpeed: speed), brake: brake)
+    }
+
+    /// `poster` receives every event; `pointer` says where the pointer is; `reduceMotion` reports macOS Reduce Motion;
+    /// `pause` overrides `Task.sleep` in deterministic pacing tests; `secureFocus` says whether a password field has the
+    /// focus, `unaimedScroll` where a scroll with no point goes, `scrollPane` what scroll area is at a point,
     /// `focusedElement` what has keyboard focus (nil: ask Accessibility), and `now`/`sleep` drive post-click focus
     /// polling. Tests replace them.
-    init(accessibility: AXAccessibility, apps: any AppCatalog, speed: CursorSpeed, brake: ActionBrake?,
+    init(accessibility: AXAccessibility, apps: any AppCatalog, actionSpeed: ActionSpeed, brake: ActionBrake?,
          poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
+         reduceMotion: @escaping @Sendable () -> Bool = { false },
+         pause: (@Sendable (Duration) async throws -> Void)? = nil,
          secureFocus: (@Sendable () async -> Bool)?, unaimedScroll: (@Sendable () async -> CGPoint?)? = nil,
          scrollPane: (@Sendable (CGPoint) async -> ScrollPane?)? = nil,
          focusedElement: (@Sendable () async -> UIElement?)? = nil,
@@ -78,18 +101,33 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         self.brake = brake
         self.poster = poster
         self.pointer = pointer
+        self.reduceMotion = reduceMotion
+        self.pauseOverride = pause
         self.secureFocus = secureFocus
         self.unaimedScroll = unaimedScroll
         scrollPaneAt = scrollPane
         self.focusedElement = focusedElement
         self.now = now
         self.sleep = sleep
-        speedSetting = Mutex(speed)
+        actionSpeedSetting = Mutex(actionSpeed)
         let source = CGEventSource(stateID: .privateState)
         // Don't hold back the user's hardware events after ours: takeover must see them at once.
         source?.localEventsSuppressionInterval = 0
         source?.userData = SuperdiveEventTag
         self.source = source
+    }
+
+    convenience init(accessibility: AXAccessibility, apps: any AppCatalog, speed: CursorSpeed, brake: ActionBrake?,
+                     poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
+                     secureFocus: (@Sendable () async -> Bool)?, unaimedScroll: (@Sendable () async -> CGPoint?)? = nil,
+                     scrollPane: (@Sendable (CGPoint) async -> ScrollPane?)? = nil,
+                     focusedElement: (@Sendable () async -> UIElement?)? = nil,
+                     now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+                     sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.init(accessibility: accessibility, apps: apps, actionSpeed: ActionSpeed(cursorSpeed: speed), brake: brake,
+                  poster: poster, pointer: pointer, reduceMotion: { false }, pause: nil, secureFocus: secureFocus,
+                  unaimedScroll: unaimedScroll, scrollPane: scrollPane, focusedElement: focusedElement,
+                  now: now, sleep: sleep)
     }
 
     public func perform(_ action: Action) async throws {
@@ -147,17 +185,31 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         try await move(to: point, stroke: Stroke())
     }
 
+    private func sleep(for duration: Duration) async throws {
+        guard duration > .zero else { return }
+        if let pauseOverride {
+            try await pauseOverride(duration)
+        } else {
+            try await Task.sleep(for: duration)
+        }
+    }
+
     private func move(to point: CGPoint, stroke: Stroke) async throws {
         let start = pointer()
         let distance = hypot(point.x - start.x, point.y - start.y)
-        let path = CursorPath.points(from: start, to: point, duration: speed.duration(forDistance: distance))
+        let duration = pacing.glideDuration(forDistance: distance)
+        let path = CursorPath.points(from: start, to: point, duration: duration)
         let interval = Duration.seconds(1 / CursorPath.rate)
         let clock = ContinuousClock()
         var deadline = clock.now
         for (index, step) in path.enumerated() {
             if index > 0 {
-                deadline += interval
-                try await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+                if let pauseOverride {
+                    try await pauseOverride(interval)
+                } else {
+                    deadline += interval
+                    try await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+                }
             }
             try checkpoint(stroke)
             try post(mouse: .mouseMoved, at: step, button: .left)
@@ -170,6 +222,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     private func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1, stroke: Stroke) async throws {
         try validate(point)
+        let pacing = self.pacing
         let here = pointer()
         if hypot(here.x - point.x, here.y - point.y) > 0.5 {
             try await move(to: point, stroke: stroke)
@@ -179,12 +232,12 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             : (.leftMouseDown, .leftMouseUp, .left)
         let clicks = min(3, max(1, count))
         for clickState in 1...clicks {
-            if clickState > 1 { try await Task.sleep(for: .milliseconds(30)) }
+            if clickState > 1 { try await sleep(for: pacing.multiClickGap) }
             try checkpoint(stroke)
             try post(mouse: down, at: point, button: cgButton, clickState: clickState)
             stroke.landed = true
             // The button never stays down: the up follows whatever happens meanwhile.
-            try? await Task.sleep(for: clickHold)
+            try? await sleep(for: pacing.clickHold)
             try post(mouse: up, at: point, button: cgButton, clickState: clickState)
         }
     }
@@ -348,6 +401,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     private func type(_ text: String, into point: CGPoint?, stroke: Stroke) async throws {
+        let pacing = self.pacing
         if let point {
             try checkpoint(stroke)
             let beforeFocus = await currentFocus()
@@ -359,13 +413,17 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         }
         // Some apps (Calculator, games, terminals) read one character per key event, so short text goes one
         // grapheme per event. Long text goes in 20-unit chunks for speed: the brake is checked before every posted
-        // event, so a takeover lets at most the one chunk in flight through (about 4 ms).
+        // event, so a takeover lets at most the one chunk in flight through.
         let pieces = text.count <= 48 ? text.flatMap { TextChunker.pieces(String($0)) } : TextChunker.pieces(text)
-        for piece in pieces {
+        for (index, piece) in pieces.enumerated() {
             try checkpoint(stroke)
             switch piece {
             case .returnKey:
-                try await tap(key: KeyCodes.returnKey, flags: [], stroke: stroke)
+                try await tap(key: KeyCodes.returnKey, flags: [], pacing: pacing, stroke: stroke)
+                if index + 1 < pieces.count {
+                    try checkpoint(stroke)
+                    try await sleep(for: max(pacing.typingInterval, pacing.interKeyDelay))
+                }
             case .text(var units):
                 guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
@@ -377,7 +435,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 post(down)
                 post(up)
                 stroke.landed = true
-                try await Task.sleep(for: .milliseconds(4))
+                if index + 1 < pieces.count {
+                    try checkpoint(stroke)
+                    try await sleep(for: pacing.typingInterval)
+                }
             }
         }
     }
@@ -390,6 +451,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         guard let (code, flags) = KeyCodes.resolve(chord) else {
             throw SuperdiveError.invalidOutput("unknown key \(chord.key)")
         }
+        let pacing = self.pacing
         // Modifier keys go down first and up last, like fingers on a keyboard. Cut off part-way, the ones down go up:
         // a modifier left down would change every key the user presses next.
         var held: [KeyModifier] = []
@@ -400,9 +462,13 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 heldFlags.formUnion(KeyCodes.flags(for: [modifier]))
                 try postKey(KeyCodes.modifierKeys[modifier]!, down: true, flags: heldFlags)
                 held.append(modifier)
+                if pacing.interKeyDelay > .zero {
+                    try checkpoint(stroke)
+                    try await sleep(for: pacing.interKeyDelay)
+                }
             }
             try checkpoint(stroke)
-            try await tap(key: code, flags: flags, stroke: stroke)
+            try await tap(key: code, flags: flags, pacing: pacing, stroke: stroke)
         } catch {
             letGo(held, flags: heldFlags)
             throw error
@@ -420,10 +486,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     /// A key down and up. The up always follows, also when the task is stopped meanwhile.
-    private func tap(key: CGKeyCode, flags: CGEventFlags, stroke: Stroke) async throws {
+    private func tap(key: CGKeyCode, flags: CGEventFlags, pacing: ActionPacing, stroke: Stroke) async throws {
         try postKey(key, down: true, flags: flags)
         stroke.landed = true
-        try? await Task.sleep(for: .milliseconds(8))
+        try? await sleep(for: pacing.keyTapDuration)
         try postKey(key, down: false, flags: flags)
     }
 

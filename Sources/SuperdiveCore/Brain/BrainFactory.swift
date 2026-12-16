@@ -9,6 +9,13 @@ public enum BrainFactory {
         .antigravity: ["flash", "pro"],
     ]
 
+    /// Faster model defaults per harness for `SpeedPreset.fastest`.
+    public static let fastestModels: [HarnessKind: String] = [
+        .claudeCode: "claude-haiku-5-5",
+        .codex: "gpt-6-astra",
+        .antigravity: "flash",
+    ]
+
     /// Effort levels each harness accepts. Antigravity has none.
     public static let efforts: [HarnessKind: [String]] = [
         .claudeCode: ["low", "medium", "high", "xhigh", "max"],
@@ -20,6 +27,18 @@ public enum BrainFactory {
     public static func suggestedModels(for kind: HarnessKind) -> [String] { suggestedModels[kind] ?? [] }
 
     public static func defaultModel(for kind: HarnessKind) -> String { suggestedModels(for: kind).first ?? "" }
+
+    public static func fastestModel(for kind: HarnessKind) -> String { fastestModels[kind] ?? defaultModel(for: kind) }
+
+    /// Standard effort for `kind` under `SpeedPreset.default` (empty when the harness doesn't take an effort).
+    public static func defaultEffort(for kind: HarnessKind) -> String {
+        (efforts[kind]?.isEmpty == false) ? "low" : ""
+    }
+
+    /// Low effort for `kind` under `SpeedPreset.fastest` (empty when the harness doesn't take an effort).
+    public static func fastestEffort(for kind: HarnessKind) -> String {
+        (efforts[kind]?.isEmpty == false) ? "low" : ""
+    }
 
     /// The Brain for `kind`. An empty model or effort falls back to the harness default. Share one runner across
     /// Brains so the login-shell PATH resolves once.
@@ -35,6 +54,7 @@ public enum BrainFactory {
     }
 
     public static func make(settings: ServiceSettings, runner: any ProcessRunner = FoundationProcessRunner()) -> any HarnessBrain {
-        make(kind: settings.brain, model: settings.brainModel, effort: settings.brainEffort, runner: runner)
+        let resolved = settings.resolvedSpeed
+        return make(kind: settings.brain, model: resolved.model, effort: resolved.effort, runner: runner)
     }
 }

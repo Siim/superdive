@@ -484,6 +484,8 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.approval = .countdown(seconds: 4)
         custom.replanEffort = "high"
         custom.deepEffort = "max"
+        custom.locateDetail = .glance
+        custom.verifyDetail = .look
         custom.sensitiveApps = ["com.example.vault"]
         custom.slowTypingApps = ["com.example.slow"]
         custom.backgroundModeEnabled = true

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import SuperdiveCore
+import Synchronization
 import Testing
 @testable import SuperdiveMac
 
@@ -192,5 +193,164 @@ import Testing
             try await hands.perform(.press(gone))
         }
         try await hands.perform(.press(gone, clickIfFails: false))
+    }
+}
+
+@Suite struct HandsActionPacingTests {
+    private struct NoApps: AppCatalog { func appNames() async -> [String] { [] } }
+
+    private final class CapturingPoster: EventPoster {
+        struct Entry: Sendable {
+            var type: UInt32
+            var location: CGPoint
+            var keyCode: Int64
+            var text: String
+        }
+
+        let entries = Mutex<[Entry]>([])
+        private let start: CGPoint
+
+        init(start: CGPoint = .zero) { self.start = start }
+
+        func post(_ event: CGEvent) {
+            var length = 0
+            var units = [UniChar](repeating: 0, count: 24)
+            event.keyboardGetUnicodeString(maxStringLength: 24, actualStringLength: &length, unicodeString: &units)
+            entries.withLock {
+                $0.append(Entry(type: event.type.rawValue, location: event.location,
+                                keyCode: event.getIntegerValueField(.keyboardEventKeycode),
+                                text: String(utf16CodeUnits: units, count: length)))
+            }
+        }
+
+        var events: [Entry] { entries.withLock { $0 } }
+
+        var pointer: CGPoint {
+            let mouse: Set<UInt32> = [CGEventType.mouseMoved.rawValue, CGEventType.leftMouseDown.rawValue,
+                                      CGEventType.leftMouseUp.rawValue]
+            return events.last { mouse.contains($0.type) }?.location ?? start
+        }
+
+        func count(of type: CGEventType) -> Int { events.filter { $0.type == type.rawValue }.count }
+    }
+
+    private final class SleepRecorder: Sendable {
+        private let stored = Mutex<[Duration]>([])
+        func record(_ duration: Duration) { stored.withLock { $0.append(duration) } }
+        var durations: [Duration] { stored.withLock { $0 } }
+    }
+
+    private func makeHands(
+        actionSpeed: ActionSpeed,
+        start: CGPoint = .zero,
+        reduceMotion: Bool = false
+    ) -> (hands: CGEventHands, poster: CapturingPoster, sleeps: SleepRecorder) {
+        let poster = CapturingPoster(start: start)
+        let sleeps = SleepRecorder()
+        let hands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: actionSpeed,
+            brake: nil,
+            poster: poster,
+            pointer: { poster.pointer },
+            reduceMotion: { reduceMotion },
+            pause: { duration in sleeps.record(duration) },
+            secureFocus: { false }
+        )
+        return (hands, poster, sleeps)
+    }
+
+    @Test func defaultActionSpeedIsBalancedAndLegacyCursorSpeedRoundTrips() {
+        let hands = CGEventHands(accessibility: AXAccessibility(), apps: NoApps())
+        #expect(hands.actionSpeed == .balanced)
+        #expect(hands.speed == .fast)
+        #expect(hands.clickHold == ActionPacing.balanced.clickHold)
+
+        for speed in ActionSpeed.allCases {
+            #expect(ActionSpeed(cursorSpeed: CursorSpeed(actionSpeed: speed)) == speed)
+        }
+        #expect(ActionSpeed(cursorSpeed: .slow) == .deliberate)
+        #expect(ActionSpeed(cursorSpeed: .fast) == .balanced)
+        #expect(ActionSpeed(cursorSpeed: .instant) == .fast)
+    }
+
+    @Test func glideStepsAndClickHoldFollowActionSpeedAndHonorReduceMotion() async throws {
+        let start = CGPoint(x: 10, y: 10)
+        let target = CGPoint(x: 1010, y: 10) // 1000 pt
+
+        var moveCounts: [ActionSpeed: Int] = [:]
+        var clickSleeps: [ActionSpeed: [Duration]] = [:]
+
+        for speed in ActionSpeed.allCases {
+            let (hands, poster, sleeps) = makeHands(actionSpeed: speed, start: start, reduceMotion: false)
+            try await hands.perform(.click(at: target, button: .left, count: 2))
+            moveCounts[speed] = poster.count(of: .mouseMoved)
+            // After the glide steps (interval 1/120 s), the click sleeps are clickHold, multiClickGap, clickHold.
+            let nonGlide = sleeps.durations.dropFirst(max(0, poster.count(of: .mouseMoved) - 1))
+            clickSleeps[speed] = Array(nonGlide)
+        }
+
+        #expect(moveCounts[.deliberate]! > moveCounts[.balanced]!)
+        #expect(moveCounts[.balanced]! > moveCounts[.fast]!)
+        #expect(moveCounts[.fast] == 1, "fast jumps straight to the target")
+
+        for speed in ActionSpeed.allCases {
+            let expected = speed.pacing(reduceMotion: false)
+            #expect(clickSleeps[speed] == [expected.clickHold, expected.multiClickGap, expected.clickHold], "\(speed)")
+        }
+
+        // Reduce Motion disables pointer glide animation while keeping deliberate click hold & double-click pacing.
+        let (reducedHands, reducedPoster, reducedSleeps) = makeHands(actionSpeed: .deliberate, start: start, reduceMotion: true)
+        try await reducedHands.perform(.click(at: target, button: .left, count: 2))
+        #expect(reducedPoster.count(of: .mouseMoved) == 1, "Reduce Motion skips pointer glide")
+        #expect(reducedSleeps.durations == [ActionPacing.deliberate.clickHold,
+                                            ActionPacing.deliberate.multiClickGap,
+                                            ActionPacing.deliberate.clickHold])
+    }
+
+    @Test func typingAndKeyChordsHonorActionPacingWithoutAddingExtraSingleCharDelay() async throws {
+        for speed in ActionSpeed.allCases {
+            let expected = speed.pacing(reduceMotion: false)
+
+            // Multi-character typing uses `typingInterval` between graphemes.
+            let (typeHands, typePoster, typeSleeps) = makeHands(actionSpeed: speed)
+            try await typeHands.perform(.type("abcd", into: nil))
+            #expect(typePoster.events.map(\.text) == ["a", "a", "b", "b", "c", "c", "d", "d"])
+            #expect(typeSleeps.durations == Array(repeating: expected.typingInterval, count: 3), "\(speed)")
+
+            // Single-character typing (used by Pilot's `slowTypingApps` loop with `TypingPace.slowGap`) adds no extra
+            // inter-character sleep inside CGEventHands, so the slow-typing list keeps its exact 20 ms cadence.
+            let (singleHands, singlePoster, singleSleeps) = makeHands(actionSpeed: speed)
+            try await singleHands.perform(.type("x", into: nil))
+            #expect(singlePoster.events.map(\.text) == ["x", "x"])
+            #expect(singleSleeps.durations.isEmpty, "\(speed)")
+
+            // Key chords honor `interKeyDelay` between modifiers and `keyTapDuration` on the main key.
+            let (chordHands, _, chordSleeps) = makeHands(actionSpeed: speed)
+            try await chordHands.perform(.keys(KeyChord(modifiers: [.command, .shift], key: "n")))
+            #expect(chordSleeps.durations == [expected.interKeyDelay, expected.interKeyDelay, expected.keyTapDuration],
+                    "\(speed)")
+        }
+    }
+
+    @Test func screenCaptureEyesAndWindowEyesUseSpeedPresetSettleQuietWindow() {
+        let target = TargetWindow(app: AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 42), windowID: 7)
+
+        var standard = ServiceSettings()
+        standard.speedPreset = .default
+        #expect(ScreenCaptureEyes(settings: standard).store.settleQuietDuration == .milliseconds(85))
+        #expect(WindowEyes(target: target, settings: standard).settleQuietDuration == .milliseconds(85))
+
+        var fastest = ServiceSettings()
+        fastest.speedPreset = .fastest
+        #expect(ScreenCaptureEyes(settings: fastest).store.settleQuietDuration == .milliseconds(40))
+        #expect(WindowEyes(target: target, settings: fastest).settleQuietDuration == .milliseconds(40))
+
+        var custom = ServiceSettings()
+        custom.speedPreset = .custom
+        custom.settleQuietDuration = .milliseconds(60)
+        #expect(ScreenCaptureEyes(settings: custom).store.settleQuietDuration == .milliseconds(60))
+        #expect(WindowEyes(target: target, settings: custom).settleQuietDuration == .milliseconds(60))
     }
 }

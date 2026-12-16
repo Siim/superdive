@@ -429,7 +429,7 @@ public actor Pilot {
               Grammar.parseStandingRule(trimmed) == nil else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
-        guard let (observation, place) = try? await brainObservation(after: nil, detail: .look) else { return }
+        guard let (observation, place) = try? await brainObservation(after: nil, detail: settings.locateDetail) else { return }
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
@@ -699,7 +699,7 @@ public actor Pilot {
                     first = adopted
                 } else {
                     if venue != .foreground { await discardSpeculation() }
-                    first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort,
+                    first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort,
                                                 turnReason: .initial)
                 }
                 userDirected = false
@@ -1050,8 +1050,8 @@ public actor Pilot {
                 turnSaid = nil
                 restyleFallbackReply = nil
                 emit(.note("Looking again"))
-                current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort,
-                                              turnReason: .continuation, display: lastStepDisplay)
+                current = try await startTurn(task: task, reason: Self.continueReason, detail: settings.locateDetail,
+                                              effort: taskEffort, turnReason: .continuation, display: lastStepDisplay)
                 plans += 1
                 userDirected = false
                 index = 0
@@ -1164,7 +1164,8 @@ public actor Pilot {
                 emit(.note("Re-planning: \(replan.reason)"))
                 emit(.note("Plan updated"))
             }
-            current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
+            current = try await startTurn(task: task, reason: replan.reason,
+                                          detail: replan.look ? settings.locateDetail : settings.verifyDetail,
                                           effort: effort, turnReason: nextTurnReason, display: replan.display)
             plans += 1
             userDirected = false
@@ -1208,7 +1209,7 @@ public actor Pilot {
         try await waitIfPaused()
         if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .holdsNow) }
         let observeStart = ContinuousClock.now
-        let observation = try await observe(after: lastAction, detail: .glance, display: display)
+        let observation = try await observe(after: lastAction, detail: settings.verifyDetail, display: display)
         let observed = ContinuousClock.now
         let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
         let answered = ContinuousClock.now
@@ -1450,7 +1451,7 @@ public actor Pilot {
         let start = ContinuousClock.now
         if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .unless) }
         let afterSettle = ContinuousClock.now
-        let observation = try await observe(after: lastAction, detail: .glance, display: display)
+        let observation = try await observe(after: lastAction, detail: settings.verifyDetail, display: display)
         saw(observation.app, mark: mark)
         let observed = ContinuousClock.now
         let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
@@ -2614,7 +2615,7 @@ public actor Pilot {
             let start = ContinuousClock.now
             if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
             let afterSettle = ContinuousClock.now
-            let observation = try await observe(after: lastAction, detail: .look, display: step.display)
+            let observation = try await observe(after: lastAction, detail: settings.locateDetail, display: step.display)
             let observed = ContinuousClock.now
             let display = observation.frame.displayFrame
             // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
@@ -3071,7 +3072,7 @@ public actor Pilot {
             let start = ContinuousClock.now
             if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .verify) }
             let afterSettle = ContinuousClock.now
-            let observation = try await observe(after: lastAction, detail: .glance, display: step.display)
+            let observation = try await observe(after: lastAction, detail: settings.verifyDetail, display: step.display)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
@@ -3137,7 +3138,7 @@ public actor Pilot {
             poll += 1
             let mark = pauseCount
             let start = ContinuousClock.now
-            let observation = try await observe(after: nil, detail: .glance, display: display)
+            let observation = try await observe(after: nil, detail: settings.verifyDetail, display: display)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
@@ -3771,7 +3772,7 @@ public actor Pilot {
             let start = ContinuousClock.now
             if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .reobserve) }
             let afterSettle = ContinuousClock.now
-            let observation = try await observe(after: lastAction, detail: .glance, display: display)
+            let observation = try await observe(after: lastAction, detail: settings.verifyDetail, display: display)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(screen: true), in: observation)
             let answered = ContinuousClock.now
