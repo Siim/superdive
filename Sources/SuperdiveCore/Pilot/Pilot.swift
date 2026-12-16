@@ -1174,7 +1174,9 @@ public actor Pilot {
             // same actuation twice would be a second click. The focus is read first, to tell whether the click moved it.
             let other = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: true)
             let before = !risky && step.doneWhen != nil && other != action ? await readFocus() : nil
-            riskyInFlight = risky
+            // A send counts as fired once any part of it lands (a double-click cut off after its first click), as it
+            // does once it is done below.
+            riskyInFlight = risky || Self.sends(target)
             do {
                 try await fire(action, pauseMark: located.pauseMark)
             } catch is Interrupted {
