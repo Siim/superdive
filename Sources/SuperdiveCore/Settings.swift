@@ -71,6 +71,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
+    /// Opt-in cross-session memory (`MemoryStore`): remembers user-confirmed facts locally across sessions.
+    /// Off by default; nothing is saved or sent to the Brain while off.
+    public var memoryEnabled: Bool = false
 
     public init() {}
 }
@@ -108,6 +111,7 @@ extension PilotSettings {
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
+        try read(.memoryEnabled, &memoryEnabled)
     }
 }
 

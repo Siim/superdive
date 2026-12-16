@@ -70,9 +70,10 @@ struct FeedbackReport: Equatable {
     }
 
     /// The settings that shape behaviour, with nothing the user wrote: the custom instructions show only as a length,
-    /// the sensitive apps as a count, models and effort by name only when Settings suggests them (a typed one is
-    /// `custom`), and thresholds only when changed from their defaults.
-    static func settingsLines(pilot: PilotSettings, service: ServiceSettings, app: AppPreferences) -> [String] {
+    /// cross-session memory only as on/off and a fact count, the sensitive apps as a count, models and effort by name
+    /// only when Settings suggests them (a typed one is `custom`), and thresholds only when changed from their defaults.
+    static func settingsLines(pilot: PilotSettings, service: ServiceSettings, app: AppPreferences,
+                              memoryCount: Int? = nil) -> [String] {
         let defaults = PilotSettings()
         let approval: String
         switch pilot.approval {
@@ -95,6 +96,8 @@ struct FeedbackReport: Equatable {
             "debug strip: \(onOff(app.showDebugStrip))",
             "shortcuts: talk \(app.talkShortcut.display), type \(app.typeShortcut.display)",
             "custom instructions: " + (app.brainInstructions.map { "set (\($0.count) characters)" } ?? "none"),
+            "memory: \(onOff(pilot.memoryEnabled))"
+                + (memoryCount.map { $0 == 1 ? " (1 fact)" : " (\($0) facts)" } ?? ""),
             "sensitive apps: \(pilot.sensitiveApps.count)\(pilot.sensitiveApps == defaults.sensitiveApps ? " (default)" : "")",
             "limits: \(pilot.maxSteps) steps, \(pilot.timeLimit.components.seconds) s, \(pilot.maxReplans) re-plans, "
                 + "\(pilot.maxTurns) turns",

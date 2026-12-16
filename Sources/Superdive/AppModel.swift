@@ -91,7 +91,10 @@ final class AppModel {
             var typed = TypedTexts()
             for await event in events {
                 guard let self else { return }
-                if trace { EventTrace.write(EventTrace.line(event, typed: &typed)) }
+                if trace {
+                    EventTrace.write(EventTrace.line(event, typed: &typed,
+                                                     memories: self.settings.memoryStore.currentFacts))
+                }
                 self.feedbackLog.record(event)
                 self.hud.apply(event)
                 self.overlay.apply(event)
@@ -280,7 +283,8 @@ final class AppModel {
         let report = FeedbackReport(
             version: FeedbackReport.version(info: Bundle.main.infoDictionary),
             system: "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            settings: FeedbackReport.settingsLines(pilot: settings.pilot, service: settings.service, app: settings.app),
+            settings: FeedbackReport.settingsLines(pilot: settings.pilot, service: settings.service, app: settings.app,
+                                                   memoryCount: settings.memories.count),
             log: feedbackLog.lines)
         NSWorkspace.shared.open(report.url)
     }

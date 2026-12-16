@@ -13,7 +13,10 @@ import class SuperdiveCore.URLSessionTransport
 import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.Grammar
 import protocol SuperdiveCore.HarnessBrain
+import enum SuperdiveCore.MemoryCommand
+import protocol SuperdiveCore.MemoryStoring
 import protocol SuperdiveCore.Overhearing
 import enum SuperdiveCore.Outcome
 import class SuperdiveCore.Pilot
@@ -217,6 +220,9 @@ final class LiveSessionController: SessionController {
         }
         screenLock.onLock = { [weak self] in self?.screenLocked() }
         screenLock.onUnlock = { [weak self] in self?.screenUnlocked() }
+        settings.onMemoryReset = { [weak self] in
+            if let pilot = self?.engine?.pilot { Task { await pilot.forgetRecentTasks() } }
+        }
         trackUserApp()
     }
 
@@ -537,6 +543,36 @@ final class LiveSessionController: SessionController {
                        pointOnly: Bool, staysPaused: Bool, id: Int) async {
         if let previous { await halt(previous) }
         await dropPlanAhead?.value
+        // Explicit memory commands never need screen capture, Jev or another app in front: run them straight on the store.
+        if !Task.isCancelled, !correcting, let memoryCommand = Grammar.memoryCommand(text) {
+            await engine?.pilot.stop()
+            guard id == runnerID else { return }
+            if Task.isCancelled {
+                report(.stopped(SessionRelay.nothingSent), fresh: true)
+                finish(nil)
+                return
+            }
+            if ScreenLock.isLocked() {
+                fail(ScreenLock.lockedMessage, setup: false, fresh: true)
+                finish(nil)
+                return
+            }
+            let outcome = await MemoryCommand.execute(memoryCommand, in: settings.memoryStore,
+                                                      enabled: settings.pilot.memoryEnabled)
+            if memoryCommand == .reset { await engine?.pilot.forgetRecentTasks() }
+            await settings.reloadMemory()
+            guard id == runnerID else { return }
+            continuation.yield(.state(.routing))
+            if case .done(let reply?) = outcome { continuation.yield(.reply(reply)) }
+            continuation.yield(.outcome(outcome))
+            switch outcome {
+            case .done: continuation.yield(.state(.done))
+            case .failed: continuation.yield(.state(.failed))
+            case .stopped: continuation.yield(.state(.stopped))
+            }
+            finish(outcome)
+            return
+        }
         var ran = false
         var ended: Outcome?
         if !Task.isCancelled, let engine = await prepare(continuing: correcting, staysPaused: staysPaused),
@@ -1120,7 +1156,8 @@ final class LiveSessionController: SessionController {
         // Without a Jev key the request can't run, so the Brain isn't asked for nothing. The Pilot plans only partials
         // of 3 words or more: capture doesn't start for less.
         guard runner == nil, let engine, engine.config.jevKey != nil,
-              partial.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
+              partial.split(whereSeparator: \.isWhitespace).count >= 3,
+              Grammar.memoryCommand(partial) == nil else { return }
         planningAhead = true
         engine.eyes.beginEarly()
         screenObserved = true
@@ -1184,14 +1221,14 @@ final class LiveSessionController: SessionController {
         let pilot: Pilot
 
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
-             beforeAction: @escaping @Sendable (Action) async -> Bool) {
+             memory: any MemoryStoring, beforeAction: @escaping @Sendable (Action) async -> Bool) {
             self.config = config
             services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor)
             eyes = TaskEyes(services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction)
             brain = BrainChoice.make(config.brainOff ? nil : config.service)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
-                                   eyes: eyes, hands: hands)
+                                   memory: memory, eyes: eyes, hands: hands)
         }
 
         /// Only ever between tasks. Stopping the Pilot drops a plan it made ahead. Its events aren't cut off: the
@@ -1219,6 +1256,7 @@ final class LiveSessionController: SessionController {
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
+                           memory: settings.memoryStore,
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true })
         // Only the stream: holding the Pilot here would keep it, and so this loop, alive for good.
         let events = fresh.pilot.events

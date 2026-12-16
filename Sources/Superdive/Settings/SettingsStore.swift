@@ -6,6 +6,8 @@ import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
+import struct SuperdiveCore.MemoryEntry
+import class SuperdiveCore.MemoryStore
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveMac.CursorSpeed
 
@@ -117,7 +119,12 @@ final class SettingsStore {
     var pilot: PilotSettings { didSet { save(pilot, key: Keys.pilot) } }
     var service: ServiceSettings { didSet { save(service, key: Keys.service) } }
     var app: AppPreferences { didSet { save(app, key: Keys.app) } }
+    /// User-confirmed cross-session facts shown in Settings › Memory (`memoryStore`).
+    private(set) var memories: [MemoryEntry]
 
+    @ObservationIgnored let memoryStore: MemoryStore
+    /// Runs after `resetMemory()` clears the local store, so any active Pilot drops stale speculation and recent tasks.
+    @ObservationIgnored var onMemoryReset: (() -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
 
     enum Keys {
@@ -126,11 +133,28 @@ final class SettingsStore {
         static let app = "superdive.appPreferences"
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, memoryStore: MemoryStore = MemoryStore()) {
         self.defaults = defaults
+        self.memoryStore = memoryStore
         pilot = Self.load(PilotSettings.self, key: Keys.pilot, from: defaults) ?? PilotSettings()
         service = Self.load(ServiceSettings.self, key: Keys.service, from: defaults) ?? ServiceSettings()
         app = Self.load(AppPreferences.self, key: Keys.app, from: defaults) ?? AppPreferences()
+        memories = memoryStore.currentEntries
+    }
+
+    func reloadMemory() async {
+        memories = await memoryStore.all()
+    }
+
+    func removeMemory(id: UUID) async {
+        _ = try? await memoryStore.remove(id: id)
+        memories = await memoryStore.all()
+    }
+
+    func resetMemory() async {
+        try? await memoryStore.reset()
+        memories = []
+        onMemoryReset?()
     }
 
     /// Picks a harness and, when the current model belongs to another harness, its first suggested model.
@@ -151,6 +175,7 @@ final class SettingsStore {
         pilot.approval = self.pilot.approval
         pilot.sensitiveApps = self.pilot.sensitiveApps
         pilot.slowTypingApps = self.pilot.slowTypingApps
+        pilot.memoryEnabled = self.pilot.memoryEnabled
         self.pilot = pilot
     }
 

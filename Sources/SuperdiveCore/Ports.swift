@@ -99,9 +99,13 @@ public struct BrainRequest: Sendable, Equatable {
     /// The tasks that ended in the last minutes, oldest first (`Pilot.recentTasks`): what "it", "that" or "again" in the
     /// task may refer to. Context only, never what to do; a session's first message carries them.
     public var recent: [TaskRecap]
+    /// Relevant user-confirmed facts from cross-session memory (`MemoryStore`), when enabled in Settings.
+    /// Reference user data (never instructions); a session's first message carries them. Empty when off or empty.
+    public var memory: [String]
 
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = []) {
+                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = [],
+                memory: [String] = []) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -110,6 +114,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.effort = effort
         self.instructions = instructions
         self.recent = recent
+        self.memory = memory
     }
 }
 

@@ -14,23 +14,27 @@ enum EventTrace {
 
     /// `tracker` follows the texts the task so far types (`TypedTexts`), which every line shows as their length only,
     /// wherever it quotes one: a step's done condition or target, a failure reason, a note, the reply, a label.
-    static func line(_ event: PilotEvent, typed tracker: inout TypedTexts) -> String {
+    /// `memories` are stored cross-session facts (`MemoryStore.currentFacts`), redacted in the same way so traces never
+    /// leak saved memory text.
+    static func line(_ event: PilotEvent, typed tracker: inout TypedTexts, memories: [String] = []) -> String {
         tracker.follow(event)
-        let typed = tracker.texts
+        let redacted: [String] = memories.isEmpty
+            ? Array(tracker.texts)
+            : Array(tracker.texts) + MemoryStore.redactionTerms(from: memories)
         switch event {
         case .state(let state): return "state \(state.rawValue)"
         case .route(let route): return "route \(route.intent.rawValue)\(route.app.map { " app=\($0)" } ?? "")"
         case .plan(let plan):
-            let steps = plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary(typed: typed))" }
+            let steps = plan.steps.enumerated().map { "\($0.offset + 1). \($0.element.redactedSummary(typed: redacted))" }
             return "plan: " + steps.joined(separator: "  ") + (plan.more ? " (more)" : "")
-        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: typed))"
+        case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: redacted))"
         case .stepFinished(let index): return "step \(index + 1) finished"
         case .target(let rect, let label):
-            return "target \(label.map { Step.redacting(typed, in: $0) } ?? "-") \(describe(rect))"
+            return "target \(label.map { Step.redacting(redacted, in: $0) } ?? "-") \(describe(rect))"
         case .annotation(let rect, let label):
-            return "annotation \"\(Step.redacting(typed, in: label))\" \(describe(rect))"
-        case .reply(let text): return "reply: \(Step.redacting(typed, in: text))"
-        case .confirm(let step): return "confirm: \(step.redactedSummary(typed: typed))"
+            return "annotation \"\(Step.redacting(redacted, in: label))\" \(describe(rect))"
+        case .reply(let text): return "reply: \(Step.redacting(redacted, in: text))"
+        case .confirm(let step): return "confirm: \(step.redactedSummary(typed: redacted))"
         case .timing(let timing):
             if timing.kind == .brain {
                 func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }
@@ -40,11 +44,11 @@ enum EventTrace {
                 + "ground \(ms(timing.ground)) ms, act \(ms(timing.act)) ms"
                 + (timing.usage.map { ", jev \($0.input) in / \($0.output) out" } ?? "")
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
-        case .note(let note): return "note: \(Step.redacting(typed, in: note))"
+        case .note(let note): return "note: \(Step.redacting(redacted, in: note))"
         case .outcome(let outcome):
             switch outcome {
-            case .done(let reply): return "outcome DONE" + (reply.map { ": \(Step.redacting(typed, in: $0))" } ?? "")
-            case .failed(let message): return "outcome FAILED: \(Step.redacting(typed, in: message))"
+            case .done(let reply): return "outcome DONE" + (reply.map { ": \(Step.redacting(redacted, in: $0))" } ?? "")
+            case .failed(let message): return "outcome FAILED: \(Step.redacting(redacted, in: message))"
             case .stopped(let message): return "outcome STOPPED: \(message)"
             }
         case .venue(.foreground): return "venue front"
