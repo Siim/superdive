@@ -537,12 +537,13 @@ struct PlanRow: View {
     let status: Status
 
     var body: some View {
+        let safeSummary = SensitiveDataScanner.redact(in: step.summary)
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(iconColor)
                 .frame(width: 14)
-            Text(step.summary.replacingOccurrences(of: "\n", with: "⏎"))
+            Text(safeSummary.replacingOccurrences(of: "\n", with: "⏎"))
                 .font(.system(size: 12.5, weight: status == .current ? .medium : .regular))
                 .foregroundStyle(textColor)
                 .lineLimit(1)
@@ -556,7 +557,7 @@ struct PlanRow: View {
                 .fill(status == .current ? HUDColor.accent.opacity(0.16) : .clear)
         )
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Step \(index + 1) of \(count), \(statusWord): \(step.summary)")
+        .accessibilityLabel("Step \(index + 1) of \(count), \(statusWord): \(safeSummary)")
     }
 
     private var icon: String {
@@ -670,8 +671,12 @@ struct ReviewCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(review.rows) { row in
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(row.label).font(.system(size: 11.5)).foregroundStyle(HUDColor.muted)
-                            Text(row.value).font(.system(size: 12.5)).foregroundStyle(HUDColor.foreground)
+                            Text(row.label)
+                                .font(.system(size: 11.5, weight: row.emphasized ? .semibold : .regular))
+                                .foregroundStyle(row.emphasized ? HUDColor.warn : HUDColor.muted)
+                            Text(row.value)
+                                .font(.system(size: 12.5, weight: row.emphasized ? .medium : .regular))
+                                .foregroundStyle(row.emphasized ? HUDColor.warn : HUDColor.foreground)
                                 .lineLimit(4)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)

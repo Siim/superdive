@@ -67,12 +67,14 @@ public struct Step: Codable, Sendable, Equatable {
     /// Optional 1-based display index (from the Displays layout) or display ID to capture for this step.
     /// Nil follows the frontmost window automatically.
     public var display: Int?
+    /// Sensitive data findings attached by the Pilot when presenting a step for review; never holds raw secrets.
+    public var sensitiveFindings: [SensitiveDataScanner.Finding]
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
                 at: [Double]? = nil, path: [[Double]]? = nil, shape: DrawingShape? = nil, toTarget: String? = nil,
                 toAt: [Double]? = nil, label: String? = nil, stepNumber: Int? = nil, timeout: Double? = nil,
-                display: Int? = nil) {
+                display: Int? = nil, sensitiveFindings: [SensitiveDataScanner.Finding] = []) {
         self.kind = kind
         self.target = target
         self.text = text
@@ -91,11 +93,12 @@ public struct Step: Codable, Sendable, Equatable {
         self.stepNumber = stepNumber
         self.timeout = timeout
         self.display = display
+        self.sensitiveFindings = sensitiveFindings
     }
 
     enum CodingKeys: String, CodingKey {
         case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path
-        case shape, toTarget, toAt, label, stepNumber, timeout, display
+        case shape, toTarget, toAt, label, stepNumber, timeout, display, sensitiveFindings
     }
 
     public init(from decoder: any Decoder) throws {
@@ -120,6 +123,7 @@ public struct Step: Codable, Sendable, Equatable {
         stepNumber = (try? container.decodeIfPresent(Int.self, forKey: .stepNumber)) ?? nil
         timeout = (try? container.decodeIfPresent(Double.self, forKey: .timeout)) ?? nil
         display = (try? container.decodeIfPresent(Int.self, forKey: .display)) ?? nil
+        sensitiveFindings = try container.decodeIfPresent([SensitiveDataScanner.Finding].self, forKey: .sensitiveFindings) ?? []
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -142,11 +146,12 @@ public struct Step: Codable, Sendable, Equatable {
         try container.encodeIfPresent(stepNumber, forKey: .stepNumber)
         try container.encodeIfPresent(timeout, forKey: .timeout)
         try container.encodeIfPresent(display, forKey: .display)
+        if !sensitiveFindings.isEmpty { try container.encode(sensitiveFindings, forKey: .sensitiveFindings) }
     }
 
     /// A short human description used in the HUD, the Guard card and Jev's risk question.
     public var summary: String {
-        switch kind {
+        let base: String = switch kind {
         case .openApp: "Open \(app ?? "app")"
         case .click: "Click \(target ?? "")"
         case .doubleClick: "Double-click \(target ?? "")"
@@ -164,6 +169,8 @@ public struct Step: Codable, Sendable, Equatable {
             if let text, let change = TextStyleChange.parse(text) { change.summary }
             else { "Restyle text\(text.map { ": \($0)" } ?? "")" }
         }
+        guard !sensitiveFindings.isEmpty else { return base }
+        return "\(base) [Sensitive: \(SensitiveDataScanner.summary(of: sensitiveFindings))]"
     }
 
     private var drawSummary: String {
@@ -214,32 +221,36 @@ public struct Step: Codable, Sendable, Equatable {
         return step
     }
 
-    /// `summary` for traces and logs: typed text and overlay drawing labels/text show as their length only (`redacted`).
+    /// `summary` for traces and logs: typed text and overlay drawing labels/text show as their length only (`redacted`),
+    /// and any remaining sensitive data in other fields is masked (`SensitiveDataScanner.redact(in:)`).
     public var redactedSummary: String {
         switch kind {
         case .type:
             var redacted = self
             redacted.text = Self.redacted(text ?? "")
-            return redacted.summary
+            return SensitiveDataScanner.redact(in: redacted.summary)
         case .draw:
             var redacted = self
             redacted.label = label.map(Self.redacted)
             redacted.text = text.map(Self.redacted)
-            return redacted.summary
+            return SensitiveDataScanner.redact(in: redacted.summary)
         default:
-            return summary
+            return SensitiveDataScanner.redact(in: summary)
         }
     }
 
     /// `redactedSummary` for a step of a task that types `typed` (`Plan.typedTexts`): each of those that the step's own
-    /// words quote (a done condition, a target, a said line) shows as its length only too (`redacting`).
+    /// words quote (a done condition, a target, a said line) shows as its length only too (`redacting`), and any
+    /// sensitive data read from screen is masked (`SensitiveDataScanner.redact(in:)`).
     public func redactedSummary(typed: some Collection<String>) -> String {
         var redacted = self
-        redacted.target = target.map { Self.redacting(typed, in: $0) }
-        redacted.toTarget = toTarget.map { Self.redacting(typed, in: $0) }
-        redacted.app = app.map { Self.redacting(typed, in: $0) }
-        redacted.doneWhen = doneWhen.map { Self.redacting(typed, in: $0) }
-        if kind != .type && kind != .draw { redacted.text = text.map { Self.redacting(typed, in: $0) } }
+        redacted.target = target.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        redacted.toTarget = toTarget.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        redacted.app = app.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        redacted.doneWhen = doneWhen.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        if kind != .type && kind != .draw {
+            redacted.text = text.map { SensitiveDataScanner.redact(in: Self.redacting(typed, in: $0)) }
+        }
         return redacted.redactedSummary
     }
 

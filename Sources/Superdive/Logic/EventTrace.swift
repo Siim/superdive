@@ -12,10 +12,14 @@ enum EventTrace {
         FileHandle.standardError.write(Data((String(format: "[trace %7.0f ms] ", ms) + line + "\n").utf8))
     }
 
+    private static func clean(_ text: String, typed: some Collection<String>) -> String {
+        SensitiveDataScanner.redact(in: Step.redacting(typed, in: text))
+    }
+
     /// `tracker` follows the texts the task so far types (`TypedTexts`), which every line shows as their length only,
     /// wherever it quotes one: a step's done condition or target, a failure reason, a note, the reply, a label.
     /// `memories` are stored cross-session facts (`MemoryStore.currentFacts`), redacted in the same way so traces never
-    /// leak saved memory text.
+    /// leak saved memory text. Any remaining sensitive data read from screen is masked (`SensitiveDataScanner.redact(in:)`).
     static func line(_ event: PilotEvent, typed tracker: inout TypedTexts, memories: [String] = []) -> String {
         tracker.follow(event)
         let redacted: [String] = memories.isEmpty
@@ -30,16 +34,16 @@ enum EventTrace {
         case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: redacted))"
         case .stepFinished(let index): return "step \(index + 1) finished"
         case .target(let rect, let label):
-            return "target \(label.map { Step.redacting(redacted, in: $0) } ?? "-") \(describe(rect))"
+            return "target \(label.map { clean($0, typed: redacted) } ?? "-") \(describe(rect))"
         case .annotation(let rect, let label):
-            return "annotation \"\(Step.redacting(redacted, in: label))\" \(describe(rect))"
+            return "annotation \"\(clean(label, typed: redacted))\" \(describe(rect))"
         case .drawing(let drawing):
             let badge = drawing.stepNumber.map { " #\($0)" } ?? ""
             let caption = drawing.label.map { " \"\(Step.redacted($0))\"" } ?? ""
             return "drawing \(drawing.shape.rawValue)\(badge)\(caption) \(describe(drawing.bounds))"
         case .clearDrawings:
             return "clear drawings"
-        case .reply(let text): return "reply: \(Step.redacting(redacted, in: text))"
+        case .reply(let text): return "reply: \(clean(text, typed: redacted))"
         case .confirm(let step): return "confirm: \(step.redactedSummary(typed: redacted))"
         case .timing(let timing):
             if timing.kind == .brain {
@@ -63,13 +67,13 @@ enum EventTrace {
             }
             if status.limitReached { parts.append("reached") }
             return parts.joined(separator: " ")
-        case .note(let note): return "note: \(Step.redacting(redacted, in: note))"
-        case .reminder(let message): return "reminder: \(Step.redacting(redacted, in: message))"
+        case .note(let note): return "note: \(clean(note, typed: redacted))"
+        case .reminder(let message): return "reminder: \(clean(message, typed: redacted))"
         case .outcome(let outcome):
             switch outcome {
-            case .done(let reply): return "outcome DONE" + (reply.map { ": \(Step.redacting(redacted, in: $0))" } ?? "")
-            case .failed(let message): return "outcome FAILED: \(Step.redacting(redacted, in: message))"
-            case .stopped(let message): return "outcome STOPPED: \(message)"
+            case .done(let reply): return "outcome DONE" + (reply.map { ": \(clean($0, typed: redacted))" } ?? "")
+            case .failed(let message): return "outcome FAILED: \(clean(message, typed: redacted))"
+            case .stopped(let message): return "outcome STOPPED: \(clean(message, typed: redacted))"
             }
         case .venue(.foreground): return "venue front"
         case .venue(.background(let target)): return "venue background \(target.app.name) window \(target.windowID)"

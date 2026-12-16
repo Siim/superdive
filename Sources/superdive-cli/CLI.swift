@@ -253,7 +253,7 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         self.interactive = interactive
     }
 
-    /// The question about `step`, which names it as the type's doc says.
+    /// The question about `step`, which names it as the type's doc says. Raw secrets are always masked.
     func question(_ step: Step, mode: ConfirmMode) -> String {
         var shown = step
         if !interactive {
@@ -263,6 +263,9 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
             shown.text = step.text.map(Step.redacted)
             shown.app = step.app.map(Step.redacted)
             shown.doneWhen = step.doneWhen.map(Step.redacted)
+        } else {
+            shown.text = step.text.map(SensitiveDataScanner.redact(in:))
+            shown.target = step.target.map(SensitiveDataScanner.redact(in:))
         }
         switch mode {
         case .explicit: return "\n  ⚠︎ Needs you: \(shown.summary)\n    Allow? [y/N] "
@@ -414,6 +417,10 @@ enum RunCommand {
 /// every line shows as their length only, as `--trace` does, wherever it quotes one: a step's done condition or target,
 /// a failure reason, a note, the reply, a label.
 enum EventText {
+    private static func clean(_ text: String, typed: some Collection<String>) -> String {
+        SensitiveDataScanner.redact(in: Step.redacting(typed, in: text))
+    }
+
     static func line(_ event: PilotEvent, typed tracker: inout TypedTexts, memories: [String] = []) -> String? {
         tracker.follow(event)
         let redacted: [String] = memories.isEmpty
@@ -427,14 +434,14 @@ enum EventText {
                 .joined(separator: "  ")
         case .step(let index, let step): return "step \(index + 1): \(step.redactedSummary(typed: redacted))"
         case .stepFinished(let index): return "  ✓ step \(index + 1)"
-        case .target(let rect, let label): return "  target \(Step.redacting(redacted, in: label ?? "")) \(describe(rect))"
-        case .annotation(let rect, let label): return "  ◎ \(Step.redacting(redacted, in: label)) \(describe(rect))"
+        case .target(let rect, let label): return "  target \(clean(label ?? "", typed: redacted)) \(describe(rect))"
+        case .annotation(let rect, let label): return "  ◎ \(clean(label, typed: redacted)) \(describe(rect))"
         case .drawing(let drawing):
             let badge = drawing.stepNumber.map { " #\($0)" } ?? ""
             let caption = drawing.label.map { " \"\(Step.redacted($0))\"" } ?? ""
             return "  ✎ \(drawing.shape.rawValue)\(badge)\(caption) \(describe(drawing.bounds))"
         case .clearDrawings: return "  ✎ clear drawings"
-        case .reply(let text): return "» \(Step.redacting(redacted, in: text))"
+        case .reply(let text): return "» \(clean(text, typed: redacted))"
         case .confirm: return nil
         case .timing(let timing):
             if timing.kind == .brain {
@@ -455,13 +462,13 @@ enum EventText {
             }
             if status.limitReached { parts.append("limit reached") }
             return "rate limit (\(status.harness.label)): " + (parts.isEmpty ? "updated" : parts.joined(separator: " · "))
-        case .note(let note): return "  (\(Step.redacting(redacted, in: note)))"
-        case .reminder(let message): return "  (\(Step.redacting(redacted, in: message)))"
+        case .note(let note): return "  (\(clean(note, typed: redacted)))"
+        case .reminder(let message): return "  (\(clean(message, typed: redacted)))"
         case .outcome(let outcome):
             switch outcome {
-            case .done(let reply): return "DONE" + (reply.map { ": \(Step.redacting(redacted, in: $0))" } ?? "")
-            case .failed(let message): return "FAILED: \(Step.redacting(redacted, in: message))"
-            case .stopped(let message): return "STOPPED: \(message)"
+            case .done(let reply): return "DONE" + (reply.map { ": \(clean($0, typed: redacted))" } ?? "")
+            case .failed(let message): return "FAILED: \(clean(message, typed: redacted))"
+            case .stopped(let message): return "STOPPED: \(clean(message, typed: redacted))"
             }
         case .venue(.foreground): return "venue: in front"
         case .venue(.background(let target)): return "venue: \(target.app.name) in the background (window \(target.windowID))"

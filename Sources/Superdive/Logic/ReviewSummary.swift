@@ -7,6 +7,7 @@ struct ReviewSummary: Equatable, Sendable {
     struct Row: Equatable, Sendable, Identifiable {
         var label: String
         var value: String
+        var emphasized: Bool = false
         var id: String { label }
     }
 
@@ -19,6 +20,8 @@ struct ReviewSummary: Equatable, Sendable {
     /// "Sending" (as in "Sending in 8s")
     var countdownVerb: String
     var rows: [Row]
+    /// Sensitive data findings detected in the step or earlier typed text for a send/pay step. Never holds raw secrets.
+    var sensitiveFindings: [SensitiveDataScanner.Finding] = []
 
     /// The explicit bring-forward card shown when a background step cannot run behind the user's windows.
     /// Never counts down; an unanswered card declines.
@@ -38,6 +41,8 @@ struct ReviewSummary: Equatable, Sendable {
     static let previewLimit = 140
     /// The row for a recipient the plan typed, when the screen's recipient field couldn't be read.
     static let typedRecipientLabel = "To (as typed)"
+    /// The highlighted row naming any sensitive data categories and safely masked snippets.
+    static let sensitiveDataLabel = "Sensitive data"
 
     /// Builds the card for `step`, reading earlier `type` steps of `plan` (before `index`) for the
     /// recipient, subject and message. `app` is the app the task is working in, when known. `place` is where the step
@@ -69,16 +74,41 @@ struct ReviewSummary: Equatable, Sendable {
         let message = typedInto(["body", "message", "reply", "comment", "post", "text"])
             ?? typed.last(where: { $0.text != typedRecipient && $0.text != subject })?.text
 
-        var rows: [Row] = []
-        if let recipient {
-            rows.append(Row(label: "To", value: recipient))
-        } else if let typedRecipient {
-            // The app may have completed it to someone else: not shown as where it goes.
-            rows.append(Row(label: Self.typedRecipientLabel, value: typedRecipient))
+        var rawFindings = step.sensitiveFindings
+        if let text = step.text {
+            rawFindings.append(contentsOf: SensitiveDataScanner.scan(text).map(\.finding))
         }
-        if let subject { rows.append(Row(label: "Subject", value: subject)) }
-        if let message { rows.append(Row(label: "Message", value: "“\(preview(message))”")) }
-        if let total = price(in: [step.target, step.text, message].compactMap { $0 }) {
+        if action.takesRecipient || action.approve == "Pay" || SafetyRules.sendsContent(label: nil, target: step.target) {
+            for earlierStep in typed {
+                if let text = earlierStep.text {
+                    rawFindings.append(contentsOf: SensitiveDataScanner.scan(text).map(\.finding))
+                }
+            }
+        }
+        let findings = SensitiveDataScanner.unique(rawFindings)
+
+        let safeRecipient = recipient.map(SensitiveDataScanner.redact(in:))
+        let safeTypedRecipient = typedRecipient.map(SensitiveDataScanner.redact(in:))
+        let safeSubject = subject.map(SensitiveDataScanner.redact(in:))
+        let safeMessage = message.map(SensitiveDataScanner.redact(in:))
+        var displayStep = step
+        displayStep.text = step.text.map(SensitiveDataScanner.redact(in:))
+        displayStep.sensitiveFindings = []
+
+        var rows: [Row] = []
+        if !findings.isEmpty {
+            rows.append(Row(label: Self.sensitiveDataLabel, value: SensitiveDataScanner.summary(of: findings),
+                            emphasized: true))
+        }
+        if let safeRecipient {
+            rows.append(Row(label: "To", value: safeRecipient))
+        } else if let safeTypedRecipient {
+            // The app may have completed it to someone else: not shown as where it goes.
+            rows.append(Row(label: Self.typedRecipientLabel, value: safeTypedRecipient))
+        }
+        if let safeSubject { rows.append(Row(label: "Subject", value: safeSubject)) }
+        if let safeMessage { rows.append(Row(label: "Message", value: "“\(preview(safeMessage))”")) }
+        if let total = price(in: [step.target, displayStep.text, safeMessage].compactMap { $0 }) {
             rows.append(Row(label: "Total", value: total))
         }
         // Several items selected where a delete acts: the card says how many go.
@@ -86,22 +116,31 @@ struct ReviewSummary: Equatable, Sendable {
         if let deletedItems { rows.append(Row(label: "Items", value: "\(deletedItems)")) }
         // What the Guard is asked about: the control found and, when another app owns it, that app (`Pilot.asFound`).
         // Typed content doesn't say it, so it is never left out.
-        rows.append(Row(label: "Action", value: step.summary))
+        rows.append(Row(label: "Action", value: displayStep.summary))
         if let destination = place?.line(app: app) {
             rows.insert(Row(label: "In", value: destination), at: 0)
         }
 
         let title: String
-        if let recipient, action.takesRecipient {
-            title = "\(action.approve) to \(recipient)?"
+        if let safeRecipient, action.takesRecipient {
+            title = "\(action.approve) to \(safeRecipient)?"
         } else if let deletedItems {
             title = "\(action.approve) \(deletedItems) items?"
+        } else if !findings.isEmpty {
+            if step.kind == .type {
+                title = "Type sensitive data?"
+            } else if !action.isGeneric {
+                title = "\(action.approve) with sensitive data?"
+            } else {
+                title = "\(displayStep.summary)?"
+            }
         } else if action.isGeneric {
-            title = "\(step.summary)?"
+            title = "\(displayStep.summary)?"
         } else {
             title = "\(action.approve)?"
         }
-        return ReviewSummary(title: title, approve: action.approve, countdownVerb: action.progressive, rows: rows)
+        return ReviewSummary(title: title, approve: action.approve, countdownVerb: action.progressive, rows: rows,
+                             sensitiveFindings: findings)
     }
 
     static func preview(_ text: String) -> String {

@@ -11,6 +11,7 @@ import enum SuperdiveCore.StepKind
 import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.Usage
 import struct SuperdiveCore.RateLimitStatus
+import enum SuperdiveCore.SensitiveDataScanner
 import enum SuperdiveCore.Venue
 import enum SuperdiveCore.VoiceMode
 
@@ -516,7 +517,7 @@ final class HUDModel {
         case .clearDrawings:
             hasAnnotation = false
         case .reply(let text):
-            reply = text
+            reply = SensitiveDataScanner.redact(in: text)
         case .confirm(let step):
             showReview(for: step)
         case .timing, .usage, .brainUsage, .note:
@@ -632,8 +633,9 @@ final class HUDModel {
         planExpanded = false
         countdownTask?.cancel()
         countdown = nil
-        // Background reviews always ask explicitly — never a countdown, because the user may not see the window.
-        if backgroundTarget == nil, case .countdown(let duration) = session.confirmMode {
+        // Background reviews and sensitive data findings always ask explicitly — never a countdown.
+        if backgroundTarget == nil, case .countdown(let duration) = session.confirmMode,
+           review?.sensitiveFindings.isEmpty ?? true {
             let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             countdown = (Date().addingTimeInterval(seconds), seconds)
             countdownTask = Task { [weak self] in

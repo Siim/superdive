@@ -11,6 +11,8 @@ import Foundation
 ///   Superdive won't do them at all, so there is no card to approve.
 /// - macOS's own password and permission prompts (`isSystemPrompt`) are never answered: the task stops for the user.
 /// - An editor's built-in terminal (VS Code, Cursor) needs an explicit OK like a terminal app (`isEditorTerminal`).
+/// - Typed text or send steps carrying sensitive data (`sensitiveData(in:)`: card numbers, IBANs, API keys/tokens,
+///   private keys, secrets/passwords, national IDs) always force an explicit review card and never count down.
 public enum SafetyRules {
     // MARK: Key chords
 
@@ -34,11 +36,28 @@ public enum SafetyRules {
 
     private static let parsedChords: [String: [KeyChord]] = riskyChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
 
+    /// Key chords that send a message or email (`anyApp`: everywhere).
+    static let sendChords: [String: [String]] = [
+        anyApp: ["cmd+return"],
+        "com.apple.mail": ["cmd+shift+d"],
+    ]
+
+    private static let parsedSendChords: [String: [KeyChord]] = sendChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
+
     /// Whether `chord` deletes or sends in the app with `bundleID` (a helper inside it counts as that app).
     public static func isRisky(_ chord: KeyChord, app bundleID: String?) -> Bool {
         if parsedChords[anyApp]?.contains(chord) == true { return true }
         guard let bundleID else { return false }
         return parsedChords.contains { app, chords in
+            app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
+        }
+    }
+
+    /// Whether `chord` sends a message or email in `bundleID` (a helper inside it counts as that app).
+    public static func isSend(_ chord: KeyChord, app bundleID: String?) -> Bool {
+        if parsedSendChords[anyApp]?.contains(chord) == true { return true }
+        guard let bundleID else { return false }
+        return parsedSendChords.contains { app, chords in
             app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
         }
     }
@@ -385,6 +404,31 @@ public enum SafetyRules {
         guard normalizedBundleID(field.ownerBundleID) == mail,
               normalizedBundleID(focusOwner) == mail else { return false }
         return owners.allSatisfy { normalizedBundleID($0) == mail }
+    }
+
+    // MARK: Sensitive data (G20)
+
+    /// Local, deterministic scan for sensitive data (cards, IBANs, API keys/tokens, private keys, passwords, IDs).
+    public static func sensitiveData(in text: String) -> [SensitiveDataScanner.Match] {
+        SensitiveDataScanner.scan(text)
+    }
+
+    /// Words for a control that transmits or shares content outside the app.
+    static let sendControlWords = ["send", "post", "publish", "tweet", "submit", "share", "reply all", "transfer"]
+
+    /// Whether a control described by `label` (as read) or `target` (as planned, ahead of landmarks and not negated)
+    /// sends, posts, submits, shares or transfers content.
+    public static func sendsContent(label: String?, target: String?) -> Bool {
+        if let label, RiskWords.names(label, anyOf: sendControlWords) {
+            if !Grounding.negated(Grounding.words(label)) { return true }
+        }
+        if let target {
+            let head = Grounding.head(of: target)
+            if RiskWords.names(head, anyOf: sendControlWords) && !Grounding.negated(Grounding.words(head)) {
+                return true
+            }
+        }
+        return false
     }
 }
 
