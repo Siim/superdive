@@ -52,16 +52,58 @@ public struct ReflexAsk: Sendable, Equatable {
     public var screen: Bool
     /// Adds a `risk` Noul about this action, described with the real control's label.
     public var risk: String?
-    /// Adds a `target_count` Choice (none, one, several) for the target.
+    /// Adds a `target_count` Choice (none, one, several) for the target (and each target in `targets`).
     public var count: Bool
+    /// Optional lookahead target for step N+1 combined into step N's verify request.
+    /// Adds clearly separated `next_target`, `next_target_visible`, and optional `next_target_count` / `next_risk` /
+    /// `next_done` questions so answers never bleed with step N's `done`.
+    public var nextTarget: String?
+    /// Adds a `next_target_count` Choice (none, one, several) for `nextTarget`.
+    public var nextCount: Bool
+    /// Adds a `next_risk` Noul for `nextTarget`.
+    public var nextRisk: String?
+    /// Adds a `next_done` Noul for step N+1's own `doneWhen`, when step N+1 could already be satisfied.
+    public var nextDoneWhen: String?
+    /// Ordered targets for a batched multi-target locate in ONE Jev call (`target_0`, `target_0_visible`, …).
+    public var targets: [String]?
+    /// Per-target risk descriptions aligned with `targets` (`target_0_risk`, …).
+    public var targetRisks: [String]?
 
     public init(doneWhen: String? = nil, target: String? = nil, screen: Bool = true, risk: String? = nil,
-                count: Bool = false) {
+                count: Bool = false, nextTarget: String? = nil, nextCount: Bool = false, nextRisk: String? = nil,
+                nextDoneWhen: String? = nil, targets: [String]? = nil, targetRisks: [String]? = nil) {
         self.doneWhen = doneWhen
         self.target = target
         self.screen = screen
         self.risk = risk
         self.count = count
+        self.nextTarget = nextTarget
+        self.nextCount = nextCount
+        self.nextRisk = nextRisk
+        self.nextDoneWhen = nextDoneWhen
+        self.targets = targets
+        self.targetRisks = targetRisks
+    }
+}
+
+/// One located target from a lookahead (`Verdict.nextTarget`) or multi-target batch (`Verdict.targets`) verdict.
+public struct TargetVerdict: Sendable, Equatable {
+    public var box: JevBox?
+    public var confidence: Double?
+    /// Probability this target is visible. Read `box` only when this is high.
+    public var visible: Double?
+    /// none, one or several matches for this target.
+    public var count: TargetCount?
+    /// Probability acting on this target sends, deletes, spends or posts.
+    public var risk: Double?
+
+    public init(box: JevBox? = nil, confidence: Double? = nil, visible: Double? = nil,
+                count: TargetCount? = nil, risk: Double? = nil) {
+        self.box = box
+        self.confidence = confidence
+        self.visible = visible
+        self.count = count
+        self.risk = risk
     }
 }
 
@@ -83,12 +125,19 @@ public struct Verdict: Sendable, Equatable {
     public var risk: Double?
     /// none, one or several matches for the target.
     public var targetCount: TargetCount?
+    /// Lookahead answer for `ReflexAsk.nextTarget`.
+    public var nextTarget: TargetVerdict?
+    /// Probability step N+1's own `doneWhen` is already true (`ReflexAsk.nextDoneWhen`).
+    public var nextDone: Double?
+    /// Per-target answers aligned with `ReflexAsk.targets`.
+    public var targets: [TargetVerdict]
     public var usage: Usage
     public var latency: Duration
 
     public init(frameSequence: UInt64, done: Double? = nil, target: JevBox? = nil, targetConfidence: Double? = nil,
                 targetVisible: Double? = nil, screen: ScreenState? = nil, screenConfidence: Double? = nil,
                 screenProbabilities: [ScreenState: Double] = [:], risk: Double? = nil, targetCount: TargetCount? = nil,
+                nextTarget: TargetVerdict? = nil, nextDone: Double? = nil, targets: [TargetVerdict] = [],
                 usage: Usage = Usage(), latency: Duration = .zero) {
         self.frameSequence = frameSequence
         self.done = done
@@ -100,6 +149,9 @@ public struct Verdict: Sendable, Equatable {
         self.screenProbabilities = screenProbabilities
         self.risk = risk
         self.targetCount = targetCount
+        self.nextTarget = nextTarget
+        self.nextDone = nextDone
+        self.targets = targets
         self.usage = usage
         self.latency = latency
     }

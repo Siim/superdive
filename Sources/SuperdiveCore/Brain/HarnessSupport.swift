@@ -252,6 +252,7 @@ enum PlanDecoding {
         case .badCoordinates(let step, let field): "step \(step + 1) of the plan has unusable \(field) coordinates"
         case .noScreenshot(let step): "step \(step + 1) of the plan has a path but no screenshot was sent"
         case .badStyle(let step, let style): "step \(step + 1) of the plan has an unreadable style \"\(HarnessErrors.safe(style, limit: 40))\""
+        case .tooManyTargets(let step, let count): "step \(step + 1) of the plan has \(count) targets"
         }
     }
 }

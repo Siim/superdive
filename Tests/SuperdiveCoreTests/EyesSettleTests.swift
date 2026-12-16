@@ -139,4 +139,101 @@ import Testing
         let measured = fps.fps(at: start.advanced(by: .seconds(2)))
         #expect(abs(measured - 24.0) < 0.5)
     }
+
+    @Test func idleChangeGridSkipsSettleTimerWhileMotionStillWaitsForQuietSettle() {
+        var sm = SettleStateMachine(config: SettleConfig(quietDuration: .milliseconds(85)))
+        let t0 = ContinuousClock.now
+
+        // Initial motion at t0, then quiet frame after quietDuration -> display is now settled.
+        sm.onFrame(at: t0, changedFraction: 0.15, hasDirtyRects: true)
+        #expect(!sm.isQuietSinceSettled)
+
+        let t90 = t0.advanced(by: .milliseconds(90))
+        sm.onFrame(at: t90, changedFraction: 0.0, hasDirtyRects: false)
+        #expect(sm.isQuietSinceSettled)
+
+        // Subsequent settle at t150 with nothing moved skips the quiet timer immediately (0 ms wait).
+        let t150 = t0.advanced(by: .milliseconds(150))
+        #expect(sm.evaluate(after: t150, deadline: t150.advanced(by: .milliseconds(600)), now: t150) == .settled)
+
+        // Sub-threshold noise (cursor blink) still counts as unchanged -> still 0 ms wait.
+        let t170 = t0.advanced(by: .milliseconds(170))
+        sm.onFrame(at: t170, changedFraction: 2.0 / 2560.0, hasDirtyRects: true)
+        #expect(sm.isQuietSinceSettled)
+        #expect(sm.evaluate(after: t170, deadline: t170.advanced(by: .milliseconds(600)), now: t170) == .settled)
+
+        // Actual motion arrives at t200 -> invalidates settled state and MUST wait out the quiet timer!
+        let t200 = t0.advanced(by: .milliseconds(200))
+        sm.onFrame(at: t200, changedFraction: 0.08, hasDirtyRects: true)
+        #expect(!sm.isQuietSinceSettled)
+        #expect(
+            sm.evaluate(after: t200, deadline: t200.advanced(by: .milliseconds(600)), now: t200)
+                == .waitUntil(t200.advanced(by: .milliseconds(85)))
+        )
+
+        // Still waiting 40 ms after motion.
+        let t240 = t200.advanced(by: .milliseconds(40))
+        #expect(
+            sm.evaluate(after: t200, deadline: t200.advanced(by: .milliseconds(600)), now: t240)
+                == .waitUntil(t200.advanced(by: .milliseconds(85)))
+        )
+
+        // At t200 + 85 ms, evaluateAndRecord settles and marks settled again.
+        let t285 = t200.advanced(by: .milliseconds(85))
+        #expect(sm.evaluateAndRecord(after: t200, deadline: t200.advanced(by: .milliseconds(600)), now: t285) == .settled)
+        #expect(sm.isQuietSinceSettled)
+
+        // Next settle at t300 with nothing moved skips the timer again (0 ms wait).
+        let t300 = t0.advanced(by: .milliseconds(300))
+        #expect(sm.evaluate(after: t300, deadline: t300.advanced(by: .milliseconds(600)), now: t300) == .settled)
+
+        // Display switch clears settled state and requires waiting for quiet settle again.
+        let t320 = t0.advanced(by: .milliseconds(320))
+        sm.onDisplaySwitch(at: t320)
+        #expect(!sm.isQuietSinceSettled)
+        #expect(
+            sm.evaluate(after: t320, deadline: t320.advanced(by: .milliseconds(600)), now: t320)
+                == .waitUntil(t320.advanced(by: .milliseconds(85)))
+        )
+    }
+
+    @Test func timeoutDuringContinuousMotionDoesNotMarkDisplaySettled() {
+        var sm = SettleStateMachine(config: SettleConfig(quietDuration: .milliseconds(85)))
+        let t0 = ContinuousClock.now
+        let deadline = t0.advanced(by: .milliseconds(120))
+
+        sm.onFrame(at: t0.advanced(by: .milliseconds(100)), changedFraction: 0.25, hasDirtyRects: true)
+        // Exiting on deadline returns .settled without throwing, but must NOT mark the display settled.
+        #expect(sm.evaluateAndRecord(after: t0, deadline: deadline, now: deadline) == .settled)
+        #expect(!sm.isQuietSinceSettled)
+
+        // Immediately after, a new settle still waits for the quiet window rather than skipping.
+        let t130 = t0.advanced(by: .milliseconds(130))
+        #expect(
+            sm.evaluate(after: t130, deadline: t130.advanced(by: .milliseconds(600)), now: t130)
+                == .waitUntil(t130.advanced(by: .milliseconds(85)))
+        )
+    }
+
+    @Test func alreadyQuietDisplaySkipsSubsequentSettleAfterFirstSettledFrame() {
+        var sm = SettleStateMachine(config: SettleConfig(quietDuration: .milliseconds(85)))
+        let t0 = ContinuousClock.now
+        // Before any frame has settled, the first settle waits out the quiet period.
+        sm.onFrame(at: t0, changedFraction: 0.0, hasDirtyRects: false)
+        #expect(!sm.isQuietSinceSettled)
+        #expect(
+            sm.evaluateAndRecord(after: t0, deadline: t0.advanced(by: .milliseconds(600)), now: t0)
+                == .waitUntil(t0.advanced(by: .milliseconds(85)))
+        )
+
+        // Once the first quiet period settles, `evaluateAndRecord` records the settled frame.
+        let t90 = t0.advanced(by: .milliseconds(90))
+        #expect(sm.evaluateAndRecord(after: t0, deadline: t0.advanced(by: .milliseconds(600)), now: t90) == .settled)
+        #expect(sm.isQuietSinceSettled)
+
+        // Subsequent settles with no movement skip the quiet timer immediately (0 ms wait).
+        let t120 = t0.advanced(by: .milliseconds(120))
+        sm.onFrame(at: t120, changedFraction: 0.0, hasDirtyRects: false)
+        #expect(sm.evaluate(after: t120, deadline: t120.advanced(by: .milliseconds(600)), now: t120) == .settled)
+    }
 }

@@ -22,8 +22,14 @@ public enum PlanSchema {
             "kind": ["type": "string", "enum": StepKind.allCases.map(\.rawValue)],
             "target": nullableString(
                 "Literal visual description of the one control or field, with its label text, colour and region. "
-                + "Required for click, double_click, right_click and point; for drag, the area the whole path stays "
+                + "Required for click (unless targets is set), double_click, right_click and point; for drag, the area the whole path stays "
                 + "inside; for type, the field to click first; for draw, the control to anchor (or start of an arrow)."),
+            "targets": [
+                "type": ["array", "null"], "minItems": 1, "maxItems": Step.maxBatchTargets,
+                "items": ["type": "string"],
+                "description": "click: ordered list of visual targets on the same unchanged screen to locate in one "
+                    + "look and click in sequence (e.g. Calculator keys), or null.",
+            ] as [String: Any],
             "text": nullableString(
                 "type: the exact final text. say: the answer. point: a short label. "
                 + "restyle: style change for Superdive's on-screen text (e.g. \"yellow on black\", \"bigger\", \"reset\")."),
