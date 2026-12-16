@@ -43,6 +43,10 @@ public actor CodexSession: BrainSession {
     /// Token usage of the latest model request on this thread. An interrupted turn's report is skipped: Codex sends one
     /// with the previous request's numbers when a turn is interrupted.
     public private(set) var lastUsage: CodexUsage?
+    /// Most recent sanitized rate-limit status received while this session was active.
+    public private(set) var lastRateLimit: RateLimitStatus?
+    /// Asynchronous usage and rate-limit updates reported by Codex. Finishes on `close()` or server end.
+    public nonisolated let telemetry: AsyncStream<BrainTelemetry>
     /// The final status of each interrupted turn, oldest first: "interrupted", or "completed" when the interrupt came
     /// too late. For diagnostics and tests.
     private(set) var interruptedStatuses: [String] = []
@@ -52,6 +56,7 @@ public actor CodexSession: BrainSession {
 
     private let server: CodexAppServer
     private let events: AsyncStream<CodexEvent>
+    private let telemetrySink: AsyncStream<BrainTelemetry>.Continuation
     private let timeout: Duration
     /// How long an interrupted turn may take to complete before the server counts as stuck.
     nonisolated let interruptTimeout: Duration
@@ -75,8 +80,8 @@ public actor CodexSession: BrainSession {
     private var turnNumbers = 0
     /// Codex's ids of the turns that were sent an interrupt.
     private var interruptedTurns: Set<String> = []
-    /// `begin` waiting for the current turn to complete.
-    private var waiter: (token: Int, continuation: CheckedContinuation<Void, Never>)?
+    /// `begin` and `drainTelemetry` waiting for the current turn to complete.
+    private var waiters: [Int: CheckedContinuation<Void, Never>] = [:]
     private var waiterTokens = 0
     /// New turns and dropped streams in the order they happened, handled one at a time.
     private nonisolated let commands: AsyncStream<Command>
@@ -171,6 +176,7 @@ public actor CodexSession: BrainSession {
         self.maxSteps = maxSteps
         self.imageMaxSide = imageMaxSide
         (commands, commandSink) = AsyncStream.makeStream(of: Command.self)
+        (telemetry, telemetrySink) = AsyncStream.makeStream(of: BrainTelemetry.self, bufferingPolicy: .unbounded)
     }
 
     /// Starts the server if needed and a thread on it. `interruptTimeout` defaults to the smaller of `timeout` and 15 s:
@@ -190,6 +196,9 @@ public actor CodexSession: BrainSession {
     /// Lets the thread go when the session is released without `close()`: nothing that absorbs a turn holds it.
     isolated deinit {
         commandSink.finish()
+        telemetrySink.finish()
+        for waiter in waiters.values { waiter.resume() }
+        waiters.removeAll()
         reader?.cancel()
         let turn = current
         if let turn {
@@ -209,7 +218,14 @@ public actor CodexSession: BrainSession {
     var isTurnRunning: Bool { current != nil }
 
     /// Whether a new turn waits for the previous one's `turn/completed`.
-    var isWaitingForCompletion: Bool { waiter != nil }
+    var isWaitingForCompletion: Bool { !waiters.isEmpty }
+
+    /// Waits briefly after a completed turn for trailing `thread/tokenUsage/updated` / `account/rateLimits/updated`
+    /// notifications before closing.
+    public func drainTelemetry(within timeout: Duration) async {
+        guard !closed, failure == nil, timeout > .zero, let turn = current, !turn.completed else { return }
+        _ = await completion(of: turn, within: timeout)
+    }
 
     /// Starts a turn. Turns are meant to run one after another; a turn started while another is still streaming
     /// supersedes it (the older stream ends with `CancellationError` and the older turn is interrupted). Dropping
@@ -266,6 +282,7 @@ public actor CodexSession: BrainSession {
             }
         }
         wake()
+        telemetrySink.finish()
         reader?.cancel()
         guard !serverGone else { return }
         await server.release(thread: threadID, interrupting: interrupting)
@@ -348,15 +365,29 @@ public actor CodexSession: BrainSession {
                 await self?.wake(token)
             }
         }
-        await withCheckedContinuation { continuation in waiter = (token, continuation) }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if turn.completed || refusal() != nil || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    waiters[token] = continuation
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in await self?.wake(token) }
+        }
         timer?.cancel()
         return turn.completed
     }
 
     private func wake(_ token: Int? = nil) {
-        guard let waiter, token == nil || waiter.token == token else { return }
-        self.waiter = nil
-        waiter.continuation.resume()
+        if let token {
+            waiters.removeValue(forKey: token)?.resume()
+            return
+        }
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        for continuation in pending { continuation.resume() }
     }
 
     /// A turn's consumer dropped its stream before the end. A turn that isn't current either never started (`begin`
@@ -453,6 +484,15 @@ public actor CodexSession: BrainSession {
             guard !interruptedTurns.contains(id) else { return }
             lastUsage = usage
             usageReports.append(id)
+            telemetrySink.yield(.usage(BrainUsage(inputTokens: usage.inputTokens,
+                                                  outputTokens: usage.outputTokens,
+                                                  cachedInputTokens: usage.cachedInputTokens),
+                                       duration: nil))
+        case .rateLimit(let status):
+            // Ignore server-wide rate-limit broadcasts while sitting idle as a warm spare.
+            guard turnsSent > 0 else { return }
+            lastRateLimit = status
+            telemetrySink.yield(.rateLimit(status))
         case .serverEnded(let end):
             serverEnded(end)
         }
@@ -547,6 +587,7 @@ public actor CodexSession: BrainSession {
         current = nil
         early = []
         wake()
+        telemetrySink.finish()
     }
 
     private func timedOut(_ number: Int) async {

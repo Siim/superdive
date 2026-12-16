@@ -35,6 +35,7 @@ final class DemoSessionController: SessionController {
     private(set) var micLive = false
     private(set) var screenObserved = false
     private(set) var computerAudioOn = false
+    private(set) var scribeSeconds: Double = 0
 
     @ObservationIgnored private let hold: Scene?
     @ObservationIgnored private let approvalMode: @MainActor () -> ApprovalMode
@@ -180,6 +181,7 @@ final class DemoSessionController: SessionController {
         let words = ["email", "email anna", "email anna that i'm", "email anna that i'm running", "email anna that i'm running late"]
         for partial in words {
             partialTranscript = partial
+            scribeSeconds += 0.42
             try await wait(0.42)
         }
         try await checkpoint(.listening)

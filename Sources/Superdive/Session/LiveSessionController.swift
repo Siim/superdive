@@ -107,6 +107,7 @@ final class LiveSessionController: SessionController {
     var micStaysOpen: Bool { listener.staysOpen }
     var micStreaming: Bool { listener.streaming }
     var computerAudioOn: Bool { listener.computerAudioOn }
+    var scribeSeconds: Double { listener.scribeSeconds }
     /// Why computer audio went off although it was turned on, for Settings.
     var computerAudioProblem: String? { listener.computerAudioProblem }
     @ObservationIgnored private(set) var reviewPlace: ReviewPlace?
@@ -987,8 +988,13 @@ final class LiveSessionController: SessionController {
         if replaced {
             // A run a correction replaced. The HUD has moved on to the corrected run, so its states, review and plan
             // don't reach it, and don't pause capture or count as the corrected run's pause. Its review was declined
-            // with it. Only its usage still counts toward the task.
-            if relayed, case .usage = event { continuation.yield(event) }
+            // with it. Only its usage and rate-limit updates still count toward the task.
+            if relayed {
+                switch event {
+                case .usage, .brainUsage, .rateLimit: continuation.yield(event)
+                default: break
+                }
+            }
             return
         }
         var passes = watch.passes(event) && relayed

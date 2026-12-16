@@ -204,6 +204,13 @@ enum HarnessJSON {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         return number.intValue
     }
+
+    /// A JSON number as a Double (booleans rejected, as in `int(_:)`).
+    static func double(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let result = number.doubleValue
+        return result.isFinite ? result : nil
+    }
 }
 
 enum PlanDecoding {

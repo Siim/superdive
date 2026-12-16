@@ -9,10 +9,20 @@ public protocol SpeechSession: Sendable {
     func connect() async throws
     /// Sends 16 kHz mono Int16 PCM. Dropped when the session is not open.
     func send(pcm: Data) async
+    /// Sends 16 kHz mono Int16 PCM and returns the number of bytes actually transmitted (0 when dropped or failed).
+    func transmit(pcm: Data) async -> Int
     /// Commits the current segment now.
     func commit() async
     /// Ends the session and finishes `events`.
     func close() async
+}
+
+extension SpeechSession {
+    public func transmit(pcm: Data) async -> Int {
+        guard !pcm.isEmpty else { return 0 }
+        await send(pcm: pcm)
+        return pcm.count
+    }
 }
 
 /// ElevenLabs Scribe realtime over `URLSessionWebSocketTask`, authenticated with the `xi-api-key` header.
@@ -60,8 +70,17 @@ public actor ScribeSession: SpeechSession {
     }
 
     public func send(pcm: Data) async {
-        guard phase == .open, let task, !pcm.isEmpty else { return }
-        try? await task.send(.string(ScribeCodec.audioChunk(pcm)))
+        _ = await transmit(pcm: pcm)
+    }
+
+    public func transmit(pcm: Data) async -> Int {
+        guard phase == .open, let task, !pcm.isEmpty else { return 0 }
+        do {
+            try await task.send(.string(ScribeCodec.audioChunk(pcm)))
+            return pcm.count
+        } catch {
+            return 0
+        }
     }
 
     public func commit() async {

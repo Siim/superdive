@@ -167,6 +167,8 @@ public actor Pilot {
 
     // The task's Brain conversation.
     private var session: (any BrainSession)?
+    /// Forwards `session.telemetry` (Brain token usage and rate-limit updates) onto `events`.
+    private var telemetryTask: Task<Void, Never>?
     /// The turn whose steps are running. FIRE refuses to act once it has died.
     private var feed: TurnFeed?
     /// Brain turns this task: first plan, re-plans and continuations.
@@ -401,6 +403,7 @@ public actor Pilot {
             return nil
         }
         session = candidate.session
+        watchTelemetry(of: candidate.session)
         turns = 1
         feed = candidate.feed
         turnLook = candidate.look
@@ -560,14 +563,42 @@ public actor Pilot {
     private func endConversation() async {
         feed?.cancel()
         feed = nil
-        await closeSession()
+        await closeSession(draining: !Task.isCancelled)
     }
 
     /// Closes the task's Brain session, if one is open. The next turn opens a fresh one.
-    private func closeSession() async {
+    private func closeSession(draining: Bool = false) async {
+        let task = telemetryTask
+        telemetryTask = nil
         if let open = session {
             session = nil
+            if draining, !Task.isCancelled {
+                await open.drainTelemetry(within: .milliseconds(250))
+            }
             await open.close()
+        }
+        if draining, !Task.isCancelled {
+            await task?.value
+        } else {
+            task?.cancel()
+        }
+    }
+
+    /// Forwards asynchronous usage and rate-limit updates from `conversation` onto `events`.
+    private func watchTelemetry(of conversation: any BrainSession) {
+        telemetryTask?.cancel()
+        let stream = conversation.telemetry
+        let emit = emitter
+        telemetryTask = Task {
+            for await item in stream {
+                guard !Task.isCancelled else { break }
+                switch item {
+                case .usage(let spent, _):
+                    emit(.brainUsage(spent))
+                case .rateLimit(let status):
+                    emit(.rateLimit(status))
+                }
+            }
         }
     }
 
@@ -644,6 +675,7 @@ public actor Pilot {
         } else {
             conversation = await ports.brain.open()
             session = conversation
+            watchTelemetry(of: conversation)
             try Task.checkCancellation()
         }
         turns += 1

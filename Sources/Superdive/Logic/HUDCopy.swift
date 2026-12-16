@@ -71,6 +71,21 @@ enum HUDCopy {
         "\(usage.input.formatted()) in · \(usage.output.formatted()) out"
     }
 
+    /// "3,201 in · 281 out"
+    static func brainUsage(_ usage: BrainUsage) -> String {
+        "\(usage.inputTokens.formatted()) in · \(usage.outputTokens.formatted()) out"
+    }
+
+    /// Formats a duration in seconds with one decimal place, e.g. "2.4s".
+    static func seconds(_ duration: Duration) -> String {
+        let total = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        return formatSeconds(total)
+    }
+
+    static func formatSeconds(_ value: Double) -> String {
+        String(format: "%.1fs", max(0, value))
+    }
+
     /// One decision's stages that took any time: "obs 42 jev 286 hit 3 act 18 ms" (capture and encode, Jev's answer,
     /// finding the control: hit-tests, label lookups, a sharper look; the action). A Brain turn's time to its first step
     /// and to its end: "first 2900 end 5200 ms". Short, so the strip's row keeps the act time on one line in the task
@@ -102,6 +117,102 @@ enum HUDCopy {
     /// "jev 1,204 in · 36 out", or "jev –" until the Pilot reports a decision's usage.
     static func jevUsage(_ spent: Usage?) -> String {
         spent.map { "jev \(usage($0))" } ?? "jev –"
+    }
+
+    /// The debug strip's third row (left): per-task Brain time and tokens where the harness reports them.
+    /// e.g. "brain 2.4s · 3,201 in · 281 out", "brain 2.4s", or "brain –".
+    static func brainSummary(_ stats: TaskStats) -> String {
+        let time = (stats.brainTime ?? stats.brain).map(seconds)
+        let tokens = stats.brainUsage.map(brainUsage)
+        switch (time, tokens) {
+        case let (time?, tokens?): return "brain \(time) · \(tokens)"
+        case let (time?, nil): return "brain \(time)"
+        case let (nil, tokens?): return "brain \(tokens)"
+        case (nil, nil): return "brain –"
+        }
+    }
+
+    /// The debug strip's third row (right): transmitted Scribe audio seconds, or "scribe –" when none sent.
+    static func scribeUsage(_ seconds: Double) -> String {
+        guard seconds > 0 else { return "scribe –" }
+        return "scribe \(formatSeconds(seconds))"
+    }
+
+    /// Compact usage line for the answer card footer: Brain time/tokens, Jev tokens, and Scribe seconds when present.
+    static func answerUsage(stats: TaskStats, scribeSeconds: Double) -> String? {
+        var parts: [String] = []
+        let brainTime = stats.brainTime ?? stats.brain
+        if brainTime != nil || stats.brainUsage != nil {
+            parts.append("Brain " + String(brainSummary(stats).dropFirst("brain ".count)))
+        }
+        if let jev = stats.usage, jev.input + jev.output > 0 {
+            parts.append("Jev \(usage(jev))")
+        }
+        if scribeSeconds > 0 {
+            parts.append("Scribe \(formatSeconds(scribeSeconds))")
+        }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Sanitized HUD notice for a harness rate-limit update (e.g. Codex `account/rateLimits/updated`).
+    static func rateLimit(_ status: RateLimitStatus, now: Date = Date()) -> String {
+        let label = status.harness.label
+        if status.limitReached {
+            if let reset = status.peakWindow?.resetsAt.flatMap({ resetCountdown(until: $0, now: now) }) {
+                return "\(label) usage limit reached · resets in \(reset)"
+            }
+            return "\(label) usage limit reached."
+        }
+        let windows = [status.primary, status.secondary].compactMap { window -> String? in
+            guard let window else { return nil }
+            if let span = window.windowMinutes.map(rateLimitWindowLabel) {
+                return "\(window.usedPercent)% (\(span))"
+            }
+            return "\(window.usedPercent)%"
+        }
+        guard !windows.isEmpty else { return "\(label) usage updated." }
+        var text = "\(label) usage: \(windows.joined(separator: " · "))"
+        if let peak = status.peakWindow, peak.usedPercent >= 80,
+           let reset = peak.resetsAt.flatMap({ resetCountdown(until: $0, now: now) }) {
+            text += " · resets in \(reset)"
+        }
+        return text
+    }
+
+    static func rateLimitWindowLabel(_ minutes: Int) -> String {
+        if minutes >= 1440, minutes % 1440 == 0 { return "\(minutes / 1440)d" }
+        if minutes >= 60, minutes % 60 == 0 { return "\(minutes / 60)h" }
+        return "\(minutes)m"
+    }
+
+    static func resetCountdown(until epochSeconds: Int, now: Date = Date()) -> String? {
+        let remaining = Int((Double(epochSeconds) - now.timeIntervalSince1970).rounded(.up))
+        guard remaining > 0 else { return nil }
+        let totalMinutes = max(1, (remaining + 59) / 60)
+        let days = totalMinutes / 1440
+        let hours = (totalMinutes % 1440) / 60
+        let minutes = totalMinutes % 60
+        if days > 0 { return hours > 0 ? "\(days)d \(hours)h" : "\(days)d" }
+        if hours > 0 { return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h" }
+        return "\(minutes)m"
+    }
+
+    /// HUD reminder when computer audio or the session mic has been on past the reminder threshold.
+    static func sessionReminder(_ reminder: SessionReminder) -> String {
+        let span: String
+        if reminder.elapsed >= .seconds(60) {
+            let minutes = Int(reminder.elapsed.components.seconds / 60)
+            span = minutes == 1 ? "1 minute" : "\(minutes) minutes"
+        } else {
+            let seconds = max(1, Int(reminder.elapsed.components.seconds))
+            span = "\(seconds)s"
+        }
+        switch reminder.kind {
+        case .computerAudio: return "Computer audio has been on for \(span)."
+        case .microphone: return "The microphone has been on for \(span)."
+        case .both: return "Mic and computer audio have been on for \(span)."
+        }
     }
 
     static func milliseconds(_ duration: Duration) -> Int {

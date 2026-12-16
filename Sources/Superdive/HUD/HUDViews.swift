@@ -39,6 +39,16 @@ struct SessionPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HUDStrip(model: model)
+            if let reminder = model.sessionReminder {
+                Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
+                SessionReminderBanner(model: model, reminder: reminder)
+                    .transition(.opacity)
+            }
+            if let rateLimit = model.rateLimitNotice {
+                Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
+                RateLimitBanner(notice: rateLimit) { model.dismissRateLimitNotice() }
+                    .transition(.opacity)
+            }
             if let card = model.card {
                 Rectangle().fill(HUDColor.rule).frame(height: 1).padding(.horizontal, HUDMetrics.padding)
                 HUDCardView(model: model, card: card)
@@ -63,6 +73,7 @@ struct SessionPanel: View {
         .fixedSize(horizontal: false, vertical: true)
         .onHover { hovering = $0 }
         .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.86), value: model.card)
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 0.86), value: model.hasBanner)
         .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
@@ -689,11 +700,13 @@ struct AnswerCard: View {
             .frame(maxHeight: 220)
             .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                if model.usage.input + model.usage.output > 0 {
-                    Text(HUDCopy.usage(model.usage))
+                if let summary = HUDCopy.answerUsage(stats: model.stats, scribeSeconds: model.session.scribeSeconds) {
+                    Text(summary)
                         .font(.system(size: 11))
                         .foregroundStyle(HUDColor.muted)
-                        .accessibilityLabel("Jev usage: \(HUDCopy.usage(model.usage)) tokens")
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityLabel("Usage: \(summary)")
                 }
                 Spacer()
                 HUDPillButton(title: "Copy", icon: "doc.on.doc") { model.copyReply() }
@@ -720,19 +733,82 @@ struct FailureCard: View {
     }
 }
 
-/// Hidden unless turned on in Settings: the last decision's times, the last Brain wait and step, and the task's Jev
-/// usage. It changes with every decision the Pilot reports.
+/// Long-session listening reminder (computer audio or session mic on past the reminder threshold).
+struct SessionReminderBanner: View {
+    let model: HUDModel
+    let reminder: SessionReminder
+
+    var body: some View {
+        let message = HUDCopy.sessionReminder(reminder)
+        HStack(spacing: 8) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(HUDColor.warn)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(HUDColor.foreground)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            HUDPillButton(title: reminder.kind.stopTitle) { model.stopRemindedSensors() }
+            HUDIconButton(systemName: "xmark", label: "Dismiss reminder") { model.dismissSessionReminder() }
+        }
+        .padding(.horizontal, HUDMetrics.padding)
+        .padding(.vertical, 8)
+        .background(HUDColor.warn.opacity(0.08))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(message)
+    }
+}
+
+/// Sanitized harness rate-limit notice (e.g. Codex `account/rateLimits/updated`).
+struct RateLimitBanner: View {
+    let notice: RateLimitNotice
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: notice.isWarning ? "exclamationmark.triangle.fill" : "gauge.with.dots.needle.67percent")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(notice.isWarning ? HUDColor.warn : HUDColor.accent)
+                .accessibilityHidden(true)
+            Text(notice.message)
+                .font(.system(size: 12))
+                .foregroundStyle(notice.isWarning ? HUDColor.warn : HUDColor.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(notice.message)
+            Spacer(minLength: 4)
+            HUDIconButton(systemName: "xmark", label: "Dismiss usage notice", action: onDismiss)
+        }
+        .padding(.horizontal, HUDMetrics.padding)
+        .padding(.vertical, 6)
+        .background(notice.isWarning ? HUDColor.warn.opacity(0.08) : Color.clear)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(notice.message)
+    }
+}
+
+/// Hidden unless turned on in Settings: the last decision's times, the last Brain wait and step, Jev usage,
+/// per-task Brain time/tokens and transmitted Scribe audio seconds.
 struct DebugStrip: View {
     let model: HUDModel
 
     var body: some View {
         let stats = model.stats
+        let scribe = model.session.scribeSeconds
         VStack(alignment: .leading, spacing: 2) {
             Text(HUDCopy.decision(stats))
             HStack(spacing: 8) {
                 Text(HUDCopy.waits(stats))
                 Spacer(minLength: 4)
                 Text(HUDCopy.jevUsage(stats.usage))
+            }
+            HStack(spacing: 8) {
+                Text(HUDCopy.brainSummary(stats))
+                Spacer(minLength: 4)
+                Text(HUDCopy.scribeUsage(scribe))
             }
         }
         .font(.system(size: HUDMetrics.debugFontSize, design: .monospaced))
@@ -744,6 +820,6 @@ struct DebugStrip: View {
         .background(Color.black.opacity(0.18))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Debug timing")
-        .accessibilityValue("\(HUDCopy.decision(stats)). \(HUDCopy.waits(stats)). \(HUDCopy.jevUsage(stats.usage))")
+        .accessibilityValue("\(HUDCopy.decision(stats)). \(HUDCopy.waits(stats)). \(HUDCopy.jevUsage(stats.usage)). \(HUDCopy.brainSummary(stats)). \(HUDCopy.scribeUsage(scribe))")
     }
 }

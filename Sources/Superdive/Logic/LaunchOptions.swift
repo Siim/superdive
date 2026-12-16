@@ -32,6 +32,8 @@ struct LaunchOptions: Equatable {
     /// `--panel open|orb`: open the session panel at launch, in full or minimized to the orb (for screenshots of its
     /// states, with `--demo-scene` and `--capturable`).
     var panel: Panel?
+    /// `--reminder-seconds <seconds>` (debug): overrides the 30-minute long-session listening reminder threshold.
+    var reminderThreshold: Duration?
 
     enum Panel: String, Equatable {
         case open, orb
@@ -57,6 +59,9 @@ struct LaunchOptions: Equatable {
         }
         if let path = value("--audio-file"), !path.isEmpty {
             audioFile = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        }
+        if let secondsText = value("--reminder-seconds"), let seconds = Double(secondsText), seconds > 0, seconds.isFinite {
+            reminderThreshold = .seconds(seconds)
         }
         switch value("--brain") {
         case "none": brain = .off
