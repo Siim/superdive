@@ -41,6 +41,14 @@ public final class InstalledApps: AppCatalog, Sendable {
         current().names
     }
 
+    public func runningApp(named name: String) async -> AppInfo? {
+        let running = Self.runningRegularApps()
+        let names = running.compactMap(\.localizedName)
+        guard let matched = AppMatcher.match(name, in: names),
+              let app = running.first(where: { $0.localizedName == matched }) else { return nil }
+        return AppInfo(name: matched, bundleID: app.bundleIdentifier, pid: app.processIdentifier)
+    }
+
     /// The bundle URL for a name from `appNames()` (case-insensitive), or nil.
     public func url(forAppNamed name: String) -> URL? {
         let key = name.lowercased()

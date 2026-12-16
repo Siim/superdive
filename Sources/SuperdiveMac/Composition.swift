@@ -59,14 +59,26 @@ public final class Services: Sendable {
     }
 
     /// A Pilot over these adapters with the given Brain and review gate. `eyes` replaces `self.eyes`, e.g. with
-    /// `TaskEyes` over it so capture can pause with the task; `hands` replaces `self.hands`, e.g. with `TaskHands`.
+    /// `TaskEyes` over it so capture can pause with the task; `hands` replaces `self.hands`, e.g. with `TaskHands`;
+    /// `stage` enables background venue selection when `settings.backgroundMode` is on.
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
                       overhearing: (any Overhearing)? = nil, eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
-                      diagnostics: (any DiagnosticSink)? = nil) -> Pilot {
+                      diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
-                                diagnostics: diagnostics, classifyApp: Self.classifyApp),
+                                diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage),
               settings: settings)
+    }
+
+    /// A macOS `Stage` over these foreground adapters for background mode (`superdive run --background`).
+    public func stage(sensitiveApps: [String] = PilotSettings.builtInSensitiveApps,
+                      eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
+                      backgroundHands: @escaping MacStage.BackgroundHandsFactory = { _, _, _ in
+                          MacStage.defaultUnavailableHands
+                      }) -> MacStage {
+        MacStage(foregroundEyes: eyes ?? self.eyes, foregroundAccessibility: accessibility,
+                 foregroundHands: hands ?? self.hands, service: service, sensitiveApps: sensitiveApps,
+                 backgroundHands: backgroundHands)
     }
 }
 
