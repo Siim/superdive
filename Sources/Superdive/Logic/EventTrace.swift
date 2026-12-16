@@ -31,6 +31,7 @@ enum EventTrace {
             return "annotation \"\(Step.redacting(typed, in: label))\" \(describe(rect))"
         case .reply(let text): return "reply: \(Step.redacting(typed, in: text))"
         case .confirm(let step): return "confirm: \(step.redactedSummary(typed: typed))"
+        case .confirmWithdrawn: return "confirm withdrawn"
         case .timing(let timing):
             if timing.kind == .brain {
                 func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }

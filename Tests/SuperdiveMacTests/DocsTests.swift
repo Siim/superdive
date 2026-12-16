@@ -334,6 +334,26 @@ import Testing
         #expect(try read("docs/privacy.md").contains("the planning prompt goes to Antigravity's `agentapi` tool on its "
             + "command line"))
     }
+
+    /// G11: first-plan risky steps count down for 5 s by default; payments, new recipients, multi-item deletes,
+    /// re-plans, sensitive apps and Settings' "Ask me every time" always wait explicitly.
+    @Test func thePagesDocumentTheFiveSecondCountdownDefaultAndAlwaysExplicitRules() throws {
+        let seconds = ApprovalMode.defaultCountdownSeconds
+        #expect(seconds == 5)
+        #expect(PilotSettings().approval == .countdown(seconds: seconds))
+        let safety = try read("docs/safety.md")
+        #expect(safety.contains("3 to 30 seconds, \(seconds) by default"))
+        #expect(safety.contains("Ask me every time"))
+        #expect(safety.contains("for payments"))
+        #expect(safety.contains("for sending to a new or unverified recipient"))
+        #expect(safety.contains("card is withdrawn"))
+        let guide = try read("docs/user-guide.md")
+        #expect(guide.contains("3 to 30 seconds, \(seconds) by default"))
+        #expect(guide.contains("Sending in \(seconds)s"))
+        #expect(guide.contains("Ask me every time"))
+        #expect(guide.contains("for payments"))
+        #expect(guide.contains("for sending to a new or unverified recipient"))
+    }
 }
 
 /// The guide's shortcut rows, against the HUD that carries them out (HUDModel through AppUISharedHUDModel.swift).

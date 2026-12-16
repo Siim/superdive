@@ -358,6 +358,7 @@ enum EventText {
         case .annotation(let rect, let label): return "  ◎ \(Step.redacting(typed, in: label)) \(describe(rect))"
         case .reply(let text): return "» \(Step.redacting(typed, in: text))"
         case .confirm: return nil
+        case .confirmWithdrawn: return "  (review withdrawn)"
         case .timing(let timing):
             if timing.kind == .brain {
                 return "  brain: first step \(timing.firstStep.map { f(ms($0)) } ?? "–") ms · end \(timing.turn.map { f(ms($0)) } ?? "–") ms"

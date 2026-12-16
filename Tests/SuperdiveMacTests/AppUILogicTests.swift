@@ -235,7 +235,22 @@ import Testing
         let step = Step(kind: .click, target: "the Pay €24.90 button", risky: true)
         let summary = ReviewSummary.make(step: step, plan: nil, index: nil, app: nil)
         #expect(summary.approve == "Pay")
+        #expect(summary.title == "Pay €24.90?")
         #expect(summary.rows.contains(.init(label: "Total", value: "€24.90")))
+
+        // Generic Confirm button on a payment page surfaces Pay verb and visible Total from page context.
+        let confirm = Step(kind: .click, target: "the Confirm button", risky: true)
+        let checkout = ReviewPlace(app: "Safari", window: "Checkout — Store", total: "$49.99", isPaymentPage: true)
+        let pageSummary = ReviewSummary.make(step: confirm, plan: nil, index: nil, app: nil, place: checkout)
+        #expect(pageSummary.approve == "Pay")
+        #expect(pageSummary.title == "Pay $49.99?")
+        #expect(pageSummary.rows.contains(.init(label: "Total", value: "$49.99")))
+
+        // A Remove button on a payment page keeps Delete instead of Pay.
+        let remove = Step(kind: .click, target: "the Remove button", risky: true)
+        let removeSummary = ReviewSummary.make(step: remove, plan: nil, index: nil, app: nil, place: checkout)
+        #expect(removeSummary.approve == "Delete")
+        #expect(!removeSummary.rows.contains { $0.label == "Total" })
     }
 
     @Test func fallsBackToTheStepSummary() {

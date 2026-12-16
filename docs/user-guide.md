@@ -132,7 +132,7 @@ Before anything that sends, deletes, pays, posts or submits, and before every cl
 
 Escape or **Cancel** declines, and the task stops there ("Stopped. Nothing sent." when nothing risky went ahead before it). Return never approves. If you click, scroll or type somewhere else while a card waits, the task pauses; on Resume the card comes back with the window and recipient read again.
 
-In **Settings… › Staying in control** you can switch from "Ask me every time" to "Count down, then go ahead" (3 to 30 seconds, 8 by default). The card then says "Sending in 8s" and goes ahead unless you cancel. A countdown is never used in sensitive apps or an editor's terminal, for deleting several items the app says are selected (in Finder, also when it doesn't say), for a risky step the Brain only came up with in a re-plan, after a correction, or while you are in control. Those always wait for your answer.
+The card appears as soon as the risky step is located on screen, even while the Brain is still writing the rest of the plan; if the rest of the turn changes, drops or fails that step, the card is withdrawn and never acts on that approval. By default, first-plan risky steps use "Count down, then go ahead" (3 to 30 seconds, 5 by default): the card says "Sending in 5s" and goes ahead unless you cancel, or you can click the action button right away. In **Settings… › Staying in control** you can change the duration or switch to "Ask me every time". A countdown is never used in sensitive apps or an editor's terminal, for payments, for sending to a new or unverified recipient, for deleting several items the app says are selected (in Finder, also when it doesn't say), for a risky step the Brain only came up with in a re-plan or changed mid-turn, after a correction, or while you are in control. Those always wait for your answer.
 
 ## Taking over and stopping
 
@@ -164,7 +164,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity) |
 | Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (24 by default) |
-| Staying in control | Ask every time, or count down before risky steps; cursor speed (Instant, Fast or Slow); go on by itself after you let go of the mouse (off by default) |
+| Staying in control | Count down before risky steps (5 s by default), or ask every time; cursor speed (Instant, Fast or Slow); go on by itself after you let go of the mouse (off by default) |
 | Listening | Voice: open mic (the default), push to talk or wake phrase; the language; listen to computer audio, so you can say "reply to what she just said". What the computer says is kept in memory for 5 minutes only. |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |

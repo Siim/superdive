@@ -20,10 +20,13 @@ import class SuperdiveCore.Pilot
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import enum SuperdiveCore.PilotState
+import enum SuperdiveCore.SafetyRules
+import enum SuperdiveCore.SendApps
 import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
 import struct SuperdiveCore.TypedTexts
+import struct SuperdiveCore.UIElement
 
 /// Runs real tasks: bridges the HUD to the Pilot over the real adapters (`Services`), as the CLI's `run` does.
 ///
@@ -400,7 +403,7 @@ final class LiveSessionController: SessionController {
             if let waiting, review?.number == waiting.number, gate.isPending(request: waiting.number) {
                 // The card says where the step acts as the screen shows it now, not as it did when the Pilot asked:
                 // the user may have changed the recipient, the draft or the conversation meanwhile.
-                let place = await Self.place(of: waiting.app)
+                let place = await Self.place(of: waiting.app, step: waiting.step)
                 guard self.runner == runner, !self.stopping, review?.number == waiting.number,
                       gate.isPending(request: waiting.number) else { return }
                 engine.eyes.resume()
@@ -998,17 +1001,19 @@ final class LiveSessionController: SessionController {
             let mode = await reviewMode(number)
             // Asked while the user is in control: the step is for the app the task was acting in, not where they went.
             let front = watch.paused ? (taskApp ?? frontmostUserApp()) : frontmostUserApp()
-            let place = await Self.place(of: front)
+            let place = await Self.place(of: front, step: step)
             if relay.fromReplacedRun {
                 // Replaced by a correction while its card was being prepared: declined with its run.
                 return
             } else if mode != nil, !gate.isPending(request: number) {
-                // Declined before it could be shown (the task is being stopped or replaced): no card for it.
+                // Declined before it could be shown (the task is being stopped, replaced, or the turn withdrew it): no card.
                 watch.dropReview()
                 passes = false
             } else {
                 reviewPlace = place
-                let shown = ReviewGate.shownMode(mode, paused: watch.paused, corrected: !corrections.isEmpty)
+                let paymentExplicit = place?.isPaymentPage == true && SafetyRules.mayConfirmPayment(step: step, label: nil)
+                let shown = ReviewGate.shownMode(mode, paused: watch.paused, corrected: !corrections.isEmpty,
+                                                 forceExplicit: paymentExplicit)
                 confirmMode = shown
                 let asked = ShownReview(number: number, step: step, app: front)
                 review = shown == .explicit ? asked : nil
@@ -1016,6 +1021,13 @@ final class LiveSessionController: SessionController {
                 reviewHeld = false
                 reviewReshown = nil
             }
+        case .confirmWithdrawn:
+            clearReview()
+            if passes {
+                continuation.yield(.confirmWithdrawn)
+                if watch.paused { continuation.yield(.state(.paused)) }
+            }
+            return
         case .state(.paused):
             pausePending = false
             engine?.eyes.pause()
@@ -1053,18 +1065,25 @@ final class LiveSessionController: SessionController {
         return front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? userApp : front
     }
 
-    /// The app, its focused window's title and that window's recipient field (To, Recipients) as it reads now, off the
-    /// main thread with a short Accessibility timeout: the card names where the step really acts and who a message
-    /// really goes to, not what the Brain typed.
-    private static func place(of app: NSRunningApplication?) async -> ReviewPlace? {
+    /// The app, its focused window's title, that window's recipient field (To, Recipients), and any visible payment
+    /// context (total amount, payment page cues), read off the main thread with a short Accessibility timeout.
+    private static func place(of app: NSRunningApplication?, step: Step) async -> ReviewPlace? {
         guard let app else { return nil }
         let pid = app.processIdentifier
-        let read = await Task.detached { RecipientField.read(pid: pid) }.value
-        // What a delete there deletes: the card says how many items go. Read from the keyboard focus, so only while the
-        // app is in front (not while the user is elsewhere).
+        let appName = app.localizedName
         let inFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-        let selected = inFront ? await AXAccessibility.shared.selectedItemCount() : nil
-        return ReviewPlace(app: app.localizedName, window: read.window, recipient: read.recipient, selectedItems: selected)
+        let checkPayment = inFront && !SendApps.matches(appName)
+        async let readTask = Task.detached { RecipientField.read(pid: pid) }.value
+        async let selectedTask: Int? = inFront ? AXAccessibility.shared.selectedItemCount() : nil
+        async let elementsTask: [UIElement] = checkPayment ? AXAccessibility.shared.summary(limit: 120) : []
+        let read = await readTask
+        let selected = await selectedTask
+        let elements = await elementsTask
+        let isPaymentPage = SafetyRules.isPaymentPage(window: read.window, elements: elements, app: appName)
+        let total = SafetyRules.paymentTotal(target: step.target, label: nil, text: step.text,
+                                             window: read.window, elements: elements)
+        return ReviewPlace(app: appName, window: read.window, recipient: read.recipient, selectedItems: selected,
+                           total: total, isPaymentPage: isPaymentPage)
     }
 
     // MARK: Voice

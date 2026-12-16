@@ -147,6 +147,7 @@ struct FeedbackLog: Equatable {
         case .annotation: return "annotation"
         case .reply: return "reply"
         case .confirm(let step): return "review \(step.kind.rawValue)"
+        case .confirmWithdrawn: return "review withdrawn"
         case .timing(let timing):
             if timing.kind == .brain {
                 func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }

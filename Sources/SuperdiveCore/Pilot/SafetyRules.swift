@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Safety checked in code before the Pilot acts, whatever the Brain wrote (its `risky` flag only adds to these):
@@ -38,6 +39,23 @@ public enum SafetyRules {
         if parsedChords[anyApp]?.contains(chord) == true { return true }
         guard let bundleID else { return false }
         return parsedChords.contains { app, chords in
+            app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
+        }
+    }
+
+    /// Key chords that send a message or email, by bundle ID (`anyApp`: everywhere).
+    static let sendChords: [String: [String]] = [
+        anyApp: ["cmd+return"],
+        "com.apple.mail": ["cmd+shift+d"],
+    ]
+
+    private static let parsedSendChords: [String: [KeyChord]] = sendChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
+
+    /// Whether `chord` sends a message or email in `bundleID`.
+    public static func isSendChord(_ chord: KeyChord, app bundleID: String?) -> Bool {
+        if parsedSendChords[anyApp]?.contains(chord) == true { return true }
+        guard let bundleID else { return false }
+        return parsedSendChords.contains { app, chords in
             app != anyApp && (bundleID == app || bundleID.hasPrefix(app + ".")) && chords.contains(chord)
         }
     }
@@ -323,6 +341,269 @@ public enum SafetyRules {
     public static func isEditorTerminal(_ focus: UIElement?, owner fallbackOwner: String? = nil) -> Bool {
         guard let focus, let owner = focus.ownerBundleID ?? fallbackOwner, editors.contains(owner) else { return false }
         return focus.label?.lowercased().contains("terminal") ?? false
+    }
+
+    // MARK: Payments
+
+    private static let pricePattern =
+        #"(?:US\$|[$€£¥])\s?\d+(?:,\d{3})*(?:[.,]\d{1,2})?|\b(?:EUR|USD|GBP)\s?\d+(?:,\d{3})*(?:[.,]\d{1,2})?|\d+(?:,\d{3})*(?:[.,]\d{1,2})?\s?(?:(?:EUR|USD|GBP)\b|€)"#
+
+    private static let priceRegex = try? NSRegularExpression(pattern: pricePattern)
+
+    /// The first currency amount in `texts`, e.g. `"€24.90"`, `"$120"`, `"$1,299.99"`, `"24.90 EUR"`, `"USD 49.99"`.
+    public static func price(in texts: [String]) -> String? {
+        guard let regex = priceRegex else { return nil }
+        for text in texts {
+            let range = NSRange(text.startIndex..., in: text)
+            if let match = regex.firstMatch(in: text, range: range), let found = Range(match.range, in: text) {
+                return String(text[found])
+            }
+        }
+        return nil
+    }
+
+    /// Whole words/phrases that mark a payment control. Whole-word matching prevents false matches like "unsubscribe"
+    /// or "sort order".
+    static let paymentControlPhrases = [
+        "pay", "buy", "purchase", "place order", "place your order", "complete order", "confirm order", "submit order",
+        "order now", "checkout", "check out", "subscribe", "start subscription", "complete purchase",
+        "confirm purchase", "confirm payment", "complete payment", "make payment", "authorize payment",
+        "send money", "transfer", "donate", "apple pay", "google pay", "shop pay", "paypal",
+    ]
+
+    /// Words for a control that removes/cancels/navigates away rather than paying.
+    private static let nonPaymentControlWords: Set<String> = [
+        "delete", "trash", "remove", "erase", "cancel", "back", "close", "dismiss", "edit", "change", "help",
+        "terms", "privacy", "unsubscribe",
+    ]
+
+    /// Words for a button that may confirm a payment when on a payment/checkout page.
+    private static let paymentConfirmWords: Set<String> = [
+        "confirm", "submit", "complete", "continue", "order", "finish", "authorize", "proceed", "agree", "accept",
+        "send", "go",
+    ]
+
+    /// Window-title phrases that identify a checkout or payment page (outside mail/messaging apps and code files).
+    static let paymentWindowPhrases = [
+        "checkout", "check out", "payment", "pay with", "billing", "order summary", "complete purchase",
+        "complete your order", "place your order", "stripe checkout", "paypal", "apple pay",
+    ]
+
+    /// On-page Accessibility labels that identify a payment/checkout page.
+    static let paymentElementPhrases = [
+        "card number", "credit card", "debit card", "cvv", "cvc", "security code", "billing address",
+        "payment method", "payment details", "order summary", "order total", "grand total", "amount due",
+        "total due", "balance due", "place order", "complete purchase", "pay now", "pay with", "checkout",
+        "check out", "apple pay", "shop pay",
+    ]
+
+    /// Labels introducing the total amount to pay (never "subtotal").
+    private static let totalCuePhrases = [
+        "grand total", "order total", "total due", "amount due", "balance due", "due today", "you pay", "to pay",
+        "total",
+    ]
+
+    private static func normalizedPhrase(_ text: String) -> String {
+        let words = text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        return " " + words.joined(separator: " ") + " "
+    }
+
+    private static func phrase(_ text: String, containsAny candidates: [String]) -> Bool {
+        let padded = normalizedPhrase(text)
+        return candidates.contains { padded.contains(" \($0) ") }
+    }
+
+    /// Whether `label` or `target` describes a payment control (Pay, Buy, Place order, Checkout, or a button whose
+    /// label carries a currency price and isn't a delete/cancel control).
+    public static func isPaymentControl(label: String?, target: String?) -> Bool {
+        let combined = [label, target].compactMap { $0 }.joined(separator: " ")
+        guard !combined.isEmpty else { return false }
+        if phrase(combined, containsAny: paymentControlPhrases) { return true }
+        if price(in: [label, target].compactMap { $0 }) != nil {
+            let words = combined.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+            if !words.contains(where: nonPaymentControlWords.contains) { return true }
+        }
+        return false
+    }
+
+    /// Whether the current window and visible elements look like a payment or checkout page.
+    /// Mail and messaging apps are excluded so an email titled "Payment" isn't mistaken for a checkout page;
+    /// an explicit payment button inside them is still caught by `isPaymentControl`.
+    public static func isPaymentPage(window: String?, elements: [UIElement] = [], app: String? = nil) -> Bool {
+        if SendApps.matches(app) { return false }
+        if let window, !window.isEmpty {
+            let nonFileWords = window.split(whereSeparator: \.isWhitespace).filter { !SendApps.isFileName($0) }
+                .joined(separator: " ")
+            if phrase(nonFileWords, containsAny: paymentWindowPhrases) { return true }
+        }
+        var sawTotalCue = false
+        var sawPrice = false
+        for element in elements where !element.isSecure {
+            guard let label = element.label, !label.isEmpty else { continue }
+            if phrase(label, containsAny: paymentElementPhrases) { return true }
+            if isTotalCue(label) { sawTotalCue = true }
+            if !sawPrice, price(in: [label]) != nil { sawPrice = true }
+            if sawTotalCue && sawPrice { return true }
+        }
+        return false
+    }
+
+    /// Whether `step` (with grounded `label`) on a payment page could confirm or submit the payment (as opposed to
+    /// typing into a field, scrolling, or clicking Remove/Cancel/Back).
+    public static func mayConfirmPayment(step: Step, label: String?, flagged: Bool = false) -> Bool {
+        if isPaymentControl(label: label, target: step.target) { return true }
+        switch step.kind {
+        case .key:
+            guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return false }
+            return confirmKeys.contains(chord.key) && chord.modifiers.isDisjoint(with: [.command, .control])
+        case .type:
+            return step.text?.contains(where: \.isNewline) == true
+        case .click, .doubleClick, .rightClick:
+            let combined = [label, step.target].compactMap { $0 }.joined(separator: " ")
+            let words = combined.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+            if words.contains(where: nonPaymentControlWords.contains) { return false }
+            return step.risky || flagged || words.contains(where: paymentConfirmWords.contains)
+        default:
+            return false
+        }
+    }
+
+    /// Whether `step` is a payment action (either a payment control directly, or a confirming action on a payment page).
+    /// Payment actions are always risky and always require an explicit OK (never a countdown).
+    public static func isPayment(step: Step, label: String?, window: String?, elements: [UIElement] = [],
+                                 app: String? = nil, flagged: Bool = false) -> Bool {
+        if [.click, .doubleClick, .rightClick, .drag].contains(step.kind),
+           isPaymentControl(label: label, target: step.target) {
+            return true
+        }
+        guard isPaymentPage(window: window, elements: elements, app: app) else { return false }
+        return mayConfirmPayment(step: step, label: label, flagged: flagged)
+    }
+
+    /// Whether `label` introduces a payment total ("Total", "Order total", "Amount due") and NOT a subtotal.
+    static func isTotalCue(_ label: String) -> Bool {
+        let padded = normalizedPhrase(label)
+        if padded.contains(" subtotal ") || padded.contains(" sub total ") { return false }
+        return totalCuePhrases.contains { padded.contains(" \($0) ") }
+    }
+
+    /// Extracts the visible payment total from the control label, step target, visible page elements, step text or
+    /// window title. Prefers an amount on the button itself, then a "Total" row/element on the page (ignoring
+    /// "Subtotal"), then step text or window title.
+    public static func paymentTotal(target: String?, label: String?, text: String? = nil, window: String? = nil,
+                                    elements: [UIElement] = []) -> String? {
+        if let direct = price(in: [label, target].compactMap { $0 }) { return direct }
+        let safe = elements.filter { !$0.isSecure }
+        // Prefer the last Total-labelled element that carries its own price (Grand Total comes after line items).
+        for element in safe.reversed() {
+            guard let elLabel = element.label, isTotalCue(elLabel),
+                  let amount = price(in: [elLabel]) else { continue }
+            return amount
+        }
+        // Next, a Total label paired with a price on the same horizontal row or immediately following it.
+        for index in safe.indices.reversed() {
+            let element = safe[index]
+            guard let elLabel = element.label, isTotalCue(elLabel) else { continue }
+            if element.frame.height > 0 {
+                let rowMatches = safe.enumerated().compactMap { otherIndex, other -> (dx: CGFloat, amount: String)? in
+                    guard otherIndex != index, other.frame.height > 0, let otherLabel = other.label,
+                          let amount = price(in: [otherLabel]) else { return nil }
+                    let tolerance = max(element.frame.height, other.frame.height, 24)
+                    guard abs(other.frame.midY - element.frame.midY) <= tolerance,
+                          other.frame.minX >= element.frame.minX - 4 else { return nil }
+                    return (other.frame.minX - element.frame.minX, amount)
+                }
+                if let nearest = rowMatches.min(by: { $0.dx < $1.dx }) { return nearest.amount }
+            }
+            for offset in 1...2 where index + offset < safe.count {
+                let neighbor = safe[index + offset]
+                guard let neighborLabel = neighbor.label else { continue }
+                if let amount = price(in: [neighborLabel]) { return amount }
+                if isTotalCue(neighborLabel) { break }
+            }
+        }
+        if let fromContext = price(in: [text, window].compactMap { $0 }) { return fromContext }
+        // Fallback: a payment button on the page that shows the amount (e.g. pressing Return on a Stripe page).
+        for element in safe {
+            guard let elLabel = element.label, isPaymentControl(label: elLabel, target: nil),
+                  let amount = price(in: [elLabel]) else { continue }
+            return amount
+        }
+        return nil
+    }
+
+    // MARK: Recipients
+
+    private static let recipientFieldWords: Set<String> = ["to", "recipient", "recipients"]
+
+    /// Whether a typing step's `target` names a recipient field ("the To field", "Recipients").
+    public static func isRecipientFieldTarget(_ target: String?) -> Bool {
+        guard let target = target?.lowercased(), !target.isEmpty else { return false }
+        return target.split(whereSeparator: { !$0.isLetter }).contains { recipientFieldWords.contains(String($0)) }
+    }
+
+    /// Individual normalized recipients parsed from a `To` / `Recipients` string.
+    /// Splits on commas/semicolons outside quotes and angle brackets. When an entry includes `<address>`, extracts the
+    /// lowercased address inside `<...>` so display-name spoofing cannot match a known recipient.
+    public static func recipients(in raw: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var inQuotes = false
+        var angleDepth = 0
+        for ch in raw {
+            if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+            } else if !inQuotes, ch == "<" {
+                angleDepth += 1
+                current.append(ch)
+            } else if !inQuotes, ch == ">", angleDepth > 0 {
+                angleDepth -= 1
+                current.append(ch)
+            } else if !inQuotes, angleDepth == 0, ch == "," || ch == ";" || ch.isNewline {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { parts.append(current) }
+        return parts.compactMap { part -> String? in
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if let open = trimmed.lastIndex(of: "<"), let close = trimmed[open...].firstIndex(of: ">"),
+               open < close {
+                let inside = trimmed[trimmed.index(after: open)..<close]
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !inside.isEmpty { return inside }
+            }
+            let unquoted = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+            let collapsed = unquoted.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+            return collapsed.isEmpty ? nil : collapsed
+        }
+    }
+
+    /// Normalized recipient set from a list of known recipient strings.
+    public static func normalizedRecipients(_ list: some Sequence<String>) -> Set<String> {
+        Set(list.flatMap(recipients(in:)))
+    }
+
+    /// Whether sending to `screenRecipient` (read from the app's real recipient field) or `typedRecipient` (typed by
+    /// the plan into a recipient field) involves any recipient not yet in `known`.
+    /// - If `screenRecipient` is present: returns true if any parsed recipient is not in `known` (or if parsing fails).
+    /// - If `screenRecipient` is absent but `typedRecipient` is present: returns true, because the app may have
+    ///   autocompleted what was typed to someone unverified.
+    /// - If neither is present: returns false (no recipient field detected).
+    public static func isNewRecipient(screenRecipient: String?, typedRecipient: String?, known: Set<String>) -> Bool {
+        if let screen = screenRecipient?.trimmingCharacters(in: .whitespacesAndNewlines), !screen.isEmpty {
+            let parsed = recipients(in: screen)
+            guard !parsed.isEmpty else { return true }
+            return parsed.contains { !known.contains($0) }
+        }
+        if let typed = typedRecipient?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty {
+            return true
+        }
+        return false
     }
 }
 

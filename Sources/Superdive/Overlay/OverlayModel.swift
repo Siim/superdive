@@ -46,7 +46,7 @@ final class OverlayModel {
             annotationTask?.cancel()
             annotation = Annotation(id: nextID, rect: rect, label: label, shown: true)
             onTarget(rect)
-        case .stepFinished:
+        case .stepFinished, .confirmWithdrawn:
             fadeTarget()
         case .step:
             fadeTarget()

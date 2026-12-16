@@ -4,6 +4,12 @@ import Foundation
 /// A turn that ends without `.end` (cut off, bad line, process died) is a failure, never "done".
 public enum PlanEvent: Sendable, Equatable {
     case step(Step)
+    /// Amends a step already streamed in this turn (at 0-based `index`). If a review card is up for that step,
+    /// the Pilot withdraws it and prompts fresh approval for the replacement.
+    case replace(index: Int, Step)
+    /// Drops a step already streamed in this turn (at 0-based `index`). If a review card is up for that step,
+    /// the Pilot withdraws it and never fires the dropped step.
+    case drop(index: Int)
     /// The turn is complete. `more` asks the Pilot to come back with a fresh screen once these steps verify.
     case end(reply: String?, more: Bool)
 }

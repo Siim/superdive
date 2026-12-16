@@ -1,11 +1,14 @@
 import Foundation
 
 public enum ApprovalMode: Sendable, Equatable, Codable {
-    /// Risky steps wait for an explicit OK. The default.
+    /// Risky steps wait for an explicit OK.
     case explicit
-    /// Risky steps go ahead after a countdown unless cancelled. Never used for steps first seen in a re-plan
-    /// or in sensitive apps.
+    /// Risky steps go ahead after a countdown unless cancelled. Never used for steps first seen in a re-plan,
+    /// in sensitive apps, for payments, for new recipients, or for deleting several items.
     case countdown(seconds: Int)
+
+    /// The Skydive-style default countdown for first-plan risky steps in non-sensitive apps (G11).
+    public static let defaultCountdownSeconds = 5
 }
 
 /// Thresholds and limits for the Pilot. Every value is a user setting.
@@ -51,7 +54,7 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var verifyTimeout: Duration = .milliseconds(2500)
     /// How long a `wait` step may wait.
     public var waitTimeout: Duration = .seconds(15)
-    public var approval: ApprovalMode = .explicit
+    public var approval: ApprovalMode = .countdown(seconds: ApprovalMode.defaultCountdownSeconds)
     /// Brain effort when re-planning; nil keeps the task effort. Raising it on Claude forces slow thinking (measured).
     public var replanEffort: String? = nil
     /// Brain effort for requests that start with "think hard" or "carefully".
@@ -71,6 +74,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
+    /// Recipients the user has already trusted (names or email addresses, matched case-insensitively). Sending to any
+    /// recipient not in this list or already approved in the session always requires an explicit OK (no countdown).
+    public var knownRecipients: [String] = []
 
     public init() {}
 }
@@ -108,6 +114,7 @@ extension PilotSettings {
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
+        try read(.knownRecipients, &knownRecipients)
     }
 }
 

@@ -594,19 +594,28 @@ import Testing
 
     @Test func riskyStepNeedsExplicitApprovalAndDeclineStops() async {
         let plan = Plan(steps: [Step(kind: .click, target: "the Send button", risky: true)])
-        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5) }, plans: [plan])
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5) }, plans: [plan]) {
+            $0.approval = .explicit
+        }
         rig.guardian.answer.set(false)
         let outcome = await rig.run("email Anna that I'm late")
         #expect(outcome == .stopped("Stopped. Nothing sent."))
         #expect(rig.guardian.modes.get() == [.explicit])
         #expect(rig.hands.actions.get().isEmpty)
+
+        // By default, first-plan risky steps in non-sensitive apps count down for 5 s, and declining still stops.
+        let defaulted = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5) }, plans: [plan])
+        defaulted.guardian.answer.set(false)
+        #expect(await defaulted.run("email Anna that I'm late") == .stopped("Stopped. Nothing sent."))
+        #expect(defaulted.guardian.modes.get() == [.countdown(.seconds(5))])
+        #expect(defaulted.hands.actions.get().isEmpty)
     }
 
     @Test func riskyLabelOnTheRealControlNeedsApproval() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs) })
         rig.ax.elements.set([button(1, "Delete Forever", CGRect(x: 470, y: 480, width: 80, height: 40))])
         _ = await rig.run("click the red button")
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.hands.actions.get().count == 1)
     }
 
@@ -679,7 +688,7 @@ import Testing
         rig.guardian.answer.set(false)
         let outcome = await rig.run(request)
         #expect(outcome == .stopped("Stopped. Nothing sent."))
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.hands.actions.get().isEmpty)
     }
 
@@ -692,7 +701,7 @@ import Testing
         let routed = PilotRig(reflexes: reflexes)
         routed.guardian.answer.set(false)
         #expect(await routed.run("submit this with the enter key") == .stopped("Stopped. Nothing sent."))
-        #expect(routed.guardian.modes.get() == [.explicit])
+        #expect(routed.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(routed.hands.actions.get().isEmpty)
 
         // The user's own "press return" in a chat or mail app the list names by another word.
@@ -718,7 +727,7 @@ import Testing
                                      ownerBundleID: "com.tinyspeck.slackmacgap"))
         rig.guardian.answer.set(false)
         #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."))
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(rig.hands.actions.get().isEmpty)
     }
 
@@ -756,7 +765,7 @@ import Testing
         // A browser not known by name still asks: a mail about Chat.swift in Gmail, or a chat site shown by its address.
         for title in ["Re: Chat.swift - Inbox - anna@gmail.com - Gmail — LibreWolf", "app.slack.com"] {
             let rig = await pressReturn(in: libreWolf, titled: title)
-            #expect(rig.guardian.modes.get() == [.explicit], "\(title)")
+            #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))], "\(title)")
             #expect(rig.hands.actions.get().isEmpty, "\(title)")
         }
     }
@@ -773,7 +782,7 @@ import Testing
             rig.ax.windowTitle.set(title)
             rig.guardian.answer.set(false)
             #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."), "\(title)")
-            #expect(rig.guardian.modes.get() == [.explicit], "\(title)")
+            #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))], "\(title)")
             #expect(rig.hands.actions.get().isEmpty, "\(title)")
         }
     }
@@ -789,7 +798,7 @@ import Testing
             rig.ax.windowTitle.set(title)
             rig.guardian.answer.set(false)
             #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."), "\(title)")
-            #expect(rig.guardian.modes.get() == [.explicit], "\(title)")
+            #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))], "\(title)")
             #expect(rig.hands.actions.get().isEmpty, "\(title)")
         }
     }
@@ -826,7 +835,7 @@ import Testing
             rig.ax.windowTitle.set(title)
             rig.guardian.answer.set(false)
             #expect(await rig.run("press return") == .stopped("Stopped. Nothing sent."), "\(name)")
-            #expect(rig.guardian.modes.get() == [.explicit], "\(name)")
+            #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))], "\(name)")
             #expect(rig.hands.actions.get().isEmpty, "\(name)")
         }
     }
@@ -852,7 +861,7 @@ import Testing
         // A scroll step the plan marks risky.
         let risky = rig(plans: [Plan(steps: [Step(kind: .scroll, direction: .down, risky: true)])])
         #expect(await risky.run("scroll the feed so the post gets marked as read") == .stopped("Stopped. Nothing sent."))
-        #expect(risky.guardian.modes.get() == [.explicit])
+        #expect(risky.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(risky.hands.actions.get().isEmpty)
 
         // To the top presses Home (maybe cmd+up) where the keyboard focus is: here a sensitive app's field.

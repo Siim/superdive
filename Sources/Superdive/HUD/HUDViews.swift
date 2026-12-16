@@ -645,7 +645,7 @@ struct ReviewCard: View {
     }
 }
 
-/// The opt-in countdown: "Sending in 8s" over a draining bar.
+/// The countdown bar: "Sending in 5s" over a draining bar.
 struct CountdownBar: View {
     let verb: String
     let deadline: Date

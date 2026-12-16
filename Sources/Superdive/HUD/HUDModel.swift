@@ -418,6 +418,8 @@ final class HUDModel {
             reply = text
         case .confirm(let step):
             showReview(for: step)
+        case .confirmWithdrawn:
+            clearReview()
         case .timing, .usage, .note:
             break
         case .venue, .agentCursor, .preview:

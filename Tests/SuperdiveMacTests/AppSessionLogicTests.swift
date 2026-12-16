@@ -162,8 +162,8 @@ private func until(_ condition: () -> Bool) async {
         // The Pilot goes on planning, waiting and asking while paused; it acts only after Resume.
         let meanwhile: [PilotEvent] = [.state(.planning), .note("Plan updated"), .plan(Plan(steps: [send])),
                                        .state(.waiting), .state(.acting), .confirm(send), .state(.confirming),
-                                       .state(.acting), .state(.routing)]
-        #expect(pass(meanwhile, &watch) == [false, true, true, false, false, true, true, false, false])
+                                       .confirmWithdrawn, .state(.acting), .state(.routing)]
+        #expect(pass(meanwhile, &watch) == [false, true, true, false, false, true, true, true, false, false])
         watch.resumed()
         #expect(pass([.state(.acting)], &watch) == [true])
     }
@@ -435,12 +435,14 @@ private func until(_ condition: () -> Bool) async {
 
 @Suite struct ReviewModeTests {
     @Test func countsDownOnlyWhenThePilotAllowsItAndNothingSaysOtherwise() {
-        let countdown = ConfirmMode.countdown(.seconds(8))
+        let countdown = ConfirmMode.countdown(.seconds(5))
         #expect(ReviewGate.shownMode(countdown, paused: false, corrected: false) == countdown)
         #expect(ReviewGate.shownMode(.explicit, paused: false, corrected: false) == .explicit)
         #expect(ReviewGate.shownMode(countdown, paused: true, corrected: false) == .explicit, "the user is in control")
         #expect(ReviewGate.shownMode(countdown, paused: false, corrected: true) == .explicit,
                 "a corrected run's plan is a re-plan")
+        #expect(ReviewGate.shownMode(countdown, paused: false, corrected: false, forceExplicit: true) == .explicit,
+                "payments and other forced-explicit actions never count down")
         #expect(ReviewGate.shownMode(nil, paused: false, corrected: false) == .explicit, "the request never came")
     }
 }
@@ -630,6 +632,7 @@ private func until(_ condition: () -> Bool) async {
     @Test func otherEventsReadAsTheCLIShowsThem() {
         var typed = TypedTexts()
         #expect(EventTrace.line(.state(.paused), typed: &typed) == "state paused")
+        #expect(EventTrace.line(.confirmWithdrawn, typed: &typed) == "confirm withdrawn")
         #expect(EventTrace.line(.step(index: 0, Step(kind: .openApp, app: "Calculator")), typed: &typed) == "step 1: Open Calculator")
         #expect(EventTrace.line(.outcome(.failed("Couldn't find Export.")), typed: &typed) == "outcome FAILED: Couldn't find Export.")
         let timing = Timing(observe: .milliseconds(12), reflex: .milliseconds(340), act: .milliseconds(5))

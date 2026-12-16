@@ -62,11 +62,10 @@ final class ReviewGate: ActionGuard, Sendable {
     }
 
     /// How the card for a request asked in `asked` mode is shown. Nothing counts down while the user is in control
-    /// (`paused`), nor in a corrected run: its plan is a re-plan, and a risky step that first appears in a re-plan
-    /// always needs an explicit OK. An unknown mode (the request never came) is explicit, so the card never approves
-    /// on its own.
-    static func shownMode(_ asked: ConfirmMode?, paused: Bool, corrected: Bool) -> ConfirmMode {
-        guard let asked, !paused, !corrected else { return .explicit }
+    /// (`paused`), in a corrected run (its plan is a re-plan), or when `forceExplicit` holds (e.g. a payment page).
+    /// An unknown mode (the request never came) is explicit, so the card never approves on its own.
+    static func shownMode(_ asked: ConfirmMode?, paused: Bool, corrected: Bool, forceExplicit: Bool = false) -> ConfirmMode {
+        guard let asked, !paused, !corrected, !forceExplicit else { return .explicit }
         return asked
     }
 
