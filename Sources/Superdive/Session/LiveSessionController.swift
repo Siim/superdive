@@ -280,7 +280,8 @@ final class LiveSessionController: SessionController {
         continuation.yield(.note(TypedTexts.correctionNote(text)))
         continuation.yield(.state(staysPaused ? .paused : .planning))
         if staysPaused { show(VoiceRouting.correctionPausedNotice) }
-        begin(Correction.request(original: original, corrections: corrections, done: relay.done), replacing: previous,
+        begin(Correction.request(original: original, corrections: corrections, done: relay.done),
+              asked: Correction.asked(original: original, corrections: corrections), replacing: previous,
               correcting: true, pointOnly: false, staysPaused: staysPaused)
     }
 
@@ -508,13 +509,15 @@ final class LiveSessionController: SessionController {
         self.corrections = corrections
         tasksStarted += 1
         relay.taskStarted(done: done)
-        begin(Correction.request(original: original, corrections: corrections, done: done), replacing: previous,
+        begin(Correction.request(original: original, corrections: corrections, done: done),
+              asked: Correction.asked(original: original, corrections: corrections), replacing: previous,
               correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request)
     }
 
     /// `staysPaused`: a correction of a paused task (`correct`).
-    private func begin(_ text: String, replacing previous: Task<Void, Never>?, correcting: Bool, pointOnly: Bool,
-                       staysPaused: Bool = false) {
+    /// `asked`: the user's own words for it, as the next tasks hear of it (`Correction.asked`).
+    private func begin(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
+                       pointOnly: Bool, staysPaused: Bool = false) {
         // At once, not when the new runner first gets to run: a previous runner about to start its run sees it and
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
@@ -523,15 +526,15 @@ final class LiveSessionController: SessionController {
         hasTask = true
         stopping = false
         runner = Task {
-            await drive(text, replacing: previous, correcting: correcting, pointOnly: pointOnly, staysPaused: staysPaused,
-                        id: id)
+            await drive(text, asked: asked, replacing: previous, correcting: correcting, pointOnly: pointOnly,
+                        staysPaused: staysPaused, id: id)
         }
         // Escape twice stops it while it plans and capture starts, before `prepare` turns takeover on.
         syncStopWatch()
     }
 
-    private func drive(_ text: String, replacing previous: Task<Void, Never>?, correcting: Bool, pointOnly: Bool,
-                       staysPaused: Bool, id: Int) async {
+    private func drive(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
+                       pointOnly: Bool, staysPaused: Bool, id: Int) async {
         if let previous { await halt(previous) }
         await dropPlanAhead?.value
         var ran = false
@@ -545,7 +548,9 @@ final class LiveSessionController: SessionController {
             // takeovers and Stop are measured on their own (`ActionBrake.measurements`).
             engine.services.brake.runStarted()
             let pilot = engine.pilot
-            async let outcome = pilot.run(text)
+            // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
+            let task = tasksStarted
+            async let outcome = pilot.run(text, asked: asked, task: task)
             await pauseIfTakenOver(pilot)
             ended = await outcome
         }
@@ -813,6 +818,8 @@ final class LiveSessionController: SessionController {
     /// The screen locked while a task runs: the action in flight stops at its next event, and the task pauses until the
     /// user unlocks and presses Resume. It never goes on by itself meanwhile, and the HUD says why until then.
     private func screenLocked() {
+        // Whoever unlocks starts afresh: the next task's Brain hears of no earlier ones.
+        if let pilot = engine?.pilot { Task { await pilot.forgetRecentTasks() } }
         guard runner != nil, !stopping, let engine else { return }
         engine.services.brake.engage()
         pausedByLock = true

@@ -543,6 +543,13 @@ private func until(_ condition: () -> Bool) async {
         #expect(Correction.request(original: "open Notes", corrections: [], done: ["Open Notes"]) == "open Notes")
     }
 
+    /// The next tasks hear a correction in the user's words only, never the done steps (which may quote typed text).
+    @Test func theNextTasksHearOnlyWhatTheUserSaid() {
+        #expect(Correction.asked(original: "reply to Anna", corrections: ["say 20 minutes", "sign it Siim"])
+                == "reply to Anna (then: say 20 minutes; sign it Siim)")
+        #expect(Correction.asked(original: "open Notes", corrections: []) == "open Notes")
+    }
+
     /// A done step's summary comes from the Brain's plan for the screen: on the Task line it can't open the trusted
     /// preferences block, in the first message or in a follow-up.
     @Test func aDoneStepCantForgeThePreferencesOnTheTaskLine() {

@@ -96,8 +96,12 @@ public struct BrainRequest: Sendable, Equatable {
     /// session keeps that context. Nil when the user wrote none.
     public var instructions: String?
 
+    /// The tasks that ended in the last minutes, oldest first (`Pilot.recentTasks`): what "it", "that" or "again" in the
+    /// task may refer to. Context only, never what to do; a session's first message carries them.
+    public var recent: [TaskRecap]
+
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
-                heard: String? = nil, effort: String? = nil, instructions: String? = nil) {
+                heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = []) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -105,6 +109,36 @@ public struct BrainRequest: Sendable, Equatable {
         self.heard = heard
         self.effort = effort
         self.instructions = instructions
+        self.recent = recent
+    }
+}
+
+/// A task that ended, as the next tasks' Brain hears of it: what was asked, how it ended, where, and the steps that
+/// worked. A task that touched a sensitive app (a password manager, a terminal) keeps only what was asked and how it
+/// ended; one the user stopped keeps no steps.
+public struct TaskRecap: Sendable, Equatable {
+    public var request: String
+    /// "done", "failed: <why>" or "stopped by the user".
+    public var outcome: String
+    /// The reply shown when it ended, if one was.
+    public var reply: String?
+    /// The app in front and its window's title as it ended.
+    public var app: String?
+    public var window: String?
+    /// The steps that worked, oldest first (their summaries, as the history has them).
+    public var steps: [String]
+    /// How long before this request it ended.
+    public var secondsAgo: Int
+
+    public init(request: String, outcome: String, reply: String? = nil, app: String? = nil, window: String? = nil,
+                steps: [String] = [], secondsAgo: Int = 0) {
+        self.request = request
+        self.outcome = outcome
+        self.reply = reply
+        self.app = app
+        self.window = window
+        self.steps = steps
+        self.secondsAgo = secondsAgo
     }
 }
 

@@ -31,7 +31,11 @@ final class FakeEyes: Eyes, @unchecked Sendable {
     /// The display each frame shows, by sequence.
     let display = Locked<@Sendable (UInt64) -> CGRect>({ _ in testDisplay })
 
+    /// Runs at the start of every look.
+    let onObserve = Locked<@Sendable () async -> Void>({})
+
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+        await onObserve.get()()
         if let failure = failure.get() { throw failure }
         afters.mutate { $0.append(after) }
         observeCount.mutate { $0 += 1 }
@@ -100,7 +104,12 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
         return windowOwnerAnswer.get()(point)
     }
 
-    func frontmostApp() async -> AppInfo? { front.get() }
+    /// Runs on every read of the frontmost app.
+    let onFrontmost = Locked<@Sendable () async -> Void>({})
+    func frontmostApp() async -> AppInfo? {
+        await onFrontmost.get()()
+        return front.get()
+    }
     /// The smallest control containing `point`, of `elements` and `onScreen`.
     func actionableElement(at point: CGPoint) async -> UIElement? {
         (elements.get() + onScreen.get()).filter { $0.frame.contains(point) }

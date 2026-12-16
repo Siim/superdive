@@ -54,6 +54,8 @@ enum ListenCommand {
         }
         // Nothing acts on a locked Mac: a running task stops at its next event and pauses until Enter.
         let lockWatch = ScreenLockWatch.start {
+            // Whoever unlocks starts afresh: the next sentence's Brain hears of no earlier tasks.
+            await pilot.forgetRecentTasks()
             guard await pilot.isRunning else { return }
             brake.engage()
             await pilot.pause()
