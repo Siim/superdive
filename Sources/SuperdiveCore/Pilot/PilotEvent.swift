@@ -86,6 +86,10 @@ public enum PilotEvent: Sendable, Equatable {
     case confirm(Step)
     case timing(Timing)
     case usage(Usage)
+    /// Per-turn token usage reported by the Brain harness (additive across turns in a task).
+    case brainUsage(BrainUsage)
+    /// A sanitized rate-limit / quota update from the Brain harness (e.g. Codex `account/rateLimits/updated`).
+    case rateLimit(RateLimitStatus)
     case note(String)
     case outcome(Outcome)
     /// Where the task runs from now on (background mode). The HUD, overlay, takeover and capture follow it.

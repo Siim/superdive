@@ -82,7 +82,7 @@ import Testing
         // and the reasoning deltas would stream text nobody reads.
         #expect(capabilities["optOutNotificationMethods"] as? [String] == [
             "item/started", "item/completed", "thread/started", "thread/status/changed", "mcpServer/startupStatus/updated",
-            "account/updated", "account/rateLimits/updated", "remoteControl/status/changed", "hook/started",
+            "account/updated", "remoteControl/status/changed", "hook/started",
             "hook/completed", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded",
             "item/reasoning/textDelta",
         ])

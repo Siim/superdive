@@ -1,3 +1,4 @@
+import struct SuperdiveCore.BrainUsage
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.Timing
 import struct SuperdiveCore.Usage
@@ -16,6 +17,10 @@ struct TaskStats: Equatable {
     private(set) var decisions = 0
     /// How long the last Brain turn kept the user waiting for its first step.
     private(set) var brain: Duration?
+    /// Total time the Brain spent across completed turns in this task (and its corrections).
+    private(set) var brainTime: Duration?
+    /// Total Brain tokens reported by the harness across turns in this task (and its corrections).
+    private(set) var brainUsage: BrainUsage?
     /// How long the last finished step took, from starting it to its check passing.
     private(set) var step: Duration?
     /// The Jev tokens of the task's runs that ended: the Pilot reports each run's total as it ends, and a corrected
@@ -38,6 +43,14 @@ struct TaskStats: Equatable {
         return Usage(input: a.input + b.input, output: a.output + b.output)
     }
 
+    /// Spelled out: the selective import doesn't bring `BrainUsage`'s `+`.
+    private static func sumBrain(_ a: BrainUsage?, _ b: BrainUsage) -> BrainUsage {
+        let a = a ?? BrainUsage()
+        return BrainUsage(inputTokens: a.inputTokens + b.inputTokens,
+                          outputTokens: a.outputTokens + b.outputTokens,
+                          cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens)
+    }
+
     mutating func receive(_ event: PilotEvent, at now: ContinuousClock.Instant) {
         switch event {
         case .state(.planning):
@@ -56,10 +69,15 @@ struct TaskStats: Equatable {
             decision = timing
             decisions += 1
             if let spent = timing.usage { running = spent }
+            if timing.kind == .brain, let turn = timing.turn {
+                brainTime = (brainTime ?? .zero) + turn
+            }
         case .usage(let spent):
             // The run's total, which its decisions' running count was part of.
             settled = Self.sum(settled, spent)
             running = nil
+        case .brainUsage(let spent):
+            brainUsage = Self.sumBrain(brainUsage, spent)
         default:
             break
         }

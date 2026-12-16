@@ -27,6 +27,8 @@ protocol SessionController: AnyObject {
     var micStreaming: Bool { get }
     var screenObserved: Bool { get }
     var computerAudioOn: Bool { get }
+    /// Total transmitted Scribe audio seconds (microphone + computer audio) in this session.
+    var scribeSeconds: Double { get }
 
     /// True from a request until its task is over or stopped, including while the task is still being prepared (before
     /// the Pilot's first state arrives).
@@ -100,6 +102,7 @@ extension SessionController {
     var reviewPlace: ReviewPlace? { nil }
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
+    var scribeSeconds: Double { 0 }
 
     func setMicMuted(_ muted: Bool) {
         if muted { stop() } else { startListening() }

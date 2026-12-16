@@ -65,7 +65,8 @@ final class AppModel {
         } else {
             session = LiveSessionController(settings: settings, brain: options.brain, audioFile: options.audioFile)
         }
-        hud = HUDModel(session: session, settings: settings)
+        hud = HUDModel(session: session, settings: settings,
+                       reminderThreshold: options.reminderThreshold ?? SessionReminderTracker.defaultThreshold)
         hud.expandsPlanByDefault = options.expandPlan
         hud.autoHides = options.scene == nil
     }

@@ -129,12 +129,19 @@ public actor ClaudeCodeBrain: HarnessBrain {
 
     /// One turn on a fresh session, collected. The session closes when the plan returns.
     public func plan(_ request: BrainRequest) async throws -> Plan {
+        try await planDetailed(request).plan
+    }
+
+    /// One turn on a fresh session, returning both the plan and the reported token usage (when available).
+    public func planDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?) {
         do {
             let session = try await openSession()
             do {
                 let plan = try await Self.collect(session.turn(request))
+                await session.drainTelemetry(within: .milliseconds(250))
+                let usage = await session.lastUsage
                 await session.close()
-                return plan
+                return (plan, usage)
             } catch {
                 await session.close()
                 throw error
@@ -296,6 +303,27 @@ public actor ClaudeCodeBrain: HarnessBrain {
             ?? (subtype == "success" ? "" : subtype)
         return HarnessErrors.classify(message, status: HarnessJSON.int(object["api_error_status"]), kind: .claudeCode,
                                       model: model, markers: .claude)
+    }
+
+    /// Token usage from a `{"type":"result",…}` event's `usage` object, or nil when absent.
+    /// Anthropic reports `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens` separately, so
+    /// `inputTokens` sums all three (matching Codex's total-input convention) and `cachedInputTokens` is the cache read.
+    static func usage(in object: [String: Any]) -> BrainUsage? {
+        guard let usage = object["usage"] as? [String: Any] else { return nil }
+        let input = HarnessJSON.int(usage["input_tokens"])
+        let cacheCreation = HarnessJSON.int(usage["cache_creation_input_tokens"])
+        let cacheRead = HarnessJSON.int(usage["cache_read_input_tokens"])
+        let output = HarnessJSON.int(usage["output_tokens"])
+        guard input != nil || cacheCreation != nil || cacheRead != nil || output != nil else { return nil }
+        return BrainUsage(inputTokens: (input ?? 0) + (cacheCreation ?? 0) + (cacheRead ?? 0),
+                          outputTokens: output ?? 0,
+                          cachedInputTokens: cacheRead ?? 0)
+    }
+
+    /// Turn duration from a `{"type":"result",…}` event (`duration_ms`), or nil when absent.
+    static func duration(in object: [String: Any]) -> Duration? {
+        guard let ms = HarnessJSON.int(object["duration_ms"]), ms >= 0 else { return nil }
+        return .milliseconds(ms)
     }
 
     static func checkModel(_ model: String) throws {

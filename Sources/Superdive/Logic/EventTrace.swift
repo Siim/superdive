@@ -40,6 +40,19 @@ enum EventTrace {
                 + "ground \(ms(timing.ground)) ms, act \(ms(timing.act)) ms"
                 + (timing.usage.map { ", jev \($0.input) in / \($0.output) out" } ?? "")
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
+        case .brainUsage(let usage):
+            return "brain usage \(usage.inputTokens) in / \(usage.outputTokens) out"
+                + (usage.cachedInputTokens > 0 ? " (\(usage.cachedInputTokens) cached)" : "")
+        case .rateLimit(let status):
+            var parts = ["rate limit", status.harness.rawValue]
+            if let primary = status.primary {
+                parts.append("primary \(primary.usedPercent)%" + (primary.windowMinutes.map { " (\($0)m)" } ?? ""))
+            }
+            if let secondary = status.secondary {
+                parts.append("secondary \(secondary.usedPercent)%" + (secondary.windowMinutes.map { " (\($0)m)" } ?? ""))
+            }
+            if status.limitReached { parts.append("reached") }
+            return parts.joined(separator: " ")
         case .note(let note): return "note: \(Step.redacting(typed, in: note))"
         case .outcome(let outcome):
             switch outcome {
@@ -58,13 +71,23 @@ enum EventTrace {
     /// text to type) and the live transcript show as their lengths.
     @MainActor
     static func sensors(hud: HUDModel, session: any SessionController) -> String {
-        "hud \(hud.phase)" + (hud.showsOrb ? " (orb)" : "")
+        var line = "hud \(hud.phase)" + (hud.showsOrb ? " (orb)" : "")
             + (hud.phase == .paused ? " (\(session.notice ?? "You're in control."))" : "")
             + " | request \(session.request.map(Step.redacted) ?? "-")"
             + " | screen \(session.screenObserved ? "observed" : "off")"
             + " | mic \(session.micLive ? "live" : "off")"
             + " | computer audio \(session.computerAudioOn ? "on" : "off")"
             + " | transcript \(session.partialTranscript.count) characters"
+        if session.scribeSeconds > 0 {
+            line += " | scribe \(HUDCopy.formatSeconds(session.scribeSeconds))"
+        }
+        if let reminder = hud.sessionReminder {
+            line += " | reminder \(reminder.kind.rawValue)"
+        }
+        if let rateLimit = hud.rateLimitNotice {
+            line += " | rate limit \(rateLimit.status.harness.rawValue) \(rateLimit.status.maxUsedPercent.map { "\($0)%" } ?? "-")"
+        }
+        return line
     }
 
     private static func ms(_ duration: Duration) -> Int {

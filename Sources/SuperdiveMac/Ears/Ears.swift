@@ -22,6 +22,21 @@ public struct MicSoundEvent: Sendable, Equatable {
     }
 }
 
+/// Transmitted Scribe audio across both channels, measured from PCM bytes actually sent over open sockets.
+public struct ScribeUsage: Sendable, Equatable {
+    public var micBytes: Int
+    public var overhearBytes: Int
+
+    public init(micBytes: Int = 0, overhearBytes: Int = 0) {
+        self.micBytes = micBytes
+        self.overhearBytes = overhearBytes
+    }
+
+    public var micSeconds: Double { ScribeConfig.audioSeconds(forBytes: micBytes) }
+    public var overhearSeconds: Double { ScribeConfig.audioSeconds(forBytes: overhearBytes) }
+    public var totalSeconds: Double { ScribeConfig.audioSeconds(forBytes: micBytes + overhearBytes) }
+}
+
 /// What the open mic did, for measurements and the debug strip.
 public struct OpenMicStats: Sendable, Equatable {
     /// Scribe sockets opened (lazily, on speech).
@@ -34,8 +49,16 @@ public struct OpenMicStats: Sendable, Equatable {
     public var echoesDropped = 0
     /// 40 ms chunks sent, so audio billed is `chunksSent × 40 ms`.
     public var chunksSent = 0
+    /// Transmitted PCM bytes on the microphone channel.
+    public var micBytesSent = 0
+    /// Transmitted PCM bytes on the computer-audio (overhearing) channel.
+    public var overhearBytesSent = 0
     /// From the first chunk of a stretch of speech to `session_started`, for the newest connect.
     public var lastConnect: Duration?
+
+    public var micAudioSeconds: Double { ScribeConfig.audioSeconds(forBytes: micBytesSent) }
+    public var overhearAudioSeconds: Double { ScribeConfig.audioSeconds(forBytes: overhearBytesSent) }
+    public var totalAudioSeconds: Double { ScribeConfig.audioSeconds(forBytes: micBytesSent + overhearBytesSent) }
 
     public init() {}
 }
@@ -77,6 +100,8 @@ public actor Ears: Overhearing {
     public nonisolated let activity: AsyncStream<MicActivity>
     /// On-device `SoundAnalysis` detections from the session microphone (empty while sound triggers are off).
     public nonisolated let soundEvents: AsyncStream<MicSoundEvent>
+    /// Transmitted Scribe audio (mic + computer audio), updated whenever PCM bytes are sent. Holds only the newest value.
+    public nonisolated let usage: AsyncStream<ScribeUsage>
 
     private let microphone: any AudioCaptureSource
     private let computer: any AudioCaptureSource
@@ -85,6 +110,7 @@ public actor Ears: Overhearing {
     private let levelSink: AsyncStream<Float>.Continuation
     private let activitySink: AsyncStream<MicActivity>.Continuation
     private let soundSink: AsyncStream<MicSoundEvent>.Continuation
+    private let usageSink: AsyncStream<ScribeUsage>.Continuation
 
     private var soundAnalysisEnabled = false
     private var listenGeneration = 0
@@ -109,6 +135,11 @@ public actor Ears: Overhearing {
         (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
         (activity, activitySink) = AsyncStream.makeStream(of: MicActivity.self, bufferingPolicy: .bufferingNewest(1))
         (soundEvents, soundSink) = AsyncStream.makeStream(of: MicSoundEvent.self, bufferingPolicy: .bufferingNewest(32))
+        (usage, usageSink) = AsyncStream.makeStream(of: ScribeUsage.self, bufferingPolicy: .bufferingNewest(1))
+    }
+
+    public var scribeUsage: ScribeUsage {
+        ScribeUsage(micBytes: stats.micBytesSent, overhearBytes: stats.overhearBytesSent)
     }
 
     /// Real microphone (gated, with echo cancellation on the built-in speakers), ScreenCaptureKit system audio and
@@ -424,14 +455,20 @@ public actor Ears: Overhearing {
         // Discarded or lost while this socket opened: this chunk was part of it.
         guard let after = listening, after.id == id, !drops(index, after) else { return }
         let token = after.sessionToken
-        await session.send(pcm: chunk)
-        guard listening?.id == id else { return }
-        if listening?.sessionToken == token {
-            listening?.sentSinceCommit = true
-            listening?.lastSentIndex = index
+        let sentBytes = await session.transmit(pcm: chunk)
+        if sentBytes > 0 {
+            stats.micBytesSent += sentBytes
+            usageSink.yield(scribeUsage)
         }
-        listening?.lastSent = now()
-        stats.chunksSent += 1
+        guard listening?.id == id else { return }
+        if sentBytes > 0 {
+            if listening?.sessionToken == token {
+                listening?.sentSinceCommit = true
+                listening?.lastSentIndex = index
+            }
+            listening?.lastSent = now()
+            stats.chunksSent += 1
+        }
     }
 
     /// Chunk `index` was captured before a discard or is the rest of the speech it cut into, or is the rest of what was
@@ -816,7 +853,11 @@ public actor Ears: Overhearing {
             guard overhearing?.id == id else { return }
             guard gate.admit(rms: AudioLevel.rms(chunk)) else { continue }
             guard let session = await overhearSession(id: id) else { continue }
-            await session.send(pcm: chunk)
+            let sentBytes = await session.transmit(pcm: chunk)
+            if sentBytes > 0 {
+                stats.overhearBytesSent += sentBytes
+                usageSink.yield(scribeUsage)
+            }
         }
         // The capture ended by itself (permission revoked, display gone).
         if overhearing?.id == id { await stopOverhearing() }

@@ -15,7 +15,13 @@ public struct ScribeConfig: Sendable, Equatable {
     public static let defaultEndpoint = URL(string: "wss://api.elevenlabs.io/v1/speech-to-text/realtime")!
     /// The only audio Superdive sends: 16 kHz mono little-endian Int16.
     public static let sampleRate = 16_000
+    public static let bytesPerSecond = sampleRate * MemoryLayout<Int16>.size
     public static let audioFormat = "pcm_16000"
+
+    /// Exact audio duration in seconds for `bytes` of 16 kHz mono Int16 PCM.
+    public static func audioSeconds(forBytes bytes: Int) -> Double {
+        Double(max(0, bytes)) / Double(bytesPerSecond)
+    }
     /// The server accepts 0.192–3.0 s.
     public static let vadSilenceRange: ClosedRange<Double> = 0.192...3.0
 

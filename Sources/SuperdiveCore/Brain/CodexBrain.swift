@@ -120,14 +120,23 @@ public actor CodexBrain: HarnessBrain {
     /// One turn on a fresh session, collected; the session closes when the plan returns. `codex exec` when the CLI
     /// has no app-server.
     public func plan(_ request: BrainRequest) async throws -> Plan {
+        try await planDetailed(request).plan
+    }
+
+    /// One turn on a fresh session, returning both the plan and the reported token usage (when available).
+    public func planDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?) {
         do {
             try ClaudeCodeBrain.checkModel(model)
-            guard try await usesAppServer() else { return try await planWithExec(request) }
+            guard try await usesAppServer() else { return try await planWithExecDetailed(request) }
             let session = try await openSession()
             do {
                 let plan = try await ClaudeCodeBrain.collect(session.turn(request), missingEnd: CodexSession.missingEndLine)
+                await session.drainTelemetry(within: .milliseconds(250))
+                let usage = await session.lastUsage.map {
+                    BrainUsage(inputTokens: $0.inputTokens, outputTokens: $0.outputTokens, cachedInputTokens: $0.cachedInputTokens)
+                }
                 await session.close()
-                return plan
+                return (plan, usage)
             } catch {
                 await session.close()
                 throw error
@@ -288,7 +297,7 @@ public actor CodexBrain: HarnessBrain {
     }
 
     /// One `codex exec` process: the prompt on stdin, the screenshot as a private file removed when the call returns.
-    private func planWithExec(_ request: BrainRequest) async throws -> Plan {
+    private func planWithExecDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?) {
         let executable = try await resolveExecutable()
         let environment = await runner.environment()
         let workspace = try HarnessWorkspace.make()
@@ -320,8 +329,8 @@ public actor CodexBrain: HarnessBrain {
             throw ProcessFailure.notFound(path)
         }
         try Task.checkCancellation()
-        return try Self.parse(result, lastMessage: Self.readSmallFile(lastMessageFile), model: model, maxSteps: maxSteps,
-                              imageSize: imageSize)
+        return try Self.parseDetailed(result, lastMessage: Self.readSmallFile(lastMessageFile), model: model,
+                                      maxSteps: maxSteps, imageSize: imageSize)
     }
 
     /// Version, then app-server (or, without it, the `codex exec` flags), then the sign-in state.
@@ -385,15 +394,23 @@ public actor CodexBrain: HarnessBrain {
     /// file it was given, nil when none.
     static func parse(_ result: ProcessResult, lastMessage: String?, model: String, maxSteps: Int,
                       imageSize: CGSize? = nil) throws -> Plan {
+        try parseDetailed(result, lastMessage: lastMessage, model: model, maxSteps: maxSteps, imageSize: imageSize).plan
+    }
+
+    static func parseDetailed(_ result: ProcessResult, lastMessage: String?, model: String, maxSteps: Int,
+                              imageSize: CGSize? = nil) throws -> (plan: Plan, usage: BrainUsage?) {
         let kind = HarnessKind.codex
         var completed = false
         var failure: String?
         var lastError: String?
         var agentMessage: String?
+        var reportedUsage: BrainUsage?
         for line in result.stdoutText.split(separator: "\n") {
             guard let event = HarnessJSON.object(line) else { continue }
             switch event["type"] as? String {
-            case "turn.completed": completed = true
+            case "turn.completed":
+                completed = true
+                if let usage = Self.usage(in: event) { reportedUsage = usage }
             case "turn.failed": failure = (event["error"] as? [String: Any])?["message"] as? String ?? "turn failed"
             case "error":
                 if let message = event["message"] as? String, !message.hasPrefix("Reconnecting...") { lastError = message }
@@ -413,7 +430,18 @@ public actor CodexBrain: HarnessBrain {
         guard let text, let object = HarnessJSON.extractObject(text) else {
             throw SuperdiveError.invalidOutput("Codex answered without a plan.")
         }
-        return try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps, imageSize: imageSize)
+        let plan = try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps, imageSize: imageSize)
+        return (plan, reportedUsage)
+    }
+
+    /// Token usage from a `codex exec` `turn.completed` event (`usage.input_tokens`, `cached_input_tokens`, `output_tokens`).
+    static func usage(in event: [String: Any]) -> BrainUsage? {
+        guard let usage = event["usage"] as? [String: Any] else { return nil }
+        let input = HarnessJSON.int(usage["input_tokens"])
+        let cached = HarnessJSON.int(usage["cached_input_tokens"])
+        let output = HarnessJSON.int(usage["output_tokens"])
+        guard input != nil || cached != nil || output != nil else { return nil }
+        return BrainUsage(inputTokens: input ?? 0, outputTokens: output ?? 0, cachedInputTokens: cached ?? 0)
     }
 
     /// Codex error messages often embed the API error as JSON: `{"type":"error","status":400,"error":{…}}`. `details`

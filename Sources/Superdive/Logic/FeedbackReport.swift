@@ -157,6 +157,15 @@ struct FeedbackLog: Equatable {
             return "timing \(timing.kind.rawValue) observe \(ms(timing.observe)), decide \(ms(timing.reflex)), "
                 + "ground \(ms(timing.ground)), act \(ms(timing.act)) ms"
         case .usage(let usage): return "usage \(usage.input) in / \(usage.output) out"
+        case .brainUsage(let usage):
+            return "brain usage \(usage.inputTokens) in / \(usage.outputTokens) out"
+                + (usage.cachedInputTokens > 0 ? " (\(usage.cachedInputTokens) cached)" : "")
+        case .rateLimit(let status):
+            var parts = ["rate limit", status.harness.rawValue]
+            if let primary = status.primary { parts.append("primary \(primary.usedPercent)%") }
+            if let secondary = status.secondary { parts.append("secondary \(secondary.usedPercent)%") }
+            if status.limitReached { parts.append("reached") }
+            return parts.joined(separator: " ")
         case .note: return "note"
         case .outcome(let outcome):
             switch outcome {
