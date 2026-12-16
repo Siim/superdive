@@ -49,7 +49,8 @@ enum EventTrace {
         case .timing(let timing):
             if timing.kind == .brain {
                 func shown(_ duration: Duration?) -> String { duration.map { "\(ms($0)) ms" } ?? "-" }
-                return "timing brain first step \(shown(timing.firstStep)), end \(shown(timing.turn))"
+                let tag = timing.carriedSession.map { $0 ? " (warm)" : " (cold)" } ?? ""
+                return "timing brain\(tag) first step \(shown(timing.firstStep)), end \(shown(timing.turn))"
             }
             return "timing \(timing.kind.rawValue) observe \(ms(timing.observe)) ms, decide \(ms(timing.reflex)) ms, "
                 + "ground \(ms(timing.ground)) ms, act \(ms(timing.act)) ms"

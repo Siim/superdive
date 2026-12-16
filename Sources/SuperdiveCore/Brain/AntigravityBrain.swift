@@ -11,6 +11,9 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated let model: String
     /// Token usage of the most recent Antigravity plan, when reported in the transcript.
     public private(set) var lastPlanUsage: BrainUsage?
+    public nonisolated var sessionFingerprint: BrainSessionFingerprint {
+        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model)
+    }
 
     private let runner: any ProcessRunner
     private let home: URL

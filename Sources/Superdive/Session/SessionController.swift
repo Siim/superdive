@@ -95,9 +95,9 @@ protocol SessionController: AnyObject {
     /// A shortcut was pressed: open the Jev connection and warm the Brain's spare on first use, so the first decision
     /// doesn't pay for them.
     func prewarm()
-    /// Clears recent-task memory immediately. `confirm`: show a brief confirmation notice (user-triggered).
+    /// Clears recent-task memory and closes any carried warm Brain session. `confirm`: show a brief confirmation notice.
     func forgetRecentTasks(confirm: Bool)
-    /// An API key changed in Setup: clears recent-task memory immediately.
+    /// An API key changed in Setup: clears recent-task memory and any carried warm Brain session immediately.
     func keysChanged()
 }
 
@@ -150,5 +150,6 @@ extension SessionController {
     func untilActionsFinish() async {}
     func prewarm() {}
     func forgetRecentTasks(confirm: Bool) {}
+    func forgetRecentTasks() { forgetRecentTasks(confirm: false) }
     func keysChanged() {}
 }

@@ -278,7 +278,7 @@ struct PilotSetup: Equatable, Sendable {
 /// The Pilot, or a test's stand-in for it.
 protocol PilotSettingsTarget: Actor {
     func update(_ settings: PilotSettings)
-    func update(instructions: String?)
+    func update(instructions: String?) async
     func update(textStyle: OnScreenTextStyle)
 }
 

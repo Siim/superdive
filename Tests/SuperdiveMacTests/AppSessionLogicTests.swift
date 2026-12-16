@@ -606,6 +606,44 @@ private func until(_ condition: () -> Bool) async {
             #expect(Grammar.parse(withDone, apps: ["Safari"]) == nil, "\(original)")
         }
     }
+
+    @Test func continuationKeepsOnlyTheCleanFollowUpText() {
+        #expect(Correction.continuation("  And make a new note called groceries. \n ")
+                == "And make a new note called groceries.")
+        #expect(Correction.continuation("   \n\t  ") == "")
+    }
+}
+
+@Suite struct WarmSessionConfigTests {
+    @Test func anyHarnessModelEffortInstructionsOrKeyChangeDiffers() {
+        let base = ServiceSettings()
+        let initial = WarmSessionConfig(service: base, instructions: "Use Apple Mail",
+                                        jevKey: "jev-1", elevenLabsKey: "el-1")
+        #expect(initial == WarmSessionConfig(service: base, instructions: "Use Apple Mail",
+                                             jevKey: "jev-1", elevenLabsKey: "el-1"))
+
+        var harnessChanged = base
+        harnessChanged.brain = base.brain == .claudeCode ? .codex : .claudeCode
+        #expect(WarmSessionConfig(service: harnessChanged, instructions: "Use Apple Mail",
+                                  jevKey: "jev-1", elevenLabsKey: "el-1") != initial)
+
+        var modelChanged = base
+        modelChanged.brainModel = "different-model"
+        #expect(WarmSessionConfig(service: modelChanged, instructions: "Use Apple Mail",
+                                  jevKey: "jev-1", elevenLabsKey: "el-1") != initial)
+
+        var effortChanged = base
+        effortChanged.brainEffort = base.brainEffort == "low" ? "high" : "low"
+        #expect(WarmSessionConfig(service: effortChanged, instructions: "Use Apple Mail",
+                                  jevKey: "jev-1", elevenLabsKey: "el-1") != initial)
+
+        #expect(WarmSessionConfig(service: base, instructions: "Use Gmail",
+                                  jevKey: "jev-1", elevenLabsKey: "el-1") != initial)
+        #expect(WarmSessionConfig(service: base, instructions: "Use Apple Mail",
+                                  jevKey: "jev-2", elevenLabsKey: "el-1") != initial)
+        #expect(WarmSessionConfig(service: base, instructions: "Use Apple Mail",
+                                  jevKey: "jev-1", elevenLabsKey: "el-2") != initial)
+    }
 }
 
 @Suite struct LaunchOptionsTests {
@@ -668,6 +706,12 @@ private func until(_ condition: () -> Bool) async {
                 == "timing verify observe 9 ms, decide 210 ms, ground 0 ms, act 0 ms, jev 900 in / 4 out")
         #expect(EventTrace.line(.timing(Timing(.brain, firstStep: .milliseconds(2_900))), typed: &typed)
                 == "timing brain first step 2900 ms, end -")
+        #expect(EventTrace.line(.timing(Timing(.brain, firstStep: .milliseconds(420), turn: .milliseconds(900),
+                                               carriedSession: true)), typed: &typed)
+                == "timing brain (warm) first step 420 ms, end 900 ms")
+        #expect(EventTrace.line(.timing(Timing(.brain, firstStep: .milliseconds(2_400), turn: .milliseconds(3_100),
+                                               carriedSession: false)), typed: &typed)
+                == "timing brain (cold) first step 2400 ms, end 3100 ms")
     }
 }
 

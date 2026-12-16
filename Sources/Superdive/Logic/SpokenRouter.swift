@@ -14,7 +14,8 @@ enum SpokenRun: Equatable {
     case correct(String)
     /// A correction of a task the user has paused: the corrected run stays paused until Resume.
     case correctPaused(String)
-    /// The task that just ended on its own, carried on: its request, corrections and the steps it did are the context.
+    /// The task that just ended on its own, carried on with the follow-up words cleanly (relying on the warm Brain
+    /// session or recent-task recap rather than re-running the original request verbatim).
     case continueLast(String)
 }
 

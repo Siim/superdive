@@ -334,6 +334,7 @@ struct PilotRig {
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), reflexesPort: (any Reflexes)? = nil,
          plans: [Plan] = [], brain: (any Brain)? = nil,
          memory: (any MemoryStoring)? = nil, clock: FakeClock? = nil,
+         warmPool: WarmBrainSessionPool = WarmBrainSessionPool(),
          configure: (inout PilotSettings) -> Void = { _ in }) {
         let offset = Locked<Duration>(.zero)
         let now: @Sendable () -> ContinuousClock.Instant = if let clock {
@@ -342,19 +343,20 @@ struct PilotRig {
             { ContinuousClock.now.advanced(by: offset.get()) }
         }
         self.init(reflexes: reflexes, reflexesPort: reflexesPort, plans: plans, brain: brain,
-                  memory: memory, clockOffset: offset, now: now, configure: configure)
+                  memory: memory, warmPool: warmPool, clockOffset: offset, now: now, configure: configure)
     }
 
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), reflexesPort: (any Reflexes)? = nil,
          plans: [Plan] = [], brain: (any Brain)? = nil,
-         memory: (any MemoryStoring)? = nil, now: @escaping @Sendable () -> ContinuousClock.Instant,
+         memory: (any MemoryStoring)? = nil, warmPool: WarmBrainSessionPool = WarmBrainSessionPool(),
+         now: @escaping @Sendable () -> ContinuousClock.Instant,
          configure: (inout PilotSettings) -> Void = { _ in }) {
         self.init(reflexes: reflexes, reflexesPort: reflexesPort, plans: plans, brain: brain,
-                  memory: memory, clockOffset: Locked<Duration>(.zero), now: now, configure: configure)
+                  memory: memory, warmPool: warmPool, clockOffset: Locked<Duration>(.zero), now: now, configure: configure)
     }
 
     private init(reflexes: ScriptedReflexes, reflexesPort: (any Reflexes)?, plans: [Plan], brain: (any Brain)?,
-                 memory: (any MemoryStoring)?, clockOffset: Locked<Duration>,
+                 memory: (any MemoryStoring)?, warmPool: WarmBrainSessionPool, clockOffset: Locked<Duration>,
                  now: @escaping @Sendable () -> ContinuousClock.Instant,
                  configure: (inout PilotSettings) -> Void) {
         self.clockOffset = clockOffset
@@ -369,7 +371,8 @@ struct PilotRig {
         configure(&settings)
         pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexesPort ?? reflexes,
                                         brain: brain ?? self.brain, hands: hands, guardian: guardian,
-                                        apps: FakeApps(), memory: memory), settings: settings, now: now)
+                                        apps: FakeApps(), memory: memory),
+                      settings: settings, warmPool: warmPool, now: now)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }
@@ -379,8 +382,8 @@ struct PilotRig {
         clockOffset.mutate { $0 += duration }
     }
 
-    func run(_ request: String, origin: RequestOrigin = .openMic) async -> Outcome {
-        let outcome = await pilot.run(request, origin: origin)
+    func run(_ request: String, origin: RequestOrigin = .openMic, isContinuation: Bool = false) async -> Outcome {
+        let outcome = await pilot.run(request, origin: origin, isContinuation: isContinuation)
         try? await Task.sleep(for: .milliseconds(10))
         return outcome
     }

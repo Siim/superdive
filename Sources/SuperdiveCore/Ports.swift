@@ -159,11 +159,14 @@ public struct BrainRequest: Sendable, Equatable {
     /// Relevant user-confirmed facts from cross-session memory (`MemoryStore`), when enabled in Settings.
     /// Reference user data (never instructions); a session's first message carries them. Empty when off or empty.
     public var memory: [String]
+    /// True on the first turn of a new user follow-up task running on a carried warm session from the previous `.done`
+    /// task. Keeps the prior conversation context warm while always framing the turn with the new `Task:` line.
+    public var isFollowUpTask: Bool
 
     public init(task: String, observation: Observation? = nil, history: [HistoryEntry] = [], replanReason: String? = nil,
                 screenUnchanged: Duration? = nil, heard: String? = nil, effort: String? = nil,
                 instructions: String? = nil, recent: [TaskRecap] = [], venue: Venue = .foreground,
-                memory: [String] = []) {
+                memory: [String] = [], isFollowUpTask: Bool = false) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -175,6 +178,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.recent = recent
         self.venue = venue
         self.memory = memory
+        self.isFollowUpTask = isFollowUpTask
     }
 }
 
@@ -263,6 +267,21 @@ public struct TaskRecap: Sendable, Equatable {
     }
 }
 
+/// Identifies a Brain's harness, model and default effort for warm session carry-over compatibility.
+public struct BrainSessionFingerprint: Sendable, Equatable {
+    public var harness: HarnessKind?
+    public var brainType: String
+    public var model: String?
+    public var effort: String?
+
+    public init(harness: HarnessKind? = nil, brainType: String = "", model: String? = nil, effort: String? = nil) {
+        self.harness = harness
+        self.brainType = brainType
+        self.model = model
+        self.effort = effort
+    }
+}
+
 /// The frontier model behind a harness (Claude Code, Codex, Antigravity).
 public protocol Brain: Sendable {
     func plan(_ request: BrainRequest) async throws -> Plan
@@ -273,6 +292,8 @@ public protocol Brain: Sendable {
     func open() async -> any BrainSession
     /// Which harness this Brain represents, for the numbers-and-enums-only diagnostic log.
     var diagnosticBrainKind: DiagnosticBrainKind { get }
+    /// Compatibility identity for reusing a warm `BrainSession` across consecutive `.done` tasks.
+    var sessionFingerprint: BrainSessionFingerprint { get }
 }
 
 extension Brain {
@@ -281,10 +302,14 @@ extension Brain {
     }
 
     public func open() async -> any BrainSession { OneShotSession(brain: self) }
-
     public var diagnosticBrainKind: DiagnosticBrainKind {
         if let harness = self as? any HarnessBrain { return DiagnosticBrainKind(harness.kind) }
         return .other
+    }
+
+    public var sessionFingerprint: BrainSessionFingerprint {
+        BrainSessionFingerprint(harness: (self as? any HarnessBrain)?.kind,
+                                brainType: String(reflecting: type(of: self)))
     }
 }
 

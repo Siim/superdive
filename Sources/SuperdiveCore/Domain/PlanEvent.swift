@@ -176,6 +176,9 @@ public protocol BrainSession: Sendable {
     var diagnosticWarmSpare: Bool? { get async }
     /// Token usage reported per 1-based turn index on this session, when the harness reports it.
     var turnUsages: [Int: BrainUsage] { get async }
+    /// Whether this session keeps conversation context across turns and can be carried warm into a follow-up task.
+    /// False for stateless one-shot wrappers (`OneShotSession`) and failed sessions. True by default.
+    var supportsWarmCarryOver: Bool { get }
 }
 
 extension BrainSession {
@@ -185,6 +188,7 @@ extension BrainSession {
     public var diagnosticSessionKind: DiagnosticBrainSessionKind { .other }
     public var diagnosticWarmSpare: Bool? { get async { nil } }
     public var turnUsages: [Int: BrainUsage] { get async { [:] } }
+    public var supportsWarmCarryOver: Bool { true }
 }
 
 /// Wraps a one-shot `Brain.plan` as a session whose turns arrive in one burst.
@@ -204,6 +208,8 @@ public final class OneShotSession: BrainSession, Sendable {
     public var turnUsages: [Int: BrainUsage] {
         get async { state.withLock { $0.usages } }
     }
+
+    public var supportsWarmCarryOver: Bool { false }
 
     public func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
         let turnNumber = state.withLock { state -> Int in

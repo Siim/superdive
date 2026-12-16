@@ -986,6 +986,8 @@ import Testing
         let outcome = await rig.run("is it sent?")
         #expect(outcome == .done("Yes — clicked Send in Mail."))
         #expect(await !rig.pilot.isSpeculating)
+        #expect(brain.closed == 1, "speculated session is closed; completed email task stays warm in pool")
+        await rig.pilot.clearWarmSession()
         #expect(brain.closed == 2)
     }
 
