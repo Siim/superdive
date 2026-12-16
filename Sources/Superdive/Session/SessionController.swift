@@ -69,6 +69,8 @@ protocol SessionController: AnyObject {
     /// Where the pending `.confirm` acts (the front app and its window), for the review card. Read when `.confirm`
     /// arrives.
     var reviewPlace: ReviewPlace? { get }
+    /// A pending bring-forward request (`ActionGuard.allowForeground`) shown as an explicit card. Nil otherwise.
+    var foregroundRequest: ForegroundRequest? { get }
     /// The app the task is working in, when known (for "Waiting for <app> to load…").
     var frontApp: String? { get }
     /// A short message the paused HUD shows for a few seconds in place of "You're in control.": why a spoken correction
@@ -76,6 +78,8 @@ protocol SessionController: AnyObject {
     var notice: String? { get }
     /// Try again after a task ended: runs the last task again as it last ran, corrections included.
     func retry()
+    /// Brings a background task's target app forward. Called only when the user clicks "Show <App>".
+    func showBackgroundApp(_ target: TargetWindow)
     /// Returns once no action of the Pilot's is in flight (it is paused first), so the HUD can take the keyboard
     /// without catching the end of the Pilot's typing. At once when no task runs.
     func untilActionsFinish() async
@@ -93,6 +97,7 @@ extension SessionController {
     var checkingSentences: Bool { false }
 
     var reviewPlace: ReviewPlace? { nil }
+    var foregroundRequest: ForegroundRequest? { nil }
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
 
@@ -117,6 +122,8 @@ extension SessionController {
     func retry() {
         if let request { submit(request) }
     }
+
+    func showBackgroundApp(_ target: TargetWindow) {}
 
     func untilActionsFinish() async {}
     func prewarm() {}

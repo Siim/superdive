@@ -22,6 +22,10 @@ struct SetupView: View {
                     SetupSection(title: step.title, footnote: step.footnote) { content(of: step) }
                 }
                 PrivacyNote()
+                Text(SetupCopy.backgroundNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 tryRow
             }
             .padding(20)

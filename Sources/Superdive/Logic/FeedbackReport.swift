@@ -96,6 +96,7 @@ struct FeedbackReport: Equatable {
             "shortcuts: talk \(app.talkShortcut.display), type \(app.typeShortcut.display)",
             "custom instructions: " + (app.brainInstructions.map { "set (\($0.count) characters)" } ?? "none"),
             "sensitive apps: \(pilot.sensitiveApps.count)\(pilot.sensitiveApps == defaults.sensitiveApps ? " (default)" : "")",
+            "background mode: \(onOff(pilot.backgroundModeEnabled)), private clicks \(onOff(pilot.allowPrivateBackgroundClicks)), always in front \(pilot.alwaysInFrontApps.count)",
             "limits: \(pilot.maxSteps) steps, \(pilot.timeLimit.components.seconds) s, \(pilot.maxReplans) re-plans, "
                 + "\(pilot.maxTurns) turns",
         ]

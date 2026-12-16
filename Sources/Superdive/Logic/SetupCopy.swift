@@ -58,6 +58,9 @@ enum SetupCopy {
 
     /// The paragraphs of Setup's privacy note, in order.
     static let privacyNote = [privacy, brainAccount]
+
+    /// BG10: short note in Setup on what optional background mode can't do.
+    static let backgroundNote = "Optional background mode (Settings › Background mode, off by default) can act in another app behind yours through Accessibility, but right-clicks, drags, hovers, menus, games, sensitive apps and document shortcuts (Save, Undo, Copy, Paste) still need the app in front."
 }
 
 /// Setup's sections, in order. G23: the shortcut picker comes after the keys, before the optional voice section.

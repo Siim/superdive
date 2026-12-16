@@ -8,6 +8,7 @@ import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Plan
 import struct SuperdiveCore.Step
+import struct SuperdiveCore.TargetWindow
 
 // HUDModel, compiled in through AppUISharedHUDModel.swift (with SessionController and HUDStyle), driven by events.
 
@@ -31,9 +32,11 @@ final class HUDTestSession: SessionController {
     var tasksStarted = 0
     var checkingSentences = false
     var reviewPlace: ReviewPlace?
+    var foregroundRequest: ForegroundRequest?
     var frontApp: String?
     var notice: String?
     @ObservationIgnored var calls: [String] = []
+    @ObservationIgnored var shownBackgroundApps: [TargetWindow] = []
     /// While true, an action of the Pilot's is in flight: `untilActionsFinish` waits.
     @ObservationIgnored var acting = false
     @ObservationIgnored var waitedForActions = 0
@@ -74,7 +77,14 @@ final class HUDTestSession: SessionController {
     func pause() { calls.append("pause") }
     func stop() { calls.append("stop") }
     func resume() { calls.append("resume") }
-    func answerConfirm(_ approved: Bool) { calls.append("answer \(approved)") }
+    func answerConfirm(_ approved: Bool) {
+        foregroundRequest = nil
+        calls.append("answer \(approved)")
+    }
+    func showBackgroundApp(_ target: TargetWindow) {
+        shownBackgroundApps.append(target)
+        calls.append("show \(target.app.name)")
+    }
     func prewarm() { prewarms += 1 }
 }
 

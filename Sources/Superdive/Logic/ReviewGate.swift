@@ -3,6 +3,13 @@ import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ConfirmMode
 import struct SuperdiveCore.Step
 
+/// A background step asking to bring its target app to the front (`ActionGuard.allowForeground`).
+struct ForegroundRequest: Equatable, Sendable {
+    var step: Step
+    var app: String
+    var reason: String
+}
+
 /// The Guard behind the HUD's review card.
 ///
 /// The Pilot emits `.confirm` and then asks here. The session reads that request's mode (`mode(ofRequest:)`) before
@@ -22,6 +29,7 @@ final class ReviewGate: ActionGuard, Sendable {
         var mode = ConfirmMode.explicit
         var pending: Pending?
         var onResolve: (@Sendable (Int) -> Void)?
+        var onBringForward: (@Sendable (Int, ForegroundRequest) -> Void)?
     }
 
     private let state = Mutex(State())
@@ -33,7 +41,22 @@ final class ReviewGate: ActionGuard, Sendable {
         set { state.withLock { $0.onResolve = newValue } }
     }
 
+    /// Called with the request's number (from 1) and details whenever `allowForeground` starts waiting for an explicit
+    /// answer. Never fires if the calling task was already cancelled.
+    var onBringForward: (@Sendable (Int, ForegroundRequest) -> Void)? {
+        get { state.withLock { $0.onBringForward } }
+        set { state.withLock { $0.onBringForward = newValue } }
+    }
+
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
+        await ask(mode: mode, bringForward: nil)
+    }
+
+    func allowForeground(_ step: Step, app: String, reason: String) async -> Bool {
+        await ask(mode: .explicit, bringForward: ForegroundRequest(step: step, app: app, reason: reason))
+    }
+
+    private func ask(mode: ConfirmMode, bringForward: ForegroundRequest?) async -> Bool {
         let number = state.withLock { state in
             state.started += 1
             return state.started
@@ -42,19 +65,24 @@ final class ReviewGate: ActionGuard, Sendable {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 // The mode becomes readable together with the pending answer, so the card can't be answered before
                 // there is something to answer.
-                let (stale, declined, onResolve) = state.withLock { state -> (Pending?, Bool, (@Sendable (Int) -> Void)?) in
+                let (stale, declined, onResolve, onBringForward) = state.withLock {
+                    state -> (Pending?, Bool, (@Sendable (Int) -> Void)?, (@Sendable (Int, ForegroundRequest) -> Void)?) in
                     state.asked = number
                     state.mode = mode
                     let stale = state.pending
                     let cancelled = Task.isCancelled
                     state.pending = cancelled ? nil : Pending(number: number, continuation: continuation)
-                    return (stale, cancelled, state.onResolve)
+                    return (stale, cancelled, state.onResolve, cancelled ? nil : state.onBringForward)
                 }
                 if let stale {
                     stale.continuation.resume(returning: false)
                     onResolve?(stale.number)
                 }
-                if declined { continuation.resume(returning: false) }
+                if declined {
+                    continuation.resume(returning: false)
+                } else if let bringForward {
+                    onBringForward?(number, bringForward)
+                }
             }
         } onCancel: {
             resolve(number, approved: false)

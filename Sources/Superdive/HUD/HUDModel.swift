@@ -1,13 +1,16 @@
 import AppKit
 import Observation
+import enum SuperdiveCore.ConfirmMode
+import struct SuperdiveCore.Frame
+import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Plan
 import struct SuperdiveCore.Step
 import enum SuperdiveCore.StepKind
-import enum SuperdiveCore.Outcome
+import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.Usage
-import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.Venue
 import enum SuperdiveCore.VoiceMode
 
 /// What the HUD is showing.
@@ -143,6 +146,11 @@ final class HUDModel {
     private(set) var stats = TaskStats()
     private(set) var planUpdated = false
     private(set) var hasAnnotation = false
+    /// Current task venue: foreground (default) or background on a single target window.
+    private(set) var venue: Venue = .foreground
+    /// Latest `.preview` window crop for a background review card, kept in memory only.
+    private(set) var previewFrame: Frame?
+    private(set) var previewImage: NSImage?
 
     // HUD-driven state
     var planExpanded = false
@@ -240,7 +248,7 @@ final class HUDModel {
         // A teach step waits for the screen to show the user did it: that is their turn, not a page loading.
         case .acting: return teachLabel != nil ? .teach : .acting
         case .waiting: return teachLabel != nil ? .teach : .waiting
-        case .confirming: return review != nil ? .needsYou : .acting
+        case .confirming: return activeReview != nil ? .needsYou : .acting
         case .paused: return .paused
         case .done: return .done
         case .failed: return .failed
@@ -337,7 +345,25 @@ final class HUDModel {
         showsOrb || (card == nil && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2)
     }
 
-    var outcomeText: String { outcome.map(HUDCopy.outcome) ?? "" }
+    /// The target window when the task is running or finished in the background.
+    var backgroundTarget: TargetWindow? { venue.target }
+
+    /// Title for the "Show <App>" button while a task is in background mode.
+    var showBackgroundAppTitle: String? {
+        guard let target = backgroundTarget else { return nil }
+        return HUDCopy.showApp(target.app.name)
+    }
+
+    /// The review card currently active: either a risky-step review or an explicit bring-forward request.
+    var activeReview: ReviewSummary? {
+        if let review { return review }
+        guard let request = session.foregroundRequest else { return nil }
+        return ReviewSummary.bringForward(step: request.step, app: request.app, reason: request.reason)
+    }
+
+    var outcomeText: String {
+        outcome.map { HUDCopy.outcome($0, backgroundApp: backgroundTarget?.app.name) } ?? ""
+    }
 
     /// The task's Jev tokens so far, as its decisions report them.
     var usage: Usage { stats.usage ?? Usage() }
@@ -353,10 +379,14 @@ final class HUDModel {
             if isTaskActive { session.partialTranscript.isEmpty ? HUDCopy.correctionPrompt : session.partialTranscript }
             // The open mic's notice (no network for a moment) shows until words come.
             else { session.partialTranscript.isEmpty ? (session.notice ?? HUDCopy.listening) : session.partialTranscript }
-        case .planning: HUDCopy.planning
-        case .acting: currentStep?.summary ?? "Acting"
-        case .waiting: HUDCopy.waiting(app: appName ?? session.frontApp)
-        case .needsYou: review?.title ?? "Needs you"
+        case .planning:
+            if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
+            else { HUDCopy.planning }
+        case .acting:
+            if let app = backgroundTarget?.app.name { HUDCopy.workingInBackground(app: app) }
+            else { currentStep?.summary ?? "Acting" }
+        case .waiting: HUDCopy.waiting(app: backgroundTarget?.app.name ?? appName ?? session.frontApp)
+        case .needsYou: activeReview?.title ?? "Needs you"
         case .paused: session.notice ?? HUDCopy.paused
         case .teach: teachLabel ?? HUDCopy.yourTurn
         case .done: reply != nil ? "Answer" : outcomeText
@@ -400,6 +430,7 @@ final class HUDModel {
             currentIndex = index
             currentStep = step
             teachLabel = nil
+            clearPreview()
             if step.kind == .openApp, let app = step.app { appName = app }
         case .stepFinished(let index):
             finished.insert(index)
@@ -420,9 +451,17 @@ final class HUDModel {
             showReview(for: step)
         case .timing, .usage, .note:
             break
-        case .venue, .agentCursor, .preview:
-            // Background mode (BG7 and BG9 wire these); the Pilot doesn't emit them yet.
+        case .venue(let next):
+            venue = next
+            if case .background(let target) = next {
+                appName = target.app.name
+            } else {
+                clearPreview()
+            }
+        case .agentCursor:
             break
+        case .preview(let frame):
+            setPreview(frame)
         case .outcome(let value):
             outcome = value
             clearReview()
@@ -493,6 +532,8 @@ final class HUDModel {
         stats = TaskStats()
         planExpanded = expandsPlanByDefault
         hasAnnotation = false
+        venue = .foreground
+        clearPreview()
         dismissed = false
         // A task opens the session panel, however it was asked for (Setup's Try it, a --run launch).
         sessionOpen = true
@@ -504,11 +545,13 @@ final class HUDModel {
     // MARK: Review
 
     private func showReview(for step: Step) {
-        review = ReviewSummary.make(step: step, plan: plan, index: currentIndex, app: appName, place: session.reviewPlace)
+        review = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
+                                    app: backgroundTarget?.app.name ?? appName, place: session.reviewPlace)
         planExpanded = false
         countdownTask?.cancel()
         countdown = nil
-        if case .countdown(let duration) = session.confirmMode {
+        // Background reviews always ask explicitly — never a countdown, because the user may not see the window.
+        if backgroundTarget == nil, case .countdown(let duration) = session.confirmMode {
             let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             countdown = (Date().addingTimeInterval(seconds), seconds)
             countdownTask = Task { [weak self] in
@@ -520,9 +563,9 @@ final class HUDModel {
         Announcer.announce("Needs you. \(review?.title ?? step.summary)")
     }
 
-    /// Approve or cancel the risky step. Escape and Cancel decline; nothing approves by keyboard.
+    /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.
     func answer(_ approved: Bool) {
-        guard review != nil else { return }
+        guard activeReview != nil else { return }
         clearReview()
         session.answerConfirm(approved)
     }
@@ -532,6 +575,17 @@ final class HUDModel {
         countdownTask = nil
         countdown = nil
         review = nil
+        clearPreview()
+    }
+
+    private func setPreview(_ frame: Frame) {
+        previewFrame = frame
+        previewImage = NSImage(data: frame.image)
+    }
+
+    private func clearPreview() {
+        previewFrame = nil
+        previewImage = nil
     }
 
     private func cancelCountdown() {
@@ -567,7 +621,15 @@ final class HUDModel {
         hideTask?.cancel()
         debouncer.reset()
         shownState = nil
+        venue = .foreground
+        clearPreview()
         onReset()
+    }
+
+    /// Brings the background target app forward. Invoked only when the user clicks "Show <App>".
+    func showBackgroundApp() {
+        guard let target = backgroundTarget else { return }
+        session.showBackgroundApp(target)
     }
 
     /// Runs the task again as it last ran, with its corrections. Voice that failed before a request was heard has none:
@@ -786,7 +848,7 @@ final class HUDModel {
         // The review card has no text field: answer it first. Opening the keyboard here would take focus
         // from the user's app with nothing to type into.
         guard phase != .needsYou else {
-            Announcer.announce("Answer the review first: \(review?.approve ?? "approve") or Cancel.")
+            Announcer.announce("Answer the review first: \(activeReview?.approve ?? "approve") or \(activeReview?.cancel ?? "Cancel").")
             return
         }
         // Typing turns the mic off. What was said but not committed (and a draft carried into voice) goes into the field.

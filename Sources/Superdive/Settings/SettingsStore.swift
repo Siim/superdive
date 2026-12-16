@@ -151,6 +151,9 @@ final class SettingsStore {
         pilot.approval = self.pilot.approval
         pilot.sensitiveApps = self.pilot.sensitiveApps
         pilot.slowTypingApps = self.pilot.slowTypingApps
+        pilot.backgroundModeEnabled = self.pilot.backgroundModeEnabled
+        pilot.allowPrivateBackgroundClicks = self.pilot.allowPrivateBackgroundClicks
+        pilot.alwaysInFrontApps = self.pilot.alwaysInFrontApps
         self.pilot = pilot
     }
 
@@ -187,4 +190,25 @@ extension Pilot: PilotSettingsTarget {}
 
 extension SettingsStore {
     var pilotSetup: PilotSetup { PilotSetup(settings: pilot, instructions: app.brainInstructions) }
+}
+
+/// Pure edits for the user's "Always in front" list (bundle IDs or app names, which may contain spaces).
+enum AlwaysInFrontList {
+    /// Appends comma- or newline-separated entries to `list`, trimming whitespace and skipping blanks or
+    /// case-insensitive duplicates.
+    static func adding(_ input: String, to list: [String]) -> [String] {
+        var result = list
+        var seen = Set(list.map { $0.lowercased() })
+        for raw in input.split(whereSeparator: { $0 == "," || $0.isNewline }) {
+            let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entry.isEmpty else { continue }
+            guard seen.insert(entry.lowercased()).inserted else { continue }
+            result.append(entry)
+        }
+        return result
+    }
+
+    static func removing(_ entry: String, from list: [String]) -> [String] {
+        list.filter { $0 != entry }
+    }
 }

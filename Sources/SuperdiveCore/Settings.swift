@@ -71,8 +71,35 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.
     public var slowTypingApps: [String] = []
+    /// Work in another app's window behind the user's windows when possible, using Accessibility and per-process events.
+    /// Off by default.
+    public var backgroundModeEnabled: Bool = false
+    /// Allow background mode to post private window-routed mouse clicks to native views without AXPress, only after the
+    /// launch self-test passes. Off by default.
+    public var allowPrivateBackgroundClicks: Bool = false
+    /// User-editable bundle IDs or app names that always run in front even when background mode is on. Sensitive apps,
+    /// games and remote displays (Screen Sharing, VMs) stay in front regardless.
+    public var alwaysInFrontApps: [String] = []
 
     public init() {}
+
+    /// Whether `app` is on the user's "Always in front" list (matching its bundle ID, a bundle ID prefix for bundled
+    /// helpers, or its display name, case-insensitively).
+    public func keepsInFront(_ app: AppInfo) -> Bool {
+        for raw in alwaysInFrontApps {
+            let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entry.isEmpty else { continue }
+            if let bundleID = app.bundleID,
+               bundleID.caseInsensitiveCompare(entry) == .orderedSame
+               || bundleID.lowercased().hasPrefix(entry.lowercased() + ".") {
+                return true
+            }
+            if app.name.caseInsensitiveCompare(entry) == .orderedSame {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 extension PilotSettings {
@@ -108,6 +135,9 @@ extension PilotSettings {
         try read(.deepEffort, &deepEffort)
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
+        try read(.backgroundModeEnabled, &backgroundModeEnabled)
+        try read(.allowPrivateBackgroundClicks, &allowPrivateBackgroundClicks)
+        try read(.alwaysInFrontApps, &alwaysInFrontApps)
     }
 }
 

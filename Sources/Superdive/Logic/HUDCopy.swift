@@ -49,6 +49,29 @@ enum HUDCopy {
         return "Waiting for \(app) to load…"
     }
 
+    /// Background mode: acting in `app` behind the user's windows.
+    static func workingInBackground(app: String) -> String {
+        "Working in \(app), behind your windows."
+    }
+
+    /// Background mode: finished in `app` (shown with "Show <app>").
+    static func doneInBackground(app: String) -> String {
+        "Done in \(app)."
+    }
+
+    /// Button title that activates a background target app on explicit user click.
+    static func showApp(_ app: String) -> String {
+        "Show \(app)"
+    }
+
+    /// Bring-forward card question (`ActionGuard.allowForeground`).
+    static func bringForwardTitle(app: String, reason: String) -> String {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "This step needs \(app) in front. Bring it forward?" }
+        let clause = trimmed.hasSuffix(".") || trimmed.hasSuffix("?") || trimmed.hasSuffix("!") ? trimmed : "\(trimmed)."
+        return "This step needs \(app) in front: \(clause) Bring it forward?"
+    }
+
     /// "3 of 4" for the zero-based `index`.
     static func progress(index: Int, count: Int) -> String {
         "\(min(index + 1, max(count, 1))) of \(max(count, 1))"
@@ -61,6 +84,14 @@ enum HUDCopy {
         case .failed(let reason): nonEmpty(reason) ?? "Couldn't finish."
         case .stopped(let message): nonEmpty(message) ?? "Stopped."
         }
+    }
+
+    /// Outcome line, using "Done in <app>." when a background task finishes without a custom summary.
+    static func outcome(_ outcome: Outcome, backgroundApp: String?) -> String {
+        if case .done(let summary) = outcome, let app = nonEmpty(backgroundApp), nonEmpty(summary) == nil {
+            return doneInBackground(app: app)
+        }
+        return Self.outcome(outcome)
     }
 
     /// "Your turn · Click Mask"

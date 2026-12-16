@@ -25,6 +25,11 @@ enum ScreenGeometry {
         rect.offsetBy(dx: -screen.minX, dy: -screen.minY)
     }
 
+    /// `point` (global) in the coordinates of a top-left-origin view that covers `screen` (global), as SwiftUI draws.
+    static func local(_ point: CGPoint, inScreen screen: CGRect) -> CGPoint {
+        CGPoint(x: point.x - screen.minX, y: point.y - screen.minY)
+    }
+
     /// Indexes of the screens (global frames) that `rect` overlaps.
     static func screens(touching rect: CGRect, in screens: [CGRect]) -> [Int] {
         screens.indices.filter { screens[$0].intersects(rect) }
