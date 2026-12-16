@@ -38,6 +38,8 @@ final class Listener {
 
     /// The open mic is speaking to ElevenLabs now (nothing is sent while nobody speaks).
     private(set) var streaming = false
+    /// Total transmitted Scribe audio seconds (microphone + computer audio) in this session.
+    private(set) var scribeSeconds: Double = 0
 
     var micLive: Bool { state.micLive }
     var partialTranscript: String { state.partial }
@@ -124,6 +126,12 @@ final class Listener {
             for await event in ears.soundEvents {
                 guard let self else { return }
                 self.handleSoundEvent(event)
+            }
+        }
+        Task { [weak self, ears] in
+            for await usage in ears.usage {
+                guard let self else { return }
+                self.scribeSeconds = usage.totalSeconds
             }
         }
         syncSoundTriggers()

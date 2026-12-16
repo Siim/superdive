@@ -71,6 +71,8 @@ public actor CodexAppServer {
     private(set) var launches = 0
     /// The methods of the server's requests that were declined, oldest first.
     private(set) var declined: [String] = []
+    /// Most recent sanitized rate-limit status received from `account/rateLimits/updated`.
+    private(set) var lastRateLimit: RateLimitStatus?
 
     /// stdout carries every notification for the whole app run, so its cap is far above anything a run writes.
     static let maxOutputBytes = 1 << 40
@@ -365,7 +367,14 @@ public actor CodexAppServer {
         guard generation == self.generation, let object = HarnessJSON.objectAllowingLoneSurrogates(line) else { return }
         if let method = object["method"] as? String {
             if let id = object["id"], !(id is NSNull) { return decline(method, id: id) }
-            guard let params = object["params"] as? [String: Any], let thread = params["threadId"] as? String,
+            guard let params = object["params"] as? [String: Any] else { return }
+            if method == "account/rateLimits/updated" {
+                guard let status = CodexProtocol.rateLimit(in: params) else { return }
+                lastRateLimit = status
+                for sink in threads.values { sink.yield(.rateLimit(status)) }
+                return
+            }
+            guard let thread = params["threadId"] as? String,
                   let sink = threads[thread], let event = CodexProtocol.event(method: method, params: params) else { return }
             sink.yield(event)
         } else if let id = HarnessJSON.int(object["id"]) {
@@ -428,6 +437,8 @@ enum CodexEvent: Sendable, Equatable {
     case completed(turn: String, status: String, error: CodexTurnError?, text: String?)
     /// `thread/tokenUsage/updated`: the latest model request's usage.
     case usage(turn: String, CodexUsage)
+    /// `account/rateLimits/updated`: sanitized quota windows and limit-reached state.
+    case rateLimit(RateLimitStatus)
     /// The server process is gone, and with it every thread on it.
     case serverEnded(CodexAppServer.End)
 }
@@ -505,7 +516,7 @@ enum CodexProtocol {
     /// Notifications Superdive never reads. `item/started` and `item/completed` would echo every screenshot back.
     static let optOut = [
         "item/started", "item/completed", "thread/started", "thread/status/changed", "mcpServer/startupStatus/updated",
-        "account/updated", "account/rateLimits/updated", "remoteControl/status/changed", "hook/started",
+        "account/updated", "remoteControl/status/changed", "hook/started",
         "hook/completed", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded",
         "item/reasoning/textDelta",
     ]
@@ -634,6 +645,28 @@ enum CodexProtocol {
         default:
             return nil
         }
+    }
+
+    /// Parses `account/rateLimits/updated` into a sanitized `RateLimitStatus`, keeping only percentages, window
+    /// lengths, reset epochs and limit-reached state; never account IDs, plan names, credits or raw text.
+    static func rateLimit(in params: [String: Any]) -> RateLimitStatus? {
+        guard let snapshot = (params["rateLimits"] ?? params["rate_limits"]) as? [String: Any] else { return nil }
+        func window(_ value: Any?) -> RateLimitWindow? {
+            guard let object = value as? [String: Any],
+                  let used = HarnessJSON.double(object["usedPercent"] ?? object["used_percent"]) else { return nil }
+            let minutes = HarnessJSON.int(object["windowDurationMins"] ?? object["window_duration_mins"])
+            let resetsAt = HarnessJSON.int(object["resetsAt"] ?? object["resets_at"])
+            return RateLimitWindow(usedPercent: Int(used.rounded()),
+                                   windowMinutes: minutes.flatMap { $0 > 0 ? $0 : nil },
+                                   resetsAt: resetsAt.flatMap { $0 > 0 ? $0 : nil })
+        }
+        let primary = window(snapshot["primary"])
+        let secondary = window(snapshot["secondary"])
+        let spendReached = (snapshot["spendControlReached"] ?? snapshot["spend_control_reached"]) as? Bool == true
+        let reachedType = (snapshot["rateLimitReachedType"] ?? snapshot["rate_limit_reached_type"]) as? String
+        let limitReached = spendReached || (reachedType?.isEmpty == false)
+        guard primary != nil || secondary != nil || limitReached else { return nil }
+        return RateLimitStatus(harness: .codex, primary: primary, secondary: secondary, limitReached: limitReached)
     }
 
     /// stderr as classification reads it: without ANSI colours and log timestamps, whose digits ("…:12.401Z") could

@@ -8,6 +8,7 @@ import enum SuperdiveCore.StepKind
 import enum SuperdiveCore.Outcome
 import struct SuperdiveCore.Usage
 import enum SuperdiveCore.ConfirmMode
+import struct SuperdiveCore.RateLimitStatus
 import enum SuperdiveCore.VoiceMode
 
 /// What the HUD is showing.
@@ -109,6 +110,13 @@ enum OrbAction: Equatable, Hashable, Sendable {
     }
 }
 
+/// A sanitized harness rate-limit notice shown below the strip (e.g. Codex `account/rateLimits/updated`).
+struct RateLimitNotice: Equatable, Sendable {
+    var status: RateLimitStatus
+    var message: String
+    var isWarning: Bool
+}
+
 /// The part of the HUD below the strip, when there is one.
 enum HUDCard: Equatable, Sendable {
     /// The request, the plan list (when expanded) and the correction field.
@@ -139,8 +147,12 @@ final class HUDModel {
     private(set) var review: ReviewSummary?
     private(set) var countdown: (deadline: Date, total: Double)?
     private(set) var teachLabel: String?
-    /// Where the task's time went and its Jev usage, for the debug strip.
+    /// Where the task's time went and its Jev/Brain usage, for the debug strip.
     private(set) var stats = TaskStats()
+    /// Latest Codex (or other harness) rate-limit notice, shown in a dismissible banner.
+    private(set) var rateLimitNotice: RateLimitNotice?
+    /// Active long-session reminder when computer-audio listening or the session mic exceeds the threshold.
+    private(set) var sessionReminder: SessionReminder?
     private(set) var planUpdated = false
     private(set) var hasAnnotation = false
 
@@ -186,10 +198,16 @@ final class HUDModel {
     @ObservationIgnored var onReset: () -> Void = {}
 
     @ObservationIgnored private var debouncer = StatusDebouncer()
+    @ObservationIgnored private var reminderTracker: SessionReminderTracker
+    @ObservationIgnored private let now: @Sendable () -> ContinuousClock.Instant
+    @ObservationIgnored private let dateNow: @Sendable () -> Date
+    @ObservationIgnored var rateLimitNoticeDuration: Duration = .seconds(8)
     @ObservationIgnored private var flushTask: Task<Void, Never>?
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
     @ObservationIgnored private var planUpdatedTask: Task<Void, Never>?
+    @ObservationIgnored private var rateLimitTask: Task<Void, Never>?
+    @ObservationIgnored private var reminderTask: Task<Void, Never>?
     @ObservationIgnored private var lastAnnounced: HUDPhase = .hidden
     @ObservationIgnored private var lastRequest: String?
     /// Hold to talk (`talkPressed`, `talkReleased`).
@@ -212,10 +230,17 @@ final class HUDModel {
     /// Double-Escape state while the HUD's text field is open (1.0 s window, matching `TakeoverFilter`).
     @ObservationIgnored private var composeEscape = ComposeEscape()
 
-    init(session: any SessionController, settings: SettingsStore) {
+    init(session: any SessionController, settings: SettingsStore,
+         reminderThreshold: Duration = SessionReminderTracker.defaultThreshold,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+         dateNow: @escaping @Sendable () -> Date = { Date() }) {
         self.session = session
         self.settings = settings
+        self.reminderTracker = SessionReminderTracker(threshold: reminderThreshold)
+        self.now = now
+        self.dateNow = dateNow
         observeChanges { [weak self] in self?.announcePhase() }
+        observeChanges { [weak self] in self?.syncSessionReminder() }
         session.onDraftReturned = { [weak self] in self?.draftReturned($0) }
         session.onStop = { [weak self] in self?.sessionStopped() }
     }
@@ -282,13 +307,15 @@ final class HUDModel {
         }
     }
 
+    var hasBanner: Bool { sessionReminder != nil || rateLimitNotice != nil }
+
     /// What the orb shows for the current phase, or nil when the panel must show in full: the user's turn (a review,
     /// a pause that came by itself, a teach step, the text field, a correction by voice), the words of a request being
     /// spoken or a notice, a failure and an answer to read.
     var orbState: OrbState? {
         // Telling a running task what to change, in the field or by voice, is the user's turn: Stop, Resume, the plan and
-        // what they're saying stay in sight.
-        if isComposing { return nil }
+        // what they're saying stay in sight. A rate-limit notice or long-session reminder expands the panel too.
+        if isComposing || hasBanner { return nil }
         // At rest: the ring while the open mic listens on through a stop or a plain Done.
         let rest: OrbState = session.micLive ? .listening : .idle
         switch phase {
@@ -346,6 +373,7 @@ final class HUDModel {
     /// 400 pt for everything about a task (its strip, plan, review card and answer). It grows downward from the top.
     var width: CGFloat {
         if showsOrb { return HUDMetrics.orbSize }
+        if hasBanner { return HUDMetrics.taskWidth }
         switch phase {
         case .composing, .hidden, .idle: return HUDMetrics.stripWidth
         case .listening where !isTaskActive: return HUDMetrics.stripWidth
@@ -354,7 +382,7 @@ final class HUDModel {
     }
 
     var isRounded: Bool {
-        showsOrb || (card == nil && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2)
+        showsOrb || (card == nil && !hasBanner && !settings.app.showDebugStrip && contentHeight <= HUDMetrics.stripHeight + 2)
     }
 
     var outcomeText: String { outcome.map(HUDCopy.outcome) ?? "" }
@@ -438,8 +466,10 @@ final class HUDModel {
             reply = text
         case .confirm(let step):
             showReview(for: step)
-        case .timing, .usage, .note:
+        case .timing, .usage, .brainUsage, .note:
             break
+        case .rateLimit(let status):
+            showRateLimit(status)
         case .venue, .agentCursor, .preview:
             // Background mode (BG7 and BG9 wire these); the Pilot doesn't emit them yet.
             break
@@ -511,6 +541,7 @@ final class HUDModel {
         outcome = nil
         teachLabel = nil
         stats = TaskStats()
+        dismissRateLimitNotice()
         planExpanded = expandsPlanByDefault
         hasAnnotation = false
         dismissed = false
@@ -587,9 +618,94 @@ final class HUDModel {
         flushTask?.cancel()
         dismissed = true
         hideTask?.cancel()
+        dismissRateLimitNotice()
         debouncer.reset()
         shownState = nil
         onReset()
+    }
+
+    // MARK: Rate-limit notices & long-session reminders
+
+    private func showRateLimit(_ status: RateLimitStatus) {
+        let message = HUDCopy.rateLimit(status, now: dateNow())
+        let isWarning = status.limitReached || (status.maxUsedPercent ?? 0) >= 80
+        let notice = RateLimitNotice(status: status, message: message, isWarning: isWarning)
+        let changed = rateLimitNotice != notice
+        rateLimitNotice = notice
+        if changed { Announcer.announce(message) }
+        rateLimitTask?.cancel()
+        rateLimitTask = nil
+        guard autoHides else { return }
+        let duration = rateLimitNoticeDuration
+        rateLimitTask = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self, self.rateLimitNotice == notice else { return }
+            self.rateLimitNotice = nil
+        }
+    }
+
+    func dismissRateLimitNotice() {
+        rateLimitTask?.cancel()
+        rateLimitTask = nil
+        rateLimitNotice = nil
+    }
+
+    /// Re-evaluates the 30-minute listening reminder against the current sensor state and clock.
+    func checkSessionReminder() {
+        let previous = sessionReminder
+        let next = reminderTracker.check(at: now())
+        applySessionReminder(next, previous: previous)
+        scheduleSessionReminder()
+    }
+
+    /// Dismisses the active listening reminder; if the sensor stays on, it reminds again after another threshold.
+    func dismissSessionReminder() {
+        reminderTracker.dismiss(at: now())
+        sessionReminder = nil
+        scheduleSessionReminder()
+    }
+
+    /// Turns off whichever sensor(s) triggered the active listening reminder.
+    func stopRemindedSensors() {
+        guard let reminder = sessionReminder else { return }
+        switch reminder.kind {
+        case .computerAudio:
+            settings.app.listenToComputerAudio = false
+        case .microphone:
+            session.setMicMuted(true)
+        case .both:
+            session.setMicMuted(true)
+            settings.app.listenToComputerAudio = false
+        }
+        reminderTracker.dismiss(at: now())
+        sessionReminder = nil
+        scheduleSessionReminder()
+    }
+
+    private func syncSessionReminder() {
+        let previous = sessionReminder
+        let next = reminderTracker.update(micLive: session.micLive, computerAudioOn: session.computerAudioOn, at: now())
+        applySessionReminder(next, previous: previous)
+        scheduleSessionReminder()
+    }
+
+    private func applySessionReminder(_ next: SessionReminder?, previous: SessionReminder?) {
+        if sessionReminder != next { sessionReminder = next }
+        guard let next, next.kind != previous?.kind else { return }
+        sessionOpen = true
+        Announcer.announce(HUDCopy.sessionReminder(next))
+    }
+
+    private func scheduleSessionReminder() {
+        reminderTask?.cancel()
+        reminderTask = nil
+        guard let deadline = reminderTracker.nextDeadline else { return }
+        let delay = max(.zero, now().duration(to: deadline))
+        reminderTask = Task { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard !Task.isCancelled, let self else { return }
+            self.checkSessionReminder()
+        }
     }
 
     /// Runs the task again as it last ran, with its corrections. Voice that failed before a request was heard has none:

@@ -91,6 +91,10 @@ public actor AntigravityBrain: HarnessBrain {
     }
 
     public func plan(_ request: BrainRequest) async throws -> Plan {
+        try await planDetailed(request).plan
+    }
+
+    public func planDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?) {
         do {
             try ClaudeCodeBrain.checkModel(model)
             let cli = Self.cli(home)
@@ -104,12 +108,12 @@ public actor AntigravityBrain: HarnessBrain {
                 environment: Self.environment(await runner.environment(), hub: hub), workingDirectory: workspace.cwd,
                 timeout: min(timeout, .seconds(20)), maxOutputBytes: 1 << 20))
             let conversation = try Self.conversationID(result, model: model)
-            let content = try await Self.pollReply(at: Self.transcript(home, conversation: conversation), until: deadline,
-                                                   every: pollInterval, model: model)
+            let (content, usage) = try await Self.pollReplyDetailed(
+                at: Self.transcript(home, conversation: conversation), until: deadline, every: pollInterval, model: model)
             guard let object = HarnessJSON.extractObject(content) else {
                 throw SuperdiveError.invalidOutput("Antigravity answered without a plan.")
             }
-            return try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps)
+            return (try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps), usage)
         } catch {
             throw HarnessErrors.map(error, kind: kind)
         }
@@ -168,13 +172,36 @@ public actor AntigravityBrain: HarnessBrain {
         return .pending
     }
 
+    /// Token usage from the first completed `PLANNER_RESPONSE` in `text`, or nil when absent.
+    static func usage(inTranscript text: String) -> BrainUsage? {
+        for line in text.split(separator: "\n") {
+            guard let step = HarnessJSON.object(line), step["source"] as? String == "MODEL",
+                  step["type"] as? String == "PLANNER_RESPONSE", step["status"] as? String == "DONE",
+                  (step["tool_calls"] as? [Any] ?? []).isEmpty,
+                  !(step["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let input = HarnessJSON.int(step["input_tokens"])
+            let cacheRead = HarnessJSON.int(step["cache_read_tokens"])
+            let output = HarnessJSON.int(step["output_tokens"])
+            guard input != nil || cacheRead != nil || output != nil else { return nil }
+            return BrainUsage(inputTokens: (input ?? 0) + (cacheRead ?? 0),
+                              outputTokens: output ?? 0,
+                              cachedInputTokens: cacheRead ?? 0)
+        }
+        return nil
+    }
+
     /// Polls the transcript every `interval` until the reply is done or `deadline` passes.
     static func pollReply(at url: URL, until deadline: ContinuousClock.Instant, every interval: Duration,
                           model: String) async throws -> String {
+        try await pollReplyDetailed(at: url, until: deadline, every: interval, model: model).content
+    }
+
+    static func pollReplyDetailed(at url: URL, until deadline: ContinuousClock.Instant, every interval: Duration,
+                                  model: String) async throws -> (content: String, usage: BrainUsage?) {
         while true {
             if let text = CodexBrain.readSmallFile(url, limit: 16 << 20) {
                 switch state(ofTranscript: text) {
-                case .reply(let content): return content
+                case .reply(let content): return (content, usage(inTranscript: text))
                 case .failed(let message):
                     throw HarnessErrors.classify(message, kind: .antigravity, model: model, markers: .antigravity)
                 case .pending: break

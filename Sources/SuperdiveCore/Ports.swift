@@ -170,12 +170,18 @@ public struct TaskRecap: Sendable, Equatable {
 /// The frontier model behind a harness (Claude Code, Codex, Antigravity).
 public protocol Brain: Sendable {
     func plan(_ request: BrainRequest) async throws -> Plan
+    /// Plans and returns the turn's reported token usage when available. Defaults to delegating to `plan(_:)`.
+    func planDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?)
     /// A session for one task. Harnesses that stream (Claude Code) return steps as they are written and keep
     /// context across turns; the default wraps `plan` in one burst per turn.
     func open() async -> any BrainSession
 }
 
 extension Brain {
+    public func planDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?) {
+        (try await plan(request), nil)
+    }
+
     public func open() async -> any BrainSession { OneShotSession(brain: self) }
 }
 

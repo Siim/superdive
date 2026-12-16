@@ -43,6 +43,10 @@ public actor ClaudeSession: BrainSession {
     /// The `subtype` of each result an interrupted turn absorbed, oldest first: `error_during_execution` when the
     /// interrupt stopped it mid-answer, `success` when it came too late. For diagnostics and tests.
     private(set) var interruptedResults: [String] = []
+    /// Token usage of the latest turn whose `result` event reported it.
+    public private(set) var lastUsage: BrainUsage?
+    /// Asynchronous usage updates reported by Claude Code (`result` events). Finishes on `close()` or process end.
+    public nonisolated let telemetry: AsyncStream<BrainTelemetry>
 
     private let process: any RunningProcess
     private let workspace: HarnessWorkspace
@@ -51,6 +55,9 @@ public actor ClaudeSession: BrainSession {
     private let interruptTimeout: Duration
     private let maxSteps: Int
     private let replanImageMaxSide: Int
+    private let telemetrySink: AsyncStream<BrainTelemetry>.Continuation
+    private var telemetryWaiters: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var nextTelemetryWaiter = 0
     private var reader: Task<Void, Never>?
     /// Turns whose message was written and whose result hasn't arrived, oldest first. Stream events belong to the
     /// head. A turn that already ended (end line, failure, superseded, dropped) stays queued to absorb the rest of
@@ -141,12 +148,16 @@ public actor ClaudeSession: BrainSession {
         self.maxSteps = maxSteps
         self.replanImageMaxSide = replanImageMaxSide
         (commands, commandSink) = AsyncStream.makeStream(of: Command.self)
+        (telemetry, telemetrySink) = AsyncStream.makeStream(of: BrainTelemetry.self, bufferingPolicy: .unbounded)
     }
 
     /// Ends the process when the session is released without `close()`, e.g. while a dropped turn is still being
     /// absorbed: nothing that absorbs output holds the session.
     isolated deinit {
         commandSink.finish()
+        telemetrySink.finish()
+        for waiter in telemetryWaiters.values { waiter.resume() }
+        telemetryWaiters.removeAll()
         for turn in queue {
             turn.stopTimers()
             turn.continuation?.finish(throwing: CancellationError())
@@ -202,6 +213,39 @@ public actor ClaudeSession: BrainSession {
         }
     }
 
+    /// Waits briefly after a completed turn for trailing `result` usage metadata before closing.
+    public func drainTelemetry(within timeout: Duration) async {
+        guard !closed, failure == nil, !queue.isEmpty, timeout > .zero else { return }
+        nextTelemetryWaiter += 1
+        let token = nextTelemetryWaiter
+        let timer = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            await self?.wakeTelemetryWaiter(token)
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if closed || failure != nil || queue.isEmpty || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    telemetryWaiters[token] = continuation
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in await self?.wakeTelemetryWaiter(token) }
+        }
+        timer.cancel()
+    }
+
+    private func wakeTelemetryWaiter(_ token: Int) {
+        telemetryWaiters.removeValue(forKey: token)?.resume()
+    }
+
+    private func wakeTelemetryWaiters() {
+        let waiters = Array(telemetryWaiters.values)
+        telemetryWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
     /// Ends the process and removes its working folder. Open turns end with `CancellationError`; dropped turns
     /// still being absorbed are let go.
     public func close() async {
@@ -212,6 +256,8 @@ public actor ClaudeSession: BrainSession {
             finish(turn, throwing: CancellationError())
         }
         queue = []
+        wakeTelemetryWaiters()
+        telemetrySink.finish()
         reader?.cancel()
         process.closeStdin()
         process.terminate()
@@ -402,6 +448,14 @@ public actor ClaudeSession: BrainSession {
         turn.interruptTimer?.cancel()
         turn.interruptTimer = nil
         if turn.interrupted { interruptedResults.append(object["subtype"] as? String ?? "") }
+        if let usage = ClaudeCodeBrain.usage(in: object) {
+            let isError = (object["is_error"] as? Bool ?? false) || ((object["subtype"] as? String ?? "success") != "success")
+            if !isError || usage.inputTokens > 0 || usage.outputTokens > 0 {
+                lastUsage = usage
+                telemetrySink.yield(.usage(usage, duration: ClaudeCodeBrain.duration(in: object)))
+            }
+        }
+        if queue.isEmpty { wakeTelemetryWaiters() }
         guard turn.continuation != nil else { return } // already ended, failed, superseded or dropped
         if let error = ClaudeCodeBrain.resultError(object, stderr: process.stderr(), model: model) {
             return finish(turn, throwing: error)
@@ -438,6 +492,8 @@ public actor ClaudeSession: BrainSession {
             finish(turn, throwing: error)
         }
         queue = []
+        wakeTelemetryWaiters()
+        telemetrySink.finish()
     }
 
     private func timedOut(_ id: Int) async {

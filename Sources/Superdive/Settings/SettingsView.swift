@@ -29,7 +29,7 @@ struct SettingsView: View {
                     ThresholdsView(settings: settings)
                 }
                 Toggle("Show the debug strip in the HUD", isOn: $settings.app.showDebugStrip)
-                    .help("Last decision's observe, reflex and act times, the Brain's wait for its first step, and the task's Jev usage")
+                    .help("Last decision's observe, reflex and act times, Brain wait, time and tokens, Jev usage, and Scribe audio seconds")
             }
         }
         .formStyle(.grouped)

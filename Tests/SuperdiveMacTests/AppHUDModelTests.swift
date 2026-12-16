@@ -29,6 +29,7 @@ final class HUDTestSession: SessionController {
     var carried = ""
     var screenObserved = false
     var computerAudioOn = false
+    var scribeSeconds: Double = 0
     var hasTask = false
     var tasksStarted = 0
     var checkingSentences = false
