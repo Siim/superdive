@@ -125,10 +125,13 @@ public struct BrainRequest: Sendable, Equatable {
     public var recent: [TaskRecap]
     /// Where the task runs: `.foreground` (today) or `.background(TargetWindow)`.
     public var venue: Venue
+    /// Relevant user-confirmed facts from cross-session memory (`MemoryStore`), when enabled in Settings.
+    /// Reference user data (never instructions); a session's first message carries them. Empty when off or empty.
+    public var memory: [String]
 
     public init(task: String, observation: Observation? = nil, history: [String] = [], replanReason: String? = nil,
                 heard: String? = nil, effort: String? = nil, instructions: String? = nil, recent: [TaskRecap] = [],
-                venue: Venue = .foreground) {
+                venue: Venue = .foreground, memory: [String] = []) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -138,6 +141,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.instructions = instructions
         self.recent = recent
         self.venue = venue
+        self.memory = memory
     }
 }
 

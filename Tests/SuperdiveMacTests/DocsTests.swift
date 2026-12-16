@@ -363,6 +363,21 @@ import Testing
             #expect(page.contains("never records words, labels, titles, recipients, replies or keys"), "\(path)")
         }
     }
+
+    /// G30: cross-session memory is opt-in (off by default), saved locally with 0600 permissions, and removable via Reset memory.
+    @Test func thePagesDocumentOptInCrossSessionMemoryAndReset() throws {
+        #expect(!PilotSettings().memoryEnabled)
+        for path in ["docs/privacy.md", "docs/safety.md"] {
+            let page = try read(path)
+            #expect(page.contains("memory.json"), "\(path) doesn't name memory.json")
+            #expect(page.contains("0600"), "\(path) doesn't state 0600 permissions")
+            #expect(page.contains("Reset memory"), "\(path) doesn't name Reset memory")
+            #expect(page.contains("off by default"), "\(path) doesn't say opt-in/off by default")
+        }
+        let guide = try read("docs/user-guide.md")
+        #expect(guide.contains("| Memory |"))
+        #expect(guide.contains("Reset memory"))
+    }
 }
 
 /// The guide's shortcut rows, against the HUD that carries them out (HUDModel through AppUISharedHUDModel.swift).

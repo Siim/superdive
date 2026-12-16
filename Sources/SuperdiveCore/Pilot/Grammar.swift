@@ -10,6 +10,19 @@ public enum Command: Sendable, Equatable {
     case point(String)
     case clearDrawings
     case restyle(TextStyleChange)
+    case remember(String)
+    case forget(String)
+    case resetMemory
+
+    /// The memory command represented by this command, when it is one.
+    public var memoryCommand: MemoryCommand? {
+        switch self {
+        case .remember(let fact): .remember(fact)
+        case .forget(let query): .forget(query)
+        case .resetMemory: .reset
+        default: nil
+        }
+    }
 
     /// The single step this command runs as.
     public var step: Step {
@@ -22,6 +35,9 @@ public enum Command: Sendable, Equatable {
         case .point(let target): Step(kind: .point, target: target, text: target)
         case .clearDrawings: Step(kind: .clearDrawings)
         case .restyle(let change): Step(kind: .restyle, text: change.canonicalSpec)
+        case .remember: Step(kind: .say, text: "Saved to memory.")
+        case .forget: Step(kind: .say, text: "Updated memory.")
+        case .resetMemory: Step(kind: .say, text: "Memory cleared.")
         }
     }
 }
@@ -32,6 +48,13 @@ public enum Grammar {
         let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
         // Typed text keeps its case, so read it from the original before normalising.
         if let text = typedText(original) { return .type(text) }
+        if let memory = memoryCommand(original) {
+            switch memory {
+            case .remember(let fact): return .remember(fact)
+            case .forget(let query): return .forget(query)
+            case .reset: return .resetMemory
+            }
+        }
         let text = normalize(original)
         guard !text.isEmpty else { return nil }
         // Restyle commands stay local (including compound color + background/size pairs like "text white and background navy").
@@ -84,6 +107,124 @@ public enum Grammar {
     }
 
     // MARK: - Pieces
+
+    /// Explicit cross-session memory commands: `"remember my work email is x@y"`, `"remember that …"`,
+    /// `"forget my work email"`, `"forget everything"`, `"clear memory"`, `"reset memory"`.
+    /// Never matches typed-text commands (`"type: …"`) or correction requests (`"Task: …"`).
+    public static func memoryCommand(_ request: String) -> MemoryCommand? {
+        let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !original.isEmpty, typedText(original) == nil else { return nil }
+        let normalized = normalize(original)
+        guard !normalized.isEmpty else { return nil }
+
+        if resetMemoryPhrases.contains(normalized) {
+            return .reset
+        }
+
+        let (body, modal) = stripLeadingFillersPreservingCase(original)
+        let endsWithQuestion = original.hasSuffix("?")
+        if endsWithQuestion && !modal { return nil }
+
+        if let fact = stripCaseInsensitive(body, prefixes: ["remember that ", "remember: ", "remember:", "remember, ", "remember "]) {
+            let cleaned = cleanMemoryPayload(fact)
+            let lowered = cleaned.lowercased()
+            guard !cleaned.isEmpty,
+                  !memoryPronouns.contains(lowered),
+                  !memoryInterrogatives.contains(where: { lowered.hasPrefix($0) }),
+                  !hasSequentialJoiner(lowered) else { return nil }
+            return .remember(cleaned)
+        }
+
+        if let query = stripCaseInsensitive(body, prefixes: ["forget that ", "forget about ", "forget: ", "forget:", "forget ",
+                                                             "remove from memory ", "delete from memory "]) {
+            guard !isCompound(normalized) else { return nil }
+            let cleaned = cleanMemoryPayload(query)
+            let lowered = cleaned.lowercased()
+            guard !cleaned.isEmpty, !memoryPronouns.contains(lowered) else { return nil }
+            if resetMemoryTargets.contains(lowered) { return .reset }
+            return .forget(cleaned)
+        }
+
+        return nil
+    }
+
+    private static let resetMemoryPhrases: Set<String> = [
+        "forget everything", "forget all", "forget all memories", "forget all my memories",
+        "forget everything you know", "forget everything you remember", "forget everything about me",
+        "clear memory", "clear my memory", "clear all memory", "clear all memories", "clear your memory",
+        "reset memory", "reset my memory", "reset your memory",
+        "wipe memory", "wipe my memory", "erase memory", "erase my memory",
+        "delete all memories", "delete my memory", "delete all memory",
+    ]
+
+    private static let resetMemoryTargets: Set<String> = [
+        "everything", "all", "all memories", "all my memories", "my memory", "memory",
+        "everything you know", "everything you remember", "everything about me",
+    ]
+
+    private static let memoryPronouns: Set<String> = [
+        "it", "that", "this", "me", "them", "these", "those", "about it", "about that", "about this",
+    ]
+
+    private static let memoryInterrogatives = [
+        "what ", "when ", "where ", "who ", "why ", "how ", "if ", "whether ",
+    ]
+
+    private static let modalFillers = ["can you ", "could you ", "would you "]
+
+    private static let leadingFillers = [
+        "hey superdive, ", "hey superdive ", "superdive, ", "superdive ", "please ", "can you ", "could you ",
+        "would you ", "go ahead and ", "now ", "ok ", "okay ",
+    ]
+
+    private static func stripLeadingFillersPreservingCase(_ text: String) -> (body: String, modal: Bool) {
+        var value = text.replacingOccurrences(of: "’", with: "'").trimmingCharacters(in: .whitespacesAndNewlines)
+        var modal = false
+        var changed = true
+        while changed {
+            changed = false
+            let lower = value.lowercased()
+            for filler in leadingFillers where lower.hasPrefix(filler) {
+                if modalFillers.contains(filler) { modal = true }
+                value = String(value.dropFirst(filler.count)).trimmingCharacters(in: .whitespaces)
+                changed = true
+                break
+            }
+        }
+        return (value, modal)
+    }
+
+    private static func stripCaseInsensitive(_ text: String, prefixes: [String]) -> String? {
+        let lower = text.lowercased()
+        for prefix in prefixes where lower.hasPrefix(prefix) {
+            let rest = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return rest.isEmpty ? nil : rest
+        }
+        return nil
+    }
+
+    private static func cleanMemoryPayload(_ text: String) -> String {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = value.last, ".!?".contains(last) { value.removeLast() }
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = [", please", " please", ", for me", " for me"]
+        var changed = true
+        while changed {
+            changed = false
+            let lower = value.lowercased()
+            for suffix in suffixes where lower.hasSuffix(suffix) {
+                value = String(value.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+                break
+            }
+        }
+        while let last = value.last, ".!?".contains(last) { value.removeLast() }
+        return unquote(value.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func hasSequentialJoiner(_ lowered: String) -> Bool {
+        [" and then ", " then ", "; ", " after that ", " afterwards "].contains { lowered.contains($0) }
+    }
 
     /// "type hello" / "type: hello" / write "hello" — exact words only.
     static func typedText(_ request: String) -> String? {

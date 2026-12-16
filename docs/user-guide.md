@@ -92,6 +92,7 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "press command N", "hit return" | Presses the keys |
 | "scroll down", "scroll to the top" | Scrolls the front window |
 | "where is Export?", "show me the Wi-Fi menu" | Circles it on screen with a label, without clicking |
+| "remember my work email is …", "forget my work email", "clear memory" | Saves, removes or resets facts in local memory (opt-in in Settings › Memory) |
 
 Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button.
 
@@ -172,6 +173,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Section | Settings |
 |---|---|
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
+| Memory | Opt-in cross-session memory (off by default): remember facts you explicitly ask Superdive to save, inspect or delete individual facts, and **Reset memory** |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity) |
 | Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default). Applies to the next task |
 | Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (24 by default) |

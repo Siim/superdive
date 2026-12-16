@@ -491,6 +491,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.backgroundModeEnabled = true
         custom.allowPrivateBackgroundClicks = true
         custom.alwaysInFrontApps = ["com.example.front"]
+        custom.memoryEnabled = true
         // Every setting differs from its default, so a key the decoder forgets shows up as a mismatch.
         for (changed, original) in zip(Mirror(reflecting: custom).children, Mirror(reflecting: PilotSettings()).children) {
             #expect(String(describing: changed.value) != String(describing: original.value),
@@ -504,6 +505,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         older.removeValue(forKey: "backgroundModeEnabled")
         older.removeValue(forKey: "allowPrivateBackgroundClicks")
         older.removeValue(forKey: "alwaysInFrontApps")
+        older.removeValue(forKey: "memoryEnabled")
         older.removeValue(forKey: "maxTurns")
         older.removeValue(forKey: "runningReminder")
         let decoded = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
@@ -512,6 +514,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         expected.backgroundModeEnabled = false
         expected.allowPrivateBackgroundClicks = false
         expected.alwaysInFrontApps = []
+        expected.memoryEnabled = false
         expected.maxTurns = 20
         expected.runningReminder = .seconds(300)
         #expect(decoded == expected)

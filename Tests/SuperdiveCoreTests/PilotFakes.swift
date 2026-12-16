@@ -288,12 +288,12 @@ struct PilotRig {
     let events = Locked<[PilotEvent]>([])
 
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
-         configure: (inout PilotSettings) -> Void = { _ in }) {
-        self.init(reflexes: reflexes, plans: plans, brain: brain, now: { .now }, configure: configure)
+         memory: (any MemoryStoring)? = nil, configure: (inout PilotSettings) -> Void = { _ in }) {
+        self.init(reflexes: reflexes, plans: plans, brain: brain, memory: memory, now: { .now }, configure: configure)
     }
 
     init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
-         now: @escaping @Sendable () -> ContinuousClock.Instant,
+         memory: (any MemoryStoring)? = nil, now: @escaping @Sendable () -> ContinuousClock.Instant,
          configure: (inout PilotSettings) -> Void = { _ in }) {
         self.reflexes = reflexes
         self.brain = ScriptedBrain(plans)
@@ -304,7 +304,7 @@ struct PilotRig {
         settings.waitTimeout = .milliseconds(80)
         configure(&settings)
         pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain ?? self.brain, hands: hands,
-                                        guardian: guardian, apps: FakeApps()), settings: settings, now: now)
+                                        guardian: guardian, apps: FakeApps(), memory: memory), settings: settings, now: now)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }
