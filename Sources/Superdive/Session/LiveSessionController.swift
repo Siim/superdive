@@ -813,6 +813,8 @@ final class LiveSessionController: SessionController {
     /// The screen locked while a task runs: the action in flight stops at its next event, and the task pauses until the
     /// user unlocks and presses Resume. It never goes on by itself meanwhile, and the HUD says why until then.
     private func screenLocked() {
+        // Whoever unlocks starts afresh: the next task's Brain hears of no earlier ones.
+        if let pilot = engine?.pilot { Task { await pilot.forgetRecentTasks() } }
         guard runner != nil, !stopping, let engine else { return }
         engine.services.brake.engage()
         pausedByLock = true

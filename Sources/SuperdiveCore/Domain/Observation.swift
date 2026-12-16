@@ -95,10 +95,17 @@ public struct Observation: Sendable, Equatable {
     public var frame: Frame
     public var app: AppInfo?
     public var elements: [UIElement]
+    /// The front window's title (a conversation, document or page), for the Brain. Nil when unknown.
+    public var window: String?
+    /// What has the keyboard focus, where typing goes now (never its value), for the Brain. Nil when unknown.
+    public var focus: UIElement?
 
-    public init(frame: Frame, app: AppInfo? = nil, elements: [UIElement] = []) {
+    public init(frame: Frame, app: AppInfo? = nil, elements: [UIElement] = [], window: String? = nil,
+                focus: UIElement? = nil) {
         self.frame = frame
         self.app = app
         self.elements = elements
+        self.window = window
+        self.focus = focus
     }
 }

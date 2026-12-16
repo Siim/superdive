@@ -70,6 +70,10 @@ public actor Pilot {
     private var lastAction: ContinuousClock.Instant?
     private var lastActDuration: Duration = .zero
     private var firedRisky = false
+    /// The tasks that ended in the last `recentWindow`, newest last, at most `recentLimit` (`recentTasks`).
+    private var recent: [(recap: TaskRecap, endedAt: ContinuousClock.Instant)] = []
+    /// This task acted in, or was asked about, a sensitive app (`isSensitive`): its recap keeps no steps or reply.
+    private var touchedSensitive = false
     private var usage = Usage()
     /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
     private var taskEffort: String?
@@ -325,7 +329,8 @@ public actor Pilot {
         }
         let (task, deep) = Self.deepRequest(trimmed)
         let request = BrainRequest(task: task, observation: observation, heard: heard,
-                                   effort: deep ? settings.deepEffort : nil, instructions: instructions)
+                                   effort: deep ? settings.deepEffort : nil, instructions: instructions,
+                                   recent: recentTasks())
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: request.effort != nil, emit: emitter)
         let look = TurnLook(frame: observation.frame, window: await windowFrame)
@@ -388,6 +393,50 @@ public actor Pilot {
         return candidate.feed
     }
 
+    // MARK: - Recent tasks
+
+    /// How many ended tasks the next ones hear of, and for how long.
+    static let recentLimit = 3
+    static let recentWindow: Duration = .seconds(600)
+
+    /// The tasks that ended in the last `recentWindow`, oldest first, each with how long ago (`TaskRecap.secondsAgo`).
+    func recentTasks(now: ContinuousClock.Instant = .now) -> [TaskRecap] {
+        recent.removeAll { $0.endedAt.duration(to: now) > Self.recentWindow }
+        return recent.map { entry in
+            var recap = entry.recap
+            recap.secondsAgo = Int(entry.endedAt.duration(to: now).components.seconds)
+            return recap
+        }
+    }
+
+    /// Forgets every ended task (the screen locked: whoever unlocks starts afresh).
+    public func forgetRecentTasks() {
+        recent.removeAll()
+    }
+
+    /// Keeps `request`, which just ended with `outcome`, for the next tasks' Brain. A task the user stopped keeps no
+    /// steps or reply, nor does one that touched a sensitive app (a password manager, a terminal): only what was asked
+    /// and how it ended.
+    private func remember(_ request: String, outcome: Outcome) {
+        var recap = TaskRecap(request: request, outcome: "done", app: taskApp?.name, window: focus?.window)
+        var keepsDetail = !touchedSensitive && !isSensitive(taskApp, owners: [])
+        switch outcome {
+        case .done(let reply): recap.reply = reply
+        case .failed(let reason): recap.outcome = "failed: " + reason
+        case .stopped:
+            recap.outcome = "stopped by the user"
+            keepsDetail = false
+        }
+        if keepsDetail {
+            recap.steps = history.filter { $0.hasPrefix("Done: ") }.map { String($0.dropFirst(6)) }
+                .suffix(BrainPrompt.maxRecentSteps).map { $0 }
+        } else {
+            recap.reply = nil
+        }
+        recent.append((recap, .now))
+        if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
+    }
+
     // MARK: - Task
 
     private func drive(_ request: String) async -> Outcome {
@@ -397,6 +446,7 @@ public actor Pilot {
         pausedSince = paused ? startedAt : nil
         lastAction = nil
         firedRisky = false
+        touchedSensitive = false
         usage = Usage()
         pauseCount = 0
         // No look yet, or one planned ahead (`prepare`) before the task: stale only should the task begin paused.
@@ -424,6 +474,7 @@ public actor Pilot {
         await notePlace()
         let outcome = await plan(request)
         await endConversation()
+        remember(request, outcome: outcome)
         return outcome
     }
 
@@ -511,12 +562,18 @@ public actor Pilot {
         }
     }
 
-    /// The screen as the Brain sees it: a frame after the last action, the frontmost app and a capped AX summary.
+    /// The screen as the Brain sees it: a frame after the last action, the frontmost app, a capped AX summary, and where
+    /// the user is in it: the front window's title and what has the keyboard focus (where typing goes now). Live: in
+    /// T3 Code, "write a prompt that …" needed the user to say where, since nothing told the Brain the prompt box had
+    /// the focus.
     private func brainObservation(after: ContinuousClock.Instant?, detail: FrameDetail) async -> Observation? {
         var observation = try? await ports.eyes.observe(after: after, detail: detail)
         if observation != nil {
-            observation?.elements = await ports.accessibility.summary(limit: 120)
-            if observation?.app == nil { observation?.app = await ports.accessibility.frontmostApp() }
+            let accessibility = ports.accessibility
+            observation?.elements = await accessibility.summary(limit: 120)
+            if observation?.app == nil { observation?.app = await accessibility.frontmostApp() }
+            observation?.window = await accessibility.focusedWindowTitle()
+            observation?.focus = await accessibility.focusedElement()
         }
         return observation
     }
@@ -553,7 +610,7 @@ public actor Pilot {
         }
         turns += 1
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
-                                   heard: heard, effort: effort, instructions: instructions)
+                                   heard: heard, effort: effort, instructions: instructions, recent: recentTasks())
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)
@@ -2151,6 +2208,7 @@ public actor Pilot {
     private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [], explicitly: Bool = false,
                          explicitOnly: Bool) async throws -> Bool {
         let sensitive = explicitly || isSensitive(app, owners: owners)
+        if sensitive { touchedSensitive = true }
         guard risky || sensitive else { return true }
         // The Guard sees a step only once its whole turn has arrived: a turn cut off mid-plan re-plans instead.
         if let feed {
