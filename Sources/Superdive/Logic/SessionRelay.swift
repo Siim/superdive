@@ -118,4 +118,10 @@ enum Correction {
         lines += corrections.map { "Correction (follow this where it differs from the task): \($0)" }
         return lines.joined(separator: "\n")
     }
+
+    /// What the user asked, in their words only, as the next tasks hear of it (`Pilot.run`'s `asked`): never the done
+    /// steps `request` lists, which may quote what was typed.
+    static func asked(original: String, corrections: [String]) -> String {
+        corrections.isEmpty ? original : original + " (then: " + corrections.joined(separator: "; ") + ")"
+    }
 }

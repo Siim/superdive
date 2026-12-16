@@ -70,10 +70,27 @@ public actor Pilot {
     private var lastAction: ContinuousClock.Instant?
     private var lastActDuration: Duration = .zero
     private var firedRisky = false
+    /// An ended task as kept for the next ones (`remember`).
+    private struct Remembered {
+        var recap: TaskRecap
+        var endedAt: ContinuousClock.Instant
+        /// The run it ended (`runSerial`), whether it touched a sensitive app, and whether it was stopped: a correction
+        /// takes the place of the run it replaced (`remember`).
+        var run: Int
+        var sensitive: Bool
+        var stopped: Bool
+    }
+
     /// The tasks that ended in the last `recentWindow`, newest last, at most `recentLimit` (`recentTasks`).
-    private var recent: [(recap: TaskRecap, endedAt: ContinuousClock.Instant)] = []
-    /// This task acted in, or was asked about, a sensitive app (`isSensitive`): its recap keeps no steps or reply.
+    private var recent: [Remembered] = []
+    /// Counts runs (`drive`).
+    private var runSerial = 0
+    /// This task acted in, or was asked about, a sensitive app (`isSensitive`): its recap keeps only what was asked
+    /// and how it ended.
     private var touchedSensitive = false
+    /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
+    /// the screen never confirmed (`finished`).
+    private var workedSteps: [String] = []
     private var usage = Usage()
     /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
     private var taskEffort: String?
@@ -208,9 +225,11 @@ public actor Pilot {
     public var isRunning: Bool { current != nil }
     public var isPaused: Bool { paused }
 
-    /// Runs one request to its outcome. A request already running is stopped first.
+    /// Runs one request to its outcome. A request already running is stopped first. `asked` is what the user asked, in
+    /// their words, as the next tasks hear of it (`recentTasks`), when `request` adds more (a correction's "Already
+    /// done" steps); `continuing` says it corrects the run it replaces, so the two are kept as one task.
     @discardableResult
-    public func run(_ request: String) async -> Outcome {
+    public func run(_ request: String, asked: String? = nil, continuing: Bool = false) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
         // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
@@ -230,7 +249,7 @@ public actor Pilot {
             }
             running = current == previous ? nil : current
         }
-        let task = Task { await self.drive(request) }
+        let task = Task { await self.drive(request, asked: asked ?? request, continuing: continuing) }
         current = task
         let outcome = await task.value
         // A newer `run` stopped this task and owns the Pilot from here on.
@@ -316,8 +335,7 @@ public actor Pilot {
         guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
-        guard let observation = await brainObservation(after: nil, detail: .look) else { return }
-        let place = await readFocus()
+        guard let (observation, place) = await brainObservation(after: nil, detail: .look) else { return }
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
@@ -414,32 +432,43 @@ public actor Pilot {
         recent.removeAll()
     }
 
-    /// Keeps `request`, which just ended with `outcome`, for the next tasks' Brain. A task the user stopped keeps no
-    /// steps or reply, nor does one that touched a sensitive app (a password manager, a terminal): only what was asked
-    /// and how it ended.
-    private func remember(_ request: String, outcome: Outcome) {
-        var recap = TaskRecap(request: request, outcome: "done", app: taskApp?.name, window: focus?.window)
-        var keepsDetail = !touchedSensitive && !isSensitive(taskApp, owners: [])
+    /// Keeps the task the user `asked` for, which just ended with `outcome`, for the next tasks' Brain. A correction
+    /// (`continuing`) takes the place of the run it replaced, which ended stopped just before, and is as sensitive as
+    /// either. A task the user stopped keeps no steps or reply; one that touched a sensitive app (a password manager, a
+    /// terminal) keeps only what was asked and a bare outcome: its app, window, reply, steps and failure reason may all
+    /// quote what was typed there.
+    private func remember(_ asked: String, outcome: Outcome, continuing: Bool) {
+        var sensitive = touchedSensitive || isSensitive(taskApp, owners: [])
+        if continuing, let last = recent.last, last.run == runSerial - 1, last.stopped {
+            sensitive = sensitive || last.sensitive
+            recent.removeLast()
+        }
+        let stopped: Bool
+        var recap = TaskRecap(request: asked, outcome: "done")
         switch outcome {
-        case .done(let reply): recap.reply = reply
-        case .failed(let reason): recap.outcome = "failed: " + reason
+        case .done(let reply):
+            stopped = false
+            if !sensitive { recap.reply = reply }
+        case .failed(let reason):
+            stopped = false
+            recap.outcome = sensitive ? "failed" : "failed: " + reason
         case .stopped:
+            stopped = true
             recap.outcome = "stopped by the user"
-            keepsDetail = false
         }
-        if keepsDetail {
-            recap.steps = history.filter { $0.hasPrefix("Done: ") }.map { String($0.dropFirst(6)) }
-                .suffix(BrainPrompt.maxRecentSteps).map { $0 }
-        } else {
-            recap.reply = nil
+        if !sensitive {
+            recap.app = taskApp?.name
+            recap.window = focus?.window
+            if !stopped { recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps)) }
         }
-        recent.append((recap, .now))
+        recent.append(Remembered(recap: recap, endedAt: .now, run: runSerial, sensitive: sensitive, stopped: stopped))
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
     }
 
     // MARK: - Task
 
-    private func drive(_ request: String) async -> Outcome {
+    private func drive(_ request: String, asked: String, continuing: Bool) async -> Outcome {
+        runSerial += 1
         startedAt = .now
         excluded = .zero
         // Only a pause begun for this task (after `run`, before it started) carries in, and only from its start.
@@ -447,6 +476,7 @@ public actor Pilot {
         lastAction = nil
         firedRisky = false
         touchedSensitive = false
+        workedSteps = []
         usage = Usage()
         pauseCount = 0
         // No look yet, or one planned ahead (`prepare`) before the task: stale only should the task begin paused.
@@ -474,7 +504,7 @@ public actor Pilot {
         await notePlace()
         let outcome = await plan(request)
         await endConversation()
-        remember(request, outcome: outcome)
+        remember(asked, outcome: outcome, continuing: continuing)
         return outcome
     }
 
@@ -565,17 +595,18 @@ public actor Pilot {
     /// The screen as the Brain sees it: a frame after the last action, the frontmost app, a capped AX summary, and where
     /// the user is in it: the front window's title and what has the keyboard focus (where typing goes now). Live: in
     /// T3 Code, "write a prompt that …" needed the user to say where, since nothing told the Brain the prompt box had
-    /// the focus.
-    private func brainObservation(after: ContinuousClock.Instant?, detail: FrameDetail) async -> Observation? {
-        var observation = try? await ports.eyes.observe(after: after, detail: detail)
-        if observation != nil {
-            let accessibility = ports.accessibility
-            observation?.elements = await accessibility.summary(limit: 120)
-            if observation?.app == nil { observation?.app = await accessibility.frontmostApp() }
-            observation?.window = await accessibility.focusedWindowTitle()
-            observation?.focus = await accessibility.focusedElement()
-        }
-        return observation
+    /// the focus. `place` is that same reading, for the check before typing at the focus (`plannedOn`, `decidedFocus`):
+    /// the Brain and the check never go by two readings the focus moved between.
+    private func brainObservation(after: ContinuousClock.Instant?,
+                                  detail: FrameDetail) async -> (observation: Observation, place: Focus)? {
+        guard var observation = try? await ports.eyes.observe(after: after, detail: detail) else { return nil }
+        let accessibility = ports.accessibility
+        observation.elements = await accessibility.summary(limit: 120)
+        if observation.app == nil { observation.app = await accessibility.frontmostApp() }
+        let reading = await readPlace()
+        observation.window = reading.focus.window
+        observation.focus = reading.element
+        return (observation, reading.focus)
     }
 
     /// Starts the next Brain turn on the task's session (opening one for the first turn, after a dead turn closed the
@@ -587,12 +618,13 @@ public actor Pilot {
         }
         emit(.state(.planning))
         let mark = markNow
-        let observation = await brainObservation(after: lastAction, detail: detail)
+        let looked = await brainObservation(after: lastAction, detail: detail)
+        let observation = looked?.observation
         // The turn's steps are decided on this look. Its window frame is read alongside, off the request's path.
         turnLook = nil
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
-        if let observation { await plannedOn(observation, mark: mark) }
+        if let looked { plannedOn(looked.observation, place: looked.place, mark: mark) }
         let heard = await ports.overhearing?.recentTranscript()
         try Task.checkCancellation()
         if let open = session, await !open.isOpen {
@@ -676,6 +708,7 @@ public actor Pilot {
                 case .done:
                     emit(.stepFinished(index: index))
                     history.append("Done: \(step.summary)")
+                    if step.kind != .say { workedSteps.append(step.summary) }
                     // Held like the reply: the steps after it may be the ones meant to produce what it says.
                     if step.kind == .say { turnSaid = step.text }
                     if let said = branchSaid { turnSaid = said }
@@ -829,6 +862,7 @@ public actor Pilot {
                 switch try await attempt(branchStep, userDirected: false, explicitOnly: true) {
                 case .done:
                     history.append("Done: \(branchStep.summary)")
+                    if branchStep.kind != .say { workedSteps.append(branchStep.summary) }
                     if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
                     emit(.note("Already true, skipped: \(branchStep.doneWhen ?? branchStep.summary)"))
@@ -2556,8 +2590,7 @@ public actor Pilot {
     /// app in front then and for the focus then. After a pause, that look is what the check before the turn's first
     /// step without a target compares with: the Brain planned for the screen as the user left it, a dialog they opened
     /// included.
-    private func plannedOn(_ observation: Observation, mark: Int) async {
-        let place = await readFocus()
+    private func plannedOn(_ observation: Observation, place: Focus, mark: Int) {
         guard mark == pauseCount, !paused else { return }
         if let app = observation.app { taskApp = app }
         // The turn's steps are planned for this focus, wherever an earlier pause left it.
@@ -2584,10 +2617,16 @@ public actor Pilot {
     }
 
     private func readFocus() async -> Focus {
+        await readPlace().focus
+    }
+
+    /// `readFocus`, with the focused element itself.
+    private func readPlace() async -> (focus: Focus, element: UIElement?) {
         let element = await ports.accessibility.focusedElement()
         let window = await ports.accessibility.focusedWindowTitle()
         let front = await ports.accessibility.frontmostApp()
-        return Focus(element: element, window: window, pid: front?.pid, app: front?.ownerBundleID ?? front?.bundleID)
+        return (Focus(element: element, window: window, pid: front?.pid, app: front?.ownerBundleID ?? front?.bundleID),
+                element)
     }
 
     /// Where keys, or typing at the focus, go: where the step was decided (`focus`: at the Brain's look, or once the

@@ -7,7 +7,12 @@ import Testing
 /// ("make it shorter", "write a prompt here") needs no re-explaining. Live: in T3 Code the user had to say where they
 /// were every time, and each request started from nothing.
 @Suite struct PilotRecentTasksTests {
-    static let finds = ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs) }
+    static let find: @Sendable (ReflexAsk, Observation, Int) async -> Verdict = { ask, obs, _ in
+        ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
+    }
+    static let finds = ScriptedReflexes(find)
+    static let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5)
+    static let notes = AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 9)
 
     @Test func theBrainHearsTheFrontWindowAndTheKeyboardFocus() async {
         let rig = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "Nothing to do.", steps: [])])
@@ -21,10 +26,12 @@ import Testing
         #expect(observation?.focus?.label == "Ask anything")
     }
 
+    /// The steps that worked are the ones that acted: a say step's words may be a claim the screen never confirmed.
     @Test func theNextTaskHearsWhatTheLastOneDid() async {
         let rig = PilotRig(reflexes: Self.finds, plans: [
             Plan(reply: "Drafted it.", steps: [
                 Step(kind: .click, target: "the New Message button", doneWhen: "a new message window is open"),
+                Step(kind: .say, text: "The email to Anna is sent."),
             ]),
             Plan(reply: "Nothing to do.", steps: []),
         ])
@@ -33,55 +40,123 @@ import Testing
         _ = await rig.run("make it shorter")
         let requests = rig.brain.requests.get()
         #expect(requests.first?.recent.isEmpty == true)
-        let recap = requests.last?.recent.first
         #expect(requests.last?.recent.count == 1)
+        let recap = requests.last?.recent.first
         #expect(recap?.request == "write an email to Anna about moving the budget review")
         #expect(recap?.outcome == "done")
-        #expect(recap?.reply == "Drafted it.")
         #expect(recap?.steps == ["Click the New Message button"])
         #expect(recap?.window == "Budget review")
         #expect(recap.map { $0.secondsAgo < 5 } == true)
     }
 
-    /// A task the user stopped (an OK declined) keeps no steps; one in a sensitive app (Terminal) keeps only what was
-    /// asked and how it ended.
-    @Test func aStoppedOrSensitiveTaskKeepsOnlyWhatWasAskedAndHowItEnded() async {
-        let send = Step(kind: .click, target: "the Send button", doneWhen: "the message is sent", risky: true)
-        let declined = PilotRig(reflexes: Self.finds, plans: [Plan(steps: [send]), Plan(reply: "ok", steps: [])])
+    /// A task the user stopped keeps no steps, even ones that worked before the OK was declined.
+    @Test func aStoppedTaskKeepsNoSteps() async {
+        let declined = PilotRig(reflexes: Self.finds, plans: [
+            Plan(steps: [
+                Step(kind: .click, target: "the Draft button", doneWhen: "a draft is open"),
+                Step(kind: .click, target: "the Send button", doneWhen: "the message is sent", risky: true),
+            ]),
+            Plan(reply: "ok", steps: []),
+        ])
         declined.guardian.answer.set(false)
         _ = await declined.run("send the draft to the team")
+        #expect(declined.hands.actions.get().count == 1)
         _ = await declined.run("what did I just ask")
         let stopped = declined.brain.requests.get().last?.recent.first
         #expect(stopped?.outcome == "stopped by the user")
         #expect(stopped?.steps == [])
+        #expect(stopped?.reply == nil)
+    }
 
-        let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5)
-        let rig = PilotRig(reflexes: Self.finds, plans: [
+    /// A task in a sensitive app (Terminal) keeps only what was asked and a bare outcome: its app, window, reply,
+    /// steps and failure reason may all quote what was typed there.
+    @Test func aSensitiveTaskKeepsOnlyWhatWasAskedAndABareOutcome() async {
+        let rig = PilotRig(reflexes: ScriptedReflexes(Self.find), plans: [
             Plan(reply: "Listed it.", steps: [Step(kind: .type, text: "ls ~/secrets\n")]),
+            Plan(steps: [Step(kind: .click, target: "the Run hunter2 button", doneWhen: "hunter2 ran")]),
+            Plan(reply: "ok", steps: []),
+            Plan(reply: "ok", steps: []),
+        ]) { $0.maxReplans = 0 }
+        rig.eyes.app.set(Self.terminal)
+        rig.ax.front.set(Self.terminal)
+        rig.ax.windowTitle.set("~/secrets — zsh")
+        _ = await rig.run("list my secrets folder in the terminal")
+        // Its doneWhen never shows: the reason quotes the step ("Did \"Click the Run hunter2 button\", but …").
+        rig.reflexes.verdictHandler.set { _, obs, _ in .found(obs, x: 0.5, y: 0.5) }
+        guard case .failed(let reason) = await rig.run("run hunter2 in the terminal") else {
+            Issue.record("the second run should fail")
+            return
+        }
+        #expect(reason.contains("hunter2"))
+        rig.reflexes.verdictHandler.set(Self.find)
+        _ = await rig.run("and the next one")
+        let recent = rig.brain.requests.get().last?.recent.map { recap in
+            var bare = recap
+            bare.secondsAgo = 0
+            return bare
+        }
+        let expected = [
+            TaskRecap(request: "list my secrets folder in the terminal", outcome: "done"),
+            TaskRecap(request: "run hunter2 in the terminal", outcome: "failed"),
+        ]
+        #expect(recent == expected)
+    }
+
+    /// A correction is one task with the run it replaced, in the user's words (never the done steps its request lists,
+    /// which may quote what was typed), and as sensitive as either run.
+    @Test func aCorrectionIsOneTaskInTheUsersWordsAsSensitiveAsTheRunItReplaced() async {
+        let rig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(steps: [Step(kind: .click, target: "the Send button", doneWhen: "the message is sent", risky: true)]),
+            Plan(reply: "Sent it to Mark.", steps: []),
             Plan(reply: "ok", steps: []),
         ])
-        rig.eyes.app.set(terminal)
-        rig.ax.front.set(terminal)
-        _ = await rig.run("list my secrets folder in the terminal")
-        _ = await rig.run("and the next one")
-        let sensitive = rig.brain.requests.get().last?.recent.first
-        #expect(sensitive?.request == "list my secrets folder in the terminal")
-        #expect(sensitive?.steps == [])
-        #expect(sensitive?.reply == nil)
+        rig.eyes.app.set(Self.terminal)
+        rig.ax.front.set(Self.terminal)
+        rig.guardian.answer.set(false)
+        _ = await rig.run("send it")
+        rig.eyes.app.set(Self.notes)
+        rig.ax.front.set(Self.notes)
+        rig.guardian.answer.set(true)
+        let correction = "Task: send it\nAlready done (don't do these again unless a correction asks): Type \"hunter2\"\n"
+            + "Correction (follow this where it differs from the task): send it to Mark"
+        _ = await rig.pilot.run(correction, asked: "send it (then: send it to Mark)", continuing: true)
+        _ = await rig.run("what next")
+        let recent = rig.brain.requests.get().last?.recent
+        #expect(recent?.count == 1)
+        #expect(recent?.first?.request == "send it (then: send it to Mark)")
+        #expect(recent?.first?.outcome == "done")
+        #expect(recent?.first?.reply == nil)
+        #expect(recent?.first?.app == nil)
+
+        // A run after a stopped one that doesn't correct it is a task of its own.
+        let separate = PilotRig(reflexes: Self.finds, plans: [
+            Plan(steps: [Step(kind: .click, target: "the Send button", risky: true)]),
+            Plan(reply: "ok", steps: []), Plan(reply: "ok", steps: []),
+        ])
+        separate.guardian.answer.set(false)
+        _ = await separate.run("send it")
+        separate.guardian.answer.set(true)
+        _ = await separate.run("open my notes")
+        _ = await separate.run("what next")
+        #expect(separate.brain.requests.get().last?.recent.map(\.request) == ["send it", "open my notes"])
     }
 
     @Test func onlyTheLastThreeInTenMinutesAreKeptAndALockForgetsThem() async {
-        let rig = PilotRig(reflexes: Self.finds, plans: (0..<6).map { Plan(reply: "ok \($0)", steps: []) })
+        let rig = PilotRig(reflexes: Self.finds, plans: (0..<8).map { Plan(reply: "ok \($0)", steps: []) })
         for index in 1...4 { _ = await rig.run("question number \(index) for the brain") }
         _ = await rig.run("question number five for the brain")
-        let recent = rig.brain.requests.get().last?.recent.map(\.request)
-        #expect(recent == ["question number 2 for the brain", "question number 3 for the brain",
-                           "question number 4 for the brain"])
-        // Ten minutes on, none are left.
-        #expect(await rig.pilot.recentTasks(now: .now + Pilot.recentWindow + .seconds(1)).isEmpty)
-
+        #expect(rig.brain.requests.get().last?.recent.map(\.request) == [
+            "question number 2 for the brain", "question number 3 for the brain", "question number 4 for the brain",
+        ])
+        // A lock forgets them all, at once.
+        #expect(await rig.pilot.recentTasks().count == 3)
         await rig.pilot.forgetRecentTasks()
+        #expect(await rig.pilot.recentTasks().isEmpty)
         _ = await rig.run("question number six for the brain")
         #expect(rig.brain.requests.get().last?.recent.isEmpty == true)
+        // Ten minutes on, none are left.
+        _ = await rig.run("question number seven for the brain")
+        #expect(await rig.pilot.recentTasks().count == 2)
+        #expect(await rig.pilot.recentTasks(now: .now + Pilot.recentWindow + .seconds(1)).isEmpty)
     }
 }
