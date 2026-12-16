@@ -61,11 +61,14 @@ struct BrainBroke: Error, CustomStringConvertible {
 /// A streaming Brain whose turns are scripted beats, gated by the test instead of by sleeps.
 /// Every `open()` makes a new session; all turns of all sessions share one script queue.
 final class StreamingBrain: Brain, @unchecked Sendable {
+    var supportsStreaming: Bool { true }
     let turnScripts: Locked<[[Beat]]>
     let requests = Locked<[BrainRequest]>([])
     /// When each of `requests` came in: when the Pilot started each turn.
     let requestedAt = Locked<[ContinuousClock.Instant]>([])
     let sessions = Locked<[GatedSession]>([])
+    /// The effort passed to each `open(effort:)` call, in order.
+    let openedEfforts = Locked<[String?]>([])
     /// For each `open()`, whether each session opened before it was closed by then.
     let closedAtOpen = Locked<[[Bool]]>([])
     /// Session compatibility fingerprint; mutating this simulates a Brain harness/model/effort change.
@@ -81,6 +84,11 @@ final class StreamingBrain: Brain, @unchecked Sendable {
     }
 
     func open() async -> any BrainSession {
+        await open(effort: nil)
+    }
+
+    func open(effort: String?) async -> any BrainSession {
+        openedEfforts.mutate { $0.append(effort) }
         let session = sessions.mutate { list -> GatedSession in
             closedAtOpen.mutate { $0.append(list.map(\.isClosed)) }
             let session = GatedSession(brain: self, number: list.count + 1)

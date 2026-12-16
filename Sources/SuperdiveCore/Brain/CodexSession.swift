@@ -83,6 +83,7 @@ public actor CodexSession: BrainSession {
     private var sentTask: String?
     private var sentHistoryCount = 0
     private var sentHeard: String?
+    private var sentRouteContext: RouteContext?
     private var turnNumbers = 0
     /// Codex's ids of the turns that were sent an interrupt.
     private var interruptedTurns: Set<String> = []
@@ -163,6 +164,7 @@ public actor CodexSession: BrainSession {
         let task: String
         let historyCount: Int
         let heard: String?
+        let routeContext: RouteContext?
         /// The pixel size of the screenshot it attaches, nil when none: `at` and `path` are in its pixels.
         let imageSize: CGSize?
     }
@@ -444,22 +446,25 @@ public actor CodexSession: BrainSession {
             ? history : Array(history.dropFirst(sentHistoryCount))
         let heard = request.heard?.trimmingCharacters(in: .whitespacesAndNewlines)
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
+        let routeChanged = request.routeContext != nil && request.routeContext != sentRouteContext
         let taskChanged = request.isFollowUpTask || (sentTask != nil && sentTask != request.task)
         let image = request.observation.map { BrainImage.fitted($0.frame, maxSide: imageMaxSide) }
         let prompt = first
             ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
-                                   taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size)
+                                   taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size,
+                                   routeContext: routeChanged ? request.routeContext : nil)
         let url = image.map { "data:\($0.format.mimeType);base64,\($0.data.base64EncodedString())" }
         return Outgoing(params: CodexProtocol.turnStart(thread: threadID, text: prompt, imageURL: url, effort: effort),
                         task: request.task, historyCount: history.count, heard: heardChanged ? heard : nil,
-                        imageSize: image?.size)
+                        routeContext: (first || routeChanged) ? request.routeContext : nil, imageSize: image?.size)
     }
 
     private func commit(_ outgoing: Outgoing) {
         sentTask = outgoing.task
         sentHistoryCount = outgoing.historyCount
         if let heard = outgoing.heard { sentHeard = heard }
+        if let routeContext = outgoing.routeContext { sentRouteContext = routeContext }
     }
 
     private func noteEffort(_ requested: String?) {

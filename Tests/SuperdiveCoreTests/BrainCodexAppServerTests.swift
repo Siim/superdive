@@ -1623,4 +1623,57 @@ import Testing
         #expect(!CodexBrain.supportsAppServer(fakeResult(CodexServerRunner.appServerHelp, exit: 1)))
         #expect(!CodexBrain.supportsAppServer(fakeResult("Usage: codex app-server [OPTIONS]\n  -c, --config <key=value>\n")))
     }
+
+    @Test func openWithHigherEffortStartsAThreadAtThatEffortAndPreservesTheWarmSpare() async throws {
+        let process = CodexServerProcess(turns: [
+            CodexWire.turn(Self.calculatorLines.map { $0 + "\n" }),
+        ])
+        let runner = CodexServerRunner(process)
+        let brain = Self.spareBrain(runner)
+        #expect(await brain.supportsStreaming)
+        await brain.prewarm()
+        #expect(await brain.hasWarmSpare)
+
+        let high = try #require(await brain.open(effort: "high") as? CodexSession)
+        #expect(high.effort == "high")
+        #expect(await !brain.lastPlanUsedWarmSpare)
+        #expect(await brain.hasWarmSpare)
+        _ = await brainCollect(high.turn(BrainRequest(task: "hard task", effort: "high",
+                                                      routeContext: RouteContext(intent: .task, targetApp: "Numbers", complexity: .complex))))
+        #expect(process.params("turn/start").first?["effort"] as? String == "high")
+        #expect(process.prompt(0)?.contains("Router context (hint from fast classifier): intent: task, target app: Numbers, complexity: complex") == true)
+
+        let low = try #require(await brain.open(effort: "low") as? CodexSession)
+        #expect(low.effort == "low")
+        #expect(await brain.lastPlanUsedWarmSpare)
+        await high.close()
+        await low.close()
+        await brain.shutdown()
+    }
+
+    @Test func routeContextArrivingAfterTurnOneIsSentOnceOnFollowUp() async throws {
+        let process = CodexServerProcess(turns: [
+            CodexWire.turn([#"{"end":true,"reply":null,"more":true}"#], turn: "turn-1"),
+            CodexWire.turn([#"{"end":true,"reply":null,"more":true}"#], turn: "turn-2"),
+            CodexWire.turn([#"{"end":true,"reply":"done","more":false}"#], turn: "turn-3"),
+        ])
+        let (session, _) = try await Self.open(process)
+        let context = RouteContext(intent: .task, targetApp: "Mail", complexity: .standard)
+        _ = await brainCollect(session.turn(BrainRequest(task: "email Anna")))
+        _ = await brainCollect(session.turn(BrainRequest(task: "email Anna", routeContext: context)))
+        _ = await brainCollect(session.turn(BrainRequest(task: "email Anna", routeContext: context)))
+        #expect(process.prompt(0)?.contains("Router context") == false)
+        #expect(process.prompt(1)?.contains("Router context (hint from fast classifier): intent: task, target app: Mail, complexity: standard") == true)
+        #expect(process.prompt(2)?.contains("Router context") == false)
+        await session.close()
+    }
+
+    @Test func execFallbackAppliesRequestedEffort() async throws {
+        let runner = FakeRunner(respond: { _ in fakeResult(BrainFixtures.codexSuccessStdout) })
+        let brain = CodexBrain(model: "gpt-6-sol", effort: "low", runner: runner, executable: Self.codex, transport: .exec)
+        #expect(await !brain.supportsStreaming)
+        _ = try await brain.plan(BrainRequest(task: "complex task", effort: "high"))
+        let args = try #require(runner.runs.first?.arguments)
+        #expect(args.contains("model_reasoning_effort=\"high\""))
+    }
 }

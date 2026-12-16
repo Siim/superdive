@@ -12,6 +12,7 @@ import Foundation
 /// cold start. A process lives at most `spareLifetime + sessionLifetime`.
 public actor ClaudeCodeBrain: HarnessBrain {
     public nonisolated let kind = HarnessKind.claudeCode
+    public nonisolated var supportsStreaming: Bool { true }
     public nonisolated let model: String
     public nonisolated let effort: String
     public nonisolated var sessionFingerprint: BrainSessionFingerprint {
@@ -138,7 +139,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
     /// One turn on a fresh session, returning both the plan and the reported token usage (when available).
     public func planDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?) {
         do {
-            let session = try await openSession()
+            let session = try await openSession(effort: request.effort)
             do {
                 let plan = try await Self.collect(session.turn(request))
                 await session.drainTelemetry(within: .milliseconds(250))
@@ -156,19 +157,32 @@ public actor ClaudeCodeBrain: HarnessBrain {
 
     /// A session on the warm spare (or a cold start). When the process can't start, every turn fails with why.
     public func open() async -> any BrainSession {
-        do { return try await openSession() } catch {
+        await open(effort: nil)
+    }
+
+    /// A session configured for `effort` (reusing the warm spare when `effort` is nil or matches the Brain's default,
+    /// or starting a fresh process at `effort` so higher-complexity tasks run with deeper reasoning).
+    public func open(effort requested: String?) async -> any BrainSession {
+        do { return try await openSession(effort: requested) } catch {
             let mapped = HarnessErrors.map(error, kind: kind)
             return FailedBrainSession(error: mapped as? SuperdiveError ?? .brain("\(kind.label) couldn't be started."))
         }
     }
 
-    public func openSession() async throws -> ClaudeSession {
+    public func openSession(effort requested: String? = nil) async throws -> ClaudeSession {
         try Self.checkModel(model)
-        let (current, warm) = try await take()
-        let session = ClaudeSession(process: current.process, workspace: current.workspace, model: model, effort: effort,
-                                    usedWarmSpare: warm, timeout: timeout, maxSteps: maxSteps)
-        if keepsWarmSpare { await refill() }
-        return session
+        let targetEffort = requested.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
+        if targetEffort == effort {
+            let (current, warm) = try await take()
+            let session = ClaudeSession(process: current.process, workspace: current.workspace, model: model, effort: effort,
+                                        usedWarmSpare: warm, timeout: timeout, maxSteps: maxSteps)
+            if keepsWarmSpare { await refill() }
+            return session
+        }
+        lastPlanUsedWarmSpare = false
+        let current = try await spawn(effort: targetEffort)
+        return ClaudeSession(process: current.process, workspace: current.workspace, model: model, effort: targetEffort,
+                             usedWarmSpare: false, timeout: timeout, maxSteps: maxSteps)
     }
 
     /// Steps until the end line, as a Plan. A stream that ends without it throws `missingEnd`.
@@ -260,14 +274,14 @@ public actor ClaudeCodeBrain: HarnessBrain {
         return found
     }
 
-    private func spawn() async throws -> Spare {
+    private func spawn(effort sessionEffort: String? = nil) async throws -> Spare {
         let executable = try await resolveExecutable()
         let environment = Self.environment(await runner.environment())
         let workspace = try HarnessWorkspace.make()
         do {
             let process = try await runner.start(ProcessRequest(
-                executable: executable, arguments: Self.arguments(model: model, effort: effort), environment: environment,
-                workingDirectory: workspace.cwd, timeout: spareLifetime + sessionLifetime))
+                executable: executable, arguments: Self.arguments(model: model, effort: sessionEffort ?? effort),
+                environment: environment, workingDirectory: workspace.cwd, timeout: spareLifetime + sessionLifetime))
             return Spare(process: process, workspace: workspace, startedAt: .now)
         } catch {
             workspace.remove()

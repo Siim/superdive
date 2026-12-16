@@ -142,6 +142,10 @@ import Testing
             "scroll":"Asks only to scroll the current view",\
             "point":"Asks where something is on screen or how to find it, without asking to click it"}},\
             "single":{"type":"noul","instructions":"Does `request` ask for exactly one action, with nothing else to do after it?"},\
+            "complexity":{"type":"choice","instructions":"How complex is `request` for an assistant operating the computer?","criteria":{\
+            "trivial":"One simple action or a direct question with no multi-step planning or writing needed",\
+            "standard":"A few routine steps, writing a short message or note, or navigating inside one app",\
+            "complex":"Many steps, coordinating across apps, drawing, detailed editing, or careful reasoning"}},\
             "app":{"type":"choice","instructions":"Which app does `request` name?","criteria":{\
             "Safari":"Safari","Google Chrome":"Google Chrome","none":"The request does not name an app"}},\
             "app_reversed":{"type":"choice","instructions":"Which app does `request` name?","criteria":{\
@@ -155,8 +159,9 @@ import Testing
     }
 
     @Test func routeWithoutAppsSkipsAppQuestions() {
-        #expect(JevReflexes.routeQuestions(apps: []).map(\.name) == ["intent", "single", "direction", "keys"])
-        #expect(JevReflexes.routeQuestions(apps: ["Mail"]).map(\.name) == ["intent", "single", "app", "app_reversed", "direction", "keys"])
+        #expect(JevReflexes.routeQuestions(apps: []).map(\.name) == ["intent", "single", "complexity", "direction", "keys"])
+        #expect(JevReflexes.routeQuestions(apps: ["Mail"]).map(\.name)
+                == ["intent", "single", "complexity", "app", "app_reversed", "direction", "keys"])
     }
 
     @Test func appOptionsCapAt254PlusNone() {
@@ -182,12 +187,21 @@ import Testing
         #expect(JevReflexes.intentOptions.first?.label == "task")
     }
 
-    private func routeReply(intent: String = "open_app", app: String = "Safari", reversed: String = "Safari",
-                            direction: String = "none", keys: String = "none") -> String {
+    @Test func complexityOptionsCoverTheEnumAndMapToBrainEffort() {
+        #expect(Set(JevReflexes.complexityOptions.map(\.label)) == Set(TaskComplexity.allCases.map(\.rawValue)))
+        #expect(JevReflexes.complexityOptions.first?.label == "trivial")
+        #expect(TaskComplexity.trivial.brainEffort == .low)
+        #expect(TaskComplexity.standard.brainEffort == .medium)
+        #expect(TaskComplexity.complex.brainEffort == .high)
+    }
+
+    private func routeReply(intent: String = "open_app", complexity: String = "trivial", app: String = "Safari",
+                            reversed: String = "Safari", direction: String = "none", keys: String = "none") -> String {
         """
         {"model":"jev-1.14.0","answers":{
           "intent":{"type":"choice","choice":"\(intent)","confidence":0.93,"probabilities":{"task":0.03,"\(intent)":0.95}},
           "single":{"type":"noul","noul":0.91},
+          "complexity":{"type":"choice","choice":"\(complexity)","confidence":0.88,"probabilities":{"\(complexity)":0.89}},
           "app":{"type":"choice","choice":"\(app)","confidence":0.99,"probabilities":{"\(app)":0.97,"none":0.03}},
           "app_reversed":{"type":"choice","choice":"\(reversed)","confidence":0.9,"probabilities":{"\(reversed)":0.92,"none":0.08}},
           "direction":{"type":"choice","choice":"\(direction)","confidence":1.0,"probabilities":{"\(direction)":0.99}},
@@ -203,11 +217,36 @@ import Testing
         #expect(route.probability == 0.95)
         #expect(route.confidence == 0.93)
         #expect(route.single == 0.91)
+        #expect(route.complexity == .trivial)
+        #expect(route.complexityProbability == 0.89)
+        #expect(route.suggestedEffort == .low)
         #expect(route.app == "Safari")
         #expect(route.appProbability == 0.92)
+        #expect(route.context == RouteContext(intent: .openApp, targetApp: "Safari", complexity: .trivial))
         #expect(route.direction == nil)
         #expect(route.keys == nil && route.keysProbability == nil)
         #expect(route.usage == Usage(input: 900, output: 80))
+    }
+
+    @Test(arguments: [("trivial", TaskComplexity.trivial, BrainEffort.low),
+                      ("standard", TaskComplexity.standard, BrainEffort.medium),
+                      ("complex", TaskComplexity.complex, BrainEffort.high)] as [(String, TaskComplexity, BrainEffort)])
+    func mapsComplexityToEffortAndContext(raw: String, expected: TaskComplexity, effort: BrainEffort) async throws {
+        let transport = FakeTransport(body: routeReply(intent: "task", complexity: raw, app: "Mail", reversed: "Mail"))
+        let route = try await JevReflexes(client: makeClient(transport)).route("email Anna", apps: ["Safari", "Mail"])
+        #expect(route.complexity == expected)
+        #expect(route.complexityProbability == 0.89)
+        #expect(route.suggestedEffort == effort)
+        #expect(route.context == RouteContext(intent: .task, targetApp: "Mail", complexity: expected))
+    }
+
+    @Test func unknownComplexityLeavesEffortNil() async throws {
+        let transport = FakeTransport(body: routeReply(intent: "task", complexity: "galaxy_brain", app: "none", reversed: "none"))
+        let route = try await JevReflexes(client: makeClient(transport)).route("do stuff", apps: ["Safari", "Mail"])
+        #expect(route.complexity == nil)
+        #expect(route.complexityProbability == nil)
+        #expect(route.suggestedEffort == nil)
+        #expect(route.context == RouteContext(intent: .task, targetApp: nil, complexity: nil))
     }
 
     @Test(arguments: [("Safari", "Mail"), ("none", "none"), ("Safari", "none")])

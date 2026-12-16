@@ -216,6 +216,7 @@ final class ScriptedReflexes: Reflexes, @unchecked Sendable {
     let pickResult = Locked<(index: Int, probability: Double)>((0, 0.9))
     let pickCalls = Locked(0)
     let routeResult = Locked<Route?>(nil)
+    let routeHandler = Locked<(@Sendable (String, [String]) async throws -> Route)?>(nil)
     let routeCalls = Locked(0)
     let followUpHandler = Locked<(@Sendable (String, RecentTaskRecord) async throws -> FollowUpClassification?)?>(nil)
     let followUpCalls = Locked<[(request: String, recent: RecentTaskRecord)]>([])
@@ -238,6 +239,7 @@ final class ScriptedReflexes: Reflexes, @unchecked Sendable {
 
     func route(_ request: String, apps: [String]) async throws -> Route {
         routeCalls.mutate { $0 += 1 }
+        if let handler = routeHandler.get() { return try await handler(request, apps) }
         guard let route = routeResult.get() else { throw SuperdiveError.missingKey("Jev") }
         return route
     }

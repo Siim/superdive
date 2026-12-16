@@ -165,8 +165,11 @@ public actor Pilot {
     /// True when the current run was answered via a zero-action quick Jev follow-up (never shadows `recent`).
     private var answeredQuickly = false
     private var usage = Usage()
-    /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
+    /// Effort for Brain calls in this task (from Jev's complexity score when routed, or "think hard" when the Router is
+    /// skipped or unavailable); nil means the harness default.
     private var taskEffort: String?
+    /// Target app, intent and complexity extracted by the Jev Router for this task, when routed.
+    private var taskRouteContext: RouteContext?
     /// Steps run so far, including contingency steps and scrolls for a missing target. Capped by `maxSteps`.
     private var executed = 0
     /// Set when a done condition was checked and the screen didn't show it (`verifyDone`, `waitUntil`): the step
@@ -368,6 +371,7 @@ public actor Pilot {
         /// The look its Brain turn is planned on (nil for Grammar-only `open_app` speculation).
         let look: TurnLook?
         let startedAt: ContinuousClock.Instant
+        let effort: String?
         let memoryEnabled: Bool
         let memoryRevision: UInt64
         /// The speculative Brain session and buffered turn (nil for Grammar-only `open_app` speculation).
@@ -390,7 +394,7 @@ public actor Pilot {
         var allExecuted: [SpeculatedStep] { carriedOver + executedFromFeed }
 
         init(id: Int, originalText: String, text: String, pid: Int32?, app: AppInfo?, window: String?, focus: Focus,
-             look: TurnLook?, startedAt: ContinuousClock.Instant, memoryEnabled: Bool = false,
+             look: TurnLook?, startedAt: ContinuousClock.Instant, effort: String? = nil, memoryEnabled: Bool = false,
              memoryRevision: UInt64 = 0, session: (any BrainSession)?, feed: TurnFeed?,
              hadRecap: Bool = false, carriedOver: [SpeculatedStep] = []) {
             self.id = id
@@ -402,6 +406,7 @@ public actor Pilot {
             self.focus = focus
             self.look = look
             self.startedAt = startedAt
+            self.effort = effort
             self.memoryEnabled = memoryEnabled
             self.memoryRevision = memoryRevision
             self.session = session
@@ -411,10 +416,22 @@ public actor Pilot {
         }
     }
 
-    private struct TurnLook {
+    private struct TurnLook: Sendable {
         var frame: Frame
         /// The focused window then, nil when unknown.
         var window: CGRect?
+    }
+
+    /// A Turn 1 started speculatively at t ≈ 0 concurrently with the Jev Router on a streaming Brain.
+    /// Its `TurnFeed` starts with `live: false`, so it buffers silently and never emits, acts or asks the Guard
+    /// unless adopted.
+    private struct SpeculativeTurn: Sendable {
+        var session: any BrainSession
+        var feed: TurnFeed
+        var look: TurnLook?
+        var looked: (observation: Observation, place: Focus)?
+        var mark: Int
+        var effort: String?
     }
 
     /// Speculation older than this is never adopted.
@@ -766,30 +783,31 @@ public actor Pilot {
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
         guard !superseded() else { return }
-        let opened = await ports.brain.open()
+        let (task, deep) = Self.deepRequest(trimmed)
+        let effort = deep ? settings.deepEffort : nil
+        let opened = await ports.brain.open(effort: effort)
         guard !superseded() else {
             await opened.close()
             return
         }
-        let (taskText, deep) = Self.deepRequest(trimmed)
         let memoryEnabled = settings.memoryEnabled
         let memoryRevision = await ports.memory?.revision() ?? 0
-        let memory = await relevantMemory(for: taskText)
+        let memory = await relevantMemory(for: task)
         guard !superseded() else {
             await opened.close()
             return
         }
         let recent = recentTasks()
         let prefixHistory = carriedOver.map { HistoryEntry("Done: \($0.step.summary)") }
-        let request = BrainRequest(task: taskText, observation: observation, history: prefixHistory, heard: heard,
-                                   effort: deep ? settings.deepEffort : nil, instructions: instructions,
+        let request = BrainRequest(task: task, observation: observation, history: prefixHistory, heard: heard,
+                                   effort: effort, instructions: instructions,
                                    recent: recent, memory: memory)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
-                                          patient: request.effort != nil, emit: emitter)
+                                          patient: Self.isRaisedEffort(request.effort), emit: emitter)
         let look = TurnLook(frame: observation.frame, window: await windowFrame)
         // A stop, a run or a newer partial may have come while the window frame was read.
         guard !superseded() else {
-            buffered.cancel()
+            await buffered.cancelAndWait()
             await opened.close()
             return
         }
@@ -797,20 +815,20 @@ public actor Pilot {
         let entry = Speculation(
             id: speculationID, originalText: trimmed, text: text,
             pid: front?.pid, app: observation.app, window: window, focus: place,
-            look: look, startedAt: began, memoryEnabled: memoryEnabled,
+            look: look, startedAt: began, effort: effort, memoryEnabled: memoryEnabled,
             memoryRevision: memoryRevision, session: opened, feed: buffered,
             hadRecap: !recent.isEmpty, carriedOver: carriedOver
         )
         speculation = entry
         let entryID = entry.id
         activeSpeculations[entryID] = entry
-        let task = Task { [weak self] in
+        let leading = Task { [weak self] in
             guard let self else { return }
             await self.runLeadingSpeculativeSteps(entryID: entryID)
             await self.finishLeadingTask(id: entryID)
         }
-        entry.leadingTask = task
-        speculativeLeadingTask = (entryID, task)
+        entry.leadingTask = leading
+        speculativeLeadingTask = (entryID, leading)
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
@@ -936,13 +954,16 @@ public actor Pilot {
         candidate.stopped = true
         candidate.leadingTask?.cancel()
         clearTrackedLeadingTask(id: candidate.id)
-        candidate.feed?.cancel()
+        await candidate.feed?.cancelAndWait()
         await candidate.session?.close()
     }
 
     /// Drops any buffered speculative turn without closing a carried warm Brain session.
     public func discardSpeculation() async {
-        if let dropped = takeSpeculation() { await dropped.session?.close() }
+        if let dropped = takeSpeculation() {
+            await dropped.feed?.cancelAndWait()
+            await dropped.session?.close()
+        }
     }
 
     private enum AdoptedSpeculation {
@@ -989,7 +1010,7 @@ public actor Pilot {
         let generation = speculationGeneration
 
         candidate.stopped = true
-        candidate.feed?.cancel()
+        await candidate.feed?.cancelAndWait()
         if candidate.actionInFlight, let task = candidate.leadingTask {
             await awaitLeadingTask(task)
         } else {
@@ -1036,7 +1057,7 @@ public actor Pilot {
         // immediately so unexecuted steps planned for the shorter partial never run.
         candidate.stopped = true
         if case .prefix = relation {
-            candidate.feed?.cancel()
+            await candidate.feed?.cancelAndWait()
         }
         if candidate.actionInFlight, let task = candidate.leadingTask {
             await awaitLeadingTask(task)
@@ -1395,6 +1416,7 @@ public actor Pilot {
         waitingForHUDFocus = false
         releaseFocusWaiters()
         taskEffort = nil
+        taskRouteContext = nil
         executed = 0
         history = []
         turns = 0
@@ -1481,21 +1503,8 @@ public actor Pilot {
                 emit(.reply(answer))
                 answeredQuickly = true
                 return .done(answer)
-            } else if !isContinuation, !Grammar.isCompound(normalized),
-                      let routedResult = await routeRequest(request, apps: apps),
-                      let routed = routedResult.plan {
-                if routed.steps.count == 1, let step = routed.steps.first,
-                   await adoptSingleStepSpeculation(for: request, step: step) {
-                    return .done(nil)
-                }
-                // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
-                await discardSpeculation()
-                diagnosticsRun?.fastPath = .router
-                first = TurnFeed.finished(routed, emit: emitter)
-                // Jev's reading of the request, not the user's words: a Return it read goes through the Guard, as a
-                // Brain's does (`mightSend`).
-                userDirected = false
-            } else {
+            } else if isContinuation || Grammar.isCompound(normalized) || venue != .foreground {
+                // Compound requests ("open Mail and …"), continuations, and already-background tasks skip the Router.
                 diagnosticsRun?.fastPath = .brain
                 taskEffort = deep ? settings.deepEffort : nil
                 if !isContinuation, venue == .foreground {
@@ -1519,6 +1528,81 @@ public actor Pilot {
                     first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort,
                                                 turnReason: .initial, allowWarmCarryOver: venue == .foreground)
                 }
+                userDirected = false
+            } else {
+                // Non-Grammar, non-compound, foreground task: check speech speculation first, then race or route.
+                if let candidate = speculation {
+                    let candidateEffort = candidate.effort
+                    let candidateHasExecuted = !candidate.allExecuted.isEmpty
+                    let (route, elapsed) = await callRouter(request, apps: apps)
+                    if Task.isCancelled {
+                        await discardSpeculation()
+                        throw CancellationError()
+                    }
+                    if let route { recordRoute(route, elapsed: elapsed) }
+                    if let route, let routedPlan = singleStepPlan(from: route) {
+                        if routedPlan.steps.count == 1, let step = routedPlan.steps.first,
+                           await adoptSingleStepSpeculation(for: request, step: step) {
+                            return .done(nil)
+                        }
+                        await discardSpeculation()
+                        diagnosticsRun?.fastPath = .router
+                        first = TurnFeed.finished(routedPlan, emit: emitter)
+                    } else {
+                        diagnosticsRun?.fastPath = .brain
+                        taskRouteContext = route?.context
+                        taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
+                        if let route, await maybePromoteToBackground(request: request, route: route) {
+                            first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                                                        effort: taskEffort, turnReason: .initial,
+                                                        allowWarmCarryOver: false)
+                        } else if !candidateHasExecuted,
+                                  Self.needsEffortUpgrade(speculativeEffort: candidateEffort, resolvedEffort: taskEffort) {
+                            await discardSpeculation()
+                            first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                                                        effort: taskEffort, turnReason: .initial,
+                                                        allowWarmCarryOver: true)
+                        } else {
+                            switch await adoptSpeculation(for: request) {
+                            case .turn(let adopted, let index):
+                                first = adopted
+                                startIndex = index
+                            case .continuePrefix(let reason):
+                                first = try await startTurn(task: task, reason: reason, detail: settings.locateDetail,
+                                                            effort: taskEffort, turnReason: .initial,
+                                                            allowWarmCarryOver: true)
+                            case .completed:
+                                return .done(nil)
+                            case nil:
+                                first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                                                            effort: taskEffort, turnReason: .initial,
+                                                            allowWarmCarryOver: true)
+                            }
+                        }
+                    }
+                } else if turns < settings.maxTurns, await ports.brain.supportsStreaming, !(await warmPool.hasSession) {
+                    // Streaming Brain with no carried warm session: race Turn 1 concurrently with the Jev Router at t ≈ 0.
+                    first = try await raceRouterAndBrain(request: request, task: task, deep: deep, apps: apps)
+                } else {
+                    // One-shot Brain, carried warm session, or maxTurns == 0: run Router first, then Turn 1.
+                    let (route, elapsed) = await callRouter(request, apps: apps)
+                    try Task.checkCancellation()
+                    if let route { recordRoute(route, elapsed: elapsed) }
+                    if let route, let routedPlan = singleStepPlan(from: route) {
+                        diagnosticsRun?.fastPath = .router
+                        first = TurnFeed.finished(routedPlan, emit: emitter)
+                    } else {
+                        diagnosticsRun?.fastPath = .brain
+                        taskRouteContext = route?.context
+                        taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
+                        if let route { _ = await maybePromoteToBackground(request: request, route: route) }
+                        first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                                                    effort: taskEffort, turnReason: .initial,
+                                                    allowWarmCarryOver: venue == .foreground)
+                    }
+                }
+                // Jev's reading of the request, not the user's words: a Return it read goes through the Guard, as a
+                // Brain's does (`mightSend`).
                 userDirected = false
             }
             return try await execute(first, task: task, userDirected: userDirected, startIndex: startIndex)
@@ -1571,7 +1655,7 @@ public actor Pilot {
         feed = nil
         activeTurn = nil
         if answeredQuickly, session == nil { return }
-        guard case .done = outcome, venue == .foreground, !touchedSensitive, !ranMemoryCommand, !Task.isCancelled,
+        guard case .done = outcome, turns > 0, venue == .foreground, !touchedSensitive, !ranMemoryCommand, !Task.isCancelled,
               sessionGeneration == warmGeneration, let currentSession = session, currentSession.supportsWarmCarryOver,
               !lastFeedFailed, lastFeedEnded else {
             await closeSession(draining: !Task.isCancelled)
@@ -1674,46 +1758,54 @@ public actor Pilot {
         return outcome
     }
 
-    /// Routes `request` via Jev. When the Router returns a high-confidence app choice for a non-open/non-teach task
-    /// while background mode is on and no background venue was picked from the request's wording, enters that app's
-    /// background venue if eligible before falling through to the Brain.
-    private func routeRequest(_ request: String, apps: [String]) async -> (plan: Plan?, route: Route)? {
+    private func callRouter(_ request: String, apps: [String]) async -> (route: Route?, elapsed: Duration) {
         let asked = now()
-        guard let route = try? await ports.reflexes.route(request, apps: apps) else { return nil }
-        let jevElapsed = asked.duration(to: now())
+        let route = try? await ports.reflexes.route(request, apps: apps)
+        return (route, asked.duration(to: now()))
+    }
+
+    private func recordRoute(_ route: Route, elapsed: Duration) {
         usage = usage + route.usage
-        report(.route, reflex: jevElapsed)
-        diagnosticsRun?.recordJevCall(kind: .route, jev: jevElapsed, usage: route.usage,
+        report(.route, reflex: elapsed)
+        diagnosticsRun?.recordJevCall(kind: .route, jev: elapsed, usage: route.usage,
                                       intent: route.intent, appClass: classify(taskApp))
         emit(.route(route))
-        if route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold {
-            switch route.intent {
-            case .openApp:
-                if let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold {
-                    return (Plan(steps: [Step(kind: .openApp, app: app)]), route)
-                }
-            case .scroll:
-                if let direction = route.direction {
-                    return (Plan(steps: [Step(kind: .scroll, direction: direction)]), route)
-                }
-            case .pressKeys:
-                if let keys = route.keys, (route.keysProbability ?? 0) >= settings.routeThreshold,
-                   let chord = KeyChord(parsing: keys) {
-                    return (Plan(steps: [Step(kind: .key, keys: chord.description)]), route)
-                }
-            default:
-                break
-            }
+    }
+
+    /// A single-step fast-path plan when the Jev Router is confident (intent probability >= `routeThreshold`,
+    /// `single` >= `singleThreshold`, and app/keys agreed above `routeThreshold`). Otherwise nil.
+    private func singleStepPlan(from route: Route) -> Plan? {
+        guard route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold else { return nil }
+        switch route.intent {
+        case .openApp:
+            guard let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold else { return nil }
+            return Plan(steps: [Step(kind: .openApp, app: app)])
+        case .scroll:
+            guard let direction = route.direction else { return nil }
+            return Plan(steps: [Step(kind: .scroll, direction: direction)])
+        case .pressKeys:
+            guard let keys = route.keys, (route.keysProbability ?? 0) >= settings.routeThreshold,
+                  let chord = KeyChord(parsing: keys) else { return nil }
+            return Plan(steps: [Step(kind: .key, keys: chord.description)])
+        default:
+            return nil
         }
-        if venue == .foreground, settings.backgroundMode, let stage = ports.stage,
-           route.intent != .openApp, route.intent != .point,
-           !Grammar.isTeachRequest(request), !Grammar.refersToUserScreen(request),
-           let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold,
-           let chosen = await resolveBackgroundVenue(appName: app, stage: stage) {
-            await discardSpeculation()
-            await enterBackground(chosen.target, appClass: chosen.appClass, stage: stage)
+    }
+
+    /// When background mode is on and the Jev Router named an eligible non-open/non-teach app, switches into that
+    /// app's background venue before the Brain starts planning.
+    @discardableResult
+    private func maybePromoteToBackground(request: String, route: Route) async -> Bool {
+        guard venue == .foreground, settings.backgroundMode, let stage = ports.stage,
+              route.intent != .openApp, route.intent != .point,
+              !Grammar.isTeachRequest(request), !Grammar.refersToUserScreen(request),
+              let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold,
+              let chosen = await resolveBackgroundVenue(appName: app, stage: stage) else {
+            return false
         }
-        return (nil, route)
+        await discardSpeculation()
+        await enterBackground(chosen.target, appClass: chosen.appClass, stage: stage)
+        return true
     }
 
     // MARK: - Background venue
@@ -1789,6 +1881,189 @@ public actor Pilot {
         markStale()
     }
 
+    /// Races the Jev Router against a speculative streaming Brain Turn 1 started concurrently at t ≈ 0.
+    ///
+    /// While racing, the speculative Brain's `TurnFeed` runs with `live: false`, so it never emits events, never acts
+    /// and never asks the Guard. If Jev routes a high-confidence single-step command, the speculative turn is cancelled
+    /// and interrupted cleanly (keeping the session warm until the task ends). If Jev classifies the task as complex
+    /// (requiring higher effort than the speculative turn), the low-effort speculative turn is cancelled/closed and Turn 1
+    /// starts fresh at the raised effort with Jev's extracted intent/target-app context. Otherwise the speculative turn
+    /// is adopted immediately at t ≈ 0.
+    private func raceRouterAndBrain(request: String, task: String, deep: Bool, apps: [String]) async throws -> TurnFeed {
+        let ports = self.ports
+        let lastAction = self.lastAction
+        let historySnapshot = self.history
+        let instructionsSnapshot = self.instructions
+        let recentSnapshot = self.recentTasks()
+        let memorySnapshot = await relevantMemory(for: task)
+        let sensitiveSnapshot = self.allSensitiveApps
+        let detail = self.settings.locateDetail
+        let maxSteps = self.settings.maxSteps
+        let emitter = self.emitter
+        let mark = self.markNow
+        let clock = self.clockNow
+
+        let routerTask = Task<(route: Route?, elapsed: Duration), Never> {
+            let asked = clock()
+            let route = try? await ports.reflexes.route(request, apps: apps)
+            return (route, asked.duration(to: clock()))
+        }
+        let brainTask = Task<SpeculativeTurn?, Never> {
+            async let lookedTask = Self.captureBrainObservation(ports: ports, after: lastAction, detail: detail,
+                                                                sensitiveApps: sensitiveSnapshot)
+            async let windowTask = ports.accessibility.focusedWindowFrame()
+            async let heardTask = ports.overhearing?.recentTranscript()
+            async let sessionTask = ports.brain.open(effort: nil)
+
+            let opened = await sessionTask
+            if Task.isCancelled {
+                await opened.close()
+                _ = await (lookedTask, windowTask, heardTask)
+                return nil
+            }
+            let looked = await lookedTask
+            let heard = await heardTask
+            if Task.isCancelled {
+                await opened.close()
+                _ = await windowTask
+                return nil
+            }
+            let brainRequest = BrainRequest(task: task, observation: looked?.observation, history: historySnapshot,
+                                            replanReason: nil, heard: heard, effort: nil,
+                                            instructions: instructionsSnapshot, recent: recentSnapshot,
+                                            venue: .foreground, memory: memorySnapshot)
+            let feed = TurnFeed.streaming(opened.turn(brainRequest), live: false, maxSteps: maxSteps,
+                                          patient: false, emit: emitter)
+            if Task.isCancelled {
+                _ = await windowTask
+                return SpeculativeTurn(session: opened, feed: feed, look: nil, looked: nil, mark: mark, effort: nil)
+            }
+            let window = await windowTask
+            let look = looked.map { TurnLook(frame: $0.observation.frame, window: window) }
+            return SpeculativeTurn(session: opened, feed: feed, look: look, looked: looked, mark: mark, effort: nil)
+        }
+
+        let (route, elapsed) = await withTaskCancellationHandler {
+            await routerTask.value
+        } onCancel: {
+            routerTask.cancel()
+            brainTask.cancel()
+        }
+        if Task.isCancelled {
+            brainTask.cancel()
+            if let spec = await brainTask.value {
+                await spec.feed.cancelAndWait()
+                await spec.session.close()
+            }
+            throw CancellationError()
+        }
+
+        if let route { recordRoute(route, elapsed: elapsed) }
+
+        if let route, let routedPlan = singleStepPlan(from: route) {
+            brainTask.cancel()
+            if let spec = await brainTask.value {
+                await spec.feed.cancelAndWait()
+                if spec.feed.failure == nil, await spec.session.isOpen {
+                    // Keeps the warm process/thread open for this task (closed by `finishConversation` on exit since turns == 0).
+                    session = spec.session
+                    watchTelemetry(of: spec.session)
+                } else {
+                    await spec.session.close()
+                }
+            }
+            diagnosticsRun?.fastPath = .router
+            taskRouteContext = route.context
+            taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
+            return TurnFeed.finished(routedPlan, emit: emitter)
+        }
+
+        diagnosticsRun?.fastPath = .brain
+        taskRouteContext = route?.context
+        taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
+
+        if let route, await maybePromoteToBackground(request: request, route: route) {
+            brainTask.cancel()
+            if let spec = await brainTask.value {
+                await spec.feed.cancelAndWait()
+                await spec.session.close()
+            }
+            return try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort,
+                                       turnReason: .initial, allowWarmCarryOver: false)
+        }
+
+        if Self.needsEffortUpgrade(speculativeEffort: nil, resolvedEffort: taskEffort) {
+            brainTask.cancel()
+            if let spec = await brainTask.value {
+                await spec.feed.cancelAndWait()
+                await spec.session.close()
+            }
+            return try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort,
+                                       turnReason: .initial, allowWarmCarryOver: false)
+        }
+
+        let spec = await withTaskCancellationHandler {
+            await brainTask.value
+        } onCancel: {
+            brainTask.cancel()
+        }
+        if Task.isCancelled {
+            if let spec {
+                await spec.feed.cancelAndWait()
+                await spec.session.close()
+            }
+            throw CancellationError()
+        }
+        guard let spec else {
+            return try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort,
+                                       turnReason: .initial, allowWarmCarryOver: false)
+        }
+        session = spec.session
+        watchTelemetry(of: spec.session)
+        sessionIsCarried = false
+        sessionGeneration = warmGeneration
+        turns += 1
+        sessionTurnsStarted = 1
+        sessionTurnMap = [1: turns]
+        activeTurn = ActiveTurn(
+            globalTurn: turns, sessionTurn: 1, reason: .initial, speculated: true,
+            sessionKind: spec.session.diagnosticSessionKind,
+            warmSpare: await spec.session.diagnosticWarmSpare,
+            feed: spec.feed, recorded: false
+        )
+        feed = spec.feed
+        turnLook = spec.look
+        if let seq = spec.look?.frame.lastChangeSequence { lastChangeSequence = seq }
+        if !recentSnapshot.isEmpty { carriedRecap = true }
+        if let looked = spec.looked { plannedOn(looked.observation, place: looked.place, mark: spec.mark) }
+        emit(.state(.planning))
+        spec.feed.adopt()
+        return spec.feed
+    }
+
+    /// Effort selected for a routed task: Jev's complexity score when present (replacing the "think hard" heuristic),
+    /// falling back to "think hard" when the Router was skipped or unavailable.
+    static func resolvedEffort(route: Route?, deep: Bool, deepEffort: String) -> String? {
+        route?.suggestedEffort?.rawValue ?? (deep ? deepEffort : nil)
+    }
+
+    /// Whether a speculative Turn 1 started at `speculativeEffort` (nil = default `"low"`) should be interrupted and
+    /// restarted at `resolvedEffort` (for complex/deep tasks needing high reasoning effort, while trivial and standard
+    /// tasks keep the t ≈ 0 speculative turn to save the Router round-trip).
+    static func needsEffortUpgrade(speculativeEffort: String?, resolvedEffort: String?) -> Bool {
+        guard let target = resolvedEffort.flatMap(BrainEffort.init(rawValue:)) else { return false }
+        let current = speculativeEffort.flatMap(BrainEffort.init(rawValue:)) ?? .low
+        return target >= .high && target > current
+    }
+
+    /// Whether `effort` asks the Brain to think harder than its default (`low`), so silence before its first step may
+    /// be reasoning and gets `thinkingStallFactor` times `turnStallTimeout`.
+    static func isRaisedEffort(_ effort: String?) -> Bool {
+        guard let effort else { return false }
+        guard let level = BrainEffort(rawValue: effort) else { return true }
+        return level > .low
+    }
+
     /// The screen as the Brain sees it: a frame after the last action, the frontmost app, a capped AX summary, and where
     /// the user is in it: the front window's title and what has the keyboard focus (where typing goes now). Live: in
     /// T3 Code, "write a prompt that …" needed the user to say where, since nothing told the Brain the prompt box had
@@ -1819,7 +2094,24 @@ public actor Pilot {
                 observation.app = await accessibility.frontmostApp()
             }
         }
-        let reading = await readPlace()
+        return await Self.enrichBrainObservation(observation, accessibility: accessibility,
+                                                 sensitiveApps: allSensitiveApps)
+    }
+
+    private static func captureBrainObservation(ports: PilotPorts, after: ContinuousClock.Instant?,
+                                                detail: FrameDetail,
+                                                sensitiveApps: [String]) async -> (observation: Observation, place: Focus)? {
+        guard var observation = try? await ports.eyes.observe(after: after, detail: detail) else { return nil }
+        let accessibility = ports.accessibility
+        observation.elements = await accessibility.summary(limit: 120)
+        if observation.app == nil { observation.app = await accessibility.frontmostApp() }
+        return await enrichBrainObservation(observation, accessibility: accessibility, sensitiveApps: sensitiveApps)
+    }
+
+    private static func enrichBrainObservation(_ initial: Observation, accessibility: any Accessibility,
+                                               sensitiveApps: [String]) async -> (observation: Observation, place: Focus) {
+        var observation = initial
+        let reading = await readPlace(accessibility: accessibility)
         observation.window = reading.focus.window
         observation.focus = reading.element
         if let pointer = await accessibility.pointerLocation(), pointer.x.isFinite, pointer.y.isFinite {
@@ -1829,12 +2121,13 @@ public actor Pilot {
                 let hoveredIsForeignSensitive = hovered.ownerBundleID != nil
                     && hovered.ownerBundleID != frontOwner
                     && hovered.ownerBundleID != observation.app?.bundleID
-                    && isSensitive(nil, owners: [hovered.ownerBundleID])
+                    && isSensitive(nil, owners: [hovered.ownerBundleID], sensitiveApps: sensitiveApps)
                 if !hoveredIsForeignSensitive { observation.elementUnderPointer = hovered }
             }
         }
         let secureFocus = accessibility.isSecureInputActive() || reading.element?.isSecure == true
-        let sensitiveFocus = isSensitive(observation.app, owners: [reading.focus.owner, reading.focus.app])
+        let sensitiveFocus = isSensitive(observation.app, owners: [reading.focus.owner, reading.focus.app],
+                                         sensitiveApps: sensitiveApps)
         if !secureFocus, !sensitiveFocus,
            let selected = await accessibility.selectedText(),
            !accessibility.isSecureInputActive(),
@@ -1907,7 +2200,7 @@ public actor Pilot {
                 try Task.checkCancellation()
                 emit(.note("Continuing warm Brain session"))
             } else {
-                conversation = await ports.brain.open()
+                conversation = await ports.brain.open(effort: effort)
                 session = conversation
                 watchTelemetry(of: conversation)
                 sessionTurnsStarted = 0
@@ -1933,10 +2226,11 @@ public actor Pilot {
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
                                    screenUnchanged: unchanged, heard: heard, effort: effort,
                                    instructions: instructions, recent: recent,
-                                   venue: venue, memory: memory, isFollowUpTask: followUpTask)
-        // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
+                                   venue: venue, memory: memory, isFollowUpTask: followUpTask,
+                                   routeContext: taskRouteContext)
+        // Raised efforts (medium/high/xhigh/max) think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
-                                      patient: effort != nil, carriedSession: sessionIsCarried, emit: emitter)
+                                      patient: Self.isRaisedEffort(effort), carriedSession: sessionIsCarried, emit: emitter)
         feed = next
         activeTurn = ActiveTurn(
             globalTurn: turns, sessionTurn: sessionTurnsStarted, reason: turnReason, speculated: false,
@@ -2257,7 +2551,7 @@ public actor Pilot {
                 await closeSession()
             }
             // The first re-plan keeps the task's effort; later ones may think harder.
-            let effort = replans >= 2 ? (taskEffort ?? settings.replanEffort) : taskEffort
+            let effort = replans >= 2 ? BrainEffort.higher(taskEffort, settings.replanEffort) : taskEffort
             // For the trace: why, whatever led here (a step, a turn that broke off, the user taking over), once a turn
             // is left for it (`startTurn` stops at `maxTurns`).
             if turns < settings.maxTurns {
@@ -4841,10 +5135,13 @@ public actor Pilot {
     }
 
     private func isSensitive(_ app: AppInfo?, owners: [String?]) -> Bool {
-        let sensitive = allSensitiveApps
+        Self.isSensitive(app, owners: owners, sensitiveApps: allSensitiveApps)
+    }
+
+    private static func isSensitive(_ app: AppInfo?, owners: [String?], sensitiveApps: [String]) -> Bool {
         func matches(_ bundleID: String?) -> Bool {
             guard let bundleID else { return false }
-            return sensitive.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+            return sensitiveApps.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
         }
         return matches(app?.bundleID) || owners.contains(where: matches)
     }
@@ -5302,6 +5599,10 @@ public actor Pilot {
 
     /// `readFocus`, with the focused element and frontmost app themselves.
     private func readPlace() async -> (focus: Focus, element: UIElement?, app: AppInfo?) {
+        await Self.readPlace(accessibility: accessibility)
+    }
+
+    private static func readPlace(accessibility: any Accessibility) async -> (focus: Focus, element: UIElement?, app: AppInfo?) {
         let element = await accessibility.focusedElement()
         let window = await accessibility.focusedWindowTitle()
         let front = await accessibility.frontmostApp()
@@ -5329,7 +5630,7 @@ public actor Pilot {
 
     /// Where keys and typing go: the focused element (never its value), its window's title and the app in front. Two
     /// drafts, or two conversations, differ in one of them.
-    struct Focus: Equatable {
+    struct Focus: Sendable, Equatable {
         var role: String?
         var subrole: String?
         var label: String?
