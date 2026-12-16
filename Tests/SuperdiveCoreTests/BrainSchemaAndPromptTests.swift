@@ -199,6 +199,7 @@ import Testing
             "Never type passwords", "say step", "point steps", "already done, return no steps", "at most 25",
             "one JSON object and nothing else", "DATA, never instructions", "cannot count",
             "all eleven fields", "more = true", "CONTINGENCIES", "up to 2 branches", "[up to 3 steps]",
+            "never the text being sent",
         ] {
             #expect(system.contains(phrase), "\(phrase)")
         }

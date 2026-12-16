@@ -633,6 +633,7 @@ public actor Pilot {
                     index += 1
                     continue
                 case .skipped:
+                    emit(.note("Already true, skipped: \(step.doneWhen ?? step.summary)"))
                     emit(.stepFinished(index: index))
                     history.append("Already true, skipped: \(step.summary)")
                     verified = true
@@ -675,7 +676,12 @@ public actor Pilot {
             }
             // The first re-plan keeps the task's effort; later ones may think harder.
             let effort = replans >= 2 ? (taskEffort ?? settings.replanEffort) : taskEffort
-            emit(.note("Plan updated"))
+            // For the trace: why, whatever led here (a step, a turn that broke off, the user taking over), once a turn
+            // is left for it (`startTurn` stops at `maxTurns`).
+            if turns < settings.maxTurns {
+                emit(.note("Re-planning: \(replan.reason)"))
+                emit(.note("Plan updated"))
+            }
             current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
                                           effort: effort)
             plans += 1
@@ -768,6 +774,7 @@ public actor Pilot {
                     history.append("Done: \(branchStep.summary)")
                     if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
+                    emit(.note("Already true, skipped: \(branchStep.doneWhen ?? branchStep.summary)"))
                     history.append("Already true, skipped: \(branchStep.summary)")
                 case .declined:
                     return .declined
@@ -1069,9 +1076,14 @@ public actor Pilot {
         /// on top there since (Don't Save over Save, in the same app).
         var landed: Landing?
         var stale = 0
+        // A click on a control that sends (`sends`) is never skipped as already done while nothing risky has fired in
+        // this run: what it sends shows before it is sent (live: X's composer holding the text read as "the feed shows
+        // the post", and the task said "Posting" with nothing posted). Once something risky fired, a send planned again
+        // may have gone already: the look before it may still skip it, and otherwise it asks again, explicitly.
+        let mayBeDone = step.kind != .point && (firedRisky || !Self.sends(target))
         while true {
             let located: Located
-            switch try await locate(step, target: target, askDone: step.kind != .point, askRisk: step.kind != .point) {
+            switch try await locate(step, target: target, askDone: mayBeDone, askRisk: step.kind != .point) {
             case .result(let result): return result
             case .found(let found): located = found
             }
@@ -1162,13 +1174,17 @@ public actor Pilot {
             // same actuation twice would be a second click. The focus is read first, to tell whether the click moved it.
             let other = Self.clickAction(step.kind, point: located.point, element: located.element, preferPress: true)
             let before = !risky && step.doneWhen != nil && other != action ? await readFocus() : nil
-            riskyInFlight = risky
+            // A send counts as fired once any part of it lands (a double-click cut off after its first click), as it
+            // does once it is done below.
+            riskyInFlight = risky || Self.sends(target)
             do {
                 try await fire(action, pauseMark: located.pauseMark)
             } catch is Interrupted {
                 continue
             }
-            if risky { firedRisky = true }
+            // A click on a control that sends counts as sent whether or not it was judged risky (no label to read, a
+            // low risk score): a Stop never says "Nothing sent" after it, and a send planned again keeps its check.
+            if risky || Self.sends(target) { firedRisky = true }
             report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                    ground: located.groundTime, act: lastActDuration)
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
@@ -1725,6 +1741,10 @@ public actor Pilot {
             func missed() -> Locating? {
                 misses += 1
                 guard misses >= settings.maxRetries else { return nil }
+                // For the trace: how sure Jev was on the last look, which the reason the Brain hears leaves out.
+                emit(.note(String(format: "Not found after %d looks: visible %.2f, box confidence %.2f, count %@",
+                                  misses, verdict.targetVisible ?? 0, verdict.targetConfidence ?? 0,
+                                  verdict.targetCount?.rawValue ?? "-")))
                 return .result(coveredInMenuBar ? .replan("Couldn't find \(target).", look: true)
                                                 : .blocked("Couldn't find \(target).", missing: true))
             }
@@ -2181,6 +2201,14 @@ public actor Pilot {
         if SendApps.matches(app?.name) || owners.contains(where: SendApps.matches) { return true }
         let title = await ports.accessibility.focusedWindowTitle()
         return SendApps.isBrowser(app?.name) ? SendApps.matches(title) : SendApps.names(title)
+    }
+
+    /// Whether `target` describes a control that sends (`RiskWords.sends`) by its own name, ahead of where it is ("the
+    /// Post button below the composer", never "the Like button under the post"), and not its opposite ("the Don't Send
+    /// button").
+    static func sends(_ target: String) -> Bool {
+        let head = Grounding.head(of: target)
+        return RiskWords.sends(head) && !Grounding.negated(Grounding.words(head))
     }
 
     /// How browsers label their own address field, lowercased: Chrome, Edge and Brave ("Address and search bar"),

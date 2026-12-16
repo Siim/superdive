@@ -113,6 +113,49 @@ import Testing
         let outcome = await rig.run("make it bold")
         #expect(outcome == .done(nil))
         #expect(rig.hands.actions.get().isEmpty)
+        // The trace says which condition was taken as already true.
+        #expect(rig.events.get().contains { $0 == .note("Already true, skipped: the text is bold") })
+    }
+
+    /// What a post sends is on screen before it is sent: Jev reads the text in X's composer as "the feed shows the
+    /// post". So the Post click is never skipped as already done. Live: it was, and the task reported "Posting … on X."
+    /// with nothing posted.
+    @Test func aPostClickIsNeverSkippedAsAlreadyDone() async {
+        let plan = Plan(reply: "Posting it on X.", steps: [
+            Step(kind: .click, target: "the white Post button at the right of the composer",
+                 doneWhen: "the feed shows the post Superdive test run"),
+        ])
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, done: 0.93) }, plans: [plan])
+        let outcome = await rig.run("post Superdive test run on X")
+        #expect(rig.hands.actions.get().count == 1)
+        #expect(outcome == .done("Posting it on X."))
+    }
+
+    /// Only the control's own name makes it a send: "the Like button under the post" is no send, so a Like already on
+    /// is skipped as done rather than clicked off again.
+    @Test func aClickNearAPostIsStillSkippedAsAlreadyDone() async {
+        let plan = Plan(steps: [Step(kind: .click, target: "the Like button under the post", doneWhen: "the Like button is red")])
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, done: 0.93) }, plans: [plan])
+        _ = await rig.run("like that post")
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    /// Once something risky fired, a send planned again may have gone already: the look before it still skips it,
+    /// so it is never sent twice on a notice that came late.
+    @Test func aSendPlannedAgainAfterOneFiredIsSkippedWhenDone() async {
+        let send = Step(kind: .click, target: "the Send button", doneWhen: "the composer is empty", risky: true)
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, done: 0.93) },
+                           plans: [Plan(steps: [send, send])])
+        _ = await rig.run("send it")
+        #expect(rig.hands.actions.get().count == 1)
+
+        // The same for a Post click nothing judged risky (no label to read, a low risk score): it still counts as sent.
+        let post = Step(kind: .click, target: "the white Post button at the right of the composer",
+                        doneWhen: "the composer is empty")
+        let unflagged = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, done: 0.93) },
+                                 plans: [Plan(steps: [post, post])])
+        _ = await unflagged.run("post it on X")
+        #expect(unflagged.hands.actions.get().count == 1)
     }
 
     @Test func loadingWaitsThenActs() async {
@@ -132,6 +175,8 @@ import Testing
         #expect(rig.hands.actions.get().isEmpty)
         let reason = rig.brain.requests.get().last?.replanReason ?? ""
         #expect(reason.contains("kept loading"))
+        // The trace says why it re-planned.
+        #expect(rig.events.get().contains { $0 == .note("Re-planning: \(reason)") })
         // The first re-plan keeps the task's effort (nil here); `replanEffort` applies from the second.
         #expect(rig.brain.requests.get().last?.effort == nil)
     }

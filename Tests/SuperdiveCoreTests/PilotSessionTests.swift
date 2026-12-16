@@ -174,6 +174,8 @@ enum TurnDeath: String, CaseIterable, Sendable {
         #expect(brain.opened == 3)
         #expect(brain.closedAtOpen.get() == [[], [true], [true, true]])
         #expect(brain.closed == 3)
+        // The trace notes only the re-plans that got a turn.
+        #expect(rig.events.get().filter { if case .note(let note) = $0 { note.hasPrefix("Re-planning: ") } else { false } }.count == 2)
     }
 
     // MARK: Sessions that broke between turns
