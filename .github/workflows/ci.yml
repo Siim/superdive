@@ -20,6 +20,8 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
           swift --version
       - name: Build
-        run: swift build
-      - name: Test
-        run: swift test
+        run: swift build --build-tests
+      - name: Test Core
+        run: swift test --skip-build --filter '^SuperdiveCoreTests\.'
+      - name: Test Mac
+        run: swift test --skip-build --filter '^SuperdiveMacTests\.'

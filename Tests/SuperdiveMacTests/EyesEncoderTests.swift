@@ -163,8 +163,10 @@ import Testing
         #expect(f1.sequence == 1)
 
         // Waiting for a frame strictly after `t1` resumes when frame 2 arrives.
+        // Give `staticFallbackDelay` plenty of headroom so a starved CI runner can't fire the static fallback
+        // before the 15 ms sleep below ingests frame 2.
         let waiterTask = Task {
-            try await store.waitForFrame(after: t1)
+            try await store.waitForFrame(after: t1, staticFallbackDelay: .seconds(10))
         }
         try await Task.sleep(for: .milliseconds(15))
 

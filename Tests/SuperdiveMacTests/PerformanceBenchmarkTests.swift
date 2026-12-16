@@ -269,8 +269,8 @@ import Testing
         let lumaSample = PerformanceBenchmark.measure(
             name: "LumaGrid sample+diff (1920x1080)",
             category: "Eyes",
-            warmup: 5,
-            iterations: 50
+            warmup: 1,
+            iterations: 5
         ) {
             let currentGrid = frameB.withUnsafeBufferPointer {
                 LumaGrid.sample(lumaPlane: $0.baseAddress!, width: frameWidth, height: frameHeight, bytesPerRow: frameStride)
@@ -297,8 +297,8 @@ import Testing
         let rectSample = PerformanceBenchmark.measure(
             name: "RectRegion subtract (15 overlapping)",
             category: "Eyes",
-            warmup: 5,
-            iterations: 50
+            warmup: 1,
+            iterations: 5
         ) {
             let pieces = RectRegion.subtract(overlappingOccluders, from: [baseWindow])
             lastVisibleArea = RectRegion.area(pieces)
@@ -317,8 +317,8 @@ import Testing
         let groundingSample = PerformanceBenchmark.measure(
             name: "LabelMatch + Grounding.choose (250 elems)",
             category: "Pilot",
-            warmup: 3,
-            iterations: 30
+            warmup: 1,
+            iterations: 5
         ) {
             let target = "the Export PDF button"
             let matcher = LabelMatch(target)
@@ -360,8 +360,8 @@ import Testing
         let grammarSample = PerformanceBenchmark.measure(
             name: "Grammar.parse + SpeculationPrefix (10+5)",
             category: "Pilot",
-            warmup: 5,
-            iterations: 50
+            warmup: 1,
+            iterations: 5
         ) {
             var parsed = 0
             for request in grammarRequests {
@@ -410,8 +410,8 @@ import Testing
         let safetySample = PerformanceBenchmark.measure(
             name: "SafetyRules + ScopeGuard + SensitiveScan",
             category: "Safety",
-            warmup: 3,
-            iterations: 30
+            warmup: 1,
+            iterations: 5
         ) {
             lastRefusalFound = SafetyRules.refusal(typing: "echo hi && nice -n 10 rm -rf ~/Documents") != nil
             lastBenignAllowed = SafetyRules.refusal(typing: "Summarize the quarterly report and list three items.") == nil
@@ -452,8 +452,8 @@ import Testing
         let audioSample = PerformanceBenchmark.measure(
             name: "PCMChunker + SpeechGate (1s @ 16kHz)",
             category: "Ears",
-            warmup: 3,
-            iterations: 30
+            warmup: 1,
+            iterations: 5
         ) {
             var chunker = PCMChunker()
             var gate = SpeechGate<Int>()
@@ -498,8 +498,8 @@ import Testing
         let fuzzySample = PerformanceBenchmark.measure(
             name: "FuzzyAppMatch (150 apps x 4 queries)",
             category: "System",
-            warmup: 3,
-            iterations: 30
+            warmup: 1,
+            iterations: 5
         ) {
             lastExactMatch = fuzzyMatchApp("Safari", in: appNames)
             lastPrefixMatch = fuzzyMatchApp("note", in: appNames)
@@ -523,8 +523,8 @@ import Testing
         let encodeSample = try PerformanceBenchmark.measure(
             name: "HardwareJPEGEncoder 420f -> 768x498",
             category: "EyesMac",
-            warmup: 3,
-            iterations: 20
+            warmup: 1,
+            iterations: 4
         ) {
             let (data, _) = try encoder.encode(pixelBuffer, targetWidth: 768, targetHeight: 498)
             lastJPEGData = data

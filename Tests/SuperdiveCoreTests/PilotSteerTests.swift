@@ -3,13 +3,14 @@ import Foundation
 import Testing
 @testable import SuperdiveCore
 
-/// Polls `condition` for up to 2 seconds.
+/// Polls `condition` for up to `Starved.patience` (10 seconds).
 private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async -> Bool {
-    for _ in 0..<400 {
+    let deadline = ContinuousClock.now + Starved.patience
+    while ContinuousClock.now < deadline {
         if await condition() { return true }
         try? await Task.sleep(for: .milliseconds(5))
     }
-    return false
+    return await condition()
 }
 
 @Suite struct PilotSteerTests {
@@ -384,11 +385,12 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
     }
 
     @Test func hudFocusHoldTimeDoesNotCountAgainstTimeLimit() async {
+        let limit = Starved.lag
         let rig = PilotRig(plans: [
             Plan(steps: [Step(kind: .type, text: "still in time")]),
         ]) { settings in
             settings.keepFocus = .automatic
-            settings.timeLimit = .milliseconds(400)
+            settings.timeLimit = limit
         }
         rig.ax.front.set(notes)
         rig.ax.focused.set(editor)
@@ -401,7 +403,7 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
         }
         #expect(reachedStep)
         // Wait longer than `timeLimit` while HUD holds focus.
-        try? await Task.sleep(for: .milliseconds(500))
+        try? await Task.sleep(for: limit + .milliseconds(250))
         await rig.pilot.setHUDFocused(false)
         let outcome = await runTask.value
         #expect(outcome == .done(nil))

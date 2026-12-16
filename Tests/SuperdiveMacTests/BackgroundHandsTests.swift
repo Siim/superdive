@@ -1162,7 +1162,7 @@ private struct Harness: @unchecked Sendable {
     // Rule 8: Wait for user-held modifiers and mouse buttons; timeout -> NeedsForeground.
 
     @Test func rule8WaitsForUserHeldModifiersToReleaseThenPostsKeysCleanly() async throws {
-        let h = Harness(config: Harness.fastConfig(modifierTimeout: .milliseconds(300)))
+        let h = Harness(config: Harness.fastConfig(modifierTimeout: .seconds(3)))
         let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
                                           frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "f")
         h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)

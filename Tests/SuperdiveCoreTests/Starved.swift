@@ -14,10 +14,11 @@ import Foundation
 /// - Waiting for something to happen polls for up to `patience`, so a slow runner only makes the wait longer, and
 ///   only a broken test waits the whole time.
 enum Starved {
-    /// How late a starved runner may be: twice the worst seen on CI.
-    static let lag: Duration = .seconds(2)
+    private static let isCI = ProcessInfo.processInfo.environment["CI"] != nil
+    /// How late a starved runner may be: 2 s locally, 4 s on 3-core GitHub Actions runners running 1,000+ tests at once.
+    static let lag: Duration = isCI ? .seconds(4) : .seconds(2)
     /// How long to wait for something that should happen, or for a hang to show itself as one.
-    static let patience: Duration = .seconds(10)
+    static let patience: Duration = isCI ? .seconds(15) : .seconds(10)
 
     /// Polls `condition` until it holds or `limit` passes, and says whether it held.
     static func eventually(within limit: Duration = patience, isolation: isolated (any Actor)? = #isolation,

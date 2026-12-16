@@ -52,18 +52,22 @@ import Testing
     }
 
     @Test func cancellationTerminatesTheProcessGroup() async throws {
+        let ready = Self.tmp.appendingPathComponent("superdive-ready-\(UUID().uuidString)")
         let marker = Self.tmp.appendingPathComponent("superdive-cancel-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: marker) }
-        // The grandchild would create the marker after 1 s if the group survived.
-        let task = Task {
-            try await Self.runner.run(Self.request("/bin/sh", ["-c", "(sleep 1; touch '\(marker.path)') & wait"], timeout: .seconds(30)))
+        defer {
+            try? FileManager.default.removeItem(at: ready)
+            try? FileManager.default.removeItem(at: marker)
         }
-        try await Task.sleep(for: .milliseconds(200))
+        // The grandchild would create the marker after 2.5 s if the group survived.
+        let task = Task {
+            try await Self.runner.run(Self.request("/bin/sh", ["-c", "touch '\(ready.path)'; (sleep 2.5; touch '\(marker.path)') & wait"], timeout: .seconds(30)))
+        }
+        #expect(await Starved.eventually { FileManager.default.fileExists(atPath: ready.path) })
         let started = ContinuousClock.now
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
-        #expect(ContinuousClock.now - started < .seconds(3))
-        try await Task.sleep(for: .milliseconds(1300))
+        #expect(ContinuousClock.now - started < .seconds(3) + Starved.lag)
+        try await Task.sleep(for: .milliseconds(2800))
         #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
