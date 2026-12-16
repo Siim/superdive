@@ -7,6 +7,8 @@ import protocol SuperdiveCore.AppCatalog
 import enum SuperdiveCore.AudioLevel
 import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.ScribeErrorKind
+import struct SuperdiveCore.SoundTriggerEngine
+import struct SuperdiveCore.SoundTriggerMatch
 import enum SuperdiveCore.TranscriptEvent
 import enum SuperdiveCore.VoiceMode
 
@@ -61,6 +63,14 @@ final class Listener {
     @ObservationIgnored var onSystemStop: () -> Void = {}
     /// The open mic hit a problem it carries on through (no network for a moment): worth a notice, not an end.
     @ObservationIgnored var onProblem: (VoiceProblem) -> Void = { _ in }
+    /// A standing sound-trigger rule matched after passing every false-trigger guard (G33).
+    /// Callers MUST submit `match.command` through the normal Pilot + ActionGuard pipeline.
+    @ObservationIgnored var onSoundTrigger: (SoundTriggerMatch) -> Void = { _ in }
+    /// Frontmost user app name and bundle ID for evaluating sound-trigger `appFilter`s.
+    @ObservationIgnored var frontmostApp: () -> (name: String?, bundleID: String?) = {
+        let app = NSWorkspace.shared.frontmostApplication
+        return (app?.localizedName, app?.bundleIdentifier)
+    }
     /// True while a task runs. Nothing is planned ahead then.
     @ObservationIgnored var isBusy: () -> Bool = { false }
     /// True while a task is acting (not paused, not waiting on a review card): the open mic's minute doesn't run then.
@@ -87,12 +97,16 @@ final class Listener {
     /// The last computer-audio change asked for. Each waits for the one before.
     @ObservationIgnored private var computerAudioChange: Task<Void, Never>?
     @ObservationIgnored private var computerAudioWatch: Task<Void, Never>?
+    /// On-device sound-trigger rule matcher (G33). Off by default.
+    @ObservationIgnored private var soundEngine = SoundTriggerEngine()
+    @ObservationIgnored private var soundTriggerSync: Task<Void, Never>?
 
     init(ears: Ears, keys: KeyStore, settings: SettingsStore, apps: any AppCatalog = InstalledApps.shared) {
         self.ears = ears
         self.keys = keys
         self.settings = settings
         self.apps = apps
+        soundEngine = SoundTriggerEngine(settings: settings.soundTriggers)
         // One reader for the app's lifetime: Ears keeps only the newest level.
         Task { [weak self, ears] in
             for await level in ears.levels {
@@ -106,6 +120,13 @@ final class Listener {
                 self.streaming = activity == .streaming
             }
         }
+        Task { [weak self, ears] in
+            for await event in ears.soundEvents {
+                guard let self else { return }
+                self.handleSoundEvent(event)
+            }
+        }
+        syncSoundTriggers()
         observeSystem()
     }
 
@@ -150,9 +171,43 @@ final class Listener {
         heardWords = false
         micLevel = 0
         lastAddressed = .now
+        syncSoundTriggers()
         let mode = sessionMode
         Task { await listen(id, mode: mode) }
         return nil
+    }
+
+    // MARK: Sound triggers
+
+    /// Syncs the standing-rule matcher and on-device `SoundAnalysis` classifier with Settings.
+    /// Keeps the classifier off (zero CPU) unless sound triggers are opted in and at least one rule is enabled.
+    func syncSoundTriggers() {
+        let config = settings.soundTriggers
+        soundEngine.update(rules: config.standingRules, isEnabled: config.soundTriggersEnabled)
+        let active = soundEngine.isActive
+        let previous = soundTriggerSync
+        soundTriggerSync = Task { [ears] in
+            await previous?.value
+            await ears.setSoundAnalysisEnabled(active)
+        }
+    }
+
+    private func handleSoundEvent(_ event: MicSoundEvent) {
+        guard micLive else { return }
+        let config = settings.soundTriggers
+        soundEngine.update(rules: config.standingRules, isEnabled: config.soundTriggersEnabled)
+        guard soundEngine.isActive, !isBusy() else { return }
+        let app = frontmostApp()
+        let speechActive = event.isSpeechActive || !state.partial.isEmpty
+        guard let match = soundEngine.evaluate(
+            event.detection,
+            isSpeechActive: speechActive,
+            frontmostApp: app.name,
+            frontmostBundleID: app.bundleID,
+            speakersMayEcho: event.speakersMayEcho
+        ) else { return }
+        addressed()
+        onSoundTrigger(match)
     }
 
     /// Something was said to Superdive: the open mic's minute starts again.

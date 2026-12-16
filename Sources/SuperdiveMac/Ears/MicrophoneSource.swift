@@ -13,9 +13,10 @@ import Synchronization
 /// - A device change (a headset connecting, a new default input) rebuilds a fresh engine after the burst of changes
 ///   settles, trying three more times while the new device still reports no format. The capture's streams carry on
 ///   across the rebuild, so listening doesn't end.
-public actor MicrophoneSource: AudioCaptureSource {
+public actor MicrophoneSource: SoundAnalyzingAudioSource {
     private let gate: SpeechGateConfig?
     private let echoCancellation: Bool
+    private let soundClassifier = SoundAnalysisClassifier()
     private var engine: AVAudioEngine?
     private var pipeline: AudioPipeline?
     private var configurationObserver: (any NSObjectProtocol)?
@@ -49,6 +50,14 @@ public actor MicrophoneSource: AudioCaptureSource {
     /// Whether only speech is sent (the open mic's gate), not everything the mic hears.
     public nonisolated var isGated: Bool { gate != nil }
 
+    /// Whether on-device `SoundAnalysis` classification is opted in on this microphone. Off by default (zero CPU).
+    public nonisolated var isSoundAnalysisEnabled: Bool { soundClassifier.isEnabled }
+
+    /// Turns on-device `SoundAnalysis` classification on or off without restarting the audio engine.
+    public func setSoundAnalysisEnabled(_ enabled: Bool) {
+        soundClassifier.setEnabled(enabled)
+    }
+
     /// Opens the microphone. Throws `CancellationError` when `stop()` or another `start()` came in while the first-use
     /// permission prompt was up, so a stop can never be undone by a start still waiting on that prompt.
     public func start() async throws -> AudioCapture {
@@ -57,7 +66,7 @@ public actor MicrophoneSource: AudioCaptureSource {
         try await Self.requireAccess()
         guard token == self.token else { throw CancellationError() }
 
-        let (pipeline, capture) = AudioPipeline.make(gate: gate)
+        let (pipeline, capture) = AudioPipeline.make(gate: gate, soundClassifier: soundClassifier)
         voiceProcessing = wantsVoiceProcessing()
         do {
             try build(into: pipeline)

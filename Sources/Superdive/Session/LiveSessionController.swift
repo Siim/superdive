@@ -7,12 +7,14 @@ import enum SuperdiveCore.Action
 import protocol SuperdiveCore.ActionGuard
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
+import protocol SuperdiveCore.HTTPTransport
 import struct SuperdiveCore.JevClient
 import struct SuperdiveCore.JevReflexes
 import class SuperdiveCore.URLSessionTransport
 import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.Grammar
 import protocol SuperdiveCore.HarnessBrain
 import protocol SuperdiveCore.Overhearing
 import enum SuperdiveCore.Outcome
@@ -21,6 +23,9 @@ import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.ServiceSettings
+import struct SuperdiveCore.SoundTriggerMatch
+import enum SuperdiveCore.StandingRuleCommand
+import enum SuperdiveCore.StandingRuleGrammar
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
 import struct SuperdiveCore.TypedTexts
@@ -65,8 +70,8 @@ import struct SuperdiveCore.TypedTexts
 /// - User input wins mid-action: a takeover, a pause asked for on the HUD (a correction) or the screen locking engages
 ///   the brake (`ActionBrake`), so the action in flight stops at its next event; Resume and each new run release it.
 ///   Stop cancels the task, which Hands check at the same boundaries.
-/// - Escape twice stops at every moment (`StopWatch`): while the user talks a request in with no task, the tap runs
-///   hearing only Escape twice. A task won't start on a locked Mac, and a running one pauses when it locks.
+/// - Escape twice stops at every moment (`StopWatch`): while the user talks or types a request in with no task, the tap
+///   runs hearing only Escape twice. A task won't start on a locked Mac, and a running one pauses when it locks.
 /// - Opt-in auto-resume (`AutoResume`, off by default): after a takeover the task goes on once the user has let go for
 ///   a few seconds, counting down on the paused HUD; any input while it counts down (over the HUD too) cancels it, and
 ///   the task waits for Resume. Never while the user corrects the task, talks, left a review card, or after a lock.
@@ -117,6 +122,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored var onNeedsSetup: () -> Void = {}
     /// Typing carried into voice that a voice session ending on its own didn't use: back to the text field (G16).
     @ObservationIgnored var onDraftReturned: ((String) -> Void)?
+    /// Called when the session stops, so an open compose field closes even when it doesn't hold focus.
+    @ObservationIgnored var onStop: (() -> Void)?
     /// Moves the HUD off a point (global, y down) the Pilot is about to click.
     @ObservationIgnored var moveHUDAside: (CGPoint) -> Void = { _ in }
 
@@ -124,6 +131,9 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let keys: KeyStore
     @ObservationIgnored private let brainOption: LaunchOptions.Brain?
+    @ObservationIgnored private let makeBrain: (ServiceSettings?) -> any Brain
+    @ObservationIgnored private let jevTransport: any HTTPTransport
+    @ObservationIgnored private let warmUpServices: @Sendable (Services) async -> Void
     @ObservationIgnored private let gate = ReviewGate()
     @ObservationIgnored private let monitor = TakeoverMonitor()
     @ObservationIgnored private var hudFrame: HUDFrameBox?
@@ -171,6 +181,11 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var countdownNotice: String?
     /// The user is correcting the paused task in the HUD's text field: it doesn't go on by itself meanwhile.
     @ObservationIgnored private var correcting = false
+    /// The HUD's text field is open (or submitting a request): double-Escape stays armed (`StopWatch`) with no task or mic.
+    @ObservationIgnored private var composing = false
+    /// When `stop()` last ran, so a tap-thread `onDoubleEscape` hop for the same second Escape the HUD field just
+    /// handled doesn't call `stop()` twice (which would close the open mic).
+    @ObservationIgnored private var lastStopAt: ContinuousClock.Instant?
     /// The task paused because the Mac locked: it goes on only when the user presses Resume, never by itself.
     @ObservationIgnored private var pausedByLock = false
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
@@ -185,10 +200,16 @@ final class LiveSessionController: SessionController {
     }
 
     /// `audioFile` (`--audio-file`) stands in for the microphone.
-    init(settings: SettingsStore, keys: KeyStore = KeyStore(), brain: LaunchOptions.Brain? = nil, audioFile: URL? = nil) {
+    init(settings: SettingsStore, keys: KeyStore = KeyStore(), brain: LaunchOptions.Brain? = nil, audioFile: URL? = nil,
+         makeBrain: @escaping (ServiceSettings?) -> any Brain = BrainChoice.make,
+         jevTransport: any HTTPTransport = URLSessionTransport(),
+         warmUpServices: @escaping @Sendable (Services) async -> Void = { _ = await $0.warmUp() }) {
         self.settings = settings
         self.keys = keys
         brainOption = brain
+        self.makeBrain = makeBrain
+        self.jevTransport = jevTransport
+        self.warmUpServices = warmUpServices
         let ears = audioFile.map { Ears.live(keys: keys, settings: settings.service, microphone: FileAudioSource(url: $0)) }
             ?? Ears.live(keys: keys, settings: settings.service)
         listener = Listener(ears: ears, keys: keys, settings: settings)
@@ -212,6 +233,11 @@ final class LiveSessionController: SessionController {
         }
         listener.onSystemStop = { [weak self] in self?.voice.cutOff() }
         listener.onProblem = { [weak self] problem in self?.voiceFailed(problem) }
+        listener.frontmostApp = { [weak self] in
+            let app = self?.frontmostUserApp()
+            return (app?.localizedName, app?.bundleIdentifier)
+        }
+        listener.onSoundTrigger = { [weak self] match in self?.soundTriggered(match) }
         gate.onResolve = { [weak self] number in
             Task { @MainActor in self?.reviewEnded(number) }
         }
@@ -220,8 +246,9 @@ final class LiveSessionController: SessionController {
         trackUserApp()
     }
 
-    /// Wires takeover to the HUD, follows the computer-audio toggle and pays the first-call costs (Jev connection,
-    /// menu-bar extras, the Brain's warm spare).
+    /// Wires takeover to the HUD and follows the computer-audio toggle. Warming Jev, menu-bar extras and the Brain's
+    /// warm spare waits for first use (`prewarm()`, `readyToPlanAhead()`, or the first task) so a fresh launch spawns
+    /// no child CLI processes before Setup or the user's first interaction.
     func start(hudFrame: HUDFrameBox) {
         self.hudFrame = hudFrame
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -230,10 +257,16 @@ final class LiveSessionController: SessionController {
             hudFrame.isFocused || NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID
         }
         monitor.onLeftReview = { [weak self] in Task { @MainActor in self?.leftReview() } }
+        monitor.onDoubleEscape = { [weak self] in Task { @MainActor in self?.stop() } }
         observeChanges { [weak self] in
             guard let self else { return }
             _ = self.settings.app.listenToComputerAudio
             self.listener.syncComputerAudio()
+        }
+        observeChanges { [weak self] in
+            guard let self else { return }
+            _ = self.settings.soundTriggers
+            self.listener.syncSoundTriggers()
         }
         // Escape twice stops at every moment, also while the user talks a request in.
         observeChanges { [weak self] in
@@ -242,7 +275,6 @@ final class LiveSessionController: SessionController {
             self.syncStopWatch()
         }
         screenLock.start()
-        warm(currentEngine(jevKey: keys.key(.jev)))
     }
 
     // MARK: SessionController
@@ -250,11 +282,47 @@ final class LiveSessionController: SessionController {
     func submit(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if runner == nil, let ruleCommand = Grammar.parseStandingRule(text) {
+            handleStandingRule(ruleCommand, requested: text)
+            return
+        }
         if runner != nil, !stopping, request != nil {
             correct(text, staysPaused: false)
         } else {
             startTask(text, corrections: [], replacing: runner)
         }
+    }
+
+    /// Applies a standing sound-trigger rule command ("when I snap, send the draft", "list sound rules", etc.)
+    /// deterministically without starting screen capture or the Brain.
+    private func handleStandingRule(_ command: StandingRuleCommand, requested: String) {
+        dropUnusedPlanAhead()
+        var updated = settings.soundTriggers
+        let reply = StandingRuleGrammar.apply(
+            command,
+            to: &updated.standingRules,
+            soundTriggersEnabled: updated.soundTriggersEnabled
+        )
+        if updated != settings.soundTriggers {
+            settings.soundTriggers = updated
+        }
+        listener.syncSoundTriggers()
+        request = requested
+        corrections = []
+        tasksStarted += 1
+        voice.taskEnded(.stopped(""), stopping: true)
+        continuation.yield(.state(.routing))
+        continuation.yield(.reply(reply))
+        continuation.yield(.state(.done))
+        continuation.yield(.outcome(.done(reply)))
+    }
+
+    /// Runs a matched standing sound-trigger rule through the normal Pilot + ActionGuard + SafetyRules pipeline.
+    private func soundTriggered(_ match: SoundTriggerMatch) {
+        guard runner == nil, !reviewWaiting, !voice.checking, !ScreenLock.isLocked() else { return }
+        let command = match.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty, Grammar.parseStandingRule(command) == nil else { return }
+        startTask(command, corrections: [], replacing: nil)
     }
 
     /// Restarts the running task with `text` as its newest correction. `staysPaused`: the user has paused the task (took
@@ -342,13 +410,22 @@ final class LiveSessionController: SessionController {
         pauseSoon()
     }
 
+    func setComposing(_ composing: Bool) {
+        guard self.composing != composing else { return }
+        self.composing = composing
+        if composing { lastStopAt = nil }
+        syncStopWatch()
+    }
+
     func stop() {
+        lastStopAt = .now
         // The open mic stays open through Stop when there is a task to stop: Stop is for the task. What was being said
         // goes either way, and so do sentences still being checked: nothing said before Stop acts after it.
         voice.stopPressed()
         endReview()
         resetAutoResume()
         clearNotice()
+        onStop?()
         guard let runner else { return }
         // For the live check that Stop ends input at once (the Stop button, Escape twice).
         engine?.services.brake.stopped()
@@ -356,6 +433,13 @@ final class LiveSessionController: SessionController {
         stopping = true
         hasTask = false
         Task { await halt(runner) }
+    }
+
+    /// Escape twice from the event tap. When the HUD's text field had focus, it may have just handled the same second
+    /// Escape on the main thread and called `stop()`: skip the duplicate hop so a task's open mic isn't closed by it.
+    private func doubleEscaped() {
+        if let lastStopAt, lastStopAt.duration(to: .now) < .milliseconds(250) { return }
+        stop()
     }
 
     func resume() {
@@ -469,8 +553,21 @@ final class LiveSessionController: SessionController {
     }
 
     func prewarm() {
-        guard let engine else { return }
         let now = ContinuousClock.now
+        if runner == nil {
+            guard let jevKey = keys.key(.jev) else { return }
+            let engine = currentEngine(jevKey: jevKey)
+            if !engine.warmed {
+                warm(engine)
+                return
+            }
+            if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
+            lastPrewarm = now
+            let jev = engine.services.jev
+            Task { await jev.prewarm() }
+            return
+        }
+        guard let engine else { return }
         if let last = lastPrewarm, last.duration(to: now) < Self.prewarmInterval { return }
         lastPrewarm = now
         let jev = engine.services.jev
@@ -529,6 +626,7 @@ final class LiveSessionController: SessionController {
         let id = runnerID
         hasTask = true
         stopping = false
+        lastStopAt = nil
         runner = Task {
             await drive(text, asked: asked, replacing: previous, correcting: correcting, pointOnly: pointOnly,
                         staysPaused: staysPaused, id: id)
@@ -803,10 +901,10 @@ final class LiveSessionController: SessionController {
     // MARK: Stop, lock and auto-resume
 
     /// Escape twice stops at every moment (`StopWatch`): with a task the tap watches everything (`prepare` starts it),
-    /// and hears Escape twice from the moment the task is asked for; while the user talks a request in, it hears only
-    /// Escape twice; with neither it is off.
+    /// and hears Escape twice from the moment the task is asked for; while the user talks or types a request in, it
+    /// hears only Escape twice; with none of those it is off.
     private func syncStopWatch() {
-        let mode = StopWatch.mode(taskRunning: runner != nil, micLive: listener.micLive)
+        let mode = StopWatch.mode(taskRunning: runner != nil, micLive: listener.micLive, composing: composing)
         switch StopWatch.change(for: mode, armed: monitor.isArmed) {
         case .keep:
             break
@@ -1108,7 +1206,7 @@ final class LiveSessionController: SessionController {
             reflexes = engine.services.reflexes
         } else if let key = keys.key(.jev) {
             reflexes = JevReflexes(client: JevClient(apiKey: key, model: settings.service.jevModel,
-                                                     transport: URLSessionTransport()))
+                                                     transport: jevTransport))
         } else {
             return nil
         }
@@ -1120,6 +1218,7 @@ final class LiveSessionController: SessionController {
     private func readyToPlanAhead() {
         guard runner == nil, let jevKey = keys.key(.jev) else { return }
         let engine = currentEngine(jevKey: jevKey)
+        if !engine.warmed { warm(engine) }
         let pilot = engine.pilot, setup = settings.pilotSetup
         Task { await setup.apply(to: pilot) }
     }
@@ -1131,6 +1230,7 @@ final class LiveSessionController: SessionController {
         // Without a Jev key the request can't run, so the Brain isn't asked for nothing. The Pilot plans only partials
         // of 3 words or more: capture doesn't start for less.
         guard runner == nil, let engine, engine.config.jevKey != nil,
+              Grammar.parseStandingRule(partial) == nil,
               partial.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
         planningAhead = true
         engine.eyes.beginEarly()
@@ -1193,14 +1293,17 @@ final class LiveSessionController: SessionController {
         let hands: TaskHands
         let brain: any Brain
         let pilot: Pilot
+        var warmed = false
 
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
+             makeBrain: (ServiceSettings?) -> any Brain, jevTransport: any HTTPTransport,
              beforeAction: @escaping @Sendable (Action) async -> Bool) {
             self.config = config
-            services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor)
+            services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor,
+                                jevTransport: jevTransport)
             eyes = TaskEyes(services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction)
-            brain = BrainChoice.make(config.brainOff ? nil : config.service)
+            brain = makeBrain(config.brainOff ? nil : config.service)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    eyes: eyes, hands: hands)
         }
@@ -1230,6 +1333,7 @@ final class LiveSessionController: SessionController {
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
+                           makeBrain: makeBrain, jevTransport: jevTransport,
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true })
         // Only the stream: holding the Pilot here would keep it, and so this loop, alive for good.
         let events = fresh.pilot.events
@@ -1251,19 +1355,20 @@ final class LiveSessionController: SessionController {
             brake.stopped()
             gate.cancel()
             Task { await pilot.stop() }
-            Task { @MainActor in self?.stop() }
+            Task { @MainActor in self?.doubleEscaped() }
         }
-        if engine != nil { warm(fresh) }
         engine = fresh
         return fresh
     }
 
     private func warm(_ engine: Engine) {
+        engine.warmed = true
         lastPrewarm = .now
-        let services = engine.services, brain = engine.brain
+        let services = engine.services, brain = engine.brain, warmUpServices = warmUpServices
         Task {
-            await services.warmUp()
+            async let servicesReady: Void = warmUpServices(services)
             await (brain as? any HarnessBrain)?.prewarm()
+            await servicesReady
         }
     }
 

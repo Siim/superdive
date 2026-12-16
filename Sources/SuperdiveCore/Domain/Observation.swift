@@ -99,13 +99,24 @@ public struct Observation: Sendable, Equatable {
     public var window: String?
     /// What has the keyboard focus, where typing goes now (never its value), for the Brain. Nil when unknown.
     public var focus: UIElement?
+    /// Where the pointer is in global CoreGraphics points (y down), for the Brain. Nil when unknown.
+    public var pointer: CGPoint?
+    /// The Accessibility element under `pointer` (never a password field, never Superdive's own), for the Brain.
+    public var elementUnderPointer: UIElement?
+    /// The text currently selected in the focused element (bounded length; never from a password field, during secure
+    /// input, or in a sensitive app), for the Brain. Nil when none or unavailable.
+    public var selectedText: String?
 
     public init(frame: Frame, app: AppInfo? = nil, elements: [UIElement] = [], window: String? = nil,
-                focus: UIElement? = nil) {
+                focus: UIElement? = nil, pointer: CGPoint? = nil, elementUnderPointer: UIElement? = nil,
+                selectedText: String? = nil) {
         self.frame = frame
         self.app = app
         self.elements = elements
         self.window = window
         self.focus = focus
+        self.pointer = pointer
+        self.elementUnderPointer = elementUnderPointer
+        self.selectedText = selectedText
     }
 }

@@ -89,6 +89,8 @@ public actor Pilot {
     /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
     /// the screen never confirmed (`finished`).
     private var workedSteps: [String] = []
+    /// The last target a `point` step succeeded in highlighting this task, for follow-up recaps (`remember`).
+    private var lastPointed: PointedTarget?
     private var usage = Usage()
     /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
     private var taskEffort: String?
@@ -333,7 +335,8 @@ public actor Pilot {
         let began = ContinuousClock.now
 
         let apps = await ports.apps.appNames()
-        guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
+        guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil,
+              Grammar.parseStandingRule(trimmed) == nil else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
         guard let (observation, place) = await brainObservation(after: nil, detail: .look) else { return }
@@ -459,7 +462,10 @@ public actor Pilot {
         if !sensitive {
             recap.app = taskApp?.name
             recap.window = focus?.window
-            if !stopped { recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps)) }
+            if !stopped {
+                recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps))
+                recap.pointed = lastPointed
+            }
         }
         recent.append(Remembered(recap: recap, endedAt: .now, task: task))
         lastRun = task.map { ($0, sensitive) }
@@ -477,6 +483,7 @@ public actor Pilot {
         firedRisky = false
         touchedSensitive = false
         workedSteps = []
+        lastPointed = nil
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
         // task once, as this run, which is as sensitive as that one was.
         if let task, let lastRun, lastRun.task == task {
@@ -612,6 +619,25 @@ public actor Pilot {
         let reading = await readPlace()
         observation.window = reading.focus.window
         observation.focus = reading.element
+        if let pointer = await accessibility.pointerLocation(), pointer.x.isFinite, pointer.y.isFinite {
+            observation.pointer = pointer
+            if let hovered = await accessibility.elementUnderPointer(at: pointer), !hovered.isSecure {
+                let frontOwner = observation.app?.ownerBundleID ?? observation.app?.bundleID
+                let hoveredIsForeignSensitive = hovered.ownerBundleID != nil
+                    && hovered.ownerBundleID != frontOwner
+                    && hovered.ownerBundleID != observation.app?.bundleID
+                    && isSensitive(nil, owners: [hovered.ownerBundleID])
+                if !hoveredIsForeignSensitive { observation.elementUnderPointer = hovered }
+            }
+        }
+        let secureFocus = accessibility.isSecureInputActive() || reading.element?.isSecure == true
+        let sensitiveFocus = isSensitive(observation.app, owners: [reading.focus.owner, reading.focus.app])
+        if !secureFocus, !sensitiveFocus,
+           let selected = await accessibility.selectedText(),
+           !accessibility.isSecureInputActive(),
+           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            observation.selectedText = selected
+        }
         return (observation, reading.focus)
     }
 
@@ -1189,11 +1215,23 @@ public actor Pilot {
             if step.kind == .point {
                 report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                        ground: located.groundTime)
+                let trimmed = step.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (trimmed?.isEmpty == false ? trimmed : nil) ?? target
+                if isSensitive(located.observation.app, owners: await owners(of: located)) {
+                    touchedSensitive = true
+                }
                 emit(.annotation(rect, label: step.text ?? target))
-                guard let doneWhen = step.doneWhen else { return .done }
+                let targetPointed = PointedTarget(label: label, rect: rect)
+                guard let doneWhen = step.doneWhen else {
+                    lastPointed = targetPointed
+                    return .done
+                }
                 // Teach mode: the user does it; wait for the screen to show it.
                 emit(.state(.waiting))
-                return try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4, failure: "Waited for you to \(step.summary)")
+                let result = try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4,
+                                                 failure: "Waited for you to \(step.summary)")
+                if result == .done { lastPointed = targetPointed }
+                return result
             }
 
             let label = located.element?.label ?? located.pointLabel
@@ -1507,6 +1545,8 @@ public actor Pilot {
         var located: Located?
         /// For typing at the focus: where the text was going to go when the step was decided.
         var place: Focus?
+        /// For typing at the focus: the live place read at the start of `typeStep`.
+        var initialPlace: (focus: Focus, element: UIElement?, app: AppInfo?)?
         let app: AppInfo?
         if let target = step.target {
             switch try await locate(step, target: target, askDone: false, askRisk: false) {
@@ -1514,7 +1554,7 @@ public actor Pilot {
             case .found(let found):
                 // Typing clicks the target first to focus it: a control found there that isn't a field (a misgrounded
                 // Send or Delete) would be pressed, so it isn't clicked (`notAField`).
-                if let control = await notAField(found.element, at: found.point) {
+                if let control = await notAField(found.element, at: found.point, in: found.observation.app) {
                     report(.type, observe: found.observeTime, reflex: found.reflexTime, ground: found.groundTime)
                     return .replan("\(control.label ?? target) isn't a text field, so nothing was typed.")
                 }
@@ -1543,9 +1583,11 @@ public actor Pilot {
             // (`decidedFocus`): another field, conversation or app since, while the Brain planned, re-plans (`drifted`).
             if let problem = try await readyUnaimed(focusMatters: true) { return problem }
             pauseMark = checkMark
-            app = await ports.accessibility.frontmostApp()
-            field = await ports.accessibility.focusedElement()
-            place = await decidedFocus()
+            let current = await readPlace()
+            initialPlace = current
+            app = current.app
+            field = current.element
+            place = decidedFocus(now: current.focus)
             owners = [field?.ownerBundleID]
         }
         if field?.isSecure == true { throw SuperdiveError.refused("Superdive doesn't type into password fields.") }
@@ -1553,10 +1595,41 @@ public actor Pilot {
         if let refusal = SafetyRules.refusal(typing: text, into: field, apps: [app?.bundleID] + owners) {
             throw SuperdiveError.refused(refusal)
         }
-        // A typed newline sends in chat apps, as Return does (`mightSend`).
+        // A typed newline sends in chat apps, as Return does (`mightSend`), except in Apple Mail's own multi-line
+        // compose body where line breaks only add paragraphs (`SafetyRules.isAppleMailComposeBody`).
         // Any line break (\n, \r, \r\n, U+2028 …) becomes a Return press.
         let breaksLine = text.contains(where: \.isNewline)
-        let sends = breaksLine ? await mightSend(userDirected: userDirected, app: app, owners: owners) : false
+        var mailBodySnapshot: MailComposeBody?
+        if breaksLine, !step.risky,
+           SafetyRules.normalizedBundleID(app?.bundleID) == SafetyRules.mail,
+           !isSensitive(app, owners: owners), !SafetyRules.isEditorTerminal(field) {
+            if located != nil {
+                let current = await readPlace()
+                if let liveApp = current.app, let liveElement = current.element,
+                   app?.pid == liveApp.pid, let targetField = field,
+                   Focus(element: liveElement, window: nil).isSamePlace(as: Focus(element: targetField, window: nil)),
+                   SafetyRules.isAppleMailComposeBody(
+                       app: app, field: targetField, focusOwner: current.focus.owner,
+                       owners: owners + given.owners + [current.focus.app]
+                   ),
+                   SafetyRules.isAppleMailComposeBody(
+                       app: liveApp, field: liveElement, focusOwner: current.focus.owner,
+                       owners: [liveElement.ownerBundleID, current.focus.app] + owners + given.owners
+                   ) {
+                    mailBodySnapshot = MailComposeBody(element: liveElement, focus: current.focus, app: liveApp)
+                }
+            } else if let current = initialPlace, let liveApp = current.app, let liveElement = current.element,
+                      let decided = place, current.focus.isSamePlace(as: decided),
+                      SafetyRules.isAppleMailComposeBody(
+                          app: liveApp, field: liveElement, focusOwner: decided.owner,
+                          owners: owners + [current.focus.owner, current.focus.app, decided.app]
+                      ) {
+                mailBodySnapshot = MailComposeBody(element: liveElement, focus: current.focus, app: liveApp)
+            }
+        }
+        let mailComposeBody = mailBodySnapshot != nil
+        let sends = breaksLine && !mailComposeBody
+            ? await mightSend(userDirected: userDirected, app: app, owners: owners) : false
         let risky = step.risky || sends
         let asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
         guard try await approve(asked, risky: risky, app: app, owners: owners,
@@ -1578,11 +1651,20 @@ public actor Pilot {
             }
             // The field may have given way to another control while the Guard asked, keeping its pixels and its app (a
             // Send button where the editor was): what a click at the point lands on is checked again, as before the OK.
-            if let control = await notAField(nil, at: located.point) {
+            if let control = await notAField(nil, at: located.point, in: app) {
                 report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
                 return .replan("\(control.label ?? step.target ?? "The target") isn't a text field, so nothing was typed.")
             }
-        } else if let place, await drifted(from: app, focus: place) {
+        } else if let place, !mailComposeBody, await drifted(from: app, focus: place) {
+            return .replan(Self.driftedReason, look: true)
+        }
+        // Pre-fire re-check when the newline-send guard was skipped for Apple Mail's compose body: focus must still be
+        // in that exact same Apple Mail multi-line compose body (same app, owner, element identity, role and place).
+        if let expected = mailBodySnapshot,
+           !(await isSameAppleMailComposeBody(expected, decided: place, located: located)) {
+            if let located {
+                report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
+            }
             return .replan(Self.driftedReason, look: true)
         }
         // An app on the user's slow-typing list gets one character at a time.
@@ -1592,7 +1674,8 @@ public actor Pilot {
                        terminal: SafetyRules.isEditorTerminal(field) ? field : nil)
         riskyInFlight = risky
         do {
-            try await type(text, into: into, slow: slow, cleared: cleared, pauseMark: pauseMark)
+            try await type(text, into: into, slow: slow, cleared: cleared, mailComposeBody: mailBodySnapshot,
+                           pauseMark: pauseMark)
         } catch is Interrupted {
             // Paused or held before typing: a target is found again; typing at the focus checks the screen and the
             // focus again first (`readyUnaimed`), then reads the focus again.
@@ -1604,10 +1687,12 @@ public actor Pilot {
         try await settleAfterAction()
         // Typing is never re-typed. A doneWhen is checked by Jev, as for a click: the field holding the text says
         // nothing of what it did (Calculator in RPN mode shows 127 for "12*7="). Without one, the field's real value
-        // is checked, never pixels.
+        // is checked, never pixels (including multi-line text typed into Apple Mail's compose body).
         guard let doneWhen = step.doneWhen else {
-            if !breaksLine, let value = await ports.accessibility.focusedValue(),
-               !Self.squash(value).contains(Self.squash(text)) {
+            let expected = Self.squash(text)
+            if !breaksLine || mailComposeBody, !expected.isEmpty,
+               let value = await ports.accessibility.focusedValue(),
+               !Self.squash(value).contains(expected) {
                 return .replan("Typed into \(step.target ?? "the field"), but it doesn't show the text (outcome unknown).")
             }
             return .done
@@ -1619,32 +1704,65 @@ public actor Pilot {
         return .done
     }
 
+    /// Snapshot of the Apple Mail multi-line compose body that qualified to skip the newline-send guard, re-checked
+    /// right before firing (`isSameAppleMailComposeBody`) and between characters during slow typing.
+    private struct MailComposeBody: Equatable {
+        var element: UIElement
+        var focus: Focus
+        var app: AppInfo
+    }
+
+    /// Re-checks live that focus is still in the exact same Apple Mail multi-line compose body: same app and pid,
+    /// same element identity/role/subrole/place, and every owner still `com.apple.mail`.
+    private func isSameAppleMailComposeBody(_ expected: MailComposeBody, decided: Focus?,
+                                            located: Located?) async -> Bool {
+        let now = await readPlace()
+        guard let currentApp = now.app, let currentElement = now.element,
+              currentApp.pid == expected.app.pid,
+              currentElement.id == expected.element.id,
+              currentElement.role == expected.element.role,
+              currentElement.subrole == expected.element.subrole,
+              now.focus.isSamePlace(as: expected.focus) else { return false }
+        if let decided, !now.focus.isSamePlace(as: decided) { return false }
+        var checkOwners: [String?] = [currentElement.ownerBundleID, now.focus.owner, now.focus.app]
+        if let located { checkOwners.append(contentsOf: await self.owners(of: located)) }
+        return SafetyRules.isAppleMailComposeBody(app: currentApp, field: currentElement,
+                                                  focusOwner: now.focus.owner, owners: checkOwners)
+    }
+
     /// Types `text` at the focus, or into `into` (clicked first): in one action, or for an app that drops fast input
     /// (`slow`) one character at a time, `TypingPace.slowGap` apart. Paused part-way through slow typing, what was typed
     /// stays: the step re-plans rather than typing it all again (`PartlyDone`). Once the first character is in, the
     /// rest is one action under way, as fast typing is one event: a Brain turn that dies meanwhile doesn't cut it off
     /// (`fire`). The focus is read between characters: moved into a password field, a macOS prompt, or an editor's
     /// terminal or a sensitive app the step's OK didn't cover (`cleared`: an OK for Terminal isn't one for 1Password,
-    /// nor one for VS Code's "Terminal 1" one for its "Terminal 2"), the rest isn't typed and the step re-plans.
+    /// nor one for VS Code's "Terminal 1" one for its "Terminal 2"), or away from an Apple Mail compose body whose
+    /// newline guard was skipped (`mailComposeBody`), the rest isn't typed and the step re-plans.
     /// Another field of the same kind (a code form moving on to its next box) takes the rest.
     private func type(_ text: String, into: CGPoint?, slow: Bool, cleared: (apps: [String], terminal: UIElement?),
-                      pauseMark: Int) async throws {
+                      mailComposeBody: MailComposeBody? = nil, pauseMark: Int) async throws {
         guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark) }
         let started = ContinuousClock.now
         var typed = 0
         for character in text {
             if typed > 0 {
                 try await Task.sleep(for: TypingPace.slowGap)
-                let focus = await ports.accessibility.focusedElement()
-                // A focus that can't be read (the live port hides a password field's) goes by the app in front.
-                let owner = if let owner = focus?.ownerBundleID { owner } else {
-                    await ports.accessibility.frontmostApp()?.bundleID
-                }
-                let otherTerminal = SafetyRules.isEditorTerminal(focus, owner: owner)
-                    && (focus?.label != cleared.terminal?.label || owner != cleared.terminal?.ownerBundleID)
-                let otherApp = owner.map { isSensitive(nil, owners: [$0]) && !cleared.apps.contains($0) } ?? false
-                if focus?.isSecure == true || SafetyRules.isSystemPrompt([owner]) || otherTerminal || otherApp {
-                    throw PartlyDone(reason: Self.focusMovedMidTextReason)
+                if let expected = mailComposeBody {
+                    guard await isSameAppleMailComposeBody(expected, decided: nil, located: nil) else {
+                        throw PartlyDone(reason: Self.focusMovedMidTextReason)
+                    }
+                } else {
+                    let focus = await ports.accessibility.focusedElement()
+                    // A focus that can't be read (the live port hides a password field's) goes by the app in front.
+                    let owner = if let owner = focus?.ownerBundleID { owner } else {
+                        await ports.accessibility.frontmostApp()?.bundleID
+                    }
+                    let otherTerminal = SafetyRules.isEditorTerminal(focus, owner: owner)
+                        && (focus?.label != cleared.terminal?.label || owner != cleared.terminal?.ownerBundleID)
+                    let otherApp = owner.map { isSensitive(nil, owners: [$0]) && !cleared.apps.contains($0) } ?? false
+                    if focus?.isSecure == true || SafetyRules.isSystemPrompt([owner]) || otherTerminal || otherApp {
+                        throw PartlyDone(reason: Self.focusMovedMidTextReason)
+                    }
                 }
             }
             do {
@@ -1743,11 +1861,15 @@ public actor Pilot {
                                              "AXSecureTextField"]
 
     /// What typing at `point` would press instead of focusing a field: `element` (the control found there) or what a
-    /// hit-test at the point finds now, when either isn't a field (`editableRoles`). The hit counts however grounding
-    /// went, even one it didn't take (a Send bar too large for the box): the click lands on it all the same.
-    private func notAField(_ element: UIElement?, at point: CGPoint) async -> UIElement? {
+    /// hit-test at the point finds now, when either isn't a field (`editableRoles` or Apple Mail's compose body).
+    /// The hit counts however grounding went, even one it didn't take (a Send bar too large for the box): the click
+    /// lands on it all the same.
+    private func notAField(_ element: UIElement?, at point: CGPoint, in app: AppInfo?) async -> UIElement? {
         let hit = await ports.accessibility.actionableElement(at: point)
-        return [element, hit].compactMap { $0 }.first { !Self.editableRoles.contains($0.role) }
+        return [element, hit].compactMap { $0 }.first { candidate in
+            !Self.editableRoles.contains(candidate.role)
+                && !SafetyRules.isAppleMailComposeBody(app: app, field: candidate, focusOwner: candidate.ownerBundleID)
+        }
     }
 
     private enum Locating {
@@ -2598,7 +2720,7 @@ public actor Pilot {
     /// included.
     private func plannedOn(_ observation: Observation, place: Focus, mark: Int) {
         // The Brain saw that app, paused or not: its reply may quote it.
-        if isSensitive(observation.app, owners: []) { touchedSensitive = true }
+        if isSensitive(observation.app, owners: [place.owner, place.app]) { touchedSensitive = true }
         guard mark == pauseCount, !paused else { return }
         if let app = observation.app { taskApp = app }
         // The turn's steps are planned for this focus, wherever an earlier pause left it.
@@ -2628,13 +2750,13 @@ public actor Pilot {
         await readPlace().focus
     }
 
-    /// `readFocus`, with the focused element itself.
-    private func readPlace() async -> (focus: Focus, element: UIElement?) {
+    /// `readFocus`, with the focused element and frontmost app themselves.
+    private func readPlace() async -> (focus: Focus, element: UIElement?, app: AppInfo?) {
         let element = await ports.accessibility.focusedElement()
         let window = await ports.accessibility.focusedWindowTitle()
         let front = await ports.accessibility.frontmostApp()
         return (Focus(element: element, window: window, pid: front?.pid, app: front?.ownerBundleID ?? front?.bundleID),
-                element)
+                element, front)
     }
 
     /// Where keys, or typing at the focus, go: where the step was decided (`focus`: at the Brain's look, or once the
@@ -2644,7 +2766,10 @@ public actor Pilot {
     /// field focused now in that app is where they go, never one another app owns (Slack's panel on top, the app in
     /// front unchanged). With no focus known since the last action, the focus now.
     private func decidedFocus() async -> Focus {
-        let now = await readFocus()
+        decidedFocus(now: await readFocus())
+    }
+
+    private func decidedFocus(now: Focus) -> Focus {
         guard let known = focus else { return now }
         var place = known.role == nil && (now.owner == nil || now.owner == known.app) ? now : known
         place.window = known.window ?? now.window

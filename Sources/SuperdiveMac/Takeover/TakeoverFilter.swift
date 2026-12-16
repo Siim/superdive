@@ -94,7 +94,7 @@ public struct TakeoverFilter: Sendable {
     public var jitter: CGFloat
     /// Two Escapes within this many seconds stop the task.
     public var escapeWindow: Double
-    /// No task runs (the user is talking a request in): only Escape twice counts, as a stop. Nothing is a takeover,
+    /// No task runs (the user is talking or typing a request in): only Escape twice counts, as a stop. Nothing is a takeover,
     /// and pointer moves don't break an Escape pair. Takes precedence over every other mode.
     public var escapeOnly = false
     /// The user is meant to act (a teach step): only Escape twice counts, as a stop. A click, scroll or key that would

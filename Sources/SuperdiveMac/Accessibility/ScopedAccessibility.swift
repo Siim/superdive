@@ -116,8 +116,8 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     public let menusInSummary: Bool
 
     let queue = DispatchQueue(label: "com.superdive.accessibility.scoped", qos: .userInteractive)
-    private let reader: any AXReader
-    private let server: any WindowServerReads
+    let reader: any AXReader
+    let server: any WindowServerReads
     private var registry = ElementRegistry<AXUIElement>(capacity: 64)
     private var snapshotCounter: UInt64 = 0
     private var cachedApp: AXUIElement?
@@ -234,6 +234,31 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
 
     /// Nil: the pointer is the user's, and nothing in the background aims at it.
     public func pointerLocation() async -> CGPoint? { nil }
+
+    /// Nil: the pointer is the user's, and nothing in the background aims at it.
+    public func elementUnderPointer(at point: CGPoint) async -> UIElement? { nil }
+
+    /// The text currently selected in the target app's focused element when it is in the target window. Strictly nil
+    /// when empty, unavailable, in a password field, or when the element's role cannot be confirmed.
+    public func selectedText() async -> String? {
+        await onQueue {
+            guard let focused = self.targetFocusedElement() else { return nil }
+            var current: AXUIElement? = focused
+            for depth in 0..<8 {
+                guard let node = current else { break }
+                let values = self.reader.values(node, [AX.role, AX.subrole, AX.parent])
+                guard let role = AX.string(values[0]) else {
+                    if depth == 0 { return nil }
+                    break
+                }
+                if AXRules.isSecure(role: role, subrole: AX.string(values[1])) { return nil }
+                if AXRules.boundaryRoles.contains(role) || role == "AXWebArea" { break }
+                current = AX.element(values[2])
+            }
+            return AXRules.selectedText(AX.string(self.reader.attribute(focused, AX.selectedText)),
+                                        maxLength: BrainPrompt.maxSelectedTextCharacters)
+        }
+    }
 
     // MARK: Background reads
 
@@ -403,6 +428,72 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// Runs `body` with the target's AXWindow on the Accessibility queue; nil when it can't be found.
     func withTargetWindow<T: Sendable>(_ body: @escaping @Sendable (AXUIElement) -> T) async -> T? {
         await onQueue { self.targetWindow().map(body) }
+    }
+
+    /// Runs `body` with the app's own focused element when it is inside the target window; nil otherwise.
+    func withFocusedElement<T: Sendable>(_ body: @escaping @Sendable (AXUIElement) -> T) async -> T? {
+        await onQueue { self.targetFocusedElement().map(body) }
+    }
+
+    /// Whether `element` currently has focus inside the target window, accepting either signal measured in BG1-BG4:
+    /// the app's own `AXFocusedUIElement` (on `element`, a field-editor child inside it, or at the same frame) OR
+    /// `AXFocused == true` read back on `element` itself (WKWebView inputs, where app-level focus stays empty).
+    /// Always false for secure fields or elements outside the target window.
+    func isElementFocused(_ element: UIElement) async -> Bool {
+        await onQueue {
+            guard let live = self.registry.value(snapshot: element.snapshot, id: element.id),
+                  let window = self.targetWindow(), self.isInside(live, window: window) else { return false }
+            let liveRole = self.reader.values(live, [AX.role, AX.subrole, AX.focused])
+            guard !AXRules.isSecure(role: AX.string(liveRole[0]), subrole: AX.string(liveRole[1])) else { return false }
+            if let focused = self.targetFocusedElement() {
+                let focusedRole = self.reader.values(focused, [AX.role, AX.subrole])
+                if AXRules.isSecure(role: AX.string(focusedRole[0]), subrole: AX.string(focusedRole[1])) { return false }
+                if CFEqual(focused, live) || self.isAncestor(live, of: focused) { return true }
+                if let focusedFrame = self.info(focused).frame, element.frame.width > 0, element.frame.height > 0,
+                   TargetFinder.sameFrame(focusedFrame, element.frame) {
+                    return true
+                }
+            }
+            return AX.bool(liveRole[2]) == true
+        }
+    }
+
+    /// Whether the target window looks like an `NSDocument` window (carries `AXDocument` or an `AXEdited` close button).
+    func isDocumentWindow() async -> Bool {
+        await onQueue {
+            guard let window = self.targetWindow() else { return false }
+            if let doc = AX.string(self.reader.attribute(window, AX.document)), !doc.isEmpty { return true }
+            if let close = AX.element(self.reader.attribute(window, AX.closeButton)),
+               AX.bool(self.reader.attribute(close, AX.edited)) != nil {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Whether `element` is inside the target window. Call only on `queue`.
+    func isInsideTargetWindowOnQueue(_ element: AXUIElement) -> Bool {
+        guard let window = targetWindow() else { return false }
+        return isInside(element, window: window)
+    }
+
+    /// The target's AXWindow. Call only on `queue`.
+    func targetWindowOnQueue() -> AXUIElement? {
+        targetWindow()
+    }
+
+    /// Whether `ancestor` is a parent/ancestor of `element` (AppKit field editors sit inside their `NSTextField`).
+    private func isAncestor(_ ancestor: AXUIElement, of element: AXUIElement) -> Bool {
+        var current = AX.element(reader.attribute(element, AX.parent))
+        for _ in 0..<12 {
+            guard let node = current else { return false }
+            if CFEqual(node, ancestor) { return true }
+            let values = reader.values(node, [AX.role, AX.parent])
+            let role = AX.string(values[0])
+            if role == "AXWindow" || role == "AXApplication" { return false }
+            current = AX.element(values[1])
+        }
+        return false
     }
 
     // MARK: Queue

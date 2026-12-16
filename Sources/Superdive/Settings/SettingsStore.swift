@@ -6,6 +6,7 @@ import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.HarnessKind
 import enum SuperdiveCore.ApprovalMode
 import enum SuperdiveCore.BrainFactory
+import struct SuperdiveCore.SoundTriggerSettings
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveMac.CursorSpeed
 
@@ -117,6 +118,7 @@ final class SettingsStore {
     var pilot: PilotSettings { didSet { save(pilot, key: Keys.pilot) } }
     var service: ServiceSettings { didSet { save(service, key: Keys.service) } }
     var app: AppPreferences { didSet { save(app, key: Keys.app) } }
+    var soundTriggers: SoundTriggerSettings { didSet { save(soundTriggers, key: Keys.soundTriggers) } }
 
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -124,6 +126,7 @@ final class SettingsStore {
         static let pilot = "superdive.pilotSettings"
         static let service = "superdive.serviceSettings"
         static let app = "superdive.appPreferences"
+        static let soundTriggers = "superdive.soundTriggerSettings"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -131,6 +134,7 @@ final class SettingsStore {
         pilot = Self.load(PilotSettings.self, key: Keys.pilot, from: defaults) ?? PilotSettings()
         service = Self.load(ServiceSettings.self, key: Keys.service, from: defaults) ?? ServiceSettings()
         app = Self.load(AppPreferences.self, key: Keys.app, from: defaults) ?? AppPreferences()
+        soundTriggers = Self.load(SoundTriggerSettings.self, key: Keys.soundTriggers, from: defaults) ?? SoundTriggerSettings()
     }
 
     /// Picks a harness and, when the current model belongs to another harness, its first suggested model.
@@ -151,6 +155,7 @@ final class SettingsStore {
         pilot.approval = self.pilot.approval
         pilot.sensitiveApps = self.pilot.sensitiveApps
         pilot.slowTypingApps = self.pilot.slowTypingApps
+        pilot.privateBackgroundClicksEnabled = self.pilot.privateBackgroundClicksEnabled
         self.pilot = pilot
     }
 

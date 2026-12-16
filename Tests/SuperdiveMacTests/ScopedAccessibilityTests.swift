@@ -39,6 +39,8 @@ import Testing
         _ = await scoped.focusedWindowTitle()
         _ = await scoped.focusedWindowFrame()
         _ = await scoped.pointerLocation()
+        _ = await scoped.elementUnderPointer(at: point)
+        _ = await scoped.selectedText()
         _ = await scoped.element(identifier: "Seven")
         _ = await scoped.menuItem(path: ["View", "RPN Mode"])
         _ = await scoped.menuItem(forCommand: KeyChord(modifiers: [.command], key: "n"))
@@ -91,12 +93,55 @@ import Testing
     @Test func passwordFieldsAreNeverReadAndCountAsSecureInput() async {
         let calculator = FakeCalculator()
         let secure = calculator.tree.add("AXTextField", parent: calculator.window, frame: CGRect(x: 170, y: 470, width: 100, height: 20),
-                                         subrole: "AXSecureTextField", value: "hunter2")
+                                         subrole: "AXSecureTextField", value: "hunter2",
+                                         extra: [AX.selectedText: "hunter2" as NSString])
         calculator.tree.set(calculator.tree.app, AX.focusedUIElement, secure)
         let scoped = calculator.scoped()
         #expect(await scoped.focusedElement() == nil)
         #expect(await scoped.focusedValue() == nil)
+        #expect(await scoped.selectedText() == nil)
+        #expect(calculator.tree.count("attribute:AXSelectedText") == 0)
         #expect(scoped.isSecureInputActive())
+
+        // Direct AXSecureTextField role and a child inside one are never read either.
+        let secureRole = calculator.tree.add("AXSecureTextField", parent: calculator.window,
+                                             frame: CGRect(x: 170, y: 500, width: 100, height: 20),
+                                             extra: [AX.selectedText: "secret" as NSString])
+        calculator.tree.set(calculator.tree.app, AX.focusedUIElement, secureRole)
+        #expect(await scoped.selectedText() == nil)
+        let child = calculator.tree.add("AXStaticText", parent: secureRole,
+                                        frame: CGRect(x: 170, y: 500, width: 50, height: 20),
+                                        extra: [AX.selectedText: "secret" as NSString])
+        calculator.tree.set(calculator.tree.app, AX.focusedUIElement, child)
+        #expect(await scoped.selectedText() == nil)
+        #expect(calculator.tree.count("attribute:AXSelectedText") == 0)
+    }
+
+    @Test func selectedTextReadsAndTruncatesNonSecureFieldsAndFailsClosedWithoutRole() async {
+        let calculator = FakeCalculator()
+        let field = calculator.tree.add("AXTextArea", parent: calculator.window,
+                                        frame: CGRect(x: 170, y: 470, width: 200, height: 60),
+                                        extra: [AX.selectedText: "make this bold" as NSString])
+        calculator.tree.set(calculator.tree.app, AX.focusedUIElement, field)
+        let scoped = calculator.scoped()
+        #expect(await scoped.selectedText() == "make this bold")
+        #expect(await scoped.elementUnderPointer(at: CGPoint(x: 180, y: 480)) == nil)
+
+        let long = String(repeating: "z", count: BrainPrompt.maxSelectedTextCharacters + 50)
+        calculator.tree.set(field, AX.selectedText, long as NSString)
+        let truncated = await scoped.selectedText()
+        #expect(truncated?.count == BrainPrompt.maxSelectedTextCharacters)
+        #expect(truncated?.hasSuffix("…") == true)
+
+        calculator.tree.set(field, AX.selectedText, "  \n " as NSString)
+        #expect(await scoped.selectedText() == nil)
+
+        // If the element's role cannot be read, fail closed and never query AXSelectedText.
+        calculator.tree.resetCalls()
+        calculator.tree.set(field, AX.role, nil)
+        calculator.tree.set(field, AX.selectedText, "secret" as NSString)
+        #expect(await scoped.selectedText() == nil)
+        #expect(calculator.tree.count("attribute:AXSelectedText") == 0)
     }
 
     @Test func readsMenuItemsWithoutPressingThem() async throws {

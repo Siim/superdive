@@ -72,7 +72,8 @@ struct FeedbackReport: Equatable {
     /// The settings that shape behaviour, with nothing the user wrote: the custom instructions show only as a length,
     /// the sensitive apps as a count, models and effort by name only when Settings suggests them (a typed one is
     /// `custom`), and thresholds only when changed from their defaults.
-    static func settingsLines(pilot: PilotSettings, service: ServiceSettings, app: AppPreferences) -> [String] {
+    static func settingsLines(pilot: PilotSettings, service: ServiceSettings, app: AppPreferences,
+                              soundTriggers: SoundTriggerSettings = SoundTriggerSettings()) -> [String] {
         let defaults = PilotSettings()
         let approval: String
         switch pilot.approval {
@@ -90,6 +91,7 @@ struct FeedbackReport: Equatable {
             "approval: \(approval)",
             "cursor: \(app.cursorSpeed.rawValue)",
             "computer audio: \(onOff(app.listenToComputerAudio))",
+            "sound triggers: \(onOff(soundTriggers.soundTriggersEnabled)) (\(soundTriggers.standingRules.count) rules)",
             "show in Dock: \(onOff(app.showInDock))",
             "panel: \(app.panelAnchor.rawValue)",
             "debug strip: \(onOff(app.showDebugStrip))",

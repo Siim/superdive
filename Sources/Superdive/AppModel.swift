@@ -280,7 +280,8 @@ final class AppModel {
         let report = FeedbackReport(
             version: FeedbackReport.version(info: Bundle.main.infoDictionary),
             system: "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            settings: FeedbackReport.settingsLines(pilot: settings.pilot, service: settings.service, app: settings.app),
+            settings: FeedbackReport.settingsLines(pilot: settings.pilot, service: settings.service, app: settings.app,
+                                                   soundTriggers: settings.soundTriggers),
             log: feedbackLog.lines)
         NSWorkspace.shared.open(report.url)
     }

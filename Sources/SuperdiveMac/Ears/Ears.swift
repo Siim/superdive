@@ -9,6 +9,19 @@ public enum MicActivity: Sendable, Equatable {
     case streaming
 }
 
+/// One on-device sound detection paired with the microphone's speech and speaker-echo state when it arrived.
+public struct MicSoundEvent: Sendable, Equatable {
+    public var detection: SoundDetection
+    public var isSpeechActive: Bool
+    public var speakersMayEcho: Bool
+
+    public init(detection: SoundDetection, isSpeechActive: Bool, speakersMayEcho: Bool = false) {
+        self.detection = detection
+        self.isSpeechActive = isSpeechActive
+        self.speakersMayEcho = speakersMayEcho
+    }
+}
+
 /// What the open mic did, for measurements and the debug strip.
 public struct OpenMicStats: Sendable, Equatable {
     /// Scribe sockets opened (lazily, on speech).
@@ -47,6 +60,9 @@ public actor Ears: Overhearing {
     public var idleSocketTimeout: Duration = .seconds(12)
     /// Commit a finished turn before Scribe's silence threshold (`TurnCommitTracker`). Off only to measure without it.
     public var clientTurnCommit = true
+    /// Post-speech grace window during which sound triggers stay suppressed so the tail of a spoken word in an
+    /// overlapping analysis window never false-triggers.
+    public var speechQuietGrace: Duration = .milliseconds(500)
     /// Why overhearing turned itself off (bad key, quota), if it did.
     public private(set) var overhearError: SuperdiveError?
     /// Why the microphone channel ended by itself with a problem only the user can fix that Scribe didn't report (the
@@ -59,6 +75,8 @@ public actor Ears: Overhearing {
     public nonisolated let levels: AsyncStream<Float>
     /// The microphone channel's state, for the indicator. Holds only the newest value.
     public nonisolated let activity: AsyncStream<MicActivity>
+    /// On-device `SoundAnalysis` detections from the session microphone (empty while sound triggers are off).
+    public nonisolated let soundEvents: AsyncStream<MicSoundEvent>
 
     private let microphone: any AudioCaptureSource
     private let computer: any AudioCaptureSource
@@ -66,7 +84,9 @@ public actor Ears: Overhearing {
     private let now: @Sendable () -> ContinuousClock.Instant
     private let levelSink: AsyncStream<Float>.Continuation
     private let activitySink: AsyncStream<MicActivity>.Continuation
+    private let soundSink: AsyncStream<MicSoundEvent>.Continuation
 
+    private var soundAnalysisEnabled = false
     private var listenGeneration = 0
     /// The `listen` that last started the microphone. Only it may stop a microphone it started once it is out of date.
     private var microphoneStartedBy: Int?
@@ -88,6 +108,7 @@ public actor Ears: Overhearing {
         self.makeSession = makeSession
         (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
         (activity, activitySink) = AsyncStream.makeStream(of: MicActivity.self, bufferingPolicy: .bufferingNewest(1))
+        (soundEvents, soundSink) = AsyncStream.makeStream(of: MicSoundEvent.self, bufferingPolicy: .bufferingNewest(32))
     }
 
     /// Real microphone (gated, with echo cancellation on the built-in speakers), ScreenCaptureKit system audio and
@@ -110,6 +131,17 @@ public actor Ears: Overhearing {
     public func setFlushTimeout(_ timeout: Duration) { flushTimeout = timeout }
     public func setIdleSocketTimeout(_ timeout: Duration) { idleSocketTimeout = timeout }
     public func setClientTurnCommit(_ enabled: Bool) { clientTurnCommit = enabled }
+    public func setSpeechQuietGrace(_ grace: Duration) { speechQuietGrace = grace }
+
+    /// Turns opt-in on-device sound classification on or off for the session microphone (off by default, zero CPU).
+    public func setSoundAnalysisEnabled(_ enabled: Bool) async {
+        soundAnalysisEnabled = enabled
+        if let source = microphone as? any SoundAnalyzingAudioSource {
+            await source.setSoundAnalysisEnabled(enabled)
+        }
+    }
+
+    public var isSoundAnalysisEnabled: Bool { soundAnalysisEnabled }
 
     // MARK: Microphone
 
@@ -151,6 +183,10 @@ public actor Ears: Overhearing {
         var startedToken: Int?
         /// The gate is open (the indicator says streaming while it is, and while chunks it passed wait to be sent).
         var gateOpen = false
+        /// Local VAD currently sees active speech (between `.speechStarted` and `.speechStopped`).
+        var isSpeaking = false
+        /// When local VAD last reported speech ended, for post-speech sound-trigger suppression.
+        var lastSpeechStopped: ContinuousClock.Instant?
         /// Chunks the sender has sent or dropped so far.
         var handled = 0
         /// What the indicator says now.
@@ -203,6 +239,13 @@ public actor Ears: Overhearing {
             throw CancellationError()
         }
 
+        if let source = microphone as? any SoundAnalyzingAudioSource {
+            await source.setSoundAnalysisEnabled(soundAnalysisEnabled)
+            guard listenGeneration == id else {
+                await spare.close()
+                throw CancellationError()
+            }
+        }
         microphoneStartedBy = id
         let capture: AudioCapture
         do {
@@ -241,12 +284,17 @@ public actor Ears: Overhearing {
                 self.voiceActivity(event, id: id)
             }
         }
+        let sounds = Task {
+            for await detection in capture.sounds {
+                self.soundDetected(detection, id: id)
+            }
+        }
         output.onTermination = { reason in
             guard case .cancelled = reason else { return }
             Task { await self.stopListening(id: id, flush: false) }
         }
         listening?.sender = sender
-        listening?.tasks = [meter, voice]
+        listening?.tasks = [meter, voice, sounds]
         activitySink.yield(.armed)
         return stream
     }
@@ -590,8 +638,11 @@ public actor Ears: Overhearing {
         guard listening?.id == id else { return }
         switch event {
         case .speechStarted:
+            listening?.isSpeaking = true
             listening?.turn.speechStarted()
         case .speechStopped(let at):
+            listening?.isSpeaking = false
+            listening?.lastSpeechStopped = now()
             listening?.turn.speechStopped(at: at)
         case .gateOpened:
             listening?.speechSince = .now
@@ -601,6 +652,17 @@ public actor Ears: Overhearing {
         }
         reportActivity(id: id)
         scheduleCommitCheck(id: id)
+    }
+
+    private func soundDetected(_ detection: SoundDetection, id: Int) {
+        guard let current = listening, current.id == id, !current.stopping else { return }
+        let inQuietGrace = current.lastSpeechStopped.map { now() - $0 < speechQuietGrace } ?? false
+        let speechActive = current.isSpeaking || current.pendingSpeech || inQuietGrace
+        soundSink.yield(MicSoundEvent(
+            detection: detection,
+            isSpeechActive: speechActive,
+            speakersMayEcho: mayHearSpeakers
+        ))
     }
 
     // MARK: Client commit

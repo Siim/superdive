@@ -15,6 +15,7 @@ enum AX {
     static let parent = "AXParent"
     static let children = "AXChildren"
     static let value = "AXValue"
+    static let selectedText = "AXSelectedText"
     static let window = "AXWindow"
     static let focusedUIElement = "AXFocusedUIElement"
     static let focusedApplication = "AXFocusedApplication"
@@ -24,13 +25,19 @@ enum AX {
     static let frontmost = "AXFrontmost"
     static let verticalScrollBar = "AXVerticalScrollBar"
     static let press = "AXPress"
+    static let cancel = "AXCancel"
     static let identifier = "AXIdentifier"
     static let menuBar = "AXMenuBar"
     static let extrasMenuBar = "AXExtrasMenuBar"
     static let minimized = "AXMinimized"
     static let closeButton = "AXCloseButton"
+    static let cancelButton = "AXCancelButton"
     static let edited = "AXEdited"
+    static let document = "AXDocument"
     static let focused = "AXFocused"
+    static let selected = "AXSelected"
+    static let selectedTextRange = "AXSelectedTextRange"
+    static let numberOfCharacters = "AXNumberOfCharacters"
     static let main = "AXMain"
     static let menuItemMarkChar = "AXMenuItemMarkChar"
     static let menuItemCmdChar = "AXMenuItemCmdChar"
@@ -97,6 +104,21 @@ enum AX {
         guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var size = CGSize.zero
         return AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cgSize, &size) ? size : nil
+    }
+
+    static func int(_ value: AnyObject?) -> Int? {
+        (value as? NSNumber)?.intValue
+    }
+
+    static func range(_ value: AnyObject?) -> CFRange? {
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        return AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cfRange, &range) ? range : nil
+    }
+
+    static func makeRange(location: Int, length: Int) -> AXValue? {
+        var range = CFRange(location: max(0, location), length: max(0, length))
+        return AXValueCreate(.cfRange, &range)
     }
 
     static func frame(origin originValue: AnyObject?, extent extentValue: AnyObject?) -> CGRect? {

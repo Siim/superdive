@@ -69,4 +69,30 @@ import Testing
         #expect(AXRules.needsActions(role: "AXStaticText", inWebArea: true))
         #expect(AXRules.leafRoles.isSubset(of: AXRules.actionableRoles.union(["AXStaticText", "AXImage", "AXSecureTextField", "AXValueIndicator"])))
     }
+
+    @Test func selectedTextCapsLengthAndDropsBlankText() {
+        #expect(AXRules.selectedText(nil) == nil)
+        #expect(AXRules.selectedText("") == nil)
+        #expect(AXRules.selectedText("   \n\t ") == nil)
+        #expect(AXRules.selectedText("hello world") == "hello world")
+        #expect(AXRules.selectedText("line 1\nline 2") == "line 1\nline 2")
+        let exact = String(repeating: "a", count: 500)
+        #expect(AXRules.selectedText(exact) == exact)
+        let over = String(repeating: "b", count: 600)
+        let truncated = AXRules.selectedText(over)
+        #expect(truncated?.count == 500)
+        #expect(truncated?.hasSuffix("…") == true)
+    }
+
+    @Test func meaningfulUnderPointerSkipsBoundariesAndBlankContainers() {
+        #expect(AXRules.isMeaningfulUnderPointer(role: "AXStaticText", label: "Error"))
+        #expect(AXRules.isMeaningfulUnderPointer(role: "AXImage", label: nil))
+        #expect(AXRules.isMeaningfulUnderPointer(role: "AXGroup", label: "Dark Mode"))
+        #expect(!AXRules.isMeaningfulUnderPointer(role: "AXGroup", label: nil))
+        #expect(!AXRules.isMeaningfulUnderPointer(role: "AXGroup", label: "  "))
+        #expect(!AXRules.isMeaningfulUnderPointer(role: "AXScrollArea", label: nil))
+        #expect(!AXRules.isMeaningfulUnderPointer(role: "AXUnknown", label: nil))
+        #expect(!AXRules.isMeaningfulUnderPointer(role: "AXWindow", label: "Settings"))
+        #expect(!AXRules.isMeaningfulUnderPointer(role: "AXWebArea", label: "Page"))
+    }
 }

@@ -10,6 +10,9 @@ struct SettingsView: View {
     /// Why computer audio went off although it was turned on.
     var computerAudioProblem: () -> String? = { nil }
     @State private var advanced = false
+    @State private var newRuleSound: SoundKind = .fingerSnap
+    @State private var newRuleCommand = ""
+    @State private var newRuleApp = ""
 
     var body: some View {
         Form {
@@ -18,6 +21,7 @@ struct SettingsView: View {
             jevSection
             controlSection
             listeningSection
+            soundTriggersSection
             shortcutsSection
             appSection
             Section {
@@ -184,6 +188,72 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: Sound triggers
+
+    private var soundTriggersSection: some View {
+        Section {
+            Toggle("Listen for sound triggers (on-device)", isOn: $settings.soundTriggers.soundTriggersEnabled)
+                .help("Runs Apple's on-device SoundAnalysis classifier on the session mic. Off by default (zero CPU).")
+
+            if settings.soundTriggers.standingRules.isEmpty {
+                Text("No standing rules yet. Add one below, or say “when I snap, send the draft”.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach($settings.soundTriggers.standingRules) { $rule in
+                    StandingRuleRow(rule: $rule) {
+                        removeStandingRule(id: rule.id)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Picker("New rule sound", selection: $newRuleSound) {
+                        ForEach(SoundKind.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+                    .accessibilityLabel("Sound for new standing rule")
+
+                    TextField("App filter", text: $newRuleApp, prompt: Text("Any app (e.g. Mail)"))
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("App filter for new standing rule")
+
+                    Button("Add rule", action: addStandingRule)
+                        .disabled(newRuleCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                TextField("Command", text: $newRuleCommand, prompt: Text("Command to run (e.g. send the draft)"))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Command for new standing rule")
+                    .onSubmit(addStandingRule)
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("Sound triggers")
+        } footer: {
+            Text("Runs Apple's on-device SoundAnalysis classifier while the session mic is open; uses zero CPU when off or with no enabled rules. Suppressed while you speak, type, or speakers play. Triggered commands always go through Superdive's normal safety guard and review card.")
+        }
+    }
+
+    private func addStandingRule() {
+        let trimmedCommand = newRuleCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCommand.isEmpty else { return }
+        let rule = StandingRule(
+            sound: newRuleSound,
+            command: trimmedCommand,
+            appFilter: StandingRule.normalizedFilter(newRuleApp)
+        )
+        settings.soundTriggers.standingRules.append(rule)
+        newRuleCommand = ""
+        newRuleApp = ""
+    }
+
+    private func removeStandingRule(id: UUID) {
+        settings.soundTriggers.standingRules.removeAll { $0.id == id }
+    }
+
     private var shortcutsSection: some View {
         Section("Shortcuts") {
             LabeledContent("Talk") {
@@ -306,5 +376,87 @@ struct ThresholdSlider: View {
                 .accessibilityLabel(title)
                 .accessibilityValue(value.formatted(.number.precision(.fractionLength(2))))
         }
+    }
+}
+
+/// One editable standing sound-trigger rule row in Settings.
+private struct StandingRuleRow: View {
+    @Binding var rule: StandingRule
+    let onDelete: () -> Void
+
+    private static let presetConfidences: [Double] = [0.75, 0.80, 0.85, 0.90, 0.95]
+
+    private var confidenceOptions: [Double] {
+        let current = (rule.minConfidence * 100).rounded() / 100
+        if Self.presetConfidences.contains(where: { abs($0 - current) < 0.001 }) {
+            return Self.presetConfidences
+        }
+        return (Self.presetConfidences + [current]).sorted()
+    }
+
+    private var confidenceBinding: Binding<Double> {
+        Binding(
+            get: {
+                let current = (rule.minConfidence * 100).rounded() / 100
+                return Self.presetConfidences.first { abs($0 - current) < 0.001 } ?? current
+            },
+            set: { rule.minConfidence = StandingRule.clampedConfidence($0) }
+        )
+    }
+
+    private var appFilterBinding: Binding<String> {
+        Binding(
+            get: { rule.appFilter ?? "" },
+            set: { rule.appFilter = StandingRule.normalizedFilter($0) }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Toggle("", isOn: $rule.isEnabled)
+                    .labelsHidden()
+                    .accessibilityLabel("Enable \(rule.sound.label) rule")
+
+                Picker("Sound", selection: $rule.sound) {
+                    ForEach(SoundKind.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .frame(width: 120)
+                .accessibilityLabel("Trigger sound")
+
+                TextField("App filter", text: appFilterBinding, prompt: Text("Any app"))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("App filter for \(rule.sound.label)")
+
+                Picker("Minimum confidence", selection: confidenceBinding) {
+                    ForEach(confidenceOptions, id: \.self) { level in
+                        Text("\(Int((level * 100).rounded()))%").tag(level)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 68)
+                .accessibilityLabel("Minimum confidence for \(rule.sound.label)")
+                .help("Minimum on-device classifier confidence required to trigger this rule")
+
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Delete \(rule.sound.label) rule")
+            }
+
+            HStack(spacing: 8) {
+                Text("Run")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, alignment: .trailing)
+
+                TextField("Command", text: $rule.command, prompt: Text("send the draft"))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Command for \(rule.sound.label)")
+            }
+        }
+        .padding(.vertical, 2)
     }
 }

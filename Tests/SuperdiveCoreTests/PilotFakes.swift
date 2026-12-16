@@ -132,6 +132,15 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
     /// Answers `pointerLocation()`.
     let pointer = Locked<CGPoint?>(nil)
     func pointerLocation() async -> CGPoint? { pointer.get() }
+    /// Answers `elementUnderPointer(at:)`; when nil, falls back to `actionableElement(at:)`.
+    let hovered = Locked<UIElement?>(nil)
+    func elementUnderPointer(at point: CGPoint) async -> UIElement? {
+        if let override = hovered.get() { return override }
+        return await actionableElement(at: point)
+    }
+    /// Answers `selectedText()`.
+    let selected = Locked<String?>(nil)
+    func selectedText() async -> String? { selected.get() }
     func focusedValue() async -> String? { value.get() }
     func summary(limit: Int) async -> [UIElement] { Array(elements.get().prefix(limit)) }
     func isSecureInputActive() -> Bool { secureInput.get() }
