@@ -101,6 +101,7 @@ extension PlanError {
         case .badKeys(_, let keys): .badKeys(step: index, keys: keys)
         case .badCoordinates(_, let field): .badCoordinates(step: index, field: field)
         case .noScreenshot: .noScreenshot(step: index)
+        case .tooManyTargets(_, let count): .tooManyTargets(step: index, count: count)
         }
     }
 }

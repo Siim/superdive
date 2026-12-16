@@ -432,7 +432,7 @@ internal final class FrameStore: Sendable {
             let now = ContinuousClock.now
             let evaluation: SettleEvaluation = state.withLock { state in
                 guard state.isRunning else { return .settled }
-                return state.settleMachine.evaluate(after: after, deadline: deadline, now: now)
+                return state.settleMachine.evaluateAndRecord(after: after, deadline: deadline, now: now)
             }
 
             switch evaluation {
@@ -465,7 +465,7 @@ internal final class FrameStore: Sendable {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 let shouldResumeImmediately: Bool = state.withLock { state in
                     guard state.isRunning else { return true }
-                    let eval = state.settleMachine.evaluate(
+                    let eval = state.settleMachine.evaluateAndRecord(
                         after: after,
                         deadline: deadline,
                         now: .now
@@ -532,7 +532,7 @@ internal final class FrameStore: Sendable {
         remaining.reserveCapacity(state.settleWaiters.count)
 
         for waiter in state.settleWaiters {
-            if state.settleMachine.evaluate(after: waiter.after, deadline: waiter.deadline, now: now) == .settled {
+            if state.settleMachine.evaluateAndRecord(after: waiter.after, deadline: waiter.deadline, now: now) == .settled {
                 ready.append(waiter)
             } else {
                 remaining.append(waiter)

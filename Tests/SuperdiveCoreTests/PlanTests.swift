@@ -113,4 +113,46 @@ import Testing
                      Step.redacting([decomposed], in: "Sent to \(composed).")]
         #expect(lines.allSatisfy { $0 == "Sent to <10 characters>." }, "\(lines.map { Array($0.unicodeScalars) })")
     }
+
+    @Test func multiTargetClickDecodesValidatesRedactsAndRoundTrips() throws {
+        let json = """
+        {"reply": null, "steps": [
+          {"kind": "click", "target": null, "targets": ["  the 1 key ", "the 2 key", " ", "the = key"], "text": null, "keys": null, "app": null, "direction": null, "doneWhen": "the display shows 12", "risky": false}
+        ]}
+        """
+        let plan = try JSONDecoder().decode(Plan.self, from: Data(json.utf8)).validated(maxSteps: 25)
+        let step = try #require(plan.steps.first)
+        #expect(step.targets == ["the 1 key", "the 2 key", "the = key"])
+        #expect(step.target == nil)
+        #expect(step.summary == "Click the 1 key → the 2 key → the = key")
+        #expect(try JSONDecoder().decode(Step.self, from: JSONEncoder().encode(step)) == step)
+
+        // A single-target click omits "targets" when encoded.
+        let single = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Step(kind: .click, target: "OK"))) as? [String: Any]
+        #expect(single?["targets"] == nil)
+
+        // Empty/whitespace targets with no target still fail missingField("target").
+        #expect(throws: PlanError.missingField(step: 0, field: "target")) {
+            try Plan(steps: [Step(kind: .click, targets: [" ", ""])]).validated(maxSteps: 25)
+        }
+
+        // Too many targets (> maxBatchTargets) fails cleanly.
+        let tooMany = Array(repeating: "the 1 key", count: Step.maxBatchTargets + 1)
+        #expect(throws: PlanError.tooManyTargets(step: 0, count: Step.maxBatchTargets + 1)) {
+            try Plan(steps: [Step(kind: .click, targets: tooMany)]).validated(maxSteps: 25)
+        }
+
+        // Non-click steps drop `targets`; `at` is dropped when `targets` is set on a click.
+        let cleaned = try Plan(steps: [
+            Step(kind: .key, keys: "return", targets: ["a", "b"]),
+            Step(kind: .click, at: [0.5, 0.5], targets: ["the 1 key", "the 2 key"]),
+        ]).validated(maxSteps: 25).steps
+        #expect(cleaned[0].targets == nil)
+        #expect(cleaned[1].at == nil)
+        #expect(cleaned[1].targets == ["the 1 key", "the 2 key"])
+
+        // Typed secrets quoted inside `targets` are redacted in `redactedSummary(typed:)`.
+        let quoted = Step(kind: .click, targets: ["the secret4921 tab", "the OK button"])
+        #expect(quoted.redactedSummary(typed: ["secret4921"]) == "Click the <10 characters> tab → the OK button")
+    }
 }

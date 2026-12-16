@@ -95,6 +95,87 @@ import Testing
         }
     }
 
+    @Test func combinedVerifyAndLookaheadLocateUsesSeparateQuestionsAndMapsBoth() async throws {
+        let body = """
+        {"model":"jev-1.14.0","answers":{
+          "done":{"type":"noul","noul":0.94},
+          "next_target":{"type":"box","box":{"top":0.2,"bottom":0.3,"left":0.4,"right":0.5},"confidence":0.91},
+          "next_target_visible":{"type":"noul","noul":0.89},
+          "next_target_count":{"type":"choice","choice":"one","confidence":0.95,"probabilities":{"several":0.02,"none":0.03,"one":0.95}},
+          "next_risk":{"type":"noul","noul":0.04},
+          "next_done":{"type":"noul","noul":0.08},
+          "screen":{"type":"choice","choice":"ready","confidence":0.9,"probabilities":{"loading":0.05,"dialog":0.03,"error":0.02,"ready":0.9}}
+        },"usage":{"input_tokens":1600,"output_tokens":140}}
+        """
+        let transport = FakeTransport(body: body)
+        let ask = ReflexAsk(
+            doneWhen: "Mail is in front",
+            screen: true,
+            nextTarget: "the New Message button",
+            nextCount: true,
+            nextRisk: "Click the New Message button, the control as it appears in `screen`",
+            nextDoneWhen: "a new message window is open"
+        )
+        let verdict = try await JevReflexes(client: makeClient(transport)).verdict(ask, in: observation(app: "Mail"))
+        #expect(transport.requests.count == 1)
+        let names = JevReflexes.verdictQuestions(ask).map(\.name)
+        #expect(names == ["done", "next_target", "next_target_visible", "next_target_count", "next_risk", "next_done", "screen"])
+        #expect(verdict.done == 0.94)
+        #expect(verdict.nextDone == 0.08)
+        #expect(verdict.nextTarget == TargetVerdict(
+            box: JevBox(top: 0.2, bottom: 0.3, left: 0.4, right: 0.5),
+            confidence: 0.91, visible: 0.89, count: .one, risk: 0.04
+        ))
+        // Step N's own target fields remain nil (no bleed between step N and step N+1).
+        #expect(verdict.target == nil)
+        #expect(verdict.targetVisible == nil)
+        #expect(verdict.risk == nil)
+    }
+
+    @Test func multiTargetBatchLocateDeduplicatesRepeatedTargetsAndMapsInOrder() async throws {
+        let body = """
+        {"model":"jev-1.14.0","answers":{
+          "target_0":{"type":"box","box":{"top":0.5,"bottom":0.6,"left":0.1,"right":0.2},"confidence":0.92},
+          "target_0_visible":{"type":"noul","noul":0.96},
+          "target_0_count":{"type":"choice","choice":"one","confidence":0.95,"probabilities":{"several":0.02,"none":0.03,"one":0.95}},
+          "target_0_risk":{"type":"noul","noul":0.01},
+          "target_1":{"type":"box","box":{"top":0.5,"bottom":0.6,"left":0.3,"right":0.4},"confidence":0.88},
+          "target_1_visible":{"type":"noul","noul":0.94},
+          "target_1_count":{"type":"choice","choice":"one","confidence":0.92,"probabilities":{"several":0.04,"none":0.04,"one":0.92}},
+          "target_1_risk":{"type":"noul","noul":0.02},
+          "target_2":{"type":"box","box":{"top":0.7,"bottom":0.8,"left":0.7,"right":0.8},"confidence":0.95},
+          "target_2_visible":{"type":"noul","noul":0.98},
+          "target_2_count":{"type":"choice","choice":"one","confidence":0.96,"probabilities":{"several":0.02,"none":0.02,"one":0.96}},
+          "target_2_risk":{"type":"noul","noul":0.01},
+          "screen":{"type":"choice","choice":"ready","confidence":0.95,"probabilities":{"loading":0.02,"dialog":0.02,"error":0.01,"ready":0.95}}
+        },"usage":{"input_tokens":1800,"output_tokens":200}}
+        """
+        let transport = FakeTransport(body: body)
+        let ask = ReflexAsk(
+            screen: true,
+            count: true,
+            targets: ["the 1 key", "the 1 key", "the + key", "the 1 key", "the = key"],
+            targetRisks: ["Click the 1 key", "Click the 1 key", "Click the + key", "Click the 1 key", "Click the = key"]
+        )
+        let names = JevReflexes.verdictQuestions(ask).map(\.name)
+        // Only 3 unique target slots queried even though 5 clicks were requested.
+        #expect(names == [
+            "target_0", "target_0_visible", "target_0_count", "target_0_risk",
+            "target_1", "target_1_visible", "target_1_count", "target_1_risk",
+            "target_2", "target_2_visible", "target_2_count", "target_2_risk",
+            "screen",
+        ])
+
+        let verdict = try await JevReflexes(client: makeClient(transport)).verdict(ask, in: observation(app: "Calculator"))
+        #expect(transport.requests.count == 1)
+        #expect(verdict.targets.count == 5)
+        #expect(verdict.targets[0].box == JevBox(top: 0.5, bottom: 0.6, left: 0.1, right: 0.2))
+        #expect(verdict.targets[1] == verdict.targets[0])
+        #expect(verdict.targets[2].box == JevBox(top: 0.5, bottom: 0.6, left: 0.3, right: 0.4))
+        #expect(verdict.targets[3] == verdict.targets[0])
+        #expect(verdict.targets[4].box == JevBox(top: 0.7, bottom: 0.8, left: 0.7, right: 0.8))
+    }
+
     // MARK: Pick
 
     @Test func pickRequestAndMapping() async throws {

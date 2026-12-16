@@ -323,6 +323,11 @@ public struct ChangeHistory: Sendable {
         }
     }
 
+    /// Returns `true` when no cells or localized dirty rects changed anywhere on screen since `sequence`.
+    public func isQuiet(since sequence: UInt64) -> Bool {
+        !hasChanged(in: nil, since: sequence)
+    }
+
     /// Returns `true` if any frame with `entry.sequence > sequence` changed inside `region`
     /// (`region == nil` checks anywhere on screen).
     public func hasChanged(in region: CGRect?, since sequence: UInt64) -> Bool {

@@ -168,8 +168,12 @@ public final class WindowEyes: CapturingEyes, Sendable {
             try Task.checkCancellation()
             let now = ContinuousClock.now
             guard now < deadline else { return }
-            let (evaluation, newest) = state.withLock {
-                ($0.settle.evaluate(after: after, deadline: deadline, now: now), $0.latest?.capturedAt)
+            let (evaluation, newest) = state.withLock { state -> (SettleEvaluation, ContinuousClock.Instant?) in
+                let newest = state.latest?.capturedAt
+                if let newest, newest > after {
+                    return (state.settle.evaluateAndRecord(after: after, deadline: deadline, now: now), newest)
+                }
+                return (state.settle.evaluate(after: after, deadline: deadline, now: now), newest)
             }
             if evaluation == .settled, let newest, newest > after { return }
             if let newest {

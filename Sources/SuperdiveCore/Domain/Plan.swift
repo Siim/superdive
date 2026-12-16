@@ -25,9 +25,16 @@ public enum ScrollDirection: String, Codable, Sendable, CaseIterable {
 
 /// One literal instruction. Jev reads instructions literally, so `target` and `doneWhen` describe what is visible.
 public struct Step: Codable, Sendable, Equatable {
+    /// Maximum number of targets allowed in a single batched `click` step (`targets`).
+    public static let maxBatchTargets = 32
+
     public var kind: StepKind
     /// Visual description of the control, e.g. "the blue Send button in the Mail toolbar".
     public var target: String?
+    /// Ordered visual descriptions for a single batched `click` step (e.g. Calculator keypad buttons
+    /// `["the 1 key", "the 2 key", "the × key", "the 7 key", "the = key"]`), located in one Jev call and
+    /// clicked in sequence while the screen stays unchanged.
+    public var targets: [String]?
     /// Text to type (type), to show (say), or the label next to a pointer (point).
     public var text: String?
     /// Key chord for `key`, e.g. "cmd+n" or "return".
@@ -49,9 +56,10 @@ public struct Step: Codable, Sendable, Equatable {
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
-                at: [Double]? = nil, path: [[Double]]? = nil) {
+                at: [Double]? = nil, path: [[Double]]? = nil, targets: [String]? = nil) {
         self.kind = kind
         self.target = target
+        self.targets = targets
         self.text = text
         self.keys = keys
         self.app = app
@@ -63,12 +71,13 @@ public struct Step: Codable, Sendable, Equatable {
         self.path = path
     }
 
-    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path }
+    enum CodingKeys: String, CodingKey { case kind, target, targets, text, keys, app, direction, doneWhen, risky, unless, at, path }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = try container.decode(StepKind.self, forKey: .kind)
         target = try container.decodeIfPresent(String.self, forKey: .target)
+        targets = (try? container.decodeIfPresent([String].self, forKey: .targets)) ?? nil
         text = try container.decodeIfPresent(String.self, forKey: .text)
         keys = try container.decodeIfPresent(String.self, forKey: .keys)
         app = try container.decodeIfPresent(String.self, forKey: .app)
@@ -86,6 +95,7 @@ public struct Step: Codable, Sendable, Equatable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(kind, forKey: .kind)
         try container.encodeIfPresent(target, forKey: .target)
+        try container.encodeIfPresent(targets, forKey: .targets)
         try container.encodeIfPresent(text, forKey: .text)
         try container.encodeIfPresent(keys, forKey: .keys)
         try container.encodeIfPresent(app, forKey: .app)
@@ -101,7 +111,12 @@ public struct Step: Codable, Sendable, Equatable {
     public var summary: String {
         switch kind {
         case .openApp: "Open \(app ?? "app")"
-        case .click: "Click \(target ?? "")"
+        case .click:
+            if let targets, !targets.isEmpty {
+                "Click \(targets.joined(separator: " → "))"
+            } else {
+                "Click \(target ?? "")"
+            }
         case .doubleClick: "Double-click \(target ?? "")"
         case .rightClick: "Right-click \(target ?? "")"
         case .type: target.map { "Type \"\(text ?? "")\" into \($0)" } ?? "Type \"\(text ?? "")\""
@@ -150,6 +165,7 @@ public struct Step: Codable, Sendable, Equatable {
     public func redactedSummary(typed: some Collection<String>) -> String {
         var redacted = self
         redacted.target = target.map { Self.redacting(typed, in: $0) }
+        redacted.targets = targets?.map { Self.redacting(typed, in: $0) }
         redacted.app = app.map { Self.redacting(typed, in: $0) }
         redacted.doneWhen = doneWhen.map { Self.redacting(typed, in: $0) }
         if kind != .type { redacted.text = text.map { Self.redacting(typed, in: $0) } }
@@ -224,6 +240,8 @@ public enum PlanError: Error, Equatable, Sendable {
     case badCoordinates(step: Int, field: String)
     /// A path came back for a turn that had no screenshot to place it on.
     case noScreenshot(step: Int)
+    /// A batched click's `targets` exceeded `Step.maxBatchTargets`.
+    case tooManyTargets(step: Int, count: Int)
 }
 
 extension Plan {
@@ -243,11 +261,25 @@ extension Plan {
         for (index, original) in steps.enumerated() {
             var step = original
             step.target = clean(step.target)
+            if step.kind == .click, let rawTargets = step.targets {
+                let cleaned = rawTargets.compactMap(clean)
+                if !cleaned.isEmpty {
+                    guard cleaned.count <= Step.maxBatchTargets else {
+                        throw PlanError.tooManyTargets(step: index, count: cleaned.count)
+                    }
+                    step.targets = cleaned
+                } else {
+                    step.targets = nil
+                }
+            } else {
+                step.targets = nil
+            }
             step.keys = clean(step.keys)
             step.app = clean(step.app)
             step.doneWhen = clean(step.doneWhen)
             if step.kind != .type { step.text = clean(step.text) }
-            if step.kind.needsTarget, step.target == nil { throw PlanError.missingField(step: index, field: "target") }
+            let hasTarget = step.target != nil || (step.kind == .click && step.targets != nil)
+            if step.kind.needsTarget, !hasTarget { throw PlanError.missingField(step: index, field: "target") }
             switch step.kind {
             case .type where (step.text ?? "").isEmpty: throw PlanError.missingField(step: index, field: "text")
             case .say where step.text == nil: throw PlanError.missingField(step: index, field: "text")
@@ -259,10 +291,10 @@ extension Plan {
             case .drag where step.path == nil: throw PlanError.missingField(step: index, field: "path")
             default: break
             }
-            // `at` only where a target is grounded, and only when it's a point, or a box whose left is left of its right
+            // `at` only where a single target is grounded, and only when it's a point, or a box whose left is left of its right
             // and whose top is above its bottom. Anything else is dropped: `at` only helps, and the target is still
             // grounded without it.
-            if step.kind.needsTarget || (step.kind == .type && step.target != nil), let at = step.at,
+            if step.targets == nil, step.kind.needsTarget || (step.kind == .type && step.target != nil), let at = step.at,
                let fractions = Self.fractions(at), fractions.count == 2
                 || (fractions.count == 4 && fractions[0] < fractions[2] && fractions[1] < fractions[3]) {
                 step.at = fractions

@@ -121,6 +121,14 @@ final class TurnFeed: Sendable {
         }
     }
 
+    /// Returns the step at `index` if it has already arrived (and the turn hasn't failed or been cancelled), else nil.
+    func peek(at index: Int) -> Step? {
+        state.withLock { state in
+            guard state.failure == nil, !state.cancelled, index < state.steps.count else { return nil }
+            return state.steps[index]
+        }
+    }
+
     /// How the turn ended: `.end` once its trailer arrived, or `.failed`. Waits until known, or until `deadline`
     /// passes (nil).
     func awaitEnd(until deadline: ContinuousClock.Instant? = nil) async throws -> Item? {

@@ -22,8 +22,14 @@ public enum PlanSchema {
             "kind": ["type": "string", "enum": StepKind.allCases.map(\.rawValue)],
             "target": nullableString(
                 "Literal visual description of the one control or field, with its label text, colour and region. "
-                + "Required for click, double_click, right_click and point; for drag, the area the whole path stays "
-                + "inside; for type, the field to click first."),
+                + "Required for click (unless targets is set), double_click, right_click and point; for drag, the area "
+                + "the whole path stays inside; for type, the field to click first."),
+            "targets": [
+                "type": ["array", "null"], "minItems": 1, "maxItems": Step.maxBatchTargets,
+                "items": ["type": "string"],
+                "description": "click: ordered list of visual targets on the same unchanged screen to locate in one "
+                    + "look and click in sequence (e.g. Calculator keys), or null.",
+            ] as [String: Any],
             "text": nullableString("type: the exact final text. say: the answer. point: a short label."),
             "keys": nullableString("key: one chord such as \"cmd+n\" or \"return\"."),
             "app": nullableString("open_app: the app's name."),

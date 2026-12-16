@@ -51,9 +51,9 @@ public enum BrainPrompt {
     static let jsonFormat = """
     OUTPUT: one JSON object and nothing else: no prose, no Markdown, no code fences.
     {"reply": string or null, "steps": [step, ...], "more": true, false or null}
-    Every step has all eleven fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path. Use \
-    null for fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have \
-    the same fields except unless.
+    Every step has all twelve fields: kind, target, targets, text, keys, app, direction, doneWhen, risky, unless, at, \
+    path. Use null for fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch \
+    steps have the same fields except unless.
     more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
 
@@ -65,7 +65,7 @@ public enum BrainPrompt {
     Never comment before, between or after the lines; anything the user should read goes in reply.
     - Each step is ONE line holding a compact JSON object. The pilot starts a step as soon as its line is complete.
     - A step line has "kind" plus only the fields that kind uses. Leave out every null field, and leave out "risky" \
-    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path.
+    unless it is true. Fields: kind, target, targets, text, keys, app, direction, doneWhen, risky, unless, at, path.
     - The last line is always the end line: {"end":true,"reply":"short text" or null,"more":true or false}
     - more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
@@ -82,7 +82,8 @@ public enum BrainPrompt {
     - open_app: app = the app's name as macOS shows it ("Calculator", "Mail", "Google Chrome"). Use this to launch \
     or switch apps; never click the Dock, Launchpad or Spotlight to do it. doneWhen = how the app looks once in \
     front, e.g. "a Calculator window is in front".
-    - click, double_click, right_click: target = the control.
+    - click, double_click, right_click: target = the control. For click, targets = an ordered list of static controls \
+    on the same unchanged screen (e.g. keypad buttons) to locate in one look and click in sequence.
     - type: target = the field to click first, or null when the right field already has keyboard focus or the app \
     takes typing directly (Calculator). text = the EXACT final text, written by you in full: the whole message, \
     search query, file name or number. Never a placeholder, never a description of what to write. type adds no \

@@ -244,6 +244,7 @@ enum PlanDecoding {
         case .badKeys(let step, let keys): "step \(step + 1) of the plan has unknown keys \"\(HarnessErrors.safe(keys, limit: 40))\""
         case .badCoordinates(let step, let field): "step \(step + 1) of the plan has unusable \(field) coordinates"
         case .noScreenshot(let step): "step \(step + 1) of the plan has a path but no screenshot was sent"
+        case .tooManyTargets(let step, let count): "step \(step + 1) of the plan has \(count) targets"
         }
     }
 }

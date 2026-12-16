@@ -39,10 +39,27 @@ public struct SettleStateMachine: Sendable, Equatable {
     public private(set) var lastChangeAt: ContinuousClock.Instant?
     public private(set) var lastIdleAt: ContinuousClock.Instant?
     public private(set) var lastFrameAt: ContinuousClock.Instant?
+    /// Timestamp of the last confirmed settled frame/instant; cleared whenever significant motion or a display switch occurs.
+    public private(set) var lastSettledAt: ContinuousClock.Instant?
     public private(set) var isIdle: Bool = false
 
     public init(config: SettleConfig = SettleConfig()) {
         self.config = config
+    }
+
+    /// True when the change grid has already reached a settled frame and recorded no significant motion since.
+    public var isQuietSinceSettled: Bool {
+        guard isIdle, let settledAt = lastSettledAt else { return false }
+        if let lastChangeAt, lastChangeAt > settledAt { return false }
+        return true
+    }
+
+    /// Records that the display settled at `now` (unless significant motion already occurred after `now`).
+    /// While no subsequent motion occurs, future settles skip the quiet timer (0 ms wait).
+    public mutating func markSettled(at now: ContinuousClock.Instant) {
+        if let lastChangeAt, lastChangeAt > now { return }
+        lastSettledAt = now
+        isIdle = true
     }
 
     /// Feeds an `SCFrameStatus.idle` event from ScreenCaptureKit.
@@ -73,10 +90,14 @@ public struct SettleStateMachine: Sendable, Equatable {
 
         if significant {
             lastChangeAt = now
+            lastSettledAt = nil
             isIdle = false
         } else if let lastChangeAt {
             if lastChangeAt.duration(to: now) >= config.quietDuration {
                 isIdle = true
+                if lastSettledAt == nil {
+                    lastSettledAt = now
+                }
             }
         } else {
             isIdle = true
@@ -86,6 +107,7 @@ public struct SettleStateMachine: Sendable, Equatable {
     /// Records a display switch so settling waits for the new display to stabilize.
     public mutating func onDisplaySwitch(at now: ContinuousClock.Instant) {
         lastChangeAt = now
+        lastSettledAt = nil
         isIdle = false
     }
 
@@ -94,6 +116,7 @@ public struct SettleStateMachine: Sendable, Equatable {
         lastChangeAt = nil
         lastIdleAt = nil
         lastFrameAt = nil
+        lastSettledAt = nil
         isIdle = false
     }
 
@@ -102,11 +125,13 @@ public struct SettleStateMachine: Sendable, Equatable {
     /// Rules:
     /// 1. Never throws on timeout: if `now >= deadline`, returns `.settled`.
     /// 2. Computes `anchor = max(after, lastChangeAt ?? after)`.
-    /// 3. If `now >= anchor + quietDuration`, no change happened for the quiet window → `.settled`.
-    /// 4. If `isIdle` and `lastIdleAt` confirmed idle after `anchor + minIdleConfirmationLag`
+    /// 3. If the change grid already reached a settled frame and no significant change happened since
+    ///    (`isQuietSinceSettled` and no change after `after`), returns `.settled` immediately (0 ms wait).
+    /// 4. If `now >= anchor + quietDuration`, no change happened for the quiet window → `.settled`.
+    /// 5. If `isIdle` and `lastIdleAt` confirmed idle after `anchor + minIdleConfirmationLag`
     ///    (or `lastIdleAt >= after` with `now >= after + minIdleConfirmationLag` and no change after `after`)
     ///    → `.settled` immediately.
-    /// 5. Otherwise returns `.waitUntil(min(anchor + quietDuration, deadline))`.
+    /// 6. Otherwise returns `.waitUntil(min(anchor + quietDuration, deadline))`.
     public func evaluate(
         after: ContinuousClock.Instant,
         deadline: ContinuousClock.Instant,
@@ -122,6 +147,12 @@ public struct SettleStateMachine: Sendable, Equatable {
             anchor = lastChangeAt
         } else {
             anchor = after
+        }
+
+        // Skip waiting out the settle quiet timer when the change grid shows the display is
+        // already quiet and unchanged since the previous settled frame.
+        if !hadChangeAfter, isQuietSinceSettled {
+            return .settled
         }
 
         let quietTarget = anchor.advanced(by: config.quietDuration)
@@ -143,5 +174,23 @@ public struct SettleStateMachine: Sendable, Equatable {
         }
 
         return .waitUntil(min(quietTarget, deadline))
+    }
+
+    /// Evaluates `settle(after:deadline:now:)` and records the settled timestamp when the screen
+    /// genuinely settled (not when it merely hit `deadline` during ongoing motion).
+    public mutating func evaluateAndRecord(
+        after: ContinuousClock.Instant,
+        deadline: ContinuousClock.Instant,
+        now: ContinuousClock.Instant
+    ) -> SettleEvaluation {
+        let evaluation = evaluate(after: after, deadline: deadline, now: now)
+        if evaluation == .settled {
+            let genuinelyQuiet = now < deadline
+                || evaluate(after: after, deadline: now.advanced(by: .seconds(1)), now: now) == .settled
+            if genuinelyQuiet {
+                markSettled(at: now)
+            }
+        }
+        return evaluation
     }
 }
