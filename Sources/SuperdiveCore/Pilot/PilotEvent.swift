@@ -17,7 +17,7 @@ public struct Timing: Sendable, Equatable {
     /// What the decision was for.
     public enum Kind: String, Sendable, Equatable, CaseIterable {
         /// Finding a step's target and acting on it, by kind of step.
-        case click, point, teach, type, key, scroll, drag
+        case click, point, teach, type, key, scroll, drag, draw
         case openApp = "open app"
         /// A check after an action that its `doneWhen` came true.
         case verify
@@ -82,6 +82,10 @@ public enum PilotEvent: Sendable, Equatable {
     case target(CGRect, label: String?)
     /// A point/teach annotation that stays until the screen changes.
     case annotation(CGRect, label: String)
+    /// A persistent overlay drawing (shape, arrow, path, text callout, or numbered teach circle).
+    case drawing(OverlayDrawing)
+    /// Removes all persistent overlay drawings.
+    case clearDrawings
     case reply(String)
     case confirm(Step)
     case timing(Timing)

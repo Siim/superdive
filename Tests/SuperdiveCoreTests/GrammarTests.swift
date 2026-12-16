@@ -27,9 +27,20 @@ import Testing
         ("type: See you at five", .type("See you at five")),
         ("type \"Hello, World\"", .type("Hello, World")),
         ("write \"ok\"", .type("ok")),
+        ("clear the drawings", .clearDrawings),
+        ("Clear drawings.", .clearDrawings),
+        ("please remove drawings", .clearDrawings),
+        ("hide drawings", .clearDrawings),
+        ("Hey Superdive, clear all the drawings please!", .clearDrawings),
+        ("remove the drawings", .clearDrawings),
+        ("hide the drawings", .clearDrawings),
     ])
     func parses(request: String, expected: Command) {
         #expect(Grammar.parse(request, apps: apps) == expected)
+    }
+
+    @Test func clearDrawingsCommandProducesClearDrawingsStep() {
+        #expect(Command.clearDrawings.step == Step(kind: .clearDrawings))
     }
 
     @Test(arguments: [

@@ -147,6 +147,10 @@ struct FeedbackLog: Equatable {
         case .stepFinished(let index): return "step \(index + 1) finished"
         case .target: return "target"
         case .annotation: return "annotation"
+        case .drawing(let drawing):
+            let badge = drawing.stepNumber.map { " #\($0)" } ?? ""
+            return "drawing \(drawing.shape.rawValue)\(badge)"
+        case .clearDrawings: return "clear drawings"
         case .reply: return "reply"
         case .confirm(let step): return "review \(step.kind.rawValue)"
         case .timing(let timing):

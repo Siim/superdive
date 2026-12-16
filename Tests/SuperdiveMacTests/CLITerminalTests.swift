@@ -89,10 +89,13 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
             .step(index: 1, wait),
             .confirm(click),
             .annotation(CGRect(x: 10, y: 20, width: 300, height: 40), label: "Your PIN 4921 is in"),
+            .drawing(OverlayDrawing(shape: .text, geometry: .text(anchor: CGRect(x: 10, y: 20, width: 24, height: 24)),
+                                    label: "Your PIN 4921 is in")),
         ]
         var traced = TypedTexts(), printed = TypedTexts()
         let lines = events.map { EventTrace.line($0, typed: &traced) } + events.compactMap { EventText.line($0, typed: &printed) }
         #expect(!lines.contains { $0.contains("4921") }, "\(lines)")
+        #expect(!lines.contains { $0.contains("Your PIN") && $0.contains("drawing") }, "\(lines)")
         #expect(lines.filter { $0 == "step 2: Wait until the PIN field shows <4 characters>" }.count == 2, "\(lines)")
     }
 

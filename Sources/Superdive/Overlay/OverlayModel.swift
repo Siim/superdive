@@ -1,8 +1,9 @@
 import Foundation
 import Observation
+import struct SuperdiveCore.OverlayDrawing
+import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
-import enum SuperdiveCore.Outcome
 
 /// What the overlay draws, in global CG points. Driven by Pilot events.
 @MainActor
@@ -23,17 +24,29 @@ final class OverlayModel {
         var shown: Bool
     }
 
+    struct Drawing: Equatable, Identifiable {
+        var id: Int
+        var drawing: OverlayDrawing
+    }
+
     private(set) var target: Target?
     private(set) var annotation: Annotation?
+    /// Ordered collection of persistent overlay drawings (shapes, arrows, paths, callouts, numbered teach circles).
+    private(set) var drawings: [Drawing] = []
+    /// The drawing currently hovered by the user's pointer (showing its upper-left `X` dismiss button).
+    private(set) var hoveredDrawingID: Int?
 
-    var isEmpty: Bool { target == nil && annotation == nil }
+    var isEmpty: Bool { target == nil && annotation == nil && drawings.isEmpty }
 
-    /// Called when a target or annotation is shown, so the HUD can move out of its way.
+    /// Called when a target, annotation or drawing is shown, so the HUD can move out of its way.
     @ObservationIgnored var onTarget: (CGRect) -> Void = { _ in }
 
     @ObservationIgnored private var nextID = 0
     @ObservationIgnored private var targetTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var annotationTask: Task<Void, Never>?
+    @ObservationIgnored private var drawingTimeoutTasks: [Int: Task<Void, Never>] = [:]
+    /// Rendered sizes of label/text callout cards reported by SwiftUI, for exact upper-left `X` placement.
+    @ObservationIgnored private(set) var measuredTextSizes: [Int: CGSize] = [:]
 
     static let fade: Duration = .milliseconds(120)
 
@@ -46,6 +59,11 @@ final class OverlayModel {
             annotationTask?.cancel()
             annotation = Annotation(id: nextID, rect: rect, label: label, shown: true)
             onTarget(rect)
+        case .drawing(let drawing):
+            _ = addDrawing(drawing)
+        case .clearDrawings:
+            clearDrawings()
+            fadeAnnotation()
         case .stepFinished:
             fadeTarget()
         case .step:
@@ -62,10 +80,63 @@ final class OverlayModel {
         }
     }
 
-    /// Clears everything at once (dismissal, a new task).
+    /// Adds a persistent drawing, scheduling its optional timeout expiration, and returns its unique ID.
+    @discardableResult
+    func addDrawing(_ drawing: OverlayDrawing) -> Int {
+        nextID += 1
+        let id = nextID
+        drawings.append(Drawing(id: id, drawing: drawing))
+        if let timeout = drawing.timeout, timeout > .zero {
+            drawingTimeoutTasks[id] = Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                self?.dismissDrawing(id: id)
+            }
+        }
+        onTarget(drawing.bounds)
+        return id
+    }
+
+    /// Removes only the drawing with `id` (hover `X` click or per-drawing timeout expiration).
+    func dismissDrawing(id: Int) {
+        drawingTimeoutTasks.removeValue(forKey: id)?.cancel()
+        measuredTextSizes.removeValue(forKey: id)
+        drawings.removeAll { $0.id == id }
+        if hoveredDrawingID == id { hoveredDrawingID = nil }
+    }
+
+    /// Removes every persistent drawing (`clear_drawings` command or session end).
+    func clearDrawings() {
+        for task in drawingTimeoutTasks.values { task.cancel() }
+        drawingTimeoutTasks.removeAll()
+        measuredTextSizes.removeAll()
+        drawings.removeAll()
+        hoveredDrawingID = nil
+    }
+
+    /// Records the measured SwiftUI card size for a drawing's text/label so hover `X` hugs its upper-left corner.
+    func setMeasuredTextSize(_ size: CGSize, for drawingID: Int) {
+        guard size.width > 0, size.height > 0, drawings.contains(where: { $0.id == drawingID }) else { return }
+        measuredTextSizes[drawingID] = size
+    }
+
+    /// Updates which drawing is currently hovered (nil when none). Ignores unknown IDs.
+    func setHovered(drawingID: Int?) {
+        let valid = drawingID.flatMap { id in drawings.contains(where: { $0.id == id }) ? id : nil }
+        if hoveredDrawingID != valid { hoveredDrawingID = valid }
+    }
+
+    /// Clears transient task highlights (`target` and `annotation`) on HUD dismissal or a new task.
+    /// Persistent `drawings` stay until dismissed, cleared by command, timed out, or the session ends.
     func clear() {
         fadeTarget()
         fadeAnnotation()
+    }
+
+    /// Clears everything including all persistent drawings (when the session ends).
+    func clearAll() {
+        clear()
+        clearDrawings()
     }
 
     private func showTarget(_ rect: CGRect, label: String?) {
