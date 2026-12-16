@@ -393,4 +393,28 @@ private func until(_ condition: () async -> Bool) async {
         #expect(host.runs.last == .newTask("And make a new note called groceries."),
                 "forgotten task is never continued")
     }
+
+    @Test func openMicWakePhraseRunsWithoutJevAndBorderlineDropShowsNotice() async {
+        // Explicit wake phrase in open-mic mode runs directly without waiting on Jev.
+        let askedBefore = await jev.asked.count
+        await say("Hey Superdive, open Notes", mode: .openMic)
+        #expect(host.runs.last == .newTask("open Notes"))
+        #expect(await jev.asked.count == askedBefore)
+
+        // Borderline addressee rejection (>= 0.35, < 0.65) surfaces a helpful notice instead of silently vanishing.
+        let borderlineJev = FakeJev(["scroll down a bit": 0.52, "passing background chat": 0.14])
+        let otherHost = FakeHost(jev: borderlineJev)
+        let otherRouter = SpokenRouter(now: { [clock] in clock.now })
+        otherRouter.host = otherHost
+
+        otherRouter.heard("passing background chat", explicit: false, mode: .openMic)
+        await otherRouter.settled()
+        #expect(!otherHost.calls.contains("notice \(VoiceRouting.notAddressedNotice)"), "low chatter stays quiet")
+
+        otherRouter.heard("scroll down a bit", explicit: false, mode: .openMic)
+        await otherRouter.settled()
+        #expect(otherHost.runs.isEmpty)
+        #expect(otherHost.calls.contains("notice \(VoiceRouting.notAddressedNotice)"),
+                "borderline rejection explains why it didn't run")
+    }
 }

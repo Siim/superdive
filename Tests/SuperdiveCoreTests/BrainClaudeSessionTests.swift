@@ -706,9 +706,9 @@ import Testing
         let codex = CodexBrain(runner: FakeRunner(), executable: URL(fileURLWithPath: "/opt/fake/bin/codex"), transport: .exec)
         #expect(await codex.open() is OneShotSession)
         #expect(await !codex.supportsStreaming)
-        let antigravity = AntigravityBrain(runner: FakeRunner())
+        let antigravity = AntigravityBrain(runner: FakeRunner(), transport: .agentAPI)
         #expect(await antigravity.open() is OneShotSession)
-        #expect(!antigravity.supportsStreaming)
+        #expect(await !antigravity.supportsStreaming)
         let claude = Self.brain(FakeRunner())
         #expect(claude.supportsStreaming)
     }

@@ -199,7 +199,11 @@ final class SpokenRouter {
             } else if runs {
                 self.run(text, origin: origin, wasCorrection: context.activeTask != nil, heardOnItsOwn: true)
             } else {
-                if probability == nil { self.host?.showNotice(VoiceRouting.uncheckedNotice) }
+                if probability == nil {
+                    self.host?.showNotice(VoiceRouting.uncheckedNotice)
+                } else if let probability, probability >= VoiceRouting.borderlineAddressFloor {
+                    self.host?.showNotice(VoiceRouting.notAddressedNotice)
+                }
                 self.host?.dropUnusedPlanAhead()
             }
         }

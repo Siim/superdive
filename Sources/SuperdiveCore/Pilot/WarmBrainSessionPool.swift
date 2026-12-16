@@ -74,6 +74,24 @@ public final class WarmBrainSessionPool: Sendable {
         }
     }
 
+    /// Whether an unexpired warm session matching `key` is currently held, without taking or evicting it.
+    public func matches(_ key: WarmBrainSessionKey) async -> Bool {
+        await prune()
+        return state.withLock { $0.slot?.key == key }
+    }
+
+    /// The parked session's `taskEffort` if an unexpired session matching `brain` and `instructions` is held,
+    /// without taking or evicting it.
+    public func matchingEffort(brain: BrainSessionFingerprint, instructions: String?) async -> String?? {
+        await prune()
+        return state.withLock { state in
+            guard let slot = state.slot,
+                  slot.key.brain == brain,
+                  slot.key.instructions == instructions else { return nil }
+            return .some(slot.key.taskEffort)
+        }
+    }
+
     /// Parks `session` under `key` for up to `ttl`. Any previously parked session is closed immediately.
     /// If `ttl <= .zero`, `!session.supportsWarmCarryOver`, or `await !session.isOpen`, closes `session` (and any
     /// previous slot) instead of parking it.

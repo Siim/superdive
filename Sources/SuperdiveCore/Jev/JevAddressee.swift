@@ -25,7 +25,9 @@ extension JevReflexes {
 
     static let addressedInstructions = """
         `utterance` was heard by an always-on microphone at a Mac with a voice assistant that operates the computer. \
-        Is it said to the assistant: a command, a question for it, or a correction or follow-up to `active_task`? \
+        Is it said to the assistant: a direct command to open, click, type, scroll, navigate, draw, search, or control \
+        the Mac, a question for it, or a correction or follow-up to `active_task` or a very recent command \
+        (small `seconds_since_last_command`)? \
         Answer no for words said to another person in the room or on a call, thinking aloud, or speech from a video, \
         podcast, music or TV.
         """

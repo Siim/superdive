@@ -331,7 +331,12 @@ public actor Pilot {
     private var turns = 0
     /// The look the current Brain turn was planned on: its steps' `at` and `path` are fractions of this frame. Nil for
     /// Grammar and Router plans, and for a turn planned without a look.
-    private var turnLook: TurnLook?
+    private var turnLook: TurnLook? {
+        didSet { turnCanvasCache.removeAll() }
+    }
+    /// Same-turn located canvas boxes keyed by squashed target name, so consecutive drawing drags on an unmoved canvas
+    /// skip redundant Jev `locate` round-trips while still verifying window stability and target bounds locally.
+    private var turnCanvasCache: [String: Located] = [:]
 
     // Diagnostics (active only when `ports.diagnostics != nil`).
     private var diagnosticsRun: DiagnosticRun?
@@ -1604,8 +1609,8 @@ public actor Pilot {
                             }
                         }
                     }
-                } else if turns < settings.maxTurns, await ports.brain.supportsStreaming, !(await warmPool.hasSession) {
-                    // Streaming Brain with no carried warm session: race Turn 1 concurrently with the Jev Router at t ≈ 0.
+                } else if turns < settings.maxTurns, await canRaceRouter() {
+                    // Streaming Brain (cold or matching warm session): race Turn 1 concurrently with the Jev Router at t ≈ 0.
                     first = try await raceRouterAndBrain(request: request, task: task, deep: deep, apps: apps)
                 } else {
                     // One-shot Brain, carried warm session, or maxTurns == 0: run Router first, then Turn 1.
@@ -1785,6 +1790,18 @@ public actor Pilot {
         return outcome
     }
 
+    /// Whether Turn 1 may race concurrently with the Jev Router: requires a streaming Brain and either no parked
+    /// warm session or one matching the current Brain/instructions at default (`low`) or `medium` effort.
+    private func canRaceRouter() async -> Bool {
+        guard await ports.brain.supportsStreaming else { return false }
+        if await !warmPool.hasSession { return true }
+        guard let parked = await warmPool.matchingEffort(brain: ports.brain.sessionFingerprint,
+                                                         instructions: instructions) else { return false }
+        guard let effort = parked else { return true }
+        let level = BrainEffort(rawValue: effort) ?? .low
+        return level <= .medium
+    }
+
     private func callRouter(_ request: String, apps: [String]) async -> (route: Route?, elapsed: Duration) {
         let asked = now()
         let route = try? await ports.reflexes.route(request, apps: apps)
@@ -1930,6 +1947,27 @@ public actor Pilot {
         let mark = self.markNow
         let clock = self.clockNow
 
+        // Adopt a matching warm session up front (at default `nil` or `medium` effort) so follow-up tasks also race
+        // Turn 1 against Jev Router at t ≈ 0 instead of serializing a ~400 ms routing wait before starting Turn 1.
+        let parkedEffort = await warmPool.matchingEffort(brain: ports.brain.sessionFingerprint,
+                                                         instructions: instructions)
+        let speculativeEffort: String? = parkedEffort.flatMap { $0 }
+        let warmKey = warmSessionKey(effort: speculativeEffort)
+        let takeGeneration = warmGeneration
+        var adoptedWarm: (any BrainSession)?
+        var warmPriorTurns = 0
+        if !touchedSensitive, let warm = await warmPool.take(matching: warmKey) {
+            if takeGeneration == warmGeneration {
+                adoptedWarm = warm
+                warmPriorTurns = await warm.turnUsages.keys.max() ?? 0
+            } else {
+                await warm.close()
+            }
+        }
+        let carriedWarm = adoptedWarm
+        let isWarmCarry = carriedWarm != nil
+        let effectiveSpecEffort = isWarmCarry ? speculativeEffort : nil
+
         let routerTask = Task<(route: Route?, elapsed: Duration), Never> {
             let asked = clock()
             let route = try? await ports.reflexes.route(request, apps: apps)
@@ -1940,9 +1978,13 @@ public actor Pilot {
                                                                 sensitiveApps: sensitiveSnapshot)
             async let windowTask = ports.accessibility.focusedWindowFrame()
             async let heardTask = ports.overhearing?.recentTranscript()
-            async let sessionTask = ports.brain.open(effort: nil)
 
-            let opened = await sessionTask
+            let opened: any BrainSession
+            if let carriedWarm {
+                opened = carriedWarm
+            } else {
+                opened = await ports.brain.open(effort: nil)
+            }
             if Task.isCancelled {
                 await opened.close()
                 _ = await (lookedTask, windowTask, heardTask)
@@ -1958,9 +2000,10 @@ public actor Pilot {
             let brainRequest = BrainRequest(task: task, observation: looked?.observation, history: historySnapshot,
                                             replanReason: nil, heard: heard, effort: nil,
                                             instructions: instructionsSnapshot, recent: recentSnapshot,
-                                            venue: .foreground, memory: memorySnapshot)
+                                            venue: .foreground, memory: memorySnapshot,
+                                            isFollowUpTask: isWarmCarry)
             let feed = TurnFeed.streaming(opened.turn(brainRequest), live: false, maxSteps: maxSteps,
-                                          patient: false, emit: emitter)
+                                          patient: false, carriedSession: isWarmCarry, emit: emitter)
             if Task.isCancelled {
                 _ = await windowTask
                 return SpeculativeTurn(session: opened, feed: feed, look: nil, looked: nil, mark: mark, effort: nil)
@@ -1992,9 +2035,14 @@ public actor Pilot {
             if let spec = await brainTask.value {
                 await spec.feed.cancelAndWait()
                 if spec.feed.failure == nil, await spec.session.isOpen {
-                    // Keeps the warm process/thread open for this task (closed by `finishConversation` on exit since turns == 0).
-                    session = spec.session
-                    watchTelemetry(of: spec.session)
+                    if isWarmCarry {
+                        // Return the unused carried warm session back to the pool so the next task can still reuse it.
+                        await warmPool.store(spec.session, key: warmKey)
+                    } else {
+                        // Keeps the warm process/thread open for this task (closed by `finishConversation` on exit since turns == 0).
+                        session = spec.session
+                        watchTelemetry(of: spec.session)
+                    }
                 } else {
                     await spec.session.close()
                 }
@@ -2019,7 +2067,7 @@ public actor Pilot {
                                        turnReason: .initial, allowWarmCarryOver: false)
         }
 
-        if Self.needsEffortUpgrade(speculativeEffort: nil, resolvedEffort: taskEffort) {
+        if Self.needsEffortUpgrade(speculativeEffort: effectiveSpecEffort, resolvedEffort: taskEffort) {
             brainTask.cancel()
             if let spec = await brainTask.value {
                 await spec.feed.cancelAndWait()
@@ -2047,13 +2095,13 @@ public actor Pilot {
         }
         session = spec.session
         watchTelemetry(of: spec.session)
-        sessionIsCarried = false
+        sessionIsCarried = isWarmCarry
         sessionGeneration = warmGeneration
         turns += 1
-        sessionTurnsStarted = 1
-        sessionTurnMap = [1: turns]
+        sessionTurnsStarted = warmPriorTurns + 1
+        sessionTurnMap = [sessionTurnsStarted: turns]
         activeTurn = ActiveTurn(
-            globalTurn: turns, sessionTurn: 1, reason: .initial, speculated: true,
+            globalTurn: turns, sessionTurn: sessionTurnsStarted, reason: .initial, speculated: true,
             sessionKind: spec.session.diagnosticSessionKind,
             warmSpare: await spec.session.diagnosticWarmSpare,
             feed: spec.feed, recorded: false
@@ -2063,6 +2111,7 @@ public actor Pilot {
         if let seq = spec.look?.frame.lastChangeSequence { lastChangeSequence = seq }
         if !recentSnapshot.isEmpty { carriedRecap = true }
         if let looked = spec.looked { plannedOn(looked.observation, place: looked.place, mark: spec.mark) }
+        if isWarmCarry { emit(.note("Continuing warm Brain session")) }
         emit(.state(.planning))
         spec.feed.adopt()
         return spec.feed
@@ -3060,7 +3109,25 @@ public actor Pilot {
                 return problem
             }
             if step.risky || drift != nil { firedRisky = true }
-            if step.doneWhen != nil { return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil) }
+            if let doneWhen = step.doneWhen {
+                // Fast local verification for trivial "app window is in front" checks: skips 1-4 slow Jev vision polls
+                // when NSWorkspace + AX already confirm the target app is frontmost with an active window and no
+                // lookahead locate is bundled for the next step.
+                if Self.isTrivialAppInFrontCondition(doneWhen, app: app) {
+                    let hasLookahead = nextStepIndex.flatMap { feed?.peek(at: $0) }
+                        .flatMap { Self.eligibleLookahead(for: $0, display: step.display) } != nil
+                    if !hasLookahead {
+                        try await settleAfterAction()
+                        if let nowFront = await accessibility.frontmostApp(),
+                           Self.sameApp(nowFront.name, app),
+                           await accessibility.focusedWindowFrame() != nil {
+                            await notePlace()
+                            return .done
+                        }
+                    }
+                }
+                return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
+            }
             // The task goes on in the app it opened (`settleAfterAction` notes it).
             try await settleAfterAction()
             if let now = await accessibility.frontmostApp(), Self.sameApp(now.name, app) { return .done }
@@ -4137,14 +4204,44 @@ public actor Pilot {
         /// The selected items that OK covers carrying to a delete (`manyItemsSelected`).
         var approvedMany: ManyItems?
         var stale = 0
+        let canvasCacheKey = Self.squash(target)
         while true {
             let located: Located
             // A drawing adds up: a done condition that already holds never skips a drag (as for typing).
             // Only ask Jev for drag risk in file/mail-moving apps so drawing strokes on a canvas don't false-trigger.
             let askDragRisk = step.risky || DragRisk.movesItems(app: taskApp, owners: [])
-            switch try await locate(step, target: target, askDone: false, askRisk: askDragRisk) {
-            case .result(let result): return result
-            case .found(let found): located = found
+            if !askDragRisk, stale == 0,
+               let cached = turnCanvasCache[canvasCacheKey],
+               cached.pauseMark == pauseCount, !paused,
+               cached.observation.frame.displayFrame == look.frame.displayFrame,
+               !(await frontmostChanged(from: cached.observation.app)) {
+                let start = now()
+                if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
+                let freshObs = try await observe(after: lastAction, detail: .glance, display: step.display)
+                noteObserved(freshObs)
+                let observed = now()
+                located = Located(
+                    observation: freshObs,
+                    verdict: cached.verdict,
+                    box: cached.box,
+                    point: cached.point,
+                    element: cached.element,
+                    pointOwner: cached.pointOwner,
+                    pointLabel: cached.pointLabel,
+                    pickedLabel: cached.pickedLabel,
+                    pauseMark: pauseCount,
+                    observeTime: start.duration(to: observed),
+                    reflexTime: .zero,
+                    groundTime: .zero
+                )
+            } else {
+                switch try await locate(step, target: target, askDone: false, askRisk: askDragRisk) {
+                case .result(let result): return result
+                case .found(let found): located = found
+                }
+                if !askDragRisk {
+                    turnCanvasCache[canvasCacheKey] = located
+                }
             }
             func timed(act: Duration = .zero) {
                 report(.drag, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime,
@@ -5521,6 +5618,19 @@ public actor Pilot {
             _ = await nextLabelled
             prefetchedLocate = nil
             try await settle(after: observation.frame.capturedAt, timeout: .milliseconds(400), reason: .wait)
+            // `settle` returns immediately when the screen is still; throttle polls so waiting on a static or slowly
+            // loading page doesn't hammer Jev dozens of times per second.
+            let screenMoved = await eyes.changed(nil, since: observation.frame.sequence)
+            if screenMoved {
+                noteScreenChanged()
+            } else {
+                let remaining = deadline - spentTime
+                if remaining > .zero {
+                    let desired: Duration = poll <= 2 ? .milliseconds(150) : .milliseconds(300)
+                    let pause = min(desired, min(timeout / 2, remaining))
+                    if pause > .zero { try await Task.sleep(for: pause) }
+                }
+            }
         }
         doneCheckFailed = true
         failedCondition = condition
@@ -6816,6 +6926,27 @@ public actor Pilot {
     static func sameApp(_ a: String, _ b: String) -> Bool {
         let left = a.lowercased(), right = b.lowercased()
         return left == right || left.contains(right) || right.contains(left)
+    }
+
+    /// Whether `doneWhen` only checks that `app` is open / frontmost with a visible window (not specific page content
+    /// or UI state inside it), so `open_app` can verify locally via Accessibility without a slow Jev round-trip.
+    static func isTrivialAppInFrontCondition(_ doneWhen: String, app: String) -> Bool {
+        let lower = doneWhen.lowercased()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let appLower = app.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lower.isEmpty, !appLower.isEmpty, lower.contains(appLower) else { return false }
+        let richStateMarkers = [
+            "shows", "showing", "shown", "display", "displays", "displaying", "contains", "containing",
+            "loaded", "loading", "with ", "page", "tab", "url", "note", "draft", "compose", "dialog",
+            "sheet", "alert", "result", "empty", "selected", "field", "search", "inbox", "message",
+            "canvas", "document", "editor", "video", "playing",
+        ]
+        if richStateMarkers.contains(where: { lower.contains($0) }) { return false }
+        let appInFrontPhrases = [
+            "in front", "frontmost", "is open", "is visible", "is active", "is focused", "is running",
+            "window is open", "window is visible", "window is active", "window is in front",
+        ]
+        return appInFrontPhrases.contains(where: { lower.contains($0) })
     }
 
     static func squash(_ text: String) -> String {

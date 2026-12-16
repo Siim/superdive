@@ -819,7 +819,8 @@ import Testing
     @Test func suggestedModels() {
         #expect(BrainFactory.suggestedModels(for: .claudeCode) == ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"])
         #expect(BrainFactory.suggestedModels(for: .codex) == ["gpt-6-sol", "gpt-6-astra", "gpt-6-luna"])
-        #expect(BrainFactory.suggestedModels(for: .antigravity) == ["flash", "pro"])
+        #expect(BrainFactory.suggestedModels(for: .antigravity) == ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-sonnet-5-5", "claude-opus-5-5"])
+        #expect(BrainFactory.efforts[.antigravity] == ["low", "medium", "high", "xhigh"])
         #expect(BrainFactory.defaultModel(for: .claudeCode) == ServiceSettings().brainModel)
         #expect(HarnessKind.allCases.allSatisfy { BrainFactory.suggestedModels[$0] != nil })
         #expect(BrainFactory.efforts[.codex] == ["low", "medium", "high", "xhigh", "max"])

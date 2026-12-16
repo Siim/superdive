@@ -146,7 +146,7 @@ import Testing
     func theCheckReadsThisMacsShortcutsByDefault() throws {
         let entries = try #require(Self.macEntries)
         let combo = try #require(SystemShortcuts(entries: entries).enabled.first {
-            $0.modifiers & (Shortcut.Modifier.control | Shortcut.Modifier.option) != 0
+            $0.keyCode != 53 && $0.modifiers & (Shortcut.Modifier.control | Shortcut.Modifier.option) != 0
         })
         let shortcut = Shortcut(keyCode: combo.keyCode, modifiers: combo.modifiers, key: "K")
         let problem = ShortcutCheck.problem(shortcut, other: .type, otherName: "Type") { true }

@@ -1861,7 +1861,10 @@ extension LiveSessionController: SpokenRouterHost {
     var noTask: Bool { runner == nil }
     var taskPaused: Bool { watch.paused || pausePending }
     var reviewWaiting: Bool { review.map { gate.isPending(request: $0.number) } ?? false }
-    var speakersMayEcho: Bool { listener.ears.mayHearSpeakers }
+    /// Unprotected open-air speaker audio only blocks open-mic sentences when computer audio isn't being transcribed:
+    /// while `computerAudioOn` is active, `Ears` already runs `EchoFilter` against the live computer-audio transcript
+    /// so speaker bleed is dropped while the user can still speak commands over music, videos, or notifications.
+    var speakersMayEcho: Bool { listener.ears.mayHearSpeakers && !listener.computerAudioOn }
     var lastRequest: String? { request }
     var wordsShowing: String { listener.partialTranscript }
 

@@ -83,6 +83,9 @@ public actor Ears: Overhearing {
     public var idleSocketTimeout: Duration = .seconds(12)
     /// Commit a finished turn before Scribe's silence threshold (`TurnCommitTracker`). Off only to measure without it.
     public var clientTurnCommit = true
+    /// Short grace after the speech gate closes (2 s of local silence, so no more audio will reach Scribe) before
+    /// committing any remaining pending transcript that neither turn prediction nor server VAD committed.
+    public var gateClosedCommitGrace: Duration = .milliseconds(120)
     /// Post-speech grace window during which sound triggers stay suppressed so the tail of a spoken word in an
     /// overlapping analysis window never false-triggers.
     public var speechQuietGrace: Duration = .milliseconds(500)
@@ -162,6 +165,7 @@ public actor Ears: Overhearing {
     public func setFlushTimeout(_ timeout: Duration) { flushTimeout = timeout }
     public func setIdleSocketTimeout(_ timeout: Duration) { idleSocketTimeout = timeout }
     public func setClientTurnCommit(_ enabled: Bool) { clientTurnCommit = enabled }
+    public func setGateClosedCommitGrace(_ grace: Duration) { gateClosedCommitGrace = grace }
     public func setSpeechQuietGrace(_ grace: Duration) { speechQuietGrace = grace }
 
     /// Turns opt-in on-device sound classification on or off for the session microphone (off by default, zero CPU).
@@ -214,6 +218,10 @@ public actor Ears: Overhearing {
         var startedToken: Int?
         /// The gate is open (the indicator says streaming while it is, and while chunks it passed wait to be sent).
         var gateOpen = false
+        /// Set once `.gateClosed` has fired for this stretch of speech (reset on `.gateOpened`/`.speechStarted`),
+        /// so late partials arriving after gate close trigger the fallback commit without firing before the gate
+        /// has ever closed.
+        var gateClosedAfterSpeech = false
         /// Local VAD currently sees active speech (between `.speechStarted` and `.speechStopped`).
         var isSpeaking = false
         /// When local VAD last reported speech ended, for post-speech sound-trigger suppression.
@@ -227,6 +235,8 @@ public actor Ears: Overhearing {
         var turn = TurnCommitTracker()
         var commitCheck: Task<Void, Never>?
         var commitDeadline: ContinuousClock.Instant?
+        /// Fallback commit once the speech gate closes and no more audio will reach Scribe.
+        var gateCommitCheck: Task<Void, Never>?
         /// When the gate opened for the stretch of speech now being sent, for `stats.lastConnect`.
         var speechSince: ContinuousClock.Instant?
     }
@@ -427,6 +437,7 @@ public actor Ears: Overhearing {
         listening?.discardOnsets = onsets > 0 ? onsets : nil
         listening?.turn.committed()
         scheduleCommitCheck(id: id)
+        cancelGateCommitCheck(id: id)
         // A socket with nothing in flight stays: it is ready for the next words.
         guard let session = current.session, current.pendingSpeech || current.sentSinceCommit else { return }
         listening?.sessionToken += 1
@@ -600,9 +611,15 @@ public actor Ears: Overhearing {
             }
             listening?.startedToken = token
         case .partial(let text):
-            listening?.pendingSpeech = !text.trimmingCharacters(in: .whitespaces).isEmpty
+            let hasWords = !text.trimmingCharacters(in: .whitespaces).isEmpty
+            listening?.pendingSpeech = hasWords
             listening?.turn.partial(text)
             scheduleCommitCheck(id: id)
+            if hasWords, let current = listening, current.gateClosedAfterSpeech, !current.gateOpen, !current.isSpeaking {
+                scheduleGateCommitCheck(id: id, token: token)
+            } else if !hasWords {
+                cancelGateCommitCheck(id: id)
+            }
         case .turn(let probability):
             listening?.turn.turn(probability, at: .now)
             scheduleCommitCheck(id: id)
@@ -612,6 +629,7 @@ public actor Ears: Overhearing {
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 listening?.pendingSpeech = false
                 listening?.idleCommitSent = false
+                cancelGateCommitCheck(id: id)
             }
             listening?.sentSinceCommit = false
             listening?.turn.committed()
@@ -663,6 +681,8 @@ public actor Ears: Overhearing {
         listening?.session = nil
         listening?.sentSinceCommit = false
         listening?.idleWatch?.cancel()
+        listening?.gateCommitCheck?.cancel()
+        listening?.gateCommitCheck = nil
         listening?.turn.committed()
         if current.pendingSpeech {
             listening?.pendingSpeech = false
@@ -676,6 +696,8 @@ public actor Ears: Overhearing {
         switch event {
         case .speechStarted:
             listening?.isSpeaking = true
+            listening?.gateClosedAfterSpeech = false
+            cancelGateCommitCheck(id: id)
             listening?.turn.speechStarted()
         case .speechStopped(let at):
             listening?.isSpeaking = false
@@ -684,8 +706,14 @@ public actor Ears: Overhearing {
         case .gateOpened:
             listening?.speechSince = .now
             listening?.gateOpen = true
+            listening?.gateClosedAfterSpeech = false
+            cancelGateCommitCheck(id: id)
         case .gateClosed:
             listening?.gateOpen = false
+            listening?.gateClosedAfterSpeech = true
+            if let current = listening, current.pendingSpeech, current.session != nil {
+                scheduleGateCommitCheck(id: id, token: current.sessionToken)
+            }
         }
         reportActivity(id: id)
         scheduleCommitCheck(id: id)
@@ -726,6 +754,35 @@ public actor Ears: Overhearing {
         guard listening?.id == id, let session = listening?.session else { return }
         listening?.commitDeadline = nil
         guard listening?.turn.fire(at: .now) == true else { return }
+        stats.clientCommits += 1
+        await session.commit()
+    }
+
+    /// Once the local speech gate closes (after 2 s of silence, so no further audio will reach Scribe), commits any
+    /// still-uncommitted transcript after a brief grace so words never hang waiting for `idleSocketTimeout` (12 s).
+    private func scheduleGateCommitCheck(id: Int, token: Int) {
+        guard let current = listening, current.id == id, current.sessionToken == token,
+              !current.stopping, current.pendingSpeech, current.session != nil else { return }
+        current.gateCommitCheck?.cancel()
+        let grace = gateClosedCommitGrace
+        listening?.gateCommitCheck = Task {
+            if grace > .zero { try? await Task.sleep(for: grace) }
+            guard !Task.isCancelled else { return }
+            await self.commitOnGateClose(id: id, token: token)
+        }
+    }
+
+    private func cancelGateCommitCheck(id: Int) {
+        guard listening?.id == id else { return }
+        listening?.gateCommitCheck?.cancel()
+        listening?.gateCommitCheck = nil
+    }
+
+    private func commitOnGateClose(id: Int, token: Int) async {
+        guard let current = listening, current.id == id, current.sessionToken == token,
+              !current.stopping, !current.gateOpen, !current.isSpeaking,
+              current.pendingSpeech, let session = current.session else { return }
+        listening?.gateCommitCheck = nil
         stats.clientCommits += 1
         await session.commit()
     }
@@ -790,6 +847,7 @@ public actor Ears: Overhearing {
         current.tasks.forEach { $0.cancel() }
         current.idleWatch?.cancel()
         current.commitCheck?.cancel()
+        current.gateCommitCheck?.cancel()
         current.output.finish()
         activitySink.yield(.off)
         // A socket still opening isn't here: it sees the session gone once it has opened, and closes itself.

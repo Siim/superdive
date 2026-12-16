@@ -142,7 +142,14 @@ public actor ScribeSession: SpeechSession {
                 let message = try await task.receive()
                 guard phase == .open, task === self.task else { return }
                 for event in Self.decode(message) {
-                    if case .error(let kind, _) = event { serverError = kind }
+                    switch event {
+                    case .error(let kind, _):
+                        serverError = kind
+                    case .started, .partial, .committed, .committedWords:
+                        serverError = nil
+                    default:
+                        break
+                    }
                     continuation.yield(event)
                 }
             } catch {

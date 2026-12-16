@@ -1,18 +1,39 @@
 import Foundation
 
-/// Plans through the running Antigravity app's local agent API. Text only: the screenshot is not sent (no image
-/// path is verified yet), so the prompt leans on the Accessibility summary.
+/// How Antigravity is reached.
+public enum AntigravityTransport: Sendable, Equatable {
+    /// Prefers the official `agy acp` (Agent Client Protocol) JSON-RPC streaming server with full vision support,
+    /// falling back to the legacy Antigravity desktop app daemon (`~/.gemini/antigravity/bin/agentapi`).
+    case automatic
+    /// Official `agy acp` JSON-RPC 2.0 over stdio (streaming NDJSON steps, inline JPEG screenshots, warm sessions).
+    case acp
+    /// Legacy Antigravity desktop app daemon via `agentapi` + hub transcript polling (text-only fallback).
+    case agentAPI
+}
+
+/// Plans through Antigravity.
 ///
-/// Flow: read the running hub (`~/.gemini/antigravity/daemon/hub_<port>.json`, live pid), run
-/// `agentapi new-conversation` with the hub's address and CSRF token in the environment, then poll the new
-/// conversation's transcript until the model's final `PLANNER_RESPONSE` is `DONE`.
+/// Supports two transports:
+/// 1. **ACP (`agy acp`, primary):** long-lived JSON-RPC 2.0 stdio server with multimodal screenshot blocks,
+///    streaming NDJSON step plans, Gemini 4 model/effort (`thought_level`) selection, and warm session carry-over.
+/// 2. **Legacy desktop daemon (`agentapi`, fallback):** reads `~/.gemini/antigravity/daemon/hub_<port>.json`, runs
+///    `agentapi new-conversation` with the hub's address and CSRF token, then polls the transcript JSONL (text-only).
 public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated let kind = HarnessKind.antigravity
     public nonisolated let model: String
-    /// Token usage of the most recent Antigravity plan, when reported in the transcript.
+    public nonisolated let effort: String
+    /// Token usage of the most recent Antigravity plan, when reported in ACP or the transcript.
     public private(set) var lastPlanUsage: BrainUsage?
     public nonisolated var sessionFingerprint: BrainSessionFingerprint {
-        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model)
+        BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort)
+    }
+
+    public var supportsStreaming: Bool {
+        get async {
+            if serverOverride != nil { return true }
+            guard transport != .agentAPI else { return false }
+            return await resolveACPExecutable() != nil
+        }
     }
 
     private let runner: any ProcessRunner
@@ -20,19 +41,118 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     private let timeout: Duration
     private let pollInterval: Duration
     private let maxSteps: Int
+    private let transport: AntigravityTransport
+    private let executableOverride: URL?
+    private let serverOverride: AntigravityACPServer?
+    private var acpExecutable: URL?
+    private var searchedACP = false
+    private var acpServer: AntigravityACPServer?
 
-    static let installHint = "Install Antigravity from antigravity.google and open it once."
-    static let notRunning = "Antigravity isn't running. Open the Antigravity app, then try again."
+    static let knownACPPaths = [
+        "~/.local/bin/agy",
+        "~/.antigravity/bin/agy",
+        "~/.gemini/antigravity/bin/agy",
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+        "~/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+    ]
+    static let homeRelativeACPPaths = [
+        "~/.local/bin/agy",
+        "~/.antigravity/bin/agy",
+        "~/.gemini/antigravity/bin/agy",
+    ]
 
-    public init(model: String = "flash", runner: any ProcessRunner = FoundationProcessRunner(),
+    static let installHint = "Install Antigravity CLI (agy) from antigravity.google/docs/cli, or open Antigravity.app once."
+    static let notRunning = "Antigravity isn't running. Open the Antigravity app (or install the agy CLI), then try again."
+
+    public init(model: String = "gemini-4-neon", effort: String = "low",
+                runner: any ProcessRunner = FoundationProcessRunner(),
+                executable: URL? = nil,
+                transport: AntigravityTransport = .automatic,
                 timeout: Duration = .seconds(90), pollInterval: Duration = .milliseconds(100),
                 maxSteps: Int = PlanSchema.maxSteps, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.init(model: model, effort: effort, runner: runner, executable: executable, transport: transport,
+                  server: nil, timeout: timeout, pollInterval: pollInterval, maxSteps: maxSteps, home: home)
+    }
+
+    init(model: String, effort: String, runner: any ProcessRunner, executable: URL?,
+         transport: AntigravityTransport, server: AntigravityACPServer?,
+         timeout: Duration, pollInterval: Duration, maxSteps: Int, home: URL) {
         self.model = model
+        self.effort = effort
         self.runner = runner
+        self.executableOverride = executable
+        self.transport = transport
+        self.serverOverride = server
         self.timeout = timeout
         self.pollInterval = pollInterval
         self.maxSteps = maxSteps
         self.home = home
+    }
+
+    public func prewarm() async {
+        guard let server = await activeACPServer() else { return }
+        try? await server.ready()
+    }
+
+    public func shutdown() async {
+        if let server = acpServer ?? serverOverride {
+            await server.shutdown()
+        }
+        acpServer = nil
+    }
+
+    public func open() async -> any BrainSession {
+        await open(effort: nil)
+    }
+
+    public func open(effort: String?) async -> any BrainSession {
+        if let server = await activeACPServer() {
+            let effectiveEffort = effort ?? self.effort
+            do {
+                try ClaudeCodeBrain.checkModel(model)
+                let started = try await server.startSession(model: model, effort: effectiveEffort)
+                return AntigravityACPSession(
+                    server: server,
+                    sessionID: started.id,
+                    events: started.events,
+                    model: model,
+                    effort: effectiveEffort,
+                    timeout: timeout,
+                    maxSteps: maxSteps
+                )
+            } catch {
+                let mapped = HarnessErrors.map(error, kind: kind) as? SuperdiveError
+                    ?? .brain("\(kind.label) couldn't be started.")
+                return FailedBrainSession(error: mapped)
+            }
+        }
+        return OneShotSession(brain: self)
+    }
+
+    private func resolveACPExecutable() async -> URL? {
+        if let executableOverride { return executableOverride }
+        guard transport != .agentAPI else { return nil }
+        if searchedACP { return acpExecutable }
+        searchedACP = true
+        let isRealHome = home.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        if transport == .acp || isRealHome {
+            let env = await runner.environment()
+            acpExecutable = HarnessLocator.locate("agy", environment: env, knownPaths: Self.knownACPPaths, home: home)
+        } else {
+            acpExecutable = HarnessLocator.locate("agy", environment: [:], knownPaths: Self.homeRelativeACPPaths, home: home)
+        }
+        return acpExecutable
+    }
+
+    private func activeACPServer() async -> AntigravityACPServer? {
+        if let serverOverride { return serverOverride }
+        guard let executable = await resolveACPExecutable() else { return nil }
+        if let acpServer { return acpServer }
+        let created = AntigravityACPServer(executable: executable, runner: runner)
+        acpServer = created
+        return created
     }
 
     /// The running language server's hub file.
@@ -102,6 +222,32 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     public func planDetailed(_ request: BrainRequest) async throws -> (plan: Plan, usage: BrainUsage?) {
         do {
             try ClaudeCodeBrain.checkModel(model)
+            if let server = await activeACPServer() {
+                let effectiveEffort = request.effort ?? effort
+                let started = try await server.startSession(model: model, effort: effectiveEffort)
+                let session = AntigravityACPSession(
+                    server: server,
+                    sessionID: started.id,
+                    events: started.events,
+                    model: model,
+                    effort: effectiveEffort,
+                    timeout: timeout,
+                    maxSteps: maxSteps
+                )
+                do {
+                    let plan = try await ClaudeCodeBrain.collect(
+                        session.turn(request),
+                        missingEnd: SuperdiveError.invalidOutput("Antigravity's answer ended without its end line.")
+                    )
+                    let usage = await session.turnUsages[1]
+                    lastPlanUsage = usage
+                    await session.close()
+                    return (plan, usage)
+                } catch {
+                    await session.close()
+                    throw error
+                }
+            }
             let cli = Self.cli(home)
             guard FileManager.default.isExecutableFile(atPath: cli.path) else { throw SuperdiveError.harnessMissing(kind.label) }
             guard let hub = Self.runningHub(home: home) else { throw SuperdiveError.brain(Self.notRunning) }
@@ -127,6 +273,18 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     }
 
     public func status() async -> HarnessStatus {
+        if let executable = await resolveACPExecutable() {
+            let env = await runner.environment()
+            if let versionOut = try? await runner.run(ProcessRequest(
+                executable: executable, arguments: ["--version"], environment: env,
+                workingDirectory: FileManager.default.temporaryDirectory, timeout: .seconds(5)
+            )), versionOut.exitCode == 0 {
+                let text = String(decoding: versionOut.stdout, as: UTF8.self)
+                let version = HarnessLocator.version(in: text) ?? "ACP"
+                return .ready(version: "ACP \(version)")
+            }
+            return .ready(version: "ACP")
+        }
         guard FileManager.default.isExecutableFile(atPath: Self.cli(home).path) else { return .missing(hint: Self.installHint) }
         guard let hub = Self.runningHub(home: home) else { return .unavailable(reason: Self.notRunning) }
         return .ready(version: hub.lsVersion ?? "unknown")

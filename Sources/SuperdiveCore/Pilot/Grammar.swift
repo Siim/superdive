@@ -63,6 +63,7 @@ public enum Grammar {
         // Targets keep the user's casing: Jev matches label text literally.
         func target(_ rest: String) -> String? { Grammar.target(restoreCase(rest, from: original)) }
 
+        if let shortcut = commonShortcut(text) { return .keys(shortcut) }
         if let rest = strip(text, prefixes: ["double click on ", "double click ", "double-click on ", "double-click ", "double tap "]) {
             return target(rest).map { .click(target: $0, kind: .doubleClick) }
         }
@@ -98,6 +99,35 @@ public enum Grammar {
     /// (e.g. "when I snap, send the draft", "list sound rules", "remove snap rule").
     public static func parseStandingRule(_ request: String) -> StandingRuleCommand? {
         StandingRuleGrammar.parse(request)
+    }
+
+    /// Extracts an unambiguous leading `open_app` target from a multi-step spoken prefix such as
+    /// `"open Google Chrome and search YouTube"` or `"switch to Notes then make a list"`, so speculation can bring the
+    /// app forward immediately while the user finishes speaking and before Turn 1 captures the screen.
+    /// Returns nil when the phrase has no leading app-open prefix, doesn't match an installed app, or contains a
+    /// retraction/contradiction in its remainder.
+    public static func leadingOpenAppPrefix(_ request: String, apps: [String]) -> String? {
+        let original = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !original.isEmpty, typedText(original) == nil, memoryCommand(original) == nil else { return nil }
+        let text = normalize(original)
+        guard !text.isEmpty, isCompound(text) else { return nil }
+        guard let rest = strip(text, prefixes: ["open ", "launch ", "start ", "switch to ", "go to ", "bring up "]) else {
+            return nil
+        }
+        let joiners = [" and then ", " then ", " and ", ", ", "; ", " after that ", " afterwards "]
+        guard let firstCut = joiners.compactMap({ rest.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) else {
+            return nil
+        }
+        var candidate = String(rest[..<firstCut.lowerBound]).trimmingCharacters(in: .whitespaces)
+        for prefix in ["the app ", "the "] where candidate.hasPrefix(prefix) { candidate.removeFirst(prefix.count) }
+        for suffix in [" app", " application"] where candidate.hasSuffix(suffix) { candidate.removeLast(suffix.count) }
+        guard !candidate.isEmpty, !isDeictic(candidate),
+              let matched = AppMatcher.match(candidate, in: apps) else { return nil }
+        // Never speculatively open an app when the remainder retracts or switches away ("open Numbers, actually Notes").
+        guard SpeculationPrefix.relation(prefix: "open \(candidate)", committed: "open \(rest)") != .contradiction else {
+            return nil
+        }
+        return matched
     }
 
     /// True when `request` parses deterministically as a local on-screen text restyle command.
@@ -342,6 +372,61 @@ public enum Grammar {
         ]
         let trimmed = text.replacingOccurrences(of: " of the page", with: "")
         return table.first { $0.0 == trimmed }?.1
+    }
+
+    /// Unambiguous universal macOS shortcuts that need neither Jev nor the Brain (~5 ms fast path).
+    static func commonShortcut(_ text: String) -> KeyChord? {
+        let table: [String: String] = [
+            "undo": "cmd+z",
+            "redo": "cmd+shift+z",
+            "select all": "cmd+a",
+            "copy": "cmd+c",
+            "copy selection": "cmd+c",
+            "paste": "cmd+v",
+            "cut": "cmd+x",
+            "save": "cmd+s",
+            "save file": "cmd+s",
+            "save document": "cmd+s",
+            "save this": "cmd+s",
+            "new tab": "cmd+t",
+            "open new tab": "cmd+t",
+            "open a new tab": "cmd+t",
+            "close tab": "cmd+w",
+            "close this tab": "cmd+w",
+            "close the tab": "cmd+w",
+            "reopen tab": "cmd+shift+t",
+            "reopen closed tab": "cmd+shift+t",
+            "reopen the closed tab": "cmd+shift+t",
+            "reopen last tab": "cmd+shift+t",
+            "reload": "cmd+r",
+            "reload page": "cmd+r",
+            "reload the page": "cmd+r",
+            "refresh": "cmd+r",
+            "refresh page": "cmd+r",
+            "refresh the page": "cmd+r",
+            "go back": "cmd+[",
+            "navigate back": "cmd+[",
+            "previous page": "cmd+[",
+            "go forward": "cmd+]",
+            "navigate forward": "cmd+]",
+            "next page": "cmd+]",
+            "zoom in": "cmd+=",
+            "zoom out": "cmd+-",
+            "reset zoom": "cmd+0",
+            "actual size": "cmd+0",
+            "minimize": "cmd+m",
+            "minimize window": "cmd+m",
+            "minimize this window": "cmd+m",
+            "focus address bar": "cmd+l",
+            "select address bar": "cmd+l",
+            "go to address bar": "cmd+l",
+            "new window": "cmd+n",
+            "open new window": "cmd+n",
+            "open a new window": "cmd+n",
+            "next tab": "ctrl+tab",
+            "previous tab": "ctrl+shift+tab",
+        ]
+        return table[text].flatMap(KeyChord.init(parsing:))
     }
 
     static func isClearDrawings(_ text: String) -> Bool {

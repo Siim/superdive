@@ -71,6 +71,10 @@ enum VoiceRouting {
             return .run(request)
         case .openMic:
             if let control = SpokenControl.parse(text) { return busy ? .control(control) : .ignore }
+            if let addressed = WakePhrase.request(in: text) {
+                if let control = SpokenControl.parse(addressed) { return busy ? .control(control) : .ignore }
+                return .run(addressed)
+            }
             return explicit ? .run(text) : .check(text)
         }
     }
@@ -238,7 +242,8 @@ extension VoiceRouting {
         case .pushToTalk: .plan(partial)
         // Only words after the name, and without it: those are what `run` gets, and the Pilot adopts the plan for.
         case .wakePhrase: WakePhrase.request(in: partial).map(PlanAhead.plan) ?? .none
-        case .openMic: .afterCheck(partial)
+        case .openMic:
+            WakePhrase.request(in: partial).map(PlanAhead.plan) ?? .afterCheck(partial)
         }
     }
 
@@ -252,6 +257,11 @@ extension VoiceRouting {
 
     /// Said when the addressee check couldn't be answered and the sentence was dropped.
     static let uncheckedNotice = "Didn't catch whether that was for me. Say it again."
+    /// Minimum addressee probability above which a rejected open-mic utterance shows a brief notice instead of
+    /// disappearing silently (clearly off-topic side talk below this stays quiet).
+    static let borderlineAddressFloor = 0.35
+    /// Said when an open-mic sentence scored borderline on the addressee check and was dropped.
+    static let notAddressedNotice = "Ignored as side talk. Press Talk again or say \"Superdive\"."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
         "The speakers are playing, so that may not have been you. Press Stop listening and send, or use headphones."

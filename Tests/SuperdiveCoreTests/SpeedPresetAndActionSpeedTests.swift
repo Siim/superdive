@@ -8,7 +8,7 @@ import Testing
         for (harness, expectedModel, expectedEffort) in [
             (HarnessKind.claudeCode, "claude-sonnet-5-5", "low"),
             (.codex, "gpt-6-sol", "low"),
-            (.antigravity, "flash", ""),
+            (.antigravity, "gemini-4-neon", "low"),
         ] {
             var service = ServiceSettings()
             service.brain = harness
@@ -46,7 +46,7 @@ import Testing
         for (harness, expectedModel, expectedEffort) in [
             (HarnessKind.claudeCode, "claude-haiku-5-5", "low"),
             (.codex, "gpt-6-astra", "low"),
-            (.antigravity, "flash", ""),
+            (.antigravity, "gemini-4-hydrogen", "low"),
         ] {
             var service = ServiceSettings()
             service.brain = harness
@@ -135,10 +135,10 @@ import Testing
         #expect(service.effectiveBrainEffort == "low")
 
         service.brain = .antigravity
-        service.brainModel = "pro"
-        service.brainEffort = "max"
-        #expect(service.effectiveBrainModel == "pro")
-        #expect(service.effectiveBrainEffort == "")
+        service.brainModel = "gemini-4-carbon"
+        service.brainEffort = "high"
+        #expect(service.effectiveBrainModel == "gemini-4-carbon")
+        #expect(service.effectiveBrainEffort == "high")
     }
 
     @Test func brainFactoryHonorsSpeedPreset() {
@@ -252,9 +252,9 @@ import Testing
         #expect(oldCodexOnly.speedPreset == .default)
         #expect(oldCodexOnly.brainModel == "gpt-6-sol")
 
-        // Old JSON with default Antigravity settings (effort ignored) -> stays `.default`.
+        // Old JSON with default Antigravity settings -> stays `.default`.
         let oldDefaultAntigravity = try JSONDecoder().decode(ServiceSettings.self, from: Data("""
-        {"brain":"antigravity","brainModel":"flash","brainEffort":"low"}
+        {"brain":"antigravity","brainModel":"gemini-4-neon","brainEffort":"low"}
         """.utf8))
         #expect(oldDefaultAntigravity.speedPreset == .default)
 

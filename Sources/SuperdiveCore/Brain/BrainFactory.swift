@@ -6,22 +6,22 @@ public enum BrainFactory {
     public static let suggestedModels: [HarnessKind: [String]] = [
         .claudeCode: ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"],
         .codex: ["gpt-6-sol", "gpt-6-astra", "gpt-6-luna"],
-        .antigravity: ["flash", "pro"],
+        .antigravity: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-sonnet-5-5", "claude-opus-5-5"],
     ]
 
     /// Faster model defaults per harness for `SpeedPreset.fastest`.
     public static let fastestModels: [HarnessKind: String] = [
         .claudeCode: "claude-haiku-5-5",
         .codex: "gpt-6-astra",
-        .antigravity: "flash",
+        .antigravity: "gemini-4-hydrogen",
     ]
 
-    /// Effort levels each harness accepts. Antigravity has none.
+    /// Effort levels each harness accepts.
     public static let efforts: [HarnessKind: [String]] = [
         .claudeCode: ["low", "medium", "high", "xhigh", "max"],
         // From `codex app-server` model/list on 0.164.0: every listed model takes these; some also take "ultra".
         .codex: ["low", "medium", "high", "xhigh", "max"],
-        .antigravity: [],
+        .antigravity: ["low", "medium", "high", "xhigh"],
     ]
 
     public static func suggestedModels(for kind: HarnessKind) -> [String] { suggestedModels[kind] ?? [] }
@@ -49,7 +49,7 @@ public enum BrainFactory {
         switch kind {
         case .claudeCode: return ClaudeCodeBrain(model: model, effort: effort, runner: runner)
         case .codex: return CodexBrain(model: model, effort: effort, runner: runner)
-        case .antigravity: return AntigravityBrain(model: model, runner: runner)
+        case .antigravity: return AntigravityBrain(model: model, effort: effort, runner: runner)
         }
     }
 
