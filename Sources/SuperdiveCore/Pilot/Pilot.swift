@@ -74,19 +74,16 @@ public actor Pilot {
     private struct Remembered {
         var recap: TaskRecap
         var endedAt: ContinuousClock.Instant
-        /// The run it ended (`runSerial`), whether it touched a sensitive app, and whether it was stopped: a correction
-        /// takes the place of the run it replaced (`remember`).
-        var run: Int
+        /// The user's task it ran for (`run`'s `task`): a later run for the same task takes its place, and is as
+        /// sensitive as it was (`drive`).
+        var task: Int?
         var sensitive: Bool
-        var stopped: Bool
     }
 
     /// The tasks that ended in the last `recentWindow`, newest last, at most `recentLimit` (`recentTasks`).
     private var recent: [Remembered] = []
-    /// Counts runs (`drive`).
-    private var runSerial = 0
-    /// This task acted in, or was asked about, a sensitive app (`isSensitive`): its recap keeps only what was asked
-    /// and how it ended.
+    /// This task was in, acted in or was asked about a sensitive app (`isSensitive`): its recap keeps only what was
+    /// asked and how it ended.
     private var touchedSensitive = false
     /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
     /// the screen never confirmed (`finished`).
@@ -127,7 +124,9 @@ public actor Pilot {
     private var checkMark = 0
     /// The app the task is in: in front at the Pilot's last look, once its last action settled (a click may open
     /// another app) or where the Brain planned. `reobserve` checks it is still in front.
-    private var taskApp: AppInfo?
+    private var taskApp: AppInfo? {
+        didSet { if isSensitive(taskApp, owners: []) { touchedSensitive = true } }
+    }
     /// Whether Jev saw a dialog or an error in the way (true) or neither (false) since the Pilot's last action or the
     /// user's last turn; nil when it hasn't judged the screen since.
     private var inTheWay: Bool?
@@ -227,9 +226,9 @@ public actor Pilot {
 
     /// Runs one request to its outcome. A request already running is stopped first. `asked` is what the user asked, in
     /// their words, as the next tasks hear of it (`recentTasks`), when `request` adds more (a correction's "Already
-    /// done" steps); `continuing` says it corrects the run it replaces, so the two are kept as one task.
+    /// done" steps). `task` names the user's task the run is for: a task's runs (its corrections') are kept as one.
     @discardableResult
-    public func run(_ request: String, asked: String? = nil, continuing: Bool = false) async -> Outcome {
+    public func run(_ request: String, asked: String? = nil, task: Int? = nil) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
         // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
@@ -249,7 +248,8 @@ public actor Pilot {
             }
             running = current == previous ? nil : current
         }
-        let task = Task { await self.drive(request, asked: asked ?? request, continuing: continuing) }
+        let userTask = task
+        let task = Task { await self.drive(request, asked: asked ?? request, task: userTask) }
         current = task
         let outcome = await task.value
         // A newer `run` stopped this task and owns the Pilot from here on.
@@ -427,22 +427,19 @@ public actor Pilot {
         }
     }
 
-    /// Forgets every ended task (the screen locked: whoever unlocks starts afresh).
-    public func forgetRecentTasks() {
+    /// Forgets every ended task, and a turn planned ahead that heard of them (the screen locked: whoever unlocks
+    /// starts afresh).
+    public func forgetRecentTasks() async {
         recent.removeAll()
+        await discardSpeculation()
     }
 
-    /// Keeps the task the user `asked` for, which just ended with `outcome`, for the next tasks' Brain. A correction
-    /// (`continuing`) takes the place of the run it replaced, which ended stopped just before, and is as sensitive as
-    /// either. A task the user stopped keeps no steps or reply; one that touched a sensitive app (a password manager, a
-    /// terminal) keeps only what was asked and a bare outcome: its app, window, reply, steps and failure reason may all
-    /// quote what was typed there.
-    private func remember(_ asked: String, outcome: Outcome, continuing: Bool) {
-        var sensitive = touchedSensitive || isSensitive(taskApp, owners: [])
-        if continuing, let last = recent.last, last.run == runSerial - 1, last.stopped {
-            sensitive = sensitive || last.sensitive
-            recent.removeLast()
-        }
+    /// Keeps the `task` the user `asked` for, whose run just ended with `outcome`, for the next tasks' Brain. A task
+    /// the user stopped keeps no steps or reply; one that touched a sensitive app (a password manager, a terminal)
+    /// keeps only what was asked and a bare outcome: its app, window, reply, steps and failure reason may all quote what
+    /// was typed there.
+    private func remember(_ asked: String, outcome: Outcome, task: Int?) {
+        let sensitive = touchedSensitive
         let stopped: Bool
         var recap = TaskRecap(request: asked, outcome: "done")
         switch outcome {
@@ -461,14 +458,13 @@ public actor Pilot {
             recap.window = focus?.window
             if !stopped { recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps)) }
         }
-        recent.append(Remembered(recap: recap, endedAt: .now, run: runSerial, sensitive: sensitive, stopped: stopped))
+        recent.append(Remembered(recap: recap, endedAt: .now, task: task, sensitive: sensitive))
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
     }
 
     // MARK: - Task
 
-    private func drive(_ request: String, asked: String, continuing: Bool) async -> Outcome {
-        runSerial += 1
+    private func drive(_ request: String, asked: String, task: Int?) async -> Outcome {
         startedAt = .now
         excluded = .zero
         // Only a pause begun for this task (after `run`, before it started) carries in, and only from its start.
@@ -477,6 +473,12 @@ public actor Pilot {
         firedRisky = false
         touchedSensitive = false
         workedSteps = []
+        // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
+        // task once, as this run, which is as sensitive as that one was.
+        if let task, let last = recent.last, last.task == task {
+            recent.removeLast()
+            touchedSensitive = last.sensitive
+        }
         usage = Usage()
         pauseCount = 0
         // No look yet, or one planned ahead (`prepare`) before the task: stale only should the task begin paused.
@@ -504,7 +506,7 @@ public actor Pilot {
         await notePlace()
         let outcome = await plan(request)
         await endConversation()
-        remember(asked, outcome: outcome, continuing: continuing)
+        remember(asked, outcome: outcome, task: task)
         return outcome
     }
 

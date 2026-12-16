@@ -13,6 +13,7 @@ import Testing
     static let finds = ScriptedReflexes(find)
     static let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5)
     static let notes = AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 9)
+    static let safari = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 11)
 
     @Test func theBrainHearsTheFrontWindowAndTheKeyboardFocus() async {
         let rig = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "Nothing to do.", steps: [])])
@@ -44,6 +45,7 @@ import Testing
         let recap = requests.last?.recent.first
         #expect(recap?.request == "write an email to Anna about moving the budget review")
         #expect(recap?.outcome == "done")
+        #expect(recap?.reply == "The email to Anna is sent.", "the reply the user was shown")
         #expect(recap?.steps == ["Click the New Message button"])
         #expect(recap?.window == "Budget review")
         #expect(recap.map { $0.secondsAgo < 5 } == true)
@@ -102,8 +104,26 @@ import Testing
         #expect(recent == expected)
     }
 
+    /// A task that was in a sensitive app at any look is kept bare, wherever it ended and though nothing there asked
+    /// for an OK.
+    @Test func aTaskThatWasInASensitiveAppIsKeptBareWhereverItEnded() async {
+        let rig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Looked it up: it was hunter2.", steps: []),
+            Plan(reply: "ok", steps: []),
+        ])
+        rig.ax.front.set(Self.terminal)
+        rig.eyes.app.set(Self.safari)
+        _ = await rig.run("look up what my last command was in the browser")
+        _ = await rig.run("and the next one")
+        let recap = rig.brain.requests.get().last?.recent.first
+        #expect(recap?.request == "look up what my last command was in the browser")
+        #expect(recap?.reply == nil)
+        #expect(recap?.app == nil)
+    }
+
     /// A correction is one task with the run it replaced, in the user's words (never the done steps its request lists,
-    /// which may quote what was typed), and as sensitive as either run.
+    /// which may quote what was typed), and as sensitive as either run. The replaced run is gone as the correction
+    /// starts: its Brain doesn't hear of it as another task, and a lock meanwhile can't undo the sensitivity.
     @Test func aCorrectionIsOneTaskInTheUsersWordsAsSensitiveAsTheRunItReplaced() async {
         let rig = PilotRig(reflexes: Self.finds, plans: [
             Plan(steps: [Step(kind: .click, target: "the Send button", doneWhen: "the message is sent", risky: true)]),
@@ -113,32 +133,37 @@ import Testing
         rig.eyes.app.set(Self.terminal)
         rig.ax.front.set(Self.terminal)
         rig.guardian.answer.set(false)
-        _ = await rig.run("send it")
+        _ = await rig.pilot.run("send it", task: 1)
         rig.eyes.app.set(Self.notes)
         rig.ax.front.set(Self.notes)
         rig.guardian.answer.set(true)
         let correction = "Task: send it\nAlready done (don't do these again unless a correction asks): Type \"hunter2\"\n"
             + "Correction (follow this where it differs from the task): send it to Mark"
-        _ = await rig.pilot.run(correction, asked: "send it (then: send it to Mark)", continuing: true)
+        _ = await rig.pilot.run(correction, asked: "send it (then: send it to Mark)", task: 1)
         _ = await rig.run("what next")
-        let recent = rig.brain.requests.get().last?.recent
+        let requests = rig.brain.requests.get()
+        #expect(requests.count == 3)
+        #expect(requests.dropFirst().first?.recent.isEmpty == true)
+        let recent = requests.last?.recent
         #expect(recent?.count == 1)
         #expect(recent?.first?.request == "send it (then: send it to Mark)")
         #expect(recent?.first?.outcome == "done")
         #expect(recent?.first?.reply == nil)
         #expect(recent?.first?.app == nil)
 
-        // A run after a stopped one that doesn't correct it is a task of its own.
+        // One task stopped, another corrected before it ever ran: two tasks.
         let separate = PilotRig(reflexes: Self.finds, plans: [
             Plan(steps: [Step(kind: .click, target: "the Send button", risky: true)]),
             Plan(reply: "ok", steps: []), Plan(reply: "ok", steps: []),
         ])
         separate.guardian.answer.set(false)
-        _ = await separate.run("send it")
+        _ = await separate.pilot.run("send it", task: 1)
         separate.guardian.answer.set(true)
-        _ = await separate.run("open my notes")
+        _ = await separate.pilot.run("open my notes, the work ones", asked: "open my notes (then: the work ones)", task: 2)
         _ = await separate.run("what next")
-        #expect(separate.brain.requests.get().last?.recent.map(\.request) == ["send it", "open my notes"])
+        #expect(separate.brain.requests.get().last?.recent.map(\.request) == [
+            "send it", "open my notes (then: the work ones)",
+        ])
     }
 
     @Test func onlyTheLastThreeInTenMinutesAreKeptAndALockForgetsThem() async {
@@ -158,5 +183,18 @@ import Testing
         _ = await rig.run("question number seven for the brain")
         #expect(await rig.pilot.recentTasks().count == 2)
         #expect(await rig.pilot.recentTasks(now: .now + Pilot.recentWindow + .seconds(1)).isEmpty)
+    }
+
+    /// A turn planned ahead while the user spoke heard of the earlier tasks: a lock drops it too.
+    @Test func aLockDropsATurnPlannedAheadThatHeardOfThem() async {
+        let brain = StreamingBrain([[.end(reply: "ok")], [.end(reply: "ok")]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        _ = await rig.run("write a haiku about the sea")
+        await rig.pilot.prepare("and another about the hills")
+        await brain.sessions.get().last?.turnFinished.wait()
+        #expect(await rig.pilot.isSpeculating)
+        #expect(brain.requests.get().last?.recent.count == 1)
+        await rig.pilot.forgetRecentTasks()
+        #expect(await !rig.pilot.isSpeculating)
     }
 }

@@ -548,8 +548,9 @@ final class LiveSessionController: SessionController {
             // takeovers and Stop are measured on their own (`ActionBrake.measurements`).
             engine.services.brake.runStarted()
             let pilot = engine.pilot
-            // A correction carries on the run it replaced: one task for the next tasks' Brain (`Pilot.run`).
-            async let outcome = pilot.run(text, asked: asked, continuing: correcting)
+            // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
+            let task = tasksStarted
+            async let outcome = pilot.run(text, asked: asked, task: task)
             await pauseIfTakenOver(pilot)
             ended = await outcome
         }
