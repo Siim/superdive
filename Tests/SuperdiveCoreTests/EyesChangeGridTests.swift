@@ -130,5 +130,10 @@ import Testing
         history.recordDisplaySwitch(atSequence: 65, newDisplayFrame: otherDisplay)
         #expect(history.hasChanged(in: topLeft, since: 64))
         #expect(history.hasChanged(in: nil, since: 64))
+        #expect(!history.isQuiet(since: 64))
+
+        // Quiet frame after display switch makes `isQuiet(since: 65)` true.
+        history.record(FrameChangeRecord(sequence: 66, displayFrame: otherDisplay, changedCells: CellChangeMask()))
+        #expect(history.isQuiet(since: 65))
     }
 }

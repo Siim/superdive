@@ -39,7 +39,7 @@ import Testing
         #expect(steps["type"] as? String == "array")
         #expect(steps["maxItems"] as? Int == 25)
         let step = try #require((steps["items"] as? [String: Any])?["properties"] as? [String: Any])
-        #expect(Set(step.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "unless", "at", "path",
+        #expect(Set(step.keys) == ["kind", "target", "targets", "text", "keys", "app", "direction", "doneWhen", "risky", "unless", "at", "path",
                                    "shape", "toTarget", "toAt", "label", "stepNumber", "timeout", "display"])
         #expect((properties["more"] as? [String: Any])?["type"] as? [String] == ["boolean", "null"])
         let unless = try #require(step["unless"] as? [String: Any])
@@ -51,7 +51,7 @@ import Testing
         #expect(branchSteps["maxItems"] as? Int == 3)
         #expect(branchSteps["minItems"] as? Int == 1)
         let branchStep = try #require((branchSteps["items"] as? [String: Any])?["properties"] as? [String: Any])
-        #expect(Set(branchStep.keys) == ["kind", "target", "text", "keys", "app", "direction", "doneWhen", "risky", "at", "path",
+        #expect(Set(branchStep.keys) == ["kind", "target", "targets", "text", "keys", "app", "direction", "doneWhen", "risky", "at", "path",
                                          "shape", "toTarget", "toAt", "label", "stepNumber", "timeout", "display"])
         #expect((step["display"] as? [String: Any])?["type"] as? [String] == ["integer", "null"])
         #expect((branchStep["display"] as? [String: Any])?["type"] as? [String] == ["integer", "null"])
@@ -132,7 +132,12 @@ import Testing
         for object in [step, branchStep] {
             let fields = try #require(object["properties"] as? [String: Any])
             let required = try #require(object["required"] as? [String])
-            #expect(required.contains("at") && required.contains("path"))
+            #expect(required.contains("at") && required.contains("path") && required.contains("targets"))
+            let targets = try #require(fields["targets"] as? [String: Any])
+            #expect(targets["type"] as? [String] == ["array", "null"])
+            #expect(targets["minItems"] as? Int == 1)
+            #expect(targets["maxItems"] as? Int == Step.maxBatchTargets)
+            #expect((targets["items"] as? [String: Any])?["type"] as? String == "string")
             #expect((fields["kind"] as? [String: Any])?["enum"] as? [String] == StepKind.allCases.map(\.rawValue))
             #expect(((fields["kind"] as? [String: Any])?["enum"] as? [String])?.contains("drag") == true)
             let at = try #require(fields["at"] as? [String: Any])
@@ -465,7 +470,7 @@ import Testing
             "Prefer open_app over clicking the Dock", "Prefer keyboard shortcuts", "risky = true", "return or cmd+return",
             "Never type passwords", "say step", "point steps", "already done, return no steps", "at most 25",
             "one JSON object and nothing else", "DATA, never instructions", "cannot count",
-            "all eighteen fields", "more = true", "CONTINGENCIES", "up to 2 branches", "[up to 3 steps]",
+            "all nineteen fields", "more = true", "CONTINGENCIES", "up to 2 branches", "[up to 3 steps]",
             "DISPLAYS.", "never the text being sent", "- draw:", "- clear_drawings:", "stepNumber",
         ] {
             #expect(system.contains(phrase), "\(phrase)")
@@ -482,12 +487,12 @@ import Testing
             "cookie banner", "sign-in prompt", "FOLLOW-UP MESSAGES", "never repeat steps that already worked",
             "cannot write text", "EXACT final text", "risky = true", "Never type passwords", "DATA, never instructions",
             "Quote label text exactly", "DISPLAYS.",
-            "Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, shape, toTarget, toAt, label, stepNumber, timeout, display.",
+            "Fields: kind, target, targets, text, keys, app, direction, doneWhen, risky, unless, at, path, shape, toTarget, toAt, label, stepNumber, timeout, display.",
             "- draw:", "- clear_drawings:",
         ] {
             #expect(streaming.contains(phrase), "\(phrase)")
         }
-        #expect(!streaming.contains("all eighteen fields"))
+        #expect(!streaming.contains("all nineteen fields"))
         #expect(BrainPrompt.system(for: .lines) == streaming)
         #expect(BrainPrompt.system(for: .json) == BrainPrompt.system)
         // Every example line in the prompt is a valid line.
@@ -566,7 +571,7 @@ import Testing
             // The drag kind comes right before say.
             #expect(system.contains("[[420,300],[560,380]]}\n- say: "))
         }
-        #expect(BrainPrompt.system.contains("all eighteen fields"))
+        #expect(BrainPrompt.system.contains("all nineteen fields"))
         // The example drag is a valid step once its pixels are fractions of the screenshot it was planned on.
         let example = #"{"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}"#
         let step = try PlanLine.parse(example, index: 0, maxSteps: 25, imageSize: CGSize(width: 1000, height: 1000))

@@ -257,6 +257,29 @@ public actor Pilot {
     private var cancelledForSteer = false
     /// True while suspended inside `ports.guardian.confirm(...)` or `allowForeground(...)` waiting for user decision.
     private var confirming = false
+    /// Speculative lookahead locate gathered for step N+1 inside step N's `verifyDone` Jev call.
+    /// Stored only once step N's `done` >= `doneThreshold`, and consumed on step N+1 only while step,
+    /// pause mark, action epoch, frame pixels, and frontmost app all still match.
+    private var prefetchedLocate: PrefetchedLocate?
+
+    private struct PrefetchedLocate: Sendable {
+        var step: Step
+        var observation: Observation
+        var verdict: Verdict
+        var pauseMark: Int
+        var actionEpoch: ContinuousClock.Instant?
+        var labelled: [UIElement]
+    }
+
+    private struct Lookahead: Sendable {
+        var step: Step
+        var target: String
+        var askRisk: Bool
+        var askDone: Bool
+    }
+
+    /// Minimum `next_target_visible` probability required to reuse a lookahead box from step N's verify on step N+1.
+    static let lookaheadVisibleThreshold = 0.7
 
     // Background mode (docs/background-mode.md, BG7).
     /// Where this task runs right now: `.foreground` (today) or `.background(TargetWindow)`.
@@ -1402,6 +1425,7 @@ public actor Pilot {
         selectedAll = false
         replanByUser = false
         loadingReplan = false
+        prefetchedLocate = nil
         venue = .foreground
         venuePorts = nil
         venueAppClass = .appKit
@@ -2271,6 +2295,7 @@ public actor Pilot {
         }
         replanByUser = false
         loadingReplan = false
+        prefetchedLocate = nil
         locateAsk = false
         doneCheckFailed = false
         failedCondition = nil
@@ -2367,6 +2392,7 @@ public actor Pilot {
             }
             switch entry {
             case .end(let turnReply, let more):
+                prefetchedLocate = nil
                 if !pendingSteers.isEmpty { continue }
                 currentStepIndex = nil
                 await recordActiveTurnIfNeeded()
@@ -2393,6 +2419,7 @@ public actor Pilot {
                 verified = unmet == nil
                 continue
             case .failed(let reason):
+                prefetchedLocate = nil
                 currentStepIndex = nil
                 await recordActiveTurnIfNeeded()
                 // A carried warm session that died before any step executed falls back transparently to a fresh
@@ -2427,7 +2454,7 @@ public actor Pilot {
                 failedDisplay = nil
                 lastStepDisplay = step.display
                 currentStepRef = (index: index, id: stepID)
-                let stepResult = try await runStep(step, userDirected: userDirected,
+                let stepResult = try await runStep(step, nextStepIndex: index + 1, userDirected: userDirected,
                                                    explicitOnly: plans > 1 || amendedIndices.contains(index)
                                                        || carriedRecap || forceExplicitApproval)
                 currentStepRef = nil
@@ -2462,6 +2489,7 @@ public actor Pilot {
                     index += 1
                     continue
                 case .skipped:
+                    prefetchedLocate = nil
                     emit(.note("Already true, skipped: \(step.doneWhen ?? shown.summary)"))
                     emit(.stepFinished(index: index))
                     recordHistory("Already true, skipped: \(shown.summary)")
@@ -2478,22 +2506,28 @@ public actor Pilot {
                     continue
                 case .amended:
                     // The rest of the streaming turn replaced this step: re-read index and require fresh explicit approval.
+                    prefetchedLocate = nil
                     amendedIndices.insert(index)
                     continue
                 case .dropped:
                     // The rest of the streaming turn dropped this step: re-read index for whatever follows or `.end`.
+                    prefetchedLocate = nil
                     amendedIndices.remove(index)
                     continue
                 case .steered:
+                    prefetchedLocate = nil
                     branchSaid = nil
                     restyleReply = nil
                     continue
                 case .declined:
+                    prefetchedLocate = nil
                     userDeclined = true
                     return stopped()
                 case .failed(let message):
+                    prefetchedLocate = nil
                     return .failed(message)
                 case .replan(let reason, let look), .blocked(let reason, let look):
+                    prefetchedLocate = nil
                     // A carried warm session whose turn died before any step fired (e.g. while waiting for a risky
                     // step's trailer) falls back cleanly to a fresh session with recap.
                     if current.failure != nil, sessionIsCarried, index == 0, executed == 0, !carriedFallbackUsed {
@@ -2652,13 +2686,15 @@ public actor Pilot {
     /// Runs one step, then tries what can unblock it: a matching Brain-written contingency (then the step once more), and
     /// for a missing target, the Brain on a sharp look when it planned the step (once per target, `askedToLocate`), else
     /// scrolling down up to twice.
-    private func runStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+    private func runStep(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         branchSaid = nil
         restyleReply = nil
         locateAsk = false
         loadingReplan = false
-        var result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
+        if prefetchedLocate?.step != step { prefetchedLocate = nil }
+        var result = try await attempt(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         guard case .blocked = result else { return result }
+        prefetchedLocate = nil
 
         if !step.unless.isEmpty, let branch = try await matchingContingency(step.unless, display: step.display) {
             emit(.note("Unless \(branch.when)"))
@@ -2674,7 +2710,7 @@ public actor Pilot {
                 if effectiveStep.display == nil { effectiveStep.display = step.display }
                 let shownBranch = Self.forDisplay(branchStep)
                 // Screen content chose this branch, so its risky steps always need an explicit OK.
-                switch try await attempt(effectiveStep, userDirected: false, explicitOnly: true) {
+                switch try await attempt(effectiveStep, nextStepIndex: nil, userDirected: false, explicitOnly: true) {
                 case .done:
                     recordHistory("Done: \(shownBranch.summary)")
                     if branchStep.kind != .say {
@@ -2711,13 +2747,17 @@ public actor Pilot {
             }
             // Retry the step once, within what the branch's steps left of the budget.
             try checkLimits()
-            result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            result = try await attempt(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         }
 
         // A target the Brain planned that Jev can't find: the Brain sees the screen and may point at it (`at`), describe
         // it again, or plan a scroll, a menu or a shortcut. That beats scrolling blind, which a second miss on the same
         // target still does, as does the user's own command, and a miss on the last Brain turn (none is left to ask).
-        let locateKey = Self.squash(step.toTarget.map { "\(step.target ?? "")|\($0)" } ?? (step.target ?? ""))
+        let targetKey = step.toTarget.map { "\(step.target ?? "")|\($0)" }
+            ?? step.target
+            ?? step.targets?.joined(separator: " → ")
+            ?? ""
+        let locateKey = Self.squash(targetKey)
         if case .blocked(let reason, missing: true) = result, !userDirected, locateAsks < Self.maxLocateAsks,
            turns < settings.maxTurns, askedToLocate.insert(locateKey).inserted {
             locateAsk = true
@@ -2726,10 +2766,12 @@ public actor Pilot {
 
         // A target below the fold: scroll down and look again, up to twice. Scrolling a window's content can't reveal
         // a menu-bar item, nor anything in a status bar (the menu bar's status items, or a window's bottom bar). Nor is
-        // a drag's area or a draw step scrolled for: drags stay on the turn's screenshot, and draw steps never act.
+        // a drag's area, a draw step, or a multi-target batch scrolled for: drags stay on the turn's screenshot, draw
+        // steps never act, and a multi-target batch belongs to one static screen.
         var scrolls = 0
-        let place = LabelMatch(step.target ?? "")
-        let scrolling = venue == .foreground && !place.mentionsMenuBar && !place.mentionsStatusBar && step.kind != .drag && step.kind != .draw
+        let place = LabelMatch(targetKey)
+        let scrolling = venue == .foreground && !place.mentionsMenuBar && !place.mentionsStatusBar
+            && step.kind != .drag && step.kind != .draw && step.targets == nil
         while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
             if !pendingSteers.isEmpty { return .steered }
             scrolls += 1
@@ -2769,7 +2811,7 @@ public actor Pilot {
             // Retry the step within what the scrolls left of the budget.
             if !pendingSteers.isEmpty { return .steered }
             try checkLimits()
-            result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            result = try await attempt(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         }
         if case .blocked(let reason, let missing) = result { return .replan(reason, look: missing) }
         return result
@@ -2787,7 +2829,7 @@ public actor Pilot {
     /// "fired, outcome unknown". A pass that finished, or that fired whatever came of it (an outcome the screen didn't
     /// show), counts once against `maxSteps`. A pass blocked before it acted doesn't, so a step retried after one
     /// counts once.
-    private func attempt(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+    private func attempt(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         loadingReplan = false
         stepInFlight = step
         pendingSendStep = nil
@@ -2803,7 +2845,8 @@ public actor Pilot {
         let result: StepResult
         while true {
             do {
-                result = try await perform(step, userDirected: userDirected, explicitOnly: explicitOnly)
+                result = try await perform(step, nextStepIndex: nextStepIndex, userDirected: userDirected,
+                                           explicitOnly: explicitOnly)
                 break
             } catch let need as NeedsForeground {
                 switch try await handleNeedsForeground(step: step, reason: need.reason) {
@@ -2940,7 +2983,7 @@ public actor Pilot {
         return .replan(reason, look: true)
     }
 
-    private func perform(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+    private func perform(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         if case .background(let target) = venue {
             switch step.kind {
             case .scroll, .drag, .rightClick, .doubleClick, .point:
@@ -2950,7 +2993,7 @@ public actor Pilot {
                 }
             case .openApp:
                 if let app = step.app, Self.sameApp(app, target.app.name) {
-                    if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+                    if step.doneWhen != nil { return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil) }
                     return .done
                 }
                 if case .foreground(let reason) = BackgroundPolicy.decide(
@@ -2968,15 +3011,15 @@ public actor Pilot {
         case .restyle:
             return restyleStep(step)
         case .wait:
-            return try await waitUntil(step.doneWhen, timeout: settings.waitTimeout,
+            return try await waitUntil(step.doneWhen, nextStepIndex: nextStepIndex, timeout: settings.waitTimeout,
                                        failure: "Waited too long for \(step.doneWhen ?? "the screen")",
                                        display: step.display)
         case .scroll:
             // A pane named ("the sidebar", "the message list") is found like a click's target and scrolled there. Not
             // found, the front window's middle scrolls: the pane under the pointer isn't the one the step named.
             if let target = step.target,
-               let result = try await targetedScroll(step, target: target, userDirected: userDirected,
-                                                     explicitOnly: explicitOnly) { return result }
+               let result = try await targetedScroll(step, target: target, nextStepIndex: nextStepIndex,
+                                                     userDirected: userDirected, explicitOnly: explicitOnly) { return result }
             if let problem = try await readyUnaimed(focusMatters: false, display: step.display) { return problem }
             let mark = checkMark
             let front = await accessibility.frontmostApp()
@@ -2988,7 +3031,7 @@ public actor Pilot {
             }
             if step.risky { firedRisky = true }
             // Its doneWhen is checked like any acting step's (without one, this only settles).
-            return try await verifyDone(step, refire: nil)
+            return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
         case .openApp:
             if let problem = try await readyUnaimed(focusMatters: false, display: step.display) { return problem }
             let mark = checkMark
@@ -3013,19 +3056,22 @@ public actor Pilot {
                 return problem
             }
             if step.risky || drift != nil { firedRisky = true }
-            if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+            if step.doneWhen != nil { return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil) }
             // The task goes on in the app it opened (`settleAfterAction` notes it).
             try await settleAfterAction()
             if let now = await accessibility.frontmostApp(), Self.sameApp(now.name, app) { return .done }
             return .replan("\(app) didn't come to the front.")
         case .key:
-            return try await keyStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            return try await keyStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         case .type:
-            return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            return try await typeStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
+        case .click where step.targets?.isEmpty == false:
+            return try await multiTargetClickStep(step, targets: step.targets ?? [], nextStepIndex: nextStepIndex,
+                                                  userDirected: userDirected, explicitOnly: explicitOnly)
         case .click, .doubleClick, .rightClick, .point:
-            return try await targetStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            return try await targetStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         case .drag:
-            return try await dragStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            return try await dragStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         case .draw:
             return try await drawStep(step)
         case .clearDrawings:
@@ -3160,7 +3206,7 @@ public actor Pilot {
     /// the user's changes behind (another selection, another focus), and Resume would otherwise press it on what the
     /// Guard never saw. A check that raises the stakes asks again (`Clearance`): a delete that now takes several items, or
     /// a different number of them.
-    private func keyStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+    private func keyStep(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
         if SafetyRules.isSend(chord, app: taskApp?.bundleID) {
             pendingSendStep = Self.keySendStep(step, chord: chord, app: taskApp)
@@ -3284,7 +3330,7 @@ public actor Pilot {
             if risky { firedRisky = true }
             if isSend && !payment { rememberApprovedRecipient(recipient) }
             let firedSendIndex = sendRecord != nil ? sentSteps.indices.last : nil
-            let result = try await verifyDone(step, refire: nil)
+            let result = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
             if result == .done, step.doneWhen != nil, let firedSendIndex {
                 sentSteps[firedSendIndex].status = .verified
             }
@@ -3344,7 +3390,7 @@ public actor Pilot {
         }
     }
 
-    private func targetStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+    private func targetStep(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         guard let target = step.target else { return .replan("The step had no target.") }
         if case .background(let window) = venue, step.kind == .click, let path = MenuPath.parse(target),
            let result = try await backgroundMenuCommand(step, target: target, path: path, window: window,
@@ -3404,7 +3450,7 @@ public actor Pilot {
                 }
                 // Teach mode: the user does it; wait for the screen to show it.
                 emit(.state(.waiting))
-                let result = try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4,
+                let result = try await waitUntil(doneWhen, nextStepIndex: nextStepIndex, timeout: settings.waitTimeout * 4,
                                                  failure: "Waited for you to \(step.summary)", display: step.display)
                 if result == .done { lastPointed = targetPointed }
                 return result
@@ -3582,11 +3628,433 @@ public actor Pilot {
             diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
                                          risky: risky || Self.sends(target), appClass: classify(app ?? taskApp))
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
-            let result = try await verifyDone(step, refire: refire)
+            let result = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: refire)
             if result == .done, step.doneWhen != nil, let firedSendIndex {
                 sentSteps[firedSendIndex].status = .verified
             }
             return result
+        }
+    }
+
+    // MARK: - Multi-target batch click
+
+    private struct BatchTarget: Sendable {
+        var target: String
+        var located: Located
+        var initialLanding: Landing?
+        var initialWindowOwner: String?
+    }
+
+    static func batchInterruptedReason(clicked: [String], remaining: [String]) -> String {
+        let done = clicked.joined(separator: " → ")
+        let rest = remaining.joined(separator: " → ")
+        return "Interrupted after clicking \(done); remaining targets (\(rest)) were not clicked."
+    }
+
+    static func batchShiftedReason(clicked: [String], before target: String, detail: String) -> String {
+        "Clicked \(clicked.joined(separator: " → ")), then \(detail) before \(target); remaining targets were not clicked."
+    }
+
+    /// Locates all `targets` in ONE batched Jev request on a single frame, validates every target's visibility,
+    /// confidence, AX snap, and safety, and clicks them in order while checking frontmost app, screen/control
+    /// stability, Guard, and SafetyRules for every target. Never double-clicks earlier targets if interrupted or shifted.
+    private func multiTargetClickStep(_ step: Step, targets: [String], nextStepIndex: Int?,
+                                      userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        var misses = 0
+        var loadingSince: Duration?
+        var loadingFrom: UInt64?, waiting = false, stillNoted = false
+        let mayBeDone = firedRisky || !targets.contains(where: Self.sends)
+        let accessibility = self.accessibility
+
+        while true {
+            try await waitIfPaused()
+            try checkTime()
+            let mark = pauseCount
+            let start = now()
+            if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
+            let observation = try await observe(after: lastAction, detail: settings.locateDetail, display: step.display)
+            noteObserved(observation)
+            let observed = now()
+            let display = observation.frame.displayFrame
+
+            let ask = ReflexAsk(
+                doneWhen: mayBeDone ? step.doneWhen : nil,
+                screen: true,
+                count: true,
+                targets: targets,
+                targetRisks: targets.map { "Click \($0), the control as it appears in `screen`" }
+            )
+            let verdict = try await ports.reflexes.verdict(ask, in: observation)
+            let answered = now()
+            let answeredSpent = spentTime(at: answered)
+            usage = usage + verdict.usage
+            checked(mark: mark)
+            saw(observation.app, mark: mark)
+            judged(verdict, mark: mark)
+
+            if mayBeDone, let done = verdict.done, done >= settings.doneThreshold {
+                report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+                return .skipped
+            }
+
+            let minVisible = verdict.targets.count == targets.count
+                ? (verdict.targets.map { $0.visible ?? 0 }.min() ?? 0) : 0
+            switch blocker(verdict) {
+            case .loading:
+                let since = loadingSince ?? answeredSpent
+                loadingSince = since
+                let from = loadingFrom ?? observation.frame.sequence
+                loadingFrom = from
+                let elapsed = answeredSpent - since
+                let isStill = elapsed >= settings.stillLoadingGrace
+                    ? !(await eyes.changed(nil, since: from)) : false
+                guard isStill else {
+                    report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+                    if elapsed > settings.loadingCap {
+                        loadingReplan = true
+                        return .replan("\(observation.app?.name ?? "The app") kept loading.")
+                    }
+                    waiting = true
+                    emit(.state(.waiting))
+                    try await Task.sleep(for: .milliseconds(80))
+                    continue
+                }
+                if !stillNoted {
+                    stillNoted = true
+                    emit(.note(Self.stillScreenNote))
+                }
+                if waiting { emit(.state(.acting)) }
+                waiting = false
+            case .dialog where minVisible < settings.visibleThreshold:
+                report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+                return .blocked("An unexpected dialog appeared.", missing: false)
+            case .error where minVisible < settings.visibleThreshold:
+                report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+                return .blocked("The app is showing an error.", missing: false)
+            default:
+                if waiting { emit(.state(.acting)) }
+                waiting = false
+                loadingSince = nil
+                loadingFrom = nil
+            }
+
+            // Validate and ground EVERY target on this frame before clicking target #0.
+            var resolved: [BatchTarget] = []
+            resolved.reserveCapacity(targets.count)
+            var cachedNearby: [UIElement]?
+            var missingTarget: String?
+            var missingVerdict: TargetVerdict?
+
+            for (idx, targetDesc) in targets.enumerated() {
+                let tv = idx < verdict.targets.count ? verdict.targets[idx] : TargetVerdict()
+                let visible = tv.visible ?? 0
+                guard visible >= settings.visibleThreshold,
+                      (tv.confidence ?? 1) >= settings.boxConfidence,
+                      let box = tv.box else {
+                    missingTarget = targetDesc
+                    missingVerdict = tv
+                    break
+                }
+
+                let boxRect = Grounding.rect(of: box, in: observation.frame)
+                var point = boxRect.center
+                var element: UIElement?
+                var snapped = false
+                let place = LabelMatch(targetDesc)
+                let ambiguous = tv.count == .several && (tv.confidence ?? 0) < 0.8
+
+                let centreHit = await accessibility.actionableElement(at: point)
+                let pointHit = centreHit
+                if let found = centreHit, Grounding.accepts(found, for: boxRect, display: display) {
+                    element = found
+                    point = found.frame.center
+                } else if let probed = await probe(boxRect, target: targetDesc, display: display) {
+                    element = probed
+                    point = probed.frame.center
+                }
+
+                if let hit = element, let hitLabel = hit.label, !hitLabel.isEmpty,
+                   !Grounding.label(hitLabel, fits: targetDesc) {
+                    if cachedNearby == nil { cachedNearby = await accessibility.summary(limit: 250) }
+                    if let corrected = Grounding.labelCorrection(for: hit, target: targetDesc, box: boxRect,
+                                                                 nearby: cachedNearby ?? []) {
+                        guard let control = await landing(on: corrected, target: targetDesc) else {
+                            report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered),
+                                   ground: answered.duration(to: now()))
+                            return .replan("A click on \(corrected.label ?? targetDesc) would land on something else.",
+                                           look: true)
+                        }
+                        emit(.note("Snapped to \(corrected.label ?? corrected.role) instead of \(hit.label ?? hit.role)"))
+                        element = control
+                        point = corrected.frame.center
+                        snapped = true
+                    } else if !ambiguous, !Grounding.label(hitLabel, overlaps: targetDesc),
+                              let found = await nearestByLabel(await accessibility.labelled(targetDesc, near: boxRect.center),
+                                                               box: boxRect, in: observation.frame, target: targetDesc),
+                              found.control.frame != hit.frame {
+                        emit(.note("Snapped to \(found.item.label ?? found.item.role) instead of \(hitLabel)"))
+                        element = found.control
+                        point = found.item.frame.center
+                        snapped = true
+                    }
+                } else if element == nil, !ambiguous,
+                          let found = await nearestByLabel(await accessibility.labelled(targetDesc, near: boxRect.center),
+                                                           box: boxRect, in: observation.frame, target: targetDesc) {
+                    emit(.note("Found \(found.item.label ?? targetDesc) by its label"))
+                    element = found.control
+                    point = found.item.frame.center
+                    snapped = true
+                }
+
+                // Opposite control check (e.g. "Save" vs "Don't Save").
+                if let control = element ?? pointHit, let label = control.label,
+                   place.contradicts(label), place.score(label: label) == 0 {
+                    report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered),
+                           ground: answered.duration(to: now()))
+                    return locateReplan("Found \(label), not \(targetDesc).")
+                }
+
+                // Lookalikes check.
+                if let chosen = element, !snapped {
+                    let twins = await accessibility.lookalikes(of: chosen)
+                    if !twins.isEmpty {
+                        let candidates = [chosen] + twins
+                        let labels = candidates.map { "\($0.label ?? $0.role) at the \(Grounding.region(of: $0.frame, in: display))" }
+                        let pick = try await ports.reflexes.pick(labels, for: targetDesc)
+                        guard candidates.indices.contains(pick.index), pick.probability >= 0.6,
+                              candidates[pick.index].frame.contains(boxRect.center) || candidates[pick.index] == chosen else {
+                            report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered),
+                                   ground: answered.duration(to: now()))
+                            return locateReplan("Several things match \(targetDesc). Describe it more specifically.")
+                        }
+                        element = candidates[pick.index]
+                        point = candidates[pick.index].frame.center
+                    }
+                } else if element == nil, tv.count == .several, (tv.confidence ?? 0) < 0.8 {
+                    report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered),
+                           ground: answered.duration(to: now()))
+                    return locateReplan("Several things match \(targetDesc). Describe it more specifically.")
+                }
+
+                let watched = snapped
+                    ? element.map { boxRect.union($0.frame) } ?? boxRect.union(CGRect(origin: point, size: .zero))
+                    : boxRect
+                let singleVerdict = Verdict(
+                    frameSequence: observation.frame.sequence,
+                    target: box, targetConfidence: tv.confidence, targetVisible: tv.visible,
+                    screen: verdict.screen, screenConfidence: verdict.screenConfidence,
+                    screenProbabilities: verdict.screenProbabilities,
+                    risk: tv.risk, targetCount: tv.count
+                )
+                let located = Located(
+                    observation: observation, verdict: singleVerdict, box: watched, point: point,
+                    element: element, pointOwner: element == nil ? pointHit?.ownerBundleID : nil,
+                    pointLabel: nil, pauseMark: mark,
+                    observeTime: idx == 0 ? start.duration(to: observed) : .zero,
+                    reflexTime: idx == 0 ? observed.duration(to: answered) : .zero,
+                    groundTime: .zero
+                )
+                let initialLanding = await landing(at: point)
+                let initialOwner = await accessibility.windowOwner(at: point)
+                resolved.append(BatchTarget(target: targetDesc, located: located,
+                                            initialLanding: initialLanding, initialWindowOwner: initialOwner))
+            }
+
+            if let missing = missingTarget {
+                report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered),
+                       ground: answered.duration(to: now()))
+                misses += 1
+                if misses >= settings.maxRetries {
+                    emit(.note(String(format: "Not found after %d looks: visible %.2f, box confidence %.2f, count %@",
+                                      misses, missingVerdict?.visible ?? 0, missingVerdict?.confidence ?? 0,
+                                      missingVerdict?.count?.rawValue ?? "-")))
+                    return .blocked("Couldn't find \(missing).", missing: true)
+                }
+                continue
+            }
+
+            let groundDone = now()
+            if !resolved.isEmpty {
+                resolved[0].located.groundTime = answered.duration(to: groundDone)
+            }
+
+            // Hard safety refusals and background policy checked upfront across EVERY target before clicking target #0.
+            let app = observation.app
+            for item in resolved {
+                if case .background = venue, let element = item.located.element {
+                    let shape = ElementShape.of(element)
+                    let decision = BackgroundPolicy.decide(.init(kind: .click, appClass: venueAppClass,
+                                                                 target: .element(shape), postedClicks: true, keyWindow: true))
+                    if case .foreground(let reason) = decision { throw NeedsForeground(reason: reason) }
+                }
+                let label = item.located.element?.label ?? item.located.pointLabel
+                let owners = await self.owners(of: item.located)
+                let apps = [app?.bundleID] + owners
+                if SafetyRules.isSystemPrompt(apps) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+                if let refusal = SafetyRules.refusal(control: label, target: item.target, apps: apps) {
+                    throw SuperdiveError.refused(refusal)
+                }
+            }
+
+            // Click every resolved target in order, validating safety, Guard, and screen/app stability per target.
+            var clicked: [String] = []
+            var clickedBoxes: [CGRect] = []
+            var retryWholeBatch = false
+            let initialWindow = Focus.steadyTitle(await accessibility.focusedWindowTitle())
+
+            for (idx, item) in resolved.enumerated() {
+                try Task.checkCancellation()
+                try checkTime()
+                if !pendingSteers.isEmpty {
+                    if clicked.isEmpty { return .steered }
+                    throw Steered()
+                }
+
+                // If paused or stale mid-batch, never re-click earlier targets.
+                if paused || mark != pauseCount {
+                    if clicked.isEmpty {
+                        retryWholeBatch = true
+                        break
+                    }
+                    throw PartlyDone(reason: Self.batchInterruptedReason(clicked: clicked,
+                                                                         remaining: Array(targets.dropFirst(idx))))
+                }
+
+                let currentApp = await accessibility.frontmostApp()
+                if await frontmostChanged(from: app) {
+                    if clicked.isEmpty {
+                        report(.click, observe: item.located.observeTime, reflex: item.located.reflexTime,
+                               ground: item.located.groundTime)
+                        misses += 1
+                        if misses > settings.maxRetries { return .replan("\(item.target) kept moving.") }
+                        retryWholeBatch = true
+                        break
+                    }
+                    return .replan(Self.batchShiftedReason(clicked: clicked, before: item.target,
+                                                           detail: "another app came to the front"), look: true)
+                }
+
+                let liveLanding = await landing(at: item.located.point)
+                let liveWindowOwner = await accessibility.windowOwner(at: item.located.point)
+                let liveWindow = Focus.steadyTitle(await accessibility.focusedWindowTitle())
+                let hitNow = await accessibility.actionableElement(at: item.located.point)
+                let liveOwners = [item.located.owner, hitNow?.ownerBundleID, liveWindowOwner]
+                let liveApps = [currentApp?.bundleID ?? app?.bundleID] + liveOwners
+                let label = hitNow?.label ?? item.located.element?.label ?? item.located.pointLabel
+
+                if SafetyRules.isSystemPrompt(liveApps) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+                if let refusal = SafetyRules.refusal(control: label, target: item.target, apps: liveApps) {
+                    throw SuperdiveError.refused(refusal)
+                }
+
+                // Detect unexpected dialog/sheet/control shift or pixel change on an untouched target.
+                let overlapsEarlier = clickedBoxes.contains { $0.intersects(item.located.box) }
+                let regionChanged = overlapsEarlier ? false
+                    : await eyes.changed(item.located.box.insetBy(dx: -8, dy: -8),
+                                         since: observation.frame.sequence)
+                if regionChanged { noteScreenChanged() }
+                let landingShifted = (item.initialLanding != nil && liveLanding != item.initialLanding)
+                    || (item.initialLanding == nil && liveLanding != nil)
+                let ownerShifted = liveWindowOwner != item.initialWindowOwner
+                let windowShifted = liveWindow != initialWindow
+                if regionChanged || landingShifted || ownerShifted || windowShifted {
+                    if clicked.isEmpty {
+                        report(.click, observe: item.located.observeTime, reflex: item.located.reflexTime,
+                               ground: item.located.groundTime)
+                        misses += 1
+                        if misses > settings.maxRetries { return .replan("\(item.target) kept moving.") }
+                        retryWholeBatch = true
+                        break
+                    }
+                    return .replan(Self.batchShiftedReason(clicked: clicked, before: item.target,
+                                                           detail: "the screen changed unexpectedly"), look: true)
+                }
+
+                var singleCheck = Step(kind: .click, target: item.target, doneWhen: step.doneWhen, risky: step.risky)
+                let drift = ScopeGuard.check(singleCheck, scope: requestScope, label: label, app: currentApp ?? app,
+                                             owners: liveOwners, initialApp: initialApp, sensitiveApps: allSensitiveApps,
+                                             userDirected: userDirected)
+                let flagged = step.risky || RiskWords.isRisky(label)
+                    || (item.located.verdict.risk ?? 0) >= settings.riskThreshold || drift != nil
+                let deletes = SafetyRules.deletesSelection(label: label, target: item.target)
+                let many = deletes ? await manyItemsSelected(in: currentApp ?? app, unreadMayBeMany: true) : nil
+                let payment = SafetyRules.isPaymentControl(label: label, target: item.target)
+                let risky = flagged || many != nil || payment
+                let sensitive = isSensitive(currentApp ?? app, owners: liveOwners)
+
+                if paused || mark != pauseCount {
+                    if clicked.isEmpty {
+                        retryWholeBatch = true
+                        break
+                    }
+                    throw PartlyDone(reason: Self.batchInterruptedReason(clicked: clicked,
+                                                                         remaining: Array(targets.dropFirst(idx))))
+                }
+
+                if risky || sensitive {
+                    let here = await destination(of: item.located)
+                    let guardOwners = [item.located.owner] + here.owners
+                    let guardLanding = await landing(at: item.located.point)
+                    singleCheck.risky = risky
+                    var single = Self.asFound(singleCheck, label: label, owners: guardOwners, app: currentApp ?? app)
+                    if let many { single.target = "\(single.target ?? item.target) (\(many.deleting))" }
+                    guard try await approve(single, risky: risky, app: currentApp ?? app, owners: guardOwners,
+                                            explicitly: many != nil || payment || drift != nil, drift: drift,
+                                            explicitOnly: explicitOnly,
+                                            previewRegion: item.located.element?.frame ?? item.located.box) else {
+                        return .declined
+                    }
+                    let afterGuard = await destination(of: item.located)
+                    let afterLanding = await landing(at: item.located.point)
+                    let afterAppChanged = await frontmostChanged(from: currentApp ?? app)
+                    let afterRegionChanged = overlapsEarlier ? false
+                        : await eyes.changed(item.located.box.insetBy(dx: -8, dy: -8),
+                                             since: observation.frame.sequence)
+                    if afterRegionChanged { noteScreenChanged() }
+                    let manyChanged: Bool = if deletes {
+                        await manyItemsSelected(in: currentApp ?? app, unreadMayBeMany: true) != many
+                    } else {
+                        false
+                    }
+                    if afterAppChanged || afterRegionChanged || afterGuard != here || afterLanding != guardLanding || manyChanged {
+                        if clicked.isEmpty {
+                            misses += 1
+                            if misses > settings.maxRetries { return .replan("\(item.target) kept moving.") }
+                            retryWholeBatch = true
+                            break
+                        }
+                        return .replan(Self.batchShiftedReason(clicked: clicked, before: item.target,
+                                                               detail: "the screen changed while confirming"), look: true)
+                    }
+                }
+
+                let rect = item.located.element?.frame ?? item.located.box
+                emit(.target(rect, label: label ?? item.target))
+                let action = venue == .foreground
+                    ? Self.clickAction(.click, point: item.located.point, element: item.located.element, preferPress: false)
+                    : Self.backgroundClickAction(.click, point: item.located.point, element: item.located.element, refire: false)
+                riskyInFlight = risky || Self.sends(item.target)
+                do {
+                    try await fire(action, pauseMark: mark, begun: !clicked.isEmpty, cursorHint: rect)
+                } catch is Interrupted {
+                    if clicked.isEmpty {
+                        retryWholeBatch = true
+                        break
+                    }
+                    throw PartlyDone(reason: Self.batchInterruptedReason(clicked: clicked,
+                                                                         remaining: Array(targets.dropFirst(idx))))
+                }
+                if risky || Self.sends(item.target) { firedRisky = true }
+                clicked.append(item.target)
+                clickedBoxes.append(item.located.box)
+                report(.click, observe: item.located.observeTime, reflex: item.located.reflexTime,
+                       ground: item.located.groundTime, act: lastActDuration)
+                diagnosticsRun?.recordAction(stepKind: .click, stepIndex: currentStepIndex, act: lastActDuration,
+                                             risky: risky || Self.sends(item.target), appClass: classify(currentApp ?? app ?? taskApp))
+            }
+
+            if retryWholeBatch { continue }
+            return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
         }
     }
 
@@ -3648,7 +4116,7 @@ public actor Pilot {
     /// path is the plan's, the same on every look); one found elsewhere asks again, as a click does. Carrying several
     /// selected items to a delete (the Trash) needs an explicit OK for that many, as a click's delete does. It never
     /// re-fires: a drawing adds up, so a second drag would draw it twice, and one cut off part-way re-plans (`PartlyDone`).
-    private func dragStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+    private func dragStep(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         let unplaced = StepResult.replan("The drag wasn't planned on a screenshot.", look: true)
         guard let target = step.target, let path = step.path, let look = turnLook else { return unplaced }
         let points = path.compactMap { Grounding.point(fraction: $0, in: look.frame) }
@@ -3783,7 +4251,7 @@ public actor Pilot {
             timed(act: lastActDuration)
             diagnosticsRun?.recordAction(stepKind: .drag, stepIndex: currentStepIndex, act: lastActDuration,
                                          risky: risky, appClass: classify(app ?? taskApp))
-            return try await verifyDone(step, refire: nil)
+            return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
         }
     }
 
@@ -3811,7 +4279,7 @@ public actor Pilot {
     /// pointer was left over. Nil when the place can't be found: the step scrolls the middle of the front window instead
     /// (`scrollPoint` without `preferPointer`). A risky step, or a sensitive app's window or focus where it lands
     /// (`scrollOwners`), needs an OK for those owners first, as an unaimed scroll does (`fireUnaimed`).
-    private func targetedScroll(_ step: Step, target: String, userDirected: Bool,
+    private func targetedScroll(_ step: Step, target: String, nextStepIndex: Int?, userDirected: Bool,
                                 explicitOnly: Bool) async throws -> StepResult? {
         let direction = step.direction ?? .down
         /// The owners the Guard's last OK covers.
@@ -3851,12 +4319,13 @@ public actor Pilot {
                    act: lastActDuration)
             diagnosticsRun?.recordAction(stepKind: .scroll, stepIndex: currentStepIndex, act: lastActDuration,
                                          risky: step.risky, appClass: classify(app ?? taskApp))
-            return try await verifyDone(step, refire: nil)
+            return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
         }
     }
 
     /// `moved` counts the times the target was found again because it changed before typing.
-    private func typeStep(_ step: Step, userDirected: Bool, explicitOnly: Bool, moved: Int = 0) async throws -> StepResult {
+    private func typeStep(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool,
+                          moved: Int = 0) async throws -> StepResult {
         let text = step.text ?? ""
         // A command that wipes files or disks, or runs as an administrator, is never typed: no card, the user does it.
         if let refusal = SafetyRules.refusal(typing: text) { throw SuperdiveError.refused(refusal) }
@@ -4036,7 +4505,8 @@ public actor Pilot {
             if regionChanged || appChanged || elsewhere {
                 report(.type, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime)
                 guard moved < settings.maxRetries else { return .replan("\(step.target ?? "The field") kept moving.") }
-                return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly, moved: moved + 1)
+                return try await typeStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected,
+                                          explicitOnly: explicitOnly, moved: moved + 1)
             }
             // The field may have given way to another control while the Guard asked, keeping its pixels and its app (a
             // Send button where the editor was): what a click at the point lands on is checked again, as before the OK.
@@ -4048,7 +4518,8 @@ public actor Pilot {
             return .replan(Self.driftedReason, look: true)
         } else if sends && !payment, await ports.accessibility.recipientFieldValue() != recipient {
             guard moved < settings.maxRetries else { return .replan("The recipient changed before typing.") }
-            return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly, moved: moved + 1)
+            return try await typeStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected,
+                                      explicitOnly: explicitOnly, moved: moved + 1)
         }
         // Pre-fire re-check when the newline-send guard was skipped for Apple Mail's compose body: focus must still be
         // in that exact same Apple Mail multi-line compose body (same app, owner, element identity, role and place).
@@ -4073,7 +4544,7 @@ public actor Pilot {
         } catch is Interrupted {
             // Paused or held before typing: a target is found again; typing at the focus checks the screen and the
             // focus again first (`readyUnaimed`), then reads the focus again.
-            return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
+            return try await typeStep(step, nextStepIndex: nextStepIndex, userDirected: userDirected, explicitOnly: explicitOnly)
         }
         report(.type, observe: located?.observeTime ?? .zero, reflex: located?.reflexTime ?? .zero,
                ground: located?.groundTime ?? .zero, act: lastActDuration)
@@ -4089,11 +4560,11 @@ public actor Pilot {
         }
         let firedSendIndex = sendRecord != nil ? sentSteps.indices.last : nil
         lastActedLabel = field?.label
-        try await settleAfterAction()
         // Typing is never re-typed. A doneWhen is checked by Jev, as for a click: the field holding the text says
         // nothing of what it did (Calculator in RPN mode shows 127 for "12*7="). Without one, the field's real value
         // is checked, never pixels (including multi-line text typed into Apple Mail's compose body).
         guard let doneWhen = step.doneWhen else {
+            try await settleAfterAction()
             let expected = Self.squash(text)
             if !breaksLine || mailComposeBody, !expected.isEmpty,
                let value = await accessibility.focusedValue(),
@@ -4102,7 +4573,7 @@ public actor Pilot {
             }
             return .done
         }
-        if case .replan = try await verifyDone(step, refire: nil) {
+        if case .replan = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil) {
             // The condition first: the reason is cut at 500 characters, and the typed text is in the history line.
             return .replan("Typed into \(step.target ?? "the field"), but \"\(doneWhen)\" didn't show (outcome unknown).")
         }
@@ -4310,22 +4781,48 @@ public actor Pilot {
             try checkTime()
             lookAttempt += 1
             let accessibility = self.accessibility
-            let mark = pauseCount
-            let start = now()
-            if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
-            let afterSettle = now()
-            let observation = try await observe(after: lastAction, detail: settings.locateDetail, display: step.display)
-            noteObserved(observation)
-            let observed = now()
-            let display = observation.frame.displayFrame
-            // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
-            async let labelled: [UIElement] = menuBar ? accessibility.labelled(target, near: nil) : []
-            let ask = ReflexAsk(doneWhen: askDone ? step.doneWhen : nil, target: target, screen: true,
-                                risk: askRisk ? "\(step.summary), the control as it appears in `screen`" : nil, count: true)
-            let verdict = try await ports.reflexes.verdict(ask, in: observation)
-            let answered = now()
+            let mark: Int
+            let observation: Observation
+            let verdict: Verdict
+            let observeTime: Duration
+            let diagObserveTime: Duration
+            let reflexTime: Duration
+            let answered: ContinuousClock.Instant
+            let labelled: [UIElement]
+            let wasPrefetched: Bool
+            if let prefetched = await consumePrefetchedLocate(for: step, target: target) {
+                mark = prefetched.pauseMark
+                observation = prefetched.observation
+                verdict = prefetched.verdict
+                observeTime = .zero
+                diagObserveTime = .zero
+                reflexTime = .zero
+                answered = now()
+                labelled = prefetched.labelled
+                wasPrefetched = true
+            } else {
+                mark = pauseCount
+                let start = now()
+                if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
+                let afterSettle = now()
+                observation = try await observe(after: lastAction, detail: settings.locateDetail, display: step.display)
+                noteObserved(observation)
+                let observed = now()
+                // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
+                async let lookedUpMenuBar: [UIElement] = menuBar ? accessibility.labelled(target, near: nil) : []
+                let ask = ReflexAsk(doneWhen: askDone ? step.doneWhen : nil, target: target, screen: true,
+                                    risk: askRisk ? "\(step.summary), the control as it appears in `screen`" : nil, count: true)
+                verdict = try await ports.reflexes.verdict(ask, in: observation)
+                answered = now()
+                usage = usage + verdict.usage
+                observeTime = start.duration(to: observed)
+                diagObserveTime = afterSettle.duration(to: observed)
+                reflexTime = observed.duration(to: answered)
+                labelled = await lookedUpMenuBar
+                wasPrefetched = false
+            }
             let answeredSpent = spentTime(at: answered)
-            usage = usage + verdict.usage
+            let display = observation.frame.displayFrame
             // A check of the screen: the step goes by what this look found, wherever it was blocked before.
             checked(mark: mark)
             saw(observation.app, mark: mark)
@@ -4337,18 +4834,20 @@ public actor Pilot {
             locateHandedOver = false
             let attempt = lookAttempt
             defer {
-                let groundDuration = answered.duration(to: .now)
-                diagnosticsRun?.recordJevCall(
-                    kind: .locate, stepKind: step.kind, stepIndex: currentStepIndex, poll: attempt,
-                    observe: afterSettle.duration(to: observed),
-                    jev: observed.duration(to: answered),
-                    ground: max(.zero, groundDuration - nestedJevTime),
-                    usage: verdict.usage, screen: verdict.screen,
-                    appClass: classify(observation.app ?? taskApp)
-                )
+                let groundDuration = answered.duration(to: now())
+                if !wasPrefetched {
+                    diagnosticsRun?.recordJevCall(
+                        kind: .locate, stepKind: step.kind, stepIndex: currentStepIndex, poll: attempt,
+                        observe: diagObserveTime,
+                        jev: reflexTime,
+                        ground: max(.zero, groundDuration - nestedJevTime),
+                        usage: verdict.usage, screen: verdict.screen,
+                        appClass: classify(observation.app ?? taskApp)
+                    )
+                }
                 if !locateHandedOver {
-                    report(Self.timingKind(step), observe: start.duration(to: observed),
-                           reflex: observed.duration(to: answered), ground: groundDuration)
+                    report(Self.timingKind(step), observe: observeTime,
+                           reflex: reflexTime, ground: groundDuration)
                 }
             }
             if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
@@ -4371,7 +4870,7 @@ public actor Pilot {
                                       pointOwner: element == nil ? pointHit?.ownerBundleID : nil,
                                       pointLabel: element == nil ? pointLabel : nil,
                                       pickedLabel: pickedLabel, pauseMark: mark,
-                                      observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered),
+                                      observeTime: observeTime, reflexTime: reflexTime,
                                       groundTime: answered.duration(to: now())))
             }
             /// `item`, found by label, when a click at its centre lands on it.
@@ -4492,7 +4991,7 @@ public actor Pilot {
             guard let box = usableBox else {
                 // No usable box: a menu-bar item found by label is used when it alone names everything the
                 // description names and a click at its centre lands on it.
-                if menuBar, let pick = await chooseByLabel(await labelled).pick { return pick }
+                if menuBar, let pick = await chooseByLabel(labelled).pick { return pick }
                 // A menu-bar item named without placing it there ("the Apple menu"): looked up once, only now, and
                 // taken only when it is a menu title or status item (always visible) of the kind the description
                 // names (`LabelMatch.mayName`) and alone names everything it names. Not for a description of a window
@@ -4551,7 +5050,7 @@ public actor Pilot {
             if offBar, !(element.map {
                 place.score(label: $0.label) > 0 && ($0.role == "AXMenuItem" || place.placesInMenuOrPanel)
             } ?? false) {
-                let found = await chooseByLabel(await labelled)
+                let found = await chooseByLabel(labelled)
                 if let pick = found.pick { return pick }
                 if found.choice != .none || !(element.map {
                     $0.role == "AXMenuBarItem"
@@ -4562,7 +5061,7 @@ public actor Pilot {
                 }
             }
             if element == nil, menuBar, !ambiguous,
-               let found = await nearestByLabel(await labelled, box: boxRect, in: observation.frame, target: target) {
+               let found = await nearestByLabel(labelled, box: boxRect, in: observation.frame, target: target) {
                 // Nothing under the box: the menu-bar item already found by label beats a second, sharper Jev look.
                 emit(.note("Found \(found.item.label ?? target) by its label"))
                 element = found.control
@@ -4605,7 +5104,7 @@ public actor Pilot {
                     point = corrected.frame.center
                     snapped = true
                 } else if !ambiguous, !Grounding.label(hitLabel, overlaps: target),
-                          let found = await nearestByLabel(menuBar ? await labelled
+                          let found = await nearestByLabel(menuBar ? labelled
                                                                    : await accessibility.labelled(target, near: boxRect.center),
                                                            box: boxRect, in: observation.frame, target: target),
                           found.control.frame != hit.frame {
@@ -4615,7 +5114,7 @@ public actor Pilot {
                     byLabel = true
                 }
             } else if !byLabel, menuBar, !ambiguous, let hit = element, hit.label?.isEmpty ?? true,
-                      let found = await nearestByLabel(await labelled, box: boxRect, in: observation.frame, target: target),
+                      let found = await nearestByLabel(labelled, box: boxRect, in: observation.frame, target: target),
                       found.control.frame != hit.frame {
                 // An unlabelled menu-bar neighbour under a box a step off (many status items have no label): the item
                 // the lookup made while Jev answered found by its label is meant.
@@ -4766,30 +5265,125 @@ public actor Pilot {
         return hit.role == element.role && hit.label == element.label && hit.frame == element.frame
     }
 
-    private func verifyDone(_ step: Step, refire: Refire?) async throws -> StepResult {
+    /// Whether `next` is eligible for non-risky lookahead locate combined inside step N's verify Jev call.
+    private static func eligibleLookahead(for next: Step, display: Int?) -> Lookahead? {
+        guard !next.risky, next.targets == nil, next.display == display,
+              let target = next.target, !target.isEmpty,
+              !Self.sends(target) else { return nil }
+        switch next.kind {
+        case .click, .doubleClick, .rightClick:
+            return Lookahead(step: next, target: target, askRisk: true, askDone: next.doneWhen != nil)
+        case .type, .point:
+            return Lookahead(step: next, target: target, askRisk: false, askDone: false)
+        case .openApp, .key, .scroll, .wait, .drag, .say, .draw, .clearDrawings, .restyle:
+            return nil
+        }
+    }
+
+    /// Stores a speculative lookahead box for step N+1 after step N verified done, only if visibility, confidence,
+    /// screen state, pause mark, and action epoch all qualify.
+    private func storePrefetchedLocate(lookahead: Lookahead?, observation: Observation, verdict: Verdict,
+                                       mark: Int, epoch: ContinuousClock.Instant?, labelled: [UIElement]) {
+        prefetchedLocate = nil
+        let visibleFloor = max(Self.lookaheadVisibleThreshold, settings.visibleThreshold)
+        guard let lookahead,
+              let next = verdict.nextTarget,
+              let box = next.box,
+              (next.visible ?? 0) >= visibleFloor,
+              (next.confidence ?? 1) >= settings.boxConfidence,
+              blocker(verdict) != .loading,
+              blocker(verdict) != .error,
+              mark == pauseCount, !paused,
+              lastAction == epoch else {
+            return
+        }
+        let nextVerdict = Verdict(
+            frameSequence: observation.frame.sequence,
+            done: verdict.nextDone,
+            target: box,
+            targetConfidence: next.confidence,
+            targetVisible: next.visible,
+            screen: verdict.screen,
+            screenConfidence: verdict.screenConfidence,
+            screenProbabilities: verdict.screenProbabilities,
+            risk: next.risk,
+            targetCount: next.count
+        )
+        prefetchedLocate = PrefetchedLocate(
+            step: lookahead.step,
+            observation: observation,
+            verdict: nextVerdict,
+            pauseMark: mark,
+            actionEpoch: epoch,
+            labelled: labelled
+        )
+    }
+
+    /// Consumes a stored lookahead locate for step N+1 if step, pause mark, action epoch, frame pixels, and
+    /// frontmost app all still match; otherwise discards it cleanly so `locate` takes a fresh frame.
+    private func consumePrefetchedLocate(for step: Step, target: String) async -> PrefetchedLocate? {
+        guard let candidate = prefetchedLocate else { return nil }
+        prefetchedLocate = nil
+        guard candidate.step == step,
+              candidate.step.target == target,
+              candidate.pauseMark == pauseCount,
+              !paused,
+              candidate.actionEpoch == lastAction else {
+            return nil
+        }
+        if await eyes.changed(nil, since: candidate.observation.frame.sequence) { return nil }
+        if await frontmostChanged(from: candidate.observation.app) { return nil }
+        guard candidate.pauseMark == pauseCount, !paused, candidate.actionEpoch == lastAction else { return nil }
+        return candidate
+    }
+
+    private func verifyDone(_ step: Step, nextStepIndex: Int? = nil, refire: Refire?) async throws -> StepResult {
         guard let doneWhen = step.doneWhen else {
             try await settleAfterAction()
             return .done
         }
         // Where the action left the task (its app and the focus), before any pause while it is checked.
         try await settleAfterAction()
+        var needsSettle = false
         var refired = false
         var poll = 0
         var deadline = spentTime + settings.verifyTimeout
         let loadingDeadline = spentTime + settings.loadingCap
+        let accessibility = self.accessibility
         while true {
+            let beforeWait = pauseCount
             try await waitIfPaused()
+            if pauseCount != beforeWait { needsSettle = true }
             try checkTime()
             poll += 1
             let mark = pauseCount
+            let epoch = lastAction
             let start = now()
-            if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .verify) }
+            if needsSettle, let lastAction {
+                try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .verify)
+            }
+            needsSettle = true
             let afterSettle = now()
-            let observation = try await observe(after: lastAction, detail: settings.verifyDetail, display: step.display)
+            let lookahead = nextStepIndex.flatMap { feed?.peek(at: $0) }
+                .flatMap { Self.eligibleLookahead(for: $0, display: step.display) }
+            let observation = try await observe(after: lastAction,
+                                                detail: lookahead != nil ? settings.locateDetail : settings.verifyDetail,
+                                                display: step.display)
             noteObserved(observation)
             saw(observation.app, mark: mark)
             let observed = now()
-            let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
+            let lookaheadMenuBar = lookahead.map { LabelMatch($0.target).mentionsMenuBar } ?? false
+            async let nextLabelled: [UIElement] = lookaheadMenuBar ? accessibility.labelled(lookahead!.target, near: nil) : []
+            let ask = ReflexAsk(
+                doneWhen: doneWhen,
+                screen: true,
+                nextTarget: lookahead?.target,
+                nextCount: lookahead != nil,
+                nextRisk: lookahead?.askRisk == true
+                    ? "\(lookahead!.step.summary), the control as it appears in `screen`" : nil,
+                nextDoneWhen: lookahead?.askDone == true ? lookahead?.step.doneWhen : nil
+            )
+            let verdict = try await ports.reflexes.verdict(ask, in: observation)
             let answered = now()
             usage = usage + verdict.usage
             judged(verdict, mark: mark)
@@ -4803,8 +5397,14 @@ public actor Pilot {
             if passed {
                 // The screen as the step left it, for the next one: the focus may have moved with what it opened.
                 await notePlace()
+                let labelled = await nextLabelled
+                storePrefetchedLocate(lookahead: lookahead, observation: observation, verdict: verdict,
+                                      mark: mark, epoch: epoch, labelled: labelled)
                 return .done
             }
+            // Step N is not done yet: discard any speculative N+1 box cleanly and continue verifying step N.
+            _ = await nextLabelled
+            prefetchedLocate = nil
             let current = spentTime(at: answered)
             let loading = blocker(verdict) == .loading
             if loading, current < loadingDeadline {
@@ -4841,7 +5441,7 @@ public actor Pilot {
         }
     }
 
-    private func waitUntil(_ condition: String?, timeout: Duration, failure: String,
+    private func waitUntil(_ condition: String?, nextStepIndex: Int? = nil, timeout: Duration, failure: String,
                            display: Int? = nil) async throws -> StepResult {
         guard let condition else {
             if !pendingSteers.isEmpty { return .steered }
@@ -4849,6 +5449,7 @@ public actor Pilot {
             return pendingSteers.isEmpty ? .done : .steered
         }
         let deadline = spentTime + timeout
+        let accessibility = self.accessibility
         var poll = 0
         while spentTime < deadline {
             if !pendingSteers.isEmpty { return .steered }
@@ -4856,12 +5457,28 @@ public actor Pilot {
             try checkTime()
             poll += 1
             let mark = pauseCount
+            let epoch = lastAction
             let start = now()
-            let observation = try await observe(after: nil, detail: settings.verifyDetail, display: display)
+            let lookahead = nextStepIndex.flatMap { feed?.peek(at: $0) }
+                .flatMap { Self.eligibleLookahead(for: $0, display: display) }
+            let observation = try await observe(after: nil,
+                                                detail: lookahead != nil ? settings.locateDetail : settings.verifyDetail,
+                                                display: display)
             noteObserved(observation)
             saw(observation.app, mark: mark)
             let observed = now()
-            let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
+            let lookaheadMenuBar = lookahead.map { LabelMatch($0.target).mentionsMenuBar } ?? false
+            async let nextLabelled: [UIElement] = lookaheadMenuBar ? accessibility.labelled(lookahead!.target, near: nil) : []
+            let ask = ReflexAsk(
+                doneWhen: condition,
+                screen: lookahead != nil,
+                nextTarget: lookahead?.target,
+                nextCount: lookahead != nil,
+                nextRisk: lookahead?.askRisk == true
+                    ? "\(lookahead!.step.summary), the control as it appears in `screen`" : nil,
+                nextDoneWhen: lookahead?.askDone == true ? lookahead?.step.doneWhen : nil
+            )
+            let verdict = try await ports.reflexes.verdict(ask, in: observation)
             let answered = now()
             usage = usage + verdict.usage
             report(.wait, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
@@ -4875,8 +5492,13 @@ public actor Pilot {
                 // it goes, as after an action of its own, and where the task now is is read again.
                 if isCurrent(mark) { inTheWay = nil }
                 await notePlace()
+                let labelled = await nextLabelled
+                storePrefetchedLocate(lookahead: lookahead, observation: observation, verdict: verdict,
+                                      mark: mark, epoch: epoch, labelled: labelled)
                 return .done
             }
+            _ = await nextLabelled
+            prefetchedLocate = nil
             try await settle(after: observation.frame.capturedAt, timeout: .milliseconds(400), reason: .wait)
         }
         doneCheckFailed = true
@@ -5319,6 +5941,7 @@ public actor Pilot {
             let cutAt = now()
             lastAction = cutAt
             lastActDuration = started.duration(to: cutAt)
+            prefetchedLocate = nil
             // Part of a risky action landed (the Return of "Hi\nSee you at 5"): Stop can't say nothing was sent.
             if cut.partial, riskyInFlight { firedRisky = true }
             if cut.partial, let pending = sendInFlight { recordSendFired(pending) }
@@ -5351,6 +5974,7 @@ public actor Pilot {
         lastAction = finished
         lastActDuration = started.duration(to: finished)
         noteScreenChanged()
+        prefetchedLocate = nil
         // The screen is the action's doing from here: what the Pilot knew of it goes until it is read again
         // (`settleAfterAction`, `judged`).
         inTheWay = nil
@@ -5533,6 +6157,7 @@ public actor Pilot {
     /// `reobserve` to compare with.
     private func markStale() {
         if checkMark == pauseCount { known = Known(inTheWay: inTheWay, focus: focus, unsettled: unsettled) }
+        prefetchedLocate = nil
         pauseCount += 1
     }
 

@@ -11,7 +11,8 @@ public struct JevReflexes: Reflexes {
     // MARK: - Verdict
 
     public func verdict(_ ask: ReflexAsk, in observation: Observation) async throws -> Verdict {
-        let questions = Self.verdictQuestions(ask)
+        let batch = Self.batchTargetSlots(ask)
+        let questions = Self.verdictQuestions(ask, batchSlots: batch.unique)
         var verdict = Verdict(frameSequence: observation.frame.sequence)
         guard !questions.isEmpty else { return verdict }
         let reply = try await client.ask(state: Self.verdictState(observation), image: observation.frame, questions: questions)
@@ -23,6 +24,32 @@ public struct JevReflexes: Reflexes {
         }
         verdict.targetVisible = reply["target_visible"]?.noul
         if let count = reply["target_count"]?.choice { verdict.targetCount = TargetCount(rawValue: count) }
+        if Self.nonEmpty(ask.nextTarget) != nil {
+            var next = TargetVerdict()
+            if case .box(let box, let confidence)? = reply["next_target"] {
+                next.box = box
+                next.confidence = confidence
+            }
+            next.visible = reply["next_target_visible"]?.noul
+            if let count = reply["next_target_count"]?.choice { next.count = TargetCount(rawValue: count) }
+            next.risk = reply["next_risk"]?.noul
+            verdict.nextTarget = next
+            verdict.nextDone = reply["next_done"]?.noul
+        }
+        if !batch.unique.isEmpty {
+            let decoded: [TargetVerdict] = batch.unique.indices.map { slot in
+                var entry = TargetVerdict()
+                if case .box(let box, let confidence)? = reply["target_\(slot)"] {
+                    entry.box = box
+                    entry.confidence = confidence
+                }
+                entry.visible = reply["target_\(slot)_visible"]?.noul
+                if let count = reply["target_\(slot)_count"]?.choice { entry.count = TargetCount(rawValue: count) }
+                entry.risk = reply["target_\(slot)_risk"]?.noul
+                return entry
+            }
+            verdict.targets = batch.mapping.map { $0.map { decoded[$0] } ?? TargetVerdict() }
+        }
         if let screen = reply["screen"] {
             verdict.screen = screen.choice.flatMap(ScreenState.init(rawValue:))
             verdict.screenConfidence = screen.confidence
@@ -41,8 +68,48 @@ public struct JevReflexes: Reflexes {
         ["screen": .image, "app": .string(observation.app?.name ?? "unknown")]
     }
 
-    /// Ordered: done, target, target_visible, target_count, screen, risk. Only for fields the ask sets.
+    private struct BatchSlotKey: Hashable {
+        var target: String
+        var risk: String?
+    }
+
+    /// Deduplicates `ask.targets` (preserving first-seen order) so repeated keys in a sequence
+    /// (e.g. "1", "1", "+", "1") are asked once in Jev and mapped back to every index in order.
+    static func batchTargetSlots(_ ask: ReflexAsk) -> (unique: [(target: String, risk: String?)], mapping: [Int?]) {
+        guard let targets = ask.targets, !targets.isEmpty else { return ([], []) }
+        var seen: [BatchSlotKey: Int] = [:]
+        var unique: [(target: String, risk: String?)] = []
+        var mapping: [Int?] = []
+        mapping.reserveCapacity(targets.count)
+        for (index, raw) in targets.enumerated() {
+            guard let target = nonEmpty(raw) else {
+                mapping.append(nil)
+                continue
+            }
+            let rawRisk: String? = if let risks = ask.targetRisks, index < risks.count { risks[index] } else { nil }
+            let risk = nonEmpty(rawRisk)
+            let key = BatchSlotKey(target: target, risk: risk)
+            if let existing = seen[key] {
+                mapping.append(existing)
+            } else {
+                let slot = unique.count
+                seen[key] = slot
+                unique.append((target, risk))
+                mapping.append(slot)
+            }
+        }
+        return (unique, mapping)
+    }
+
+    /// Ordered: done, target*, next_target*, target_0..N*, screen, risk. Only for fields the ask sets.
     static func verdictQuestions(_ ask: ReflexAsk) -> [JevNamedQuestion] {
+        verdictQuestions(ask, batchSlots: batchTargetSlots(ask).unique)
+    }
+
+    private static func verdictQuestions(
+        _ ask: ReflexAsk,
+        batchSlots: [(target: String, risk: String?)]
+    ) -> [JevNamedQuestion] {
         var questions: [JevNamedQuestion] = []
         if let doneWhen = nonEmpty(ask.doneWhen) {
             questions.append(JevNamedQuestion("done", .noul(instructions: "Is this true in `screen`: \(doneWhen)")))
@@ -54,6 +121,35 @@ public struct JevReflexes: Reflexes {
                 questions.append(JevNamedQuestion("target_count", .choice(
                     instructions: "How many things in `screen` match this description: \(target)?",
                     options: countOptions)))
+            }
+        }
+        if let nextTarget = nonEmpty(ask.nextTarget) {
+            questions.append(JevNamedQuestion("next_target", .box(instructions: "\(nextTarget) in `screen`")))
+            questions.append(JevNamedQuestion("next_target_visible", .noul(instructions: "Is \(nextTarget) visible in `screen`?")))
+            if ask.nextCount {
+                questions.append(JevNamedQuestion("next_target_count", .choice(
+                    instructions: "How many things in `screen` match this description: \(nextTarget)?",
+                    options: countOptions)))
+            }
+            if let nextRisk = nonEmpty(ask.nextRisk) {
+                questions.append(JevNamedQuestion("next_risk", .noul(instructions:
+                    "Would doing this send a message or email, delete or overwrite data, spend money, or post something publicly: \(nextRisk)?")))
+            }
+            if let nextDone = nonEmpty(ask.nextDoneWhen) {
+                questions.append(JevNamedQuestion("next_done", .noul(instructions: "Is this true in `screen`: \(nextDone)")))
+            }
+        }
+        for (slot, entry) in batchSlots.enumerated() {
+            questions.append(JevNamedQuestion("target_\(slot)", .box(instructions: "\(entry.target) in `screen`")))
+            questions.append(JevNamedQuestion("target_\(slot)_visible", .noul(instructions: "Is \(entry.target) visible in `screen`?")))
+            if ask.count {
+                questions.append(JevNamedQuestion("target_\(slot)_count", .choice(
+                    instructions: "How many things in `screen` match this description: \(entry.target)?",
+                    options: countOptions)))
+            }
+            if let risk = entry.risk {
+                questions.append(JevNamedQuestion("target_\(slot)_risk", .noul(instructions:
+                    "Would doing this send a message or email, delete or overwrite data, spend money, or post something publicly: \(risk)?")))
             }
         }
         if ask.screen {
