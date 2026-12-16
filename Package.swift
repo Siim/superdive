@@ -25,7 +25,7 @@ let package = Package(
             linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
                                            "-Xlinker", "Sources/Superdive/Info.plist"])]
         ),
-        // Headless runner over the same Pilot: run, point, listen, bench, bgcheck.
+        // Headless runner over the same Pilot: run, point, listen, bench, bgcheck, eval.
         .executableTarget(name: "superdive-cli", dependencies: ["SuperdiveCore", "SuperdiveMac"], swiftSettings: strict),
         // The measuring stick for background mode (`superdive bgcheck`): a tiny AppKit app that is only ever launched
         // without activation, and logs what reaches it. Wrapped into BackgroundFixture.app by bgcheck or bundle.sh.

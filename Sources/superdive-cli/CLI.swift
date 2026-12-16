@@ -17,6 +17,7 @@ struct CLI {
             case "bench": try await BenchCommand.run(Options(rest))
             case "listen": exit(try await ListenCommand.run(Options(rest)))
             case "bgcheck": exit(await BGCheckCommand.run(rest))
+            case "eval": exit(try await EvalCommand.run(rest))
             case "-h", "--help", "help": usage(status: 0)
             default: usage()
             }
@@ -38,6 +39,7 @@ struct CLI {
           bench [--samples N] [--click off]  Capture fps, then encode and Jev round trip at 768 and 1024 px, hit-test
                                              and click times (clicks only a pad of its own under the pointer)
         \(BGCheckCommand.usage)
+        \(EvalCommand.usage)
 
         Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
         """)
