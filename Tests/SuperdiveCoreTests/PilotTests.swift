@@ -148,6 +148,14 @@ import Testing
                            plans: [Plan(steps: [send, send])])
         _ = await rig.run("send it")
         #expect(rig.hands.actions.get().count == 1)
+
+        // The same for a Post click nothing judged risky (no label to read, a low risk score): it still counts as sent.
+        let post = Step(kind: .click, target: "the white Post button at the right of the composer",
+                        doneWhen: "the composer is empty")
+        let unflagged = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .found(obs, x: 0.5, y: 0.5, done: 0.93) },
+                                 plans: [Plan(steps: [post, post])])
+        _ = await unflagged.run("post it on X")
+        #expect(unflagged.hands.actions.get().count == 1)
     }
 
     @Test func loadingWaitsThenActs() async {

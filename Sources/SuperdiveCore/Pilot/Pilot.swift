@@ -676,9 +676,12 @@ public actor Pilot {
             }
             // The first re-plan keeps the task's effort; later ones may think harder.
             let effort = replans >= 2 ? (taskEffort ?? settings.replanEffort) : taskEffort
-            // For the trace: why, whatever led here (a step, a turn that broke off, the user taking over).
-            emit(.note("Re-planning: \(replan.reason)"))
-            emit(.note("Plan updated"))
+            // For the trace: why, whatever led here (a step, a turn that broke off, the user taking over), once a turn
+            // is left for it (`startTurn` stops at `maxTurns`).
+            if turns < settings.maxTurns {
+                emit(.note("Re-planning: \(replan.reason)"))
+                emit(.note("Plan updated"))
+            }
             current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
                                           effort: effort)
             plans += 1
@@ -1173,7 +1176,9 @@ public actor Pilot {
             } catch is Interrupted {
                 continue
             }
-            if risky { firedRisky = true }
+            // A click on a control that sends counts as sent whether or not it was judged risky (no label to read, a
+            // low risk score): a Stop never says "Nothing sent" after it, and a send planned again keeps its check.
+            if risky || Self.sends(target) { firedRisky = true }
             report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                    ground: located.groundTime, act: lastActDuration)
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
