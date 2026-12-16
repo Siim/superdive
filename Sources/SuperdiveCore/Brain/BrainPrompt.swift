@@ -99,6 +99,8 @@ public enum BrainPrompt {
     points. Make every drag at least 10 px long. Example: \
     {"kind":"drag","target":"the white canvas in the middle of the Sketch window","path":[[420,300],[560,380]]}
     - say: text = a short answer shown on screen.
+    - restyle: text = style change for Superdive's own on-screen text ("yellow on black", "white on #001f3f", \
+    "bigger", "smaller", "large", "size 18", "reset"). Never click Settings to restyle.
 
     TARGETS. A target is a literal, specific visual description of exactly one thing: its visible label text, \
     colour or icon, kind of control and region of the screen. Good: "the blue Send button at the top-right of the \

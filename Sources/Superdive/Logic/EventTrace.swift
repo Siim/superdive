@@ -51,6 +51,7 @@ enum EventTrace {
         case .venue(.background(let target)): return "venue background \(target.app.name) window \(target.windowID)"
         case .agentCursor(let point, let gesture): return "agent cursor \(gesture.rawValue) (\(Int(point.x)), \(Int(point.y)))"
         case .preview(let frame): return "preview \(describe(frame.displayFrame))"
+        case .textStyle(let style): return "text style: \(style.summary)"
         }
     }
 

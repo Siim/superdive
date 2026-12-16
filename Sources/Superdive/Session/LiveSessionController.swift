@@ -13,7 +13,9 @@ import class SuperdiveCore.URLSessionTransport
 import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.Grammar
 import protocol SuperdiveCore.HarnessBrain
+import struct SuperdiveCore.OnScreenTextStyle
 import protocol SuperdiveCore.Overhearing
 import enum SuperdiveCore.Outcome
 import class SuperdiveCore.Pilot
@@ -539,7 +541,8 @@ final class LiveSessionController: SessionController {
         await dropPlanAhead?.value
         var ran = false
         var ended: Outcome?
-        if !Task.isCancelled, let engine = await prepare(continuing: correcting, staysPaused: staysPaused),
+        let localOnly = !correcting && !staysPaused && Grammar.isRestyle(text)
+        if !Task.isCancelled, let engine = await prepare(continuing: correcting, staysPaused: staysPaused, localOnly: localOnly),
            !Task.isCancelled {
             relay.runStarted()
             ran = true
@@ -614,12 +617,18 @@ final class LiveSessionController: SessionController {
     /// Everything a run needs: the permissions, the Jev key, an engine for the current settings, screen capture,
     /// takeover and the user's app in front. Says why and returns nil when the task can't run. `staysPaused`: the run
     /// starts paused (`correct`), so nothing is brought to the front now and the app the task acts in stays the one
-    /// Resume brings back.
-    private func prepare(continuing: Bool, staysPaused: Bool = false) async -> Engine? {
+    /// Resume brings back. `localOnly`: a pure on-screen restyle command that changes only Superdive's own UI and
+    /// needs no screen capture, permissions, Jev key or external app in front.
+    private func prepare(continuing: Bool, staysPaused: Bool = false, localOnly: Bool = false) async -> Engine? {
         // Nothing acts on a locked Mac: say so, rather than fail later on blank frames.
         if ScreenLock.isLocked() {
             fail(ScreenLock.lockedMessage, setup: false, fresh: !continuing)
             return nil
+        }
+        if localOnly {
+            let engine = currentEngine(jevKey: keys.key(.jev))
+            await settings.pilotSetup.apply(to: engine.pilot)
+            return engine
         }
         if let missing = Permission.setupRows.first(where: { $0.isRequired && Permissions.status($0) != .granted }) {
             fail("Superdive needs \(missing.title) before it can act. Allow it in Setup.", setup: true, fresh: !continuing)
@@ -1030,6 +1039,8 @@ final class LiveSessionController: SessionController {
             }
         case .state(let state) where pausePending && ![.done, .failed, .stopped].contains(state):
             if let pilot = engine?.pilot { Task { await pilot.pause() } }
+        case .textStyle(let style):
+            if settings.app.textStyle != style { settings.app.textStyle = style }
         default:
             break
         }

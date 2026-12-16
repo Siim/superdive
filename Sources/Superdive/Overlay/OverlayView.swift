@@ -1,3 +1,4 @@
+import SuperdiveCore
 import SwiftUI
 
 /// Everything the overlay draws on one display. `screen` is the display's frame in global CG points;
@@ -20,7 +21,8 @@ struct OverlayView: View {
                     target: ScreenGeometry.local(annotation.rect, inScreen: screen),
                     label: annotation.label,
                     display: CGRect(origin: .zero, size: screen.size),
-                    shown: annotation.shown
+                    shown: annotation.shown,
+                    textStyle: model.textStyle
                 )
                 .id(annotation.id)
             }
@@ -72,12 +74,13 @@ struct TargetOutline: View {
     }
 }
 
-/// Point and teach mode: a persistent ring and a 13 pt label kept inside the display.
+/// Point and teach mode: a persistent ring and a styled callout label kept inside the display.
 struct PointAnnotation: View {
     let target: CGRect
     let label: String
     let display: CGRect
     let shown: Bool
+    var textStyle = OnScreenTextStyle()
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var labelSize = CGSize(width: 160, height: 28)
@@ -86,6 +89,16 @@ struct PointAnnotation: View {
 
     var body: some View {
         let strong = contrast == .increased
+        let resolved = textStyle.resolved(
+            defaultBackground: OnScreenTextStyle.defaultOverlayBackground,
+            defaultFontSize: OnScreenTextStyle.defaultOverlayFontSize
+        )
+        let labelMaxWidth = min(max(320, CGFloat(resolved.fontSize) * 24), max(display.width - 32, 320))
+        let labelFill: Color = if let background = resolved.backgroundColor {
+            background.swiftUIColor
+        } else {
+            Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: strong ? 1 : 0.96)
+        }
         let ring = AnnotationLayout.ring(around: target, display: display)
         let labelFrame = AnnotationLayout.label(size: labelSize, ring: ring, display: display)
         let shape = RoundedRectangle(cornerRadius: min(ring.width, ring.height) / 2, style: .continuous)
@@ -108,16 +121,15 @@ struct PointAnnotation: View {
                 .offset(x: ring.minX, y: ring.minY)
             Group {
                 Text(label)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
+                    .font(.system(size: CGFloat(resolved.fontSize), weight: .medium))
+                    .foregroundStyle(resolved.textColor.swiftUIColor)
+                    .lineLimit(3)
                     .multilineTextAlignment(.leading)
-                    .frame(maxWidth: 320, alignment: .leading)
+                    .frame(maxWidth: labelMaxWidth, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: strong ? 1 : 0.96)))
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(labelFill))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(HUDColor.warn.opacity(strong ? 1 : 0.6), lineWidth: 1))
                     .fixedSize()

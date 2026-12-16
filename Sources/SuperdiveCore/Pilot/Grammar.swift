@@ -8,6 +8,7 @@ public enum Command: Sendable, Equatable {
     case keys(KeyChord)
     case scroll(ScrollDirection)
     case point(String)
+    case restyle(TextStyleChange)
 
     /// The single step this command runs as.
     public var step: Step {
@@ -18,6 +19,7 @@ public enum Command: Sendable, Equatable {
         case .keys(let chord): Step(kind: .key, keys: chord.description)
         case .scroll(let direction): Step(kind: .scroll, direction: direction)
         case .point(let target): Step(kind: .point, target: target, text: target)
+        case .restyle(let change): Step(kind: .restyle, text: change.canonicalSpec)
         }
     }
 }
@@ -29,7 +31,10 @@ public enum Grammar {
         // Typed text keeps its case, so read it from the original before normalising.
         if let text = typedText(original) { return .type(text) }
         let text = normalize(original)
-        guard !text.isEmpty, !isCompound(text) else { return nil }
+        guard !text.isEmpty else { return nil }
+        // Restyle commands stay local (including compound color + background/size pairs like "text white and background navy").
+        if let style = restyle(text) { return .restyle(style) }
+        guard !isCompound(text) else { return nil }
         // Targets keep the user's casing: Jev matches label text literally.
         func target(_ rest: String) -> String? { Grammar.target(restoreCase(rest, from: original)) }
 
@@ -59,6 +64,12 @@ public enum Grammar {
             return target(rest).map(Command.point)
         }
         return nil
+    }
+
+    /// True when `request` parses deterministically as a local on-screen text restyle command.
+    public static func isRestyle(_ request: String) -> Bool {
+        if case .restyle = parse(request, apps: []) { return true }
+        return false
     }
 
     // MARK: - Pieces
@@ -153,6 +164,286 @@ public enum Grammar {
         ]
         let trimmed = text.replacingOccurrences(of: " of the page", with: "")
         return table.first { $0.0 == trimmed }?.1
+    }
+
+    // MARK: - On-screen text restyle
+
+    static func restyle(_ text: String) -> TextStyleChange? {
+        if let direct = restyleSingle(text) { return direct }
+        // Support two-part style combinations such as "change text to white and background to navy"
+        // or "make the text yellow on black and bigger". Reject if either part isn't a style change.
+        for joiner in [" and ", ", "] {
+            let parts = text.components(separatedBy: joiner).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { continue }
+            guard let first = restyleSingle(parts[0]) else { continue }
+            let leadVerb = restyleLeadVerb(of: parts[0])
+            let second = restyleSingle(parts[1])
+                ?? leadVerb.flatMap { restyleSingle("\($0) \(parts[1])") }
+                ?? restyleContinuation(parts[1])
+            guard let second else { continue }
+            return mergeStyle(first, second)
+        }
+        return nil
+    }
+
+    private static func mergeStyle(_ first: TextStyleChange, _ second: TextStyleChange) -> TextStyleChange {
+        var result = first
+        if second.resetAll { result.resetAll = true }
+        if second.textColor != .keep { result.textColor = second.textColor }
+        if second.backgroundColor != .keep { result.backgroundColor = second.backgroundColor }
+        if let size = second.size { result.size = size }
+        return result
+    }
+
+    private static func restyleLeadVerb(of text: String) -> String? {
+        for verb in ["make", "change", "set", "switch", "turn", "use"] where text.hasPrefix(verb + " ") {
+            return verb
+        }
+        return nil
+    }
+
+    private static func restyleContinuation(_ clause: String) -> TextStyleChange? {
+        if let size = TextStyleChange.parseSizeToken(clause) {
+            return TextStyleChange(size: size)
+        }
+        return restyleSingle("make \(clause)") ?? restyleSingle("change \(clause)")
+    }
+
+    private static func restyleSingle(_ text: String) -> TextStyleChange? {
+        if let reset = restyleReset(text) { return reset }
+        if let size = restyleSizeCommand(text) { return size }
+        if let used = restyleUse(text) { return used }
+        if let verb = restyleVerbCommand(text) { return verb }
+        return nil
+    }
+
+    private static func restyleReset(_ text: String) -> TextStyleChange? {
+        let resetAll: Set<String> = [
+            "reset style", "reset the style",
+            "reset text style", "reset the text style",
+            "reset text styling", "reset the text styling",
+            "reset on-screen text", "reset the on-screen text",
+            "reset on screen text", "reset the on screen text",
+            "reset on-screen text style", "reset the on-screen text style",
+            "reset overlay text", "reset the overlay text",
+            "reset overlay style", "reset the overlay style",
+            "reset hud text", "reset the hud text",
+            "restore text style", "restore the text style",
+            "restore default text style", "use default text style",
+            "default text style", "back to default text style",
+        ]
+        if resetAll.contains(text) { return .reset }
+
+        let resetBothColors: Set<String> = [
+            "reset colors", "reset the colors", "reset colours", "reset the colours",
+            "reset text colors", "reset the text colors", "reset text colours", "reset the text colours",
+            "default text colors", "default text colours",
+        ]
+        if resetBothColors.contains(text) {
+            return TextStyleChange(textColor: .reset, backgroundColor: .reset)
+        }
+
+        let resetTextColor: Set<String> = [
+            "reset text color", "reset the text color", "reset text colour", "reset the text colour",
+            "reset font color", "reset the font color", "reset font colour", "reset the font colour",
+            "default text color", "default text colour",
+        ]
+        if resetTextColor.contains(text) {
+            return TextStyleChange(textColor: .reset)
+        }
+
+        let resetBackground: Set<String> = [
+            "reset background", "reset the background",
+            "reset background color", "reset the background color",
+            "reset background colour", "reset the background colour",
+            "reset text background", "reset the text background",
+            "default background", "default background color", "default background colour",
+        ]
+        if resetBackground.contains(text) {
+            return TextStyleChange(backgroundColor: .reset)
+        }
+
+        let resetSize: Set<String> = [
+            "reset text size", "reset the text size",
+            "reset font size", "reset the font size",
+            "default text size", "default font size",
+        ]
+        if resetSize.contains(text) {
+            return TextStyleChange(size: .reset)
+        }
+        return nil
+    }
+
+    private static func restyleSizeCommand(_ text: String) -> TextStyleChange? {
+        let increase: Set<String> = [
+            "bigger text", "larger text", "bigger font", "larger font",
+            "increase text size", "increase the text size",
+            "increase font size", "increase the font size",
+            "increase on-screen text size", "increase the on-screen text size",
+        ]
+        if increase.contains(text) { return TextStyleChange(size: .bigger) }
+
+        let decrease: Set<String> = [
+            "smaller text", "smaller font",
+            "decrease text size", "decrease the text size",
+            "decrease font size", "decrease the font size",
+            "decrease on-screen text size", "decrease the on-screen text size",
+        ]
+        if decrease.contains(text) { return TextStyleChange(size: .smaller) }
+        return nil
+    }
+
+    private static func restyleUse(_ text: String) -> TextStyleChange? {
+        guard var rest = strip(text, prefixes: ["use "]) else { return nil }
+        for article in ["a ", "an ", "the "] where rest.hasPrefix(article) {
+            rest = String(rest.dropFirst(article.count)).trimmingCharacters(in: .whitespaces)
+        }
+        if rest == "default text" || rest == "default text style" || rest == "default style" {
+            return .reset
+        }
+        // "use yellow text on black", "use white on navy", "use yellow on black text"
+        if let pair = TextStyleChange.parseColorPair(rest) {
+            return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
+        }
+        // "use large text", "use extra large text", "use 18pt text", "use small font"
+        for suffix in [" on-screen text", " on screen text", " overlay text", " hud text", " reply text", " text", " font"]
+        where rest.hasSuffix(suffix) {
+            let head = String(rest.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            if let size = TextStyleChange.parseSizeToken(head) {
+                return TextStyleChange(size: size)
+            }
+            if let color = StyleColor(parsing: head) {
+                return TextStyleChange(textColor: .set(color))
+            }
+            return nil
+        }
+        // "use navy background", "use black background color"
+        for suffix in [" text background", " background color", " background colour", " background"]
+        where rest.hasSuffix(suffix) {
+            let head = String(rest.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            if ["default", "glass", "transparent", "clear"].contains(head) {
+                return TextStyleChange(backgroundColor: .reset)
+            }
+            if let color = StyleColor(parsing: head) {
+                return TextStyleChange(backgroundColor: .set(color))
+            }
+            return nil
+        }
+        return nil
+    }
+
+    private static func restyleVerbCommand(_ text: String) -> TextStyleChange? {
+        guard let afterVerb = strip(text, prefixes: ["make ", "change ", "set ", "switch ", "turn "]) else { return nil }
+
+        // Check specific subjects first (longest prefix wins).
+        let backgroundSubjects = [
+            "the on-screen text background color", "on-screen text background color",
+            "the on-screen text background colour", "on-screen text background colour",
+            "the on-screen text background", "on-screen text background",
+            "the text background color", "text background color",
+            "the text background colour", "text background colour",
+            "the text background", "text background",
+            "the overlay background color", "overlay background color",
+            "the overlay background colour", "overlay background colour",
+            "the overlay background", "overlay background",
+            "the hud background color", "hud background color",
+            "the hud background", "hud background",
+            "the reply background", "reply background",
+            "the background color", "background color",
+            "the background colour", "background colour",
+            "the background", "background",
+        ]
+        if let value = stripSubject(afterVerb, subjects: backgroundSubjects) {
+            if ["default", "back to default", "glass", "transparent", "clear"].contains(value) {
+                return TextStyleChange(backgroundColor: .reset)
+            }
+            if let color = StyleColor(parsing: value) {
+                return TextStyleChange(backgroundColor: .set(color))
+            }
+            return nil
+        }
+
+        let sizeSubjects = [
+            "the on-screen text size", "on-screen text size",
+            "the overlay text size", "overlay text size",
+            "the hud text size", "hud text size",
+            "the reply text size", "reply text size",
+            "the text size", "text size",
+            "the font size", "font size",
+        ]
+        if let value = stripSubject(afterVerb, subjects: sizeSubjects) {
+            if let size = TextStyleChange.parseSizeToken(value) {
+                return TextStyleChange(size: size)
+            }
+            return nil
+        }
+
+        let colorSubjects = [
+            "the on-screen text colors", "on-screen text colors",
+            "the on-screen text colours", "on-screen text colours",
+            "the on-screen text color", "on-screen text color",
+            "the on-screen text colour", "on-screen text colour",
+            "the overlay text color", "overlay text color",
+            "the overlay text colour", "overlay text colour",
+            "the text colors", "text colors", "the text colours", "text colours",
+            "the text color", "text color", "the text colour", "text colour",
+            "the font color", "font color", "the font colour", "font colour",
+        ]
+        if let value = stripSubject(afterVerb, subjects: colorSubjects) {
+            if ["default", "back to default"].contains(value) {
+                let plural = afterVerb.contains("colors") || afterVerb.contains("colours")
+                return plural
+                    ? TextStyleChange(textColor: .reset, backgroundColor: .reset)
+                    : TextStyleChange(textColor: .reset)
+            }
+            if let pair = TextStyleChange.parseColorPair(value) {
+                return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
+            }
+            if let color = StyleColor(parsing: value) {
+                return TextStyleChange(textColor: .set(color))
+            }
+            return nil
+        }
+
+        let generalSubjects = [
+            "the on-screen text", "on-screen text",
+            "the on screen text", "on screen text",
+            "the overlay text", "overlay text",
+            "the hud text", "hud text",
+            "the reply text", "reply text",
+            "the answer text", "answer text",
+            "the overlay labels", "overlay labels",
+            "the text", "text",
+            "the font", "font",
+        ]
+        if let value = stripSubject(afterVerb, subjects: generalSubjects) {
+            if ["default", "back to default"].contains(value) { return .reset }
+            if let pair = TextStyleChange.parseColorPair(value) {
+                return TextStyleChange(textColor: .set(pair.text), backgroundColor: .set(pair.background))
+            }
+            if let size = TextStyleChange.parseSizeToken(value) {
+                return TextStyleChange(size: size)
+            }
+            if let color = StyleColor(parsing: value) {
+                return TextStyleChange(textColor: .set(color))
+            }
+            return nil
+        }
+
+        return nil
+    }
+
+    private static func stripSubject(_ text: String, subjects: [String]) -> String? {
+        for subject in subjects {
+            guard text.hasPrefix(subject + " ") else { continue }
+            var rest = String(text.dropFirst(subject.count)).trimmingCharacters(in: .whitespaces)
+            for connector in ["to ", "into ", "be "] where rest.hasPrefix(connector) {
+                rest = String(rest.dropFirst(connector.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+            return rest.isEmpty ? nil : rest
+        }
+        return nil
     }
 
     static func unquote(_ text: String) -> String {

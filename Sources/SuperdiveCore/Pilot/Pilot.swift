@@ -105,6 +105,8 @@ public actor Pilot {
     /// The say text of a contingency branch that ran for the step in progress. Held like the plan's own say steps and
     /// reported only once the retried step was seen to work (`finished`).
     private var branchSaid: String?
+    /// Feedback from a `restyle` step (applied summary or WCAG contrast rejection).
+    private var restyleReply: (message: String, rejected: Bool)?
     /// The step in progress re-plans to have the Brain locate its target on a sharp look (a Brain-planned target Jev
     /// couldn't find, several things matching it, or the opposite control found): that re-plan doesn't use up
     /// `maxReplans` (`execute`). Set only under `maxLocateAsks`; cleared before each step.
@@ -220,6 +222,13 @@ public actor Pilot {
     public func update(instructions: String?) {
         let trimmed = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.instructions = trimmed?.isEmpty == false ? trimmed : nil
+    }
+
+    /// The current on-screen text style (Settings), kept in sync so relative restyles ("bigger", color-only) build on it.
+    public private(set) var textStyle = OnScreenTextStyle()
+
+    public func update(textStyle: OnScreenTextStyle) {
+        self.textStyle = textStyle
     }
 
     public var isRunning: Bool { current != nil }
@@ -668,6 +677,7 @@ public actor Pilot {
         var index = 0, replans = 0
         var reply: String?
         var turnSaid: String?
+        var restyleFallbackReply: String?
         /// Whether the last step that acted was seen to work on screen (`confirms`). Each turn starts from a screen
         /// the Brain has seen, so verified unless a done condition is `unmet`. The reply and the say steps' text, all
         /// written before any step ran, are held until the plan ends and shown only then (`finished`).
@@ -684,7 +694,9 @@ public actor Pilot {
             let turn = current
             switch try await waitOn(turn, { try await turn.item(at: index, until: $0) }) {
             case .end(let turnReply, let more):
-                if let said = turnSaid { reply = said } else if let turnReply { reply = turnReply }
+                if let said = turnSaid { reply = said }
+                else if let turnReply { reply = turnReply }
+                else if let fallback = restyleFallbackReply { reply = fallback }
                 guard more else {
                     return try await finished(reply, verified: verified, unmet: unmet, condition: unmetCondition)
                 }
@@ -692,6 +704,7 @@ public actor Pilot {
                 if !verified { reply = nil }
                 // The Brain asked for another look once these steps verified: a continuation turn on the new screen.
                 turnSaid = nil
+                restyleFallbackReply = nil
                 emit(.note("Looking again"))
                 current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort)
                 plans += 1
@@ -713,8 +726,16 @@ public actor Pilot {
                 switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
                 case .done:
                     emit(.stepFinished(index: index))
-                    history.append("Done: \(step.summary)")
-                    if step.kind != .say { workedSteps.append(step.summary) }
+                    let rejectedRestyle = restyleReply?.rejected == true
+                    if rejectedRestyle, let restyled = restyleReply {
+                        history.append("Restyle rejected: \(restyled.message)")
+                        turnSaid = restyled.message
+                    } else {
+                        history.append("Done: \(step.summary)")
+                        if step.kind != .say { workedSteps.append(step.summary) }
+                        if let restyled = restyleReply { restyleFallbackReply = restyled.message }
+                    }
+                    restyleReply = nil
                     // Held like the reply: the steps after it may be the ones meant to produce what it says.
                     if step.kind == .say { turnSaid = step.text }
                     if let said = branchSaid { turnSaid = said }
@@ -722,7 +743,7 @@ public actor Pilot {
                     let confirmed = Self.confirms(step)
                     verified = confirmed ?? verified
                     // A step that acted, or saw its own doneWhen: the condition the screen didn't show is behind it.
-                    if confirmed == true || ![.say, .point, .wait].contains(step.kind) {
+                    if confirmed == true || ![.say, .point, .wait, .restyle].contains(step.kind) {
                         unmet = nil
                         unmetCondition = nil
                     }
@@ -784,6 +805,7 @@ public actor Pilot {
             userDirected = false
             index = 0
             turnSaid = nil
+            restyleFallbackReply = nil
             verified = unmet == nil
         }
     }
@@ -830,7 +852,7 @@ public actor Pilot {
     /// waited for it.
     static func confirms(_ step: Step) -> Bool? {
         switch step.kind {
-        case .say: nil
+        case .say, .restyle: nil
         case .point, .openApp: step.doneWhen != nil ? true : nil
         default: step.doneWhen != nil
         }
@@ -851,6 +873,7 @@ public actor Pilot {
     /// scrolling down up to twice.
     private func runStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         branchSaid = nil
+        restyleReply = nil
         locateAsk = false
         var result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         guard case .blocked = result else { return result }
@@ -1010,6 +1033,8 @@ public actor Pilot {
         case .say:
             // Shown once its plan or contingency ends, and only when the last step that acted was seen to work.
             return .done
+        case .restyle:
+            return restyleStep(step)
         case .wait:
             return try await waitUntil(step.doneWhen, timeout: settings.waitTimeout,
                                        failure: "Waited too long for \(step.doneWhen ?? "the screen")")
@@ -1053,6 +1078,23 @@ public actor Pilot {
             return try await targetStep(step, explicitOnly: explicitOnly)
         case .drag:
             return try await dragStep(step, explicitOnly: explicitOnly)
+        }
+    }
+
+    /// Applies a `restyle` step directly to Superdive's own on-screen text style without clicking anything on screen.
+    private func restyleStep(_ step: Step) -> StepResult {
+        guard let spec = step.text, let change = TextStyleChange.parse(spec) else {
+            return .replan("Couldn't read the requested text style.")
+        }
+        switch textStyle.applying(change) {
+        case .success(let updated):
+            textStyle = updated
+            emit(.textStyle(updated))
+            restyleReply = (updated.describeApplied(change), false)
+            return .done
+        case .failure(let error):
+            restyleReply = (error.description, true)
+            return .done
         }
     }
 
@@ -2907,7 +2949,7 @@ public actor Pilot {
         case .key: .key
         case .scroll: .scroll
         case .openApp: .openApp
-        case .wait, .say: .wait
+        case .wait, .say, .restyle: .wait
         }
     }
 

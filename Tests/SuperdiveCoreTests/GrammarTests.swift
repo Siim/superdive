@@ -59,6 +59,55 @@ import Testing
         #expect(Grammar.parse("press the Continue button", apps: apps) == .click(target: "the Continue button", kind: .click))
     }
 
+    @Test(arguments: [
+        ("make the text yellow on black", TextStyleChange(textColor: .set(.yellow), backgroundColor: .set(.black))),
+        ("change text to white on navy", TextStyleChange(textColor: .set(.white), backgroundColor: .set(.navy))),
+        ("make text bigger", TextStyleChange(size: .bigger)),
+        ("make the text bigger", TextStyleChange(size: .bigger)),
+        ("make the text smaller", TextStyleChange(size: .smaller)),
+        ("use large text", TextStyleChange(size: .preset(.large))),
+        ("use extra large text", TextStyleChange(size: .preset(.extraLarge))),
+        ("set text size to 20pt", TextStyleChange(size: .points(20))),
+        ("reset text style", .reset),
+        ("reset the text color", TextStyleChange(textColor: .reset)),
+        ("reset background color", TextStyleChange(backgroundColor: .reset)),
+        ("make the text yellow", TextStyleChange(textColor: .set(.yellow))),
+        ("change the text colour to cyan", TextStyleChange(textColor: .set(.cyan))),
+        ("change background to navy", TextStyleChange(backgroundColor: .set(.navy))),
+        ("make the background black", TextStyleChange(backgroundColor: .set(.black))),
+        ("change text to white and background to navy", TextStyleChange(textColor: .set(.white), backgroundColor: .set(.navy))),
+        ("make the text #ffff00 on #000000", TextStyleChange(textColor: .set(StyleColor(hex: "#FFFF00")!), backgroundColor: .set(StyleColor(hex: "#000000")!))),
+    ])
+    func parsesRestyleCommands(request: String, expected: TextStyleChange) {
+        #expect(Grammar.parse(request, apps: apps) == .restyle(expected))
+        #expect(Grammar.isRestyle(request))
+    }
+
+    @Test func restyleGrammarRejectsInvalidAndAppSpecificRequestsAndFlagsLowContrast() {
+        for invalid in [
+            "make the text unicorn on black",
+            "make the text in Notes bigger",
+            "change the text in this email to blue",
+            "make the text bold",
+            "set text size to banana",
+            "make the text yellow on black and open Safari",
+        ] {
+            #expect(Grammar.parse(invalid, apps: apps) == nil, "\(invalid)")
+        }
+
+        // Low-contrast pairs parse locally so Pilot rejects them fast with a WCAG AA contrast explanation.
+        for lowContrast in ["make the text yellow on white", "make the text dark grey on black"] {
+            guard case .restyle(let change)? = Grammar.parse(lowContrast, apps: apps) else {
+                Issue.record("Expected Grammar to parse \(lowContrast)")
+                continue
+            }
+            guard case .failure = OnScreenTextStyle().applying(change) else {
+                Issue.record("Expected WCAG contrast check to reject \(lowContrast)")
+                continue
+            }
+        }
+    }
+
     @Test func appMatcher() {
         #expect(AppMatcher.match("chrome", in: apps) == "Google Chrome")
         #expect(AppMatcher.match("SAFARI.app", in: apps) == "Safari")

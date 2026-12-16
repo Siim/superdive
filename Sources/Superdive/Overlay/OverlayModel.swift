@@ -3,6 +3,7 @@ import Observation
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import enum SuperdiveCore.Outcome
+import struct SuperdiveCore.OnScreenTextStyle
 
 /// What the overlay draws, in global CG points. Driven by Pilot events.
 @MainActor
@@ -25,6 +26,8 @@ final class OverlayModel {
 
     private(set) var target: Target?
     private(set) var annotation: Annotation?
+    /// Current on-screen text style applied to overlay callout labels.
+    var textStyle = OnScreenTextStyle()
 
     var isEmpty: Bool { target == nil && annotation == nil }
 
@@ -57,6 +60,8 @@ final class OverlayModel {
             if state != .done && state != .idle { fadeAnnotation() }
         case .outcome(.failed), .outcome(.stopped):
             fadeAnnotation()
+        case .textStyle(let style):
+            textStyle = style
         default:
             break
         }
