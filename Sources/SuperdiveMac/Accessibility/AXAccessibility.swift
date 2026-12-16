@@ -469,12 +469,14 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     private func elementAtPosition(_ point: CGPoint) -> AXUIElement? {
-        // Without the window list, whether Superdive's own window is at the point is unknown: no hit-test (fail closed).
-        guard point.x.isFinite, point.y.isFinite,
-              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        // The displays first, so the window list is read as close to the hit-test as can be. Without it, whether
+        // Superdive's own window is at the point is unknown: no hit-test (fail closed).
+        let screens = Self.screens()
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return nil }
         let root: AXUIElement
-        switch Self.hitTestTarget(at: point, in: windows, ownPID: AX.ownPID, screens: Self.screens()) {
+        switch Self.hitTestTarget(at: point, in: windows, ownPID: AX.ownPID, screens: screens) {
         case .systemWide:
             root = systemWide
         case .application(let pid):
