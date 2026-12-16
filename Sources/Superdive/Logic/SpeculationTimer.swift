@@ -1,12 +1,13 @@
 import Foundation
+import enum SuperdiveCore.SpeculationPrefix
 
 /// When to plan a spoken request ahead (`Pilot.prepare`): once its partial transcript has stayed the same for 250 ms
-/// while no task runs. `Pilot.run` then adopts the plan when the committed sentence matches. Pure: time is passed in,
-/// as in `StatusDebouncer`, so tests drive it without a clock.
+/// while no task runs. `Pilot.run` then adopts the plan when the committed sentence matches or extends the prefix.
+/// Pure: time is passed in, as in `StatusDebouncer`, so tests drive it without a clock.
 struct SpeculationTimer {
     static let window: Duration = .milliseconds(250)
-    /// The Pilot plans ahead only from three words, so shorter partials aren't worth a trip to it.
-    static let minimumWords = 3
+    /// General partials need three words; 2-word app-opening prefixes ("open Numbers") are also eligible (`SpeculationPrefix`).
+    static let minimumWords = SpeculationPrefix.minimumWords
 
     /// The partial waiting out the window, and when it may go.
     private(set) var pending: String?
@@ -15,15 +16,27 @@ struct SpeculationTimer {
     private var prepared: String?
 
     /// A partial transcript arrived. Different words restart the wait; the same words keep it.
-    mutating func heard(_ partial: String, at now: ContinuousClock.Instant) {
+    /// Returns `true` when the new partial contradicts the partial already handed out to prepare, so callers can drop
+    /// the stale speculative plan immediately without waiting for commit.
+    @discardableResult
+    mutating func heard(_ partial: String, at now: ContinuousClock.Instant) -> Bool {
         let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text != pending else { return }
-        guard text != prepared, text.split(whereSeparator: \.isWhitespace).count >= Self.minimumWords else {
+        let contradicted: Bool
+        if let prepared, !text.isEmpty, SpeculationPrefix.relation(prefix: prepared, committed: text) == .contradiction {
+            self.prepared = nil
+            contradicted = true
+        } else {
+            contradicted = false
+        }
+        guard text != pending else { return contradicted }
+        let sameAsPrepared = prepared.map { SpeculationPrefix.relation(prefix: $0, committed: text) == .exact } ?? false
+        guard !sameAsPrepared, SpeculationPrefix.isEligiblePartial(text) else {
             cancel()
-            return
+            return contradicted
         }
         pending = text
         deadline = now + Self.window
+        return contradicted
     }
 
     /// Call at or after `deadline`. The partial to prepare, when it stayed the same long enough and no task runs.
