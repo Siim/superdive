@@ -23,6 +23,9 @@ public enum CodexTransport: Sendable, Equatable {
 /// environment context carries the date); otherwise it is let go and the session starts cold.
 public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated let kind = HarnessKind.codex
+    public var supportsStreaming: Bool {
+        get async { (try? await usesAppServer()) ?? false }
+    }
     public nonisolated let model: String
     public nonisolated let effort: String
     public nonisolated var sessionFingerprint: BrainSessionFingerprint {
@@ -133,7 +136,7 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
         do {
             try ClaudeCodeBrain.checkModel(model)
             guard try await usesAppServer() else { return try await planWithExecDetailed(request) }
-            let session = try await openSession()
+            let session = try await openSession(effort: request.effort)
             do {
                 let plan = try await ClaudeCodeBrain.collect(session.turn(request), missingEnd: CodexSession.missingEndLine)
                 await session.drainTelemetry(within: .milliseconds(250))
@@ -154,10 +157,16 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     /// A session on the warm spare thread (or a new thread) of the shared app-server, or the burst wrapper over
     /// `codex exec` when the CLI has no app-server. When Codex can't start, every turn fails with why.
     public func open() async -> any BrainSession {
+        await open(effort: nil)
+    }
+
+    /// A session configured for `effort` (reusing the warm spare thread when `effort` is nil or matches the Brain's
+    /// default, or starting a fresh thread on the shared app-server at `effort`).
+    public func open(effort requested: String?) async -> any BrainSession {
         do {
             try ClaudeCodeBrain.checkModel(model)
             guard try await usesAppServer() else { return OneShotSession(brain: self) }
-            return try await openSession()
+            return try await openSession(effort: requested)
         } catch {
             let mapped = HarnessErrors.map(error, kind: kind)
             return FailedBrainSession(error: mapped as? SuperdiveError ?? .brain("\(kind.label) couldn't be started."))
@@ -165,25 +174,31 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     }
 
     /// A session on the warm spare thread, or on a new thread, starting the app-server first when it isn't running (or
-    /// died). Either way a replacement spare starts `refillDelay` later.
-    public func openSession() async throws -> CodexSession {
+    /// died). Either way a replacement spare starts `refillDelay` later when the spare was consumed.
+    public func openSession(effort requested: String? = nil) async throws -> CodexSession {
         try ClaudeCodeBrain.checkModel(model)
-        if let warm = await takeSpare() {
-            await warm.markUsedWarmSpare()
-            lastPlanUsedWarmSpare = true
+        let targetEffort = requested.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
+        if targetEffort == effort {
+            if let warm = await takeSpare() {
+                await warm.markUsedWarmSpare()
+                lastPlanUsedWarmSpare = true
+                refillSoon()
+                return warm
+            }
+            lastPlanUsedWarmSpare = false
+            let session = try await startSession(effort: effort)
             refillSoon()
-            return warm
+            return session
         }
         lastPlanUsedWarmSpare = false
-        let session = try await startSession()
-        refillSoon()
-        return session
+        return try await startSession(effort: targetEffort)
     }
 
-    private func startSession() async throws -> CodexSession {
+    private func startSession(effort sessionEffort: String? = nil) async throws -> CodexSession {
         let server = try await appServer()
         do {
-            return try await CodexSession.open(on: server, model: model, effort: effort, timeout: timeout, maxSteps: maxSteps)
+            return try await CodexSession.open(on: server, model: model, effort: sessionEffort ?? effort,
+                                               timeout: timeout, maxSteps: maxSteps)
         } catch {
             if case ProcessFailure.notFound = error { // moved or uninstalled: look again next time
                 executable = nil
@@ -321,9 +336,10 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
         }
         let lastMessageFile = workspace.io.appendingPathComponent("last-message.json")
         let prompt = BrainPrompt.user(for: request, screenshotAttached: imageFile != nil, imageSize: imageSize)
+        let targetEffort = request.effort.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
         let processRequest = ProcessRequest(
             executable: executable,
-            arguments: Self.arguments(model: model, effort: effort, cwd: workspace.cwd, schemaFile: schemaFile,
+            arguments: Self.arguments(model: model, effort: targetEffort, cwd: workspace.cwd, schemaFile: schemaFile,
                                       lastMessageFile: lastMessageFile, imageFile: imageFile),
             environment: environment, workingDirectory: workspace.cwd, stdin: Data(prompt.utf8), timeout: timeout)
         let result: ProcessResult

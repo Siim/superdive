@@ -489,7 +489,8 @@ import Testing
 
         let review = try #require(records.first { $0.kind == .review })
         #expect(review.stepKind == .type)
-        #expect(review.confirmMode == .countdown)
+        // Typing a risky newline in Mail on a "write" request triggers off-scope / recipient explicit review.
+        #expect(review.confirmMode == .explicit)
         #expect(review.reviewResult == .approved)
         #expect((review.waitMs ?? 0) >= 20)
         #expect(review.appClass == .appKit)

@@ -224,6 +224,7 @@ public enum BrainPrompt {
         if let preferences = instructionsSection(request.instructions) { sections.append(preferences) }
         if let memory = memorySection(request.memory) { sections.append(memory) }
         if case .background(let target) = request.venue { sections.append(backgroundSection(target)) }
+        if let route = routeContextSection(request.routeContext) { sections.append(route) }
         if let recentUser = recentUserSection(request.recent) { sections.append(recentUser) }
         if let recent = recentSection(request.recent) { sections.append(recent) }
         sections += screenSections(request.observation, venue: request.venue,
@@ -244,7 +245,8 @@ public enum BrainPrompt {
     /// A follow-up message on a session that already has the task and earlier context: only what changed.
     /// `newHistory` holds the lines added since the last message; `heard` is nil unless it changed.
     public static func followUp(for request: BrainRequest, newHistory: [HistoryEntry], heard: String?, taskChanged: Bool,
-                                screenshotAttached: Bool, imageSize: CGSize? = nil) -> String {
+                                screenshotAttached: Bool, imageSize: CGSize? = nil,
+                                routeContext: RouteContext? = nil) -> String {
         var sections: [String] = []
         if taskChanged { sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters)) }
         if case .background(let target) = request.venue { sections.append(backgroundSection(target)) }
@@ -259,6 +261,7 @@ public enum BrainPrompt {
             }
             sections.append(continuation)
         }
+        if let route = routeContextSection(routeContext) { sections.append(route) }
         sections += screenSections(request.observation, venue: request.venue,
                                    missing: "No new observation of the screen is available.",
                                    imageSize: screenshotAttached ? imageSize : nil)
@@ -480,6 +483,20 @@ public enum BrainPrompt {
         \(fence(lines.joined(separator: "\n"), tag: "user_memory"))
         </user_memory>
         """
+    }
+
+    /// Fast-path Jev Router classification hint (intent, target app, complexity), when known before this turn starts.
+    /// `targetApp` comes from installed app names and is defanged like any line outside a fence.
+    static func routeContextSection(_ route: RouteContext?) -> String? {
+        guard let route else { return nil }
+        var parts = ["intent: \(route.intent.rawValue)"]
+        if let app = route.targetApp.map({ untrustedLine($0, limit: 120) }), !app.isEmpty {
+            parts.append("target app: \(app)")
+        }
+        if let complexity = route.complexity {
+            parts.append("complexity: \(complexity.rawValue)")
+        }
+        return "Router context (hint from fast classifier): " + parts.joined(separator: ", ")
     }
 
     static let maxRecentSteps = 8
