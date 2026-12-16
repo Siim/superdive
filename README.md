@@ -26,6 +26,7 @@ Simple commands ("open Safari", "click Compose", "scroll down", "press command N
 - Press Stop or Escape twice (within 1.0 seconds) to stop, at any moment. Talk never stops a task: with the open mic, the default voice mode, it mutes or unmutes; with push to talk it starts listening (during a task it pauses the task for a spoken correction) and, pressed again, sends what you said.
 - Sending, deleting, paying and posting wait for your OK on a review card. If you turn on the countdown (Settings › Staying in control), a card goes ahead when the countdown ends unless you cancel; [Safety](docs/safety.md#review-rules) lists the cards that always wait. In terminals, password managers and System Settings every click, key press and typed text waits for your explicit OK.
 - Superdive never reads or types into password fields, and pauses while one is active.
+- In background mode (optional, off by default in Settings › Background mode): only input in that app pauses Superdive, the HUD's Stop button always works, and Superdive never types into the app you're in.
 - Screen frames and audio stay in memory. The one exception is when Superdive has to run Codex through `codex exec` (a Codex without `app-server`, or when the check for it fails): the screenshot then goes in a private temporary file that is deleted when Codex returns.
 - The Brain runs through your own signed-in Claude Code, Codex or Antigravity, so its data and training settings are your account's. See [Privacy](docs/privacy.md).
 

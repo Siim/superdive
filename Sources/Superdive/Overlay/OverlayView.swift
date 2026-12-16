@@ -11,25 +11,57 @@ struct OverlayView: View {
     let screen: CGRect
     /// All displays, so an annotation or drawing is drawn only on the one that holds it.
     let screens: [CGRect]
+    /// Optional accessibility overrides for deterministic snapshot tests (nil reads SwiftUI's environment).
+    var reduceMotionOverride: Bool? = nil
+    var increasedContrastOverride: Bool? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let localDisplay = CGRect(origin: .zero, size: screen.size)
         ZStack(alignment: .topLeading) {
             Color.clear
-            ForEach(model.drawings) { entry in
-                if holds(entry.drawing.bounds) {
-                    OverlayDrawingView(
-                        drawing: localDrawing(entry.drawing),
-                        display: localDisplay,
-                        isHovered: model.hoveredDrawingID == entry.id,
-                        onTextSize: { size in model.setMeasuredTextSize(size, for: entry.id) }
-                    )
-                    .id(entry.id)
-                    .transition(.opacity)
+            if !model.drawings.isEmpty {
+                ZStack(alignment: .topLeading) {
+                    ForEach(model.drawings) { entry in
+                        if holds(entry.drawing.bounds) {
+                            OverlayDrawingView(
+                                drawing: localDrawing(entry.drawing),
+                                display: localDisplay,
+                                isHovered: model.hoveredDrawingID == entry.id,
+                                onTextSize: { size in model.setMeasuredTextSize(size, for: entry.id) }
+                            )
+                            .id(entry.id)
+                            .transition(.opacity)
+                        }
+                    }
                 }
+                .animation(reduceMotion ? .easeOut(duration: 0.1) : .easeOut(duration: 0.14), value: model.drawings.map(\.id))
             }
-            if let target = model.target {
+            if let clip = model.clipRegion {
+                let localClip = VisibleRegionShape.localRects(from: clip, inScreen: screen)
+                if !localClip.isEmpty {
+                    ZStack(alignment: .topLeading) {
+                        Color.clear
+                        if let target = model.target {
+                            TargetOutline(rect: ScreenGeometry.local(target.rect, inScreen: screen), shown: target.shown)
+                                .id(target.id)
+                        }
+                        if let cursor = model.agentCursor {
+                            AgentCursorView(
+                                point: ScreenGeometry.local(cursor.point, inScreen: screen),
+                                gesture: cursor.gesture,
+                                actionID: cursor.id,
+                                shown: cursor.shown,
+                                reduceMotionOverride: reduceMotionOverride,
+                                increasedContrastOverride: increasedContrastOverride
+                            )
+                            .transition(.opacity)
+                        }
+                    }
+                    .frame(width: screen.width, height: screen.height, alignment: .topLeading)
+                    .clipShape(VisibleRegionShape(rects: localClip))
+                }
+            } else if let target = model.target {
                 TargetOutline(rect: ScreenGeometry.local(target.rect, inScreen: screen), shown: target.shown)
                     .id(target.id)
             }
@@ -45,7 +77,6 @@ struct OverlayView: View {
             }
         }
         .frame(width: screen.width, height: screen.height, alignment: .topLeading)
-        .animation(reduceMotion ? .easeOut(duration: 0.1) : .easeOut(duration: 0.14), value: model.drawings.map(\.id))
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

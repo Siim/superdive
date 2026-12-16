@@ -1,6 +1,6 @@
 # Background mode: Superdive's own cursor
 
-Status: BG1-BG4 built (the fixture and `superdive bgcheck`, the Core types and `BackgroundPolicy`, `WindowEyes`, `ScopedAccessibility`); background mode stays off and the Pilot doesn't use it until BG7. The design rests on three probes run on this Mac on 2026-12-15 (AX, events, see; code in `/tmp/sd-bg-probe/`) and on the repo at `feat/skyclone-v1` (1adf2ca plus the working tree). Where BG1's fixture measured otherwise, "What BG1-BG4 found" below supersedes the text.
+Status: BG1-BG4, BG9 and BG10 built (the fixture and `superdive bgcheck`, the Core types and `BackgroundPolicy`, `WindowEyes`, `ScopedAccessibility`, the clipped `AgentCursor` overlay and HUD background copy/preview/bring-forward card, and Settings/Setup/docs); background mode stays off by default (`PilotSettings.backgroundModeEnabled = false`) and the Pilot wires background venues in BG7. The design rests on three probes run on this Mac on 2026-12-15 (AX, events, see; code in `/tmp/sd-bg-probe/`) and on the repo at `feat/skyclone-v1` (1adf2ca plus the working tree). Where BG1's fixture measured otherwise, "What BG1-BG4 found" below supersedes the text.
 
 Every claim below is tagged:
 - **[measured]**: a probe measured it on this Mac.
@@ -582,13 +582,13 @@ Live check:
 Blocked by: BG7.
 
 Build:
-- Settings: "Work in the background when possible" (off by default until BG11 passes), "Use private event routing for clicks", and a per-app "Always in front" list that defaults to game-category apps and Screen Sharing.
-- Setup: a short line on what background mode can't do.
+- Settings (`PilotSettings`): `backgroundModeEnabled` ("Work in the background when possible", off by default), `allowPrivateBackgroundClicks` ("Use private event routing for clicks", off by default), and `alwaysInFrontApps` (user-editable "Always in front" list of bundle IDs or app names, `[]` by default; sensitive apps, games and remote displays/Screen Sharing always stay in front via `AppClass.classify`).
+- Setup: a short line on what background mode can't do (`SetupCopy.backgroundNote`).
 - README "Staying in control":
   - in the background, only input in that app pauses Superdive
   - the HUD's Stop button always works
   - Superdive never types into the app you're in
-- Spec: move "acting in the background" out of "Out of scope".
+- User guide: Background mode section and Settings table row.
 
 Acceptance: settings round-trip, and older saved settings decode with the new keys at their defaults (`PilotSettings.init(from:)`).
 

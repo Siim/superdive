@@ -14,9 +14,26 @@ struct ReviewSummary: Equatable, Sendable {
     var title: String
     /// "Send email"
     var approve: String
+    /// "Cancel" for risky steps, "Not now" for bring-forward cards.
+    var cancel: String = "Cancel"
     /// "Sending" (as in "Sending in 8s")
     var countdownVerb: String
     var rows: [Row]
+
+    /// The explicit bring-forward card shown when a background step cannot run behind the user's windows.
+    /// Never counts down; an unanswered card declines.
+    static func bringForward(step: Step, app: String, reason: String) -> ReviewSummary {
+        ReviewSummary(
+            title: HUDCopy.bringForwardTitle(app: app, reason: reason),
+            approve: "Bring forward",
+            cancel: "Not now",
+            countdownVerb: "",
+            rows: [
+                Row(label: "In", value: app),
+                Row(label: "Action", value: step.summary),
+            ]
+        )
+    }
 
     static let previewLimit = 140
     /// The row for a recipient the plan typed, when the screen's recipient field couldn't be read.

@@ -20,6 +20,7 @@ struct SettingsView: View {
             brainSection
             jevSection
             controlSection
+            backgroundSection
             listeningSection
             soundTriggersSection
             onScreenTextSection
@@ -149,6 +150,23 @@ struct SettingsView: View {
             Text(approvalIsCountdown.wrappedValue
                  ? "Escape, Cancel or touching the mouse stops the countdown. Steps in a re-plan, deleting several files, Terminal, password managers and System Settings always ask."
                  : "Superdive shows what it's about to do and waits for you. Return never approves. \(settings.app.cursorSpeed.detail)")
+        }
+    }
+
+    // MARK: Background mode
+
+    private var backgroundSection: some View {
+        Section {
+            Toggle("Work in the background when possible", isOn: $settings.pilot.backgroundModeEnabled)
+                .help("Act in another app's window behind yours using Accessibility, so you keep your pointer and keyboard.")
+            Toggle("Use private event routing for clicks", isOn: $settings.pilot.allowPrivateBackgroundClicks)
+                .disabled(!settings.pilot.backgroundModeEnabled)
+                .help("Allow background clicks on native controls without Accessibility press, after the launch self-test passes.")
+            AlwaysInFrontEditor(apps: $settings.pilot.alwaysInFrontApps)
+        } header: {
+            Text("Background mode")
+        } footer: {
+            Text("Off by default. Sensitive apps, games and Screen Sharing always stay in front. Steps that need the app in front (right-click, drag, hover, menus, or document shortcuts like Save and Undo) ask before bringing it forward.")
         }
     }
 
@@ -627,5 +645,58 @@ private struct StandingRuleRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// User-editable list of bundle IDs or app names that always run in front even when background mode is on.
+struct AlwaysInFrontEditor: View {
+    @Binding var apps: [String]
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent("Always in front") {
+                HStack(spacing: 6) {
+                    TextField("App name or bundle ID", text: $draft, prompt: Text("e.g. Safari or com.example.app"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(addDraft)
+                        .accessibilityLabel("Always in front app name or bundle ID")
+                    Button("Add", action: addDraft)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .help("Bundle IDs or app names that always run in front, even with background mode enabled.")
+            if !apps.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(apps, id: \.self) { app in
+                        HStack(spacing: 8) {
+                            Text(app)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Button {
+                                apps = AlwaysInFrontList.removing(app, from: apps)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove \(app)")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.quaternary.opacity(0.5)))
+                    }
+                }
+            }
+        }
+    }
+
+    private func addDraft() {
+        let updated = AlwaysInFrontList.adding(draft, to: apps)
+        apps = updated
+        draft = ""
     }
 }

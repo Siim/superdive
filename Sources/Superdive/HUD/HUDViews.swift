@@ -272,9 +272,21 @@ struct HUDStrip: View {
                 HUDPillButton(title: "Resume", tone: .primary,
                               help: "Look at the screen again, then continue") { model.resume() }
             case .done:
+                if let showTitle = model.showBackgroundAppTitle {
+                    HUDPillButton(title: showTitle, tone: .primary,
+                                  help: "Bring \(model.backgroundTarget?.app.name ?? "the app") to the front") {
+                        model.showBackgroundApp()
+                    }
+                }
                 HUDPillButton(title: "Dismiss") { model.dismiss() }
             case .failed:
                 if model.card != .failure {
+                    if let showTitle = model.showBackgroundAppTitle {
+                        HUDPillButton(title: showTitle,
+                                      help: "Bring \(model.backgroundTarget?.app.name ?? "the app") to the front") {
+                            model.showBackgroundApp()
+                        }
+                    }
                     HUDPillButton(title: "Try again", tone: .primary) { model.tryAgain() }
                 }
                 HUDIconButton(systemName: "xmark", label: "Dismiss") { model.dismiss() }
@@ -461,6 +473,18 @@ struct PlanCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Request: \(request)")
             }
+            if let target = model.backgroundTarget, let showTitle = model.showBackgroundAppTitle {
+                HStack(spacing: 8) {
+                    Text(HUDCopy.workingInBackground(app: target.app.name))
+                        .font(.system(size: 12))
+                        .foregroundStyle(HUDColor.muted)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    HUDPillButton(title: showTitle, help: "Bring \(target.app.name) to the front") {
+                        model.showBackgroundApp()
+                    }
+                }
+            }
             if model.planExpanded, let plan = model.plan, !plan.steps.isEmpty {
                 PlanList(plan: plan, current: model.currentIndex, finished: model.finished)
             }
@@ -627,12 +651,22 @@ struct ReviewCard: View {
     let model: HUDModel
 
     var body: some View {
-        if let review = model.review {
+        if let review = model.activeReview {
             VStack(alignment: .leading, spacing: 10) {
                 Text(review.title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HUDColor.foreground)
                     .fixedSize(horizontal: false, vertical: true)
+                if let preview = model.previewImage {
+                    Image(nsImage: preview)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: 160)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                        .accessibilityLabel("Preview of the background window")
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(review.rows) { row in
                         VStack(alignment: .leading, spacing: 1) {
@@ -655,7 +689,7 @@ struct ReviewCard: View {
                 }
                 HStack(spacing: 8) {
                     Spacer()
-                    HUDPillButton(title: "Cancel", help: "Cancel (Esc)") { model.answer(false) }
+                    HUDPillButton(title: review.cancel, help: "\(review.cancel) (Esc)") { model.answer(false) }
                     // No keyboard shortcut on purpose: Return never approves.
                     HUDPillButton(title: review.approve, tone: .primary) { model.answer(true) }
                 }
@@ -747,6 +781,12 @@ struct FailureCard: View {
                 .modifier(HUDTextBoxSurface(background: resolved.backgroundColor))
             HStack(spacing: 8) {
                 Spacer()
+                if let showTitle = model.showBackgroundAppTitle {
+                    HUDPillButton(title: showTitle,
+                                  help: "Bring \(model.backgroundTarget?.app.name ?? "the app") to the front") {
+                        model.showBackgroundApp()
+                    }
+                }
                 HUDPillButton(title: "Try again", tone: .primary) { model.tryAgain() }
             }
         }

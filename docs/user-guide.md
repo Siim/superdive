@@ -145,6 +145,16 @@ Clicks on the HUD itself, such as Stop or Resume, don't count as taking over. Af
 
 Superdive also pauses while a password field has the keyboard, and it never types into a password field.
 
+### Background mode
+
+Background mode is optional and off by default (**Settings… › Background mode › Work in the background when possible**). When a task runs in another app behind your windows:
+
+- Superdive draws its own pointer mark only over the visible part of the target window, so it disappears cleanly behind any window covering it and leaves your pointer and keyboard alone.
+- The HUD shows "Working in \<App>, behind your windows." while acting, and "Done in \<App>." with a **Show \<App>** button when finished. **Show \<App>** brings the app forward only when you click it.
+- Risky background steps always wait for your explicit answer (never a countdown) and include a preview crop of the target window around the control. Steps that need the app in front (right-click, drag, hover, menus, or document shortcuts such as Save and Undo) ask on a bring-forward card (**Bring forward** or **Not now**).
+- Only input in that target app pauses Superdive; the HUD's **Stop** button always works, and Superdive never types into the app you're in.
+- Sensitive apps, games, Screen Sharing and any apps you add to **Always in front** always stay in front.
+
 ## Corrections
 
 While a task runs, click **Type a correction…** or press the Type shortcut. The task pauses and the HUD asks "What should change?". Type the correction and press Return. The task starts again with your original request, the steps already done and your corrections, so it doesn't repeat what worked. A corrected run's review cards always wait for your answer.
@@ -165,6 +175,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity) |
 | Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (24 by default) |
 | Staying in control | Ask every time, or count down before risky steps; cursor speed (Instant, Fast or Slow); go on by itself after you let go of the mouse (off by default) |
+| Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |
 | Listening | Voice: open mic (the default), push to talk or wake phrase; the language; listen to computer audio, so you can say "reply to what she just said". What the computer says is kept in memory for 5 minutes only. |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |
