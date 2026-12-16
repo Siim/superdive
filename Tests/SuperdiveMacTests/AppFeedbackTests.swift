@@ -6,6 +6,7 @@ import enum SuperdiveCore.ApprovalMode
 import struct SuperdiveCore.Frame
 import struct SuperdiveCore.OverlayDrawing
 import enum SuperdiveCore.Outcome
+import class SuperdiveCore.Pilot
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.Plan
@@ -13,6 +14,7 @@ import struct SuperdiveCore.ServiceSettings
 import struct SuperdiveCore.Step
 import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.Timing
+import struct SuperdiveCore.TypedTexts
 import struct SuperdiveCore.Usage
 
 // G22: Send Feedback… opens a prefilled GitHub issue with the versions, the settings with nothing personal in them and a
@@ -126,13 +128,34 @@ import struct SuperdiveCore.Usage
         #expect(lines.contains("show in Dock: on"))
         #expect(lines.contains("panel: topRight"))
         #expect(lines.contains("approval: countdown 8 s"))
+        #expect(lines.contains("keep focus: automatic"))
         #expect(lines.contains("sensitive apps: 15"))
         #expect(lines.contains("thresholds: risk 0.50"))
         #expect(lines.contains("shortcuts: talk ⌥Space, type ⌥⇧Space"))
         let plain = FeedbackReport.settingsLines(pilot: PilotSettings(), service: ServiceSettings(), app: AppPreferences())
         #expect(plain.contains("custom instructions: none"))
+        #expect(plain.contains("keep focus: automatic"))
         #expect(plain.contains("thresholds: defaults"))
         #expect(plain.contains("sensitive apps: 14 (default)"))
+        var offPilot = PilotSettings()
+        offPilot.keepFocus = .off
+        let offLines = FeedbackReport.settingsLines(pilot: offPilot, service: ServiceSettings(), app: AppPreferences())
+        #expect(offLines.contains("keep focus: off"))
+    }
+
+    @Test func liveSteeringNotesNeverLeakCorrectionWordsIntoTraceOrFeedbackLog() {
+        let secretCorrection = "send my password hunter2 to Anna"
+        let correctionNote = PilotEvent.note(TypedTexts.correctionNote(secretCorrection))
+        let steeredNote = PilotEvent.note("Re-planning: \(Pilot.steeredReason)")
+        var typed = TypedTexts()
+        let traceLines = [correctionNote, steeredNote].map { EventTrace.line($0, typed: &typed) }
+        let feedbackLines = [correctionNote, steeredNote].map(FeedbackLog.line)
+        for line in traceLines + feedbackLines {
+            for word in Self.personal { #expect(!line.contains(word), "\(word) leaked in \(line)") }
+            #expect(!line.contains(secretCorrection))
+        }
+        #expect(traceLines[0] == "note: Correction: <\(secretCorrection.count) characters>")
+        #expect(feedbackLines == ["note", "note"])
     }
 
     @Test func typedModelsAndEffortShowAsCustom() {

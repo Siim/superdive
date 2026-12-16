@@ -530,3 +530,30 @@ public struct TypedTexts {
         }
     }
 }
+
+/// Builds the Brain request and remembered user phrasing when one or more corrections steer or restart a task.
+///
+/// The original request stays as context, followed by the steps already done (so the re-plan continues from the
+/// current screen without repeating finished work) and then the corrections, newest last. Starts with `"Task:"`,
+/// which no Grammar command starts with, so `"type …"` in the original is never typed literally with a correction.
+public enum TaskCorrection {
+    /// At most this many done steps are listed, the newest ones.
+    public static let doneLimit = 15
+
+    public static func request(original: String, corrections: [String], done: [String] = []) -> String {
+        guard !corrections.isEmpty else { return original }
+        var lines = ["Task: \(original)"]
+        if !done.isEmpty {
+            lines.append("Already done (don't do these again unless a correction asks): "
+                + done.suffix(doneLimit).joined(separator: "; "))
+        }
+        lines += corrections.map { "Correction (follow this where it differs from the task): \($0)" }
+        return lines.joined(separator: "\n")
+    }
+
+    /// What the user asked, in their words only, as later tasks hear of it (`Pilot.run`'s `asked`): never the done
+    /// steps `request` lists, which may quote what was typed.
+    public static func asked(original: String, corrections: [String]) -> String {
+        corrections.isEmpty ? original : original + " (then: " + corrections.joined(separator: "; ") + ")"
+    }
+}

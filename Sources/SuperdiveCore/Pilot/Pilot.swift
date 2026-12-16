@@ -80,6 +80,11 @@ public actor Pilot {
     /// When the current excluded stretch (paused or waiting on a review) began.
     private var excludedSince: ContinuousClock.Instant?
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// True while the HUD text field owns keyboard focus (`setHUDFocused`). Under `KeepFocusMode.automatic`,
+    /// `type` and `key` steps wait on `focusWaiters` rather than firing into the HUD or pausing the task.
+    private var hudFocused = false
+    private var focusWaiters: [CheckedContinuation<Void, Never>] = []
+    private var waitingForHUDFocus = false
 
     // Per task.
     private var startedAt: ContinuousClock.Instant
@@ -129,6 +134,8 @@ public actor Pilot {
     /// Deduplicated sensitive findings in text this task has typed (reset on every run): a later send step in the same
     /// task also forces an explicit review highlighting them.
     private var typedSensitive: [SensitiveDataScanner.Finding] = []
+    /// Provenance of the current task (`RequestOrigin`), downgraded if a live steer arrives from the open mic.
+    private var taskOrigin: RequestOrigin = .openMic
     /// Scope inferred from the user's original request before the Brain sees untrusted screen or audio content.
     private var requestScope = ScopeGuard.scope(for: "")
     /// The app in front as the task began, so drifting into an unrequested sensitive app is spotted even when the
@@ -237,6 +244,16 @@ public actor Pilot {
     /// The re-plan under way came from waiting out `loadingCap` on a heavy page: it doesn't count against `maxReplans`
     /// (`maxTurns` and `timeLimit` still bound it).
     private var loadingReplan = false
+    /// Live steering corrections queued for the running task, applied at the next step boundary without pausing.
+    private var pendingSteers: [String] = []
+    /// Live steering corrections already applied to this task, oldest first (for subsequent re-plans and `recentTasks`).
+    private var appliedSteers: [String] = []
+    /// True while suspended in `waitOn` waiting for the Brain turn's next step or trailer.
+    private var awaitingTurn = false
+    /// Set when `steer(_:)` cancels the live turn feed to wake `waitOn` immediately; distinguished from turn failure.
+    private var cancelledForSteer = false
+    /// True while suspended inside `ports.guardian.confirm(...)` or `allowForeground(...)` waiting for user decision.
+    private var confirming = false
 
     // Background mode (docs/background-mode.md, BG7).
     /// Where this task runs right now: `.foreground` (today) or `.background(TargetWindow)`.
@@ -434,6 +451,7 @@ public actor Pilot {
     public func update(_ settings: PilotSettings) {
         let memoryTurnedOff = self.settings.memoryEnabled && !settings.memoryEnabled
         self.settings = settings
+        if settings.keepFocus == .off { releaseFocusWaiters() }
         if taskRunning { scheduleReminder() }
         if memoryTurnedOff, let dropped = takeSpeculation(), let session = dropped.session {
             Task { await session.close() }
@@ -472,6 +490,48 @@ public actor Pilot {
 
     public var isRunning: Bool { current != nil }
     public var isPaused: Bool { paused }
+    /// Whether the HUD text field currently holds keyboard focus (`setHUDFocused`).
+    public var isHUDFocused: Bool { hudFocused }
+
+    /// Fixed re-plan reason emitted when a live steering correction is applied at a step boundary.
+    /// Deliberately contains no raw user correction words: `.note("Re-planning: ...")` reaches traces, while
+    /// correction text itself is logged only as its character length (`TypedTexts.correctionNote`).
+    public static let steeredReason = "The user steered the task with a correction."
+
+    /// Queues a correction for the running task without pausing it.
+    ///
+    /// Applied at the next step boundary: an in-flight non-keyboard step finishes cleanly, any `type`/`key` step
+    /// held for HUD focus aborts without firing, and an active wait for the Brain wakes immediately. Re-plans with
+    /// the original request, the correction(s) and completed steps without ever entering `.paused`.
+    /// Returns false when no task is running, the task is paused, a review card is waiting, or `correction` is blank.
+    @discardableResult
+    public func steer(_ correction: String, origin: RequestOrigin? = nil) -> Bool {
+        let trimmed = correction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard current != nil, !paused, !confirming, !trimmed.isEmpty else { return false }
+        if let origin { taskOrigin = taskOrigin.combined(with: origin) }
+        pendingSteers.append(trimmed)
+        releaseFocusWaiters()
+        if awaitingTurn {
+            cancelledForSteer = true
+            feed?.cancel()
+        }
+        return true
+    }
+
+    /// Updates whether the HUD text field holds keyboard focus.
+    ///
+    /// Delivery / holding strategy (`KeepFocusMode.automatic`):
+    /// While `hudFocused` is true, `type` and `key` steps wait at `waitForKeyboardFocus()` instead of posting
+    /// synthetic keyboard events (which would cross into the HUD, inherit the user's held modifiers via `postToPid`,
+    /// drop `⌘` key equivalents, or skip Undo/dirty-state via `AXValue` — see `docs/background-mode.md`).
+    /// Non-keyboard steps (`observe`, `plan`, `open_app`, `click`, `scroll`, `wait`, `point`, `drag`, `say`)
+    /// keep running without pausing. Once `steer(_:)` submits or `setHUDFocused(false)` releases focus, held
+    /// keyboard steps either abort cleanly for the steering re-plan or wake and verify focus before flushing.
+    public func setHUDFocused(_ focused: Bool) {
+        guard hudFocused != focused else { return }
+        hudFocused = focused
+        if !focused { releaseFocusWaiters() }
+    }
 
     /// Runs one request to its outcome. A request already running is stopped first. `asked` is what the user asked, in
     /// their words, as the next tasks hear of it (`recentTasks`), when `request` adds more (a correction's "Already
@@ -495,6 +555,7 @@ public actor Pilot {
         while let previous = running {
             previous.cancel()
             endPause()
+            releaseFocusWaiters()
             _ = await previous.value
             guard ticket == runTicket else {
                 let superseded = Outcome.stopped("Stopped. Nothing sent.")
@@ -517,6 +578,7 @@ public actor Pilot {
         }
         current = nil
         endPause()
+        releaseFocusWaiters()
         emit(.usage(usage))
         emit(.outcome(outcome))
         switch outcome {
@@ -533,6 +595,7 @@ public actor Pilot {
         warmGeneration += 1
         current?.cancel()
         endPause()
+        releaseFocusWaiters()
         if let droppedSession = takeSpeculation()?.session {
             Task { await droppedSession.close() }
         }
@@ -1299,6 +1362,7 @@ public actor Pilot {
                 recent.removeLast()
             }
         }
+        taskOrigin = effectiveOrigin
         priorRecent = nil
         usage = Usage()
         pauseCount = 0
@@ -1323,6 +1387,13 @@ public actor Pilot {
         declinedForegroundReasons = []
         foregroundDeclined = false
         resumedFromPause = false
+        pendingSteers = []
+        appliedSteers = []
+        awaitingTurn = false
+        cancelledForSteer = false
+        confirming = false
+        waitingForHUDFocus = false
+        releaseFocusWaiters()
         taskEffort = nil
         executed = 0
         history = []
@@ -1366,7 +1437,8 @@ public actor Pilot {
             await run.sink.flush()
         }
         if !ranMemoryCommand && !answeredQuickly {
-            remember(asked, outcome: outcome, task: task, origin: effectiveOrigin)
+            remember(TaskCorrection.asked(original: asked, corrections: appliedSteers), outcome: outcome,
+                     task: task, origin: taskOrigin)
         }
         // Leave no background venue ports active after the task ends.
         if venue != .foreground, let stage = ports.stage {
@@ -1878,10 +1950,47 @@ public actor Pilot {
 
     static let continueReason = "The steps so far are done and you asked for another look. Continue the task from this screen."
 
-    private func execute(_ first: TurnFeed, task: String, userDirected firstUserDirected: Bool,
+    /// Drains any live steering corrections queued via `steer(_:)` at a step boundary, re-planning with the original
+    /// request, the correction(s) and completed steps without entering `.paused` or spending `maxReplans`.
+    private func applyPendingSteers(originalTask: String, current: TurnFeed) async throws -> (task: String, turn: TurnFeed) {
+        let queued = pendingSteers
+        pendingSteers.removeAll()
+        cancelledForSteer = false
+        for correction in queued {
+            appliedSteers.append(correction)
+            emit(.note(TypedTexts.correctionNote(correction)))
+            recordHistory("User correction: \(correction)")
+        }
+        requestScope = ScopeGuard.scope(for: TaskCorrection.asked(original: originalTask, corrections: appliedSteers))
+        let nextTask = TaskCorrection.request(original: originalTask, corrections: appliedSteers, done: workedSteps)
+        // Stop reading the old turn first: its unexecuted steps never fire. Unless the turn had already failed,
+        // the Brain session stays open and receives the updated task via `taskChanged`.
+        currentStepIndex = nil
+        current.cancel()
+        await recordActiveTurnIfNeeded()
+        if current.failure != nil {
+            await closeSession()
+        }
+        if turns < settings.maxTurns {
+            emit(.note("Re-planning: \(Self.steeredReason)"))
+            emit(.note("Plan updated"))
+        }
+        replanByUser = false
+        loadingReplan = false
+        locateAsk = false
+        doneCheckFailed = false
+        failedCondition = nil
+        failedDisplay = nil
+        let nextTurn = try await startTurn(task: nextTask, reason: Self.steeredReason, detail: settings.locateDetail,
+                                           effort: taskEffort, turnReason: .replan, isReplan: true)
+        return (nextTask, nextTurn)
+    }
+
+    private func execute(_ first: TurnFeed, task originalTask: String, userDirected firstUserDirected: Bool,
                          startIndex: Int = 0) async throws -> Outcome {
         var current = first
         feed = first
+        var activeTask = originalTask
         var userDirected = firstUserDirected
         /// Plans this task (the Grammar or Router plan counts). Risky steps from the second plan on need an explicit OK.
         var plans = 1
@@ -1912,10 +2021,59 @@ public actor Pilot {
             if let turn = activeTurn, !turn.recorded, turn.feed.hasEnded {
                 await recordActiveTurnIfNeeded()
             }
+            if !pendingSteers.isEmpty {
+                let steered = try await applyPendingSteers(originalTask: originalTask, current: current)
+                activeTask = steered.task
+                current = steered.turn
+                plans += 1
+                userDirected = false
+                index = 0
+                lastStepDisplay = nil
+                amendedIndices = []
+                reply = nil
+                turnSaid = nil
+                restyleFallbackReply = nil
+                unmet = nil
+                unmetCondition = nil
+                unmetDisplay = nil
+                verified = true
+                continue
+            }
             let replan: (reason: String, look: Bool, display: Int?)
             let turn = current
-            switch try await waitOn(turn, { try await turn.entry(at: index, until: $0) }) {
+            awaitingTurn = true
+            let entry: TurnFeed.EntryItem
+            do {
+                entry = try await waitOn(turn, { try await turn.entry(at: index, until: $0) })
+            } catch {
+                awaitingTurn = false
+                throw error
+            }
+            awaitingTurn = false
+            if cancelledForSteer || !pendingSteers.isEmpty {
+                if !pendingSteers.isEmpty {
+                    let steered = try await applyPendingSteers(originalTask: originalTask, current: current)
+                    activeTask = steered.task
+                    current = steered.turn
+                    plans += 1
+                    userDirected = false
+                    index = 0
+                    lastStepDisplay = nil
+                    amendedIndices = []
+                    reply = nil
+                    turnSaid = nil
+                    restyleFallbackReply = nil
+                    unmet = nil
+                    unmetCondition = nil
+                    unmetDisplay = nil
+                    verified = true
+                    continue
+                }
+                cancelledForSteer = false
+            }
+            switch entry {
             case .end(let turnReply, let more):
+                if !pendingSteers.isEmpty { continue }
                 currentStepIndex = nil
                 await recordActiveTurnIfNeeded()
                 if let said = turnSaid { reply = said }
@@ -1931,7 +2089,7 @@ public actor Pilot {
                 turnSaid = nil
                 restyleFallbackReply = nil
                 emit(.note("Looking again"))
-                current = try await startTurn(task: task, reason: Self.continueReason, detail: settings.locateDetail,
+                current = try await startTurn(task: activeTask, reason: Self.continueReason, detail: settings.locateDetail,
                                               effort: taskEffort, turnReason: .continuation, display: lastStepDisplay)
                 plans += 1
                 userDirected = false
@@ -1951,7 +2109,7 @@ public actor Pilot {
                     await closeSession()
                     turns = max(0, turns - 1)
                     emit(.note("Warm session ended (\(reason)); starting fresh"))
-                    current = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                    current = try await startTurn(task: activeTask, reason: nil, detail: settings.locateDetail,
                                                   effort: taskEffort, turnReason: .initial, allowWarmCarryOver: false)
                     userDirected = false
                     index = 0
@@ -2032,6 +2190,10 @@ public actor Pilot {
                     // The rest of the streaming turn dropped this step: re-read index for whatever follows or `.end`.
                     amendedIndices.remove(index)
                     continue
+                case .steered:
+                    branchSaid = nil
+                    restyleReply = nil
+                    continue
                 case .declined:
                     userDeclined = true
                     return stopped()
@@ -2046,7 +2208,7 @@ public actor Pilot {
                         await closeSession()
                         turns = max(0, turns - 1)
                         emit(.note("Warm session ended (\(reason)); starting fresh"))
-                        current = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                        current = try await startTurn(task: activeTask, reason: nil, detail: settings.locateDetail,
                                                       effort: taskEffort, turnReason: .initial, allowWarmCarryOver: false)
                         userDirected = false
                         index = 0
@@ -2055,6 +2217,7 @@ public actor Pilot {
                         continue
                     }
                     recordHistory("Problem at \"\(shown.summary)\": \(SensitiveDataScanner.redact(in: reason))")
+                    if !pendingSteers.isEmpty { continue }
                     replan = (reason, look, step.display)
                     if doneCheckFailed {
                         unmet = reason
@@ -2101,7 +2264,7 @@ public actor Pilot {
                 emit(.note("Re-planning: \(replan.reason)"))
                 emit(.note("Plan updated"))
             }
-            current = try await startTurn(task: task, reason: replan.reason,
+            current = try await startTurn(task: activeTask, reason: replan.reason,
                                           detail: replan.look ? settings.locateDetail : settings.verifyDetail,
                                           effort: effort, turnReason: nextTurnReason, isReplan: true,
                                           display: replan.display)
@@ -2182,6 +2345,8 @@ public actor Pilot {
 
     private enum StepResult: Equatable {
         case done, skipped, declined, amended, dropped
+        /// A live steering correction arrived before the step acted (or during passive waiting); apply at the boundary.
+        case steered
         /// The task cannot proceed and ends cleanly with this message (e.g. background step declined twice).
         case failed(String)
         /// Ask the Brain again. `look` re-plans on a sharper screenshot (the target couldn't be found).
@@ -2209,6 +2374,7 @@ public actor Pilot {
             /// only if that step is seen to work, and a re-plan drops it.
             var said: String?
             for branchStep in branch.steps {
+                if !pendingSteers.isEmpty { return .steered }
                 try checkLimits()
                 var effectiveStep = branchStep
                 if effectiveStep.display == nil { effectiveStep.display = step.display }
@@ -2225,6 +2391,8 @@ public actor Pilot {
                 case .skipped:
                     emit(.note("Already true, skipped: \(branchStep.doneWhen ?? shownBranch.summary)"))
                     recordHistory("Already true, skipped: \(shownBranch.summary)")
+                case .steered:
+                    return .steered
                 case .declined:
                     return .declined
                 case .failed(let message):
@@ -2269,6 +2437,7 @@ public actor Pilot {
         let place = LabelMatch(step.target ?? "")
         let scrolling = venue == .foreground && !place.mentionsMenuBar && !place.mentionsStatusBar && step.kind != .drag && step.kind != .draw
         while case .blocked(_, missing: true) = result, scrolling, scrolls < 2 {
+            if !pendingSteers.isEmpty { return .steered }
             scrolls += 1
             emit(.note("Scrolling to look for \(step.target ?? "the target")"))
             stepInFlight = step
@@ -2290,6 +2459,8 @@ public actor Pilot {
                 diagnosticsRun?.recordAction(stepKind: .scroll, stepIndex: currentStepIndex, act: lastActDuration,
                                              risky: false, appClass: classify(taskApp))
                 try await settleAfterAction()
+            } catch is Steered {
+                return .steered
             } catch is Interrupted {
                 // Paused since the step last looked: it looks again instead of scrolling on what it saw before.
             } catch is StepChanged {
@@ -2302,6 +2473,7 @@ public actor Pilot {
                 return try await replan(after: cut)
             }
             // Retry the step within what the scrolls left of the budget.
+            if !pendingSteers.isEmpty { return .steered }
             try checkLimits()
             result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         }
@@ -2350,6 +2522,12 @@ public actor Pilot {
             } catch let unknown as OutcomeUnknown {
                 result = .replan("Did \"\(step.summary)\" (\(unknown.technique.rawValue)): fired, outcome unknown.", look: true)
                 break
+            } catch is Steered {
+                if lastAction != before {
+                    recordHistory("Stopped part-way for user correction: \(Self.forDisplay(step).summary)")
+                }
+                result = .steered
+                break
             } catch is StepChanged {
                 result = .amended
                 break
@@ -2383,9 +2561,18 @@ public actor Pilot {
         }
         emit(.note("Needs \(target.app.name) in front: \(reason)"))
         emit(.state(.confirming))
-        let started = ContinuousClock.now
+        confirming = true
+        inReview = true
+        freezeTime()
+        defer {
+            confirming = false
+            inReview = false
+            unfreezeTime(reschedule: false)
+        }
         let allowed = await ports.guardian.allowForeground(step, app: target.app.name, reason: reason)
-        excluded += started.duration(to: .now)
+        confirming = false
+        inReview = false
+        unfreezeTime(reschedule: allowed)
         try Task.checkCancellation()
         emit(.state(.acting))
         if allowed {
@@ -2684,6 +2871,7 @@ public actor Pilot {
         if SafetyRules.isSend(chord, app: taskApp?.bundleID) {
             pendingSendStep = Self.keySendStep(step, chord: chord, app: taskApp)
         }
+        try await waitForKeyboardFocus()
         if let problem = try await readyUnaimed(focusMatters: true, display: step.display) { return problem }
         var mark = checkMark
         let deletes = SafetyRules.deletes(chord)
@@ -2787,8 +2975,9 @@ public actor Pilot {
             do {
                 try await fire(.keys(chord), pauseMark: mark, cursorHint: focused?.frame)
             } catch is Interrupted {
-                // Paused or held before the key went down: the screen is checked again (the same app still in front,
-                // the focus where it was), then the chord is judged again.
+                // Paused or held before the key went down: wait out any HUD focus hold, check the screen again
+                // (the same app still in front, the focus where it was), then judge the chord again.
+                try await waitForKeyboardFocus()
                 switch try await reobserve(app: front, focusMatters: true, display: step.display) {
                 case .problem(let result): return result
                 case .ready(let fresh): mark = fresh
@@ -3377,6 +3566,7 @@ public actor Pilot {
         let text = step.text ?? ""
         // A command that wipes files or disks, or runs as an administrator, is never typed: no card, the user does it.
         if let refusal = SafetyRules.refusal(typing: text) { throw SuperdiveError.refused(refusal) }
+        try await waitForKeyboardFocus()
         var into: CGPoint?
         var field: UIElement?
         /// The apps that own what is typed into, when known (`owners(of:)`).
@@ -4360,12 +4550,14 @@ public actor Pilot {
     private func waitUntil(_ condition: String?, timeout: Duration, failure: String,
                            display: Int? = nil) async throws -> StepResult {
         guard let condition else {
+            if !pendingSteers.isEmpty { return .steered }
             try await Task.sleep(for: .seconds(1))
-            return .done
+            return pendingSteers.isEmpty ? .done : .steered
         }
         let deadline = spentTime + timeout
         var poll = 0
         while spentTime < deadline {
+            if !pendingSteers.isEmpty { return .steered }
             try await waitIfPaused()
             try checkTime()
             poll += 1
@@ -4425,6 +4617,7 @@ public actor Pilot {
         let sensitive = sensitiveContext || offScope || isSensitive(app, owners: owners)
         if sensitive { touchedSensitive = true }
         guard risky || sensitive else { return true }
+        if cancelledForSteer || !pendingSteers.isEmpty { throw Steered() }
         if let feed {
             if let stepRef = currentStepRef {
                 switch feed.stepStatus(at: stepRef.index, id: stepRef.id) {
@@ -4444,6 +4637,7 @@ public actor Pilot {
         }
         emit(.confirm(step))
         emit(.state(.confirming))
+        confirming = true
         inReview = true
         freezeTime()
         let reviewStarted = clockNow()
@@ -4453,7 +4647,10 @@ public actor Pilot {
             unfreezeTime(reschedule: reschedule)
             return reviewStarted.duration(to: clockNow())
         }
-        defer { _ = finishReview(reschedule: false) }
+        defer {
+            confirming = false
+            _ = finishReview(reschedule: false)
+        }
         let approved: Bool
         if let feed, let stepRef = currentStepRef, !feed.hasEnded {
             let guardian = ports.guardian
@@ -4676,6 +4873,9 @@ public actor Pilot {
 
     private struct Interrupted: Error {}
 
+    /// A live steering correction arrived while waiting for keyboard focus or a streaming Brain turn.
+    private struct Steered: Error {}
+
     /// The step's Brain turn died (cut off, bad line, process gone) before the step fired.
     private struct TurnDied: Error { let reason: String }
 
@@ -4740,14 +4940,29 @@ public actor Pilot {
     ///
     /// `begun`: the action continues one under way (slow typing's next character), which a Brain turn that died since
     /// doesn't cut off: only the steps after it are dropped.
+    private static func isKeyboardAction(_ action: Action) -> Bool {
+        switch action {
+        case .type, .keys: true
+        default: false
+        }
+    }
+
     private func fire(_ action: Action, pauseMark: Int, begun: Bool = false, cursorHint: CGRect? = nil) async throws {
+        let keyboard = Self.isKeyboardAction(action)
         repeat {
             if accessibility.isSecureInputActive(), !paused {
                 pause()
                 emit(.note("Paused while a password field has secure input."))
             }
             try await waitIfPaused()
-        } while accessibility.isSecureInputActive() && current != nil
+            if keyboard, try await waitForKeyboardFocus() {
+                // HUD held keyboard focus and released it without a steering correction; re-verify before firing.
+                if !begun {
+                    markStale()
+                    throw Interrupted()
+                }
+            }
+        } while (accessibility.isSecureInputActive() || (keyboard && shouldHoldKeyboardFocus)) && current != nil
         if case .background(let target) = venue, let stage = ports.stage, target.app.pid != 0 {
             let userPIDs = await stage.userPIDs()
             if userPIDs.contains(target.app.pid) {
@@ -5348,7 +5563,7 @@ public actor Pilot {
         checkRunningReminder()
     }
 
-    private var isTimeFrozen: Bool { paused || inReview }
+    private var isTimeFrozen: Bool { paused || inReview || waitingForHUDFocus }
 
     private func freezeTime() {
         if excludedSince == nil { excludedSince = clockNow() }
@@ -5450,7 +5665,7 @@ public actor Pilot {
         return max(.zero, spent)
     }
 
-    /// Task time so far. Time paused or waiting on a review doesn't count.
+    /// Task time so far. Time paused, waiting on a review, or held while typing a HUD correction doesn't count.
     private var spentTime: Duration { spentTime(at: now()) }
 
     /// Waits on `turn` with `read` (given a deadline), but never past the task's time limit, and gives a streaming
@@ -5518,6 +5733,44 @@ public actor Pilot {
     private func releaseWaiters() {
         let pending = waiters
         waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+
+    private var shouldHoldKeyboardFocus: Bool {
+        settings.keepFocus == .automatic && hudFocused
+    }
+
+    /// Holds `type`/`key` steps while the HUD field owns keyboard focus under `KeepFocusMode.automatic`.
+    /// Returns true if the step waited on focus, throws `Steered` if a steering correction arrived while held
+    /// (so stale keyboard steps never fire), or `CancellationError` if stopped. Never enters `.paused`.
+    @discardableResult
+    private func waitForKeyboardFocus() async throws -> Bool {
+        try Task.checkCancellation()
+        if !pendingSteers.isEmpty { throw Steered() }
+        guard shouldHoldKeyboardFocus else { return false }
+        let wasWaiting = waitingForHUDFocus
+        if !wasWaiting {
+            waitingForHUDFocus = true
+            freezeTime()
+        }
+        defer {
+            if !wasWaiting {
+                waitingForHUDFocus = false
+                unfreezeTime()
+            }
+        }
+        while shouldHoldKeyboardFocus && pendingSteers.isEmpty {
+            try Task.checkCancellation()
+            await withCheckedContinuation { focusWaiters.append($0) }
+        }
+        try Task.checkCancellation()
+        if !pendingSteers.isEmpty { throw Steered() }
+        return true
+    }
+
+    private func releaseFocusWaiters() {
+        let pending = focusWaiters
+        focusWaiters.removeAll()
         for waiter in pending { waiter.resume() }
     }
 
