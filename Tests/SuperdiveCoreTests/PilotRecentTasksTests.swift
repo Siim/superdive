@@ -256,7 +256,8 @@ import Testing
         #expect(await rig.pilot.isSpeculating)
         let pilot = rig.pilot
         let locked = Locked(false)
-        // Taken from the buffer, not yet adopted: the screen locks.
+        // Taken from the buffer, not yet adopted: the screen locks. The hook holds the Pilot, which holds the fake.
+        defer { rig.ax.onFrontmost.set {} }
         rig.ax.onFrontmost.set {
             guard await !pilot.isSpeculating, !locked.mutate({ old -> Bool in defer { old = true }; return old }) else {
                 return
