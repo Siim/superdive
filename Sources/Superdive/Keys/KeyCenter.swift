@@ -37,6 +37,8 @@ final class KeyCenter {
     }
 
     private(set) var entries: [KeyKind: Entry] = [:]
+    /// Fired when a key's stored value changes, so the session clears recent-task memory immediately.
+    @ObservationIgnored var onKeyChanged: ((KeyKind) -> Void)?
 
     @ObservationIgnored private let store: KeyStore
     /// Bumped on every save and test, so a slow result for an older key can't overwrite a newer one.
@@ -72,6 +74,7 @@ final class KeyCenter {
         case .failure(let error):
             update(kind) { $0.message = error.description; $0.isError = true }
         case .success(let key):
+            let previous = store.key(kind)
             do {
                 try store.save(key, for: kind)
                 update(kind) {
@@ -80,6 +83,7 @@ final class KeyCenter {
                     $0.isError = false
                     $0.verified = false
                 }
+                if previous != key { onKeyChanged?(kind) }
                 test(kind)
             } catch {
                 update(kind) { $0.message = String(describing: error); $0.isError = true }

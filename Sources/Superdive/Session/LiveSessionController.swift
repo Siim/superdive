@@ -20,6 +20,7 @@ import class SuperdiveCore.Pilot
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import enum SuperdiveCore.PilotState
+import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.ServiceSettings
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
@@ -137,6 +138,9 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var stopping = false
     /// The task's corrections, newest last. Kept after the task ends, so Try again reruns it as it last ran.
     @ObservationIgnored private var corrections: [String] = []
+    /// Provenance of the current/last task (`RequestOrigin`), downgraded to `.openMic` if any correction came from the
+    /// open mic. Kept after the task ends for Try again and continuations.
+    @ObservationIgnored private var taskOrigin: RequestOrigin = .typed
     /// Paused, teach and point steps, and reviews to leave out.
     @ObservationIgnored private var watch = TaskWatch()
     /// The explicit review whose card the HUD shows (or will show again), while it waits.
@@ -161,9 +165,13 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var planningAhead = false
     /// Drops a plan made ahead for words that never became a request. The next run waits for it, so it can't stop that run.
     @ObservationIgnored private var dropPlanAhead: Task<Void, Never>?
+    /// A recent-task forget in flight on the Pilot: the next run and plan-ahead wait for it so ordering is deterministic.
+    @ObservationIgnored private var pendingForget: Task<Void, Never>?
     @ObservationIgnored private var lastPrewarm: ContinuousClock.Instant?
     /// Pauses a running task when the screen locks.
     @ObservationIgnored private let screenLock = ScreenLockMonitor()
+    /// Clears recent-task memory on screen lock, system sleep, mic mute, Brain/model/key change, or user request.
+    @ObservationIgnored private var recentLifecycle: RecentTasksLifecycle!
     /// Opt-in: going on by itself once the user lets go after taking over.
     @ObservationIgnored private var autoResume = AutoResume()
     @ObservationIgnored private var autoResumeTimer: Task<Void, Never>?
@@ -217,6 +225,9 @@ final class LiveSessionController: SessionController {
         }
         screenLock.onLock = { [weak self] in self?.screenLocked() }
         screenLock.onUnlock = { [weak self] in self?.screenUnlocked() }
+        recentLifecycle = RecentTasksLifecycle(settings: settings, readKey: { [keys] in keys.key($0) }) { [weak self] _ in
+            self?.clearRecentTasks()
+        }
         trackUserApp()
     }
 
@@ -238,28 +249,34 @@ final class LiveSessionController: SessionController {
             self.syncStopWatch()
         }
         screenLock.start()
+        recentLifecycle.start()
         warm(currentEngine(jevKey: keys.key(.jev)))
     }
 
     // MARK: SessionController
 
     func submit(_ text: String) {
+        submit(text, origin: .typed)
+    }
+
+    func submit(_ text: String, origin: RequestOrigin) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         if runner != nil, !stopping, request != nil {
-            correct(text, staysPaused: false)
+            correct(text, origin: origin, staysPaused: false)
         } else {
-            startTask(text, corrections: [], replacing: runner)
+            startTask(text, corrections: [], origin: origin, replacing: runner)
         }
     }
 
     /// Restarts the running task with `text` as its newest correction. `staysPaused`: the user has paused the task (took
     /// over, or said "wait") and the open mic heard the correction: the corrected run starts paused, so it acts only
     /// after Resume, which brings back the app the task acts in first, never the one the user went to.
-    private func correct(_ text: String, staysPaused: Bool) {
+    private func correct(_ text: String, origin: RequestOrigin, staysPaused: Bool) {
         guard let original = request else { return }
         let previous = runner
         corrections.append(text)
+        taskOrigin = taskOrigin.combined(with: origin)
         relay.replaceRun()
         // The replaced run's review is declined with it. The user was in control to correct the task, so their
         // input so far was theirs; from now on takeover watches for the corrected run, also before it exists.
@@ -281,14 +298,14 @@ final class LiveSessionController: SessionController {
         continuation.yield(.state(staysPaused ? .paused : .planning))
         if staysPaused { show(VoiceRouting.correctionPausedNotice) }
         begin(Correction.request(original: original, corrections: corrections, done: relay.done),
-              asked: Correction.asked(original: original, corrections: corrections), replacing: previous,
-              correcting: true, pointOnly: false, staysPaused: staysPaused)
+              asked: Correction.asked(original: original, corrections: corrections), origin: taskOrigin,
+              replacing: previous, correcting: true, pointOnly: false, staysPaused: staysPaused)
     }
 
     /// Try again: the last task as it last ran, corrections included. Nothing while a task runs.
     func retry() {
         guard let original = request, runner == nil || stopping else { return }
-        startTask(original, corrections: corrections, replacing: runner)
+        startTask(original, corrections: corrections, origin: taskOrigin, replacing: runner)
     }
 
     /// Talk. During a task the HUD has already paused it (push to talk), or not (the open mic), and the sentence is a
@@ -308,6 +325,7 @@ final class LiveSessionController: SessionController {
     func setMicMuted(_ muted: Bool) {
         if muted {
             voice.cutOff()
+            recentLifecycle.micMuted()
             if listener.stop() { listeningEnded() }
         } else {
             startListening()
@@ -473,6 +491,31 @@ final class LiveSessionController: SessionController {
         Task { await jev.prewarm() }
     }
 
+    func forgetRecentTasks(confirm: Bool) {
+        recentLifecycle.forgetByUser()
+        if confirm { show(HUDCopy.forgotRecentTasks, for: Self.confirmationDuration) }
+    }
+
+    func keysChanged() {
+        recentLifecycle.keysChanged()
+    }
+
+    /// Clears the Pilot's recent-task memory, any unused plan made ahead from it, and open-mic continuation state.
+    private func clearRecentTasks() {
+        voice.forgetRecentTasks()
+        if planningAhead, runner == nil {
+            planningAhead = false
+            abandonPlanAhead()
+        }
+        if let pilot = engine?.pilot {
+            let previous = pendingForget
+            pendingForget = Task {
+                await previous?.value
+                await pilot.forgetRecentTasks()
+            }
+        }
+    }
+
     /// The longest the pointer's trip back from the HUD after Approve or Resume can last without counting as a takeover.
     static let pointerGrace: Duration = .seconds(1)
     /// Where the takeover and stop measurements go (`ActionBrake.measurements`).
@@ -499,25 +542,28 @@ final class LiveSessionController: SessionController {
     }
     /// How long the paused HUD shows a notice.
     static let noticeDuration: Duration = .seconds(6)
+    /// How long a brief confirmation ("Recent tasks forgotten.") stays on screen.
+    static let confirmationDuration: Duration = .seconds(3)
 
     // MARK: Running
 
     /// `done`: steps an earlier task already did, for a task that carries it on.
-    private func startTask(_ original: String, corrections: [String], replacing previous: Task<Void, Never>?,
-                           done: [String] = []) {
+    private func startTask(_ original: String, corrections: [String], origin: RequestOrigin,
+                           replacing previous: Task<Void, Never>?, done: [String] = []) {
         request = original
         self.corrections = corrections
+        taskOrigin = origin
         tasksStarted += 1
         relay.taskStarted(done: done)
         begin(Correction.request(original: original, corrections: corrections, done: done),
-              asked: Correction.asked(original: original, corrections: corrections), replacing: previous,
-              correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request)
+              asked: Correction.asked(original: original, corrections: corrections), origin: origin,
+              replacing: previous, correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request)
     }
 
     /// `staysPaused`: a correction of a paused task (`correct`).
     /// `asked`: the user's own words for it, as the next tasks hear of it (`Correction.asked`).
-    private func begin(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
-                       pointOnly: Bool, staysPaused: Bool = false) {
+    private func begin(_ text: String, asked: String, origin: RequestOrigin, replacing previous: Task<Void, Never>?,
+                       correcting: Bool, pointOnly: Bool, staysPaused: Bool = false) {
         // At once, not when the new runner first gets to run: a previous runner about to start its run sees it and
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
@@ -526,17 +572,18 @@ final class LiveSessionController: SessionController {
         hasTask = true
         stopping = false
         runner = Task {
-            await drive(text, asked: asked, replacing: previous, correcting: correcting, pointOnly: pointOnly,
-                        staysPaused: staysPaused, id: id)
+            await drive(text, asked: asked, origin: origin, replacing: previous, correcting: correcting,
+                        pointOnly: pointOnly, staysPaused: staysPaused, id: id)
         }
         // Escape twice stops it while it plans and capture starts, before `prepare` turns takeover on.
         syncStopWatch()
     }
 
-    private func drive(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
-                       pointOnly: Bool, staysPaused: Bool, id: Int) async {
+    private func drive(_ text: String, asked: String, origin: RequestOrigin, replacing previous: Task<Void, Never>?,
+                       correcting: Bool, pointOnly: Bool, staysPaused: Bool, id: Int) async {
         if let previous { await halt(previous) }
         await dropPlanAhead?.value
+        await pendingForget?.value
         var ran = false
         var ended: Outcome?
         if !Task.isCancelled, let engine = await prepare(continuing: correcting, staysPaused: staysPaused),
@@ -550,7 +597,7 @@ final class LiveSessionController: SessionController {
             let pilot = engine.pilot
             // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
             let task = tasksStarted
-            async let outcome = pilot.run(text, asked: asked, task: task)
+            async let outcome = pilot.run(text, asked: asked, task: task, origin: origin)
             await pauseIfTakenOver(pilot)
             ended = await outcome
         }
@@ -618,9 +665,13 @@ final class LiveSessionController: SessionController {
     private func prepare(continuing: Bool, staysPaused: Bool = false) async -> Engine? {
         // Nothing acts on a locked Mac: say so, rather than fail later on blank frames.
         if ScreenLock.isLocked() {
+            clearRecentTasks()
             fail(ScreenLock.lockedMessage, setup: false, fresh: !continuing)
             return nil
         }
+        // Catch external Keychain/env/dev.env key edits or Brain/model changes before starting.
+        recentLifecycle.checkIdentity()
+        await pendingForget?.value
         if let missing = Permission.setupRows.first(where: { $0.isRequired && Permissions.status($0) != .granted }) {
             fail("Superdive needs \(missing.title) before it can act. Allow it in Setup.", setup: true, fresh: !continuing)
             return nil
@@ -688,13 +739,13 @@ final class LiveSessionController: SessionController {
         endReview()
     }
 
-    /// Shows `message` on the paused HUD for a few seconds, and announces it.
-    private func show(_ message: String) {
+    /// Shows `message` on the HUD for `duration` seconds, and announces it.
+    private func show(_ message: String, for duration: Duration = noticeDuration) {
         notice = message
         Announcer.announce(message)
         noticeTimer?.cancel()
         noticeTimer = Task { [weak self] in
-            try? await Task.sleep(for: Self.noticeDuration)
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.notice = nil
         }
@@ -819,7 +870,7 @@ final class LiveSessionController: SessionController {
     /// user unlocks and presses Resume. It never goes on by itself meanwhile, and the HUD says why until then.
     private func screenLocked() {
         // Whoever unlocks starts afresh: the next task's Brain hears of no earlier ones.
-        if let pilot = engine?.pilot { Task { await pilot.forgetRecentTasks() } }
+        clearRecentTasks()
         guard runner != nil, !stopping, let engine else { return }
         engine.services.brake.engage()
         pausedByLock = true
@@ -1108,6 +1159,7 @@ final class LiveSessionController: SessionController {
     /// still can be planned ahead. The screen isn't captured yet: only once there is something to plan (`prepareAhead`).
     private func readyToPlanAhead() {
         guard runner == nil, let jevKey = keys.key(.jev) else { return }
+        recentLifecycle.checkIdentity()
         let engine = currentEngine(jevKey: jevKey)
         let pilot = engine.pilot, setup = settings.pilotSetup
         Task { await setup.apply(to: pilot) }
@@ -1125,9 +1177,13 @@ final class LiveSessionController: SessionController {
         engine.eyes.beginEarly()
         screenObserved = true
         let pilot = engine.pilot
+        let forget = pendingForget
         // A drop asked for later reaches the Pilot after this and supersedes it. Should one ever overtake it, the
         // Pilot's next `prepare`, `run` or `stop` drops the stale plan, and it is never adopted after 10 s.
-        Task { await pilot.prepare(partial) }
+        Task {
+            await forget?.value
+            await pilot.prepare(partial)
+        }
     }
 
     /// Listening ended without a request: the plan made ahead goes, and capture stops. A task that started meanwhile (a
@@ -1329,20 +1385,21 @@ extension LiveSessionController: SpokenRouterHost {
 
     /// A plan made ahead stays with the Pilot, whose `run` adopts it when the words match; nothing to run after all
     /// (only spaces) drops it and its capture.
-    func runSpoken(_ run: SpokenRun) {
+    func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         let plannedAhead = planningAhead
         planningAhead = false
         switch run {
         case .newTask(let words):
-            submit(words)
+            submit(words, origin: origin)
         case .correct(let words), .correctPaused(let words):
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { correct(trimmed, staysPaused: run == .correctPaused(words)) }
+            if !trimmed.isEmpty { correct(trimmed, origin: origin, staysPaused: run == .correctPaused(words)) }
         case .continueLast(let words):
             guard let original = request else { break }
             // Marked as a correction, so a trace keeps hiding the texts the task it carries on typed.
             continuation.yield(.note(TypedTexts.correctionNote(words)))
-            startTask(original, corrections: corrections + [words], replacing: nil, done: relay.done)
+            startTask(original, corrections: corrections + [words], origin: taskOrigin.combined(with: origin),
+                      replacing: nil, done: relay.done)
         }
         if plannedAhead, runner == nil { abandonPlanAhead() }
     }

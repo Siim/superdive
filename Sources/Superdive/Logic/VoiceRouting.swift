@@ -2,6 +2,7 @@ import Foundation
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import enum SuperdiveCore.Outcome
+import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.SpokenControl
 import enum SuperdiveCore.VoiceMode
 import enum SuperdiveCore.WakePhrase
@@ -137,6 +138,12 @@ enum VoiceRouting {
         if stopping { return false }
         if case .stopped? = outcome { return false }
         return true
+    }
+
+    /// Request provenance for a voice mode: push-to-talk came directly from the user pressing Talk, while open-mic and
+    /// wake-phrase keep the mic open passively and may catch background audio, so their sentences stay untrusted.
+    static func origin(for mode: VoiceMode) -> RequestOrigin {
+        mode == .pushToTalk ? .pushToTalk : .openMic
     }
 
     /// The draft typed so far and the words said since, as one request. Either may be empty.
@@ -335,6 +342,11 @@ struct SpokenInput: Equatable {
     /// (`VoiceRouting.endedOnItsOwn`).
     mutating func taskEnded(at now: ContinuousClock.Instant, stopped: Bool) {
         lastTask = (now, stopped)
+    }
+
+    /// Forgets the last task so a later spoken sentence can't carry it on after recent tasks are cleared.
+    mutating func forgetLastTask() {
+        lastTask = nil
     }
 
     /// A sentence heard at `now` with no task running carries on the last task: it ended on its own within

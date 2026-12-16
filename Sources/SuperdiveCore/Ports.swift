@@ -113,12 +113,38 @@ public struct BrainRequest: Sendable, Equatable {
     }
 }
 
+/// How a request reached Superdive. Typed, push-to-talk and CLI requests came directly from the user, so their words
+/// go in the Brain's trusted user-history block in later tasks. An open-mic (or wake-phrase) sentence may have caught
+/// background audio, so its words stay in the fenced untrusted block.
+public enum RequestOrigin: String, Sendable, Equatable {
+    case typed
+    case pushToTalk
+    case openMic
+    case cli
+
+    /// True when the user directly initiated and supplied the request words (typed, push-to-talk, or CLI).
+    public var isTrusted: Bool {
+        switch self {
+        case .typed, .pushToTalk, .cli: true
+        case .openMic: false
+        }
+    }
+
+    /// Provenance of a task combined with a correction or continuation: if either part came from the open mic, the
+    /// combined text may hold overheard audio and stays untrusted.
+    public func combined(with other: RequestOrigin) -> RequestOrigin {
+        isTrusted && other.isTrusted ? self : .openMic
+    }
+}
+
 /// A task that ended, as the next tasks' Brain hears of it: what was asked, how it ended, where, and the steps that
 /// worked. A task that touched a sensitive app (a password manager, a terminal) keeps only what was asked and how it
-/// ended; one the user stopped keeps no steps.
+/// ended; a stopped or user-declined task leaves only a wordless tombstone (`isTombstone`) that ends any follow-up
+/// chain.
 public struct TaskRecap: Sendable, Equatable {
+    /// What the user asked. Empty for a tombstone (a stopped or declined task keeps no words).
     public var request: String
-    /// "done", "failed: <why>" or "stopped by the user".
+    /// "done", "failed: <why>", "stopped by the user" or "declined by the user".
     public var outcome: String
     /// The reply shown when it ended, if one was.
     public var reply: String?
@@ -129,16 +155,29 @@ public struct TaskRecap: Sendable, Equatable {
     public var steps: [String]
     /// How long before this request it ended.
     public var secondsAgo: Int
+    /// Where the request words came from: decides whether `request` goes in the trusted user-history block or stays in
+    /// the fenced untrusted block. Defaults to `.openMic` (fail-closed) so unknown provenance is never trusted.
+    public var origin: RequestOrigin
+    /// True for a stopped or user-declined task: carries no words, reply, app, window or steps, and ends any earlier
+    /// follow-up chain.
+    public var isTombstone: Bool
 
     public init(request: String, outcome: String, reply: String? = nil, app: String? = nil, window: String? = nil,
-                steps: [String] = [], secondsAgo: Int = 0) {
-        self.request = request
+                steps: [String] = [], secondsAgo: Int = 0, origin: RequestOrigin = .openMic, isTombstone: Bool = false) {
+        self.request = isTombstone ? "" : request
         self.outcome = outcome
-        self.reply = reply
-        self.app = app
-        self.window = window
-        self.steps = steps
+        self.reply = isTombstone ? nil : reply
+        self.app = isTombstone ? nil : app
+        self.window = isTombstone ? nil : window
+        self.steps = isTombstone ? [] : steps
         self.secondsAgo = secondsAgo
+        self.origin = isTombstone ? .openMic : origin
+        self.isTombstone = isTombstone
+    }
+
+    /// A bare wordless tombstone for a stopped or user-declined task.
+    public static func tombstone(outcome: String = "stopped by the user", secondsAgo: Int = 0) -> TaskRecap {
+        TaskRecap(request: "", outcome: outcome, secondsAgo: secondsAgo, origin: .openMic, isTombstone: true)
     }
 }
 

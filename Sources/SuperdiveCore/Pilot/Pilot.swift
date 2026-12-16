@@ -80,12 +80,21 @@ public actor Pilot {
 
     /// The tasks that ended in the last `recentWindow`, newest last, at most `recentLimit` (`recentTasks`).
     private var recent: [Remembered] = []
-    /// The last run's task and whether it was sensitive, which a lock doesn't forget: a later run for that task (a
-    /// correction) is as sensitive (`drive`).
-    private var lastRun: (task: Int, sensitive: Bool)?
+    /// Tasks that were in `recent` right before a stopped run of `task`: restored only when a replacement run for that
+    /// exact same `task` (a correction) takes its place, so correcting a running task keeps earlier context while a
+    /// genuine Stop or decline cuts the chain for every new task. Cleared by `forgetRecentTasks()` and any new task.
+    private var priorRecent: (task: Int, entries: [Remembered])?
+    /// The last run's task, whether it was sensitive, and its origin, which a lock doesn't forget: a later run for that
+    /// task (a correction) is as sensitive and as untrusted as the run it replaced (`drive`).
+    private var lastRun: (task: Int, sensitive: Bool, origin: RequestOrigin)?
     /// This task was in, acted in or was asked about a sensitive app (`isSensitive`): its recap keeps only what was
     /// asked and how it ended.
     private var touchedSensitive = false
+    /// This task's Brain turn (or adopted speculation) carried a recent-task recap: every risky step in this task
+    /// requires an explicit OK, never a countdown.
+    private var carriedRecap = false
+    /// This run ended because the user declined a review card (as opposed to cancellation/Stop).
+    private var userDeclined = false
     /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
     /// the screen never confirmed (`finished`).
     private var workedSteps: [String] = []
@@ -193,6 +202,9 @@ public actor Pilot {
         var startedAt: ContinuousClock.Instant
         var session: any BrainSession
         var feed: TurnFeed
+        /// True when the speculated Brain request carried a recent-task recap: adopting it forces explicit OK on risky
+        /// steps (`carriedRecap`).
+        var hadRecap: Bool
     }
 
     private struct TurnLook {
@@ -228,8 +240,11 @@ public actor Pilot {
     /// Runs one request to its outcome. A request already running is stopped first. `asked` is what the user asked, in
     /// their words, as the next tasks hear of it (`recentTasks`), when `request` adds more (a correction's "Already
     /// done" steps). `task` names the user's task the run is for: a task's runs (its corrections') are kept as one.
+    /// `origin` records how the request reached Superdive (typed, push-to-talk, CLI vs open mic), defaulting to
+    /// `.openMic` (fail-closed) so unknown provenance never enters the Brain's trusted user-history block.
     @discardableResult
-    public func run(_ request: String, asked: String? = nil, task: Int? = nil) async -> Outcome {
+    public func run(_ request: String, asked: String? = nil, task: Int? = nil,
+                    origin: RequestOrigin = .openMic) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
         // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
@@ -250,7 +265,7 @@ public actor Pilot {
             running = current == previous ? nil : current
         }
         let userTask = task
-        let task = Task { await self.drive(request, asked: asked ?? request, task: userTask) }
+        let task = Task { await self.drive(request, asked: asked ?? request, task: userTask, origin: origin) }
         current = task
         let outcome = await task.value
         // A newer `run` stopped this task and owns the Pilot from here on.
@@ -347,9 +362,10 @@ public actor Pilot {
             return
         }
         let (task, deep) = Self.deepRequest(trimmed)
+        let recent = recentTasks()
         let request = BrainRequest(task: task, observation: observation, heard: heard,
                                    effort: deep ? settings.deepEffort : nil, instructions: instructions,
-                                   recent: recentTasks())
+                                   recent: recent)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
                                           patient: request.effort != nil, emit: emitter)
         let look = TurnLook(frame: observation.frame, window: await windowFrame)
@@ -359,7 +375,8 @@ public actor Pilot {
             return
         }
         speculation = Speculation(text: text, pid: front?.pid, app: observation.app, window: window, focus: place,
-                                  look: look, startedAt: began, session: opened, feed: buffered)
+                                  look: look, startedAt: began, session: opened, feed: buffered,
+                                  hadRecap: !recent.isEmpty)
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
@@ -404,6 +421,7 @@ public actor Pilot {
         turns = 1
         feed = candidate.feed
         turnLook = candidate.look
+        if candidate.hadRecap { carriedRecap = true }
         // Its look is the task's first; the task's pause mark from its start goes with it (`drive`). Its steps are
         // planned for the focus then, not as the task began (`plannedOn`): a field the app focused since never gets them.
         if let app = candidate.app { taskApp = app }
@@ -430,45 +448,59 @@ public actor Pilot {
         }
     }
 
-    /// Forgets every ended task, and a turn planned ahead that heard of them (the screen locked: whoever unlocks
-    /// starts afresh).
+    /// Forgets every ended task, and a turn planned ahead that heard of them (screen lock, sleep, mic mute, Brain/model/key
+    /// change, or "Forget recent tasks": the next task starts afresh).
     public func forgetRecentTasks() async {
         recent.removeAll()
+        priorRecent = nil
         await discardSpeculation()
     }
 
     /// Keeps the `task` the user `asked` for, whose run just ended with `outcome`, for the next tasks' Brain. A task
-    /// the user stopped keeps no steps or reply; one that touched a sensitive app (a password manager, a terminal)
-    /// keeps only what was asked and a bare outcome: its app, window, reply, steps and failure reason may all quote what
-    /// was typed there.
-    private func remember(_ asked: String, outcome: Outcome, task: Int?) {
+    /// the user stopped or declined leaves only a wordless tombstone (no request words, reply, app, window or steps)
+    /// that ends any earlier follow-up chain; one that touched a sensitive app (a password manager, a terminal) keeps
+    /// only what was asked and a bare outcome: its app, window, reply, steps and failure reason may all quote what was
+    /// typed there.
+    private func remember(_ asked: String, outcome: Outcome, task: Int?, origin: RequestOrigin) {
         let sensitive = touchedSensitive
-        let stopped: Bool
-        var recap = TaskRecap(request: asked, outcome: "done")
+        let recap: TaskRecap
         switch outcome {
         case .done(let reply):
-            stopped = false
-            if !sensitive { recap.reply = reply }
+            var entry = TaskRecap(request: asked, outcome: "done", origin: origin)
+            if !sensitive {
+                entry.reply = reply
+                entry.app = taskApp?.name
+                entry.window = focus?.window
+                entry.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps))
+            }
+            recap = entry
         case .failed(let reason):
-            stopped = false
-            recap.outcome = sensitive ? "failed" : "failed: " + reason
+            var entry = TaskRecap(request: asked, outcome: sensitive ? "failed" : "failed: " + reason, origin: origin)
+            if !sensitive {
+                entry.app = taskApp?.name
+                entry.window = focus?.window
+                entry.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps))
+            }
+            recap = entry
         case .stopped:
-            stopped = true
-            recap.outcome = "stopped by the user"
+            let reason = userDeclined ? "declined by the user" : "stopped by the user"
+            recap = TaskRecap.tombstone(outcome: reason)
+            // Keep pre-stop entries only in case an immediate correction replaces this exact `task`; any new task
+            // drops `priorRecent` and sees only the bare tombstone.
+            priorRecent = task.map { ($0, recent) }
+            recent = [Remembered(recap: recap, endedAt: .now, task: task)]
+            lastRun = task.map { ($0, sensitive, origin) }
+            return
         }
-        if !sensitive {
-            recap.app = taskApp?.name
-            recap.window = focus?.window
-            if !stopped { recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps)) }
-        }
+        priorRecent = nil
         recent.append(Remembered(recap: recap, endedAt: .now, task: task))
-        lastRun = task.map { ($0, sensitive) }
+        lastRun = task.map { ($0, sensitive, origin) }
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
     }
 
     // MARK: - Task
 
-    private func drive(_ request: String, asked: String, task: Int?) async -> Outcome {
+    private func drive(_ request: String, asked: String, task: Int?, origin: RequestOrigin) async -> Outcome {
         startedAt = .now
         excluded = .zero
         // Only a pause begun for this task (after `run`, before it started) carries in, and only from its start.
@@ -476,13 +508,22 @@ public actor Pilot {
         lastAction = nil
         firedRisky = false
         touchedSensitive = false
+        carriedRecap = false
+        userDeclined = false
         workedSteps = []
+        var effectiveOrigin = origin
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
-        // task once, as this run, which is as sensitive as that one was.
+        // task once, as this run, which is as sensitive and as untrusted as that one was.
         if let task, let lastRun, lastRun.task == task {
             touchedSensitive = lastRun.sensitive
-            if recent.last?.task == task { recent.removeLast() }
+            effectiveOrigin = lastRun.origin.combined(with: origin)
+            if let prior = priorRecent, prior.task == task {
+                recent = prior.entries
+            } else if recent.last?.task == task {
+                recent.removeLast()
+            }
         }
+        priorRecent = nil
         usage = Usage()
         pauseCount = 0
         // No look yet, or one planned ahead (`prepare`) before the task: stale only should the task begin paused.
@@ -510,7 +551,7 @@ public actor Pilot {
         await notePlace()
         let outcome = await plan(request)
         await endConversation()
-        remember(asked, outcome: outcome, task: task)
+        remember(asked, outcome: outcome, task: task, origin: effectiveOrigin)
         return outcome
     }
 
@@ -647,8 +688,10 @@ public actor Pilot {
             try Task.checkCancellation()
         }
         turns += 1
+        let recent = recentTasks()
+        if !recent.isEmpty { carriedRecap = true }
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
-                                   heard: heard, effort: effort, instructions: instructions, recent: recentTasks())
+                                   heard: heard, effort: effort, instructions: instructions, recent: recent)
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)
@@ -710,7 +753,7 @@ public actor Pilot {
                 emit(.state(.acting))
                 doneCheckFailed = false
                 failedCondition = nil
-                switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
+                switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1 || carriedRecap) {
                 case .done:
                     emit(.stepFinished(index: index))
                     history.append("Done: \(step.summary)")
@@ -738,6 +781,7 @@ public actor Pilot {
                     index += 1
                     continue
                 case .declined:
+                    userDeclined = true
                     return stopped()
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     history.append("Problem at \"\(step.summary)\": \(reason)")
@@ -2326,7 +2370,8 @@ public actor Pilot {
         return SendApps.isBrowser(front.name)
     }
 
-    /// How the Guard asks: a sensitive step, or any risky step from the second plan on, needs an explicit OK.
+    /// How the Guard asks: a sensitive step, any risky step from the second plan on, or any risky step in a task
+    /// carrying a recent-task recap needs an explicit OK (approvals never carry over).
     private func confirmMode(sensitive: Bool, explicitOnly: Bool) -> ConfirmMode {
         if explicitOnly || sensitive { return .explicit }
         switch settings.approval {

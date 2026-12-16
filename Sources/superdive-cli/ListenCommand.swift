@@ -114,7 +114,7 @@ enum ListenCommand {
                         // A takeover during the last task braked it; this one starts free, and is measured on its own.
                         brake.runStarted()
                         running = Task {
-                            _ = await pilot.run(heard)
+                            _ = await pilot.run(heard, origin: .openMic)
                             // For the takeover and stop checks (G2, G3).
                             for line in brake.measurements { print("\r  \(line)") }
                         }

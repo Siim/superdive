@@ -321,7 +321,7 @@ enum RunCommand {
             do { try monitor.start() } catch { print("note: takeover is off (\(error))") }
         }
 
-        let outcome = await pilot.run(request)
+        let outcome = await pilot.run(request, origin: .cli)
         monitor.stop()
         lockWatch.cancel()
         // For the takeover and stop checks: how long synthetic input went on after each takeover, and after Stop.
