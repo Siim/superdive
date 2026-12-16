@@ -175,24 +175,80 @@ public actor Pilot {
     /// Grammar and Router plans, and for a turn planned without a look.
     private var turnLook: TurnLook?
 
-    // Speculation (planning on a stable partial transcript).
+    // Speculation (planning and side-effect-free leading steps on a stable partial transcript).
     private var speculation: Speculation?
+    /// Speculations whose background leading-step task is currently active, keyed by `Speculation.id` so tasks
+    /// capture only a `Sendable` ID instead of a non-Sendable actor-isolated reference.
+    private var activeSpeculations: [Int: Speculation] = [:]
     private var speculationGeneration = 0
+    private var speculationID = 0
+    /// Any speculative leading-step task currently running, tracked separately so `stop()` and `pause()` can cancel
+    /// it immediately even while `prepare` transitions between partials.
+    private var speculativeLeadingTask: (id: Int, task: Task<Void, Never>)?
+    /// App names opened speculatively before commit for the current task (reset in `drive`).
+    /// Prevents duplicating an identical leading `open_app` if the continuation turn still emits one.
+    private var speculativelyOpened: [String] = []
 
-    private struct Speculation {
+    /// One side-effect-free leading step (`open_app`) executed speculatively before commit.
+    private struct SpeculatedStep {
+        var step: Step
+        /// When `hands.perform(.openApp(...))` finished (for the epoch rule on later observations).
+        var finishedAt: ContinuousClock.Instant
+        /// The frontmost app after the step settled.
+        var appAfter: AppInfo?
+        /// The focused window title after the step settled.
+        var windowAfter: String?
+        /// The keyboard focus after the step settled.
+        var focusAfter: Focus?
+    }
+
+    private final class Speculation {
+        let id: Int
+        /// The partial transcript as heard (trimmed).
+        let originalText: String
         /// `Grammar.normalize` of the partial.
-        var text: String
-        var pid: Int32?
-        /// The app in front when its look was taken, and its focused window's title (the conversation or document).
-        var app: AppInfo?
-        var window: String?
-        /// The focus at its look: where its keys, and typing at the focus, were planned to go (`plannedOn`).
-        var focus: Focus
-        /// The look its turn is planned on.
-        var look: TurnLook
-        var startedAt: ContinuousClock.Instant
-        var session: any BrainSession
-        var feed: TurnFeed
+        let text: String
+        let pid: Int32?
+        /// The app in front when its initial look was taken, and its focused window's title (the conversation or document).
+        let app: AppInfo?
+        let window: String?
+        /// The focus at its initial look: where its keys, and typing at the focus, were planned to go (`plannedOn`).
+        let focus: Focus
+        /// The look its Brain turn is planned on (nil for Grammar-only `open_app` speculation).
+        let look: TurnLook?
+        let startedAt: ContinuousClock.Instant
+        /// The speculative Brain session and buffered turn (nil for Grammar-only `open_app` speculation).
+        let session: (any BrainSession)?
+        let feed: TurnFeed?
+        /// Leading side-effect-free steps already completed by an earlier prefix partial that this partial extended.
+        let carriedOver: [SpeculatedStep]
+        /// Leading side-effect-free steps completed for this speculation (indices `0..<count` of `feed` when present).
+        var executedFromFeed: [SpeculatedStep] = []
+        /// Background task executing leading side-effect-free step(s) for this speculation.
+        var leadingTask: Task<Void, Never>?
+        /// True while `leadingTask` is actively inside `hands.perform(.openApp(...))` or settling it.
+        var actionInFlight = false
+        /// Set once no further speculative leading steps may begin for this speculation.
+        var stopped = false
+
+        var allExecuted: [SpeculatedStep] { carriedOver + executedFromFeed }
+
+        init(id: Int, originalText: String, text: String, pid: Int32?, app: AppInfo?, window: String?, focus: Focus,
+             look: TurnLook?, startedAt: ContinuousClock.Instant, session: (any BrainSession)?, feed: TurnFeed?,
+             carriedOver: [SpeculatedStep] = []) {
+            self.id = id
+            self.originalText = originalText
+            self.text = text
+            self.pid = pid
+            self.app = app
+            self.window = window
+            self.focus = focus
+            self.look = look
+            self.startedAt = startedAt
+            self.session = session
+            self.feed = feed
+            self.carriedOver = carriedOver
+        }
     }
 
     private struct TurnLook {
@@ -203,6 +259,16 @@ public actor Pilot {
 
     /// Speculation older than this is never adopted.
     static let speculationMaxAge: Duration = .seconds(10)
+
+    /// Re-plan reason sent when a committed request extends a stable prefix whose leading side-effect-free step(s)
+    /// already ran before commit.
+    static let speculativePrefixContinueReason =
+        "The user finished speaking the full request after the leading step already ran. "
+        + "Continue the task from this screen without repeating steps that already worked."
+
+    /// Re-plan reason sent when a committed request extends a stable prefix whose warm Brain session is reused.
+    static let speculativePrefixExpandedReason =
+        "The user finished speaking the full request. Plan the full task from this screen."
 
     public init(ports: PilotPorts, settings: PilotSettings = PilotSettings()) {
         (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
@@ -274,14 +340,21 @@ public actor Pilot {
     public func stop() {
         current?.cancel()
         endPause()
-        if let dropped = takeSpeculation() {
-            Task { await dropped.session.close() }
+        if let droppedSession = takeSpeculation()?.session {
+            Task { await droppedSession.close() }
         }
     }
 
     /// Takeover: freeze before the next action. Never resumes on its own. The Brain turn keeps streaming meanwhile.
+    /// With no task running, takeover cancels any speculative work immediately.
     public func pause() {
-        guard current != nil, !paused else { return }
+        guard current != nil else {
+            if let droppedSession = takeSpeculation()?.session {
+                Task { await droppedSession.close() }
+            }
+            return
+        }
+        guard !paused else { return }
         paused = true
         markStale()
         pausedSince = .now
@@ -308,35 +381,122 @@ public actor Pilot {
 
     // MARK: - Speculation
 
-    /// Starts planning `partial` before the user has finished speaking, so a matching `run` can act sooner.
+    /// Starts planning `partial` before the user has finished speaking, and runs only side-effect-free leading steps
+    /// (`open_app` / focusing an app window) once capture is active, so a matching or extending `run` can act sooner.
     ///
     /// Callers own the stability window: call this only once a partial transcript has been unchanged for 250 ms.
-    /// It does nothing unless the partial has at least 3 words, the Grammar can't read it, and no task is running.
-    /// It observes the screen, opens a Brain session and starts turn 1, buffering what streams back. Without a look at
-    /// the screen (capture isn't running) it plans nothing: `run` would adopt a plan made blind, where a plan made at
-    /// commit sees the screen. Callers start capture first (`TaskEyes.beginEarly`). It emits no
-    /// events, never asks the Guard and never acts. One speculation at a time: a partial with different text cancels
-    /// the previous one. `run` adopts it only when the committed text normalizes to the same string, the frontmost
-    /// app's pid and its focused window's title (`Focus.steadyTitle`) are unchanged and it is under 10 s old; otherwise
-    /// it is cancelled and planning starts fresh. Its keys, and typing at the focus, go only where the focus was at its
-    /// look (`decidedFocus`).
+    /// - Eligible partials (`SpeculationPrefix.isEligiblePartial`): 3+ words, or a 2-word app-opening prefix such as
+    ///   "open Numbers".
+    /// - Requires active screen capture (`brainObservation`): without a frame it plans nothing and never acts.
+    /// - Only non-risky leading `open_app` steps (`SpeculationPrefix.isSideEffectFree`) may run before commit, and
+    ///   never over a sensitive app, system prompt, or secure input. Nothing that clicks, types, presses keys,
+    ///   scrolls, drags, points, waits, says, or is risky ever runs before commit. It emits no events and never asks
+    ///   the Guard before commit.
+    /// - A newer partial that extends the current prefix preserves already-completed leading steps; one that
+    ///   contradicts or diverges from it drops the previous speculation immediately.
+    /// - `run` adopts the speculation on an exact match or a non-contradicting prefix extension (continuing the Brain
+    ///   for the remainder without re-running completed `open_app` steps) and drops it immediately on contradiction.
     public func prepare(_ partial: String) async {
         let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard current == nil, trimmed.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
+        guard current == nil, SpeculationPrefix.isEligiblePartial(trimmed) else { return }
         let text = Grammar.normalize(trimmed)
-        if let speculation, speculation.text == text { return }
-        // Claim a generation before the first suspension: a stop, a run or a newer partial bumps it.
-        let dropped = takeSpeculation()
+
+        var carriedOver: [SpeculatedStep] = []
+        var extendingInFlight: Speculation?
+        var sessionToClose: (any BrainSession)?
+        if let existing = speculation {
+            switch SpeculationPrefix.relation(prefix: existing.text, committed: trimmed) {
+            case .exact:
+                return
+            case .prefix:
+                // Extending an earlier prefix: stop reading more Brain steps from the shorter partial, keep any
+                // side-effect-free leading step(s) already completed or in flight, and close the older session.
+                speculation = nil
+                speculationGeneration += 1
+                existing.stopped = true
+                existing.feed?.cancel()
+                if existing.actionInFlight, existing.leadingTask != nil {
+                    extendingInFlight = existing
+                } else {
+                    existing.leadingTask?.cancel()
+                    clearTrackedLeadingTask(id: existing.id)
+                    carriedOver = existing.allExecuted
+                }
+                sessionToClose = existing.session
+            case .contradiction:
+                sessionToClose = takeSpeculation()?.session
+            }
+        } else {
+            speculationGeneration += 1
+        }
+
+        // Claim the generation BEFORE the first suspension so a stop, run, or newer partial during cleanup supersedes us.
         let generation = speculationGeneration
         func superseded() -> Bool { generation != speculationGeneration || current != nil }
-        if let dropped { await dropped.session.close() }
-        let began = ContinuousClock.now
+        if let oldSession = sessionToClose {
+            await oldSession.close()
+        }
+        guard !superseded() else { return }
 
+        if let previous = extendingInFlight {
+            if let task = previous.leadingTask {
+                await awaitLeadingTask(task)
+            }
+            clearTrackedLeadingTask(id: previous.id)
+            guard !superseded() else { return }
+            carriedOver = previous.allExecuted
+        }
+
+        let began = ContinuousClock.now
         let apps = await ports.apps.appNames()
-        guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
+        guard !superseded() else { return }
+
+        // Grammar-recognized prefix: only side-effect-free commands (`open_app`) act ahead, without opening a Brain.
+        if let command = Grammar.parse(trimmed, apps: apps) {
+            let step = command.step
+            guard SpeculationPrefix.isSideEffectFree(step) else { return }
+            // Speculative execution requires active screen capture.
+            guard let (observation, place) = await brainObservation(after: nil, detail: .look) else { return }
+            guard !superseded() else { return }
+            let front: AppInfo? = if let seen = observation.app { seen } else { await ports.accessibility.frontmostApp() }
+            let window: String? = if let seen = observation.window { seen } else { await ports.accessibility.focusedWindowTitle() }
+            guard !superseded(), canExecuteSpeculatively(step, front: front) else { return }
+
+            speculationID += 1
+            let entry = Speculation(
+                id: speculationID, originalText: trimmed, text: text,
+                pid: front?.pid, app: front, window: window, focus: place,
+                look: nil, startedAt: began, session: nil, feed: nil,
+                carriedOver: carriedOver
+            )
+            speculation = entry
+            let alreadyOpened = carriedOver.last.map {
+                $0.step.kind == .openApp && Self.sameApp($0.step.app ?? "", step.app ?? "")
+            } ?? false
+            if !alreadyOpened {
+                let entryID = entry.id
+                activeSpeculations[entryID] = entry
+                let task = Task { [weak self] in
+                    guard let self else { return }
+                    await self.runSpeculativeStep(step, entryID: entryID, verifyCapture: false)
+                    await self.finishLeadingTask(id: entryID)
+                }
+                entry.leadingTask = task
+                speculativeLeadingTask = (entryID, task)
+                await awaitLeadingTask(task)
+            }
+            if speculation === entry, entry.allExecuted.isEmpty {
+                speculation = nil
+            }
+            return
+        }
+
+        // Brain-planned partial: requires at least `minimumWords` (3) words.
+        guard trimmed.split(whereSeparator: \.isWhitespace).count >= SpeculationPrefix.minimumWords else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
-        guard let (observation, place) = await brainObservation(after: nil, detail: .look) else { return }
+        let after = carriedOver.last?.finishedAt
+        guard let (observation, place) = await brainObservation(after: after, detail: .look) else { return }
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
@@ -346,8 +506,9 @@ public actor Pilot {
             await opened.close()
             return
         }
-        let (task, deep) = Self.deepRequest(trimmed)
-        let request = BrainRequest(task: task, observation: observation, heard: heard,
+        let (taskText, deep) = Self.deepRequest(trimmed)
+        let prefixHistory = carriedOver.map { "Done: \($0.step.summary)" }
+        let request = BrainRequest(task: taskText, observation: observation, history: prefixHistory, heard: heard,
                                    effort: deep ? settings.deepEffort : nil, instructions: instructions,
                                    recent: recentTasks())
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
@@ -355,63 +516,358 @@ public actor Pilot {
         let look = TurnLook(frame: observation.frame, window: await windowFrame)
         // A stop, a run or a newer partial may have come while the window frame was read.
         guard !superseded() else {
+            buffered.cancel()
             await opened.close()
             return
         }
-        speculation = Speculation(text: text, pid: front?.pid, app: observation.app, window: window, focus: place,
-                                  look: look, startedAt: began, session: opened, feed: buffered)
+        speculationID += 1
+        let entry = Speculation(
+            id: speculationID, originalText: trimmed, text: text,
+            pid: front?.pid, app: observation.app, window: window, focus: place,
+            look: look, startedAt: began, session: opened, feed: buffered,
+            carriedOver: carriedOver
+        )
+        speculation = entry
+        let entryID = entry.id
+        activeSpeculations[entryID] = entry
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runLeadingSpeculativeSteps(entryID: entryID)
+            await self.finishLeadingTask(id: entryID)
+        }
+        entry.leadingTask = task
+        speculativeLeadingTask = (entryID, task)
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
     var isSpeculating: Bool { speculation != nil }
 
+    /// Leading side-effect-free steps already executed for the current speculation (for tests).
+    var speculativeExecutedSteps: [Step] { speculation?.allExecuted.map(\.step) ?? [] }
+
+    /// Waits for any in-flight speculative leading-step watcher to finish (for deterministic tests).
+    func waitForSpeculativeActions() async {
+        if let task = speculation?.leadingTask {
+            await task.value
+        }
+    }
+
     /// Why the turn being executed died, once the Pilot has seen it die.
     var turnFailure: String? { feed?.failure }
 
+    private func clearTrackedLeadingTask(id: Int) {
+        if speculativeLeadingTask?.id == id {
+            speculativeLeadingTask = nil
+        }
+    }
+
+    private func finishLeadingTask(id: Int) {
+        clearTrackedLeadingTask(id: id)
+        activeSpeculations.removeValue(forKey: id)
+    }
+
+    private func awaitLeadingTask(_ task: Task<Void, Never>) async {
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    /// Whether `step` may execute speculatively right now without asking the Guard or touching sensitive UI.
+    private func canExecuteSpeculatively(_ step: Step, front: AppInfo?) -> Bool {
+        guard SpeculationPrefix.isSideEffectFree(step) else { return false }
+        guard !isSensitive(front, owners: []) else { return false }
+        guard !SafetyRules.isSystemPrompt([front?.bundleID]) else { return false }
+        guard !ports.accessibility.isSecureInputActive() else { return false }
+        return true
+    }
+
+    /// Watches streamed leading steps of a speculative Brain turn and executes only contiguous side-effect-free ones.
+    /// Stops immediately at the first non-eligible step (`click`, `type`, `key`, `scroll`, `drag`, `point`, `wait`,
+    /// `say`, or any `risky` step), or on `.end` / `.failed` / cancellation.
+    private func runLeadingSpeculativeSteps(entryID: Int) async {
+        guard let entry = activeSpeculations[entryID], let feed = entry.feed else { return }
+        var index = 0
+        while !Task.isCancelled, !entry.stopped {
+            let item: TurnFeed.Item?
+            do {
+                item = try await feed.item(at: index, until: nil)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, !entry.stopped else { return }
+            guard case .step(let step) = item else { return }
+            guard SpeculationPrefix.isSideEffectFree(step) else { return }
+            let ok = await runSpeculativeStep(step, entryID: entryID, verifyCapture: true)
+            guard ok else { return }
+            index += 1
+        }
+    }
+
+    /// Executes one side-effect-free leading step (`open_app`) before commit. Emits no Pilot events, never calls the
+    /// Guard, never runs contingencies or Jev verdicts, and requires active screen capture.
+    @discardableResult
+    private func runSpeculativeStep(_ step: Step, entryID: Int, verifyCapture: Bool) async -> Bool {
+        guard let entry = activeSpeculations[entryID], !Task.isCancelled, !entry.stopped else { return false }
+        guard let app = step.app?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty else { return false }
+        if verifyCapture {
+            guard (try? await ports.eyes.observe(after: nil, detail: .glance)) != nil else { return false }
+            guard !Task.isCancelled, !entry.stopped else { return false }
+        }
+        let front = await ports.accessibility.frontmostApp()
+        guard !Task.isCancelled, !entry.stopped, canExecuteSpeculatively(step, front: front) else { return false }
+        if let front, Self.sameApp(front.name, app),
+           entry.allExecuted.contains(where: { $0.step.kind == .openApp && Self.sameApp($0.step.app ?? "", app) }) {
+            return false
+        }
+        entry.actionInFlight = true
+        defer { entry.actionInFlight = false }
+        do {
+            try await ports.hands.perform(.openApp(app))
+        } catch {
+            return false
+        }
+        let finishedAt = ContinuousClock.now
+        guard !Task.isCancelled else { return false }
+        try? await ports.eyes.settle(after: finishedAt, timeout: settings.settleTimeout)
+        guard !Task.isCancelled else { return false }
+        let nowFront = await ports.accessibility.frontmostApp()
+        let nowPlace = await readPlace()
+        guard !Task.isCancelled else { return false }
+        guard let nowFront, Self.sameApp(nowFront.name, app) else { return false }
+        entry.executedFromFeed.append(SpeculatedStep(
+            step: step,
+            finishedAt: finishedAt,
+            appAfter: nowFront,
+            windowAfter: nowPlace.focus.window,
+            focusAfter: nowPlace.focus
+        ))
+        return true
+    }
+
     private func takeSpeculation() -> Speculation? {
         speculationGeneration += 1
+        speculativeLeadingTask?.task.cancel()
+        speculativeLeadingTask = nil
         guard let taken = speculation else { return nil }
         speculation = nil
-        taken.feed.cancel()
+        taken.stopped = true
+        taken.leadingTask?.cancel()
+        taken.feed?.cancel()
         return taken
     }
 
-    private func discardSpeculation() async {
-        if let dropped = takeSpeculation() { await dropped.session.close() }
+    private func cancelSpeculation(_ candidate: Speculation) async {
+        candidate.stopped = true
+        candidate.leadingTask?.cancel()
+        clearTrackedLeadingTask(id: candidate.id)
+        candidate.feed?.cancel()
+        await candidate.session?.close()
     }
 
-    /// The speculated turn for `request`, when it may be adopted. Otherwise cancels and closes it.
-    private func adoptSpeculation(for request: String) async -> TurnFeed? {
+    private func discardSpeculation() async {
+        if let dropped = takeSpeculation() { await dropped.session?.close() }
+    }
+
+    private enum AdoptedSpeculation {
+        /// Exact match on a single side-effect-free step (e.g. "open Numbers") that already completed before commit.
+        case completed
+        /// Exact match on a buffered Brain turn. `startIndex` steps (`0..<startIndex`) already ran before commit.
+        case turn(TurnFeed, startIndex: Int)
+        /// Prefix extension: committed text extends the stable prefix. Any completed leading steps are recorded in
+        /// `history`, `workedSteps`, `executed`, `lastAction`, `taskApp`, and `focus`.
+        case continuePrefix(reason: String)
+    }
+
+    /// Records `steps` that ran speculatively before commit into the current task's state (and optionally emits
+    /// step events for the HUD and `SessionRelay`).
+    private func applyCompletedSpeculativeSteps(_ steps: [SpeculatedStep], emitSteps: Bool) {
+        for (index, record) in steps.enumerated() {
+            if emitSteps {
+                emit(.step(index: index, record.step))
+                emit(.stepFinished(index: index))
+            }
+            history.append("Done: \(record.step.summary)")
+            if record.step.kind != .say { workedSteps.append(record.step.summary) }
+            if record.step.kind == .openApp, let app = record.step.app {
+                speculativelyOpened.append(app)
+            }
+            executed += 1
+            lastAction = record.finishedAt
+            if let app = record.appAfter { taskApp = app }
+            if checkMark == pauseCount, !paused, let place = record.focusAfter { focus = place }
+        }
+    }
+
+    /// Adopts a single side-effect-free step (`open_app`) that already completed during speculation when the committed
+    /// Grammar or Router command matches or extends it. Returns `true` when adopted (so the step is not run again).
+    private func adoptSingleStepSpeculation(for request: String, step: Step) async -> Bool {
+        guard SpeculationPrefix.isSideEffectFree(step), let candidate = speculation else { return false }
+        let relation = SpeculationPrefix.relation(prefix: candidate.text, committed: request)
+        guard relation != .contradiction,
+              candidate.startedAt.duration(to: .now) < Self.speculationMaxAge else {
+            return false
+        }
+        speculation = nil
+        speculationGeneration += 1
+        let generation = speculationGeneration
+
+        candidate.stopped = true
+        candidate.feed?.cancel()
+        if candidate.actionInFlight, let task = candidate.leadingTask {
+            await awaitLeadingTask(task)
+        } else {
+            candidate.leadingTask?.cancel()
+        }
+        clearTrackedLeadingTask(id: candidate.id)
+        await candidate.session?.close()
+
+        guard generation == speculationGeneration, !Task.isCancelled else { return false }
+        let completed = candidate.allExecuted
+        guard let last = completed.last, last.step.kind == .openApp,
+              Self.sameApp(last.step.app ?? "", step.app ?? ""),
+              let front = await ports.accessibility.frontmostApp(),
+              Self.sameApp(front.name, step.app ?? "") else {
+            return false
+        }
+        guard generation == speculationGeneration, !Task.isCancelled else { return false }
+        if isSensitive(candidate.app, owners: []) { touchedSensitive = true }
+        emit(.note("Planned while you spoke"))
+        emit(.plan(Plan(steps: [step])))
+        applyCompletedSpeculativeSteps([SpeculatedStep(
+            step: step, finishedAt: last.finishedAt, appAfter: front,
+            windowAfter: last.windowAfter, focusAfter: last.focusAfter
+        )], emitSteps: true)
+        return true
+    }
+
+    /// The speculated turn or prefix continuation for `request`, when it may be adopted. Otherwise cancels and closes it.
+    private func adoptSpeculation(for request: String) async -> AdoptedSpeculation? {
         guard let candidate = speculation else { return nil }
         speculation = nil
         speculationGeneration += 1
         let generation = speculationGeneration
-        let front = await ports.accessibility.frontmostApp()
-        let window = await ports.accessibility.focusedWindowTitle()
-        // Planned in the conversation in front then: another one now plans afresh. A stop or a lock
-        // (`forgetRecentTasks`) while it read drops it.
-        let matches = generation == speculationGeneration && Grammar.normalize(request) == candidate.text
-            && candidate.startedAt.duration(to: .now) < Self.speculationMaxAge
-            && candidate.pid != nil && front?.pid == candidate.pid
-            && Focus.steadyTitle(window) == Focus.steadyTitle(candidate.window)
-            && candidate.feed.failure == nil
-        guard matches, !Task.isCancelled else {
-            candidate.feed.cancel()
-            await candidate.session.close()
+
+        let relation = SpeculationPrefix.relation(prefix: candidate.text, committed: request)
+        let freshEnough = candidate.startedAt.duration(to: .now) < Self.speculationMaxAge
+        let feedHealthy = candidate.feed?.failure == nil
+
+        guard relation != .contradiction, freshEnough, !Task.isCancelled else {
+            await cancelSpeculation(candidate)
             return nil
         }
-        session = candidate.session
-        turns = 1
-        feed = candidate.feed
-        turnLook = candidate.look
-        // Its look is the task's first; the task's pause mark from its start goes with it (`drive`). Its steps are
-        // planned for the focus then, not as the task began (`plannedOn`): a field the app focused since never gets them.
-        if let app = candidate.app { taskApp = app }
-        if checkMark == pauseCount, !paused { focus = candidate.focus }
-        emit(.state(.planning))
-        emit(.note("Planned while you spoke"))
-        candidate.feed.adopt()
-        return candidate.feed
+
+        // Stop watching for any additional speculative steps. For a prefix extension, cancel the partial turn's feed
+        // immediately so unexecuted steps planned for the shorter partial never run.
+        candidate.stopped = true
+        if case .prefix = relation {
+            candidate.feed?.cancel()
+        }
+        if candidate.actionInFlight, let task = candidate.leadingTask {
+            await awaitLeadingTask(task)
+        } else {
+            candidate.leadingTask?.cancel()
+        }
+        clearTrackedLeadingTask(id: candidate.id)
+
+        guard generation == speculationGeneration, !Task.isCancelled else {
+            await cancelSpeculation(candidate)
+            return nil
+        }
+
+        let front = await ports.accessibility.frontmostApp()
+        let window = await ports.accessibility.focusedWindowTitle()
+
+        // A stop or lock (`forgetRecentTasks`) while reading drops the speculation.
+        guard generation == speculationGeneration, !Task.isCancelled else {
+            await cancelSpeculation(candidate)
+            return nil
+        }
+
+        let completed = candidate.allExecuted
+        let screenValid: Bool
+        if let lastCompleted = completed.last {
+            let expectedApp = lastCompleted.step.app ?? ""
+            let stillInOpenedApp = front.map { Self.sameApp($0.name, expectedApp) } ?? false
+            let sameWindow = lastCompleted.windowAfter == nil
+                || Focus.steadyTitle(window) == Focus.steadyTitle(lastCompleted.windowAfter)
+            screenValid = stillInOpenedApp && sameWindow
+        } else {
+            screenValid = candidate.pid != nil && front?.pid == candidate.pid
+                && Focus.steadyTitle(window) == Focus.steadyTitle(candidate.window)
+        }
+
+        guard screenValid else {
+            await cancelSpeculation(candidate)
+            return nil
+        }
+
+        if isSensitive(candidate.app, owners: []) { touchedSensitive = true }
+
+        switch relation {
+        case .contradiction:
+            await cancelSpeculation(candidate)
+            return nil
+
+        case .exact:
+            guard let candidateSession = candidate.session, let candidateFeed = candidate.feed,
+                  feedHealthy, candidateFeed.failure == nil else {
+                await cancelSpeculation(candidate)
+                if !completed.isEmpty {
+                    emit(.note("Planned while you spoke"))
+                    emit(.plan(Plan(steps: completed.map(\.step))))
+                    applyCompletedSpeculativeSteps(completed, emitSteps: true)
+                    return .continuePrefix(reason: Self.speculativePrefixContinueReason)
+                }
+                return nil
+            }
+            session = candidateSession
+            turns = 1
+            feed = candidateFeed
+            // A look taken before a speculative `open_app` belongs to the previous app, not the newly opened one.
+            turnLook = candidate.executedFromFeed.isEmpty ? candidate.look : nil
+            if !candidate.carriedOver.isEmpty {
+                emit(.plan(Plan(steps: candidate.carriedOver.map(\.step))))
+                applyCompletedSpeculativeSteps(candidate.carriedOver, emitSteps: true)
+            }
+            emit(.state(.planning))
+            emit(.note("Planned while you spoke"))
+            candidateFeed.adopt()
+            if completed.isEmpty {
+                // Its look is the task's first; the task's pause mark from its start goes with it (`drive`). Its steps
+                // are planned for the focus then, not as the task began (`plannedOn`): a field the app focused since
+                // never gets them.
+                if let app = candidate.app { taskApp = app }
+                if checkMark == pauseCount, !paused { focus = candidate.focus }
+            } else if !candidate.executedFromFeed.isEmpty {
+                applyCompletedSpeculativeSteps(candidate.executedFromFeed, emitSteps: true)
+            }
+            return .turn(candidateFeed, startIndex: candidate.executedFromFeed.count)
+
+        case .prefix:
+            if let candidateSession = candidate.session {
+                if feedHealthy, await candidateSession.isOpen {
+                    session = candidateSession
+                    turns = 1
+                } else {
+                    await candidateSession.close()
+                }
+            }
+            if completed.isEmpty, session == nil {
+                return nil
+            }
+            emit(.note("Planned while you spoke"))
+            if !completed.isEmpty {
+                emit(.plan(Plan(steps: completed.map(\.step))))
+                applyCompletedSpeculativeSteps(completed, emitSteps: true)
+                return .continuePrefix(reason: Self.speculativePrefixContinueReason)
+            } else {
+                if let app = candidate.app { taskApp = app }
+                if checkMark == pauseCount, !paused { focus = candidate.focus }
+                return .continuePrefix(reason: Self.speculativePrefixExpandedReason)
+            }
+        }
     }
 
     // MARK: - Recent tasks
@@ -504,6 +960,7 @@ public actor Pilot {
         locateAsk = false
         locateAsks = 0
         askedToLocate = []
+        speculativelyOpened = []
         // Grammar and Router plans have no look; a Brain turn sets one.
         turnLook = nil
         // Where the user is as they ask: where a command the Grammar or the Router plans goes.
@@ -521,12 +978,20 @@ public actor Pilot {
             let (task, deep) = Self.deepRequest(request)
             let first: TurnFeed
             let userDirected: Bool
+            var startIndex = 0
             if let command = Grammar.parse(request, apps: apps) {
+                if await adoptSingleStepSpeculation(for: request, step: command.step) {
+                    return .done(nil)
+                }
                 await discardSpeculation()
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
             } else if !Grammar.isCompound(Grammar.normalize(request)), let routed = await routed(request, apps: apps) {
+                if routed.steps.count == 1, let step = routed.steps.first,
+                   await adoptSingleStepSpeculation(for: request, step: step) {
+                    return .done(nil)
+                }
                 // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
                 await discardSpeculation()
                 first = TurnFeed.finished(routed, emit: emitter)
@@ -535,14 +1000,20 @@ public actor Pilot {
                 userDirected = false
             } else {
                 taskEffort = deep ? settings.deepEffort : nil
-                if let adopted = await adoptSpeculation(for: request) {
+                switch await adoptSpeculation(for: request) {
+                case .turn(let adopted, let index):
                     first = adopted
-                } else {
+                    startIndex = index
+                case .continuePrefix(let reason):
+                    first = try await startTurn(task: task, reason: reason, detail: .look, effort: taskEffort)
+                case .completed:
+                    return .done(nil)
+                case nil:
                     first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort)
                 }
                 userDirected = false
             }
-            return try await execute(first, task: task, userDirected: userDirected)
+            return try await execute(first, task: task, userDirected: userDirected, startIndex: startIndex)
         } catch is CancellationError {
             return stopped()
         } catch let limit as LimitReached {
@@ -659,13 +1130,14 @@ public actor Pilot {
 
     static let continueReason = "The steps so far are done and you asked for another look. Continue the task from this screen."
 
-    private func execute(_ first: TurnFeed, task: String, userDirected firstUserDirected: Bool) async throws -> Outcome {
+    private func execute(_ first: TurnFeed, task: String, userDirected firstUserDirected: Bool,
+                         startIndex: Int = 0) async throws -> Outcome {
         var current = first
         feed = first
         var userDirected = firstUserDirected
         /// Plans this task (the Grammar or Router plan counts). Risky steps from the second plan on need an explicit OK.
         var plans = 1
-        var index = 0, replans = 0
+        var index = startIndex, replans = 0
         var reply: String?
         var turnSaid: String?
         /// Whether the last step that acted was seen to work on screen (`confirms`). Each turn starts from a screen
@@ -1035,6 +1507,14 @@ public actor Pilot {
             let mark = checkMark
             let app = step.app ?? ""
             let front = await ports.accessibility.frontmostApp()
+            // Don't re-run a leading `open_app` that already completed speculatively if that app is still in front.
+            if !step.risky,
+               let match = speculativelyOpened.firstIndex(where: { Self.sameApp($0, app) }),
+               let front, Self.sameApp(front.name, app) {
+                speculativelyOpened.remove(at: match)
+                if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+                return .skipped
+            }
             guard try await approve(step, risky: step.risky, app: front, explicitOnly: explicitOnly) else { return .declined }
             if let problem = try await fireUnaimed(.openApp(app), step: step, mark: mark, app: front,
                                                    focusMatters: false, explicitOnly: explicitOnly) {
@@ -2451,6 +2931,8 @@ public actor Pilot {
         unsettled = true
         // A scroll leaves the focus where it was; any other action puts it where the plan wants it.
         if case .scroll = action {} else { focusDoubt = nil }
+        // Once any post-commit action fires, a later `open_app` in the task runs normally.
+        speculativelyOpened.removeAll()
         // Select-all makes the next delete delete everything selected; anything else but a scroll ends that.
         switch action {
         case .keys(let chord): selectedAll = SafetyRules.isSelectAll(chord)

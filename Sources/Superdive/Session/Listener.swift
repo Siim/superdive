@@ -55,6 +55,8 @@ final class Listener {
     @ObservationIgnored var onFirstWords: () -> Void = {}
     /// A partial that held still for 250 ms while no task ran: worth planning ahead.
     @ObservationIgnored var onSteady: (String) -> Void = { _ in }
+    /// Live speech contradicted the partial previously handed to `onSteady`: drop any plan made ahead immediately.
+    @ObservationIgnored var onSpeculationContradicted: () -> Void = {}
     /// Listening ended without a sentence, with the problem when it failed.
     @ObservationIgnored var onEnd: (VoiceProblem?) -> Void = { _ in }
     /// The screen locked or the Mac went to sleep: nothing said before it may act after it. Before `onEnd`.
@@ -251,7 +253,9 @@ final class Listener {
                     heardWords = true
                     onFirstWords()
                 }
-                timer.heard(state.partial, at: .now)
+                if timer.heard(state.partial, at: .now) {
+                    onSpeculationContradicted()
+                }
                 scheduleSteadyCheck()
             }
         }

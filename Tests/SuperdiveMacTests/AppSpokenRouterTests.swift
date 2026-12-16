@@ -103,6 +103,7 @@ private func until(_ condition: () async -> Bool) async {
         "open safari and go to apple.com": 0.9,
         "go to apple.com": 0.9,
         "we should ship this on friday": 0.2,
+        "open Numbers": 0.92,
     ])
     private let host: FakeHost
     private let router: SpokenRouter
@@ -257,6 +258,34 @@ private func until(_ condition: () async -> Bool) async {
         // Push to talk plans at once.
         router.steady("open notes and make a note", mode: .pushToTalk)
         #expect(host.calls.last == "prepare open notes and make a note")
+    }
+
+    @Test func theOpenMicPreparesAStablePrefixEvenAsTheUserKeepsExtendingIt() async {
+        await jev.hold()
+        host.wordsShowing = "open Numbers"
+        router.steady("open Numbers", mode: .openMic)
+        await until { await jev.asked.count == 1 }
+        // User kept speaking while Jev answered: still extends the prefix, so prepareAhead still fires.
+        host.wordsShowing = "open Numbers and make a table"
+        await jev.release()
+        await until { host.calls.contains("prepare open Numbers") }
+        #expect(host.calls.contains("prepare open Numbers"))
+
+        // If speech contradicted the prefix while Jev answered, prepareAhead must not fire.
+        router.wordsLost()
+        host.calls = []
+        await jev.hold()
+        host.wordsShowing = "open Numbers"
+        router.steady("open Numbers", mode: .openMic)
+        await until { await jev.asked.count == 2 }
+        host.wordsShowing = "open Notes instead"
+        await jev.release()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(!host.calls.contains { $0.hasPrefix("prepare") })
+
+        // Explicit live contradiction drops any unused plan made ahead.
+        router.speculationContradicted()
+        #expect(host.calls.contains("dropPlan"))
     }
 
     @Test func aDraftCarriedIntoVoiceGoesInFrontOrComesBackUnused() async {
