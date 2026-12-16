@@ -334,6 +334,26 @@ import Testing
         #expect(try read("docs/privacy.md").contains("the planning prompt goes to Antigravity's `agentapi` tool on its "
             + "command line"))
     }
+
+    /// DiagnosticLog writes numbers-and-enums-only JSONL to ~/Library/Logs/Superdive/superdive.log (0600, 1 MB × 5,
+    /// flushed at least once a second). Both privacy.md and safety.md state those facts and no longer say "no log files".
+    @Test func thePagesDescribeTheDiagnosticLog() throws {
+        let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+        #expect(DiagnosticLog.defaultURL(home: home).path == "/Users/example/Library/Logs/Superdive/superdive.log")
+        #expect(DiagnosticLog.filePermissions == 0o600)
+        #expect(DiagnosticLog.defaultMaxFileBytes == 1 << 20)
+        #expect(DiagnosticLog.defaultMaxFiles == 5)
+        #expect(DiagnosticLog.defaultFlushInterval <= .seconds(1))
+
+        for path in ["docs/privacy.md", "docs/safety.md"] {
+            let page = try read(path)
+            #expect(!page.lowercased().contains("writes no log files"), "\(path) still promises no log files")
+            #expect(page.contains("`~/Library/Logs/Superdive/superdive.log`"), "\(path) doesn't name the log path")
+            #expect(page.contains("0600, rotated at 1 MB keeping 5 files, flushed at least once a second"), "\(path)")
+            #expect(page.contains("numbers and enums only"), "\(path)")
+            #expect(page.contains("never records words, labels, titles, recipients, replies or keys"), "\(path)")
+        }
+    }
 }
 
 /// The guide's shortcut rows, against the HUD that carries them out (HUDModel through AppUISharedHUDModel.swift).

@@ -21,12 +21,14 @@ public enum CodexTransport: Sendable, Equatable {
 /// hands it to the next session and starts a replacement `refillDelay` later, once the new session's first turn is
 /// under way. A spare is used while its server is up, it is younger than `spareLifetime` and it was started today (the
 /// environment context carries the date); otherwise it is let go and the session starts cold.
-public actor CodexBrain: HarnessBrain {
+public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated let kind = HarnessKind.codex
     public nonisolated let model: String
     public nonisolated let effort: String
     /// Whether the most recent plan or session ran on the warm spare thread.
     public private(set) var lastPlanUsedWarmSpare = false
+    /// Token usage of the most recent `codex exec` plan, when reported.
+    public private(set) var lastPlanUsage: BrainUsage?
 
     private let runner: any ProcessRunner
     private let executableOverride: URL?
@@ -155,6 +157,7 @@ public actor CodexBrain: HarnessBrain {
     public func openSession() async throws -> CodexSession {
         try ClaudeCodeBrain.checkModel(model)
         if let warm = await takeSpare() {
+            await warm.markUsedWarmSpare()
             lastPlanUsedWarmSpare = true
             refillSoon()
             return warm
@@ -320,6 +323,7 @@ public actor CodexBrain: HarnessBrain {
             throw ProcessFailure.notFound(path)
         }
         try Task.checkCancellation()
+        lastPlanUsage = Self.parseUsage(result)
         return try Self.parse(result, lastMessage: Self.readSmallFile(lastMessageFile), model: model, maxSteps: maxSteps,
                               imageSize: imageSize)
     }
@@ -414,6 +418,27 @@ public actor CodexBrain: HarnessBrain {
             throw SuperdiveError.invalidOutput("Codex answered without a plan.")
         }
         return try PlanDecoding.plan(from: object, kind: kind, maxSteps: maxSteps, imageSize: imageSize)
+    }
+
+    /// Reads token usage from `codex exec`'s `turn.completed` JSONL event, when present.
+    static func parseUsage(_ result: ProcessResult) -> BrainUsage? {
+        for line in result.stdoutText.split(separator: "\n") {
+            guard let event = HarnessJSON.object(line),
+                  event["type"] as? String == "turn.completed",
+                  let usage = event["usage"] as? [String: Any] else { continue }
+            let input = HarnessJSON.int(usage["input_tokens"])
+            let cached = HarnessJSON.int(usage["cached_input_tokens"])
+            let cacheWrite = HarnessJSON.int(usage["cache_write_input_tokens"])
+            let output = HarnessJSON.int(usage["output_tokens"])
+            guard input != nil || cached != nil || cacheWrite != nil || output != nil else { continue }
+            return BrainUsage(
+                input: input ?? 0,
+                cachedInput: cached ?? 0,
+                cacheWriteInput: cacheWrite ?? 0,
+                output: output ?? 0
+            )
+        }
+        return nil
     }
 
     /// Codex error messages often embed the API error as JSON: `{"type":"error","status":400,"error":{…}}`. `details`

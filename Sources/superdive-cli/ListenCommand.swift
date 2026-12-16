@@ -16,8 +16,10 @@ enum ListenCommand {
         let services = Services(service: service, jevKey: keys.key(.jev))
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
+        let diagnostics = DiagnosticLog.shared
         let pilot = services.pilot(brain: BrainChoice.make(options.flags["brain"] == "none" ? nil : service),
-                                   guardian: TerminalGuard(lines: lines, monitor: monitor))
+                                   guardian: TerminalGuard(lines: lines, monitor: monitor),
+                                   diagnostics: diagnostics)
         // The open mic: a local speech gate sends only speech, turn prediction with a 1.5 s silence threshold, and the
         // language given (`--language auto` lets Scribe detect it).
         let language = options.flags["language"].map { $0 == "auto" ? nil : $0 } ?? "en"
@@ -114,7 +116,7 @@ enum ListenCommand {
                         // A takeover during the last task braked it; this one starts free, and is measured on its own.
                         brake.runStarted()
                         running = Task {
-                            _ = await pilot.run(heard)
+                            _ = await pilot.run(heard, sessionKind: .cliListen)
                             // For the takeover and stop checks (G2, G3).
                             for line in brake.measurements { print("\r  \(line)") }
                         }
@@ -144,6 +146,7 @@ enum ListenCommand {
         monitor.stop()
         await services.eyes.stop()
         printer.cancel()
+        diagnostics.flushSync()
         return 0
     }
 }

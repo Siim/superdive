@@ -6,9 +6,11 @@ import Foundation
 /// Flow: read the running hub (`~/.gemini/antigravity/daemon/hub_<port>.json`, live pid), run
 /// `agentapi new-conversation` with the hub's address and CSRF token in the environment, then poll the new
 /// conversation's transcript until the model's final `PLANNER_RESPONSE` is `DONE`.
-public actor AntigravityBrain: HarnessBrain {
+public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated let kind = HarnessKind.antigravity
     public nonisolated let model: String
+    /// Token usage of the most recent Antigravity plan, when reported in the transcript.
+    public private(set) var lastPlanUsage: BrainUsage?
 
     private let runner: any ProcessRunner
     private let home: URL
@@ -104,8 +106,10 @@ public actor AntigravityBrain: HarnessBrain {
                 environment: Self.environment(await runner.environment(), hub: hub), workingDirectory: workspace.cwd,
                 timeout: min(timeout, .seconds(20)), maxOutputBytes: 1 << 20))
             let conversation = try Self.conversationID(result, model: model)
-            let content = try await Self.pollReply(at: Self.transcript(home, conversation: conversation), until: deadline,
+            let transcriptURL = Self.transcript(home, conversation: conversation)
+            let content = try await Self.pollReply(at: transcriptURL, until: deadline,
                                                    every: pollInterval, model: model)
+            lastPlanUsage = CodexBrain.readSmallFile(transcriptURL, limit: 16 << 20).flatMap(Self.usage(ofTranscript:))
             guard let object = HarnessJSON.extractObject(content) else {
                 throw SuperdiveError.invalidOutput("Antigravity answered without a plan.")
             }
@@ -166,6 +170,23 @@ public actor AntigravityBrain: HarnessBrain {
             }
         }
         return .pending
+    }
+
+    /// Reads token usage from the final `MODEL` `PLANNER_RESPONSE` line of an Antigravity transcript, when present.
+    static func usage(ofTranscript text: String) -> BrainUsage? {
+        for line in text.split(separator: "\n") {
+            guard let step = HarnessJSON.object(line),
+                  step["source"] as? String == "MODEL",
+                  step["type"] as? String == "PLANNER_RESPONSE",
+                  step["status"] as? String == "DONE" else { continue }
+            let rawInput = HarnessJSON.int(step["input_tokens"])
+            let cacheRead = HarnessJSON.int(step["cache_read_tokens"])
+            let output = HarnessJSON.int(step["output_tokens"])
+            guard rawInput != nil || cacheRead != nil || output != nil else { continue }
+            let cached = cacheRead ?? 0
+            return BrainUsage(input: (rawInput ?? 0) + cached, cachedInput: cached, output: output ?? 0)
+        }
+        return nil
     }
 
     /// Polls the transcript every `interval` until the reply is done or `deadline` passes.

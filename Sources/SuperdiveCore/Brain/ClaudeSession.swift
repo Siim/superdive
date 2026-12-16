@@ -43,6 +43,8 @@ public actor ClaudeSession: BrainSession {
     /// The `subtype` of each result an interrupted turn absorbed, oldest first: `error_during_execution` when the
     /// interrupt stopped it mid-answer, `success` when it came too late. For diagnostics and tests.
     private(set) var interruptedResults: [String] = []
+    /// Token usage per 1-based turn index, merged from stream events and finalized from `result`.
+    private var recordedTurnUsages: [Int: BrainUsage] = [:]
 
     private let process: any RunningProcess
     private let workspace: HarnessWorkspace
@@ -158,6 +160,10 @@ public actor ClaudeSession: BrainSession {
 
     /// Whether the session can take another turn.
     public var isOpen: Bool { !closed && failure == nil }
+
+    public nonisolated var diagnosticSessionKind: DiagnosticBrainSessionKind { .claudeStream }
+    public var diagnosticWarmSpare: Bool? { usedWarmSpare }
+    public var turnUsages: [Int: BrainUsage] { recordedTurnUsages }
 
     /// Turns whose message was written and whose result hasn't been read, including dropped ones being absorbed.
     var unansweredTurns: Int { queue.count }
@@ -345,6 +351,16 @@ public actor ClaudeSession: BrainSession {
     private func streamEvent(_ event: [String: Any]?) {
         guard let turn = queue.first, let event else { return }
         switch event["type"] as? String {
+        case "message_start":
+            if let usageObject = (event["message"] as? [String: Any])?["usage"] as? [String: Any],
+               let merged = Self.mergeUsage(recordedTurnUsages[turn.id + 1], with: usageObject) {
+                recordedTurnUsages[turn.id + 1] = merged
+            }
+        case "message_delta":
+            if let usageObject = event["usage"] as? [String: Any],
+               let merged = Self.mergeUsage(recordedTurnUsages[turn.id + 1], with: usageObject) {
+                recordedTurnUsages[turn.id + 1] = merged
+            }
         case "content_block_delta":
             guard let delta = event["delta"] as? [String: Any], delta["type"] as? String == "text_delta",
                   let text = delta["text"] as? String else { return }
@@ -402,6 +418,9 @@ public actor ClaudeSession: BrainSession {
         turn.interruptTimer?.cancel()
         turn.interruptTimer = nil
         if turn.interrupted { interruptedResults.append(object["subtype"] as? String ?? "") }
+        if !turn.interrupted, let usage = Self.parseUsage(object["usage"] as? [String: Any]) {
+            recordedTurnUsages[turn.id + 1] = usage
+        }
         guard turn.continuation != nil else { return } // already ended, failed, superseded or dropped
         if let error = ClaudeCodeBrain.resultError(object, stderr: process.stderr(), model: model) {
             return finish(turn, throwing: error)
@@ -461,11 +480,41 @@ public actor ClaudeSession: BrainSession {
         turn.continuation = nil
         if let error { continuation.finish(throwing: error) } else { continuation.finish() }
     }
+
+    /// Parses a complete Claude `usage` dictionary (`input_tokens`, `cache_read_input_tokens`,
+    /// `cache_creation_input_tokens`, `output_tokens`).
+    static func parseUsage(_ object: [String: Any]?) -> BrainUsage? {
+        mergeUsage(nil, with: object)
+    }
+
+    /// Merges a Claude stream or result `usage` object into an earlier partial reading (`message_start` carries
+    /// input/cache counts; `message_delta` carries updated `output_tokens`).
+    static func mergeUsage(_ existing: BrainUsage?, with object: [String: Any]?) -> BrainUsage? {
+        guard let object else { return existing }
+        let rawInput = HarnessJSON.int(object["input_tokens"])
+        let cacheRead = HarnessJSON.int(object["cache_read_input_tokens"])
+        let cacheWrite = HarnessJSON.int(object["cache_creation_input_tokens"])
+        let output = HarnessJSON.int(object["output_tokens"])
+        guard rawInput != nil || cacheRead != nil || cacheWrite != nil || output != nil else { return existing }
+
+        let hasInputFields = rawInput != nil || cacheRead != nil || cacheWrite != nil
+        let cachedInput = hasInputFields ? (cacheRead ?? 0) : (existing?.cachedInput ?? 0)
+        let cacheWriteInput = hasInputFields ? (cacheWrite ?? 0) : (existing?.cacheWriteInput ?? 0)
+        let totalInput = hasInputFields ? ((rawInput ?? 0) + cachedInput + cacheWriteInput) : (existing?.input ?? 0)
+        return BrainUsage(
+            input: totalInput,
+            cachedInput: cachedInput,
+            cacheWriteInput: cacheWriteInput,
+            output: output ?? existing?.output ?? 0
+        )
+    }
 }
 
 /// The session `open()` returns when the process can't start: every turn fails with the same error.
 struct FailedBrainSession: BrainSession {
     let error: SuperdiveError
+
+    var diagnosticSessionKind: DiagnosticBrainSessionKind { .failed }
 
     func turn(_ request: BrainRequest) -> AsyncThrowingStream<PlanEvent, any Error> {
         AsyncThrowingStream { $0.finish(throwing: error) }

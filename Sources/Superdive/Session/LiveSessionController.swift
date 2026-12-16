@@ -13,6 +13,9 @@ import class SuperdiveCore.URLSessionTransport
 import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.ConfirmMode
+import class SuperdiveCore.DiagnosticLog
+import enum SuperdiveCore.DiagnosticSessionKind
+import protocol SuperdiveCore.DiagnosticSink
 import protocol SuperdiveCore.HarnessBrain
 import protocol SuperdiveCore.Overhearing
 import enum SuperdiveCore.Outcome
@@ -124,6 +127,7 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let keys: KeyStore
     @ObservationIgnored private let brainOption: LaunchOptions.Brain?
+    @ObservationIgnored private let diagnostics: (any DiagnosticSink)?
     @ObservationIgnored private let gate = ReviewGate()
     @ObservationIgnored private let monitor = TakeoverMonitor()
     @ObservationIgnored private var hudFrame: HUDFrameBox?
@@ -185,10 +189,12 @@ final class LiveSessionController: SessionController {
     }
 
     /// `audioFile` (`--audio-file`) stands in for the microphone.
-    init(settings: SettingsStore, keys: KeyStore = KeyStore(), brain: LaunchOptions.Brain? = nil, audioFile: URL? = nil) {
+    init(settings: SettingsStore, keys: KeyStore = KeyStore(), brain: LaunchOptions.Brain? = nil,
+         audioFile: URL? = nil, diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared) {
         self.settings = settings
         self.keys = keys
         brainOption = brain
+        self.diagnostics = diagnostics
         let ears = audioFile.map { Ears.live(keys: keys, settings: settings.service, microphone: FileAudioSource(url: $0)) }
             ?? Ears.live(keys: keys, settings: settings.service)
         listener = Listener(ears: ears, keys: keys, settings: settings)
@@ -244,12 +250,16 @@ final class LiveSessionController: SessionController {
     // MARK: SessionController
 
     func submit(_ text: String) {
+        submit(text, sessionKind: .appTyped)
+    }
+
+    private func submit(_ text: String, sessionKind: DiagnosticSessionKind) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         if runner != nil, !stopping, request != nil {
             correct(text, staysPaused: false)
         } else {
-            startTask(text, corrections: [], replacing: runner)
+            startTask(text, corrections: [], replacing: runner, sessionKind: sessionKind)
         }
     }
 
@@ -282,13 +292,13 @@ final class LiveSessionController: SessionController {
         if staysPaused { show(VoiceRouting.correctionPausedNotice) }
         begin(Correction.request(original: original, corrections: corrections, done: relay.done),
               asked: Correction.asked(original: original, corrections: corrections), replacing: previous,
-              correcting: true, pointOnly: false, staysPaused: staysPaused)
+              correcting: true, pointOnly: false, staysPaused: staysPaused, sessionKind: .appCorrection)
     }
 
     /// Try again: the last task as it last ran, corrections included. Nothing while a task runs.
     func retry() {
         guard let original = request, runner == nil || stopping else { return }
-        startTask(original, corrections: corrections, replacing: runner)
+        startTask(original, corrections: corrections, replacing: runner, sessionKind: .appRetry)
     }
 
     /// Talk. During a task the HUD has already paused it (push to talk), or not (the open mic), and the sentence is a
@@ -504,20 +514,21 @@ final class LiveSessionController: SessionController {
 
     /// `done`: steps an earlier task already did, for a task that carries it on.
     private func startTask(_ original: String, corrections: [String], replacing previous: Task<Void, Never>?,
-                           done: [String] = []) {
+                           done: [String] = [], sessionKind: DiagnosticSessionKind = .appTyped) {
         request = original
         self.corrections = corrections
         tasksStarted += 1
         relay.taskStarted(done: done)
         begin(Correction.request(original: original, corrections: corrections, done: done),
               asked: Correction.asked(original: original, corrections: corrections), replacing: previous,
-              correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request)
+              correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request,
+              sessionKind: sessionKind)
     }
 
     /// `staysPaused`: a correction of a paused task (`correct`).
     /// `asked`: the user's own words for it, as the next tasks hear of it (`Correction.asked`).
     private func begin(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
-                       pointOnly: Bool, staysPaused: Bool = false) {
+                       pointOnly: Bool, staysPaused: Bool = false, sessionKind: DiagnosticSessionKind) {
         // At once, not when the new runner first gets to run: a previous runner about to start its run sees it and
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
@@ -527,14 +538,14 @@ final class LiveSessionController: SessionController {
         stopping = false
         runner = Task {
             await drive(text, asked: asked, replacing: previous, correcting: correcting, pointOnly: pointOnly,
-                        staysPaused: staysPaused, id: id)
+                        staysPaused: staysPaused, id: id, sessionKind: sessionKind)
         }
         // Escape twice stops it while it plans and capture starts, before `prepare` turns takeover on.
         syncStopWatch()
     }
 
     private func drive(_ text: String, asked: String, replacing previous: Task<Void, Never>?, correcting: Bool,
-                       pointOnly: Bool, staysPaused: Bool, id: Int) async {
+                       pointOnly: Bool, staysPaused: Bool, id: Int, sessionKind: DiagnosticSessionKind) async {
         if let previous { await halt(previous) }
         await dropPlanAhead?.value
         var ran = false
@@ -550,7 +561,7 @@ final class LiveSessionController: SessionController {
             let pilot = engine.pilot
             // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
             let task = tasksStarted
-            async let outcome = pilot.run(text, asked: asked, task: task)
+            async let outcome = pilot.run(text, asked: asked, task: task, sessionKind: sessionKind)
             await pauseIfTakenOver(pilot)
             ended = await outcome
         }
@@ -1184,6 +1195,7 @@ final class LiveSessionController: SessionController {
         let pilot: Pilot
 
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
+             diagnostics: (any DiagnosticSink)?,
              beforeAction: @escaping @Sendable (Action) async -> Bool) {
             self.config = config
             services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor)
@@ -1191,7 +1203,7 @@ final class LiveSessionController: SessionController {
             hands = TaskHands(services.hands, beforeAction: beforeAction)
             brain = BrainChoice.make(config.brainOff ? nil : config.service)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
-                                   eyes: eyes, hands: hands)
+                                   eyes: eyes, hands: hands, diagnostics: diagnostics)
         }
 
         /// Only ever between tasks. Stopping the Pilot drops a plan it made ahead. Its events aren't cut off: the
@@ -1219,6 +1231,7 @@ final class LiveSessionController: SessionController {
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,
+                           diagnostics: diagnostics,
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true })
         // Only the stream: holding the Pilot here would keep it, and so this loop, alive for good.
         let events = fresh.pilot.events
@@ -1334,7 +1347,7 @@ extension LiveSessionController: SpokenRouterHost {
         planningAhead = false
         switch run {
         case .newTask(let words):
-            submit(words)
+            submit(words, sessionKind: .appVoice)
         case .correct(let words), .correctPaused(let words):
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { correct(trimmed, staysPaused: run == .correctPaused(words)) }
@@ -1342,7 +1355,8 @@ extension LiveSessionController: SpokenRouterHost {
             guard let original = request else { break }
             // Marked as a correction, so a trace keeps hiding the texts the task it carries on typed.
             continuation.yield(.note(TypedTexts.correctionNote(words)))
-            startTask(original, corrections: corrections + [words], replacing: nil, done: relay.done)
+            startTask(original, corrections: corrections + [words], replacing: nil, done: relay.done,
+                      sessionKind: .appContinuation)
         }
         if plannedAhead, runner == nil { abandonPlanAhead() }
     }

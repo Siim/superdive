@@ -274,7 +274,9 @@ enum RunCommand {
 
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
-        let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor))
+        let diagnostics = DiagnosticLog.shared
+        let pilot = services.pilot(brain: brain, guardian: TerminalGuard(lines: lines, monitor: monitor),
+                                   diagnostics: diagnostics)
 
         let start = ContinuousClock.now
         let printer = Task {
@@ -321,7 +323,7 @@ enum RunCommand {
             do { try monitor.start() } catch { print("note: takeover is off (\(error))") }
         }
 
-        let outcome = await pilot.run(request)
+        let outcome = await pilot.run(request, sessionKind: .cliRun)
         monitor.stop()
         lockWatch.cancel()
         // For the takeover and stop checks: how long synthetic input went on after each takeover, and after Stop.
@@ -330,6 +332,7 @@ enum RunCommand {
         interrupt.cancel()
         try? await Task.sleep(for: .milliseconds(50))
         printer.cancel()
+        diagnostics.flushSync()
         print("took \(f(ms(start.duration(to: .now)) / 1000, 2)) s")
         switch outcome {
         case .done: return 0

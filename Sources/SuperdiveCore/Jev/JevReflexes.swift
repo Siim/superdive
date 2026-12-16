@@ -85,8 +85,13 @@ public struct JevReflexes: Reflexes {
     // MARK: - Pick
 
     public func pick(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double) {
+        let picked = try await pickWithUsage(candidates, for: target)
+        return (picked.index, picked.probability)
+    }
+
+    func pickWithUsage(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double, usage: Usage) {
         guard !candidates.isEmpty else { throw SuperdiveError.invalidOutput("no candidates to pick from") }
-        if candidates.count == 1 { return (0, 1) }
+        if candidates.count == 1 { return (0, 1, Usage()) }
         guard candidates.count <= JevQuestion.maxOptions else {
             throw SuperdiveError.invalidOutput("too many candidates (\(candidates.count))")
         }
@@ -96,7 +101,7 @@ public struct JevReflexes: Reflexes {
               label.hasPrefix("c"), let index = Int(label.dropFirst()), candidates.indices.contains(index) else {
             throw SuperdiveError.invalidOutput("Jev picked no known candidate")
         }
-        return (index, answer.probabilities[label] ?? answer.confidence ?? 0)
+        return (index, answer.probabilities[label] ?? answer.confidence ?? 0, reply.usage)
     }
 
     static func pickRequest(_ candidates: [String], for target: String) -> (JevValue, [JevNamedQuestion]) {

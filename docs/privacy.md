@@ -29,7 +29,7 @@ Superdive doesn't run a model of its own and doesn't proxy any service. Each ser
 - With Antigravity as the Brain, each planning conversation (your request, your custom instructions, the front window's control names and text and, when listening to computer audio is on, what the computer said) is saved by Antigravity in its own history under `~/.gemini/antigravity`. It stays there after you turn computer audio off; Superdive doesn't delete it.
 - With Antigravity as the Brain, the planning prompt goes to Antigravity's `agentapi` tool on its command line, the only way that tool takes one. While each call runs (up to 20 s), other processes and users on your Mac can read the prompt, custom instructions included, in the process list (`ps`). Claude Code and Codex get theirs on stdin.
 - Your keys are wherever you put them (see below). Your settings, including the shortcuts, are in Superdive's preferences.
-- Superdive writes no log files.
+- Superdive writes a local diagnostic log to `~/Library/Logs/Superdive/superdive.log` (0600, rotated at 1 MB keeping 5 files, flushed at least once a second). It records numbers and enums only: time per state, Brain and Jev times and token counts, verify polls, settle time, review waits, session kind and app class. It never records words, labels, titles, recipients, replies or keys.
 
 ## Seeing and stopping it
 

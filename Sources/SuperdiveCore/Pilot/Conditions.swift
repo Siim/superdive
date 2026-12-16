@@ -29,6 +29,13 @@ extension JevReflexes: ConditionReflexes {
     }
 }
 
+/// Reflexes that report Jev token usage on `pick` calls (lookalike disambiguation).
+protocol PickUsageReflexes: Reflexes {
+    func pickWithUsage(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double, usage: Usage)
+}
+
+extension JevReflexes: PickUsageReflexes {}
+
 extension Reflexes {
     /// Checks `conditions` in one request when the Reflexes support it, else as concurrent `doneWhen` verdicts.
     func check(_ conditions: [String], in observation: Observation) async throws -> (probabilities: [Double], usage: Usage) {
@@ -47,5 +54,14 @@ extension Reflexes {
             }
             return (probabilities, usage)
         }
+    }
+
+    /// Disambiguates lookalike `candidates`, returning Jev token usage when the Reflexes report it.
+    func pickMeasured(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double, usage: Usage) {
+        if let measured = self as? any PickUsageReflexes {
+            return try await measured.pickWithUsage(candidates, for: target)
+        }
+        let picked = try await pick(candidates, for: target)
+        return (picked.index, picked.probability, Usage())
     }
 }

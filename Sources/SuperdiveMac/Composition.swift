@@ -1,5 +1,6 @@
 import Foundation
 import SuperdiveCore
+import Synchronization
 
 /// The real adapters, wired once and shared by the app and the CLI.
 public final class Services: Sendable {
@@ -14,6 +15,14 @@ public final class Services: Sendable {
     public let reflexes: JevReflexes
     public let service: ServiceSettings
 
+    private struct AppClassKey: Hashable {
+        var pid: Int32
+        var bundleID: String?
+        var sensitiveApps: [String]
+    }
+
+    private static let appClassCache = Mutex<[AppClassKey: AppClass]>([:])
+
     public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed = .instant) {
         self.service = service
         eyes = ScreenCaptureEyes(settings: service)
@@ -24,6 +33,18 @@ public final class Services: Sendable {
         hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: cursor, brake: brake)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: URLSessionTransport())
         reflexes = JevReflexes(client: jev)
+    }
+
+    /// Cached `AppClassifier.appClass` lookup so diagnostic logging doesn't re-read app Info.plists on every event.
+    public static func classifyApp(_ app: AppInfo, sensitiveApps: [String]) -> AppClass {
+        let key = AppClassKey(pid: app.pid, bundleID: app.bundleID, sensitiveApps: sensitiveApps)
+        if let cached = appClassCache.withLock({ $0[key] }) { return cached }
+        let classified = AppClassifier.appClass(of: app, sensitiveApps: sensitiveApps)
+        appClassCache.withLock { cache in
+            if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = classified
+        }
+        return classified
     }
 
     /// Pays the first-call costs up front, in parallel: the Jev connection and the first walk of the apps
@@ -39,9 +60,11 @@ public final class Services: Sendable {
     /// A Pilot over these adapters with the given Brain and review gate. `eyes` replaces `self.eyes`, e.g. with
     /// `TaskEyes` over it so capture can pause with the task; `hands` replaces `self.hands`, e.g. with `TaskHands`.
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
-                      overhearing: (any Overhearing)? = nil, eyes: (any Eyes)? = nil, hands: (any Hands)? = nil) -> Pilot {
+                      overhearing: (any Overhearing)? = nil, eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
+                      diagnostics: (any DiagnosticSink)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
-                                hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing),
+                                hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
+                                diagnostics: diagnostics, classifyApp: Self.classifyApp),
               settings: settings)
     }
 }
@@ -58,6 +81,7 @@ public enum BrainChoice {
 /// Stands in when no Brain is configured: simple commands still run through the Grammar and Router.
 public struct NoBrain: Brain {
     public let reason: String
+    public var diagnosticBrainKind: DiagnosticBrainKind { .none }
     public init(reason: String = "No Brain is configured. Pick Claude Code, Codex or Antigravity in Settings.") {
         self.reason = reason
     }

@@ -32,7 +32,7 @@ public enum Venue: Sendable, Equatable {
 
 /// What kind of app a target is, from its bundle (and, for `opaque`, its Accessibility tree). Decides what background
 /// mode may try in it (`BackgroundPolicy`).
-public enum AppClass: String, Sendable, Equatable, CaseIterable {
+public enum AppClass: String, Codable, Sendable, Equatable, CaseIterable {
     /// AppKit, or SwiftUI on AppKit (Calculator, TextEdit). Measured.
     case appKit
     /// Safari and other WebKit browsers. Web content takes AXPress and focused keys, never posted mouse events.
