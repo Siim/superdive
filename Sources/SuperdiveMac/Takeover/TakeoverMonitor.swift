@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import SuperdiveCore
@@ -5,19 +6,36 @@ import Synchronization
 
 /// Watches the user's mouse and keyboard while Superdive acts, with a listen-only session event tap on its own thread.
 ///
-/// Events tagged with `SuperdiveEventTag`, pointer jitter up to 3 pt and mouse events inside `excludedRects` or where
-/// `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape presses within 1 s call
-/// `onDoubleEscape` instead (the first Escape alone calls nothing). While `escapeOnly` (no task runs: the user is talking
-/// a request in), only the double Escape counts and nothing else is watched for. While `passive`, only the double
-/// Escape counts, and
-/// a click, scroll or key that would have been a takeover is timed (`passiveInputAt`); while `pointerFree`, pointer
-/// moves are the user's (a click, scroll or key is a takeover then); while `reviewing`, pointer travel is the user's and
-/// a click, scroll or key away from the HUD calls `onLeftReview`.
+/// In `.foreground` scope (default): events tagged with `SuperdiveEventTag`, pointer jitter up to 3 pt and mouse events
+/// inside `excludedRects` or where `isExcluded` says so are ignored. Any other user input calls `onTakeover`; two Escape
+/// presses within 1 s call `onDoubleEscape` instead (the first Escape alone calls nothing). While `escapeOnly` (no task
+/// runs: the user is talking a request in), only the double Escape counts and nothing else is watched for. While
+/// `passive`, only the double Escape counts, and a click, scroll or key that would have been a takeover is timed
+/// (`passiveInputAt`); while `pointerFree`, pointer moves are the user's (a click, scroll or key is a takeover then);
+/// while `reviewing`, pointer travel is the user's and a click, scroll or key away from the HUD calls `onLeftReview`.
+///
+/// In `.background(targetPID, targetWindowID)` scope (BG8): pointer moves never pause; clicks and scrolls pause only
+/// when the topmost interactive window under the point belongs to `targetPID` (skipping Superdive's own windows, the
+/// pointer's cursor layer, and the Dock's / system full-screen transparent layers); keys and modifiers pause only while
+/// `targetPID` is frontmost; activating `targetPID` (`NSWorkspace.didActivateApplicationNotification`) pauses at once;
+/// and Escape twice stops only while `targetPID` is frontmost or the HUD has focus (`isHUDFocused`).
+///
 /// A takeover engages `brake` right on the tap's thread, before `onTakeover`: the action in flight stops at its next
 /// event without waiting for any hop. Any input of the user's at all, over the HUD too, is timed (`userInputAt`).
-/// Callbacks run on the monitor's thread; hop to your own actor in them.
+/// Callbacks run on the monitor's thread (or notification thread for activation); hop to your own actor in them.
 public final class TakeoverMonitor: Sendable {
     public typealias Callback = @Sendable () -> Void
+
+    /// The Dock's window level (`kCGDockWindowLevel`).
+    public static let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+    /// Scroll events reuse the last window list for this long to avoid hitting CGWindowList at 60–120 Hz.
+    public static let scrollCacheDuration: Duration = .milliseconds(100)
+
+    private struct WindowListCache {
+        var windows: [WindowRecord] = []
+        var screens: [CGRect] = []
+        var updatedAt: ContinuousClock.Instant?
+    }
 
     private struct State {
         var filter = TakeoverFilter()
@@ -25,6 +43,10 @@ public final class TakeoverMonitor: Sendable {
         var onDoubleEscape: Callback?
         var onLeftReview: Callback?
         var isExcluded: (@Sendable (CGPoint) -> Bool)?
+        var windowOwner: (@Sendable (CGPoint) -> Int32?)?
+        var frontmostPID: (@Sendable () -> Int32?)?
+        var isHUDFocused: (@Sendable () -> Bool)?
+        var windowCache = WindowListCache()
         /// Until then, pointer travel is not a takeover (see `allowPointerTravel`).
         var pointerGraceUntil: ContinuousClock.Instant?
         /// See `passiveInputAt`.
@@ -36,14 +58,35 @@ public final class TakeoverMonitor: Sendable {
 
     private final class Running: @unchecked Sendable {
         // @unchecked: `tap` and `runLoop` are set once on the tap thread before `start()` returns, then only read.
+        // `activationObserver` is set once in `start()` and removed in `stop()`.
         var tap: CFMachPort?
         var runLoop: CFRunLoop?
+        var activationObserver: (any NSObjectProtocol)?
     }
 
+    private let windowServer: any WindowServerReads
+    private let ownPID: Int32
     private let state = Mutex(State())
     private let running = Mutex<Running?>(nil)
 
-    public init() {}
+    public init(windowServer: any WindowServerReads = LiveWindowServer(),
+                ownPID: Int32 = ProcessInfo.processInfo.processIdentifier) {
+        self.windowServer = windowServer
+        self.ownPID = ownPID
+    }
+
+    /// Foreground (default) or scoped to one background target app (BG8).
+    public var scope: TakeoverScope {
+        get { state.withLock { $0.filter.scope } }
+        set {
+            state.withLock { state in
+                if state.filter.scope != newValue {
+                    state.filter.scope = newValue
+                    state.windowCache = WindowListCache()
+                }
+            }
+        }
+    }
 
     /// Global rects (y down) where mouse input is Superdive's own, such as the HUD panel.
     public var excludedRects: [CGRect] {
@@ -56,6 +99,28 @@ public final class TakeoverMonitor: Sendable {
     public var isExcluded: (@Sendable (CGPoint) -> Bool)? {
         get { state.withLock { $0.isExcluded } }
         set { state.withLock { $0.isExcluded = newValue } }
+    }
+
+    /// Optional override for resolving the owner pid of the topmost window at a global point in `.background` scope.
+    /// Nil (default) reads from `windowServer` via `windowOwnerPID(at:in:ownPID:screens:)` (with a 100 ms cache for
+    /// scrolls and fresh reads for clicks).
+    public var windowOwner: (@Sendable (CGPoint) -> Int32?)? {
+        get { state.withLock { $0.windowOwner } }
+        set { state.withLock { $0.windowOwner = newValue } }
+    }
+
+    /// Optional override for reading the frontmost app pid in `.background` scope. Nil (default) reads
+    /// `windowServer.frontmostPID()`.
+    public var frontmostPID: (@Sendable () -> Int32?)? {
+        get { state.withLock { $0.frontmostPID } }
+        set { state.withLock { $0.frontmostPID = newValue } }
+    }
+
+    /// Asked on the tap thread for keyboard events in `.background` scope: true while Superdive's HUD has keyboard
+    /// focus, so Escape twice stops the background task.
+    public var isHUDFocused: (@Sendable () -> Bool)? {
+        get { state.withLock { $0.isHUDFocused } }
+        set { state.withLock { $0.isHUDFocused = newValue } }
     }
 
     /// No task runs: only Escape twice counts, as a stop (`TakeoverFilter.escapeOnly`).
@@ -104,6 +169,26 @@ public final class TakeoverMonitor: Sendable {
         guard let passiveInput else { return false }
         guard let lastLook else { return true }
         return passiveInput > lastLook
+    }
+
+    /// Owner pid of the topmost interactive window containing `point` in `windows` (front to back), skipping
+    /// Superdive's own windows (HUD/overlay), fully transparent windows, the pointer's cursor layer, and the Dock's and
+    /// other full-screen transparent system layers above normal windows (PR #53/#55).
+    public static func windowOwnerPID(at point: CGPoint, in windows: [WindowRecord], ownPID: Int32,
+                                      screens: [CGRect] = []) -> Int32? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        for window in windows {
+            guard window.pid > 0, window.pid != ownPID, window.alpha > 0 else { continue }
+            guard window.bounds.contains(point) else { continue }
+            if window.ownerName == "Dock" && window.layer == dockLayer { continue }
+            if window.layer > 0,
+               window.layer >= VisibleArea.cursorLayer
+                   || screens.contains(where: { window.bounds.insetBy(dx: -1, dy: -1).contains($0) }) {
+                continue
+            }
+            return window.pid
+        }
+        return nil
     }
 
     /// An explicit review waits: pointer travel is the user's, but a click, scroll or key away from the HUD calls
@@ -158,6 +243,7 @@ public final class TakeoverMonitor: Sendable {
         let pointer = CGEvent(source: nil)?.location
         state.withLock { state in
             state.filter.reset(anchor: pointer)
+            state.windowCache = WindowListCache()
             state.passiveInputAt = nil
             state.userInputAt = nil
         }
@@ -194,6 +280,12 @@ public final class TakeoverMonitor: Sendable {
         guard box.tap != nil else {
             throw SuperdiveError.permission(Permission.inputMonitoring.title)
         }
+        box.activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.handleActivation(pid: app.processIdentifier)
+        }
         running.withLock { $0 = box }
     }
 
@@ -202,14 +294,30 @@ public final class TakeoverMonitor: Sendable {
             defer { running = nil }
             return running
         }) else { return }
+        if let observer = box.activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
         if let tap = box.tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let runLoop = box.runLoop { CFRunLoopStop(runLoop) }
+        state.withLock { $0.windowCache = WindowListCache() }
     }
 
-    // MARK: Tap
+    // MARK: Tap and activation
+
+    /// Handles an application becoming frontmost (`NSWorkspace.didActivateApplicationNotification`, or injected in tests).
+    /// In `.background(targetPID, _)` scope, activating `targetPID` pauses immediately (and engages `brake` first).
+    public func handleActivation(pid: Int32, at time: Double? = nil, now: ContinuousClock.Instant = .now) {
+        let eventTime = time ?? Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+        let (decision, callback) = state.withLock { state -> (TakeoverFilter.Decision, Callback?) in
+            state.windowCache = WindowListCache()
+            let input = TakeoverFilter.Input(kind: .appActivated(pid: pid), time: eventTime, frontPID: pid)
+            return Self.apply(input, to: &state, now: now)
+        }
+        if decision != .ignore { callback?() }
+    }
 
     /// One event from the tap (tests feed events they made).
-    func handle(type: CGEventType, event: CGEvent) {
+    func handle(type: CGEventType, event: CGEvent, now: ContinuousClock.Instant = .now) {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if let tap = running.withLock({ $0?.tap }) { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -219,30 +327,89 @@ public final class TakeoverMonitor: Sendable {
         }
         guard let kind = Self.kind(of: type, event: event) else { return }
         let location = event.location
-        let isMouse = kind == .mouseMoved || kind == .mouseDown || kind == .scroll
+        let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == SuperdiveEventTag
+        let isMouse = kind == .mouseMoved || kind == .mouseDown || kind == .mouseDragged || kind == .scroll
+
+        // Snapshot hooks and check scroll cache under the lock; run external callbacks and CGWindowList outside it.
+        let (scope, escapeOnly, excludedByRect, isExcluded, windowOwner, frontmostPID, isHUDFocused, cachedWindowPID) =
+            state.withLock { state -> (TakeoverScope, Bool, Bool, (@Sendable (CGPoint) -> Bool)?,
+                                       (@Sendable (CGPoint) -> Int32?)?, (@Sendable () -> Int32?)?,
+                                       (@Sendable () -> Bool)?, Int32??) in
+                let byRect = isMouse && state.filter.excludedRects.contains { $0.contains(location) }
+                var cachedPID: Int32?? = nil
+                if case .background = state.filter.scope, !state.filter.escapeOnly, !isSynthetic, !byRect,
+                   kind == .scroll, state.windowOwner == nil,
+                   let updated = state.windowCache.updatedAt {
+                    let age = updated.duration(to: now)
+                    if age >= .zero && age < Self.scrollCacheDuration {
+                        cachedPID = .some(Self.windowOwnerPID(at: location, in: state.windowCache.windows,
+                                                              ownPID: ownPID, screens: state.windowCache.screens))
+                    }
+                }
+                return (state.filter.scope, state.filter.escapeOnly, byRect, state.isExcluded, state.windowOwner,
+                        state.frontmostPID, state.isHUDFocused, cachedPID)
+            }
+
         // Asked outside the state lock: the predicate takes its own.
-        let excluded = isMouse ? (state.withLock { $0.isExcluded }?(location) ?? false) : false
-        let now = ContinuousClock.now
-        let (decision, callback) = state.withLock { state -> (TakeoverFilter.Decision, Callback?) in
-            let input = TakeoverFilter.Input(
-                kind: kind, location: location, time: Double(event.timestamp) / 1e9,
-                isSynthetic: event.getIntegerValueField(.eventSourceUserData) == SuperdiveEventTag, isExcluded: excluded,
-                inPointerGrace: state.pointerGraceUntil.map { now < $0 } ?? false)
-            let passiveBefore = state.filter.lastPassiveInput
-            let inputBefore = state.filter.lastUserInput
-            let decision = state.filter.handle(input)
-            if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
-            if state.filter.lastUserInput != inputBefore { state.userInputAt = now }
-            switch decision {
-            case .ignore: return (decision, nil)
-            case .takeover:
-                state.brake?.engage()
-                return (decision, state.onTakeover)
-            case .doubleEscape: return (decision, state.onDoubleEscape)
-            case .leftReview: return (decision, state.onLeftReview)
+        let excluded = isMouse ? (isExcluded?(location) ?? false) : false
+
+        var windowPID: Int32?
+        var frontPID: Int32?
+        var hudFocused = false
+        var refreshedCache: WindowListCache?
+
+        if case .background = scope, !isSynthetic {
+            switch kind {
+            case .mouseDown, .scroll:
+                if !excluded, !excludedByRect, !escapeOnly {
+                    if let windowOwner {
+                        windowPID = windowOwner(location)
+                    } else if let cachedWindowPID {
+                        windowPID = cachedWindowPID
+                    } else {
+                        let screens = windowServer.screens()
+                        let windows = windowServer.onScreenWindows()
+                        refreshedCache = WindowListCache(windows: windows, screens: screens, updatedAt: now)
+                        windowPID = Self.windowOwnerPID(at: location, in: windows, ownPID: ownPID, screens: screens)
+                    }
+                }
+            case .keyDown:
+                frontPID = frontmostPID?() ?? windowServer.frontmostPID()
+                hudFocused = isHUDFocused?() ?? false
+            case .flagsChanged:
+                frontPID = frontmostPID?() ?? windowServer.frontmostPID()
+            case .mouseMoved, .mouseDragged, .appActivated:
+                break
             }
         }
+
+        let (decision, callback) = state.withLock { state -> (TakeoverFilter.Decision, Callback?) in
+            if let refreshedCache { state.windowCache = refreshedCache }
+            let input = TakeoverFilter.Input(
+                kind: kind, location: location, time: Double(event.timestamp) / 1e9,
+                isSynthetic: isSynthetic, isExcluded: excluded,
+                inPointerGrace: state.pointerGraceUntil.map { now < $0 } ?? false,
+                windowPID: windowPID, frontPID: frontPID, hudFocused: hudFocused)
+            return Self.apply(input, to: &state, now: now)
+        }
         if decision != .ignore { callback?() }
+    }
+
+    private static func apply(_ input: TakeoverFilter.Input, to state: inout State,
+                              now: ContinuousClock.Instant) -> (TakeoverFilter.Decision, Callback?) {
+        let passiveBefore = state.filter.lastPassiveInput
+        let inputBefore = state.filter.lastUserInput
+        let decision = state.filter.handle(input)
+        if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
+        if state.filter.lastUserInput != inputBefore { state.userInputAt = now }
+        switch decision {
+        case .ignore: return (decision, nil)
+        case .takeover:
+            state.brake?.engage()
+            return (decision, state.onTakeover)
+        case .doubleEscape: return (decision, state.onDoubleEscape)
+        case .leftReview: return (decision, state.onLeftReview)
+        }
     }
 
     static func kind(of type: CGEventType, event: CGEvent) -> TakeoverFilter.Kind? {

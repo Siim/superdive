@@ -224,7 +224,11 @@ final class LiveSessionController: SessionController {
     /// menu-bar extras, the Brain's warm spare).
     func start(hudFrame: HUDFrameBox) {
         self.hudFrame = hudFrame
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         monitor.isExcluded = { [hudFrame] point in hudFrame.contains(point) }
+        monitor.isHUDFocused = { [hudFrame] in
+            hudFrame.isFocused || NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID
+        }
         monitor.onLeftReview = { [weak self] in Task { @MainActor in self?.leftReview() } }
         observeChanges { [weak self] in
             guard let self else { return }
@@ -645,6 +649,7 @@ final class LiveSessionController: SessionController {
         do {
             // From Escape twice alone (while the request was spoken) to full takeover.
             monitor.escapeOnly = false
+            updateMonitor()
             try monitor.start()
         } catch {
             fail("Superdive needs Input Monitoring so you can take over at any moment. Allow it in Setup.", setup: true,
@@ -806,11 +811,13 @@ final class LiveSessionController: SessionController {
         case .keep:
             break
         case .escapeOnly:
+            monitor.scope = .foreground
             monitor.escapeOnly = true
             // Without Input Monitoring, the Stop button still stops.
             if !monitor.isArmed { try? monitor.start() }
         case .stop:
             monitor.stop()
+            monitor.scope = .foreground
             monitor.escapeOnly = false
         }
     }
@@ -943,6 +950,7 @@ final class LiveSessionController: SessionController {
     }
 
     private func updateMonitor() {
+        monitor.scope = TakeoverScope(venue: watch.venue)
         monitor.passive = watch.teaching
         monitor.pointerFree = watch.pointerFree
         monitor.reviewing = reviewing != nil
@@ -962,7 +970,7 @@ final class LiveSessionController: SessionController {
             monitor.clearPassiveInput()
             return false
         }
-        await clearHUD(for: action)
+        if watch.venue == .foreground { await clearHUD(for: action) }
         return true
     }
 
@@ -993,11 +1001,14 @@ final class LiveSessionController: SessionController {
         }
         var passes = watch.passes(event) && relayed
         switch event {
+        case .venue(.background(let target)):
+            if let app = NSRunningApplication(processIdentifier: target.app.pid) { taskApp = app }
         case .confirm(let step):
             let number = relay.reviews
             let mode = await reviewMode(number)
             // Asked while the user is in control: the step is for the app the task was acting in, not where they went.
-            let front = watch.paused ? (taskApp ?? frontmostUserApp()) : frontmostUserApp()
+            let backgroundApp = watch.venue.target.flatMap { NSRunningApplication(processIdentifier: $0.app.pid) }
+            let front = backgroundApp ?? (watch.paused ? (taskApp ?? frontmostUserApp()) : frontmostUserApp())
             let place = await Self.place(of: front)
             if relay.fromReplacedRun {
                 // Replaced by a correction while its card was being prepared: declined with its run.
@@ -1267,6 +1278,9 @@ final class LiveSessionController: SessionController {
             MainActor.assumeIsolated {
                 guard let self, let app, app.processIdentifier != own else { return }
                 self.userApp = app
+                // In background mode, switching between the user's own apps never leaves a review or changes `taskApp`;
+                // activating the background target itself pauses via `TakeoverMonitor`.
+                guard self.watch.venue == .foreground else { return }
                 if self.reviewing != nil {
                     // Another app came to the front while an explicit review waited (Cmd-Tab, the Dock): the user took
                     // over, like any other step away from it.
