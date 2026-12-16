@@ -2,7 +2,6 @@ import AppKit
 import Observation
 import Synchronization
 import SwiftUI
-import class SuperdiveMac.AXAccessibility
 import let SuperdiveMac.SuperdiveEventTag
 
 /// The HUD's frame in global CoreGraphics points (origin top-left of the primary display, y down),
@@ -331,7 +330,6 @@ final class HUDController {
                 event.cgEvent?.getIntegerValueField(.eventSourceUserData) == SuperdiveEventTag ? nil : event
             }
         }
-        AXAccessibility.setOwnKeyboardFocus(true)
         panel.allowsKey = true
         if !visible { show() }
         panel.makeKeyAndOrderFront(nil)
@@ -356,7 +354,6 @@ final class HUDController {
             panel.orderOut(nil)
             if visible { panel.orderFrontRegardless() }
         }
-        AXAccessibility.setOwnKeyboardFocus(false)
         guard let app = previousApp else { return }
         previousApp = nil
         guard restore, !app.isTerminated else { return }

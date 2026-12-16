@@ -42,18 +42,6 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// Which apps own menu-bar extras, shared with the background discovery in `AXLabelled.swift`.
     let extrasOwners = ExtrasOwnerCache()
 
-    private static let ownKeyboardFocus = Mutex(false)
-
-    /// Tracks whether Superdive's own panel temporarily holds key-window focus so background AX reads avoid
-    /// `systemWide`'s `AXFocusedUIElement`, which would hit our SwiftUI views off the main thread.
-    public static func setOwnKeyboardFocus(_ active: Bool) {
-        ownKeyboardFocus.withLock { $0 = active }
-    }
-
-    static func ownProcessHoldsKeyboardFocus() -> Bool {
-        ownKeyboardFocus.withLock { $0 }
-    }
-
     static let overlayWindowLayer = Int(CGWindowLevelForKey(.screenSaverWindow))
 
     enum HitTestTarget: Equatable {
@@ -325,16 +313,11 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return appElement(pid)
     }
 
+    /// The focused element, asked of the focused app (never Superdive): the system-wide focused element would be
+    /// Superdive's own when its panel took the keyboard meanwhile, read off the main thread.
     private func focusedAXElement() -> AXUIElement? {
-        if let app = focusedAppElement(),
-           let focused = AX.element(AX.attribute(app, AX.focusedUIElement)),
-           !AX.isOwnProcess(focused) {
-            return focused
-        }
-        guard !Self.ownProcessHoldsKeyboardFocus(),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier != AX.ownPID,
-              AX.element(AX.attribute(systemWide, AX.focusedApplication)).flatMap(AX.pid) != AX.ownPID,
-              let focused = AX.element(AX.attribute(systemWide, AX.focusedUIElement)),
+        guard let app = focusedAppElement(),
+              let focused = AX.element(AX.attribute(app, AX.focusedUIElement)),
               !AX.isOwnProcess(focused) else { return nil }
         return focused
     }
@@ -444,8 +427,11 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// Selects `.systemWide`, a specific window's `.application(pid)`, or `.skip` so `systemWide` hit-testing never
-    /// reaches Superdive's own AppKit/SwiftUI views off the main thread.
-    static func hitTestTarget(at point: CGPoint, in windows: [[String: Any]], ownPID: pid_t) -> HitTestTarget {
+    /// reaches Superdive's own AppKit/SwiftUI views off the main thread. Under Superdive's window, the app whose window is
+    /// next takes the hit-test, never the pointer's window or the system's screen-sized layers over the normal windows
+    /// (the Dock's, Notification Center's), which are see-through and take no clicks there (`VisibleArea.isOccluder`).
+    static func hitTestTarget(at point: CGPoint, in windows: [[String: Any]], ownPID: pid_t,
+                              screens: [CGRect]) -> HitTestTarget {
         var candidate: HitTestTarget?
         var ownsVisibleWindowAtPoint = false
         for window in windows {
@@ -456,6 +442,10 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
                   frame.contains(point) else { continue }
             let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if pid != ownPID, layer > 0,
+               layer >= VisibleArea.cursorLayer || screens.contains(where: { frame.insetBy(dx: -1, dy: -1).contains($0) }) {
+                continue
+            }
             if pid == ownPID {
                 // Transparent click-through overlay panels live at `.screenSaver` layer and refuse AX hit-testing.
                 if layer >= overlayWindowLayer { continue }
@@ -469,12 +459,22 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return candidate ?? .skip
     }
 
+    /// The active displays' bounds, in the window list's coordinates.
+    static func screens() -> [CGRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return [] }
+        return displays.prefix(Int(count)).map(CGDisplayBounds)
+    }
+
     private func elementAtPosition(_ point: CGPoint) -> AXUIElement? {
-        guard point.x.isFinite, point.y.isFinite else { return nil }
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
+        // Without the window list, whether Superdive's own window is at the point is unknown: no hit-test (fail closed).
+        guard point.x.isFinite, point.y.isFinite,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return nil }
         let root: AXUIElement
-        switch Self.hitTestTarget(at: point, in: windows, ownPID: AX.ownPID) {
+        switch Self.hitTestTarget(at: point, in: windows, ownPID: AX.ownPID, screens: Self.screens()) {
         case .systemWide:
             root = systemWide
         case .application(let pid):

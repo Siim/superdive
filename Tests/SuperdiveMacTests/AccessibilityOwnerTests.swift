@@ -121,17 +121,12 @@ import Testing
             ax.makeElement(own, info: info, snapshot: 1, id: 0, inWebArea: false, actions: [AX.press], label: .some("Own"))
         }
         #expect(await ax.press(registered) == .unknownElement)
-
-        defer { AXAccessibility.setOwnKeyboardFocus(false) }
-        AXAccessibility.setOwnKeyboardFocus(true)
-        #expect(AXAccessibility.ownProcessHoldsKeyboardFocus())
-        AXAccessibility.setOwnKeyboardFocus(false)
-        #expect(!AXAccessibility.ownProcessHoldsKeyboardFocus())
     }
 
     @Test func hitTestNeverTargetsSystemWideOverOwnWindows() {
         let me: pid_t = 10
         let point = CGPoint(x: 500, y: 500)
+        let screens = [CGRect(x: 0, y: 0, width: 1000, height: 1000)]
         let safari = Self.window(pid: 50, CGRect(x: 0, y: 0, width: 1000, height: 1000))
         let hud = Self.window(pid: me, CGRect(x: 400, y: 400, width: 300, height: 200), layer: 3)
 
@@ -139,21 +134,27 @@ import Testing
             Self.window(pid: me, CGRect(x: 0, y: 0, width: 1000, height: 1000), layer: AXAccessibility.overlayWindowLayer),
             safari,
         ]
-        #expect(AXAccessibility.hitTestTarget(at: point, in: overlayOnly, ownPID: me) == .systemWide)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: overlayOnly, ownPID: me, screens: screens) == .systemWide)
 
-        #expect(AXAccessibility.hitTestTarget(at: point, in: [hud, safari], ownPID: me) == .application(50))
-        #expect(AXAccessibility.hitTestTarget(at: point, in: [hud], ownPID: me) == .skip)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [hud, safari], ownPID: me, screens: screens) == .application(50))
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [hud], ownPID: me, screens: screens) == .skip)
 
         let settings = Self.window(pid: me, CGRect(x: 400, y: 400, width: 300, height: 300), layer: 0)
-        #expect(AXAccessibility.hitTestTarget(at: point, in: [settings, safari], ownPID: me) == .skip)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [settings, safari], ownPID: me, screens: screens) == .skip)
 
         let popup = Self.window(pid: 40, CGRect(x: 450, y: 450, width: 200, height: 200), layer: 101)
-        #expect(AXAccessibility.hitTestTarget(at: point, in: [popup, hud, safari], ownPID: me) == .application(40))
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [popup, hud, safari], ownPID: me, screens: screens) == .application(40))
 
         let distantHUD = Self.window(pid: me, CGRect(x: 0, y: 0, width: 100, height: 100), layer: 3)
-        #expect(AXAccessibility.hitTestTarget(at: point, in: [distantHUD, safari], ownPID: me) == .systemWide)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [distantHUD, safari], ownPID: me, screens: screens) == .systemWide)
 
         let transparentHUD = Self.window(pid: me, CGRect(x: 400, y: 400, width: 300, height: 200), alpha: 0, layer: 3)
-        #expect(AXAccessibility.hitTestTarget(at: point, in: [transparentHUD, safari], ownPID: me) == .systemWide)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [transparentHUD, safari], ownPID: me, screens: screens) == .systemWide)
+        // Under the HUD, neither the pointer's window nor a screen-sized system layer (the Dock's, Notification
+        // Center's) takes the hit-test: the app whose window is next does.
+        let pointer = Self.window(pid: 1, CGRect(x: 490, y: 490, width: 32, height: 32), layer: VisibleArea.cursorLayer)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [pointer, hud, safari], ownPID: me, screens: screens) == .application(50))
+        let dock = Self.window(pid: 2, CGRect(x: 0, y: 0, width: 1000, height: 1000), layer: 20)
+        #expect(AXAccessibility.hitTestTarget(at: point, in: [dock, hud, safari], ownPID: me, screens: screens) == .application(50))
     }
 }
