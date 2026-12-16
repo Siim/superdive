@@ -267,6 +267,15 @@ import Testing
                                          place: ReviewPlace(app: "Mail", selectedItems: 9))
         #expect(!sending.rows.contains { $0.label == "Items" })
     }
+
+    @Test func anOffScopeWarningAppearsFirstOnTheReviewCard() {
+        let step = Step(kind: .click, target: "the Send button", risky: true)
+        let warning = "\(ScopeGuard.warningPrefix)sending or posting wasn't requested"
+        let card = ReviewSummary.make(step: step, plan: nil, index: nil, app: "Mail",
+                                      place: ReviewPlace(app: "Mail", window: "Inbox"), warning: warning)
+        #expect(card.rows.first == ReviewSummary.Row(label: "Warning", value: warning))
+        #expect(card.rows.dropFirst().first?.label == "In")
+    }
 }
 
 @Suite struct AppSensitiveDataCardTests {

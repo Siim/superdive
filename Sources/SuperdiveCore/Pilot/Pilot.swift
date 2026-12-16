@@ -114,6 +114,11 @@ public actor Pilot {
     /// Deduplicated sensitive findings in text this task has typed (reset on every run): a later send step in the same
     /// task also forces an explicit review highlighting them.
     private var typedSensitive: [SensitiveDataScanner.Finding] = []
+    /// Scope inferred from the user's original request before the Brain sees untrusted screen or audio content.
+    private var requestScope = ScopeGuard.scope(for: "")
+    /// The app in front as the task began, so drifting into an unrequested sensitive app is spotted even when the
+    /// task wasn't purely read-only.
+    private var initialApp: AppInfo?
     /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
     /// the screen never confirmed (`finished`).
     private var workedSteps: [String] = []
@@ -628,6 +633,8 @@ public actor Pilot {
         touchedSensitive = false
         ranMemoryCommand = false
         typedSensitive = []
+        requestScope = ScopeGuard.scope(for: asked)
+        initialApp = nil
         workedSteps = []
         lastPointed = nil
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
@@ -680,6 +687,7 @@ public actor Pilot {
         }
         // Where the user is as they ask: where a command the Grammar or the Router plans goes.
         await notePlace()
+        initialApp = taskApp
         diagnosticsRun?.emitStart(appClass: classify(taskApp), approval: settings.approval)
         if paused {
             diagnosticsRun?.transition(to: .paused, appClass: classify(taskApp))
@@ -1625,14 +1633,15 @@ public actor Pilot {
             // A pane named ("the sidebar", "the message list") is found like a click's target and scrolled there. Not
             // found, the front window's middle scrolls: the pane under the pointer isn't the one the step named.
             if let target = step.target,
-               let result = try await targetedScroll(step, target: target, explicitOnly: explicitOnly) { return result }
+               let result = try await targetedScroll(step, target: target, userDirected: userDirected,
+                                                     explicitOnly: explicitOnly) { return result }
             if let problem = try await readyUnaimed(focusMatters: false, display: step.display) { return problem }
             let mark = checkMark
             let front = await accessibility.frontmostApp()
             // A risky step, or a sensitive app's window or focus where it lands, needs an OK first (`fireUnaimed`).
             if let problem = try await fireUnaimed(.scroll(step.direction ?? .down, at: nil), step: step, mark: mark,
                                                    app: front, focusMatters: false, preferPointer: step.target == nil,
-                                                   explicitOnly: explicitOnly) {
+                                                   userDirected: userDirected, explicitOnly: explicitOnly) {
                 return problem
             }
             if step.risky { firedRisky = true }
@@ -1642,12 +1651,18 @@ public actor Pilot {
             if let problem = try await readyUnaimed(focusMatters: false, display: step.display) { return problem }
             let mark = checkMark
             let app = step.app ?? ""
+            if SafetyRules.isSystemPromptName(app) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
             let front = await accessibility.frontmostApp()
-            guard try await approve(step, risky: step.risky, app: front, explicitOnly: explicitOnly) else { return .declined }
+            let drift = ScopeGuard.check(step, scope: requestScope, app: front, initialApp: initialApp,
+                                         sensitiveApps: allSensitiveApps, userDirected: userDirected)
+            guard try await approve(step, risky: step.risky, app: front, drift: drift, explicitOnly: explicitOnly) else {
+                return .declined
+            }
             if let problem = try await fireUnaimed(.openApp(app), step: step, mark: mark, app: front,
                                                    focusMatters: false, explicitOnly: explicitOnly) {
                 return problem
             }
+            if step.risky || drift != nil { firedRisky = true }
             if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
             // The task goes on in the app it opened (`settleAfterAction` notes it).
             try await settleAfterAction()
@@ -1658,9 +1673,9 @@ public actor Pilot {
         case .type:
             return try await typeStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
         case .click, .doubleClick, .rightClick, .point:
-            return try await targetStep(step, explicitOnly: explicitOnly)
+            return try await targetStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
         case .drag:
-            return try await dragStep(step, explicitOnly: explicitOnly)
+            return try await dragStep(step, userDirected: userDirected, explicitOnly: explicitOnly)
         case .draw:
             return try await drawStep(step)
         case .clearDrawings:
@@ -1861,9 +1876,13 @@ public actor Pilot {
                 || [front?.bundleID, focus].contains { SafetyRules.isRisky(chord, app: $0) }
             let many = deletes && !SafetyRules.editsText(focused)
                 ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
-            let risky = flagged || many != nil || hasSensitive
+            let drift = ScopeGuard.checkKey(step, chord: chord, scope: requestScope, app: front, focused: focused,
+                                            sends: sends, deletes: deletes && (flagged || many != nil || wipes),
+                                            owners: [place.owner], initialApp: initialApp,
+                                            sensitiveApps: allSensitiveApps, userDirected: userDirected)
+            let risky = flagged || many != nil || hasSensitive || drift != nil
             let editorTerminal = SafetyRules.isEditorTerminal(focused)
-            let explicitly = many != nil || payment || newRecipient || editorTerminal || hasSensitive
+            let explicitly = many != nil || payment || newRecipient || editorTerminal || hasSensitive || drift != nil
             let sensitive = explicitly || isSensitive(front, owners: [place.owner])
             if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
                                      sensitiveFindings: sensitiveFindings) {
@@ -1871,10 +1890,11 @@ public actor Pilot {
                 if hasSensitive { emit(.note(Self.sensitiveNote(sensitiveFindings))) }
                 guard try await approve(asked, risky: risky, app: front, owners: [place.owner],
                                         sensitiveContext: editorTerminal || hasSensitive, explicitly: explicitly,
-                                        explicitOnly: explicitOnly, previewRegion: focused?.frame) else { return .declined }
+                                        drift: drift, explicitOnly: explicitOnly,
+                                        previewRegion: focused?.frame) else { return .declined }
                 clearance.cleared(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
                                   sensitiveFindings: sensitiveFindings,
-                                  mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly))
+                                  mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly || drift != nil))
                 // The OK may take long (a countdown): a delete is judged again on the selection as it is right before
                 // its key goes down, and a send re-checks whether recipient or sensitive data changed meanwhile.
                 if (deletes || sendForSensitive), risky || sensitive { continue }
@@ -1954,7 +1974,7 @@ public actor Pilot {
         }
     }
 
-    private func targetStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
+    private func targetStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         guard let target = step.target else { return .replan("The step had no target.") }
         if case .background(let window) = venue, step.kind == .click, let path = MenuPath.parse(target),
            let result = try await backgroundMenuCommand(step, target: target, path: path, window: window,
@@ -2024,8 +2044,6 @@ public actor Pilot {
                                                              target: .element(shape), postedClicks: true, keyWindow: true))
                 if case .foreground(let reason) = decision { throw NeedsForeground(reason: reason) }
             }
-            let flagged = step.risky || RiskWords.isRisky(label)
-                || (located.verdict.risk ?? 0) >= settings.riskThreshold
             let owners = await owners(of: located)
             let app = located.observation.app
             // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do.
@@ -2034,6 +2052,11 @@ public actor Pilot {
             if let refusal = SafetyRules.refusal(control: label, target: target, apps: apps) {
                 throw SuperdiveError.refused(refusal)
             }
+            let drift = ScopeGuard.check(step, scope: requestScope, label: label, app: app, owners: owners,
+                                         initialApp: initialApp, sensitiveApps: allSensitiveApps,
+                                         userDirected: userDirected)
+            let flagged = step.risky || RiskWords.isRisky(label)
+                || (located.verdict.risk ?? 0) >= settings.riskThreshold || drift != nil
             // Deleting several selected items needs an explicit OK, on a card that says how many, whatever the plan and
             // Jev made of the control (a Move to Trash with no label to read): it is risky by rule.
             let deletes = SafetyRules.deletesSelection(label: label, target: target)
@@ -2069,7 +2092,7 @@ public actor Pilot {
             let recipient = sends ? await accessibility.recipientFieldValue() : nil
             let newRecipient = sends ? isNewRecipient(recipient) : false
             let risky = flagged || many != nil || payment || hasSensitive
-            let explicitly = many != nil || payment || newRecipient || hasSensitive
+            let explicitly = many != nil || payment || newRecipient || hasSensitive || drift != nil
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart, and what a click there
             /// landed on then (`landed`).
@@ -2099,14 +2122,15 @@ public actor Pilot {
                     let preview = Grounding.refineRegion(around: rect, display: located.observation.frame.displayFrame)
                     guard try await approve(asked, risky: risky, app: app, owners: owners,
                                             sensitiveContext: hasSensitive, explicitly: explicitly,
-                                            explicitOnly: explicitOnly, previewRegion: preview) else {
+                                            drift: drift, explicitOnly: explicitOnly, previewRegion: preview) else {
                         return .declined
                     }
                     approved = found
                     approvedMany = many
                     approvedSensitive = sensitiveFindings
                     approvedRecipient = recipient
-                    approvedExplicit = confirmMode(sensitive: needsExplicit, explicitOnly: explicitOnly) == .explicit
+                    approvedExplicit = confirmMode(sensitive: needsExplicit,
+                                                   explicitOnly: explicitOnly || drift != nil) == .explicit
                     landed = landing
                 }
                 given = (here.window, here.owners, landed, recipient)
@@ -2236,7 +2260,7 @@ public actor Pilot {
     /// path is the plan's, the same on every look); one found elsewhere asks again, as a click does. Carrying several
     /// selected items to a delete (the Trash) needs an explicit OK for that many, as a click's delete does. It never
     /// re-fires: a drawing adds up, so a second drag would draw it twice, and one cut off part-way re-plans (`PartlyDone`).
-    private func dragStep(_ step: Step, explicitOnly: Bool) async throws -> StepResult {
+    private func dragStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         let unplaced = StepResult.replan("The drag wasn't planned on a screenshot.", look: true)
         guard let target = step.target, let path = step.path, let look = turnLook else { return unplaced }
         let points = path.compactMap { Grounding.point(fraction: $0, in: look.frame) }
@@ -2291,9 +2315,6 @@ public actor Pilot {
             let ends = await dragEnds(start, end)
             let label = ends.start?.label, endLabel = ends.end?.label
             let owners = await owners(of: located) + ends.owners
-            let flagged = step.risky || RiskWords.isRisky(label) || RiskWords.isRisky(endLabel)
-                || (located.verdict.risk ?? 0) >= settings.riskThreshold
-                || DragRisk.movesItems(app: app, owners: owners)
             // A macOS password or permission prompt is the user's to answer, and Disk Utility's Erase is theirs to do,
             // from either end.
             let apps = [app?.bundleID] + owners
@@ -2302,6 +2323,12 @@ public actor Pilot {
                 ?? SafetyRules.refusal(control: endLabel, target: target, apps: apps) {
                 throw SuperdiveError.refused(refusal)
             }
+            let drift = ScopeGuard.check(step, scope: requestScope, label: label, endLabel: endLabel, app: app,
+                                         owners: owners, initialApp: initialApp, sensitiveApps: allSensitiveApps,
+                                         userDirected: userDirected)
+            let flagged = step.risky || RiskWords.isRisky(label) || RiskWords.isRisky(endLabel)
+                || (located.verdict.risk ?? 0) >= settings.riskThreshold
+                || DragRisk.movesItems(app: app, owners: owners) || drift != nil
             // Carrying several selected items to a delete (the Trash) needs an explicit OK, on a card that says how many,
             // whatever the plan and Jev made of the ends (no label to read at either): it is risky by rule, as a click's
             // delete is.
@@ -2311,7 +2338,7 @@ public actor Pilot {
             let payment = SafetyRules.isPaymentControl(label: label, target: target)
                 || SafetyRules.isPaymentControl(label: endLabel, target: nil)
             let risky = flagged || many != nil || payment
-            let explicitly = many != nil || payment
+            let explicitly = many != nil || payment || drift != nil
             let controls = [ends.start?.role, label, ends.end?.role, endLabel]
             /// Where the OK was given, read as right before the drag (`dragEnds`).
             var given: (window: String?, owners: [String?], controls: [String?])?
@@ -2325,7 +2352,7 @@ public actor Pilot {
                     var asked = Self.asFound(step, label: shown, owners: owners, app: app)
                     if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
                     guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: explicitly,
-                                            explicitOnly: explicitOnly) else {
+                                            drift: drift, explicitOnly: explicitOnly) else {
                         return .declined
                     }
                     approved = found
@@ -2395,7 +2422,8 @@ public actor Pilot {
     /// pointer was left over. Nil when the place can't be found: the step scrolls the middle of the front window instead
     /// (`scrollPoint` without `preferPointer`). A risky step, or a sensitive app's window or focus where it lands
     /// (`scrollOwners`), needs an OK for those owners first, as an unaimed scroll does (`fireUnaimed`).
-    private func targetedScroll(_ step: Step, target: String, explicitOnly: Bool) async throws -> StepResult? {
+    private func targetedScroll(_ step: Step, target: String, userDirected: Bool,
+                                explicitOnly: Bool) async throws -> StepResult? {
         let direction = step.direction ?? .down
         /// The owners the Guard's last OK covers.
         var approved: [String?]?
@@ -2413,8 +2441,11 @@ public actor Pilot {
             }
             let app = located.observation.app
             let owners = await scrollOwners(direction, at: located.point)
-            if owners != approved, step.risky || isSensitive(app, owners: owners) {
-                guard try await approve(step, risky: step.risky, app: app, owners: owners,
+            if SafetyRules.isSystemPrompt([app?.bundleID] + owners) { throw SuperdiveError.refused(SafetyRules.promptMessage) }
+            let drift = ScopeGuard.check(step, scope: requestScope, app: app, owners: owners, initialApp: initialApp,
+                                         sensitiveApps: allSensitiveApps, userDirected: userDirected)
+            if owners != approved, step.risky || isSensitive(app, owners: owners) || drift != nil {
+                guard try await approve(step, risky: step.risky || drift != nil, app: app, owners: owners, drift: drift,
                                         explicitOnly: explicitOnly) else { return .declined }
                 approved = owners
                 // Where it lands may have changed while the Guard asked: found again, and asked again for that.
@@ -2426,7 +2457,7 @@ public actor Pilot {
             } catch is Interrupted {
                 continue
             }
-            if step.risky { firedRisky = true }
+            if step.risky || drift != nil { firedRisky = true }
             report(.scroll, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime,
                    act: lastActDuration)
             diagnosticsRun?.recordAction(stepKind: .scroll, stepIndex: currentStepIndex, act: lastActDuration,
@@ -2570,7 +2601,10 @@ public actor Pilot {
         let textFindings = SafetyRules.sensitiveData(in: text).map(\.finding)
         let sensitiveFindings = SensitiveDataScanner.unique(sends ? textFindings + typedSensitive : textFindings)
         let hasSensitive = !sensitiveFindings.isEmpty
-        let risky = step.risky || sends || payment || hasSensitive
+        let drift = ScopeGuard.checkType(step, text: text, scope: requestScope, field: field, app: app, owners: owners,
+                                         sends: sends, initialApp: initialApp, sensitiveApps: allSensitiveApps,
+                                         userDirected: userDirected)
+        let risky = step.risky || sends || payment || hasSensitive || drift != nil
         let editorTerminal = SafetyRules.isEditorTerminal(field)
         var asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
         if hasSensitive {
@@ -2585,8 +2619,8 @@ public actor Pilot {
         }
         guard try await approve(asked, risky: risky, app: app, owners: owners,
                                 sensitiveContext: editorTerminal || hasSensitive,
-                                explicitly: payment || newRecipient || editorTerminal || hasSensitive,
-                                explicitOnly: explicitOnly, previewRegion: previewRegion) else {
+                                explicitly: payment || newRecipient || editorTerminal || hasSensitive || drift != nil,
+                                drift: drift, explicitOnly: explicitOnly, previewRegion: previewRegion) else {
             return .declined
         }
         // Waiting for the plan and the OK may take long. Another app in front, the target's region changed, or the same
@@ -3431,7 +3465,8 @@ public actor Pilot {
     /// `app` is the frontmost app and `owners` the bundle IDs of the apps owning what the step acts on, when known: any
     /// of them being a sensitive app (or `sensitiveContext`, an editor's terminal or sensitive data) makes the step
     /// sensitive. `explicitly` (payments, new recipients, several items deleted at once, sensitive data, an editor's
-    /// terminal) forces an explicit OK regardless of the approval mode.
+    /// terminal) or an off-scope `drift` (`ScopeGuard`) forces an explicit OK regardless of the approval mode, and
+    /// `drift` emits its `"Off-scope action: <reason>"` warning before asking.
     ///
     /// Fast streamed review card (G11): shows the card immediately once grounded, without waiting for the Brain turn's
     /// trailer. While the turn is still streaming, it watches the turn concurrently:
@@ -3441,8 +3476,9 @@ public actor Pilot {
     ///   step was mutated, dropped or failed before `.end`, `.confirmWithdrawn` is emitted and the step never fires.
     private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [],
                          sensitiveContext: Bool = false, explicitly: Bool = false,
-                         explicitOnly: Bool, previewRegion: CGRect? = nil) async throws -> Bool {
-        let sensitive = sensitiveContext || isSensitive(app, owners: owners)
+                         drift: ScopeDrift? = nil, explicitOnly: Bool, previewRegion: CGRect? = nil) async throws -> Bool {
+        let offScope = drift != nil
+        let sensitive = sensitiveContext || offScope || isSensitive(app, owners: owners)
         if sensitive { touchedSensitive = true }
         guard risky || sensitive else { return true }
         if let feed {
@@ -3457,7 +3493,8 @@ public actor Pilot {
                 throw TurnDied(reason: failure)
             }
         }
-        let mode = confirmMode(sensitive: sensitive || explicitly, explicitOnly: explicitOnly)
+        if let drift { emit(.note(drift.warning)) }
+        let mode = confirmMode(sensitive: sensitive || explicitly, explicitOnly: explicitOnly || offScope)
         if venue != .foreground, let preview = await previewFrame(around: previewRegion) {
             emit(.preview(preview))
         }
@@ -3653,8 +3690,12 @@ public actor Pilot {
     /// belongs to its own app (a password manager) while another app stays in front. With no known owner it goes by
     /// `app`. A bundle ID under a sensitive one ("com.apple.Passwords.MenuBarExtra", a helper app shipped inside
     /// Passwords) counts as that app. The built-in ones count whatever the saved settings list.
+    private var allSensitiveApps: [String] {
+        settings.sensitiveApps + PilotSettings.builtInSensitiveApps
+    }
+
     private func isSensitive(_ app: AppInfo?, owners: [String?]) -> Bool {
-        let sensitive = settings.sensitiveApps + PilotSettings.builtInSensitiveApps
+        let sensitive = allSensitiveApps
         func matches(_ bundleID: String?) -> Bool {
             guard let bundleID else { return false }
             return sensitive.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
@@ -3916,7 +3957,8 @@ public actor Pilot {
     /// (`scrollOwners`): a risky step, or a sensitive app's window or focus there, needs an OK for those owners, aimed
     /// again once given. Returns why the step can't go on, or nil once it fired.
     private func fireUnaimed(_ action: Action, step: Step, mark: Int, app: AppInfo?, focusMatters: Bool,
-                             preferPointer: Bool = true, explicitOnly: Bool) async throws -> StepResult? {
+                             preferPointer: Bool = true, userDirected: Bool = false,
+                             explicitOnly: Bool) async throws -> StepResult? {
         var mark = mark
         /// The owners the Guard's last OK for a scroll covers.
         var approved: [String?]?
@@ -3925,8 +3967,13 @@ public actor Pilot {
             let next = await aimed(action, preferPointer: preferPointer)
             if case .scroll(let direction, let point) = next {
                 let owners = await scrollOwners(direction, at: point)
-                if owners != approved, step.risky || isSensitive(app, owners: owners) {
-                    guard try await approve(step, risky: step.risky, app: app, owners: owners,
+                if SafetyRules.isSystemPrompt([app?.bundleID] + owners) {
+                    throw SuperdiveError.refused(SafetyRules.promptMessage)
+                }
+                let drift = ScopeGuard.check(step, scope: requestScope, app: app, owners: owners, initialApp: initialApp,
+                                             sensitiveApps: allSensitiveApps, userDirected: userDirected)
+                if owners != approved, step.risky || isSensitive(app, owners: owners) || drift != nil {
+                    guard try await approve(step, risky: step.risky || drift != nil, app: app, owners: owners, drift: drift,
                                             explicitOnly: explicitOnly) else { return .declined }
                     approved = owners
                     continue
