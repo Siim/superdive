@@ -70,6 +70,26 @@ import Testing
         #expect(AXAccessibility.windowOwnerPID(at: point, in: partial, excluding: me) == 40)
     }
 
+    /// The Dock's window covers the whole screen at the Dock's level (live, macOS 27: first at every point), and clicks
+    /// pass through it but on its icons: the window under it is on top. Else every drag counted as the Dock's and asked
+    /// first, and every card named "com.apple.dock".
+    @Test func theDocksScreenWideWindowIsNeverOnTop() {
+        var dock = Self.window(pid: 70, CGRect(x: 0, y: 0, width: 1728, height: 1117))
+        dock[kCGWindowOwnerName as String] = "Dock"
+        dock[kCGWindowLayer as String] = NSNumber(value: CGWindowLevelForKey(.dockWindow))
+        let chrome = Self.window(pid: 50, CGRect(x: 0, y: 33, width: 1728, height: 1037))
+        #expect(AXAccessibility.windowOwnerPID(at: CGPoint(x: 356, y: 923), in: [dock, chrome], excluding: 10) == 50)
+        // Over nothing but the Dock's window (the menu bar's strip here): no window takes the click.
+        #expect(AXAccessibility.windowOwnerPID(at: CGPoint(x: 356, y: 10), in: [dock, chrome], excluding: 10) == nil)
+        // Another app's window at the Dock's level, or a window named Dock at another level, still counts.
+        var other = dock
+        other[kCGWindowOwnerName as String] = "Grammarly Desktop"
+        #expect(AXAccessibility.windowOwnerPID(at: CGPoint(x: 356, y: 923), in: [other, chrome], excluding: 10) == 70)
+        var level0 = dock
+        level0[kCGWindowLayer as String] = NSNumber(value: 0)
+        #expect(AXAccessibility.windowOwnerPID(at: CGPoint(x: 356, y: 923), in: [level0, chrome], excluding: 10) == 70)
+    }
+
     @Test func aProcessThatIsNotRunningOwnsNothing() {
         let ax = AXAccessibility()
         let gone = AXUIElementCreateApplication(pid_t(Int32.max - 7))
