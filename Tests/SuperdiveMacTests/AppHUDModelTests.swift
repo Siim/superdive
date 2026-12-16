@@ -7,6 +7,7 @@ import enum SuperdiveCore.ConfirmMode
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Plan
+import enum SuperdiveCore.ScopeGuard
 import struct SuperdiveCore.Step
 
 // HUDModel, compiled in through AppUISharedHUDModel.swift (with SessionController and HUDStyle), driven by events.
@@ -325,6 +326,24 @@ private func until(_ condition: () -> Bool) async {
         apply(.confirm(send), .state(.confirming))
         #expect(hud.review?.title == "Send email to bob@b.example?")
         #expect(hud.review?.rows.contains(ReviewSummary.Row(label: "To", value: "bob@b.example")) == true)
+    }
+
+    @Test func anOffScopeWarningAppearsOnTheReviewCardAndSurvivesResume() {
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+        let warning = "\(ScopeGuard.warningPrefix)sending or posting wasn't requested"
+        session.reviewPlace = ReviewPlace(app: "Mail", window: "New Message")
+        apply(.state(.routing), .state(.planning), .plan(Plan(steps: [send])), .step(index: 0, send), .state(.acting),
+              .note(warning), .confirm(send), .state(.confirming))
+        #expect(hud.review?.rows.first == ReviewSummary.Row(label: "Warning", value: warning))
+        // Pausing and re-showing the waiting review keeps its off-scope warning.
+        apply(.state(.paused))
+        apply(.confirm(send), .state(.confirming))
+        #expect(hud.review?.rows.first == ReviewSummary.Row(label: "Warning", value: warning))
+        // Answering clears the warning so a subsequent in-scope review does not inherit it.
+        hud.answer(true)
+        let follow = Step(kind: .click, target: "the Send button", risky: true)
+        apply(.confirm(follow), .state(.confirming))
+        #expect(hud.review?.rows.contains { $0.label == "Warning" } == false)
     }
 
     @Test func waitingNamesTheAppInFront() async throws {

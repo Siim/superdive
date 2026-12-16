@@ -45,6 +45,7 @@ A step waits for your review when any of these hold:
 - It presses a key combination that sends or deletes, such as ⌘Return in any app, or ⌘Delete in Finder, Mail, Outlook or Photos.
 - It deletes after Select All, unless that only clears a text field, or deletes several selected items at once (the card says how many). Superdive can count them only where the app says what is selected: where Finder doesn't, its deletes still ask explicitly, without a count; in other apps, the other rules here decide.
 - It acts in a sensitive app, or types or presses keys in an editor's built-in terminal (VS Code, Cursor, Windsurf).
+- The step drifts outside what you asked for — for example, opening a sensitive app, sending, paying, sharing, deleting, typing a shell command or typing an unrequested external address during a read-only request: the card shows an off-scope warning and always asks explicitly.
 
 The review card names the action and, when Superdive knows them, the window and app it happens in, the recipient as the app's own field shows it, the subject, a preview of the message and any amount to pay. The approve button always names the action (**Send email**, **Delete**, **Pay**, **Post**, **Submit**); there is no plain OK. Escape or **Cancel** declines and stops the task. Return never approves.
 
@@ -53,6 +54,7 @@ By default every review waits for your answer. With **Count down, then go ahead*
 - in a sensitive app or an editor's terminal;
 - for deleting several items the app says are selected, or for a delete in Finder when Finder doesn't say;
 - for a risky step that first appeared in a re-plan or in a branch the screen chose;
+- for an off-scope step flagged by the plan-drift check;
 - in a task you corrected;
 - while you are in control (paused).
 

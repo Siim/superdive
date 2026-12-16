@@ -307,7 +307,24 @@ public enum SafetyRules {
 
     /// Whether any of `bundleIDs` (the app in front, what a step acts on, where keys go) is a macOS prompt.
     public static func isSystemPrompt(_ bundleIDs: [String?]) -> Bool {
-        bundleIDs.contains { $0.map(promptOwners.contains) ?? false }
+        bundleIDs.contains { candidate in
+            guard let candidate else { return false }
+            return promptOwners.contains { candidate == $0 || candidate.hasPrefix($0 + ".") }
+        }
+    }
+
+    /// Names of macOS system prompt processes that must never be launched or targeted directly.
+    static let promptNames: Set<String> = [
+        "securityagent", "usernotificationcenter", "coreautha", "localauthentication",
+        "localauthenticationuiagent", "authorizationpromptservice", "universalaccessauthwarn",
+        "corelocationagent", "coreservicesuiagent",
+    ]
+
+    /// Whether an app name or bundle ID refers to a macOS password or permission prompt process.
+    public static func isSystemPromptName(_ appName: String) -> Bool {
+        if isSystemPrompt([appName]) { return true }
+        let cleaned = appName.lowercased().filter { $0.isLetter || $0.isNumber }
+        return !cleaned.isEmpty && promptNames.contains(cleaned)
     }
 
     public static let promptMessage =
