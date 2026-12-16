@@ -17,6 +17,7 @@ public enum SafetyRules {
     /// Applies in every app.
     static let anyApp = "*"
     public static let finder = "com.apple.finder"
+    public static let mail = "com.apple.mail"
 
     /// Key chords that delete or send, by the bundle ID of the app in front (`anyApp`: everywhere).
     static let riskyChords: [String: [String]] = [
@@ -323,6 +324,67 @@ public enum SafetyRules {
     public static func isEditorTerminal(_ focus: UIElement?, owner fallbackOwner: String? = nil) -> Bool {
         guard let focus, let owner = focus.ownerBundleID ?? fallbackOwner, editors.contains(owner) else { return false }
         return focus.label?.lowercased().contains("terminal") ?? false
+    }
+
+    // MARK: Apple Mail compose body
+
+    /// Roles an Apple Mail multi-line compose body exposes (WebKit compose area or multi-line text area).
+    /// Single-line header fields (`AXTextField`, `AXComboBox`, `AXTokenField`, `AXSearchField`) and non-editing
+    /// controls never qualify.
+    static let mailComposeBodyRoles: Set<String> = ["AXWebArea", "AXTextArea"]
+
+    /// Header and search field labels that must never be treated as an Apple Mail multi-line compose body, even if
+    /// exposed with a multi-line role.
+    static let nonBodyFieldLabels: Set<String> = [
+        "to", "to recipient", "to recipients", "recipient", "recipients",
+        "cc", "cc recipient", "cc recipients",
+        "bcc", "bcc recipient", "bcc recipients",
+        "from", "reply to", "subject", "search", "find",
+    ]
+
+    /// Normalizes a bundle identifier for exact comparison: trims whitespace/newlines and lowercases.
+    static func normalizedBundleID(_ bundleID: String?) -> String? {
+        guard let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    /// Whether `label` names a single-line header or search field (To, Cc, Bcc, Subject, From, Reply-To, Search).
+    static func isNonBodyFieldLabel(_ label: String?) -> Bool {
+        guard let label else { return false }
+        let words = label.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard !words.isEmpty else { return false }
+        if nonBodyFieldLabels.contains(words.joined(separator: " ")) { return true }
+        if let first = words.first, ["search", "find"].contains(first) { return true }
+        if words.count == 2, let first = words.first, let second = words.last,
+           ["to", "cc", "bcc", "subject", "from", "recipient", "recipients"].contains(first),
+           ["field", "address", "addresses", "recipient", "recipients"].contains(second) {
+            return true
+        }
+        return false
+    }
+
+    /// Whether `field` is strictly an Apple Mail (`com.apple.mail`) multi-line compose body where typed line breaks
+    /// insert paragraphs rather than sending the message.
+    ///
+    /// Fail-closed:
+    /// - The frontmost `app` must have normalized bundle ID `com.apple.mail` (exact match only; helpers and browsers
+    ///   never qualify), and `app.ownerBundleID` when present must match.
+    /// - `field` must be present, enabled, not secure, have role `AXWebArea` or `AXTextArea`, not have a search or
+    ///   secure subrole, and not carry a header/search label (To, Cc, Bcc, Subject, From, Reply-To, Search).
+    /// - Every owner (`field.ownerBundleID`, `focusOwner`, and every entry in `owners`) must be known (non-nil) and
+    ///   normalize to `com.apple.mail`. Any unknown or mixed owner fails closed.
+    public static func isAppleMailComposeBody(app: AppInfo?, field: UIElement?, focusOwner: String?,
+                                              owners: [String?] = []) -> Bool {
+        guard normalizedBundleID(app?.bundleID) == mail else { return false }
+        if let appOwner = app?.ownerBundleID, normalizedBundleID(appOwner) != mail { return false }
+        guard let field, field.isEnabled, !field.isSecure,
+              mailComposeBodyRoles.contains(field.role),
+              field.subrole != "AXSearchField", field.subrole != "AXSecureTextField",
+              !isNonBodyFieldLabel(field.label) else { return false }
+        guard normalizedBundleID(field.ownerBundleID) == mail,
+              normalizedBundleID(focusOwner) == mail else { return false }
+        return owners.allSatisfy { normalizedBundleID($0) == mail }
     }
 }
 

@@ -30,7 +30,14 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private let secureFocus: (@Sendable () async -> Bool)?
     private let unaimedScroll: (@Sendable () async -> CGPoint?)?
     private let scrollPaneAt: (@Sendable (CGPoint) async -> ScrollPane?)?
+    private let focusedElement: (@Sendable () async -> UIElement?)?
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private let sleep: @Sendable (Duration) async throws -> Void
     private let lastPost = Mutex<ContinuousClock.Instant?>(nil)
+
+    /// How often `type(_:into:)` polls Accessibility for focus to settle after clicking a field, and its cap.
+    static let focusPollInterval: Duration = .milliseconds(5)
+    static let focusPollTimeout: Duration = .milliseconds(60)
 
     /// How visibly the pointer travels.
     public var speed: CursorSpeed {
@@ -56,12 +63,16 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     /// `poster` receives every event; `pointer` says where the pointer is; `secureFocus` says whether a password field
-    /// has the focus, `unaimedScroll` where a scroll with no point goes and `scrollPane` what scroll area is at a point
-    /// (nil: ask Accessibility). Tests replace them.
+    /// has the focus, `unaimedScroll` where a scroll with no point goes, `scrollPane` what scroll area is at a point,
+    /// `focusedElement` what has keyboard focus (nil: ask Accessibility), and `now`/`sleep` drive post-click focus
+    /// polling. Tests replace them.
     init(accessibility: AXAccessibility, apps: any AppCatalog, speed: CursorSpeed, brake: ActionBrake?,
          poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
          secureFocus: (@Sendable () async -> Bool)?, unaimedScroll: (@Sendable () async -> CGPoint?)? = nil,
-         scrollPane: (@Sendable (CGPoint) async -> ScrollPane?)? = nil) {
+         scrollPane: (@Sendable (CGPoint) async -> ScrollPane?)? = nil,
+         focusedElement: (@Sendable () async -> UIElement?)? = nil,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.accessibility = accessibility
         self.apps = apps
         self.brake = brake
@@ -70,6 +81,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         self.secureFocus = secureFocus
         self.unaimedScroll = unaimedScroll
         scrollPaneAt = scrollPane
+        self.focusedElement = focusedElement
+        self.now = now
+        self.sleep = sleep
         speedSetting = Mutex(speed)
         let source = CGEventSource(stateID: .privateState)
         // Don't hold back the user's hardware events after ours: takeover must see them at once.
@@ -282,13 +296,65 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         try await type(text, into: point, stroke: Stroke())
     }
 
+    /// Identity of the focused element for post-click focus polling, ignoring `UIElement.snapshot` (which increments on
+    /// every Accessibility read).
+    struct FocusToken: Sendable, Equatable {
+        var id: Int
+        var role: String
+        var subrole: String?
+        var label: String?
+        var frame: CGRect
+        var ownerBundleID: String?
+        var isSecure: Bool
+
+        init(_ element: UIElement) {
+            id = element.id
+            role = element.role
+            subrole = element.subrole
+            label = element.label
+            frame = element.frame
+            ownerBundleID = element.ownerBundleID
+            isSecure = element.isSecure
+        }
+    }
+
+    private func currentFocus() async -> FocusToken? {
+        let element = if let focusedElement { await focusedElement() } else { await accessibility.focusedElement() }
+        return element.map(FocusToken.init)
+    }
+
+    private func isSecureFocus() async -> Bool {
+        if let secureFocus { return await secureFocus() }
+        return await accessibility.focusIsSecure()
+    }
+
+    /// Polls Accessibility after clicking a field to focus it, returning as soon as focus lands on a different element
+    /// (or a password field, which `type` then refuses) and capping cleanly at `focusPollTimeout` if focus never
+    /// changes. Transient `nil` readings while focus moves from one field to another keep polling rather than typing
+    /// before the target field accepts keys.
+    private func waitForFocusChange(from before: FocusToken?, stroke: Stroke) async throws {
+        let deadline = now() + Self.focusPollTimeout
+        while true {
+            try checkpoint(stroke)
+            if let after = await currentFocus() {
+                if after != before { return }
+            } else if await isSecureFocus() {
+                return
+            }
+            let remaining = now().duration(to: deadline)
+            guard remaining > .zero else { return }
+            try await sleep(min(Self.focusPollInterval, remaining))
+        }
+    }
+
     private func type(_ text: String, into point: CGPoint?, stroke: Stroke) async throws {
         if let point {
+            try checkpoint(stroke)
+            let beforeFocus = await currentFocus()
             try await click(at: point, stroke: stroke)
-            try await Task.sleep(for: .milliseconds(60))
+            try await waitForFocusChange(from: beforeFocus, stroke: stroke)
         }
-        let secure = if let secureFocus { await secureFocus() } else { await accessibility.focusIsSecure() }
-        if secure {
+        if await isSecureFocus() {
             throw SuperdiveError.refused("Superdive doesn't type into password fields.")
         }
         // Some apps (Calculator, games, terminals) read one character per key event, so short text goes one

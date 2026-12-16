@@ -549,3 +549,192 @@ private final class TaskSlot: Sendable {
         #expect(point(CGPoint(x: 1500, y: 900), front: 30) == nil, "no window of its own: nowhere")
     }
 }
+
+/// Deterministic virtual clock for post-click focus polling tests: advances only on `sleep` (or simulated AX read time),
+/// so tests run instantaneously and never depend on wall-clock scheduling (`Starved`).
+private final class VirtualClock: Sendable {
+    private struct State {
+        var current: ContinuousClock.Instant
+        var slept: [Duration] = []
+    }
+
+    private let state: Mutex<State>
+
+    init(start: ContinuousClock.Instant = .now) {
+        state = Mutex(State(current: start))
+    }
+
+    var now: ContinuousClock.Instant { state.withLock { $0.current } }
+    var slept: [Duration] { state.withLock { $0.slept } }
+    var totalSlept: Duration { slept.reduce(.zero, +) }
+
+    func advance(by duration: Duration) {
+        state.withLock { $0.current += duration }
+    }
+
+    func sleep(_ duration: Duration) {
+        state.withLock {
+            $0.slept.append(duration)
+            $0.current += duration
+        }
+    }
+}
+
+/// Post-click focus polling before typing (#44): fast polling up to 60 ms instead of a fixed 60 ms sleep.
+@Suite struct HandsFocusPollingTests {
+    private let target = CGPoint(x: 300, y: 350)
+    private let subject = UIElement(id: 0, snapshot: 1, role: "AXTextField", label: "Subject",
+                                    frame: CGRect(x: 100, y: 180, width: 500, height: 22),
+                                    ownerBundleID: "com.apple.mail")
+    private let body = UIElement(id: 0, snapshot: 2, role: "AXWebArea", label: "Message body",
+                                 frame: CGRect(x: 100, y: 260, width: 620, height: 420),
+                                 inWebArea: true, ownerBundleID: "com.apple.mail")
+
+    private func hands(_ poster: RecordingPoster, brake: ActionBrake = ActionBrake(), clock: VirtualClock,
+                       secure: @escaping @Sendable () async -> Bool = { false },
+                       focused: @escaping @Sendable () async -> UIElement?,
+                       onSleep: (@Sendable (Duration) -> Void)? = nil) -> CGEventHands {
+        CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: .instant, brake: brake, poster: poster,
+                     pointer: { poster.pointer }, secureFocus: secure, focusedElement: focused,
+                     now: { clock.now }, sleep: { duration in
+                         clock.sleep(duration)
+                         onSleep?(duration)
+                     })
+    }
+
+    @Test func returnsImmediatelyWhenFocusAlreadyChangedDuringTheClick() async throws {
+        let poster = RecordingPoster(pointer: target)
+        let clock = VirtualClock()
+        let reads = Mutex(0)
+        let h = hands(poster, clock: clock) { [subject, body] in
+            let call = reads.withLock { value -> Int in value += 1; return value }
+            // Read 1 is before the click; read 2 is poll 1 right after mouseUp, where focus is already on the body.
+            return call == 1 ? subject : body
+        }
+        try await h.perform(.type("hi", into: target))
+        #expect(reads.withLock { $0 } == 2)
+        #expect(clock.slept.isEmpty, "zero extra wait when focus already landed during click")
+        #expect(poster.count(of: .leftMouseDown) == 1 && poster.count(of: .leftMouseUp) == 1)
+        #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.text) == ["h", "i"])
+    }
+
+    @Test(arguments: [1, 2])
+    func returnsAsSoonAsFocusChangesInOneOrTwoPollsWellUnder60ms(pollsBeforeChange: Int) async throws {
+        let poster = RecordingPoster(pointer: target)
+        let clock = VirtualClock()
+        let reads = Mutex(0)
+        let h = hands(poster, clock: clock) { [subject, body] in
+            let call = reads.withLock { value -> Int in value += 1; return value }
+            // Call 1: before click. Calls 2...(1 + pollsBeforeChange): still Subject. Next call: Body.
+            return call <= 1 + pollsBeforeChange ? subject : body
+        }
+        try await h.perform(.type("hi", into: target))
+        #expect(reads.withLock { $0 } == 2 + pollsBeforeChange)
+        #expect(clock.slept == Array(repeating: CGEventHands.focusPollInterval, count: pollsBeforeChange))
+        #expect(clock.totalSlept == CGEventHands.focusPollInterval * pollsBeforeChange)
+        #expect(clock.totalSlept < CGEventHands.focusPollTimeout)
+        #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.text) == ["h", "i"])
+    }
+
+    @Test func ignoresSnapshotIncrementsWhenTheSameElementStaysFocused() async throws {
+        // AXAccessibility.focusedElement() bumps UIElement.snapshot on every read: unchanged focus must keep polling
+        // until the element actually changes (here on poll 3).
+        let poster = RecordingPoster(pointer: target)
+        let clock = VirtualClock()
+        let reads = Mutex(0)
+        let h = hands(poster, clock: clock) { [subject, body] in
+            let call = reads.withLock { value -> Int in value += 1; return value }
+            if call <= 3 {
+                var same = subject
+                same.snapshot = UInt64(call * 10)
+                return same
+            }
+            return body
+        }
+        try await h.perform(.type("a", into: target))
+        #expect(reads.withLock { $0 } == 4)
+        #expect(clock.slept.count == 2, "kept polling across snapshot bumps until focus changed")
+    }
+
+    @Test func keepsPollingPastTransientNilFocusUntilTheNewFieldSettles() async throws {
+        // Moving focus between fields can briefly report nil before the new field takes firstResponder.
+        let poster = RecordingPoster(pointer: target)
+        let clock = VirtualClock()
+        let reads = Mutex(0)
+        let h = hands(poster, clock: clock) { [subject, body] in
+            let call = reads.withLock { value -> Int in value += 1; return value }
+            switch call {
+            case 1: return subject
+            case 2: return nil
+            default: return body
+            }
+        }
+        try await h.perform(.type("a", into: target))
+        #expect(reads.withLock { $0 } == 3)
+        #expect(clock.slept == [CGEventHands.focusPollInterval])
+        #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.text) == ["a"])
+    }
+
+    @Test func capsCleanlyAt60msWhenFocusNeverChanges() async throws {
+        let poster = RecordingPoster(pointer: target)
+        let clock = VirtualClock()
+        let reads = Mutex(0)
+        let h = hands(poster, clock: clock) { [subject] in
+            let call = reads.withLock { value -> Int in value += 1; return value }
+            var same = subject
+            same.snapshot = UInt64(call)
+            return same
+        }
+        try await h.perform(.type("ok", into: target))
+        #expect(clock.totalSlept == CGEventHands.focusPollTimeout)
+        #expect(clock.slept.count == 12, "12 × 5 ms = 60 ms cap")
+        #expect(reads.withLock { $0 } == 14, "1 before click + 13 polls covering 0...60 ms")
+        #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.text) == ["o", "k"])
+    }
+
+    @Test func capsCleanlyWhenSlowFocusReadsConsumeTheBudget() async throws {
+        // If each AX focus read takes 25 ms, polling must still stop at the 60 ms deadline instead of sleeping 12 times.
+        let poster = RecordingPoster(pointer: target)
+        let clock = VirtualClock()
+        let reads = Mutex(0)
+        let h = hands(poster, clock: clock) { [subject] in
+            let call = reads.withLock { value -> Int in value += 1; return value }
+            if call > 1 { clock.advance(by: .milliseconds(25)) }
+            return subject
+        }
+        try await h.perform(.type("ok", into: target))
+        #expect(clock.slept == [.milliseconds(5), .milliseconds(5)])
+        #expect(reads.withLock { $0 } == 4, "before click + 3 slow polls hit the 60 ms deadline")
+    }
+
+    @Test func stopsPollingImmediatelyWhenFocusLandsOnAPasswordField() async {
+        // Clicking a password field makes focusedElement() return nil while focusIsSecure() returns true: polling
+        // stops at once and typing is refused.
+        let poster = RecordingPoster(pointer: target)
+        let clock = VirtualClock()
+        let reads = Mutex(0)
+        let h = hands(poster, clock: clock, secure: { reads.withLock { $0 } >= 2 }) { [subject] in
+            let call = reads.withLock { value -> Int in value += 1; return value }
+            return call == 1 ? subject : nil
+        }
+        await #expect(throws: SuperdiveError.refused("Superdive doesn't type into password fields.")) {
+            try await h.perform(.type("secret", into: target))
+        }
+        #expect(clock.slept.isEmpty, "stopped immediately when secure focus appeared")
+        #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.isEmpty, "nothing typed")
+    }
+
+    @Test func stopsPollingImmediatelyWhenTheUserTakesOverMidWait() async {
+        let poster = RecordingPoster(pointer: target)
+        let brake = ActionBrake()
+        let clock = VirtualClock()
+        let h = hands(poster, brake: brake, clock: clock, focused: { [subject] in subject }, onSleep: { _ in
+            if clock.slept.count == 2 { brake.engage() }
+        })
+        await #expect(throws: ActionInterrupted(partial: true)) {
+            try await h.perform(.type("hi", into: target))
+        }
+        #expect(clock.slept.count == 2, "stopped at the first poll after takeover")
+        #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.isEmpty, "nothing typed after takeover")
+    }
+}
