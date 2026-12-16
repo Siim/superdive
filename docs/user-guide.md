@@ -78,7 +78,7 @@ To save time, Superdive starts planning while you are still talking, once your w
 
 ### Typing
 
-Press Type, write the request and press Return. Shift-Return adds a line. Escape closes the field. Before Superdive acts, the app you were using comes back to the front.
+Press Type, write the request and press Return. Shift-Return adds a line. Escape clears what you typed, and Escape twice closes the field. Before Superdive acts, the app you were using comes back to the front.
 
 ### What you can ask
 
@@ -138,7 +138,7 @@ In **Settings… › Staying in control** you can switch from "Ask me every time
 
 - **Move the mouse, click, scroll or press a key** (any key but a single Escape) and Superdive pauses at once: "You're in control." It doesn't resume by itself unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default): then, once you let go, the HUD counts down, and touching the mouse or keyboard cancels it. **Resume** looks at the screen again before it continues, and brings back the app the task was working in first.
 - **Stop** on the HUD ends the task, at any moment, also while Superdive is listening. Stopping a running task leaves the open mic on and drops what you were saying.
-- **Escape twice** (within 1.0 seconds) stops from anywhere, at any moment, also while Superdive is listening. One Escape alone does nothing to the task, except that it cancels a waiting review card.
+- **Escape twice** (within 1.0 seconds) stops from anywhere, at any moment, also while Superdive is listening or while you are typing in the HUD. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a non-empty draft in the HUD field.
 - **Talk and Type never stop anything.** Talk mutes or unmutes the open mic, or with push to talk starts listening or sends what you said; Type opens the text field.
 
 Clicks on the HUD itself, such as Stop or Resume, don't count as taking over. After you press Resume or answer a card, moving the pointer back to your work doesn't either.

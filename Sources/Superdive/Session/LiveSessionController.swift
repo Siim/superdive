@@ -66,8 +66,8 @@ import struct SuperdiveCore.TypedTexts
 /// - User input wins mid-action: a takeover, a pause asked for on the HUD (a correction) or the screen locking engages
 ///   the brake (`ActionBrake`), so the action in flight stops at its next event; Resume and each new run release it.
 ///   Stop cancels the task, which Hands check at the same boundaries.
-/// - Escape twice stops at every moment (`StopWatch`): while the user talks a request in with no task, the tap runs
-///   hearing only Escape twice. A task won't start on a locked Mac, and a running one pauses when it locks.
+/// - Escape twice stops at every moment (`StopWatch`): while the user talks or types a request in with no task, the tap
+///   runs hearing only Escape twice. A task won't start on a locked Mac, and a running one pauses when it locks.
 /// - Opt-in auto-resume (`AutoResume`, off by default): after a takeover the task goes on once the user has let go for
 ///   a few seconds, counting down on the paused HUD; any input while it counts down (over the HUD too) cancels it, and
 ///   the task waits for Resume. Never while the user corrects the task, talks, left a review card, or after a lock.
@@ -118,6 +118,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored var onNeedsSetup: () -> Void = {}
     /// Typing carried into voice that a voice session ending on its own didn't use: back to the text field (G16).
     @ObservationIgnored var onDraftReturned: ((String) -> Void)?
+    /// Called when the session stops, so an open compose field closes even when it doesn't hold focus.
+    @ObservationIgnored var onStop: (() -> Void)?
     /// Moves the HUD off a point (global, y down) the Pilot is about to click.
     @ObservationIgnored var moveHUDAside: (CGPoint) -> Void = { _ in }
 
@@ -175,6 +177,11 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var countdownNotice: String?
     /// The user is correcting the paused task in the HUD's text field: it doesn't go on by itself meanwhile.
     @ObservationIgnored private var correcting = false
+    /// The HUD's text field is open (or submitting a request): double-Escape stays armed (`StopWatch`) with no task or mic.
+    @ObservationIgnored private var composing = false
+    /// When `stop()` last ran, so a tap-thread `onDoubleEscape` hop for the same second Escape the HUD field just
+    /// handled doesn't call `stop()` twice (which would close the open mic).
+    @ObservationIgnored private var lastStopAt: ContinuousClock.Instant?
     /// The task paused because the Mac locked: it goes on only when the user presses Resume, never by itself.
     @ObservationIgnored private var pausedByLock = false
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
@@ -349,13 +356,22 @@ final class LiveSessionController: SessionController {
         pauseSoon()
     }
 
+    func setComposing(_ composing: Bool) {
+        guard self.composing != composing else { return }
+        self.composing = composing
+        if composing { lastStopAt = nil }
+        syncStopWatch()
+    }
+
     func stop() {
+        lastStopAt = .now
         // The open mic stays open through Stop when there is a task to stop: Stop is for the task. What was being said
         // goes either way, and so do sentences still being checked: nothing said before Stop acts after it.
         voice.stopPressed()
         endReview()
         resetAutoResume()
         clearNotice()
+        onStop?()
         guard let runner else { return }
         // For the live check that Stop ends input at once (the Stop button, Escape twice).
         engine?.services.brake.stopped()
@@ -363,6 +379,13 @@ final class LiveSessionController: SessionController {
         stopping = true
         hasTask = false
         Task { await halt(runner) }
+    }
+
+    /// Escape twice from the event tap. When the HUD's text field had focus, it may have just handled the same second
+    /// Escape on the main thread and called `stop()`: skip the duplicate hop so a task's open mic isn't closed by it.
+    private func doubleEscaped() {
+        if let lastStopAt, lastStopAt.duration(to: .now) < .milliseconds(250) { return }
+        stop()
     }
 
     func resume() {
@@ -549,6 +572,7 @@ final class LiveSessionController: SessionController {
         let id = runnerID
         hasTask = true
         stopping = false
+        lastStopAt = nil
         runner = Task {
             await drive(text, asked: asked, replacing: previous, correcting: correcting, pointOnly: pointOnly,
                         staysPaused: staysPaused, id: id)
@@ -822,10 +846,10 @@ final class LiveSessionController: SessionController {
     // MARK: Stop, lock and auto-resume
 
     /// Escape twice stops at every moment (`StopWatch`): with a task the tap watches everything (`prepare` starts it),
-    /// and hears Escape twice from the moment the task is asked for; while the user talks a request in, it hears only
-    /// Escape twice; with neither it is off.
+    /// and hears Escape twice from the moment the task is asked for; while the user talks or types a request in, it
+    /// hears only Escape twice; with none of those it is off.
     private func syncStopWatch() {
-        let mode = StopWatch.mode(taskRunning: runner != nil, micLive: listener.micLive)
+        let mode = StopWatch.mode(taskRunning: runner != nil, micLive: listener.micLive, composing: composing)
         switch StopWatch.change(for: mode, armed: monitor.isArmed) {
         case .keep:
             break
@@ -1269,7 +1293,7 @@ final class LiveSessionController: SessionController {
             brake.stopped()
             gate.cancel()
             Task { await pilot.stop() }
-            Task { @MainActor in self?.stop() }
+            Task { @MainActor in self?.doubleEscaped() }
         }
         engine = fresh
         return fresh

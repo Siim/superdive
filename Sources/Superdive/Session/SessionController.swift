@@ -57,6 +57,10 @@ protocol SessionController: AnyObject {
     /// A draft carried into voice that the voice session didn't use, as it ended on its own (it failed, or closed for
     /// silence), comes back here for the text field. Set by the HUD.
     var onDraftReturned: ((String) -> Void)? { get set }
+    /// Called when the session stops (for instance, Escape twice from the event tap while composing). Set by the HUD.
+    var onStop: (() -> Void)? { get set }
+    /// Whether the HUD is composing or submitting a request, so double-Escape stays armed (`StopWatch`) with no task or mic.
+    func setComposing(_ composing: Bool)
     /// Freezes the running task while the user corrects it. Never resumes by itself.
     func pause()
     /// Stops the task (or listening) now.
@@ -112,6 +116,11 @@ extension SessionController {
         get { nil }
         set {}
     }
+    var onStop: (() -> Void)? {
+        get { nil }
+        set {}
+    }
+    func setComposing(_ composing: Bool) {}
     var frontApp: String? { nil }
     var notice: String? { nil }
 

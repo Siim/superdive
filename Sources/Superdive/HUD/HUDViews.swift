@@ -398,7 +398,8 @@ struct ComposeStrip: View {
                          accessibilityLabel: "Request for Superdive",
                          focusToken: model.focusToken,
                          onSubmit: { model.submitDraft() },
-                         onCancel: { model.cancelComposing() },
+                         onCancel: { model.escapeComposing() },
+                         onActivity: { model.disarmEscape() },
                          onToggleVoice: { model.toggleVoiceAndTyping() })
                 .fixedSize(horizontal: false, vertical: true)
             if model.session.computerAudioOn {
@@ -572,7 +573,8 @@ struct CorrectionBar: View {
                                  accessibilityLabel: "Correction",
                                  focusToken: model.focusToken,
                                  onSubmit: { model.submitDraft() },
-                                 onCancel: { model.cancelComposing() },
+                                 onCancel: { model.escapeComposing() },
+                                 onActivity: { model.disarmEscape() },
                                  onToggleVoice: { model.toggleVoiceAndTyping() })
                         .fixedSize(horizontal: false, vertical: true)
                 } else {

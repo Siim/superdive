@@ -1,13 +1,14 @@
+import SuperdiveMac
+
 /// Stop works at every moment: the Stop button, and Escape twice within a second. Nothing else stops: not the Talk
 /// shortcut (`TalkShortcut`), nor Type.
 ///
 /// Escape twice is heard by the takeover tap (`TakeoverMonitor`), which runs whenever there is something to stop: while a
 /// task runs (planning, acting, waiting on a review, paused, and while the user types a correction in the HUD, where one
-/// Escape only clears the field) it watches everything, and any other input is a takeover; from the moment a task is
-/// asked for until its takeover starts, and while the user talks a request in with no task, it hears only Escape twice,
-/// which stops the task or drops what was said (`change`). With neither, it is off: nothing
-/// listens to the keyboard. (Typing a new request in the HUD's field needs no tap: Escape there drops the draft and
-/// closes the field, and there is nothing else to stop.)
+/// Escape only clears the draft and arms the 1.0 s window) it watches everything, and any other input is a takeover;
+/// from the moment a task is asked for until its takeover starts, while the user talks a request in with no task, and
+/// while the user types a new request in the HUD (`composing`), it hears only Escape twice, which stops the task, drops
+/// what was said, or closes composing (`change`). With none of those, it is off: nothing listens to the keyboard.
 enum StopWatch: Equatable {
     case off
     /// Only Escape twice counts (`TakeoverMonitor.escapeOnly`).
@@ -15,9 +16,9 @@ enum StopWatch: Equatable {
     /// Takeover and Escape twice, for a task (`LiveSessionController.prepare` starts it).
     case takeover
 
-    static func mode(taskRunning: Bool, micLive: Bool) -> StopWatch {
+    static func mode(taskRunning: Bool, micLive: Bool, composing: Bool = false) -> StopWatch {
         if taskRunning { return .takeover }
-        return micLive ? .escapeOnly : .off
+        return micLive || composing ? .escapeOnly : .off
     }
 
     /// What to do to the tap.
@@ -38,6 +39,61 @@ enum StopWatch: Equatable {
         case .escapeOnly: .escapeOnly
         case .takeover: armed ? .keep : .escapeOnly
         }
+    }
+}
+
+/// What Escape in the HUD's text field does (G3, #22):
+/// - With a non-empty draft, the first Escape clears the draft and arms the 1.0 s double-Escape window without stopping
+///   or closing composing.
+/// - With an empty field, the first Escape arms the 1.0 s window (matching listening, planning, acting, reviewing and
+///   paused).
+/// - A second Escape within 1.0 s (without other input between the two) triggers stop / closes composing cleanly.
+/// - An Escape after more than 1.0 s does not stop: it re-arms the 1.0 s window.
+struct ComposeEscape: Equatable, Sendable {
+    enum Outcome: Equatable, Sendable {
+        /// Cleared a non-empty draft and armed the double-Escape window.
+        case clearedDraft
+        /// Armed (or re-armed) the double-Escape window on an empty field.
+        case armed
+        /// Second Escape within `window`: stop the task (if any) and close composing.
+        case stop
+    }
+
+    /// Same 1.0 s window as `TakeoverFilter.defaultEscapeWindow`.
+    static let defaultWindow: Duration = .seconds(TakeoverFilter.defaultEscapeWindow)
+
+    var window: Duration
+    /// When the pending first Escape was pressed, or nil when disarmed.
+    private(set) var armedAt: ContinuousClock.Instant?
+
+    init(window: Duration = defaultWindow) {
+        self.window = window
+    }
+
+    var isArmed: Bool { armedAt != nil }
+
+    func isArmed(at now: ContinuousClock.Instant) -> Bool {
+        guard let armedAt, now >= armedAt else { return false }
+        return armedAt.duration(to: now) <= window
+    }
+
+    /// Records one Escape press at `now` while the field's draft is non-empty (`hasDraft`) or empty.
+    mutating func press(hasDraft: Bool, at now: ContinuousClock.Instant) -> Outcome {
+        if hasDraft {
+            armedAt = now
+            return .clearedDraft
+        }
+        if let first = armedAt, now >= first, first.duration(to: now) <= window {
+            armedAt = nil
+            return .stop
+        }
+        armedAt = now
+        return .armed
+    }
+
+    /// Any non-Escape input or leaving the field breaks a pending Escape pair.
+    mutating func disarm() {
+        armedAt = nil
     }
 }
 

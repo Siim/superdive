@@ -8,11 +8,19 @@ import Testing
 // StopWatch, TalkShortcut and AutoResume come from the AppUIShared*.swift symlinks (Sources/Superdive/Logic).
 
 @Suite struct AppStopControlsTests {
+    private let start = ContinuousClock.now
+
+    private func at(_ milliseconds: Int) -> ContinuousClock.Instant { start + .milliseconds(milliseconds) }
+
     @Test func escapeTwiceIsHeardWheneverThereIsSomethingToStop() {
         #expect(StopWatch.mode(taskRunning: false, micLive: false) == .off, "nothing listens to the keyboard")
+        #expect(StopWatch.mode(taskRunning: false, micLive: false, composing: false) == .off)
         #expect(StopWatch.mode(taskRunning: false, micLive: true) == .escapeOnly, "talking a request in")
+        #expect(StopWatch.mode(taskRunning: false, micLive: false, composing: true) == .escapeOnly, "composing a request")
+        #expect(StopWatch.mode(taskRunning: false, micLive: true, composing: true) == .escapeOnly)
         #expect(StopWatch.mode(taskRunning: true, micLive: false) == .takeover)
         #expect(StopWatch.mode(taskRunning: true, micLive: true) == .takeover, "a correction by voice")
+        #expect(StopWatch.mode(taskRunning: true, micLive: false, composing: true) == .takeover, "a typed correction")
     }
 
     @Test func escapeTwiceIsHeardFromTheMomentATaskIsAskedFor() {
@@ -20,9 +28,57 @@ import Testing
         #expect(StopWatch.change(for: .takeover, armed: false) == .escapeOnly)
         // Running for the task already (full takeover, or Escape alone until it starts): left as it is.
         #expect(StopWatch.change(for: .takeover, armed: true) == .keep)
-        #expect(StopWatch.change(for: .escapeOnly, armed: true) == .escapeOnly, "a task ended while the user talks")
+        #expect(StopWatch.change(for: .escapeOnly, armed: true) == .escapeOnly, "a task ended while the user talks or types")
         #expect(StopWatch.change(for: .escapeOnly, armed: false) == .escapeOnly)
         #expect(StopWatch.change(for: .off, armed: true) == .stop)
+    }
+
+    @Test func composeEscapeClearsDraftArmsAndStopsWithinOneSecond() {
+        var escape = ComposeEscape()
+        #expect(escape.window == .seconds(1), "matches TakeoverFilter's 1.0 s window")
+        #expect(!escape.isArmed)
+        // Non-empty draft: first Escape clears and arms without stopping.
+        #expect(escape.press(hasDraft: true, at: at(0)) == .clearedDraft)
+        #expect(escape.isArmed)
+        #expect(escape.isArmed(at: at(1000)))
+        #expect(!escape.isArmed(at: at(1001)))
+        // Second Escape within 1.0 s stops.
+        #expect(escape.press(hasDraft: false, at: at(950)) == .stop)
+        #expect(!escape.isArmed)
+        // Boundary: exactly 1.0 s still stops.
+        #expect(escape.press(hasDraft: true, at: at(2000)) == .clearedDraft)
+        #expect(escape.press(hasDraft: false, at: at(3000)) == .stop)
+    }
+
+    @Test func composeEscapeAfterMoreThanOneSecondReArmsInsteadOfStopping() {
+        var escape = ComposeEscape()
+        #expect(escape.press(hasDraft: true, at: at(0)) == .clearedDraft)
+        #expect(escape.press(hasDraft: false, at: at(1001)) == .armed, "window expired")
+        #expect(escape.isArmed)
+        #expect(escape.press(hasDraft: false, at: at(1500)) == .stop, "second Escape within 1.0 s of the re-armed press")
+    }
+
+    @Test func composeEscapeOnEmptyFieldAndDisarm() {
+        var escape = ComposeEscape()
+        #expect(escape.press(hasDraft: false, at: at(0)) == .armed, "first Escape on empty field arms without stopping")
+        escape.disarm()
+        #expect(!escape.isArmed)
+        #expect(escape.press(hasDraft: false, at: at(200)) == .armed, "other input broke the Escape pair")
+        #expect(escape.press(hasDraft: false, at: at(600)) == .stop)
+    }
+
+    @Test func composingDoubleEscapeWiringInViewsAndLiveSession() throws {
+        let views = try AppSource("Sources/Superdive/HUD/HUDViews.swift")
+        for view in ["struct ComposeStrip: View", "struct CorrectionBar: View"] {
+            let body = try #require(views.body(of: view), "no \(view)")
+            #expect(body.contains("onCancel: { model.escapeComposing() }"), "\(view)")
+            #expect(body.contains("onActivity: { model.disarmEscape() }"), "\(view)")
+        }
+        let live = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
+        let sync = try #require(live.body(of: "private func syncStopWatch()"))
+        #expect(sync.contains("StopWatch.mode(taskRunning: runner != nil, micLive: listener.micLive, composing: composing)"))
+        let stop = try #require(live.body(of: "func stop()"))
+        #expect(stop.contains("onStop?()"))
     }
 
     @Test func theTalkShortcutListensThenSendsAndNeverStopsOrDiscards() {
