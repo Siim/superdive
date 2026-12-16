@@ -104,12 +104,16 @@ internal enum DisplayRouter {
         return display.frame
     }
 
-    /// Builds an `SCContentFilter` for `display` excluding all windows belonging to Superdive (`ownPID`).
+    /// Builds an `SCContentFilter` for `display`, optionally excluding all windows belonging to Superdive (`ownPID`).
     static func makeContentFilter(
         for display: SCDisplay,
         in content: SCShareableContent,
-        ownPID: Int32 = ProcessInfo.processInfo.processIdentifier
+        ownPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+        excludeOwnWindows: Bool = true
     ) -> SCContentFilter {
+        guard excludeOwnWindows else {
+            return SCContentFilter(display: display, excludingWindows: [])
+        }
         let ownApps = content.applications.filter { $0.processID == ownPID }
         if !ownApps.isEmpty {
             return SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])

@@ -28,7 +28,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     public init(
         settings: ServiceSettings = ServiceSettings(),
         jpegQuality: Float = EyesLimits.defaultQuality,
-        quietDuration: Duration = EyesLimits.defaultQuietDuration
+        quietDuration: Duration = EyesLimits.defaultQuietDuration,
+        excludeOwnWindows: Bool = true
     ) {
         self.settings = settings
         let settleConfig = SettleConfig(quietDuration: quietDuration)
@@ -50,7 +51,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             store: store,
             encoder: encoder,
             captureQueue: captureQueue,
-            outputBridge: outputBridge
+            outputBridge: outputBridge,
+            excludeOwnWindows: excludeOwnWindows
         )
     }
 
@@ -413,6 +415,7 @@ private actor StreamLifecycle {
     internal let encoder: HardwareJPEGEncoder
     private let captureQueue: DispatchQueue
     private let outputBridge: StreamOutputBridge
+    private let excludeOwnWindows: Bool
 
     private var stream: SCStream?
     private var currentDisplayID: CGDirectDisplayID = 0
@@ -425,13 +428,15 @@ private actor StreamLifecycle {
         store: FrameStore,
         encoder: HardwareJPEGEncoder,
         captureQueue: DispatchQueue,
-        outputBridge: StreamOutputBridge
+        outputBridge: StreamOutputBridge,
+        excludeOwnWindows: Bool = true
     ) {
         self.settings = settings
         self.store = store
         self.encoder = encoder
         self.captureQueue = captureQueue
         self.outputBridge = outputBridge
+        self.excludeOwnWindows = excludeOwnWindows
     }
 
     deinit {
@@ -465,7 +470,7 @@ private actor StreamLifecycle {
             throw SuperdiveError.refused("No active display available for screen capture.")
         }
 
-        let filter = DisplayRouter.makeContentFilter(for: display, in: content)
+        let filter = DisplayRouter.makeContentFilter(for: display, in: content, excludeOwnWindows: excludeOwnWindows)
         let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
         let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
 
@@ -522,7 +527,7 @@ private actor StreamLifecycle {
 
         guard display.displayID != currentDisplayID else { return }
 
-        let filter = DisplayRouter.makeContentFilter(for: display, in: content)
+        let filter = DisplayRouter.makeContentFilter(for: display, in: content, excludeOwnWindows: excludeOwnWindows)
         let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
         let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
 
