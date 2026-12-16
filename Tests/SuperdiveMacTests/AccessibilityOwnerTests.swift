@@ -134,6 +134,10 @@ import Testing
 
         let ax = AXAccessibility()
         #expect(await ax.raise(pid: AX.ownPID) == false)
+        #expect(ax.queue.sync { ax.pointerElement(from: own) } == nil)
+        #expect(AXAccessibility.readSelectedText(from: own) == nil)
+        #expect(AXAccessibility.readSelectedText(from: AXUIElementCreateApplication(pid_t(Int32.max - 7)),
+                                                 secureInputActive: { true }) == nil)
         var elementValues = [AnyObject?](repeating: nil, count: AX.elementAttributes.count)
         elementValues[0] = "AXButton" as NSString
         let info = AXNodeInfo(values: elementValues)

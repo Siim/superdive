@@ -124,6 +124,16 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         CGEvent(source: nil)?.location
     }
 
+    public func elementUnderPointer(at point: CGPoint) async -> UIElement? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        return await onQueue { self.pointerElement(at: point) }
+    }
+
+    public func selectedText() async -> String? {
+        guard !isSecureInputActive() else { return nil }
+        return await onQueue { self.focusedSelectedText() }
+    }
+
     public func summary(limit: Int) async -> [UIElement] {
         guard limit > 0 else { return [] }
         return await onQueue { self.walkFocusedWindow(limit: limit) }
@@ -498,6 +508,103 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &raw) == .success,
               let hit = raw, !AX.isOwnProcess(hit) else { return nil }
         return hit
+    }
+
+    /// Reads `AXSelectedText` from the focused element (bounded to `BrainPrompt.maxSelectedTextCharacters`). Strictly
+    /// nil while secure event input is active, for own-process elements, when the element or an enclosing ancestor is
+    /// a secure field, or when the element's role cannot be confirmed.
+    func focusedSelectedText() -> String? {
+        guard !IsSecureEventInputEnabled(), let focused = focusedAXElement() else { return nil }
+        return Self.readSelectedText(from: focused, maxLength: BrainPrompt.maxSelectedTextCharacters)
+    }
+
+    /// Reads `AXSelectedText` from `element` after verifying it is not own-process and neither it nor its enclosing
+    /// ancestors are secure fields.
+    static func readSelectedText(from element: AXUIElement, maxLength: Int = BrainPrompt.maxSelectedTextCharacters,
+                                 secureInputActive: () -> Bool = { IsSecureEventInputEnabled() }) -> String? {
+        guard !secureInputActive(), !AX.isOwnProcess(element) else { return nil }
+        var current: AXUIElement? = element
+        for depth in 0..<8 {
+            guard let node = current else { break }
+            guard !AX.isOwnProcess(node) else { return nil }
+            let values = AX.values(node, [AX.role, AX.subrole, AX.parent])
+            guard let role = AX.string(values[0]) else {
+                // Fail closed if the focused element's own role cannot be read.
+                if depth == 0 { return nil }
+                break
+            }
+            if AXRules.isSecure(role: role, subrole: AX.string(values[1])) { return nil }
+            if AXRules.boundaryRoles.contains(role) || role == "AXWebArea" { break }
+            current = AX.element(values[2])
+        }
+        guard !secureInputActive() else { return nil }
+        return AXRules.selectedText(AX.string(AX.attribute(element, AX.selectedText)), maxLength: maxLength)
+    }
+
+    /// The element under `point` for the Brain's context: the enclosing actionable control when there is one, else the
+    /// hit element itself when meaningful. Never inspects Superdive's own windows and never returns secure fields.
+    private func pointerElement(at point: CGPoint) -> UIElement? {
+        guard var hit = elementAtPosition(point) else { return nil }
+        if let pid = AX.pid(hit), prepare(pid), let again = elementAtPosition(point) {
+            hit = again
+        }
+        return pointerElement(from: hit)
+    }
+
+    /// Resolves `hit` into the `UIElement` to report for the pointer context. Guarded against own-process elements and
+    /// secure text fields (including any enclosing secure ancestor).
+    func pointerElement(from hit: AXUIElement) -> UIElement? {
+        guard !AX.isOwnProcess(hit) else { return nil }
+
+        struct Link {
+            let element: AXUIElement
+            let role: String
+            let subrole: String?
+        }
+        var chain: [Link] = []
+        var inWebArea = false
+        var current: AXUIElement? = hit
+        while let element = current, chain.count < 40 {
+            guard !AX.isOwnProcess(element) else { return nil }
+            let values = AX.values(element, [AX.role, AX.subrole, AX.parent])
+            guard let role = AX.string(values[0]) else { break }
+            let subrole = AX.string(values[1])
+            if AXRules.isSecure(role: role, subrole: subrole) { return nil }
+            if role == "AXWebArea" { inWebArea = true; break }
+            if AXRules.boundaryRoles.contains(role) { break }
+            chain.append(Link(element: element, role: role, subrole: subrole))
+            current = AX.element(values[2])
+        }
+        guard let first = chain.first else { return nil }
+
+        var fallback: (Link, [String])?
+        for link in chain {
+            let actions = AX.actions(link.element)
+            switch AXRules.verdict(role: link.role, subrole: link.subrole, actions: actions, inWebArea: inWebArea) {
+            case .actionable:
+                let info = AXNodeInfo(link.element)
+                guard !info.isSecure else { return nil }
+                return makeElement(link.element, info: info, snapshot: newSnapshot(), id: 0,
+                                   inWebArea: inWebArea, actions: actions)
+            case .fallback where fallback == nil:
+                fallback = (link, actions)
+            default:
+                continue
+            }
+        }
+        if let (link, actions) = fallback {
+            let info = AXNodeInfo(link.element)
+            guard !info.isSecure else { return nil }
+            return makeElement(link.element, info: info, snapshot: newSnapshot(), id: 0,
+                               inWebArea: inWebArea, actions: actions)
+        }
+        guard !Self.skippedRoles.contains(first.role) else { return nil }
+        let info = AXNodeInfo(first.element)
+        guard !info.isSecure else { return nil }
+        let text = self.label(first.element, info: info)
+        guard AXRules.isMeaningfulUnderPointer(role: info.role, label: text) else { return nil }
+        return makeElement(first.element, info: info, snapshot: newSnapshot(), id: 0,
+                           inWebArea: inWebArea, actions: [], label: .some(text))
     }
 
     private func hitTest(_ point: CGPoint) -> UIElement? {

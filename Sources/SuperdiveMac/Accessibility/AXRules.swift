@@ -77,6 +77,20 @@ public enum AXRules {
         return nil
     }
 
+    /// Non-empty `AXSelectedText` capped to `maxLength` characters (with `…` when truncated); nil when empty or blank.
+    public static func selectedText(_ raw: String?, maxLength: Int = 500) -> String? {
+        guard let raw, maxLength > 0, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return raw.count > maxLength ? String(raw.prefix(maxLength - 1)) + "…" : raw
+    }
+
+    /// Whether a directly hit element under the pointer that isn't an actionable control is still meaningful context
+    /// for the Brain (text, images, headings, or labelled containers — never blank layout wrappers or boundaries).
+    public static func isMeaningfulUnderPointer(role: String, label: String?) -> Bool {
+        if boundaryRoles.contains(role) || role == "AXWebArea" { return false }
+        if let label, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return !structuralRoles.contains(role) && role != "AXGroup" && role != "AXUnknown"
+    }
+
     /// Whether a walk should go into a node with this frame. Elements without a frame are kept (their children may
     /// have one); elements with a frame must overlap the visible area.
     public static func isVisible(_ frame: CGRect?, in visible: CGRect) -> Bool {

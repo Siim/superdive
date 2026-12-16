@@ -235,6 +235,31 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// Nil: the pointer is the user's, and nothing in the background aims at it.
     public func pointerLocation() async -> CGPoint? { nil }
 
+    /// Nil: the pointer is the user's, and nothing in the background aims at it.
+    public func elementUnderPointer(at point: CGPoint) async -> UIElement? { nil }
+
+    /// The text currently selected in the target app's focused element when it is in the target window. Strictly nil
+    /// when empty, unavailable, in a password field, or when the element's role cannot be confirmed.
+    public func selectedText() async -> String? {
+        await onQueue {
+            guard let focused = self.targetFocusedElement() else { return nil }
+            var current: AXUIElement? = focused
+            for depth in 0..<8 {
+                guard let node = current else { break }
+                let values = self.reader.values(node, [AX.role, AX.subrole, AX.parent])
+                guard let role = AX.string(values[0]) else {
+                    if depth == 0 { return nil }
+                    break
+                }
+                if AXRules.isSecure(role: role, subrole: AX.string(values[1])) { return nil }
+                if AXRules.boundaryRoles.contains(role) || role == "AXWebArea" { break }
+                current = AX.element(values[2])
+            }
+            return AXRules.selectedText(AX.string(self.reader.attribute(focused, AX.selectedText)),
+                                        maxLength: BrainPrompt.maxSelectedTextCharacters)
+        }
+    }
+
     // MARK: Background reads
 
     /// The first element of the target window with this AXIdentifier (Calculator's "Seven"), breadth first, reading only
