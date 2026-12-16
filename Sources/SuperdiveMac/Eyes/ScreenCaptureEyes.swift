@@ -7,12 +7,181 @@ import ScreenCaptureKit
 import SuperdiveCore
 import Synchronization
 
+// MARK: - Testable display & stream seam
+
+/// Opaque handle to an active display capture stream (owned exclusively by `StreamLifecycle`).
+internal protocol DisplayStreamHandle: Sendable {}
+
+internal struct StartedDisplayStream: Sendable {
+    var handle: any DisplayStreamHandle
+    var displayID: CGDirectDisplayID
+    var displayFrame: CGRect
+    var captureSize: PixelSize
+}
+
+internal struct SwitchedDisplayStream: Sendable {
+    var displayID: CGDirectDisplayID
+    var displayFrame: CGRect
+    var captureSize: PixelSize
+}
+
+/// Seam over macOS display discovery and ScreenCaptureKit stream switching so multi-display layout,
+/// per-step display switching, and Superdive own-window exclusion across displays can be tested deterministically.
+internal protocol DisplaySystem: Sendable {
+    var ownPID: Int32 { get }
+    func activeDisplays() -> [DisplayDescriptor]
+    func frontmostApp() -> AppInfo?
+    func onScreenWindows() -> [WindowDescriptor]
+    func displayNames() async -> [CGDirectDisplayID: String]
+    func checkPermission() -> Bool
+    func startStream(
+        targetDisplayID: CGDirectDisplayID,
+        ownPID: Int32,
+        settings: ServiceSettings,
+        outputBridge: StreamOutputBridge,
+        captureQueue: DispatchQueue,
+        beforeStart: @Sendable (CGDirectDisplayID, CGRect, PixelSize) -> Void
+    ) async throws -> StartedDisplayStream
+    func switchStream(
+        _ handle: any DisplayStreamHandle,
+        targetDisplayID: CGDirectDisplayID,
+        ownPID: Int32,
+        settings: ServiceSettings,
+        currentCaptureSize: PixelSize?,
+        beforeUpdate: @Sendable () -> Void
+    ) async throws -> SwitchedDisplayStream
+    func streamDidActivate(
+        _ handle: any DisplayStreamHandle,
+        displayID: CGDirectDisplayID,
+        displayFrame: CGRect,
+        captureSize: PixelSize
+    )
+    func stopStream(_ handle: any DisplayStreamHandle, outputBridge: StreamOutputBridge) async
+}
+
+private final class LiveSCStreamHandle: DisplayStreamHandle, @unchecked Sendable {
+    // @unchecked: `SCStream` is owned and mutated solely by the `StreamLifecycle` actor.
+    let stream: SCStream
+    init(stream: SCStream) { self.stream = stream }
+}
+
+private struct LiveDisplaySystem: DisplaySystem {
+    var excludeOwnWindows: Bool = true
+    var ownPID: Int32 { ProcessInfo.processInfo.processIdentifier }
+
+    func activeDisplays() -> [DisplayDescriptor] {
+        DisplayRouter.activeDisplays()
+    }
+
+    func frontmostApp() -> AppInfo? {
+        DisplayRouter.frontmostApp()
+    }
+
+    func onScreenWindows() -> [WindowDescriptor] {
+        DisplayRouter.onScreenWindows()
+    }
+
+    func displayNames() async -> [CGDirectDisplayID: String] {
+        await MainActor.run { DisplayRouter.screenDisplayNames() }
+    }
+
+    func checkPermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    func startStream(
+        targetDisplayID: CGDirectDisplayID,
+        ownPID: Int32,
+        settings: ServiceSettings,
+        outputBridge: StreamOutputBridge,
+        captureQueue: DispatchQueue,
+        beforeStart: @Sendable (CGDirectDisplayID, CGRect, PixelSize) -> Void
+    ) async throws -> StartedDisplayStream {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = Self.selectSCDisplay(targetID: targetDisplayID, from: content.displays) else {
+            throw SuperdiveError.refused("No active display available for screen capture.")
+        }
+        let filter = DisplayRouter.makeContentFilter(for: display, in: content, ownPID: ownPID,
+                                                     excludeOwnWindows: excludeOwnWindows)
+        let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
+        let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
+
+        beforeStart(display.displayID, displayFrame, captureSize)
+
+        let newStream = SCStream(filter: filter, configuration: config, delegate: outputBridge)
+        try newStream.addStreamOutput(outputBridge, type: .screen, sampleHandlerQueue: captureQueue)
+        try await newStream.startCapture()
+
+        return StartedDisplayStream(
+            handle: LiveSCStreamHandle(stream: newStream),
+            displayID: display.displayID,
+            displayFrame: displayFrame,
+            captureSize: captureSize
+        )
+    }
+
+    func switchStream(
+        _ handle: any DisplayStreamHandle,
+        targetDisplayID: CGDirectDisplayID,
+        ownPID: Int32,
+        settings: ServiceSettings,
+        currentCaptureSize: PixelSize?,
+        beforeUpdate: @Sendable () -> Void
+    ) async throws -> SwitchedDisplayStream {
+        guard let live = handle as? LiveSCStreamHandle else {
+            throw SuperdiveError.refused("Invalid screen capture stream handle.")
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = Self.selectSCDisplay(targetID: targetDisplayID, from: content.displays) else {
+            throw SuperdiveError.refused("No active display available for screen capture.")
+        }
+        let filter = DisplayRouter.makeContentFilter(for: display, in: content, ownPID: ownPID,
+                                                     excludeOwnWindows: excludeOwnWindows)
+        let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
+        let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
+
+        beforeUpdate()
+        try await live.stream.updateContentFilter(filter)
+        if captureSize != currentCaptureSize {
+            try await live.stream.updateConfiguration(config)
+        }
+        return SwitchedDisplayStream(
+            displayID: display.displayID,
+            displayFrame: displayFrame,
+            captureSize: captureSize
+        )
+    }
+
+    func streamDidActivate(
+        _ handle: any DisplayStreamHandle,
+        displayID: CGDirectDisplayID,
+        displayFrame: CGRect,
+        captureSize: PixelSize
+    ) {}
+
+    func stopStream(_ handle: any DisplayStreamHandle, outputBridge: StreamOutputBridge) async {
+        guard let live = handle as? LiveSCStreamHandle else { return }
+        try? live.stream.removeStreamOutput(outputBridge, type: .screen)
+        try? await live.stream.stopCapture()
+    }
+
+    private static func selectSCDisplay(targetID: CGDirectDisplayID, from displays: [SCDisplay]) -> SCDisplay? {
+        if let exact = displays.first(where: { $0.displayID == targetID }) {
+            return exact
+        }
+        let mainID = CGMainDisplayID()
+        return displays.first(where: { $0.displayID == mainID }) ?? displays.first
+    }
+}
+
 /// ScreenCaptureKit + VideoToolbox implementation of `Eyes`.
 ///
 /// Key architectural choices:
 /// - `420f` bi-planar full-range capture at even dimensions ≤ 1568 px, 24 fps, `queueDepth = 4`, `showsCursor = false`.
-/// - Superdive's own windows excluded via `SCContentFilter`.
-/// - Automatically switches to the display holding the frontmost window via `updateContentFilter`.
+/// - Superdive's own windows excluded via `SCContentFilter` on every captured display.
+/// - Follows the display holding the frontmost window automatically, or switches to an explicit per-step target display
+///   (`observe(after:detail:display:)` / `switchDisplay(to:)`) via `updateContentFilter`.
+/// - Populates `Observation.displays` with the ordered multi-display layout (global CG points, backing scale, flags).
 /// - Serial `.userInteractive` capture `DispatchQueue` feeds a `Mutex`-backed latest-frame store (zero actor hops per frame).
 /// - Persistent hardware `VTCompressionSession` JPEG encoder at quality ~0.68.
 /// - Settle detection combines `SCFrameStatus.idle`, `dirtyRects`, a 64×40 luma-plane changed-cell diff, and an 85 ms quiet timer.
@@ -25,11 +194,27 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     private let outputBridge: StreamOutputBridge
     private let lifecycle: StreamLifecycle
 
-    public init(
+    public convenience init(
         settings: ServiceSettings = ServiceSettings(),
         jpegQuality: Float = EyesLimits.defaultQuality,
         quietDuration: Duration = EyesLimits.defaultQuietDuration,
         excludeOwnWindows: Bool = true
+    ) {
+        self.init(
+            settings: settings,
+            jpegQuality: jpegQuality,
+            quietDuration: quietDuration,
+            system: LiveDisplaySystem(excludeOwnWindows: excludeOwnWindows),
+            installSystemObservers: true
+        )
+    }
+
+    internal init(
+        settings: ServiceSettings = ServiceSettings(),
+        jpegQuality: Float = EyesLimits.defaultQuality,
+        quietDuration: Duration = EyesLimits.defaultQuietDuration,
+        system: any DisplaySystem,
+        installSystemObservers: Bool = false
     ) {
         self.settings = settings
         let settleConfig = SettleConfig(quietDuration: quietDuration)
@@ -52,7 +237,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             encoder: encoder,
             captureQueue: captureQueue,
             outputBridge: outputBridge,
-            excludeOwnWindows: excludeOwnWindows
+            system: system,
+            installSystemObservers: installSystemObservers
         )
     }
 
@@ -99,15 +285,30 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     // MARK: - Eyes protocol
 
     public func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+        try await observeInternal(after: after, detail: detail, targetSelection: .keepCurrent)
+    }
+
+    public func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {
+        try await observeInternal(after: after, detail: detail, targetSelection: .set(display))
+    }
+
+    public func switchDisplay(to display: Int?) async throws {
+        guard isRunning else {
+            throw SuperdiveError.refused("Screen capture is not running. Call start() first.")
+        }
+        await lifecycle.switchDisplay(to: display)
+    }
+
+    private func observeInternal(
+        after: ContinuousClock.Instant?,
+        detail: FrameDetail,
+        targetSelection: StreamLifecycle.DisplayTargetSelection
+    ) async throws -> Observation {
         guard isRunning else {
             throw SuperdiveError.refused("Screen capture is not running. Call start() first.")
         }
 
-        // Fast check for multi-display setups: switch stream if frontmost window moved displays.
-        if DisplayRouter.activeDisplayCount() > 1 {
-            await lifecycle.switchDisplayIfNeeded()
-        }
-
+        let snapshot = await lifecycle.prepareForObserve(targetSelection: targetSelection)
         let stored = try await store.waitForFrame(after: after)
         let targetSize = EyesGeometry.encodeSize(
             sourcePixelSize: stored.bufferSize.cgSize,
@@ -128,12 +329,19 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             image: jpegData,
             format: .jpeg,
             pixelSize: targetSize.cgSize,
-            displayFrame: stored.displayFrame
+            displayFrame: stored.displayFrame,
+            displayID: stored.displayID
+        )
+        let layout = EyesGeometry.displayLayout(
+            displays: snapshot.displays,
+            capturedID: stored.displayID,
+            frontWindowDisplayID: snapshot.frontWindowDisplayID
         )
         return Observation(
             frame: frame,
-            app: DisplayRouter.frontmostApp(),
-            elements: []
+            app: snapshot.frontApp,
+            elements: [],
+            displays: layout
         )
     }
 
@@ -145,6 +353,16 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     public func crop(_ region: CGRect) async throws -> Frame {
         guard isRunning else {
             throw SuperdiveError.refused("Screen capture is not running. Call start() first.")
+        }
+
+        let standardized = region.standardized
+        let center = CGPoint(x: standardized.midX, y: standardized.midY)
+        if let latest = store.latestFrame() {
+            if !latest.displayFrame.contains(center) {
+                await lifecycle.switchDisplayIfNeeded(forRegion: standardized)
+            }
+        } else {
+            await lifecycle.switchDisplayIfNeeded(forRegion: standardized)
         }
 
         let stored: StoredFrame
@@ -174,7 +392,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             image: jpegData,
             format: .jpeg,
             pixelSize: plan.encodedPixelSize.cgSize,
-            displayFrame: plan.coveredDisplayFrame
+            displayFrame: plan.coveredDisplayFrame,
+            displayID: stored.displayID
         )
     }
 
@@ -185,7 +404,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
 
 // MARK: - Hot-path SCStreamOutput bridge (serial .userInteractive queue, zero actor hops)
 
-private final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
+internal final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
     private struct DiffContext: Sendable {
         var displayID: CGDirectDisplayID = 0
         var displayFrame: CGRect = .zero
@@ -410,16 +629,31 @@ private final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelega
 // MARK: - Actor-serialized SCStream lifecycle & display switching (never on hot frame path)
 
 private actor StreamLifecycle {
+    enum DisplayTargetSelection: Sendable {
+        case keepCurrent
+        case set(Int?)
+    }
+
+    struct ObserveSnapshot: Sendable {
+        var displays: [DisplayDescriptor]
+        var frontApp: AppInfo?
+        var frontWindowDisplayID: CGDirectDisplayID?
+    }
+
     private let settings: ServiceSettings
     internal let store: FrameStore
     internal let encoder: HardwareJPEGEncoder
     private let captureQueue: DispatchQueue
     private let outputBridge: StreamOutputBridge
-    private let excludeOwnWindows: Bool
+    private let system: any DisplaySystem
+    private let installSystemObservers: Bool
 
-    private var stream: SCStream?
+    private var streamHandle: (any DisplayStreamHandle)?
     private var currentDisplayID: CGDirectDisplayID = 0
+    private var currentDisplayFrame: CGRect = .zero
     private var currentCaptureSize: PixelSize?
+    private var pinnedDisplay: Int?
+    private var cachedDisplayNames: [CGDirectDisplayID: String] = [:]
     private var workspaceObserver: SendableObserverToken?
     private var screenObserver: SendableObserverToken?
 
@@ -429,14 +663,16 @@ private actor StreamLifecycle {
         encoder: HardwareJPEGEncoder,
         captureQueue: DispatchQueue,
         outputBridge: StreamOutputBridge,
-        excludeOwnWindows: Bool = true
+        system: any DisplaySystem,
+        installSystemObservers: Bool
     ) {
         self.settings = settings
         self.store = store
         self.encoder = encoder
         self.captureQueue = captureQueue
         self.outputBridge = outputBridge
-        self.excludeOwnWindows = excludeOwnWindows
+        self.system = system
+        self.installSystemObservers = installSystemObservers
     }
 
     deinit {
@@ -449,114 +685,199 @@ private actor StreamLifecycle {
     }
 
     func start() async throws {
-        if stream != nil, store.isRunning {
+        if streamHandle != nil, store.isRunning {
             return
         }
 
         // Fast preflight without prompting; also map any SCStream TCC error below.
-        guard CGPreflightScreenCaptureAccess() else {
+        guard system.checkPermission() else {
             throw SuperdiveError.permission(Permission.screenRecording.title)
         }
 
-        let content: SCShareableContent
+        pinnedDisplay = nil
+        cachedDisplayNames = await system.displayNames()
+
+        let displays = decoratedDisplays(system.activeDisplays())
+        let frontApp = system.frontmostApp()
+        let windows = displays.count > 1 ? system.onScreenWindows() : []
+        let targetID = EyesGeometry.resolveTargetDisplay(
+            target: nil,
+            frontmostPID: frontApp?.pid,
+            ownPID: system.ownPID,
+            windows: windows,
+            displays: displays
+        )?.id ?? CGMainDisplayID()
+
+        let started: StartedDisplayStream
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        } catch {
-            throw mapCaptureError(error)
-        }
-
-        let targetID = DisplayRouter.targetDisplayID()
-        guard let display = selectSCDisplay(targetID: targetID, from: content.displays) else {
-            throw SuperdiveError.refused("No active display available for screen capture.")
-        }
-
-        let filter = DisplayRouter.makeContentFilter(for: display, in: content, excludeOwnWindows: excludeOwnWindows)
-        let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
-        let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
-
-        // Pre-warm hardware JPEG sessions for `.glance` and `.look` so even the first `observe()` is fast.
-        warmUpStandardEncoders(captureSize: captureSize)
-
-        outputBridge.configure(displayID: display.displayID, displayFrame: displayFrame)
-        store.markStarted(displayID: display.displayID, displayFrame: displayFrame, at: .now)
-
-        let newStream = SCStream(filter: filter, configuration: config, delegate: outputBridge)
-        do {
-            try newStream.addStreamOutput(outputBridge, type: .screen, sampleHandlerQueue: captureQueue)
-            try await newStream.startCapture()
+            started = try await system.startStream(
+                targetDisplayID: targetID,
+                ownPID: system.ownPID,
+                settings: settings,
+                outputBridge: outputBridge,
+                captureQueue: captureQueue,
+                beforeStart: { [store, outputBridge, encoder, settings] displayID, displayFrame, captureSize in
+                    Self.warmUpEncoders(encoder: encoder, captureSize: captureSize, settings: settings)
+                    outputBridge.configure(displayID: displayID, displayFrame: displayFrame)
+                    store.markStarted(displayID: displayID, displayFrame: displayFrame, at: .now)
+                }
+            )
         } catch {
             store.markStopped()
             throw mapCaptureError(error)
         }
 
-        self.stream = newStream
-        self.currentDisplayID = display.displayID
-        self.currentCaptureSize = captureSize
-        installObservers()
+        self.streamHandle = started.handle
+        self.currentDisplayID = started.displayID
+        self.currentDisplayFrame = started.displayFrame
+        self.currentCaptureSize = started.captureSize
+        system.streamDidActivate(
+            started.handle,
+            displayID: started.displayID,
+            displayFrame: started.displayFrame,
+            captureSize: started.captureSize
+        )
+        if installSystemObservers {
+            installObservers()
+        }
     }
 
     func stop() async {
         removeObservers()
-        let activeStream = stream
-        stream = nil
+        let activeHandle = streamHandle
+        streamHandle = nil
         currentDisplayID = 0
+        currentDisplayFrame = .zero
         currentCaptureSize = nil
+        pinnedDisplay = nil
 
-        if let activeStream {
-            try? activeStream.removeStreamOutput(outputBridge, type: .screen)
-            try? await activeStream.stopCapture()
+        if let activeHandle {
+            await system.stopStream(activeHandle, outputBridge: outputBridge)
         }
         outputBridge.reset()
         store.markStopped()
         encoder.invalidateAll()
     }
 
-    func switchDisplayIfNeeded() async {
-        guard let activeStream = stream, store.isRunning else { return }
+    func switchDisplay(to display: Int?) async {
+        pinnedDisplay = display
+        _ = await syncDisplay(reconfigureIfGeometryChanged: false)
+    }
 
-        let targetID = DisplayRouter.targetDisplayID()
-        guard targetID != currentDisplayID else { return }
+    func prepareForObserve(targetSelection: DisplayTargetSelection) async -> ObserveSnapshot {
+        if case .set(let target) = targetSelection {
+            pinnedDisplay = target
+        }
+        return await syncDisplay(reconfigureIfGeometryChanged: true)
+    }
 
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        ),
-            let display = selectSCDisplay(targetID: targetID, from: content.displays) else {
+    func switchDisplayIfNeeded(forRegion region: CGRect) async {
+        guard let activeHandle = streamHandle, store.isRunning else { return }
+        let displays = decoratedDisplays(system.activeDisplays())
+        guard displays.count > 1,
+              let target = EyesGeometry.displayHolding(rect: region, in: displays),
+              target.id != currentDisplayID else {
             return
         }
+        await performSwitch(to: target.id, activeHandle: activeHandle)
+    }
 
-        guard display.displayID != currentDisplayID else { return }
+    func handleScreenParametersChanged() async {
+        cachedDisplayNames = await system.displayNames()
+        _ = await syncDisplay(reconfigureIfGeometryChanged: true)
+    }
 
-        let filter = DisplayRouter.makeContentFilter(for: display, in: content, excludeOwnWindows: excludeOwnWindows)
-        let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
-        let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
+    func handleAppActivated() async {
+        _ = await syncDisplay(reconfigureIfGeometryChanged: false)
+    }
 
-        outputBridge.beginDisplaySwitch()
-        do {
-            try await activeStream.updateContentFilter(filter)
-            if captureSize != currentCaptureSize {
-                try await activeStream.updateConfiguration(config)
-                warmUpStandardEncoders(captureSize: captureSize)
+    @discardableResult
+    private func syncDisplay(reconfigureIfGeometryChanged: Bool) async -> ObserveSnapshot {
+        let rawDisplays = system.activeDisplays()
+        let displays = decoratedDisplays(rawDisplays)
+        let frontApp = system.frontmostApp()
+        let frontPID = frontApp?.pid
+
+        let windows: [WindowDescriptor]
+        let frontWindowDisplayID: CGDirectDisplayID?
+        if displays.count > 1 {
+            windows = system.onScreenWindows()
+            frontWindowDisplayID = EyesGeometry.frontWindowDisplay(
+                frontmostPID: frontPID,
+                ownPID: system.ownPID,
+                windows: windows,
+                displays: displays
+            )?.id
+        } else {
+            windows = []
+            frontWindowDisplayID = (frontPID != nil && frontPID != system.ownPID) ? displays.first?.id : nil
+        }
+
+        if let activeHandle = streamHandle, store.isRunning,
+           let desired = EyesGeometry.resolveTargetDisplay(
+               target: pinnedDisplay,
+               frontmostPID: frontPID,
+               ownPID: system.ownPID,
+               windows: windows,
+               displays: displays
+           ) {
+            let idChanged = desired.id != currentDisplayID
+            let frameChanged = desired.frame != currentDisplayFrame
+            if idChanged || (reconfigureIfGeometryChanged && frameChanged) {
+                await performSwitch(to: desired.id, activeHandle: activeHandle)
             }
-            currentDisplayID = display.displayID
-            currentCaptureSize = captureSize
-            outputBridge.configure(displayID: display.displayID, displayFrame: displayFrame)
-            store.markDisplaySwitched(displayID: display.displayID, displayFrame: displayFrame, at: .now)
+        }
+
+        return ObserveSnapshot(
+            displays: displays,
+            frontApp: frontApp,
+            frontWindowDisplayID: frontWindowDisplayID
+        )
+    }
+
+    private func performSwitch(to targetID: CGDirectDisplayID, activeHandle: any DisplayStreamHandle) async {
+        do {
+            let switched = try await system.switchStream(
+                activeHandle,
+                targetDisplayID: targetID,
+                ownPID: system.ownPID,
+                settings: settings,
+                currentCaptureSize: currentCaptureSize,
+                beforeUpdate: { [outputBridge] in
+                    outputBridge.beginDisplaySwitch()
+                }
+            )
+            if switched.captureSize != currentCaptureSize {
+                Self.warmUpEncoders(encoder: encoder, captureSize: switched.captureSize, settings: settings)
+            }
+            currentDisplayID = switched.displayID
+            currentDisplayFrame = switched.displayFrame
+            currentCaptureSize = switched.captureSize
+            outputBridge.configure(displayID: switched.displayID, displayFrame: switched.displayFrame)
+            store.markDisplaySwitched(displayID: switched.displayID, displayFrame: switched.displayFrame, at: .now)
+            system.streamDidActivate(
+                activeHandle,
+                displayID: switched.displayID,
+                displayFrame: switched.displayFrame,
+                captureSize: switched.captureSize
+            )
         } catch {
             outputBridge.cancelDisplaySwitch()
             // Keep existing stream running if display disappeared mid-switch.
         }
     }
 
-    private func selectSCDisplay(targetID: CGDirectDisplayID, from displays: [SCDisplay]) -> SCDisplay? {
-        if let exact = displays.first(where: { $0.displayID == targetID }) {
-            return exact
+    private func decoratedDisplays(_ displays: [DisplayDescriptor]) -> [DisplayDescriptor] {
+        guard !cachedDisplayNames.isEmpty else { return displays }
+        return displays.map { display in
+            guard display.name == nil, let cached = cachedDisplayNames[display.id] else { return display }
+            var copy = display
+            copy.name = cached
+            return copy
         }
-        let mainID = CGMainDisplayID()
-        return displays.first(where: { $0.displayID == mainID }) ?? displays.first
     }
 
-    private func warmUpStandardEncoders(captureSize: PixelSize) {
+    private static func warmUpEncoders(encoder: HardwareJPEGEncoder, captureSize: PixelSize, settings: ServiceSettings) {
         let glance = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .glance, settings: settings)
         let look = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .look, settings: settings)
         try? encoder.warmUp(width: glance.width, height: glance.height)
@@ -571,7 +892,7 @@ private actor StreamLifecycle {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            Task { await self.switchDisplayIfNeeded() }
+            Task { await self.handleAppActivated() }
         }
         workspaceObserver = SendableObserverToken(token: appToken)
 
@@ -581,7 +902,7 @@ private actor StreamLifecycle {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            Task { await self.switchDisplayIfNeeded() }
+            Task { await self.handleScreenParametersChanged() }
         }
         screenObserver = SendableObserverToken(token: screenToken)
     }
@@ -606,14 +927,14 @@ private actor StreamLifecycle {
            let code = SCStreamError.Code(rawValue: nsError.code) {
             switch code {
             case .userDeclined, .attemptToStartStreamState:
-                if code == .userDeclined || !CGPreflightScreenCaptureAccess() {
+                if code == .userDeclined || !system.checkPermission() {
                     return .permission(Permission.screenRecording.title)
                 }
             default:
                 break
             }
         }
-        if !CGPreflightScreenCaptureAccess() {
+        if !system.checkPermission() {
             return .permission(Permission.screenRecording.title)
         }
         return .refused("Screen capture failed: \(nsError.localizedDescription)")

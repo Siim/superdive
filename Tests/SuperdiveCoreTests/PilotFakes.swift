@@ -30,20 +30,52 @@ final class FakeEyes: Eyes, @unchecked Sendable {
     let afters = Locked<[ContinuousClock.Instant?]>([])
     /// The display each frame shows, by sequence.
     let display = Locked<@Sendable (UInt64) -> CGRect>({ _ in testDisplay })
+    /// Optional per-display override for multi-display tests (given target display selector and frame sequence).
+    let displayTargetHandler = Locked<(@Sendable (Int?, UInt64) -> (frame: CGRect, displayID: UInt32?, displays: [DisplayInfo]))?>(nil)
+    /// Every explicit/auto `display` argument passed to `observe(after:detail:display:)`, in order.
+    let observedDisplays = Locked<[Int?]>([])
+    /// Every `display` passed to `switchDisplay(to:)`, in order.
+    let switchedDisplays = Locked<[Int?]>([])
+    /// The currently active pinned display selector (when using `switchDisplay(to:)` + 2-arg `observe`).
+    let activeDisplay = Locked<Int?>(nil)
 
     /// Runs at the start of every look.
     let onObserve = Locked<@Sendable () async -> Void>({})
 
+    func switchDisplay(to display: Int?) async throws {
+        switchedDisplays.mutate { $0.append(display) }
+        activeDisplay.set(display)
+    }
+
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+        try await observe(after: after, detail: detail, display: activeDisplay.get())
+    }
+
+    func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display targetDisplay: Int?) async throws -> Observation {
         await onObserve.get()()
         if let failure = failure.get() { throw failure }
+        activeDisplay.set(targetDisplay)
+        observedDisplays.mutate { $0.append(targetDisplay) }
         afters.mutate { $0.append(after) }
         observeCount.mutate { $0 += 1 }
         let next = sequence.mutate { value -> UInt64 in value += 1; return value }
         details.mutate { $0[next] = detail }
+        let displayFrame: CGRect
+        let displayID: UInt32?
+        let displays: [DisplayInfo]
+        if let handler = displayTargetHandler.get() {
+            let resolved = handler(targetDisplay, next)
+            displayFrame = resolved.frame
+            displayID = resolved.displayID
+            displays = resolved.displays
+        } else {
+            displayFrame = display.get()(next)
+            displayID = nil
+            displays = []
+        }
         let frame = Frame(sequence: next, capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg,
-                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: display.get()(next))
-        return Observation(frame: frame, app: app.get())
+                          pixelSize: CGSize(width: 1000, height: 1000), displayFrame: displayFrame, displayID: displayID)
+        return Observation(frame: frame, app: app.get(), displays: displays)
     }
 
     /// Runs on every `settle`, as the Pilot waits for the screen to settle (after an action, before a look).

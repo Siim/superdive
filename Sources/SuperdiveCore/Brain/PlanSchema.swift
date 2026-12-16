@@ -63,6 +63,10 @@ public enum PlanSchema {
                 "type": ["number", "null"],
                 "description": "draw: optional positive seconds before the drawing fades out on its own, or null to keep it.",
             ] as [String: Any],
+            "display": [
+                "type": ["integer", "null"],
+                "description": "1-based display index from the Displays layout to capture for this step, or null to follow the frontmost window.",
+            ] as [String: Any],
         ]
         if !nested {
             properties["unless"] = [

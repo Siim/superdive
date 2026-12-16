@@ -217,6 +217,105 @@ import Testing
         let forHidden = EyesGeometry.selectDisplay(frontmostPID: 999, ownPID: 100, windows: windows, displays: displays)
         #expect(forHidden?.id == 1)
     }
+
+    @Test func ordersDisplaysPrimaryFirstThenLeftToRightThenTopToBottom() {
+        let rightBottom = DisplayDescriptor(id: 50, frame: CGRect(x: 1512, y: 1080, width: 1920, height: 1080), isMain: false)
+        let rightTop = DisplayDescriptor(id: 40, frame: CGRect(x: 1512, y: 0, width: 2560, height: 1440), isMain: false, scaleFactor: 2.0, name: "Studio Display")
+        let left = DisplayDescriptor(id: 20, frame: CGRect(x: -1920, y: -120, width: 1920, height: 1080), isMain: false, scaleFactor: 1.0, name: "Left 1080p")
+        let above = DisplayDescriptor(id: 30, frame: CGRect(x: 0, y: -1080, width: 1920, height: 1080), isMain: false, scaleFactor: 1.0)
+        let primary = DisplayDescriptor(id: 10, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isMain: true, scaleFactor: 2.0, name: "Built-in Retina Display")
+
+        let ordered = EyesGeometry.orderedDisplays([rightBottom, rightTop, left, above, primary])
+        #expect(ordered.map(\.id) == [10, 20, 30, 40, 50])
+
+        let layout = EyesGeometry.displayLayout(
+            displays: [rightTop, left, primary],
+            capturedID: left.id,
+            frontWindowDisplayID: rightTop.id
+        )
+        #expect(layout.map(\.index) == [1, 2, 3])
+        #expect(layout.map(\.id) == [10, 20, 40])
+        #expect(layout[0].isPrimary && !layout[0].isCaptured && !layout[0].hasFrontWindow)
+        #expect(!layout[1].isPrimary && layout[1].isCaptured && !layout[1].hasFrontWindow)
+        #expect(!layout[2].isPrimary && !layout[2].isCaptured && layout[2].hasFrontWindow)
+        #expect(layout[1].scaleFactor == 1.0 && layout[2].scaleFactor == 2.0)
+
+        // Resolve by 1-based index, raw display ID fallback, and reject non-positive/unknown targets.
+        #expect(EyesGeometry.resolveDisplay(target: 1, in: [rightTop, left, primary])?.id == 10)
+        #expect(EyesGeometry.resolveDisplay(target: 2, in: [rightTop, left, primary])?.id == 20)
+        #expect(EyesGeometry.resolveDisplay(target: 3, in: [rightTop, left, primary])?.id == 40)
+        #expect(EyesGeometry.resolveDisplay(target: 40, in: [rightTop, left, primary])?.id == 40)
+        #expect(EyesGeometry.resolveDisplay(target: 0, in: [rightTop, left, primary]) == nil)
+        #expect(EyesGeometry.resolveDisplay(target: -2, in: [rightTop, left, primary]) == nil)
+        #expect(EyesGeometry.resolveDisplay(target: 99, in: [rightTop, left, primary]) == nil)
+        #expect(EyesGeometry.resolveDisplay(target: 2, in: layout)?.id == 20)
+        #expect(EyesGeometry.resolveDisplay(target: 40, in: layout)?.index == 3)
+
+        // Observation.capturedDisplay resolves via isCaptured, then frame.displayID, then frame.displayFrame.
+        let frameLeft = Frame(sequence: 1, capturedAt: .now, image: Data(), format: .jpeg,
+                              pixelSize: CGSize(width: 1024, height: 576), displayFrame: left.frame, displayID: left.id)
+        #expect(Observation(frame: frameLeft, displays: layout).capturedDisplay?.id == left.id)
+        let unflagged = layout.map { d -> DisplayInfo in var c = d; c.isCaptured = false; return c }
+        #expect(Observation(frame: frameLeft, displays: unflagged).capturedDisplay?.id == left.id)
+        let frameNoID = Frame(sequence: 2, capturedAt: .now, image: Data(), format: .jpeg,
+                              pixelSize: CGSize(width: 1024, height: 576), displayFrame: rightTop.frame, displayID: nil)
+        #expect(Observation(frame: frameNoID, displays: unflagged).capturedDisplay?.id == rightTop.id)
+    }
+
+    @Test func resolvesTargetDisplayAndHandlesRotatedScalesAndNegativeCoordinateGrounding() {
+        let primary = DisplayDescriptor(id: 1, frame: CGRect(x: 0, y: 0, width: 1512, height: 982), isMain: true, scaleFactor: 2.0)
+        let left = DisplayDescriptor(id: 2, frame: CGRect(x: -2560, y: -180, width: 2560, height: 1440), isMain: false, scaleFactor: 1.0)
+        let portrait = DisplayDescriptor(id: 3, frame: CGRect(x: 1512, y: -200, width: 1080, height: 1920), isMain: false, scaleFactor: 2.0)
+        let displays = [primary, left, portrait]
+
+        let windows = [
+            // Superdive's own windows on every display must be ignored.
+            WindowDescriptor(ownerPID: 500, layer: 0, frame: CGRect(x: -2400, y: -100, width: 400, height: 300)),
+            WindowDescriptor(ownerPID: 500, layer: 0, frame: CGRect(x: 1600, y: 0, width: 400, height: 300)),
+            // Frontmost app 700 has its document window on the left negative-origin display.
+            WindowDescriptor(ownerPID: 700, layer: 0, frame: CGRect(x: -2200, y: 100, width: 1200, height: 800)),
+        ]
+
+        // Auto mode follows frontmost window (left display).
+        #expect(EyesGeometry.resolveTargetDisplay(target: nil, frontmostPID: 700, ownPID: 500, windows: windows, displays: displays)?.id == 2)
+        // Explicit target overrides frontmost window (index 3 is portrait right display).
+        #expect(EyesGeometry.resolveTargetDisplay(target: 3, frontmostPID: 700, ownPID: 500, windows: windows, displays: displays)?.id == 3)
+        // Unknown target falls back cleanly to frontmost window display.
+        #expect(EyesGeometry.resolveTargetDisplay(target: 99, frontmostPID: 700, ownPID: 500, windows: windows, displays: displays)?.id == 2)
+        // Superdive frontmost returns nil for frontWindowDisplay and main display for selectDisplay.
+        #expect(EyesGeometry.frontWindowDisplay(frontmostPID: 500, ownPID: 500, windows: windows, displays: displays) == nil)
+        #expect(EyesGeometry.resolveTargetDisplay(target: nil, frontmostPID: 500, ownPID: 500, windows: windows, displays: displays)?.id == 1)
+
+        // Rotated portrait display: unrotated 4K landscape mode pixels align to portrait bounds.
+        let oriented = EyesGeometry.orientedPixelSize(modePixelSize: CGSize(width: 3840, height: 2160), displayBounds: portrait.frame)
+        #expect(oriented == CGSize(width: 2160, height: 3840))
+        let portraitCapture = EyesGeometry.captureSize(displayPixelSize: oriented)
+        #expect(portraitCapture == PixelSize(width: 882, height: 1568))
+        #expect(EyesGeometry.backingScaleFactor(modePixelWidth: 3024, modePointWidth: 1512, displayBounds: primary.frame) == 2.0)
+        #expect(EyesGeometry.backingScaleFactor(modePixelWidth: 2560, modePointWidth: 2560, displayBounds: left.frame) == 1.0)
+        #expect(EyesGeometry.backingScaleFactor(modePixelWidth: 0, modePointWidth: 0, displayBounds: left.frame) == 1.0)
+
+        // Grounding on negative-origin secondary display maps boxes, points, menu bar and refine regions accurately.
+        let leftFrame = Frame(sequence: 1, capturedAt: .now, image: Data(), format: .jpeg,
+                              pixelSize: CGSize(width: 1024, height: 576), displayFrame: left.frame, displayID: left.id)
+        let box = JevBox(top: 0.25, bottom: 0.5, left: 0.5, right: 0.75)
+        #expect(Grounding.rect(of: box, in: leftFrame) == CGRect(x: -1280, y: 180, width: 640, height: 360))
+        #expect(Grounding.point(fraction: [0.0, 0.0], in: leftFrame) == CGPoint(x: -2560, y: -180))
+        #expect(Grounding.point(fraction: [1.0, 1.0], in: leftFrame) == CGPoint(x: -1, y: 1259))
+        #expect(Grounding.inMenuBar(CGRect(x: -2000, y: -175, width: 40, height: 22), display: left.frame))
+        #expect(!Grounding.inMenuBar(CGRect(x: -2000, y: -100, width: 40, height: 22), display: left.frame))
+        let refined = Grounding.refineRegion(around: CGRect(x: -2555, y: -175, width: 20, height: 20), display: left.frame)
+        #expect(left.frame.contains(refined))
+        #expect(Grounding.region(of: CGRect(x: -2400, y: -150, width: 40, height: 20), in: left.frame) == "top left")
+
+        // DisplayInfo hit/overlap queries across mixed positive and negative origins.
+        let layout = EyesGeometry.displayLayout(displays: displays, capturedID: left.id, frontWindowDisplayID: left.id)
+        #expect(EyesGeometry.displayContaining(point: CGPoint(x: -10, y: 0), in: layout)?.id == 2)
+        #expect(EyesGeometry.displayContaining(point: CGPoint(x: 0, y: 0), in: layout)?.id == 1)
+        #expect(EyesGeometry.displayContaining(point: CGPoint(x: 1600, y: -50), in: layout)?.id == 3)
+        #expect(EyesGeometry.displayContaining(point: CGPoint(x: 9999, y: 9999), in: layout) == nil)
+        #expect(EyesGeometry.displayHolding(rect: CGRect(x: -100, y: 100, width: 500, height: 300), in: layout)?.id == 1)
+    }
 }
 
 @Suite struct WindowCaptureSizeTests {
