@@ -102,6 +102,8 @@ public actor Pilot {
     private var locateHandedOver = false
     /// The done condition that check was about, so the plan's end can ask once more whether the screen shows it now.
     private var failedCondition: String?
+    /// The display `failedCondition` was checked on, so the plan's end checks that same display.
+    private var failedDisplay: Int?
     /// The say text of a contingency branch that ran for the step in progress. Held like the plan's own say steps and
     /// reported only once the retried step was seen to work (`finished`).
     private var branchSaid: String?
@@ -604,8 +606,9 @@ public actor Pilot {
     /// the focus. `place` is that same reading, for the check before typing at the focus (`plannedOn`, `decidedFocus`):
     /// the Brain and the check never go by two readings the focus moved between.
     private func brainObservation(after: ContinuousClock.Instant?,
-                                  detail: FrameDetail) async -> (observation: Observation, place: Focus)? {
-        guard var observation = try? await ports.eyes.observe(after: after, detail: detail) else { return nil }
+                                  detail: FrameDetail,
+                                  display: Int? = nil) async -> (observation: Observation, place: Focus)? {
+        guard var observation = try? await ports.eyes.observe(after: after, detail: detail, display: display) else { return nil }
         let accessibility = ports.accessibility
         observation.elements = await accessibility.summary(limit: 120)
         if observation.app == nil { observation.app = await accessibility.frontmostApp() }
@@ -618,13 +621,14 @@ public actor Pilot {
     /// Starts the next Brain turn on the task's session (opening one for the first turn, after a dead turn closed the
     /// last, or when the last broke between turns) and starts reading it. The turn gets the whole history: the
     /// session sends what it hasn't sent.
-    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?) async throws -> TurnFeed {
+    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?,
+                           display: Int? = nil) async throws -> TurnFeed {
         guard turns < settings.maxTurns else {
             throw LimitReached(message: "Stopped after \(settings.maxTurns) Brain turns.")
         }
         emit(.state(.planning))
         let mark = markNow
-        let looked = await brainObservation(after: lastAction, detail: detail)
+        let looked = await brainObservation(after: lastAction, detail: detail, display: display)
         let observation = looked?.observation
         // The turn's steps are decided on this look. Its window frame is read alongside, off the request's path.
         turnLook = nil
@@ -677,32 +681,39 @@ public actor Pilot {
         var unmet: String?
         /// The done condition behind `unmet`: asked once more on a fresh screen when the plan ends.
         var unmetCondition: String?
+        /// The display `unmetCondition` was checked on.
+        var unmetDisplay: Int?
+        /// The explicit display of the last step that ran in this turn, so a `more: true` continuation looks there.
+        var lastStepDisplay: Int?
 
         while true {
             try checkTime()
-            let replan: (reason: String, look: Bool)
+            let replan: (reason: String, look: Bool, display: Int?)
             let turn = current
             switch try await waitOn(turn, { try await turn.item(at: index, until: $0) }) {
             case .end(let turnReply, let more):
                 if let said = turnSaid { reply = said } else if let turnReply { reply = turnReply }
                 guard more else {
-                    return try await finished(reply, verified: verified, unmet: unmet, condition: unmetCondition)
+                    return try await finished(reply, verified: verified, unmet: unmet, condition: unmetCondition,
+                                              display: unmetDisplay)
                 }
                 // A claim nothing saw on screen isn't carried into the next turn, which starts verified.
                 if !verified { reply = nil }
                 // The Brain asked for another look once these steps verified: a continuation turn on the new screen.
                 turnSaid = nil
                 emit(.note("Looking again"))
-                current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort)
+                current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort,
+                                              display: lastStepDisplay)
                 plans += 1
                 userDirected = false
                 index = 0
+                lastStepDisplay = nil
                 verified = unmet == nil
                 continue
             case .failed(let reason):
                 // The turn died: nothing it sent that hasn't run yet will run.
                 history.append("The plan broke off: \(reason)")
-                replan = (reason, false)
+                replan = (reason, false, nil)
                 locateAsk = false
             case .step(let step):
                 try checkLimits()
@@ -710,6 +721,8 @@ public actor Pilot {
                 emit(.state(.acting))
                 doneCheckFailed = false
                 failedCondition = nil
+                failedDisplay = nil
+                lastStepDisplay = step.display
                 switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
                 case .done:
                     emit(.stepFinished(index: index))
@@ -725,6 +738,7 @@ public actor Pilot {
                     if confirmed == true || ![.say, .point, .wait].contains(step.kind) {
                         unmet = nil
                         unmetCondition = nil
+                        unmetDisplay = nil
                     }
                     index += 1
                     continue
@@ -735,16 +749,18 @@ public actor Pilot {
                     verified = true
                     unmet = nil
                     unmetCondition = nil
+                    unmetDisplay = nil
                     index += 1
                     continue
                 case .declined:
                     return stopped()
                 case .replan(let reason, let look), .blocked(let reason, let look):
                     history.append("Problem at \"\(step.summary)\": \(reason)")
-                    replan = (reason, look)
+                    replan = (reason, look, step.display)
                     if doneCheckFailed {
                         unmet = reason
                         unmetCondition = failedCondition
+                        unmetDisplay = failedDisplay
                     }
                 }
             }
@@ -779,10 +795,11 @@ public actor Pilot {
                 emit(.note("Plan updated"))
             }
             current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
-                                          effort: effort)
+                                          effort: effort, display: replan.display)
             plans += 1
             userDirected = false
             index = 0
+            lastStepDisplay = nil
             turnSaid = nil
             verified = unmet == nil
         }
@@ -795,10 +812,11 @@ public actor Pilot {
     /// After a done condition the screen didn't show (`unmet`), a turn that only answered leaves the task unfinished,
     /// unless the screen shows that `condition` now (a result that came late, or that Jev missed the first time): its
     /// reply, written after that re-plan, may still claim the result.
-    private func finished(_ reply: String?, verified: Bool, unmet: String?, condition: String?) async throws -> Outcome {
+    private func finished(_ reply: String?, verified: Bool, unmet: String?, condition: String?,
+                          display: Int? = nil) async throws -> Outcome {
         var verified = verified
         if let unmet {
-            guard let condition, try await holdsNow(condition) else {
+            guard let condition, try await holdsNow(condition, display: display) else {
                 if reply != nil { emit(.note("The reply isn't reported: the screen never showed the result")) }
                 return .failed("Couldn't finish: \(unmet)")
             }
@@ -815,10 +833,10 @@ public actor Pilot {
     }
 
     /// One look on a fresh screen at whether `condition` holds: no waiting, no re-fire.
-    private func holdsNow(_ condition: String) async throws -> Bool {
+    private func holdsNow(_ condition: String, display: Int? = nil) async throws -> Bool {
         try await waitIfPaused()
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance, display: display)
         let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
         usage = usage + verdict.usage
         return (verdict.done ?? 0) >= settings.doneThreshold
@@ -855,7 +873,7 @@ public actor Pilot {
         var result = try await attempt(step, userDirected: userDirected, explicitOnly: explicitOnly)
         guard case .blocked = result else { return result }
 
-        if !step.unless.isEmpty, let branch = try await matchingContingency(step.unless) {
+        if !step.unless.isEmpty, let branch = try await matchingContingency(step.unless, display: step.display) {
             emit(.note("Unless \(branch.when)"))
             history.append("Blocked at \"\(step.summary)\"; \(branch.when)")
             /// The branch's say text. With steps that act, it is held for the plan's end like the plan's own
@@ -864,8 +882,10 @@ public actor Pilot {
             var said: String?
             for branchStep in branch.steps {
                 try checkLimits()
+                var effectiveStep = branchStep
+                if effectiveStep.display == nil { effectiveStep.display = step.display }
                 // Screen content chose this branch, so its risky steps always need an explicit OK.
-                switch try await attempt(branchStep, userDirected: false, explicitOnly: true) {
+                switch try await attempt(effectiveStep, userDirected: false, explicitOnly: true) {
                 case .done:
                     history.append("Done: \(branchStep.summary)")
                     if branchStep.kind != .say { workedSteps.append(branchStep.summary) }
@@ -973,13 +993,13 @@ public actor Pilot {
     }
 
     /// The first of `contingencies` whose condition Jev sees as true, checked together on one fresh frame.
-    private func matchingContingency(_ contingencies: [Contingency]) async throws -> Contingency? {
+    private func matchingContingency(_ contingencies: [Contingency], display: Int? = nil) async throws -> Contingency? {
         try await waitIfPaused()
         try checkTime()
         let mark = pauseCount
         let start = ContinuousClock.now
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance, display: display)
         saw(observation.app, mark: mark)
         let observed = ContinuousClock.now
         let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
@@ -1012,13 +1032,14 @@ public actor Pilot {
             return .done
         case .wait:
             return try await waitUntil(step.doneWhen, timeout: settings.waitTimeout,
-                                       failure: "Waited too long for \(step.doneWhen ?? "the screen")")
+                                       failure: "Waited too long for \(step.doneWhen ?? "the screen")",
+                                       display: step.display)
         case .scroll:
             // A pane named ("the sidebar", "the message list") is found like a click's target and scrolled there. Not
             // found, the front window's middle scrolls: the pane under the pointer isn't the one the step named.
             if let target = step.target,
                let result = try await targetedScroll(step, target: target, explicitOnly: explicitOnly) { return result }
-            if let problem = try await readyUnaimed(focusMatters: false) { return problem }
+            if let problem = try await readyUnaimed(focusMatters: false, display: step.display) { return problem }
             let mark = checkMark
             let front = await ports.accessibility.frontmostApp()
             // A risky step, or a sensitive app's window or focus where it lands, needs an OK first (`fireUnaimed`).
@@ -1031,7 +1052,7 @@ public actor Pilot {
             // Its doneWhen is checked like any acting step's (without one, this only settles).
             return try await verifyDone(step, refire: nil)
         case .openApp:
-            if let problem = try await readyUnaimed(focusMatters: false) { return problem }
+            if let problem = try await readyUnaimed(focusMatters: false, display: step.display) { return problem }
             let mark = checkMark
             let app = step.app ?? ""
             let front = await ports.accessibility.frontmostApp()
@@ -1063,7 +1084,7 @@ public actor Pilot {
     /// a different number of them.
     private func keyStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
-        if let problem = try await readyUnaimed(focusMatters: true) { return problem }
+        if let problem = try await readyUnaimed(focusMatters: true, display: step.display) { return problem }
         var mark = checkMark
         let deletes = SafetyRules.deletes(chord)
         // Keys go to the keyboard focus, as typing does, which may be in another app's menu or panel (its status item's)
@@ -1118,7 +1139,7 @@ public actor Pilot {
             } catch is Interrupted {
                 // Paused or held before the key went down: the screen is checked again (the same app still in front,
                 // the focus where it was), then the chord is judged again.
-                switch try await reobserve(app: front, focusMatters: true) {
+                switch try await reobserve(app: front, focusMatters: true, display: step.display) {
                 case .problem(let result): return result
                 case .ready(let fresh): mark = fresh
                 }
@@ -1193,7 +1214,8 @@ public actor Pilot {
                 guard let doneWhen = step.doneWhen else { return .done }
                 // Teach mode: the user does it; wait for the screen to show it.
                 emit(.state(.waiting))
-                return try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4, failure: "Waited for you to \(step.summary)")
+                return try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4,
+                                           failure: "Waited for you to \(step.summary)", display: step.display)
             }
 
             let label = located.element?.label ?? located.pointLabel
@@ -1541,7 +1563,7 @@ public actor Pilot {
             // Typing at the focus: what the focus is, and the app it is in, are read where the text will go, once a
             // check after any pause found the focus where it was (`readyUnaimed`). It goes where the step was decided
             // (`decidedFocus`): another field, conversation or app since, while the Brain planned, re-plans (`drifted`).
-            if let problem = try await readyUnaimed(focusMatters: true) { return problem }
+            if let problem = try await readyUnaimed(focusMatters: true, display: step.display) { return problem }
             pauseMark = checkMark
             app = await ports.accessibility.frontmostApp()
             field = await ports.accessibility.focusedElement()
@@ -1773,7 +1795,7 @@ public actor Pilot {
             let mark = pauseCount
             let start = ContinuousClock.now
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .look)
+            let observation = try await ports.eyes.observe(after: lastAction, detail: .look, display: step.display)
             let observed = ContinuousClock.now
             let display = observation.frame.displayFrame
             // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
@@ -2191,7 +2213,7 @@ public actor Pilot {
             let mark = pauseCount
             let start = ContinuousClock.now
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance, display: step.display)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
@@ -2226,11 +2248,13 @@ public actor Pilot {
             }
             doneCheckFailed = true
             failedCondition = doneWhen
+            failedDisplay = step.display
             return .replan("Did \"\(step.summary)\", but \"\(doneWhen)\" didn't happen (outcome unknown).")
         }
     }
 
-    private func waitUntil(_ condition: String?, timeout: Duration, failure: String) async throws -> StepResult {
+    private func waitUntil(_ condition: String?, timeout: Duration, failure: String,
+                           display: Int? = nil) async throws -> StepResult {
         guard let condition else {
             try await Task.sleep(for: .seconds(1))
             return .done
@@ -2240,7 +2264,7 @@ public actor Pilot {
             try await waitIfPaused()
             let mark = pauseCount
             let start = ContinuousClock.now
-            let observation = try await ports.eyes.observe(after: nil, detail: .glance)
+            let observation = try await ports.eyes.observe(after: nil, detail: .glance, display: display)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
@@ -2257,6 +2281,7 @@ public actor Pilot {
         }
         doneCheckFailed = true
         failedCondition = condition
+        failedDisplay = display
         return .replan(failure)
     }
 
@@ -2487,7 +2512,7 @@ public actor Pilot {
                 report(Self.timingKind(step), act: lastActDuration)
                 return nil
             } catch is Interrupted {
-                switch try await reobserve(app: app, focusMatters: focusMatters) {
+                switch try await reobserve(app: app, focusMatters: focusMatters, display: step.display) {
                 case .problem(let result): return result
                 case .ready(let fresh): mark = fresh
                 }
@@ -2506,12 +2531,12 @@ public actor Pilot {
     /// made what the Pilot knew stale since its last check of the screen, it checks again (`reobserve`) against the app
     /// the task is in. Looks of other kinds since (a verify poll, the Brain's) don't stand in for that check. Returns why
     /// the step can't go on, or nil when it may.
-    private func readyUnaimed(focusMatters: Bool) async throws -> StepResult? {
+    private func readyUnaimed(focusMatters: Bool, display: Int? = nil) async throws -> StepResult? {
         try await waitIfPaused()
         // A check since the pause, for a scroll, found the focus moved or couldn't tell.
         if focusMatters, let doubt = focusDoubt { return .replan(doubt, look: true) }
         guard checkMark != pauseCount else { return nil }
-        if case .problem(let result) = try await reobserve(app: taskApp, focusMatters: focusMatters) { return result }
+        if case .problem(let result) = try await reobserve(app: taskApp, focusMatters: focusMatters, display: display) { return result }
         return nil
     }
 
@@ -2732,7 +2757,7 @@ public actor Pilot {
     /// Once the Pilot's last action had settled unread when it went stale (`Known.unsettled`), nothing says what was
     /// there before: a dialog or an error blocks, and a key or typing re-plans. A step that doesn't care about the focus
     /// (a scroll) goes ahead, but a moved or unknown focus is kept for the next key or typing (`focusDoubt`).
-    private func reobserve(app: AppInfo?, focusMatters: Bool) async throws -> Reobserved {
+    private func reobserve(app: AppInfo?, focusMatters: Bool, display: Int? = nil) async throws -> Reobserved {
         let before = known ?? Known(inTheWay: inTheWay, focus: focus, unsettled: unsettled)
         var loadingSince: ContinuousClock.Instant?
         while true {
@@ -2741,7 +2766,7 @@ public actor Pilot {
             let mark = pauseCount
             let start = ContinuousClock.now
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance, display: display)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(screen: true), in: observation)
             let answered = ContinuousClock.now

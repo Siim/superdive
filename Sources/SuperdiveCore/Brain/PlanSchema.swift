@@ -42,6 +42,10 @@ public enum PlanSchema {
                 "description": "drag: 2 to 32 [x,y] points in the attached screenshot's pixels.",
                 "items": ["type": "array", "minItems": 2, "maxItems": 2, "items": ["type": "number"]] as [String: Any],
             ] as [String: Any],
+            "display": [
+                "type": ["integer", "null"],
+                "description": "1-based display index from the Displays layout to capture for this step, or null to follow the frontmost window.",
+            ] as [String: Any],
         ]
         if !nested {
             properties["unless"] = [

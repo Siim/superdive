@@ -14,6 +14,12 @@ public protocol Eyes: Sendable {
     /// The newest observation whose frame was captured strictly after `after` (any frame when nil).
     /// Waits for a new frame when the latest one is too old. `Observation.elements` is left empty.
     func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation
+    /// Like `observe(after:detail:)`, directing capture to `display` (1-based display index or display ID) when non-nil,
+    /// or following the frontmost window automatically when nil.
+    func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation
+    /// Switches capture to `display` (1-based display index or display ID), or returns to automatic frontmost-window
+    /// tracking when nil.
+    func switchDisplay(to display: Int?) async throws
     /// Returns once the screen stops changing after `after`, or when `timeout` passes. Never throws for a timeout.
     func settle(after: ContinuousClock.Instant, timeout: Duration) async throws
     /// A sharper crop of `region` (global points) cut from the native-resolution buffer of the newest frame,
@@ -21,6 +27,15 @@ public protocol Eyes: Sendable {
     func crop(_ region: CGRect) async throws -> Frame
     /// Whether anything inside `region` (global points; nil means anywhere) changed in frames after `sequence`.
     func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool
+}
+
+extension Eyes {
+    public func switchDisplay(to display: Int?) async throws {}
+
+    public func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {
+        try await switchDisplay(to: display)
+        return try await observe(after: after, detail: detail)
+    }
 }
 
 /// Accessibility reads, bounded by short messaging timeouts. Implemented in SuperdiveMac.

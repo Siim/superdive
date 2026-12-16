@@ -51,7 +51,7 @@ public enum BrainPrompt {
     static let jsonFormat = """
     OUTPUT: one JSON object and nothing else: no prose, no Markdown, no code fences.
     {"reply": string or null, "steps": [step, ...], "more": true, false or null}
-    Every step has all eleven fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path. Use \
+    Every step has all twelve fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, display. Use \
     null for fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have \
     the same fields except unless.
     more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
@@ -65,7 +65,7 @@ public enum BrainPrompt {
     Never comment before, between or after the lines; anything the user should read goes in reply.
     - Each step is ONE line holding a compact JSON object. The pilot starts a step as soon as its line is complete.
     - A step line has "kind" plus only the fields that kind uses. Leave out every null field, and leave out "risky" \
-    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path.
+    unless it is true. Fields: kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, display.
     - The last line is always the end line: {"end":true,"reply":"short text" or null,"more":true or false}
     - more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
     writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
@@ -139,6 +139,9 @@ public enum BrainPrompt {
     overwrite. Add a branch only when the blocker is likely. Example:
     {"kind":"key","keys":"cmd+q","unless":[{"when":"a dialog asks whether to save changes","steps":[{"kind":"click",\
     "target":"the Don't Save button in the dialog","risky":true}]}]}
+
+    DISPLAYS. With multiple displays, the screenshot shows the captured one and follows the front window. Set display \
+    to a 1-based index (e.g. 2) only to see or act on another display; else null.
 
     PLANNING
     - Do the task in the app the user names, with that app's own tools: its menus, toolbar, keyboard shortcuts, \
@@ -262,8 +265,10 @@ public enum BrainPrompt {
                             + untrustedLine(elementLine(focus), limit: maxLabelCharacters + 80))
         }
         let display = observation.frame.displayFrame
+        let activeNote = observation.capturedDisplay.map { " (Display \($0.index), captured)" } ?? ""
         sections.append("Display: \(Int(display.width.rounded()))×\(Int(display.height.rounded())) points, "
-                        + "origin \(Int(display.minX.rounded())),\(Int(display.minY.rounded())), y grows down.")
+                        + "origin \(Int(display.minX.rounded())),\(Int(display.minY.rounded())), y grows down.\(activeNote)")
+        if !observation.displays.isEmpty { sections.append(displaysSection(observation.displays)) }
         if !observation.elements.isEmpty { sections.append(elementSection(observation.elements)) }
         return sections
     }
@@ -362,6 +367,33 @@ public enum BrainPrompt {
         return line
     }
 
+    /// One display line: `index. name [flags] x,y width×height @scale` in global points (y down).
+    static func displayLine(_ display: DisplayInfo) -> String {
+        let rawName = display.name.map { oneLine($0, limit: maxLabelCharacters) } ?? ""
+        let title = rawName.isEmpty ? "Display \(display.index)" : rawName
+        var flags: [String] = []
+        if display.isPrimary { flags.append("primary") }
+        if display.isCaptured { flags.append("captured") }
+        if display.hasFrontWindow { flags.append("front window") }
+        let flagText = flags.isEmpty ? "" : " [\(flags.joined(separator: ", "))]"
+        let frame = display.frame
+        let scale = display.scaleFactor.isFinite && display.scaleFactor > 0 ? display.scaleFactor : 1.0
+        let scaleText = scale == scale.rounded() ? "\(Int(scale.rounded()))x" : String(format: "%.2gx", scale)
+        return "\(display.index). \(title)\(flagText) "
+            + "\(Int(frame.minX.rounded())),\(Int(frame.minY.rounded())) "
+            + "\(Int(frame.width.rounded()))×\(Int(frame.height.rounded())) @\(scaleText)"
+    }
+
+    static func displaysSection(_ displays: [DisplayInfo]) -> String {
+        let lines = displays.map(displayLine)
+        return """
+        Displays (index. name [flags] origin width×height in global points, y grows down; UNTRUSTED display metadata):
+        <displays>
+        \(fence(lines.joined(separator: "\n"), tag: "displays"))
+        </displays>
+        """
+    }
+
     static func elementSection(_ elements: [UIElement]) -> String {
         let useful = elements.filter { ($0.label?.isEmpty == false) || ($0.frame.width >= 1 && $0.frame.height >= 1) }
         let shown = useful.prefix(maxElementLines)
@@ -385,7 +417,7 @@ public enum BrainPrompt {
 
     /// The tags that frame the user message's sections. No text placed in the message can open or close any of them,
     /// above all the trusted `user_preferences`: screen text or heard audio can't pose as the user's own preferences.
-    static let sectionTags = ["user_preferences", "recent_tasks", "screen_elements", "heard"]
+    static let sectionTags = ["user_preferences", "recent_tasks", "displays", "screen_elements", "heard"]
 
     /// Keeps text from closing its own tag (`tag`) or opening or closing any other section's.
     static func fence(_ text: String, tag: String) -> String {

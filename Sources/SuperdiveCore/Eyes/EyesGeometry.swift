@@ -56,11 +56,17 @@ public struct DisplayDescriptor: Sendable, Equatable {
     /// Global CoreGraphics points (origin top-left of main display, y down).
     public var frame: CGRect
     public var isMain: Bool
+    /// Backing pixel scale factor (e.g. 2.0 for Retina, 1.0 for non-Retina).
+    public var scaleFactor: Double
+    /// Human-readable display name, when known.
+    public var name: String?
 
-    public init(id: UInt32, frame: CGRect, isMain: Bool) {
+    public init(id: UInt32, frame: CGRect, isMain: Bool, scaleFactor: Double = 1.0, name: String? = nil) {
         self.id = id
         self.frame = frame
         self.isMain = isMain
+        self.scaleFactor = scaleFactor
+        self.name = name
     }
 }
 
@@ -351,7 +357,185 @@ public enum EyesGeometry {
         )
     }
 
-    // MARK: - Display Selection
+    // MARK: - Display Selection & Layout
+
+    /// Aligns a display mode's pixel dimensions with the display's logical `displayBounds` orientation
+    /// (handles 90°/270° rotated portrait displays whose `CGDisplayMode` reports unrotated pixel dimensions).
+    public static func orientedPixelSize(modePixelSize: CGSize, displayBounds: CGRect) -> CGSize {
+        let pw = max(2.0, Double(modePixelSize.width))
+        let ph = max(2.0, Double(modePixelSize.height))
+        let bw = Double(displayBounds.width)
+        let bh = Double(displayBounds.height)
+        if bw > 0, bh > 0, bw != bh, pw != ph, (bw > bh) != (pw > ph) {
+            return CGSize(width: ph, height: pw)
+        }
+        return CGSize(width: pw, height: ph)
+    }
+
+    /// Computes backing pixel scale from a display mode's pixel/point widths (orientation-independent),
+    /// falling back to `displayBounds.width` and then `1.0`.
+    public static func backingScaleFactor(
+        modePixelWidth: Int,
+        modePointWidth: Int,
+        displayBounds: CGRect
+    ) -> Double {
+        if modePixelWidth > 0, modePointWidth > 0 {
+            let scale = Double(modePixelWidth) / Double(modePointWidth)
+            if scale.isFinite && scale > 0 { return scale }
+        }
+        if modePixelWidth > 0, displayBounds.width > 0 {
+            let scale = Double(modePixelWidth) / Double(displayBounds.width)
+            if scale.isFinite && scale > 0 { return scale }
+        }
+        return 1.0
+    }
+
+    /// Orders displays stably: primary first, then left-to-right (`minX`), top-to-bottom (`minY`), and `id`.
+    public static func orderedDisplays(_ displays: [DisplayDescriptor]) -> [DisplayDescriptor] {
+        displays.sorted { lhs, rhs in
+            if lhs.isMain != rhs.isMain { return lhs.isMain }
+            if lhs.frame.minX != rhs.frame.minX { return lhs.frame.minX < rhs.frame.minX }
+            if lhs.frame.minY != rhs.frame.minY { return lhs.frame.minY < rhs.frame.minY }
+            return lhs.id < rhs.id
+        }
+    }
+
+    /// Builds the ordered 1-based multi-display layout (`[DisplayInfo]`) with primary, captured and front-window flags.
+    public static func displayLayout(
+        displays: [DisplayDescriptor],
+        capturedID: UInt32?,
+        frontWindowDisplayID: UInt32? = nil
+    ) -> [DisplayInfo] {
+        let ordered = orderedDisplays(displays)
+        return ordered.enumerated().map { offset, display in
+            let scale = display.scaleFactor.isFinite && display.scaleFactor > 0 ? display.scaleFactor : 1.0
+            return DisplayInfo(
+                id: display.id,
+                index: offset + 1,
+                name: display.name,
+                frame: display.frame,
+                scaleFactor: scale,
+                isPrimary: display.isMain,
+                isCaptured: capturedID.map { $0 == display.id } ?? false,
+                hasFrontWindow: frontWindowDisplayID.map { $0 == display.id } ?? false
+            )
+        }
+    }
+
+    /// Resolves an integer display selector (`target`: 1-based index in `orderedDisplays`, or raw display ID fallback).
+    public static func resolveDisplay(
+        target: Int,
+        in displays: [DisplayDescriptor]
+    ) -> DisplayDescriptor? {
+        guard target > 0, !displays.isEmpty else { return nil }
+        let ordered = orderedDisplays(displays)
+        if target >= 1, target <= ordered.count {
+            return ordered[target - 1]
+        }
+        return ordered.first(where: { Int($0.id) == target })
+    }
+
+    /// Resolves an integer display selector (`target`: 1-based `DisplayInfo.index`, or raw `DisplayInfo.id` fallback).
+    public static func resolveDisplay(
+        target: Int,
+        in displays: [DisplayInfo]
+    ) -> DisplayInfo? {
+        guard target > 0, !displays.isEmpty else { return nil }
+        if let byIndex = displays.first(where: { $0.index == target }) {
+            return byIndex
+        }
+        return displays.first(where: { Int($0.id) == target })
+    }
+
+    /// Picks the display overlapping most of `rect` (global CG points), breaking ties by centre containment.
+    public static func displayHolding(
+        rect: CGRect,
+        in displays: [DisplayDescriptor]
+    ) -> DisplayDescriptor? {
+        guard !displays.isEmpty else { return nil }
+        let standardized = rect.standardized
+        let center = CGPoint(x: standardized.midX, y: standardized.midY)
+
+        var bestDisplay: DisplayDescriptor?
+        var bestArea: CGFloat = 0
+
+        for display in displays {
+            let overlap = display.frame.intersection(standardized)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea {
+                bestArea = area
+                bestDisplay = display
+            } else if area == bestArea, area > 0, display.frame.contains(center) {
+                bestDisplay = display
+            }
+        }
+
+        if let bestDisplay {
+            return bestDisplay
+        }
+        return displays.first(where: { $0.frame.contains(center) })
+    }
+
+    /// Picks the `DisplayInfo` overlapping most of `rect` (global CG points), breaking ties by centre containment.
+    public static func displayHolding(
+        rect: CGRect,
+        in displays: [DisplayInfo]
+    ) -> DisplayInfo? {
+        guard !displays.isEmpty else { return nil }
+        let standardized = rect.standardized
+        let center = CGPoint(x: standardized.midX, y: standardized.midY)
+
+        var bestDisplay: DisplayInfo?
+        var bestArea: CGFloat = 0
+
+        for display in displays {
+            let overlap = display.frame.intersection(standardized)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea {
+                bestArea = area
+                bestDisplay = display
+            } else if area == bestArea, area > 0, display.frame.contains(center) {
+                bestDisplay = display
+            }
+        }
+
+        if let bestDisplay {
+            return bestDisplay
+        }
+        return displays.first(where: { $0.frame.contains(center) })
+    }
+
+    /// Picks the `DisplayInfo` containing `point` (global CG points), or nil when outside every display.
+    public static func displayContaining(
+        point: CGPoint,
+        in displays: [DisplayInfo]
+    ) -> DisplayInfo? {
+        displays.first(where: { $0.frame.contains(point) })
+    }
+
+    /// Picks the display holding the topmost normal-layer on-screen window of `frontmostPID`, ignoring `ownPID`.
+    /// Returns nil when `frontmostPID` is nil, equals `ownPID`, or has no on-screen normal-layer window on any display.
+    public static func frontWindowDisplay(
+        frontmostPID: Int32?,
+        ownPID: Int32,
+        windows: [WindowDescriptor],
+        displays: [DisplayDescriptor]
+    ) -> DisplayDescriptor? {
+        guard !displays.isEmpty, let pid = frontmostPID, pid != ownPID else {
+            return nil
+        }
+
+        guard let frontWindow = windows.first(where: {
+            $0.isOnScreen && $0.ownerPID == pid && $0.layer == 0
+                && $0.frame.width >= 1 && $0.frame.height >= 1
+        }) else {
+            return nil
+        }
+
+        return displayHolding(rect: frontWindow.frame, in: displays)
+    }
 
     /// Picks the display that holds the topmost normal-layer window of `frontmostPID`,
     /// ignoring Superdive's own windows (`ownPID`) and falling back to the main display.
@@ -363,41 +547,22 @@ public enum EyesGeometry {
     ) -> DisplayDescriptor? {
         guard !displays.isEmpty else { return nil }
         let mainDisplay = displays.first(where: \.isMain) ?? displays[0]
+        return frontWindowDisplay(frontmostPID: frontmostPID, ownPID: ownPID, windows: windows, displays: displays) ?? mainDisplay
+    }
 
-        guard let pid = frontmostPID, pid != ownPID else {
-            return mainDisplay
+    /// Resolves the display to capture: explicit `target` (1-based index in `orderedDisplays` or raw display ID)
+    /// when provided and present, otherwise the display holding the frontmost app's topmost normal-layer window
+    /// (ignoring `ownPID`), falling back to the primary display.
+    public static func resolveTargetDisplay(
+        target: Int?,
+        frontmostPID: Int32?,
+        ownPID: Int32,
+        windows: [WindowDescriptor],
+        displays: [DisplayDescriptor]
+    ) -> DisplayDescriptor? {
+        if let target, let resolved = resolveDisplay(target: target, in: displays) {
+            return resolved
         }
-
-        guard let frontWindow = windows.first(where: {
-            $0.isOnScreen && $0.ownerPID == pid && $0.layer == 0
-                && $0.frame.width >= 1 && $0.frame.height >= 1
-        }) else {
-            return mainDisplay
-        }
-
-        let windowRect = frontWindow.frame.standardized
-        let windowCenter = CGPoint(x: windowRect.midX, y: windowRect.midY)
-
-        var bestDisplay: DisplayDescriptor?
-        var bestArea: CGFloat = 0
-
-        for display in displays {
-            let overlap = display.frame.intersection(windowRect)
-            guard !overlap.isNull else { continue }
-            let area = overlap.width * overlap.height
-            if area > bestArea {
-                bestArea = area
-                bestDisplay = display
-            } else if area == bestArea, area > 0, display.frame.contains(windowCenter) {
-                bestDisplay = display
-            }
-        }
-
-        if let bestDisplay {
-            return bestDisplay
-        }
-
-        // If window is off-screen or only touches a display edge, fall back to display containing centre or main.
-        return displays.first(where: { $0.frame.contains(windowCenter) }) ?? mainDisplay
+        return selectDisplay(frontmostPID: frontmostPID, ownPID: ownPID, windows: windows, displays: displays)
     }
 }

@@ -46,10 +46,13 @@ public struct Step: Codable, Sendable, Equatable {
     public var at: [Double]?
     /// drag: the points to drag through, as [x, y] fractions of the turn's screenshot.
     public var path: [[Double]]?
+    /// Optional 1-based display index (from the Displays layout) or display ID to capture for this step.
+    /// Nil follows the frontmost window automatically.
+    public var display: Int?
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],
-                at: [Double]? = nil, path: [[Double]]? = nil) {
+                at: [Double]? = nil, path: [[Double]]? = nil, display: Int? = nil) {
         self.kind = kind
         self.target = target
         self.text = text
@@ -61,9 +64,10 @@ public struct Step: Codable, Sendable, Equatable {
         self.unless = unless
         self.at = at
         self.path = path
+        self.display = display
     }
 
-    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path }
+    enum CodingKeys: String, CodingKey { case kind, target, text, keys, app, direction, doneWhen, risky, unless, at, path, display }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -80,6 +84,7 @@ public struct Step: Codable, Sendable, Equatable {
         // without one (missingField), rather than making the whole step unreadable.
         at = (try? container.decodeIfPresent([Double].self, forKey: .at)) ?? nil
         path = (try? container.decodeIfPresent([[Double]].self, forKey: .path)) ?? nil
+        display = (try? container.decodeIfPresent(Int.self, forKey: .display)) ?? nil
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -95,6 +100,7 @@ public struct Step: Codable, Sendable, Equatable {
         if !unless.isEmpty { try container.encode(unless, forKey: .unless) }
         try container.encodeIfPresent(at, forKey: .at)
         try container.encodeIfPresent(path, forKey: .path)
+        try container.encodeIfPresent(display, forKey: .display)
     }
 
     /// A short human description used in the HUD, the Guard card and Jev's risk question.
@@ -278,6 +284,9 @@ extension Plan {
                 step.path = points
             } else {
                 step.path = nil
+            }
+            if let display = step.display, display <= 0 {
+                step.display = nil
             }
             result.steps.append(step)
         }
