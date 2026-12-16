@@ -250,6 +250,7 @@ public enum BrainPrompt {
                                 routeContext: RouteContext? = nil) -> String {
         var sections: [String] = []
         if taskChanged { sections.append("Task: " + untrustedLine(request.task, limit: maxTaskCharacters)) }
+        if request.isFollowUpTask, let memory = memorySection(request.memory) { sections.append(memory) }
         if case .background(let target) = request.venue { sections.append(backgroundSection(target)) }
         if let reason = reasonSection(request.replanReason, screenUnchanged: request.screenUnchanged) {
             sections.append(reason)

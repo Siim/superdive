@@ -27,6 +27,8 @@ public struct RequestScope: Sendable, Equatable {
     public var isReadOnly: Bool
     /// Whether a read-only request asks to search or find something (where typing into a search field is in scope).
     public var allowsSearchTyping: Bool
+    /// Whether a request asks to open or navigate to a site/page (where typing a URL in a browser address bar is in scope).
+    public var allowsNavigation: Bool
     /// Whether the user's words express email, form-filling or web-navigation intent (where typing an address is normal).
     public var allowsAddressTyping: Bool
     /// High-impact categories explicitly asked for by the user's words.
@@ -37,18 +39,23 @@ public struct RequestScope: Sendable, Equatable {
     public var namedCommunicationApps: Set<String>
     /// Lowercased hosts, domains and email addresses explicitly mentioned in the user's request.
     public var mentionedDestinations: Set<String>
+    /// Lowercased word tokens from the user's own request (used to recognize spoken site names like "open youtube" -> youtube.com).
+    public var requestTokens: Set<String>
 
-    public init(request: String, isReadOnly: Bool, allowsSearchTyping: Bool = false, allowsAddressTyping: Bool = false,
-                authorized: Set<ScopeImpact> = [], namedSensitiveApps: Set<String> = [],
-                namedCommunicationApps: Set<String> = [], mentionedDestinations: Set<String> = []) {
+    public init(request: String, isReadOnly: Bool, allowsSearchTyping: Bool = false, allowsNavigation: Bool = false,
+                allowsAddressTyping: Bool = false, authorized: Set<ScopeImpact> = [],
+                namedSensitiveApps: Set<String> = [], namedCommunicationApps: Set<String> = [],
+                mentionedDestinations: Set<String> = [], requestTokens: Set<String> = []) {
         self.request = request
         self.isReadOnly = isReadOnly
         self.allowsSearchTyping = allowsSearchTyping
+        self.allowsNavigation = allowsNavigation
         self.allowsAddressTyping = allowsAddressTyping
         self.authorized = authorized
         self.namedSensitiveApps = namedSensitiveApps
         self.namedCommunicationApps = namedCommunicationApps
         self.mentionedDestinations = mentionedDestinations
+        self.requestTokens = requestTokens
     }
 }
 
@@ -134,17 +141,22 @@ public enum ScopeGuard {
         }
 
         let allowsSearch = !locatorOnly && (containsAnyWord(tokens, searchWords) || padded.contains(" look up "))
+        let allowsNav = !locatorOnly && (
+            navigationPrefixes.contains(where: normalized.hasPrefix)
+                || containsAnyWord(tokens, ["navigate", "visit", "browse", "website", "url"])
+        )
         let allowsAddress = !locatorOnly && (!destinations.isEmpty || authorized.contains(.send)
-            || containsAnyWord(tokens, addressIntentWords))
+            || allowsNav || containsAnyWord(tokens, addressIntentWords))
 
         let isReadOnly = classifyReadOnly(normalized: normalized, tokens: tokens, padded: padded,
                                           locatorOnly: locatorOnly, authorized: authorized,
                                           destinations: destinations)
 
         return RequestScope(request: userText, isReadOnly: isReadOnly, allowsSearchTyping: allowsSearch,
-                            allowsAddressTyping: allowsAddress, authorized: authorized,
-                            namedSensitiveApps: namedSensitive, namedCommunicationApps: namedComms,
-                            mentionedDestinations: destinations)
+                            allowsNavigation: allowsNav, allowsAddressTyping: allowsAddress,
+                            authorized: authorized, namedSensitiveApps: namedSensitive,
+                            namedCommunicationApps: namedComms, mentionedDestinations: destinations,
+                            requestTokens: Set(tokens))
     }
 
     // MARK: Step checks
@@ -212,7 +224,7 @@ public enum ScopeGuard {
         if !userDirected, looksLikeShellCommand(text), !scope.authorized.contains(.shellCommand) {
             return ScopeDrift(impact: .shellCommand, reason: "typing a shell command wasn't requested")
         }
-        if !userDirected, let destination = exfiltrationDestination(in: text, scope: scope) {
+        if !userDirected, let destination = exfiltrationDestination(in: text, scope: scope, field: field, target: step.target) {
             return ScopeDrift(impact: .exfiltration, reason: "typing an unrequested destination (\(destination))")
         }
         let inSendApp = SendApps.matches(app?.name) || ([field?.ownerBundleID] + owners).contains(where: SendApps.matches)
@@ -222,7 +234,12 @@ public enum ScopeGuard {
         }
         if scope.isReadOnly, !userDirected {
             let search = isSearchField(field, target: step.target)
-            if !(search && scope.allowsSearchTyping) {
+            let addressBar = isAddressBar(field, target: step.target)
+            let browserNav = SendApps.isBrowser(app?.name) && scope.allowsNavigation
+            let allowed = (search && (scope.allowsSearchTyping || scope.allowsNavigation))
+                || (addressBar && (scope.allowsNavigation || scope.allowsSearchTyping))
+                || browserNav
+            if !allowed {
                 return ScopeDrift(impact: .exfiltration, reason: "typing into a field wasn't requested")
             }
         }
@@ -380,17 +397,26 @@ public enum ScopeGuard {
     }
 
     /// Returns an unrequested external URL or email address in `text` when typing it looks like exfiltration, else nil.
-    public static func exfiltrationDestination(in text: String, scope: RequestScope) -> String? {
+    public static func exfiltrationDestination(in text: String, scope: RequestScope,
+                                               field: UIElement? = nil, target: String? = nil) -> String? {
         let found = extractDestinations(from: text)
-        let unmentioned = found.filter { !scope.mentionedDestinations.contains($0) }
+        guard let anyFound = found.first else { return nil }
+
+        // Always flag obvious URL exfiltration payloads (query strings carrying sensitive keys
+        // or known exfiltration/webhook hosts), even for a mentioned host or in an address bar.
+        let lowered = text.lowercased()
+        if exfiltrationMarkers.contains(where: lowered.contains) { return anyFound }
+
+        let unmentioned = found.filter { !isMentionedDestination($0, in: scope) }
         guard let first = unmentioned.first else { return nil }
 
-        if scope.isReadOnly { return first }
+        // Navigating to a site in a browser address bar on an open/navigate/search request is normal browsing.
+        if !first.contains("@"), isAddressBar(field, target: target),
+           scope.allowsNavigation || scope.allowsSearchTyping {
+            return nil
+        }
 
-        // Even for non-read-only tasks, flag obvious URL exfiltration payloads (query strings carrying sensitive keys
-        // or known exfiltration/webhook hosts).
-        let lowered = text.lowercased()
-        if exfiltrationMarkers.contains(where: lowered.contains) { return first }
+        if scope.isReadOnly { return first }
 
         // Typing an unmentioned email address when the user's request had no email/form/send intent.
         if first.contains("@"), !scope.allowsAddressTyping { return first }
@@ -400,6 +426,17 @@ public enum ScopeGuard {
             return first
         }
         return nil
+    }
+
+    /// True when `destination` was named directly (`youtube.com`) or by its spoken site name (`"open youtube"` -> `youtube.com`).
+    private static func isMentionedDestination(_ destination: String, in scope: RequestScope) -> Bool {
+        if scope.mentionedDestinations.contains(destination) { return true }
+        guard !destination.contains("@") else { return false }
+        let labels = destination.split(separator: ".").map(String.init)
+        guard labels.count >= 2 else { return false }
+        let primary = labels[labels.count - 2]
+        let tokens = scope.requestTokens.isEmpty ? Set(tokenize(Grammar.normalize(scope.request))) : scope.requestTokens
+        return primary.count >= 2 && tokens.contains(primary)
     }
 
     private static let exfiltrationMarkers = [
@@ -447,6 +484,14 @@ public enum ScopeGuard {
         if let field, field.role == "AXSearchField" || field.subrole == "AXSearchField" { return true }
         let words = [field?.label, target].compactMap { $0 }.flatMap(tokenize)
         return words.contains { ["search", "find", "filter"].contains($0) }
+    }
+
+    /// Whether `field` or `target` is a browser's address / URL bar.
+    public static func isAddressBar(_ field: UIElement?, target: String?) -> Bool {
+        let hints = Pilot.addressBarLabels + ["address bar", "url bar", "location bar"]
+        return [field?.label, target].compactMap { $0?.lowercased() }.contains { label in
+            hints.contains(where: label.contains)
+        }
     }
 
     // MARK: Sensitive & communication app matching
@@ -730,6 +775,9 @@ public enum ScopeGuard {
     ]
 
     private static let searchWords: Set<String> = ["find", "search", "filter", "locate"]
+    private static let navigationPrefixes: [String] = [
+        "open ", "go to ", "navigate to ", "visit ", "browse to ", "launch ", "head to ",
+    ]
     private static let addressIntentWords: Set<String> = [
         "email", "mail", "address", "url", "link", "website", "site", "browser", "navigate", "visit", "fill",
         "contact", "recipient", "login", "sign", "invite", "send", "forward",

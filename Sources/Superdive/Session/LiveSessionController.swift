@@ -531,9 +531,7 @@ final class LiveSessionController: SessionController {
     func setMicMuted(_ muted: Bool) {
         if muted {
             voice.cutOff()
-            recentLifecycle.micMuted()
             if listener.stop() { listeningEnded() }
-            invalidateWarmSession()
         } else {
             startListening()
         }
@@ -1496,7 +1494,7 @@ final class LiveSessionController: SessionController {
                 reviewPlace = place
                 let paymentExplicit = place?.isPaymentPage == true && SafetyRules.mayConfirmPayment(step: step, label: nil)
                 let shown = ReviewGate.shownMode(mode, paused: watch.paused,
-                                                 corrected: !corrections.isEmpty || isContinuationTask,
+                                                 corrected: !corrections.isEmpty,
                                                  forceExplicit: paymentExplicit)
                 confirmMode = shown
                 let asked = ShownReview(number: number, step: step, app: front)

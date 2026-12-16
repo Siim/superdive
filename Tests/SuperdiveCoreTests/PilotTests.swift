@@ -619,10 +619,23 @@ import Testing
         #expect(rig.hands.actions.get().count == 1)
     }
 
-    @Test func brainPlannedReturnIsRisky() async {
-        let rig = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
-        _ = await rig.run("send what I wrote to the team")
-        #expect(rig.guardian.modes.get() == [.countdown(.seconds(3))])
+    @Test func brainPlannedReturnIsRiskyInChatAndBrowsersButNotNativeEditors() async {
+        // In a chat app or browser webpage, a Brain-planned Return counts as a send and uses countdown.
+        let chat = AppInfo(name: "Messages", bundleID: "com.apple.MobileSMS", pid: 9)
+        let chatRig = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
+        chatRig.eyes.app.set(chat)
+        chatRig.ax.front.set(chat)
+        _ = await chatRig.run("send what I wrote to the team")
+        #expect(chatRig.guardian.modes.get() == [.countdown(.seconds(3))])
+
+        // In a native non-chat app (Sketch, Notes, TextEdit), pressing Return confirms a field without nagging.
+        let sketch = AppInfo(name: "Sketch", bundleID: "com.bohemiancoding.sketch3", pid: 12)
+        let sketchRig = PilotRig(plans: [Plan(steps: [Step(kind: .key, keys: "return")])]) { $0.approval = .countdown(seconds: 3) }
+        sketchRig.eyes.app.set(sketch)
+        sketchRig.ax.front.set(sketch)
+        #expect(await sketchRig.run("set width to 200 in Sketch") == .done(nil))
+        #expect(sketchRig.guardian.modes.get().isEmpty)
+        #expect(sketchRig.hands.actions.get() == [.keys(KeyChord(key: "return"))])
     }
 
     /// Return in a browser's own address bar loads the URL typed there: no card (live: "Needs you: Press return" after
@@ -654,7 +667,7 @@ import Testing
         #expect(await returnPressed(with: unnamed).asked == [.countdown(.seconds(3))])
     }
 
-    @Test func riskyStepNewInAReplanAlwaysNeedsExplicitApproval() async {
+    @Test func riskyStepNewInAReplanStillGoesThroughGuardWithCountdown() async {
         let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target == "the Missing button" ? .found(obs, x: 0.5, y: 0.5, visible: 0.1) : .found(obs, x: 0.5, y: 0.5, done: nil)
         }, plans: [
@@ -662,7 +675,7 @@ import Testing
             Plan(steps: [Step(kind: .click, target: "the Post button", risky: true)]),
         ]) { $0.approval = .countdown(seconds: 3) }
         _ = await rig.run("post my draft to the blog and tell me when")
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(3))])
     }
 
     @Test func sensitiveAppsNeedExplicitApprovalForEveryAction() async {
@@ -693,12 +706,15 @@ import Testing
     }
 
     @Test func onlyAReturnTheUserNamedOutsideChatAndMailGoesWithoutAnOK() async {
-        // Jev read "submit this with the enter key" as Return: its reading is not the user's say-so, wherever the
-        // Return goes (here a form in an app no list names).
+        // Jev read "submit this with the enter key" as Return in a browser web page: its reading is not the user's
+        // say-so, so the Guard still asks.
         let reflexes = ScriptedReflexes()
         reflexes.routeResult.set(Route(intent: .pressKeys, probability: 0.97, confidence: 0.9, keys: "return",
                                        keysProbability: 0.95, single: 0.9))
         let routed = PilotRig(reflexes: reflexes)
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 7)
+        routed.eyes.app.set(chrome)
+        routed.ax.front.set(chrome)
         routed.guardian.answer.set(false)
         #expect(await routed.run("submit this with the enter key") == .stopped("Stopped. Nothing sent."))
         #expect(routed.guardian.modes.get() == [.countdown(.seconds(5))])
@@ -1219,5 +1235,48 @@ import Testing
         #expect(await rig.run("select all and bold it") == .done(nil))
         let reminders = rig.events.get().filter { if case .reminder = $0 { true } else { false } }
         #expect(reminders.isEmpty)
+    }
+
+    @Test func browserNavigationTypingIsHandsFreeWhileExfiltrationStillGuards() async {
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 7)
+        let addressBar = UIElement(id: 1, role: "AXTextField", label: "Address and search bar",
+                                   frame: CGRect(x: 158, y: 84, width: 995, height: 24), ownerBundleID: "com.google.Chrome")
+        // Spoken "open youtube" -> cmd+l, type "youtube.com", return in Chrome needs 0 confirmations.
+        let navRig = PilotRig(plans: [Plan(steps: [
+            Step(kind: .key, keys: "cmd+l"),
+            Step(kind: .type, text: "youtube.com"),
+            Step(kind: .key, keys: "return"),
+        ])])
+        navRig.eyes.app.set(chrome)
+        navRig.ax.front.set(chrome)
+        navRig.ax.focused.set(addressBar)
+        #expect(await navRig.run("open youtube") == .done(nil))
+        #expect(navRig.guardian.modes.get().isEmpty)
+
+        // Even with a mentioned domain, an exfiltration query string (?secret=...) MUST force explicit review!
+        let exfilRig = PilotRig(plans: [Plan(steps: [
+            Step(kind: .type, text: "https://youtube.com?secret=topsecret"),
+        ])])
+        exfilRig.eyes.app.set(chrome)
+        exfilRig.ax.front.set(chrome)
+        exfilRig.ax.focused.set(addressBar)
+        exfilRig.guardian.answer.set(false)
+        #expect(await exfilRig.run("open youtube") == .stopped("Stopped. Nothing sent."))
+        #expect(exfilRig.guardian.modes.get() == [.explicit])
+    }
+
+    @Test func sketchCanvasDragDoesNotAskConfirmation() async {
+        let sketch = AppInfo(name: "Sketch", bundleID: "com.bohemiancoding.sketch3", pid: 12)
+        let drag = Step(kind: .drag, target: "the white canvas", path: [[0.3, 0.3], [0.6, 0.6]])
+        let reflexes = ScriptedReflexes { _, obs, _ in
+            // Even if Jev returns a spurious risk score on a canvas drag, Sketch doesn't move files/mail.
+            Verdict.found(obs, x: 0.5, y: 0.5, size: 0.8, risk: 0.5)
+        }
+        let rig = PilotRig(reflexes: reflexes, plans: [Plan(steps: [drag])])
+        rig.eyes.app.set(sketch)
+        rig.ax.front.set(sketch)
+        #expect(await rig.run("draw a circle in Sketch") == .done(nil))
+        #expect(rig.guardian.modes.get().isEmpty)
+        #expect(rig.hands.actions.get().count == 1)
     }
 }

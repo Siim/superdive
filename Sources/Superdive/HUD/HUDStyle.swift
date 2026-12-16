@@ -2,50 +2,52 @@ import AppKit
 import SuperdiveCore
 import SwiftUI
 
-/// HUD sizes. The strip is the Superscribe floater's: 340 × 44, fully rounded. Cards open to 16 pt corners.
+/// HUD sizes. A compact Superscribe-inspired minimal floating bar: 340 × 40, fully rounded. Cards open to 14 pt corners.
 enum HUDMetrics {
     static let stripWidth: CGFloat = 340
-    static let stripHeight: CGFloat = 44
-    static let stripRadius: CGFloat = 22
-    /// A task's HUD (strip and card) carries the step line and two or three buttons, so it runs wider than
+    static let stripHeight: CGFloat = 40
+    static let stripRadius: CGFloat = 20
+    /// A task's HUD (strip and card) carries the step line and controls, so it runs wider than
     /// the 340 pt pill used to talk or type.
     static let taskWidth: CGFloat = 400
-    static let cardRadius: CGFloat = 16
-    /// The minimized session panel: a 44 pt glass circle (the strip's height, so its radius is the strip's).
-    static let orbSize: CGFloat = 44
+    static let cardRadius: CGFloat = 14
+    /// The minimized session panel: a 40 pt glass circle (matching the strip's height).
+    static let orbSize: CGFloat = 40
     static let padding: CGFloat = 12
-    static let buttonHeight: CGFloat = 28
-    static let planRowHeight: CGFloat = 28
+    static let buttonHeight: CGFloat = 26
+    static let planRowHeight: CGFloat = 26
     static let planVisibleRows = 5
     /// The debug strip's monospaced text and its side padding. Its rows stay on one line in a task's HUD.
     static let debugFontSize: CGFloat = 10.5
     static let debugPadding: CGFloat = 14
 }
 
-/// The HUD is always dark (it sits on the HUD material), so these are the dark values of Superscribe's
-/// Theme plus the mock's status colours.
+/// Monochrome Superscribe-inspired dark glass palette: calm obsidian glass, crisp white/silver typography and
+/// ghost controls, reserving restrained semantic tones only for warnings and errors.
 enum HUDColor {
     /// Increase Contrast lifts the dimmer text so it stays legible (U8).
     static var increased: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     static let foreground = Color.white
-    static var secondary: Color { Color.white.opacity(increased ? 0.95 : 0.85) }
-    static var muted: Color { Color.white.opacity(increased ? 0.85 : 0.62) }
-    static var faint: Color { Color.white.opacity(increased ? 0.75 : 0.45) }
-    static var doneRow: Color { Color.white.opacity(increased ? 0.75 : 0.5) }
-    static let surface = Color.white.opacity(0.09)
-    static let hover = Color(.sRGB, red: 0.93, green: 0.98, blue: 1.0, opacity: 0.11)
-    static let rule = Color(.sRGB, red: 0.89, green: 0.96, blue: 0.98, opacity: 0.13)
-    static let sheen = Color.white.opacity(0.07)
-    static let tint = Color(.sRGB, red: 30 / 255, green: 32 / 255, blue: 38 / 255)
-    static let edgeTop = Color(.sRGB, red: 0.92, green: 0.98, blue: 1.0, opacity: 0.20)
-    static let edgeBottom = Color(.sRGB, red: 0.92, green: 0.98, blue: 1.0, opacity: 0.04)
+    static let primaryInk = Color(.sRGB, red: 0.07, green: 0.08, blue: 0.10)
+    static var secondary: Color { Color.white.opacity(increased ? 0.95 : 0.82) }
+    static var muted: Color { Color.white.opacity(increased ? 0.85 : 0.56) }
+    static var faint: Color { Color.white.opacity(increased ? 0.72 : 0.36) }
+    static var doneRow: Color { Color.white.opacity(increased ? 0.72 : 0.44) }
+    static let surface = Color.white.opacity(0.08)
+    static let hover = Color.white.opacity(0.14)
+    static let rule = Color.white.opacity(0.10)
+    static let sheen = Color.white.opacity(0.04)
+    static let tint = Color(.sRGB, red: 18 / 255, green: 19 / 255, blue: 22 / 255)
+    static let edgeTop = Color.white.opacity(0.16)
+    static let edgeBottom = Color.white.opacity(0.05)
 
-    static let accent = Color(.sRGB, red: 0x3D / 255, green: 0x8B / 255, blue: 1.0)
-    static let warn = Color(.sRGB, red: 1.0, green: 0xB0 / 255, blue: 0x20 / 255)
-    static let ok = Color(.sRGB, red: 0x33 / 255, green: 0xC2 / 255, blue: 0x7F / 255)
-    static let bad = Color(.sRGB, red: 1.0, green: 0x5A / 255, blue: 0x5F / 255)
-    static let idle = Color(.sRGB, red: 0xA0 / 255, green: 0xA6 / 255, blue: 0xB4 / 255)
-    static let stopText = Color(.sRGB, red: 1.0, green: 0xB3 / 255, blue: 0xB5 / 255)
+    // Minimalist monochrome active highlight (replaces bright saturated blue) and restrained status cues.
+    static let accent = Color.white.opacity(0.92)
+    static let warn = Color(.sRGB, red: 0.96, green: 0.74, blue: 0.36)
+    static let ok = Color.white.opacity(0.88)
+    static let bad = Color(.sRGB, red: 0.92, green: 0.48, blue: 0.48)
+    static let idle = Color.white.opacity(0.42)
+    static let stopText = Color.white.opacity(0.88)
 }
 
 /// The surface on top of the material: a faint diagonal sheen and a 1 pt light along the top edge that
@@ -59,8 +61,8 @@ struct HUDSurface: ViewModifier {
         content
             .background(
                 ZStack {
-                    // The mock's glass is rgba(30,32,38,.78): a dark tint keeps white text readable over bright windows.
-                    shape.fill(HUDColor.tint.opacity(contrast == .increased ? 0.85 : 0.5))
+                    // Deep obsidian tint keeps monochrome white text crisp over any window.
+                    shape.fill(HUDColor.tint.opacity(contrast == .increased ? 0.88 : 0.66))
                     LinearGradient(colors: [HUDColor.sheen, .clear], startPoint: .topLeading,
                                    endPoint: UnitPoint(x: 0.7, y: 0.9))
                         .clipShape(shape)
@@ -128,7 +130,8 @@ struct HUDTextBoxSurface: ViewModifier {
     }
 }
 
-/// The HUD's pill button. Blue starts something, red ends it, everything else is the surface chip.
+/// Minimalistic monochrome pill button: crisp inverted white for primary actions, quiet translucent ghost chips
+/// for secondary and stop controls.
 struct HUDPillButton: View {
     enum Tone { case primary, neutral, stop }
 
@@ -143,50 +146,50 @@ struct HUDPillButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                if let icon { Image(systemName: icon).font(.system(size: 9.5, weight: .bold)) }
-                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                if let icon { Image(systemName: icon).font(.system(size: 9, weight: .semibold)) }
+                Text(title).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
             }
             .foregroundStyle(textColor)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10)
             .frame(height: HUDMetrics.buttonHeight)
             .background(Capsule(style: .continuous).fill(fill))
-            .overlay(Capsule(style: .continuous).strokeBorder(border, lineWidth: 1))
-            .overlay(Capsule(style: .continuous).fill(hovering ? HUDColor.hover : .clear))
+            .overlay(Capsule(style: .continuous).strokeBorder(border, lineWidth: contrast == .increased ? 1 : 0.75))
             .contentShape(Capsule())
             .fixedSize()
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
         .help(help ?? title)
         .accessibilityLabel(title)
     }
 
     private var fill: Color {
         switch tone {
-        case .primary: HUDColor.accent
-        case .neutral: HUDColor.surface
-        case .stop: HUDColor.bad.opacity(contrast == .increased ? 0.4 : 0.18)
+        case .primary: Color.white.opacity(hovering ? 1.0 : 0.90)
+        case .neutral: hovering ? HUDColor.hover : HUDColor.surface
+        case .stop: hovering ? Color.white.opacity(0.16) : Color.white.opacity(0.08)
         }
     }
 
     private var border: Color {
         switch tone {
-        case .stop: HUDColor.bad.opacity(contrast == .increased ? 0.9 : 0.35)
-        case .neutral where contrast == .increased: Color.white.opacity(0.4)
-        default: .clear
+        case .primary: .clear
+        case .neutral: Color.white.opacity(contrast == .increased ? 0.42 : (hovering ? 0.18 : 0.10))
+        case .stop: Color.white.opacity(contrast == .increased ? 0.50 : (hovering ? 0.24 : 0.14))
         }
     }
 
     private var textColor: Color {
         switch tone {
-        case .primary: .white
-        case .neutral: HUDColor.secondary
-        case .stop: contrast == .increased ? .white : HUDColor.stopText
+        case .primary: HUDColor.primaryInk
+        case .neutral: hovering ? HUDColor.foreground : HUDColor.secondary
+        case .stop: hovering ? HUDColor.foreground : HUDColor.stopText
         }
     }
 }
 
-/// A round 28 pt icon button on the strip.
+/// A minimal borderless 26 pt icon button on the strip: clean glyph at rest, subtle translucent disc on hover.
 struct HUDIconButton: View {
     let systemName: String
     let label: String
@@ -197,20 +200,25 @@ struct HUDIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(active ? HUDColor.accent : HUDColor.secondary)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(active || hovering ? HUDColor.foreground : HUDColor.muted)
                 .frame(width: HUDMetrics.buttonHeight, height: HUDMetrics.buttonHeight)
-                .background(Circle().fill(hovering ? HUDColor.hover : HUDColor.surface))
+                .background(
+                    Circle().fill(
+                        hovering ? HUDColor.hover : (active ? HUDColor.surface : Color.clear)
+                    )
+                )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
         .help(label)
         .accessibilityLabel(label)
     }
 }
 
-/// The status dot. Planning breathes unless Reduce Motion is on.
+/// The status dot. Minimal monochrome pulse while planning or waiting unless Reduce Motion is on.
 struct StatusDot: View {
     let color: Color
     var breathing = false
@@ -220,8 +228,8 @@ struct StatusDot: View {
     var body: some View {
         Circle()
             .fill(color)
-            .frame(width: 8, height: 8)
-            .opacity(breathing && dim ? 0.35 : 1)
+            .frame(width: 6.5, height: 6.5)
+            .opacity(breathing && dim ? 0.28 : 1)
             .onAppear { startBreathing() }
             .onChange(of: breathing) { startBreathing() }
             .accessibilityHidden(true) // The strip line carries the status in words.
@@ -230,12 +238,11 @@ struct StatusDot: View {
     private func startBreathing() {
         dim = false
         guard breathing, !reduceMotion else { return }
-        withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { dim = true }
+        withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) { dim = true }
     }
 }
 
-/// Five bars following the microphone level. Dimmed while the open mic only listens locally (nothing is sent), full
-/// while speech streams to ElevenLabs.
+/// Five sleek monochrome bars following the microphone level. Dimmed while local-only, crisp white when streaming.
 struct MicMeter: View {
     let level: Double
     var streaming = true
@@ -245,8 +252,8 @@ struct MicMeter: View {
         HStack(spacing: 2) {
             ForEach(history.indices, id: \.self) { index in
                 Capsule()
-                    .fill(streaming ? HUDColor.ok : HUDColor.muted)
-                    .frame(width: 3, height: 4 + 10 * history[index])
+                    .fill(streaming ? HUDColor.foreground : HUDColor.faint)
+                    .frame(width: 2.5, height: 3.5 + 10.5 * history[index])
             }
         }
         .frame(height: 14)

@@ -845,7 +845,8 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
 
         let session = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
         let mute = try #require(session.body(of: "func setMicMuted(_ muted: Bool)"))
-        #expect(mute.contains("recentLifecycle.micMuted()"))
+        // Muting the open mic pauses listening without wiping recent-task context.
+        #expect(!mute.contains("recentLifecycle.micMuted()"))
         let userForget = try #require(session.body(of: "func forgetRecentTasks(confirm: Bool)"))
         #expect(userForget.contains("recentLifecycle.forgetByUser()"))
         #expect(userForget.contains("HUDCopy.forgotRecentTasks"))
@@ -858,5 +859,33 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
         let brain = try #require(settings.body(of: "private var brainSection: some View"))
         #expect(brain.contains("Button(AppMenuItem.forgetRecentTasks.title)"))
         #expect(brain.contains("HUDCopy.forgotRecentTasks"))
+    }
+
+    @Test func settingsStoreMigratesLegacyV1TaskCapsOnceWithoutOverwritingCustomValues() throws {
+        let suiteName = "superdive.test.capsMigration.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var legacy = PilotSettings()
+        legacy.maxSteps = 25
+        legacy.maxTurns = 6
+        legacy.maxReplans = 2
+        legacy.timeLimit = .seconds(180)
+        defaults.set(try JSONEncoder().encode(legacy), forKey: SettingsStore.Keys.pilot)
+
+        let migrated = SettingsStore(defaults: defaults)
+        #expect(migrated.pilot.maxSteps == PilotSettings().maxSteps)
+        #expect(migrated.pilot.maxTurns == PilotSettings().maxTurns)
+        #expect(migrated.pilot.maxReplans == PilotSettings().maxReplans)
+        #expect(migrated.pilot.timeLimit == PilotSettings().timeLimit)
+
+        // Customizing back to 25/6/2 after migration stays respected on relaunch.
+        migrated.pilot.maxSteps = 25
+        migrated.pilot.maxTurns = 6
+        migrated.pilot.maxReplans = 2
+        let reloaded = SettingsStore(defaults: defaults)
+        #expect(reloaded.pilot.maxSteps == 25)
+        #expect(reloaded.pilot.maxTurns == 6)
+        #expect(reloaded.pilot.maxReplans == 2)
     }
 }

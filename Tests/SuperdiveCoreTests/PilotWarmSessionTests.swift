@@ -420,9 +420,9 @@ private func notes(_ rig: PilotRig) -> [String] {
             trailer.open()
         }
         #expect(await rig.run("go ahead and send it now") == .done("Recovered safely."))
-        // With fast streamed review cards (G11), the review card opens immediately in explicit mode and is withdrawn
+        // With fast streamed review cards (G11), the review card opens immediately and is withdrawn
         // as soon as the carried turn dies before its trailer; the risky action never fires and the fallback recovers.
-        #expect(rig.guardian.modes.get().allSatisfy { $0 == .explicit })
+        #expect(rig.guardian.modes.get().count == 1)
         #expect(rig.events.get().contains { if case .confirmWithdrawn = $0 { true } else { false } },
                 "dying turn withdraws any streamed review card")
         #expect(rig.hands.actions.get().isEmpty)
@@ -458,21 +458,21 @@ private func notes(_ rig: PilotRig) -> [String] {
         #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
         #expect(await rig.pilot.hasWarmSession)
 
-        // Task 2: carried warm session -> explicit OK REQUIRED.
+        // Task 2: carried warm session -> Guard still asks every time (approvals never carry over), honoring countdown.
         #expect(await rig.run("forward the same note to Mark and send it") == .done("Sent 2."))
-        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(brain.opened == 1)
 
-        // Task 3: carried warm session fails on Turn 1 and falls back -> explicit OK STILL REQUIRED.
+        // Task 3: carried warm session fails on Turn 1 and falls back -> Guard still asks.
         #expect(await rig.run("send a copy to Sara as well") == .done("Sent 3."))
-        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .explicit, .explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(brain.opened == 2)
         #expect(await rig.pilot.hasWarmSession)
 
         // Task 4: user declines -> prior approvals NEVER carry over, nothing sent, warm session closed.
         rig.guardian.answer.set(false)
         #expect(await rig.run("send another follow-up to the whole team") == .stopped("Stopped. Nothing sent."))
-        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .explicit, .explicit, .explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5)), .countdown(.seconds(5)), .countdown(.seconds(5))])
         #expect(rig.hands.actions.get().count == 3)
         #expect(await !rig.pilot.hasWarmSession)
         #expect(brain.closed == 2)
@@ -505,10 +505,11 @@ private func notes(_ rig: PilotRig) -> [String] {
         #expect(req2.task == "open Mail")
         #expect(!req2.task.contains("Anna"))
         #expect(req2.isFollowUpTask == true)
-        #expect(rig.guardian.modes.get() == [.explicit], "continuation risky step forces explicit OK")
+        // "open Mail" didn't request sending -> ScopeGuard flags off-scope send as explicit OK.
+        #expect(rig.guardian.modes.get() == [.explicit], "off-scope send forces explicit OK")
 
-        // Task 3: after 120 s TTL expires, `.continueLast` still runs cleanly on a fresh session with recap
-        // (never duplicating original verbatim) and STILL forces explicit OK on risky steps.
+        // Task 3: after 120 s TTL expires, `.continueLast` runs cleanly on a fresh session with recap
+        // ("and send it to Mark too" explicitly requests sending, so countdown mode applies).
         clock.advance(.seconds(121))
         #expect(await rig.run("and send it to Mark too", isContinuation: true) == .done("Sent again."))
         #expect(brain.opened == 2)
@@ -516,7 +517,7 @@ private func notes(_ rig: PilotRig) -> [String] {
         #expect(req3.task == "and send it to Mark too")
         #expect(req3.isFollowUpTask == false)
         #expect(req3.recent.count == 2)
-        #expect(rig.guardian.modes.get() == [.explicit, .explicit])
+        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5))])
 
         await rig.pilot.clearWarmSession()
     }

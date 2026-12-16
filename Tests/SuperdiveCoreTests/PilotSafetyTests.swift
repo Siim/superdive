@@ -287,9 +287,12 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
 
     @Test func aRiskyStepCutOffPartWayThenStoppedSaysNothingOfNothingSent() async {
         // A chat app where Return sends: "Hi" and its Return landed before the user grabbed the mouse, then they press
-        // Stop while paused. "Hi" was sent.
+        // Stop while paused in a chat app. "Hi" was sent.
+        let chat = AppInfo(name: "Messages", bundleID: "com.apple.MobileSMS", pid: 9)
         let typing = Step(kind: .type, text: "Hi\nSee you at 5")
         let rig = SafetyRig(plans: [Plan(steps: [typing])])
+        rig.eyes.app.set(chat)
+        rig.ax.front.set(chat)
         rig.hands.cuts.set([ActionInterrupted(partial: true)])
         let pilot = rig.pilot
         Task {
@@ -320,9 +323,14 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         func stopped(typing text: String) async -> Outcome {
             let hands = StoppedWhileBrakedHands()
             hands.partial.set(true)
+            let chat = AppInfo(name: "Messages", bundleID: "com.apple.MobileSMS", pid: 9)
+            let eyes = FakeEyes()
+            let ax = FakeAccessibility()
+            eyes.app.set(chat)
+            ax.front.set(chat)
             var settings = PilotSettings()
             settings.settleTimeout = .milliseconds(5)
-            let pilot = Pilot(ports: PilotPorts(eyes: FakeEyes(), accessibility: FakeAccessibility(), reflexes: readyReflexes(),
+            let pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: readyReflexes(),
                                                 brain: ScriptedBrain([Plan(steps: [Step(kind: .type, text: text)])]),
                                                 hands: hands, guardian: FakeGuard(), apps: FakeApps()), settings: settings)
             hands.pilot.set(pilot)
@@ -333,9 +341,12 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
     }
 
     @Test func stopDuringSlowTypingOfARiskyTextSaysNothingOfNothingSent() async {
+        let chat = AppInfo(name: "Messages", bundleID: "com.apple.MobileSMS", pid: 9)
         let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Hi\nSee you at 5")])]) {
-            $0.slowTypingApps = [testApp.bundleID!]
+            $0.slowTypingApps = [chat.bundleID!]
         }
+        rig.eyes.app.set(chat)
+        rig.ax.front.set(chat)
         let pilot = rig.pilot
         rig.hands.onPerform.set { action in
             // Stop once the Return is in, between two characters.
@@ -1660,7 +1671,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
     }
 
     @Test func replanSensitiveAppsAndMultiDeleteForceExplicitWithDefaultCountdown() async {
-        // Re-plan risky step forces explicit OK with default 5 s countdown settings.
+        // Routine re-plan risky step still goes through the Guard and honors default 5 s countdown.
         let replan = SafetyRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target == "the Missing button" ? .found(obs, x: 0.5, y: 0.5, visible: 0.1) : .found(obs, x: 0.5, y: 0.5, done: nil)
         }, plans: [
@@ -1668,7 +1679,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
             Plan(steps: [Step(kind: .click, target: "the Post button", risky: true)]),
         ])
         _ = await replan.run("post the update and tell me when")
-        #expect(replan.guardian.modes.get() == [.explicit])
+        #expect(replan.guardian.modes.get() == [.countdown(.seconds(5))])
 
         // Sensitive apps force explicit OK with default settings.
         for app in [
@@ -1775,19 +1786,19 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(await rig.run("email Bob and send it") == .done(nil))
         #expect(rig.guardian.modes.get() == [.explicit])
 
-        // 2. Immediately after (carrying recent-task recap) -> explicit OK (approvals never carry over on recaps).
+        // 2. Immediately after: Bob was already approved this session -> 5 s countdown works hands-free.
         #expect(await rig.run("email Bob again and send it") == .done(nil))
-        #expect(rig.guardian.modes.get() == [.explicit, .explicit])
+        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5))])
 
-        // 3. Once recent-task recap expires (>10 min) in the same session, Bob is approved -> 5 s countdown!
+        // 3. Later in the same session, Bob stays approved -> 5 s countdown!
         clock.advance(by: .seconds(601))
         #expect(await rig.run("email Bob later and send it") == .done(nil))
-        #expect(rig.guardian.modes.get() == [.explicit, .explicit, .countdown(.seconds(5))])
+        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5)), .countdown(.seconds(5))])
 
         // 4. After screen lock (`forgetRecentTasks`), Bob is treated as new again -> explicit OK!
         await rig.pilot.forgetRecentTasks()
         #expect(await rig.run("email Bob after unlock and send it") == .done(nil))
-        #expect(rig.guardian.modes.get() == [.explicit, .explicit, .countdown(.seconds(5)), .explicit])
+        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5)), .countdown(.seconds(5)), .explicit])
 
         // 4. Known recipient from settings -> 5 s countdown.
         let knownRig = SafetyRig(plans: [Plan(steps: [send])]) { $0.knownRecipients = ["anna@example.com"] }

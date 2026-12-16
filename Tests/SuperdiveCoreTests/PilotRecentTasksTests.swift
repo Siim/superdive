@@ -333,10 +333,9 @@ import Testing
         #expect(requests[3].recent.map(\.request) == ["write an email to Anna", "make it shorter (then: two sentences)"])
     }
 
-    /// Approvals never carry over: a risky step in a task carrying a recent-task recap forces an explicit OK even when
-    /// countdown mode is enabled (both on a normal turn and on an adopted speculation). Once recent tasks are forgotten,
-    /// countdown mode applies again.
-    @Test func aRiskyStepInATaskWithARecentRecapForcesExplicitOK() async {
+    /// Risky steps in tasks carrying a recent-task recap still go through the Guard (approvals never carry over) and
+    /// honor the user's configured countdown mode for non-sensitive actions.
+    @Test func aRiskyStepInATaskWithARecentRecapStillAsksGuardWithCountdown() async {
         let send = Step(kind: .click, target: "the Send button", doneWhen: "the message is sent", risky: true)
         let rig = PilotRig(reflexes: Self.finds, plans: [
             Plan(reply: "Drafted email.", steps: []),
@@ -346,18 +345,18 @@ import Testing
 
         // Task 1: no recap, establishes recent context.
         _ = await rig.run("write an email to Anna", origin: .typed)
-        // Task 2: carries Task 1's recap -> risky step MUST be explicit, never countdown.
+        // Task 2: carries Task 1's recap -> still asks Guard, honoring 5 s countdown.
         _ = await rig.run("send it now", origin: .typed)
         #expect(rig.brain.requests.get()[1].recent.count == 1)
-        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5))])
 
-        // After forgetting recent tasks, a fresh task with no recap uses countdown mode again.
+        // After forgetting recent tasks, a fresh task with no recap also uses countdown mode.
         await rig.pilot.forgetRecentTasks()
         _ = await rig.run("send a brand new email", origin: .typed)
         #expect(rig.brain.requests.get()[2].recent.isEmpty)
-        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5))])
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(5)), .countdown(.seconds(5))])
 
-        // Speculated turn that carried a recap also forces explicit OK when adopted.
+        // Speculated turn that carried a recap still asks Guard when adopted.
         let brain = StreamingBrain([
             [.end(reply: "Drafted it.")],
             [.step(send), .end(reply: nil)],
@@ -368,7 +367,7 @@ import Testing
         await brain.sessions.get().last?.turnFinished.wait()
         #expect(await specRig.pilot.isSpeculating)
         _ = await specRig.run("send it to Anna", origin: .typed)
-        #expect(specRig.guardian.modes.get() == [.explicit])
+        #expect(specRig.guardian.modes.get() == [.countdown(.seconds(5))])
     }
 
     /// A task in a sensitive app (Terminal) keeps only what was asked and a bare outcome: its app, window, reply,

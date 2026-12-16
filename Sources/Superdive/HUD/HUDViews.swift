@@ -175,25 +175,25 @@ struct OrbRing: View {
             case .idle:
                 Circle().strokeBorder(HUDColor.rule, lineWidth: 1).padding(4)
             case .listening:
-                Circle().strokeBorder(HUDColor.ok.opacity(0.9), lineWidth: 2)
+                Circle().strokeBorder(HUDColor.foreground.opacity(0.85), lineWidth: 1.5)
                     .padding(4)
                     .scaleEffect(motion == .pulse ? 0.9 + 0.12 * min(1, max(0, level)) : 1)
                     .animation(.linear(duration: 0.08), value: level)
             case .acting:
-                Circle().stroke(HUDColor.accent.opacity(0.25), lineWidth: 2).padding(5)
+                Circle().stroke(HUDColor.foreground.opacity(0.16), lineWidth: 1.5).padding(5)
                 if motion == .spin {
                     Circle().trim(from: 0, to: 0.28)
-                        .stroke(HUDColor.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .stroke(HUDColor.foreground.opacity(0.9), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                         .padding(5)
                         .rotationEffect(.degrees(turning ? 360 : 0))
                         .onAppear {
                             withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { turning = true }
                         }
                 } else {
-                    Circle().stroke(HUDColor.accent, lineWidth: 2).padding(5)
+                    Circle().stroke(HUDColor.foreground.opacity(0.85), lineWidth: 1.5).padding(5)
                 }
             case .paused:
-                Circle().strokeBorder(HUDColor.idle, style: StrokeStyle(lineWidth: 2, dash: [3, 3])).padding(4)
+                Circle().strokeBorder(HUDColor.idle, style: StrokeStyle(lineWidth: 1.5, dash: [3, 3])).padding(4)
             }
         }
         .accessibilityHidden(true)
@@ -557,7 +557,7 @@ struct PlanRow: View {
         .frame(height: HUDMetrics.planRowHeight)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(status == .current ? HUDColor.accent.opacity(0.16) : .clear)
+                .fill(status == .current ? HUDColor.surface : .clear)
         )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Step \(index + 1) of \(count), \(statusWord): \(safeSummary)")
@@ -691,9 +691,9 @@ struct ReviewCard: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.06)))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.05)))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(HUDColor.warn.opacity(0.35), lineWidth: 1))
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75))
                 if let countdown = model.countdown {
                     CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
                 }

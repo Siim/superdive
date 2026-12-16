@@ -214,6 +214,9 @@ private let request = "select everything and then bold it"
     @Test func typedCarriageReturnsCountAsSending() async {
         let brain = StreamingBrain([[.step(Step(kind: .type, text: "Sounds good!\r\n")), .end()]])
         let rig = PilotRig(brain: brain) { $0.approval = .countdown(seconds: 3) }
+        let slack = AppInfo(name: "Slack", bundleID: "com.tinyspeck.slackmacgap", pid: 9)
+        rig.eyes.app.set(slack)
+        rig.ax.front.set(slack)
         _ = await rig.run("reply to the chat and send it")
         #expect(rig.guardian.modes.get() == [.countdown(.seconds(3))])
     }
@@ -371,8 +374,8 @@ private let request = "select everything and then bold it"
         let sequences = requests.compactMap { $0.observation?.frame.sequence }
         #expect(sequences.count == 3)
         #expect(sequences == sequences.sorted() && Set(sequences).count == 3)
-        // A risky step from turn 2 on needs an explicit OK, even in countdown mode.
-        #expect(rig.guardian.modes.get() == [.explicit])
+        // Routine continuation turns honor the configured countdown mode for non-sensitive risky steps.
+        #expect(rig.guardian.modes.get() == [.countdown(.seconds(3))])
         #expect(rig.hands.actions.get().count == 3)
     }
 

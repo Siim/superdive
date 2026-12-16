@@ -137,6 +137,9 @@ import Testing
             [.step(keyStep("cmd+q")), .mark(brainWrote), .hold(never), .end()],
         ])
         let rig = PilotRig(reflexes: reflexes, brain: brain)
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 7)
+        rig.eyes.app.set(chrome)
+        rig.ax.front.set(chrome)
         rig.guardian.answer.set(false)
         #expect(await run(rig, "submit this with the enter key") == .stopped("Stopped. Nothing sent."))
         // Brain's cmd+q never ran; Router's Return went through the Guard and was declined.

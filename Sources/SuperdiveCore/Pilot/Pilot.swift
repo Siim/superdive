@@ -1756,7 +1756,10 @@ public actor Pilot {
     }
 
     private func warmSessionKey(effort: String?) -> WarmBrainSessionKey {
-        WarmBrainSessionKey(brain: ports.brain.sessionFingerprint, taskEffort: effort, instructions: instructions)
+        let fingerprint = ports.brain.sessionFingerprint
+        let defaultEffort = fingerprint.effort ?? BrainEffort.low.rawValue
+        let normalizedEffort = (effort == defaultEffort) ? nil : effort
+        return WarmBrainSessionKey(brain: fingerprint, taskEffort: normalizedEffort, instructions: instructions)
     }
 
     private func stopped() -> Outcome {
@@ -2215,10 +2218,9 @@ public actor Pilot {
                 conversation = adopted
                 session = adopted
                 watchTelemetry(of: adopted)
-                sessionTurnsStarted = 0
+                sessionTurnsStarted = await adopted.turnUsages.keys.max() ?? 0
                 sessionTurnMap = [:]
                 sessionIsCarried = true
-                forceExplicitApproval = true
                 sessionGeneration = warmGeneration
                 followUpTask = true
                 try Task.checkCancellation()
@@ -2455,8 +2457,7 @@ public actor Pilot {
                 lastStepDisplay = step.display
                 currentStepRef = (index: index, id: stepID)
                 let stepResult = try await runStep(step, nextStepIndex: index + 1, userDirected: userDirected,
-                                                   explicitOnly: plans > 1 || amendedIndices.contains(index)
-                                                       || carriedRecap || forceExplicitApproval)
+                                                   explicitOnly: amendedIndices.contains(index) || !appliedSteers.isEmpty)
                 currentStepRef = nil
                 switch stepResult {
                 case .done:
@@ -3048,7 +3049,10 @@ public actor Pilot {
                 if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
                 return .skipped
             }
-            guard try await approve(step, risky: step.risky, app: front, drift: drift, explicitOnly: explicitOnly) else {
+            let targetSensitive = ScopeGuard.sensitiveCanonical(forAppName: app, sensitiveApps: allSensitiveApps) != nil
+            guard try await approve(step, risky: step.risky, app: nil,
+                                    sensitiveContext: targetSensitive && drift != nil,
+                                    drift: drift, explicitOnly: explicitOnly) else {
                 return .declined
             }
             if let problem = try await fireUnaimed(.openApp(app), step: step, mark: mark, app: front,
@@ -3240,7 +3244,11 @@ public actor Pilot {
             // that passes through it on its way back to a composer isn't let through.
             let loadsAddress = Self.loadsAddress(chord, focus: focused, front: front)
                 && Focus(element: focused, window: place.window, pid: place.pid, app: place.app).isSamePlace(as: place)
-            let sends = chord.key == "return" && !loadsAddress
+            let isSearch = chord.key == "return" && focused.map {
+                ($0.role == "AXSearchField" || $0.subrole == "AXSearchField" || !$0.inWebArea)
+                    && ScopeGuard.isSearchField($0, target: nil)
+            } == true
+            let sends = chord.key == "return" && !loadsAddress && !isSearch
                 ? await mightSend(userDirected: userDirected, app: front, owners: [place.owner]) : false
             let isSend = sends || [front?.bundleID, focus].contains { SafetyRules.isSendChord(chord, app: $0) }
             let payment: Bool
@@ -3734,7 +3742,7 @@ public actor Pilot {
             default:
                 if waiting { emit(.state(.acting)) }
                 waiting = false
-                loadingSince = nil
+                // Keep `loadingSince` across transient ready/loading flips so an oscillating page still hits `loadingCap`.
                 loadingFrom = nil
             }
 
@@ -4132,7 +4140,9 @@ public actor Pilot {
         while true {
             let located: Located
             // A drawing adds up: a done condition that already holds never skips a drag (as for typing).
-            switch try await locate(step, target: target, askDone: false, askRisk: true) {
+            // Only ask Jev for drag risk in file/mail-moving apps so drawing strokes on a canvas don't false-trigger.
+            let askDragRisk = step.risky || DragRisk.movesItems(app: taskApp, owners: [])
+            switch try await locate(step, target: target, askDone: false, askRisk: askDragRisk) {
             case .result(let result): return result
             case .found(let found): located = found
             }
@@ -4182,9 +4192,10 @@ public actor Pilot {
             let drift = ScopeGuard.check(step, scope: requestScope, label: label, endLabel: endLabel, app: app,
                                          owners: owners, initialApp: initialApp, sensitiveApps: allSensitiveApps,
                                          userDirected: userDirected)
+            let movesItems = DragRisk.movesItems(app: app, owners: owners)
             let flagged = step.risky || RiskWords.isRisky(label) || RiskWords.isRisky(endLabel)
-                || (located.verdict.risk ?? 0) >= settings.riskThreshold
-                || DragRisk.movesItems(app: app, owners: owners) || drift != nil
+                || (movesItems && (located.verdict.risk ?? 0) >= settings.riskThreshold)
+                || movesItems || drift != nil
             // Carrying several selected items to a delete (the Trash) needs an explicit OK, on a card that says how many,
             // whatever the plan and Jev made of the ends (no label to read at either): it is risky by rule, as a click's
             // delete is.
@@ -4776,10 +4787,14 @@ public actor Pilot {
         /// locate), and whether it found the menu-bar item meant where a click wouldn't land on it.
         var lookedUp = false, coveredInMenuBar = false
         var lookAttempt = 0
+        let maxLocateAttempts = max(settings.maxRetries * 4, 20)
         while true {
             try await waitIfPaused()
             try checkTime()
             lookAttempt += 1
+            if lookAttempt > maxLocateAttempts {
+                return .result(.blocked("Couldn't find \(target).", missing: true))
+            }
             let accessibility = self.accessibility
             let mark: Int
             let observation: Observation
@@ -4941,7 +4956,7 @@ public actor Pilot {
             default:
                 if waiting { emit(.state(.acting)) }
                 waiting = false
-                loadingSince = nil
+                // Keep `loadingSince` across transient ready/loading flips so an oscillating page still hits `loadingCap`.
                 loadingFrom = nil
             }
 
@@ -5410,7 +5425,13 @@ public actor Pilot {
             if loading, current < loadingDeadline {
                 deadline = max(deadline, min(current + .milliseconds(500), loadingDeadline))
             }
-            guard current >= deadline else { continue }
+            if current < deadline {
+                // Throttle verify polls when the screen hasn't changed instead of hammering Jev 20+ times in 2.5 s.
+                let remaining = deadline - current
+                let pause = min(loading ? .milliseconds(150) : .milliseconds(220), remaining)
+                if pause > .zero { try await Task.sleep(for: pause) }
+                continue
+            }
             // One re-fire, only for clicks that visibly did nothing, using the other actuation method. Never after a pause
             // since the target was found, nor once the app, the focus or the control there changed (`stands`): the user
             // may have changed the screen, so what was found no longer stands.
@@ -5701,8 +5722,11 @@ public actor Pilot {
     /// names. Any app's may (a browser not known by name, a wrapper for chat sites), but outside a known browser a title
     /// may name a document instead ("email-parser.swift — Xcode"), so there only a whole word counts (`SendApps.names`).
     private func mightSend(userDirected: Bool, app: AppInfo?, owners: [String?]) async -> Bool {
-        guard userDirected else { return true }
-        return await isSendApp(app: app, owners: owners)
+        if await isSendApp(app: app, owners: owners) { return true }
+        // In browsers, Return inside a web page (outside address/search bars, excluded by callers) may submit a web
+        // form or chat. In native non-chat apps (Sketch, TextEdit, Notes, Numbers, Calculator, Finder, editors),
+        // Return confirms a field or adds a newline rather than sending a message.
+        return !userDirected && (app == nil || SendApps.isBrowser(app?.name))
     }
 
     private func isSendApp(app: AppInfo?, owners: [String?]) async -> Bool {

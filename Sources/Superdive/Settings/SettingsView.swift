@@ -288,7 +288,7 @@ struct SettingsView: View {
             Text("Staying in control")
         } footer: {
             Text(approvalIsCountdown.wrappedValue
-                 ? "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, steps in a re-plan, in a follow-up task with recent-task context, deleting several files, Terminal, password managers and System Settings always ask."
+                 ? "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, sensitive data, off-scope actions, deleting several files, Terminal, password managers and System Settings always ask."
                  : "Superdive shows what it's about to do and waits for you. Return never approves.")
         }
     }

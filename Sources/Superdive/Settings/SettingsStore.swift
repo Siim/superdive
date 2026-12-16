@@ -155,12 +155,27 @@ final class SettingsStore {
         static let service = "superdive.serviceSettings"
         static let app = "superdive.appPreferences"
         static let soundTriggers = "superdive.soundTriggerSettings"
+        static let migratedSkydiveCapsV1 = "superdive.migratedSkydiveCapsV1"
     }
 
     init(defaults: UserDefaults = .standard, memoryStore: MemoryStore = MemoryStore()) {
         self.defaults = defaults
         self.memoryStore = memoryStore
-        pilot = Self.load(PilotSettings.self, key: Keys.pilot, from: defaults) ?? PilotSettings()
+        var loadedPilot = Self.load(PilotSettings.self, key: Keys.pilot, from: defaults) ?? PilotSettings()
+        if !defaults.bool(forKey: Keys.migratedSkydiveCapsV1) {
+            if loadedPilot.maxSteps == 25 && loadedPilot.maxTurns == 6 && loadedPilot.maxReplans == 2 {
+                let currentDefaults = PilotSettings()
+                loadedPilot.maxSteps = currentDefaults.maxSteps
+                loadedPilot.maxTurns = currentDefaults.maxTurns
+                loadedPilot.maxReplans = currentDefaults.maxReplans
+                if loadedPilot.timeLimit < currentDefaults.timeLimit {
+                    loadedPilot.timeLimit = currentDefaults.timeLimit
+                }
+                Self.write(loadedPilot, key: Keys.pilot, to: defaults)
+            }
+            defaults.set(true, forKey: Keys.migratedSkydiveCapsV1)
+        }
+        pilot = loadedPilot
         service = Self.load(ServiceSettings.self, key: Keys.service, from: defaults) ?? ServiceSettings()
         app = Self.load(AppPreferences.self, key: Keys.app, from: defaults) ?? AppPreferences()
         soundTriggers = Self.load(SoundTriggerSettings.self, key: Keys.soundTriggers, from: defaults) ?? SoundTriggerSettings()
@@ -246,6 +261,10 @@ final class SettingsStore {
     }
 
     private func save<T: Encodable>(_ value: T, key: String) {
+        Self.write(value, key: key, to: defaults)
+    }
+
+    private static func write<T: Encodable>(_ value: T, key: String, to defaults: UserDefaults) {
         guard let data = try? JSONEncoder().encode(value) else { return }
         defaults.set(data, forKey: key)
     }
