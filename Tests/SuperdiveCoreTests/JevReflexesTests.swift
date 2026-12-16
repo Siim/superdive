@@ -233,4 +233,132 @@ import Testing
             try await JevReflexes(client: makeClient(transport)).route("dance", apps: ["Safari"])
         }
     }
+
+    // MARK: Follow-up
+
+    private func sampleRecent(facts: [RecordedTaskFact]? = nil, sensitive: Bool = false) -> RecentTaskRecord {
+        let defaultFacts = [
+            RecordedTaskFact(id: "f0", did: "typed", what: "To", value: "anna@example.com"),
+            RecordedTaskFact(id: "f1", did: "typed", what: "Subject", value: "Late today"),
+        ]
+        return RecentTaskRecord(
+            request: "write Anna an email saying I'm late",
+            outcome: "done",
+            stopped: false,
+            sensitive: sensitive,
+            reply: "Drafted the email.",
+            app: "Mail",
+            window: "Late today",
+            steps: ["Type \"anna@example.com\" into To", "Type \"Late today\" into Subject"],
+            facts: facts ?? defaultFacts,
+            sentSteps: [],
+            secondsAgo: 25
+        )
+    }
+
+    @Test func followUpRequestHasExactStateAndQuestions() async throws {
+        let transport = FakeTransport(body: #"{"answers":{}}"#)
+        _ = try? await JevReflexes(client: makeClient(transport)).followUp("what's the subject?", recent: sampleRecent())
+        let request = try #require(transport.requests.first)
+        #expect(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images") == nil)
+        #expect(requestJSON(request) == """
+            {"model":"jev-1.14.0","state":{"question":"what's the subject?","recent":{\
+            "request":"write Anna an email saying I'm late","outcome":"done","seconds_ago":25,"app":"Mail",\
+            "window":"Late today","reply":"Drafted the email.","sent":"not sent: no send step ran",\
+            "facts":[{"id":"f0","did":"typed","what":"To","value":"anna@example.com"},\
+            {"id":"f1","did":"typed","what":"Subject","value":"Late today"}]}},"questions":{\
+            "route":{"type":"choice","instructions":"`question` follows the last task in `recent`. Should the Brain handle it, \
+            or is `question` strictly a read-only question answered from `recent`?","criteria":{\
+            "brain":"Asks to do, edit, change, send, re-send, click, type, undo or write anything, starts a new task, \
+            is ambiguous, or cannot be answered from `recent` alone",\
+            "sent_status":"Strictly asks whether the last task sent, posted, published or submitted something, \
+            without asking to send or change anything",\
+            "recall_detail":"Strictly asks to recall a recorded detail or outcome from `recent` \
+            (subject, recipient, typed text, control picked, app, reply, or whether it finished), \
+            without asking to do or change anything"}},\
+            "acts":{"type":"noul","instructions":"Does `question` ask the computer to do, edit, change, click, type, send or open anything?"},\
+            "fact":{"type":"choice","instructions":"Which fact in `recent` answers `question`?","criteria":{\
+            "none":"No fact in `recent` answers `question`","f0":"typed To: anna@example.com","f1":"typed Subject: Late today"}},\
+            "fact_reversed":{"type":"choice","instructions":"Which fact in `recent` answers `question`?","criteria":{\
+            "f1":"typed Subject: Late today","f0":"typed To: anna@example.com","none":"No fact in `recent` answers `question`"}}}}
+            """)
+    }
+
+    @Test func followUpWithoutFactsOmitsFactQuestions() async throws {
+        let transport = FakeTransport(body: #"{"answers":{}}"#)
+        let stopped = RecentTaskRecord(
+            request: "send the email",
+            outcome: "stopped by the user",
+            stopped: true,
+            app: "Mail",
+            sentSteps: [RecordedSendStep(stepSummary: "Click the Send button", pastPhrase: "clicked Send in Mail",
+                                         nounPhrase: "the Send click in Mail", gerundPhrase: "clicking Send in Mail",
+                                         app: "Mail", status: .blockedBeforeFiring)],
+            secondsAgo: 10
+        )
+        _ = try? await JevReflexes(client: makeClient(transport)).followUp("is it sent?", recent: stopped)
+        let request = try #require(transport.requests.first)
+        let json = try #require(requestJSON(request))
+        #expect(JevReflexes.followUpQuestions(facts: []).map(\.name) == ["route", "acts"])
+        #expect(!json.contains(#""fact":"#))
+        #expect(!json.contains(#""fact_reversed":"#))
+        #expect(json.contains(#""sent":"not sent: stopped before clicking Send in Mail""#))
+    }
+
+    @Test func followUpRouteOptionsCoverEnumWithBrainFirst() {
+        #expect(Set(JevReflexes.followUpRouteOptions.map(\.label)) == Set(FollowUpRoute.allCases.map(\.rawValue)))
+        #expect(JevReflexes.followUpRouteOptions.first?.label == "brain")
+    }
+
+    private func followUpReply(route: String = "recall_detail", routeProb: Double = 0.96, acts: Double = 0.02,
+                               fact: String? = "f1", factProb: Double = 0.95,
+                               factReversed: String? = "f1", factReversedProb: Double = 0.91) -> String {
+        var answers: [String] = [
+            #""route":{"type":"choice","choice":"\#(route)","confidence":0.94,"probabilities":{"brain":0.02,"\#(route)":\#(routeProb)}}"#,
+            #""acts":{"type":"noul","noul":\#(acts)}"#,
+        ]
+        if let fact, let factReversed {
+            answers.append(#""fact":{"type":"choice","choice":"\#(fact)","confidence":0.95,"probabilities":{"\#(fact)":\#(factProb),"none":0.02}}"#)
+            answers.append(#""fact_reversed":{"type":"choice","choice":"\#(factReversed)","confidence":0.92,"probabilities":{"\#(factReversed)":\#(factReversedProb),"none":0.03}}"#)
+        }
+        return #"{"model":"jev-1.14.0","answers":{"# + answers.joined(separator: ",") + #"},"usage":{"input_tokens":420,"output_tokens":38}}"#
+    }
+
+    @Test func followUpMapsAgreedFactAndUsage() async throws {
+        let transport = FakeTransport(body: followUpReply())
+        let result = try #require(try await JevReflexes(client: makeClient(transport)).followUp("what's the subject?", recent: sampleRecent()))
+        #expect(result.route == .recallDetail)
+        #expect(result.probability == 0.96)
+        #expect(result.confidence == 0.94)
+        #expect(result.acts == 0.02)
+        #expect(result.factID == "f1")
+        #expect(result.factProbability == 0.91)
+        #expect(result.usage == Usage(input: 420, output: 38))
+    }
+
+    @Test(arguments: [("f1", "f0"), ("none", "none"), ("f1", "none")])
+    func followUpDropsFactWhenOrdersDisagreeOrPickNone(forward: String, backward: String) async throws {
+        let transport = FakeTransport(body: followUpReply(fact: forward, factReversed: backward))
+        let result = try #require(try await JevReflexes(client: makeClient(transport)).followUp("what's the subject?", recent: sampleRecent()))
+        #expect(result.factID == nil)
+        #expect(result.factProbability == nil)
+    }
+
+    @Test func followUpUnknownRouteOrMissingAnswerThrowsInvalidOutput() async {
+        let unknown = FakeTransport(body: followUpReply(route: "execute"))
+        await #expect(throws: SuperdiveError.invalidOutput("Jev returned no known follow-up route")) {
+            _ = try await JevReflexes(client: makeClient(unknown)).followUp("is it sent?", recent: sampleRecent())
+        }
+        let missingActs = FakeTransport(body: #"{"answers":{"route":{"type":"choice","choice":"sent_status","confidence":0.95,"probabilities":{"sent_status":0.95}}}}"#)
+        await #expect(throws: SuperdiveError.invalidOutput("Jev did not answer acts")) {
+            _ = try await JevReflexes(client: makeClient(missingActs)).followUp("is it sent?", recent: sampleRecent(facts: []))
+        }
+    }
+
+    @Test func followUpSkipsNetworkForSensitiveTask() async throws {
+        let transport = FakeTransport([])
+        let result = try await JevReflexes(client: makeClient(transport)).followUp("is it sent?", recent: sampleRecent(sensitive: true))
+        #expect(result == nil)
+        #expect(transport.requests.isEmpty)
+    }
 }

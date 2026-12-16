@@ -1,6 +1,6 @@
 import Foundation
 
-/// `Reflexes` over Jev: one request per verdict, pick or route.
+/// `Reflexes` over Jev: one request per verdict, pick, route or follow-up.
 public struct JevReflexes: Reflexes {
     public let client: JevClient
 
@@ -241,6 +241,111 @@ public struct JevReflexes: Reflexes {
             if options.count == maxApps { break }
         }
         return options
+    }
+
+    // MARK: - Follow-up
+
+    /// Classifies a potential read-only follow-up question in one text-only Jev request (no screenshot, no actions).
+    /// Sensitive tasks are never sent to Jev and always return nil so the Brain handles them with a bare recap.
+    public func followUp(_ request: String, recent: RecentTaskRecord) async throws -> FollowUpClassification? {
+        guard !recent.sensitive else { return nil }
+        let (state, questions) = Self.followUpRequest(request, recent: recent)
+        let reply = try await client.ask(state: state, questions: questions)
+        try Self.requireAnswers(questions, in: reply)
+
+        guard let routeAnswer = reply["route"], let label = routeAnswer.choice,
+              let route = FollowUpRoute(rawValue: label) else {
+            throw SuperdiveError.invalidOutput("Jev returned no known follow-up route")
+        }
+        var classification = FollowUpClassification(
+            route: route,
+            probability: routeAnswer.probabilities[label] ?? routeAnswer.confidence ?? 0,
+            confidence: routeAnswer.confidence ?? 0,
+            acts: reply["acts"]?.noul
+        )
+        if let forward = reply["fact"], let backward = reply["fact_reversed"],
+           let factID = forward.choice, factID != Self.noneLabel, backward.choice == factID {
+            classification.factID = factID
+            classification.factProbability = min(forward.probabilities[factID] ?? forward.confidence ?? 0,
+                                                 backward.probabilities[factID] ?? backward.confidence ?? 0)
+        }
+        classification.usage = reply.usage
+        classification.latency = reply.latency
+        return classification
+    }
+
+    static func followUpRequest(_ request: String, recent: RecentTaskRecord) -> (JevValue, [JevNamedQuestion]) {
+        let facts = Self.followUpFacts(recent.facts)
+        var recentFields: [JevField] = [
+            JevField("request", .string(recent.request)),
+            JevField("outcome", .string(recent.outcome)),
+            JevField("seconds_ago", .number(Double(recent.secondsAgo))),
+            JevField("app", .string(nonEmpty(recent.app) ?? "unknown")),
+        ]
+        if let window = nonEmpty(recent.window) {
+            recentFields.append(JevField("window", .string(window)))
+        }
+        if let reply = nonEmpty(recent.reply) {
+            recentFields.append(JevField("reply", .string(reply)))
+        }
+        recentFields.append(JevField("sent", .string(recent.sentLedgerSummary)))
+        if !facts.isEmpty {
+            recentFields.append(JevField("facts", .array(facts.map { fact in
+                [
+                    "id": .string(fact.id),
+                    "did": .string(fact.did),
+                    "what": .string(fact.what),
+                    "value": .string(fact.value),
+                ]
+            })))
+        }
+        let state: JevValue = [
+            "question": .string(request),
+            "recent": .object(recentFields),
+        ]
+        return (state, followUpQuestions(facts: facts))
+    }
+
+    /// Ordered: route, acts, and (when facts exist) fact and fact_reversed.
+    static func followUpQuestions(facts: [RecordedTaskFact]) -> [JevNamedQuestion] {
+        var questions = [
+            JevNamedQuestion("route", .choice(
+                instructions: "`question` follows the last task in `recent`. Should the Brain handle it, or is `question` strictly a read-only question answered from `recent`?",
+                options: followUpRouteOptions)),
+            JevNamedQuestion("acts", .noul(
+                instructions: "Does `question` ask the computer to do, edit, change, click, type, send or open anything?")),
+        ]
+        let validFacts = Self.followUpFacts(facts)
+        if !validFacts.isEmpty {
+            let instructions = "Which fact in `recent` answers `question`?"
+            let options = [JevOption(noneLabel, "No fact in `recent` answers `question`")]
+                + validFacts.map { JevOption($0.id, $0.optionDescription) }
+            questions.append(JevNamedQuestion("fact", .choice(instructions: instructions, options: options)))
+            questions.append(JevNamedQuestion("fact_reversed", .choice(instructions: instructions, options: options.reversed())))
+        }
+        return questions
+    }
+
+    /// `brain` first on purpose: Jev leans toward the first option, so any bias or uncertainty falls back to the Brain.
+    static let followUpRouteOptions: [JevOption] = [
+        JevOption("brain", "Asks to do, edit, change, send, re-send, click, type, undo or write anything, starts a new task, is ambiguous, or cannot be answered from `recent` alone"),
+        JevOption("sent_status", "Strictly asks whether the last task sent, posted, published or submitted something, without asking to send or change anything"),
+        JevOption("recall_detail", "Strictly asks to recall a recorded detail or outcome from `recent` (subject, recipient, typed text, control picked, app, reply, or whether it finished), without asking to do or change anything"),
+    ]
+
+    /// Valid, de-duplicated facts capped at 254 so `fact` fits within Jev's 255-option choice limit with `none`.
+    static func followUpFacts(_ facts: [RecordedTaskFact]) -> [RecordedTaskFact] {
+        var seen = Set<String>()
+        var kept: [RecordedTaskFact] = []
+        for fact in facts {
+            let id = fact.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id.lowercased() != noneLabel, seen.insert(id).inserted else { continue }
+            var clean = fact
+            clean.id = id
+            kept.append(clean)
+            if kept.count == maxApps { break }
+        }
+        return kept
     }
 
     // MARK: - Helpers

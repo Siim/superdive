@@ -37,7 +37,7 @@ public enum SafetyRules {
 
     private static let parsedChords: [String: [KeyChord]] = riskyChords.mapValues { $0.compactMap(KeyChord.init(parsing:)) }
 
-    /// Key chords that send a message or email (`anyApp`: everywhere).
+    /// Key chords that send a message or email, by app (`anyApp`: everywhere).
     static let sendChords: [String: [String]] = [
         anyApp: ["cmd+return"],
         "com.apple.mail": ["cmd+shift+d"],
@@ -54,7 +54,7 @@ public enum SafetyRules {
         }
     }
 
-    /// Whether `chord` sends a message or email in `bundleID` (a helper inside it counts as that app).
+    /// Whether `chord` is a send shortcut in the app with `bundleID` (a helper inside it counts as that app).
     public static func isSend(_ chord: KeyChord, app bundleID: String?) -> Bool {
         isSendChord(chord, app: bundleID)
     }

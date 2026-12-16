@@ -468,6 +468,10 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.riskThreshold = 0.32
         custom.routeThreshold = 0.91
         custom.singleThreshold = 0.72
+        custom.followUpWindow = .seconds(90)
+        custom.followUpThreshold = 0.88
+        custom.followUpActsVeto = 0.15
+        custom.followUpFactThreshold = 0.85
         custom.refineBelow = 0.04
         custom.maxSteps = 26
         custom.timeLimit = .seconds(181)

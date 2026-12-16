@@ -243,6 +243,14 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var routeThreshold: Double = 0.9
     /// ... and the companion "exactly one action" Noul is at least this.
     public var singleThreshold: Double = 0.7
+    /// How long after a task ends read-only follow-up questions can be answered quickly by Jev.
+    public var followUpWindow: Duration = .seconds(120)
+    /// A Jev follow-up route (`sent_status` or `recall_detail`) is trusted only when its probability is at least this.
+    public var followUpThreshold: Double = 0.85
+    /// Companion `acts` Noul veto: if p(request asks to do or change anything) is at least this, go to the Brain.
+    public var followUpActsVeto: Double = 0.2
+    /// Forward and reversed `fact` choices must agree with at least this probability to answer a detail recall.
+    public var followUpFactThreshold: Double = 0.8
     /// Boxes narrower or shorter than this fraction of the frame get a crop-refine when no element matches.
     public var refineBelow: Double = 0.03
     public var maxSteps: Int = 100
@@ -360,6 +368,10 @@ extension PilotSettings {
         try read(.riskThreshold, &riskThreshold)
         try read(.routeThreshold, &routeThreshold)
         try read(.singleThreshold, &singleThreshold)
+        try read(.followUpWindow, &followUpWindow)
+        try read(.followUpThreshold, &followUpThreshold)
+        try read(.followUpActsVeto, &followUpActsVeto)
+        try read(.followUpFactThreshold, &followUpFactThreshold)
         try read(.refineBelow, &refineBelow)
         try read(.maxSteps, &maxSteps)
         try read(.timeLimit, &timeLimit)

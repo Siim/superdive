@@ -100,6 +100,7 @@ public actor Pilot {
     /// An ended task as kept for the next ones (`remember`).
     private struct Remembered {
         var recap: TaskRecap
+        var record: RecentTaskRecord
         var endedAt: ContinuousClock.Instant
         /// The user's task it ran for (`run`'s `task`): a later run for the same task takes its place (`drive`).
         var task: Int?
@@ -138,6 +139,24 @@ public actor Pilot {
     private var workedSteps: [String] = []
     /// The last target a `point` step succeeded in highlighting this task, for follow-up recaps (`remember`).
     private var lastPointed: PointedTarget?
+    /// Structured facts recorded from steps that acted and worked, for read-only follow-up recall.
+    private var workedFacts: [(did: String, what: String, value: String)] = []
+    /// Ground-truth ledger of send, post, publish or submit steps attempted or fired in this task.
+    private var sentSteps: [RecordedSendStep] = []
+    /// Send step currently about to fire: `fire` records it as `.fired` the instant input lands.
+    private var sendInFlight: RecordedSendStep?
+    /// Send step currently being attempted before firing, recorded as `.blockedBeforeFiring` if declined or cancelled.
+    private var pendingSendStep: RecordedSendStep?
+    /// Summary of an unclassified risky step (neither a known send nor a delete) about to fire.
+    private var unclassifiedRiskyInFlight: String?
+    /// Most recent unclassified risky step that fired in this task.
+    private var firedRiskyStepSummary: String?
+    /// Accessibility label of the control or field acted on by the step currently running.
+    private var lastActedLabel: String?
+    /// Lookalike candidate chosen by `reflexes.pick` for the step currently running.
+    private var lastPickedControl: (target: String, chosen: String)?
+    /// True when the current run was answered via a zero-action quick Jev follow-up (never shadows `recent`).
+    private var answeredQuickly = false
     private var usage = Usage()
     /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
     private var taskEffort: String?
@@ -586,15 +605,27 @@ public actor Pilot {
     static let recentWindow: Duration = .seconds(600)
 
     /// The tasks that ended in the last `recentWindow`, oldest first, each with how long ago (`TaskRecap.secondsAgo`).
-    func recentTasks() -> [TaskRecap] { recentTasks(now: now()) }
-
-    func recentTasks(now current: ContinuousClock.Instant) -> [TaskRecap] {
-        recent.removeAll { $0.endedAt.duration(to: current) > Self.recentWindow }
+    func recentTasks(now: ContinuousClock.Instant? = nil) -> [TaskRecap] {
+        let currentNow = now ?? self.now()
+        recent.removeAll { $0.endedAt.duration(to: currentNow) > Self.recentWindow }
         return recent.map { entry in
             var recap = entry.recap
-            recap.secondsAgo = Int(entry.endedAt.duration(to: current).components.seconds)
+            recap.secondsAgo = Int(entry.endedAt.duration(to: currentNow).components.seconds)
             return recap
         }
+    }
+
+    /// The most recent ended task eligible for a quick Jev follow-up (within `followUpWindow`, non-sensitive), or nil.
+    func latestFollowUpRecord(now: ContinuousClock.Instant? = nil) -> RecentTaskRecord? {
+        let currentNow = now ?? self.now()
+        recent.removeAll { $0.endedAt.duration(to: currentNow) > Self.recentWindow }
+        guard settings.followUpWindow > .zero, let last = recent.last else { return nil }
+        let elapsed = last.endedAt.duration(to: currentNow)
+        guard elapsed >= .zero, elapsed <= settings.followUpWindow else { return nil }
+        guard !last.record.sensitive else { return nil }
+        var record = last.record
+        record.secondsAgo = Int(elapsed.components.seconds)
+        return record
     }
 
     /// Forgets every ended task, approved recipients, and a turn planned ahead that heard of them (screen lock, sleep,
@@ -606,11 +637,10 @@ public actor Pilot {
         await discardSpeculation()
     }
 
-    /// Keeps the `task` the user `asked` for, whose run just ended with `outcome`, for the next tasks' Brain. A task
-    /// the user stopped or declined leaves only a wordless tombstone (no request words, reply, app, window or steps)
-    /// that ends any earlier follow-up chain; one that touched a sensitive app (a password manager, a terminal) keeps
-    /// only what was asked and a bare outcome: its app, window, reply, steps and failure reason may all quote what was
-    /// typed there.
+    /// Keeps the `task` the user `asked` for, whose run just ended with `outcome`, for the next tasks' Brain and for
+    /// quick read-only Jev follow-ups. A task the user stopped or declined leaves only a wordless tombstone for the
+    /// Brain (ending any earlier follow-up chain) and keeps only its ground-truth send ledger for `"is it sent?"`; one
+    /// that touched a sensitive app keeps only what was asked and a bare outcome.
     private func remember(_ asked: String, outcome: Outcome, task: Int?, origin: RequestOrigin) {
         let sensitive = touchedSensitive
         let recap: TaskRecap
@@ -637,17 +667,74 @@ public actor Pilot {
         case .stopped:
             let reason = userDeclined ? "declined by the user" : "stopped by the user"
             recap = TaskRecap.tombstone(outcome: reason)
+            let record: RecentTaskRecord
+            if sensitive {
+                record = RecentTaskRecord(request: asked, outcome: recap.outcome, stopped: true, sensitive: true)
+            } else {
+                record = RecentTaskRecord(
+                    request: asked, outcome: recap.outcome, stopped: true, sensitive: false,
+                    app: taskApp?.name, window: focus?.window,
+                    sentSteps: sentSteps, firedUnclassifiedRiskyStep: firedRiskyStepSummary
+                )
+            }
             // Keep pre-stop entries only in case an immediate correction replaces this exact `task`; any new task
             // drops `priorRecent` and sees only the bare tombstone.
             priorRecent = task.map { ($0, recent) }
-            recent = [Remembered(recap: recap, endedAt: now(), task: task)]
+            recent = [Remembered(recap: recap, record: record, endedAt: now(), task: task)]
             lastRun = task.map { ($0, sensitive, origin) }
             return
         }
+        let record: RecentTaskRecord
+        if sensitive {
+            record = RecentTaskRecord(request: asked, outcome: recap.outcome, stopped: false, sensitive: true)
+        } else {
+            let facts = buildFacts(outcome: outcome, app: recap.app, window: recap.window, reply: recap.reply)
+            record = RecentTaskRecord(
+                request: asked, outcome: recap.outcome, stopped: false, sensitive: false,
+                reply: recap.reply, app: recap.app, window: recap.window,
+                steps: recap.steps, facts: facts, sentSteps: sentSteps,
+                firedUnclassifiedRiskyStep: firedRiskyStepSummary
+            )
+        }
         priorRecent = nil
-        recent.append(Remembered(recap: recap, endedAt: now(), task: task))
+        recent.append(Remembered(recap: recap, record: record, endedAt: now(), task: task))
         lastRun = task.map { ($0, sensitive, origin) }
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
+    }
+
+    private func buildFacts(outcome: Outcome, app: String?, window: String?, reply: String?) -> [RecordedTaskFact] {
+        var entries: [(did: String, what: String, value: String)] = []
+        let trimmedReply = reply?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyReply = trimmedReply?.isEmpty == false ? trimmedReply : nil
+        let trimmedApp = app?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyApp = trimmedApp?.isEmpty == false ? trimmedApp : nil
+        let trimmedWindow = window?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyWindow = trimmedWindow?.isEmpty == false ? trimmedWindow : nil
+
+        switch outcome {
+        case .done:
+            let place = nonEmptyApp.map { " in \($0)" } ?? ""
+            let summary = nonEmptyReply.map { "Finished\(place) — \($0)" } ?? "Finished\(place)."
+            entries.append(("outcome", "Task status", summary))
+        case .failed(let reason):
+            entries.append(("outcome", "Task status", "Did not finish — failed: \(reason)"))
+        case .stopped:
+            break
+        }
+        if let nonEmptyReply {
+            entries.append(("replied", "Reply", Self.compactFactValue(nonEmptyReply)))
+        }
+        if let nonEmptyApp, !workedFacts.contains(where: { $0.did == "opened" && $0.value.caseInsensitiveCompare(nonEmptyApp) == .orderedSame }) {
+            entries.append(("used", "App", nonEmptyApp))
+        }
+        if let nonEmptyWindow {
+            entries.append(("window", "Window", Self.compactFactValue(nonEmptyWindow)))
+        }
+        let remaining = max(RecentTaskRecord.maxFacts - entries.count, 0)
+        entries.append(contentsOf: workedFacts.suffix(remaining))
+        return entries.enumerated().map { index, item in
+            RecordedTaskFact(id: "f\(index)", did: item.did, what: item.what, value: item.value)
+        }
     }
 
     // MARK: - Task
@@ -679,6 +766,16 @@ public actor Pilot {
         userDeclined = false
         workedSteps = []
         lastPointed = nil
+        workedFacts = []
+        sentSteps = []
+        sendInFlight = nil
+        pendingSendStep = nil
+        unclassifiedRiskyInFlight = nil
+        firedRiskyStepSummary = nil
+        lastActedLabel = nil
+        lastPickedControl = nil
+        answeredQuickly = false
+        let isCorrection = (asked != request) || (task != nil && lastRun?.task == task)
         var effectiveOrigin = origin
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
         // task once, as this run, which is as sensitive and as untrusted as that one was.
@@ -741,7 +838,7 @@ public actor Pilot {
         if paused {
             diagnosticsRun?.transition(to: .paused, appClass: classify(taskApp))
         }
-        let outcome = await plan(request)
+        let outcome = await plan(request, isCorrection: isCorrection)
         taskRunning = false
         cancelReminder()
         await endConversation()
@@ -753,7 +850,9 @@ public actor Pilot {
             diagnosticsRun = nil
             await run.sink.flush()
         }
-        if !ranMemoryCommand { remember(asked, outcome: outcome, task: task, origin: effectiveOrigin) }
+        if !ranMemoryCommand && !answeredQuickly {
+            remember(asked, outcome: outcome, task: task, origin: effectiveOrigin)
+        }
         // Leave no background venue ports active after the task ends.
         if venue != .foreground, let stage = ports.stage {
             _ = stage.ports(for: .foreground)
@@ -763,11 +862,12 @@ public actor Pilot {
         return outcome
     }
 
-    private func plan(_ request: String) async -> Outcome {
+    private func plan(_ request: String, isCorrection: Bool) async -> Outcome {
         do {
             emit(.state(.routing))
             let apps = await ports.apps.appNames()
             let (task, deep) = Self.deepRequest(request)
+            let normalized = Grammar.normalize(request)
             if settings.backgroundMode, let stage = ports.stage {
                 await chooseInitialVenue(for: request, apps: apps, stage: stage)
             }
@@ -783,7 +883,14 @@ public actor Pilot {
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
-            } else if !Grammar.isCompound(Grammar.normalize(request)),
+            } else if !deep, !isCorrection, !Grammar.isCompound(normalized),
+                      let answer = try await quickFollowUp(request) {
+                await discardSpeculation()
+                emit(.note("Quick answer"))
+                emit(.reply(answer))
+                answeredQuickly = true
+                return .done(answer)
+            } else if !Grammar.isCompound(normalized),
                       let routedResult = await routeRequest(request, apps: apps),
                       let routed = routedResult.plan {
                 // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
@@ -807,16 +914,41 @@ public actor Pilot {
             }
             return try await execute(first, task: task, userDirected: userDirected)
         } catch is CancellationError {
+            recordPendingSendBlocked()
             return stopped()
         } catch let limit as LimitReached {
+            recordPendingSendBlocked()
             return .failed(limit.message)
         } catch let error as SuperdiveError {
+            recordPendingSendBlocked()
             return Task.isCancelled ? stopped() : .failed(error.description)
         } catch let error as PlanError {
+            recordPendingSendBlocked()
             return .failed("The plan wasn't usable (\(error)).")
         } catch {
+            recordPendingSendBlocked()
             return Task.isCancelled ? stopped() : .failed("Something went wrong: \(error.localizedDescription)")
         }
+    }
+
+    /// Asks Jev once (text-only, no actions, no Guard, no steps) whether `request` is a read-only follow-up to the
+    /// most recent task within `followUpWindow`. Returns the answer text when confident, or nil to fall back.
+    private func quickFollowUp(_ request: String) async throws -> String? {
+        guard let record = latestFollowUpRecord() else { return nil }
+        let asked = ContinuousClock.now
+        let classification: FollowUpClassification?
+        do {
+            classification = try await ports.reflexes.followUp(request, recent: record)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+        try Task.checkCancellation()
+        guard let classification else { return nil }
+        usage = usage + classification.usage
+        report(.followUp, reflex: asked.duration(to: .now))
+        return FollowUpAnswerer.resolve(classification, for: record, settings: settings)
     }
 
     /// Cancels the turn being read and closes the task's Brain session.
@@ -1225,7 +1357,10 @@ public actor Pilot {
                         turnSaid = restyled.message
                     } else {
                         recordHistory("Done: \(shown.summary)")
-                        if step.kind != .say { workedSteps.append(shown.summary) }
+                        if step.kind != .say {
+                            workedSteps.append(shown.summary)
+                            recordFact(for: step)
+                        }
                         if let restyled = restyleReply { restyleFallbackReply = restyled.message }
                     }
                     restyleReply = nil
@@ -1247,6 +1382,11 @@ public actor Pilot {
                     emit(.note("Already true, skipped: \(step.doneWhen ?? shown.summary)"))
                     emit(.stepFinished(index: index))
                     recordHistory("Already true, skipped: \(shown.summary)")
+                    if let lastFired = sentSteps.lastIndex(where: { $0.status == .fired }),
+                       [.click, .doubleClick, .rightClick, .key, .type].contains(step.kind),
+                       Self.sends(step.target ?? "") || RiskWords.describesSendResult(step.doneWhen) {
+                        sentSteps[lastFired].status = .verified
+                    }
                     verified = true
                     unmet = nil
                     unmetCondition = nil
@@ -1430,7 +1570,10 @@ public actor Pilot {
                 switch try await attempt(effectiveStep, userDirected: false, explicitOnly: true) {
                 case .done:
                     recordHistory("Done: \(shownBranch.summary)")
-                    if branchStep.kind != .say { workedSteps.append(shownBranch.summary) }
+                    if branchStep.kind != .say {
+                        workedSteps.append(shownBranch.summary)
+                        recordFact(for: branchStep)
+                    }
                     if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
                     emit(.note("Already true, skipped: \(branchStep.doneWhen ?? shownBranch.summary)"))
@@ -1534,9 +1677,14 @@ public actor Pilot {
     private func attempt(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         loadingReplan = false
         stepInFlight = step
+        pendingSendStep = nil
+        lastActedLabel = nil
+        lastPickedControl = nil
         defer {
             stepInFlight = nil
             riskyInFlight = false
+            sendInFlight = nil
+            unclassifiedRiskyInFlight = nil
         }
         let before = lastAction
         let result: StepResult
@@ -1569,6 +1717,7 @@ public actor Pilot {
                 break
             }
         }
+        if result == .done || result == .skipped { pendingSendStep = nil }
         if result == .done || lastAction != before { executed += 1 }
         return result
     }
@@ -1877,6 +2026,9 @@ public actor Pilot {
     /// a different number of them.
     private func keyStep(_ step: Step, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
         guard let chord = step.keys.flatMap(KeyChord.init(parsing:)) else { return .replan("Unknown keys \(step.keys ?? "")") }
+        if SafetyRules.isSend(chord, app: taskApp?.bundleID) {
+            pendingSendStep = Self.keySendStep(step, chord: chord, app: taskApp)
+        }
         if let problem = try await readyUnaimed(focusMatters: true, display: step.display) { return problem }
         var mark = checkMark
         let deletes = SafetyRules.deletes(chord)
@@ -1949,6 +2101,11 @@ public actor Pilot {
             let editorTerminal = SafetyRules.isEditorTerminal(focused)
             let explicitly = many != nil || payment || newRecipient || editorTerminal || hasSensitive || drift != nil
             let sensitive = explicitly || isSensitive(front, owners: [place.owner])
+            let sendApp = chord.key == "return" && !loadsAddress
+                ? await isSendApp(app: front, owners: [place.owner]) : false
+            let trackSend = isSend || sendApp || (risky && RiskWords.describesSendResult(step.doneWhen))
+            let sendRecord = trackSend ? Self.keySendStep(step, chord: chord, app: front) : nil
+            pendingSendStep = sendRecord
             if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
                                      sensitiveFindings: sensitiveFindings) {
                 let asked = hasSensitive ? Self.highlightingSensitive(step, findings: sensitiveFindings) : step
@@ -1956,7 +2113,10 @@ public actor Pilot {
                 guard try await approve(asked, risky: risky, app: front, owners: [place.owner],
                                         sensitiveContext: editorTerminal || hasSensitive, explicitly: explicitly,
                                         drift: drift, explicitOnly: explicitOnly,
-                                        previewRegion: focused?.frame) else { return .declined }
+                                        previewRegion: focused?.frame) else {
+                    if let sendRecord { recordSendBlocked(sendRecord) }
+                    return .declined
+                }
                 clearance.cleared(risky: risky, sensitive: sensitive, many: many, recipient: recipient,
                                   sensitiveFindings: sensitiveFindings,
                                   mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly || drift != nil))
@@ -1967,6 +2127,8 @@ public actor Pilot {
             }
             if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
             riskyInFlight = risky
+            sendInFlight = sendRecord
+            unclassifiedRiskyInFlight = (risky && sendRecord == nil && !deletes) ? step.summary : nil
             do {
                 try await fire(.keys(chord), pauseMark: mark, cursorHint: focused?.frame)
             } catch is Interrupted {
@@ -1983,7 +2145,12 @@ public actor Pilot {
                                          risky: risky, appClass: classify(front ?? taskApp))
             if risky { firedRisky = true }
             if isSend && !payment { rememberApprovedRecipient(recipient) }
-            return try await verifyDone(step, refire: nil)
+            let firedSendIndex = sendRecord != nil ? sentSteps.indices.last : nil
+            let result = try await verifyDone(step, refire: nil)
+            if result == .done, step.doneWhen != nil, let firedSendIndex {
+                sentSteps[firedSendIndex].status = .verified
+            }
+            return result
         }
     }
 
@@ -2072,6 +2239,9 @@ public actor Pilot {
         // the post", and the task said "Posting" with nothing posted). Once something risky fired, a send planned again
         // may have gone already: the look before it may still skip it, and otherwise it asks again, explicitly.
         let mayBeDone = step.kind != .point && (firedRisky || !Self.sends(target))
+        if step.kind != .point, Self.sends(target) {
+            pendingSendStep = Self.clickSendStep(step, target: target, label: nil, app: taskApp)
+        }
         while true {
             let located: Located
             switch try await locate(step, target: target, askDone: mayBeDone, askRisk: step.kind != .point) {
@@ -2158,6 +2328,10 @@ public actor Pilot {
             let newRecipient = sends ? isNewRecipient(recipient) : false
             let risky = flagged || many != nil || payment || hasSensitive
             let explicitly = many != nil || payment || newRecipient || hasSensitive || drift != nil
+            let trackSend = Self.sends(target) || (label.map(Self.sends) ?? false)
+                || (risky && RiskWords.describesSendResult(step.doneWhen))
+            let sendRecord = trackSend ? Self.clickSendStep(step, target: target, label: label, app: app) : nil
+            pendingSendStep = sendRecord
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart, and what a click there
             /// landed on then (`landed`).
@@ -2188,6 +2362,7 @@ public actor Pilot {
                     guard try await approve(asked, risky: risky, app: app, owners: owners,
                                             sensitiveContext: hasSensitive, explicitly: explicitly,
                                             drift: drift, explicitOnly: explicitOnly, previewRegion: preview) else {
+                        if let sendRecord { recordSendBlocked(sendRecord) }
                         return .declined
                     }
                     approved = found
@@ -2250,6 +2425,8 @@ public actor Pilot {
             // A send counts as fired once any part of it lands (a double-click cut off after its first click), as it
             // does once it is done below.
             riskyInFlight = risky || Self.sends(target)
+            sendInFlight = sendRecord
+            unclassifiedRiskyInFlight = (riskyInFlight && sendRecord == nil && !deletes) ? step.summary : nil
             do {
                 try await fire(action, pauseMark: located.pauseMark)
             } catch is Interrupted {
@@ -2259,12 +2436,19 @@ public actor Pilot {
             // low risk score): a Stop never says "Nothing sent" after it, and a send planned again keeps its check.
             if risky || Self.sends(target) { firedRisky = true }
             if sends { rememberApprovedRecipient(recipient) }
+            let firedSendIndex = sendRecord != nil ? sentSteps.indices.last : nil
+            lastActedLabel = label
+            lastPickedControl = located.pickedLabel.map { (target: target, chosen: $0) }
             report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                    ground: located.groundTime, act: lastActDuration)
             diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
                                          risky: risky || Self.sends(target), appClass: classify(app ?? taskApp))
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
-            return try await verifyDone(step, refire: refire)
+            let result = try await verifyDone(step, refire: refire)
+            if result == .done, step.doneWhen != nil, let firedSendIndex {
+                sentSteps[firedSendIndex].status = .verified
+            }
+            return result
         }
     }
 
@@ -2672,6 +2856,10 @@ public actor Pilot {
                                          sends: sends, initialApp: initialApp, sensitiveApps: allSensitiveApps,
                                          userDirected: userDirected)
         let risky = step.risky || sends || payment || hasSensitive || drift != nil
+        let sendApp = breaksLine && !mailComposeBody ? await isSendApp(app: app, owners: owners) : false
+        let trackSend = sendApp || (risky && RiskWords.describesSendResult(step.doneWhen))
+        let sendRecord = trackSend ? Self.typeSendStep(step, app: app) : nil
+        pendingSendStep = sendRecord
         let editorTerminal = SafetyRules.isEditorTerminal(field)
         var asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
         if hasSensitive {
@@ -2688,6 +2876,7 @@ public actor Pilot {
                                 sensitiveContext: editorTerminal || hasSensitive,
                                 explicitly: payment || newRecipient || editorTerminal || hasSensitive || drift != nil,
                                 drift: drift, explicitOnly: explicitOnly, previewRegion: previewRegion) else {
+            if let sendRecord { recordSendBlocked(sendRecord) }
             return .declined
         }
         // Waiting for the plan and the OK may take long. Another app in front, the target's region changed, or the same
@@ -2738,9 +2927,10 @@ public actor Pilot {
         let cleared = (apps: ([app?.bundleID] + owners).compactMap { $0 }.filter { isSensitive(nil, owners: [$0]) },
                        terminal: editorTerminal ? field : nil)
         riskyInFlight = risky
+        unclassifiedRiskyInFlight = (risky && sendRecord == nil) ? step.summary : nil
         do {
             try await type(text, into: into, slow: slow, cleared: cleared, mailComposeBody: mailBodySnapshot,
-                           pauseMark: pauseMark, cursorHint: field?.frame ?? located?.box)
+                           sendRecord: sendRecord, pauseMark: pauseMark, cursorHint: field?.frame ?? located?.box)
         } catch is Interrupted {
             // Paused or held before typing: a target is found again; typing at the focus checks the screen and the
             // focus again first (`readyUnaimed`), then reads the focus again.
@@ -2758,6 +2948,8 @@ public actor Pilot {
         if SafetyRules.isRecipientFieldTarget(step.target) || SafetyRules.isRecipientFieldTarget(field?.label) {
             planTypedRecipient = text
         }
+        let firedSendIndex = sendRecord != nil ? sentSteps.indices.last : nil
+        lastActedLabel = field?.label
         try await settleAfterAction()
         // Typing is never re-typed. A doneWhen is checked by Jev, as for a click: the field holding the text says
         // nothing of what it did (Calculator in RPN mode shows 127 for "12*7="). Without one, the field's real value
@@ -2775,6 +2967,7 @@ public actor Pilot {
             // The condition first: the reason is cut at 500 characters, and the typed text is in the history line.
             return .replan("Typed into \(step.target ?? "the field"), but \"\(doneWhen)\" didn't show (outcome unknown).")
         }
+        if let firedSendIndex { sentSteps[firedSendIndex].status = .verified }
         return .done
     }
 
@@ -2814,11 +3007,15 @@ public actor Pilot {
     /// newline guard was skipped (`mailComposeBody`), the rest isn't typed and the step re-plans.
     /// Another field of the same kind (a code form moving on to its next box) takes the rest.
     private func type(_ text: String, into: CGPoint?, slow: Bool, cleared: (apps: [String], terminal: UIElement?),
-                      mailComposeBody: MailComposeBody? = nil, pauseMark: Int,
-                      cursorHint: CGRect? = nil) async throws {
-        guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark, cursorHint: cursorHint) }
+                      mailComposeBody: MailComposeBody? = nil, sendRecord: RecordedSendStep? = nil,
+                      pauseMark: Int, cursorHint: CGRect? = nil) async throws {
+        guard slow else {
+            sendInFlight = sendRecord
+            return try await fire(.type(text, into: into), pauseMark: pauseMark, cursorHint: cursorHint)
+        }
         let started = now()
         var typed = 0
+        var sendTracked = sendRecord
         for character in text {
             if typed > 0 {
                 try await Task.sleep(for: TypingPace.slowGap)
@@ -2840,12 +3037,15 @@ public actor Pilot {
                     }
                 }
             }
+            let firesSend = sendTracked != nil && (character.isNewline || typed == text.count - 1)
+            sendInFlight = firesSend ? sendTracked : nil
             do {
                 try await fire(.type(String(character), into: typed == 0 ? into : nil), pauseMark: pauseMark,
                                begun: typed > 0, cursorHint: cursorHint)
             } catch is Interrupted where typed > 0 {
                 throw PartlyDone(reason: Self.cutOffReason(stepInFlight))
             }
+            if firesSend { sendTracked = nil }
             typed += 1
             // Part of a risky text is in: should Stop or a cut end the rest, it wasn't "Nothing sent".
             if riskyInFlight { firedRisky = true }
@@ -2873,6 +3073,8 @@ public actor Pilot {
         /// With no `element`, the label of what a click on a Brain spot lands on but wasn't snapped to (a bar too large
         /// for the spot): read for risk and shown to the Guard, as an element's would be. Nil on Jev's path.
         var pointLabel: String?
+        /// Lookalike candidate description chosen by `reflexes.pick`, when lookalike disambiguation ran.
+        var pickedLabel: String?
         var pauseMark: Int
         var observeTime: Duration
         var reflexTime: Duration
@@ -3019,7 +3221,7 @@ public actor Pilot {
                 return label
             }
             func located(_ box: CGRect, point: CGPoint, element: UIElement?, pointHit: UIElement? = nil,
-                         pointLabel: String? = nil) -> Locating {
+                         pointLabel: String? = nil, pickedLabel: String? = nil) -> Locating {
                 // The opposite control never stands in, however it was found (under the box, by label, by a probe), nor
                 // where a click with nothing found lands all the same (`pointHit`: a bar too large for the box).
                 if let label = opposite(element ?? pointHit) {
@@ -3028,7 +3230,8 @@ public actor Pilot {
                 locateHandedOver = true
                 return .found(Located(observation: observation, verdict: verdict, box: box, point: point, element: element,
                                       pointOwner: element == nil ? pointHit?.ownerBundleID : nil,
-                                      pointLabel: element == nil ? pointLabel : nil, pauseMark: mark,
+                                      pointLabel: element == nil ? pointLabel : nil,
+                                      pickedLabel: pickedLabel, pauseMark: mark,
                                       observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered),
                                       groundTime: answered.duration(to: now())))
             }
@@ -3292,6 +3495,7 @@ public actor Pilot {
 
             // Lookalike controls: Jev picks among the real candidates, and the pick must contain the box centre. Not
             // among the opposite control's (`located` re-plans on it).
+            var pickedLabel: String?
             if let chosen = element, !byLabel, opposite(chosen) == nil {
                 let twins = await accessibility.lookalikes(of: chosen)
                 if !twins.isEmpty {
@@ -3311,6 +3515,7 @@ public actor Pilot {
                     }
                     element = candidates[pick.index]
                     point = candidates[pick.index].frame.center
+                    pickedLabel = labels[pick.index]
                 }
             } else if element == nil, verdict.targetCount == .several, (verdict.targetConfidence ?? 0) < 0.8 {
                 return .result(locateReplan("Several things match \(target). Describe it more specifically."))
@@ -3321,7 +3526,7 @@ public actor Pilot {
             // it too, even where Accessibility finds nothing to tell. Other paths watch the box, as before.
             let watched = byLabel || snapped || byRefine
                 ? element.map { boxRect.union($0.frame) } ?? boxRect.union(CGRect(origin: point, size: .zero)) : boxRect
-            return located(watched, point: point, element: element, pointHit: pointHit)
+            return located(watched, point: point, element: element, pointHit: pointHit, pickedLabel: pickedLabel)
         }
     }
 
@@ -3729,6 +3934,10 @@ public actor Pilot {
     /// may name a document instead ("email-parser.swift — Xcode"), so there only a whole word counts (`SendApps.names`).
     private func mightSend(userDirected: Bool, app: AppInfo?, owners: [String?]) async -> Bool {
         guard userDirected else { return true }
+        return await isSendApp(app: app, owners: owners)
+    }
+
+    private func isSendApp(app: AppInfo?, owners: [String?]) async -> Bool {
         if SendApps.matches(app?.name) || owners.contains(where: SendApps.matches) { return true }
         let title = await accessibility.focusedWindowTitle()
         return SendApps.isBrowser(app?.name) ? SendApps.matches(title) : SendApps.names(title)
@@ -3945,6 +4154,8 @@ public actor Pilot {
             lastActDuration = started.duration(to: cutAt)
             // Part of a risky action landed (the Return of "Hi\nSee you at 5"): Stop can't say nothing was sent.
             if cut.partial, riskyInFlight { firedRisky = true }
+            if cut.partial, let pending = sendInFlight { recordSendFired(pending) }
+            if cut.partial, let riskySummary = unclassifiedRiskyInFlight { firedRiskyStepSummary = riskySummary }
             // Stopped as it was cut off (Stop while the brake was on): the task ends, and a pause now would outlive it.
             try Task.checkCancellation()
             // User input wins: the task is theirs until Resume, which looks again before acting. A takeover's own
@@ -3964,6 +4175,9 @@ public actor Pilot {
             selectedAll = false
             throw PartlyDone(reason: Self.cutOffReason(stepInFlight))
         }
+        // Record send/risky steps immediately once input lands, before anything later (verify, settle, cancel) runs.
+        if let pending = sendInFlight { recordSendFired(pending) }
+        if let riskySummary = unclassifiedRiskyInFlight { firedRiskyStepSummary = riskySummary }
         // The cutoff for looks is once the action's last input was posted, not when it began: a frame from the pointer's
         // glide to the target shows the screen before the click.
         let finished = now()
@@ -4746,5 +4960,143 @@ public actor Pilot {
 
     static func squash(_ text: String) -> String {
         text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    // MARK: - Follow-up ledger and facts
+
+    private func recordSendFired(_ step: RecordedSendStep) {
+        var fired = step
+        fired.status = .fired
+        sentSteps.append(fired)
+        pendingSendStep = nil
+        sendInFlight = nil
+    }
+
+    private func recordSendBlocked(_ step: RecordedSendStep) {
+        var blocked = step
+        blocked.status = .blockedBeforeFiring
+        sentSteps.append(blocked)
+        pendingSendStep = nil
+    }
+
+    private func recordPendingSendBlocked() {
+        guard let pending = pendingSendStep else { return }
+        recordSendBlocked(pending)
+    }
+
+    private func recordFact(for step: Step) {
+        switch step.kind {
+        case .openApp:
+            if let app = step.app?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+                appendWorkedFact(did: "opened", what: "App", value: app)
+            }
+        case .type:
+            if let text = step.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let field = Self.cleanFieldName(label: lastActedLabel, target: step.target)
+                appendWorkedFact(did: "typed", what: field, value: Self.compactFactValue(text))
+            }
+        case .click, .doubleClick, .rightClick:
+            if let picked = lastPickedControl {
+                let what = Self.cleanFieldName(label: nil, target: picked.target)
+                appendWorkedFact(did: "picked", what: what, value: Self.compactFactValue(picked.chosen))
+            } else if let target = step.target {
+                let what = Self.cleanFieldName(label: nil, target: target)
+                let label = lastActedLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = (label?.isEmpty == false ? label! : what)
+                appendWorkedFact(did: "clicked", what: what, value: Self.compactFactValue(value))
+            }
+        default:
+            break
+        }
+    }
+
+    private func appendWorkedFact(did: String, what: String, value: String) {
+        // Keep the latest value when typing repeatedly into the same named field (e.g. edited Subject).
+        if did == "typed", what != "Focused field",
+           let existing = workedFacts.lastIndex(where: { $0.did == "typed" && $0.what.caseInsensitiveCompare(what) == .orderedSame }) {
+            workedFacts[existing] = (did, what, value)
+        } else {
+            workedFacts.append((did, what, value))
+        }
+    }
+
+    static func clickSendStep(_ step: Step, target: String, label: String?, app: AppInfo?) -> RecordedSendStep {
+        let control = cleanControlName(label: label, target: target)
+        let appName = app?.name
+        let inApp = appName.map { " in \($0)" } ?? ""
+        return RecordedSendStep(
+            stepSummary: step.summary,
+            pastPhrase: "clicked \(control)\(inApp)",
+            nounPhrase: "the \(control) click\(inApp)",
+            gerundPhrase: "clicking \(control)\(inApp)",
+            app: appName,
+            status: .blockedBeforeFiring
+        )
+    }
+
+    static func keySendStep(_ step: Step, chord: KeyChord, app: AppInfo?) -> RecordedSendStep {
+        let appName = app?.name
+        let inApp = appName.map { " in \($0)" } ?? ""
+        let keys = chord.description
+        let nounKind = chord.modifiers.isEmpty ? "key" : "shortcut"
+        return RecordedSendStep(
+            stepSummary: step.summary,
+            pastPhrase: "pressed \(keys)\(inApp)",
+            nounPhrase: "the \(keys) \(nounKind)\(inApp)",
+            gerundPhrase: "pressing \(keys)\(inApp)",
+            app: appName,
+            status: .blockedBeforeFiring
+        )
+    }
+
+    static func typeSendStep(_ step: Step, app: AppInfo?) -> RecordedSendStep {
+        let appName = app?.name
+        let inApp = appName.map { " in \($0)" } ?? ""
+        return RecordedSendStep(
+            stepSummary: step.summary,
+            pastPhrase: "sent a message by typing Return\(inApp)",
+            nounPhrase: "typing Return\(inApp)",
+            gerundPhrase: "sending the message\(inApp)",
+            app: appName,
+            status: .blockedBeforeFiring
+        )
+    }
+
+    static func cleanControlName(label: String?, target: String) -> String {
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        return stripTargetWrappers(Grounding.head(of: target))
+    }
+
+    static func cleanFieldName(label: String?, target: String?) -> String {
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        guard let target = target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+            return "Focused field"
+        }
+        return stripTargetWrappers(Grounding.head(of: target))
+    }
+
+    private static func stripTargetWrappers(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["the ", "a ", "an "] where text.lowercased().hasPrefix(prefix) {
+            text = String(text.dropFirst(prefix.count))
+            break
+        }
+        for suffix in [" text field", " menu item", " button", " field", " box", " input", " icon", " option"]
+            where text.lowercased().hasSuffix(suffix) {
+            let trimmed = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty {
+                text = trimmed
+                break
+            }
+        }
+        return text.isEmpty ? raw : text
+    }
+
+    static func compactFactValue(_ text: String, limit: Int = 240) -> String {
+        BrainPrompt.oneLine(text, limit: limit)
     }
 }

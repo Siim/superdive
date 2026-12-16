@@ -101,6 +101,12 @@ public protocol Reflexes: Sendable {
     func pick(_ candidates: [String], for target: String) async throws -> (index: Int, probability: Double)
     /// Sorts a request into a fast-path intent. `apps` are installed app names.
     func route(_ request: String, apps: [String]) async throws -> Route
+    /// Classifies a potential read-only follow-up against the most recent task, with no actions or screenshot.
+    func followUp(_ request: String, recent: RecentTaskRecord) async throws -> FollowUpClassification?
+}
+
+extension Reflexes {
+    public func followUp(_ request: String, recent: RecentTaskRecord) async throws -> FollowUpClassification? { nil }
 }
 
 /// One line of what happened during a task, stamped with active elapsed time since the task started (paused and

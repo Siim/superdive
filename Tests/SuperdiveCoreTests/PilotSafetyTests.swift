@@ -65,7 +65,7 @@ private struct SafetyRig {
     var ax: FakeAccessibility { access.base }
 
     init(reflexes: ScriptedReflexes = readyReflexes(), plans: [Plan] = [], streaming: StreamingBrain? = nil,
-         configure: (inout PilotSettings) -> Void = { _ in }) {
+         clock: FakeClock? = nil, configure: (inout PilotSettings) -> Void = { _ in }) {
         self.reflexes = reflexes
         brain = ScriptedBrain(plans)
         var settings = PilotSettings()
@@ -74,8 +74,10 @@ private struct SafetyRig {
         settings.loadingCap = .milliseconds(80)
         settings.waitTimeout = .milliseconds(80)
         configure(&settings)
+        let now: @Sendable () -> ContinuousClock.Instant = if let clock { { clock.now() } } else { { .now } }
         pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: access, reflexes: reflexes, brain: streaming ?? brain,
-                                        hands: hands, guardian: guardian, apps: FakeApps()), settings: settings)
+                                        hands: hands, guardian: guardian, apps: FakeApps()),
+                      settings: settings, now: now)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }
@@ -1758,8 +1760,10 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
     }
 
     @Test func newRecipientForcesExplicitWhileApprovedOrKnownRecipientUsesCountdown() async {
+        let clock = FakeClock()
         let send = Step(kind: .click, target: "the Send button", risky: true)
-        let rig = SafetyRig(plans: [Plan(steps: [send]), Plan(steps: [send]), Plan(steps: [send])]) {
+        let rig = SafetyRig(plans: [Plan(steps: [send]), Plan(steps: [send]), Plan(steps: [send]), Plan(steps: [send])],
+                            clock: clock) {
             $0.knownRecipients = ["anna@example.com"]
         }
         rig.eyes.app.set(Self.mail)
@@ -1771,14 +1775,19 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(await rig.run("email Bob and send it") == .done(nil))
         #expect(rig.guardian.modes.get() == [.explicit])
 
-        // 2. Same recipient approved in this session -> now uses default 5 s countdown!
+        // 2. Immediately after (carrying recent-task recap) -> explicit OK (approvals never carry over on recaps).
         #expect(await rig.run("email Bob again and send it") == .done(nil))
-        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5))])
+        #expect(rig.guardian.modes.get() == [.explicit, .explicit])
 
-        // 3. After screen lock (`forgetRecentTasks`), Bob is treated as new again -> explicit OK!
+        // 3. Once recent-task recap expires (>10 min) in the same session, Bob is approved -> 5 s countdown!
+        clock.advance(by: .seconds(601))
+        #expect(await rig.run("email Bob later and send it") == .done(nil))
+        #expect(rig.guardian.modes.get() == [.explicit, .explicit, .countdown(.seconds(5))])
+
+        // 4. After screen lock (`forgetRecentTasks`), Bob is treated as new again -> explicit OK!
         await rig.pilot.forgetRecentTasks()
         #expect(await rig.run("email Bob after unlock and send it") == .done(nil))
-        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5)), .explicit])
+        #expect(rig.guardian.modes.get() == [.explicit, .explicit, .countdown(.seconds(5)), .explicit])
 
         // 4. Known recipient from settings -> 5 s countdown.
         let knownRig = SafetyRig(plans: [Plan(steps: [send])]) { $0.knownRecipients = ["anna@example.com"] }
