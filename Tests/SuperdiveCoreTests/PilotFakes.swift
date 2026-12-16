@@ -217,6 +217,8 @@ final class ScriptedReflexes: Reflexes, @unchecked Sendable {
     let pickCalls = Locked(0)
     let routeResult = Locked<Route?>(nil)
     let routeCalls = Locked(0)
+    let followUpHandler = Locked<(@Sendable (String, RecentTaskRecord) async throws -> FollowUpClassification?)?>(nil)
+    let followUpCalls = Locked<[(request: String, recent: RecentTaskRecord)]>([])
 
     init(_ handler: @escaping @Sendable (ReflexAsk, Observation, Int) async -> Verdict = { _, obs, _ in
         Verdict(frameSequence: obs.frame.sequence)
@@ -238,6 +240,12 @@ final class ScriptedReflexes: Reflexes, @unchecked Sendable {
         routeCalls.mutate { $0 += 1 }
         guard let route = routeResult.get() else { throw SuperdiveError.missingKey("Jev") }
         return route
+    }
+
+    func followUp(_ request: String, recent: RecentTaskRecord) async throws -> FollowUpClassification? {
+        followUpCalls.mutate { $0.append((request: request, recent: recent)) }
+        guard let handler = followUpHandler.get() else { return nil }
+        return try await handler(request, recent)
     }
 }
 
@@ -319,23 +327,37 @@ struct PilotRig {
     let brain: ScriptedBrain
     let hands = RecordingHands()
     let guardian = FakeGuard()
+    let clockOffset: Locked<Duration>
     let pilot: Pilot
     let events = Locked<[PilotEvent]>([])
 
-    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
+    init(reflexes: ScriptedReflexes = ScriptedReflexes(), reflexesPort: (any Reflexes)? = nil,
+         plans: [Plan] = [], brain: (any Brain)? = nil,
          memory: (any MemoryStoring)? = nil, clock: FakeClock? = nil,
          configure: (inout PilotSettings) -> Void = { _ in }) {
+        let offset = Locked<Duration>(.zero)
         let now: @Sendable () -> ContinuousClock.Instant = if let clock {
             { clock.now() }
         } else {
-            { .now }
+            { ContinuousClock.now.advanced(by: offset.get()) }
         }
-        self.init(reflexes: reflexes, plans: plans, brain: brain, memory: memory, now: now, configure: configure)
+        self.init(reflexes: reflexes, reflexesPort: reflexesPort, plans: plans, brain: brain,
+                  memory: memory, clockOffset: offset, now: now, configure: configure)
     }
 
-    init(reflexes: ScriptedReflexes = ScriptedReflexes(), plans: [Plan] = [], brain: (any Brain)? = nil,
+    init(reflexes: ScriptedReflexes = ScriptedReflexes(), reflexesPort: (any Reflexes)? = nil,
+         plans: [Plan] = [], brain: (any Brain)? = nil,
          memory: (any MemoryStoring)? = nil, now: @escaping @Sendable () -> ContinuousClock.Instant,
          configure: (inout PilotSettings) -> Void = { _ in }) {
+        self.init(reflexes: reflexes, reflexesPort: reflexesPort, plans: plans, brain: brain,
+                  memory: memory, clockOffset: Locked<Duration>(.zero), now: now, configure: configure)
+    }
+
+    private init(reflexes: ScriptedReflexes, reflexesPort: (any Reflexes)?, plans: [Plan], brain: (any Brain)?,
+                 memory: (any MemoryStoring)?, clockOffset: Locked<Duration>,
+                 now: @escaping @Sendable () -> ContinuousClock.Instant,
+                 configure: (inout PilotSettings) -> Void) {
+        self.clockOffset = clockOffset
         self.eyes = FakeEyes(now: now)
         self.reflexes = reflexes
         self.brain = ScriptedBrain(plans)
@@ -345,11 +367,16 @@ struct PilotRig {
         settings.loadingCap = .milliseconds(80)
         settings.waitTimeout = .milliseconds(80)
         configure(&settings)
-        pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain ?? self.brain, hands: hands,
-                                        guardian: guardian, apps: FakeApps(), memory: memory), settings: settings, now: now)
+        pilot = Pilot(ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexesPort ?? reflexes,
+                                        brain: brain ?? self.brain, hands: hands, guardian: guardian,
+                                        apps: FakeApps(), memory: memory), settings: settings, now: now)
         let events = self.events
         let stream = pilot.events
         Task { for await event in stream { events.mutate { $0.append(event) } } }
+    }
+
+    func advance(by duration: Duration) {
+        clockOffset.mutate { $0 += duration }
     }
 
     func run(_ request: String, origin: RequestOrigin = .openMic) async -> Outcome {

@@ -264,10 +264,19 @@ public enum RiskWords {
     /// The words of `words` for a control that sends what was written.
     static let sendWords = ["send", "post", "publish", "tweet", "submit"]
 
+    /// Words in a `doneWhen` condition that describe a message, email, post or form having been sent.
+    static let sentDoneWords = ["sent", "posted", "published", "tweeted", "submitted"]
+
     public static func isRisky(_ label: String?) -> Bool { names(label, anyOf: words) }
 
     /// Whether `label` (a control's label, or a step's description of it) names a control that sends: "the Post button".
     public static func sends(_ label: String?) -> Bool { names(label, anyOf: sendWords) }
+
+    /// Whether `doneWhen` describes a send/post/publish/submit result ("the message is sent", never "not sent").
+    public static func describesSendResult(_ doneWhen: String?) -> Bool {
+        guard let doneWhen, !doneWhen.isEmpty else { return false }
+        return names(doneWhen, anyOf: sentDoneWords) && !Grounding.negated(Grounding.words(doneWhen))
+    }
 
     static func names(_ label: String?, anyOf words: [String]) -> Bool {
         guard let label = label?.lowercased(), !label.isEmpty else { return false }
