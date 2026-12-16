@@ -36,12 +36,14 @@ final class DemoSessionController: SessionController {
     private(set) var screenObserved = false
     private(set) var computerAudioOn = false
     private(set) var scribeSeconds: Double = 0
+    private(set) var notice: String?
 
     @ObservationIgnored private let hold: Scene?
     @ObservationIgnored private let approvalMode: @MainActor () -> ApprovalMode
     @ObservationIgnored private let listensToComputer: @MainActor () -> Bool
     @ObservationIgnored private var script: Task<Void, Never>?
     @ObservationIgnored private var meter: Task<Void, Never>?
+    @ObservationIgnored private var noticeTimer: Task<Void, Never>?
     @ObservationIgnored private var answer: Bool?
     @ObservationIgnored private var resumed = false
     /// Set by pause() (a correction): the script freezes in `wait` until resume().
@@ -159,6 +161,18 @@ final class DemoSessionController: SessionController {
     }
 
     func answerConfirm(_ approved: Bool) { answer = approved }
+
+    func forgetRecentTasks(confirm: Bool) {
+        guard confirm else { return }
+        notice = HUDCopy.forgotRecentTasks
+        Announcer.announce(HUDCopy.forgotRecentTasks)
+        noticeTimer?.cancel()
+        noticeTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
+        }
+    }
 
     // MARK: Script
 

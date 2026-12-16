@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import SwiftUI
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
+import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.TypedTexts
 
 extension LaunchOptions {
@@ -86,6 +87,7 @@ final class AppModel {
             // The Takeover tap reads the HUD's and dismiss X's frames on its own thread, so clicks there never pause.
             live.start(hudFrame: hudController.frameBox, overlayDismissFrame: overlayController.dismissFrameBox)
         }
+        keys.onKeyChanged = { [weak self] _ in self?.session.keysChanged() }
 
         let events = session.events
         let trace = options.trace
@@ -146,7 +148,7 @@ final class AppModel {
         } else if options.show == nil, options.run == nil, !permissions.requiredGranted || !keys.hasRequiredKeys {
             showSetup()
         }
-        if let request = options.run { session.submit(request) }
+        if let request = options.run { session.submit(request, origin: .cli) }
     }
 
     /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes (`EventTrace.sensors`).
@@ -281,10 +283,16 @@ final class AppModel {
         switch item {
         case .talk: talk()
         case .type: type()
+        case .forgetRecentTasks: forgetRecentTasks()
         case .sendFeedback: sendFeedback()
         case .settings: showSettings()
         case .quit: NSApplication.shared.terminate(nil)
         }
+    }
+
+    /// Clears recent-task memory immediately and shows a brief confirmation.
+    func forgetRecentTasks() {
+        session.forgetRecentTasks(confirm: true)
     }
 
     /// Send Feedback…: opens a prefilled GitHub issue with the versions, the settings with nothing personal in them and
@@ -360,7 +368,8 @@ final class AppModel {
                                     recordingShortcut: { [weak self] in self?.recordingShortcut($0) },
                                     computerAudioProblem: { [weak self] in
                                         (self?.session as? LiveSessionController)?.computerAudioProblem
-                                    })
+                                    },
+                                    forgetRecentTasks: { [weak self] in self?.forgetRecentTasks() })
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.

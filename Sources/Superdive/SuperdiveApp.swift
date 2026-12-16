@@ -69,6 +69,8 @@ struct MenuContent: View {
             if app.session.computerAudioOn { Text("Computer audio is on") }
         }
         Divider()
+        Button(AppMenuItem.forgetRecentTasks.title) { app.forgetRecentTasks() }
+        Divider()
         Button(AppMenuItem.settings.title) { app.showSettings() }
             .keyboardShortcut(",")
         Button("Setup…") { app.showSetup() }

@@ -152,7 +152,8 @@ import Testing
         _ = await stoppedRig.run("show Export then delete the old copy")
         _ = await stoppedRig.run("click it for me")
         let stoppedRecap = stoppedRig.brain.requests.get().last?.recent.first
-        #expect(stoppedRecap?.outcome == "stopped by the user")
+        #expect(stoppedRecap?.outcome == "declined by the user")
+        #expect(stoppedRecap?.isTombstone == true)
         #expect(stoppedRecap?.pointed == nil)
 
         // Sensitive task (System Settings frontmost) omits pointed target per PR #56 bare sensitive recap rule.
@@ -221,23 +222,153 @@ import Testing
         #expect(recap.map { $0.secondsAgo < 5 } == true)
     }
 
-    /// A task the user stopped keeps no steps, even ones that worked before the OK was declined.
-    @Test func aStoppedTaskKeepsNoSteps() async {
+    /// A task the user declined or stopped leaves ONLY a wordless tombstone (no request words, steps, reply, app or
+    /// window) that ends any prior follow-up chain so earlier tasks don't bleed into later ones.
+    @Test func aDeclinedOrStoppedTaskLeavesAWordlessTombstoneThatEndsFollowUpChain() async {
+        // Declined task cuts off an earlier completed task.
         let declined = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Drafted email to Anna.", steps: [
+                Step(kind: .click, target: "the Compose button", doneWhen: "a compose window is open"),
+            ]),
             Plan(steps: [
                 Step(kind: .click, target: "the Draft button", doneWhen: "a draft is open"),
                 Step(kind: .click, target: "the Send button", doneWhen: "the message is sent", risky: true),
             ]),
             Plan(reply: "ok", steps: []),
         ])
+        declined.ax.windowTitle.set("Budget review")
+        _ = await declined.run("write an email to Anna about the budget", origin: .typed)
         declined.guardian.answer.set(false)
-        _ = await declined.run("send the draft to the team")
-        #expect(declined.hands.actions.get().count == 1)
-        _ = await declined.run("what did I just ask")
-        let stopped = declined.brain.requests.get().last?.recent.first
-        #expect(stopped?.outcome == "stopped by the user")
-        #expect(stopped?.steps == [])
-        #expect(stopped?.reply == nil)
+        _ = await declined.run("send the draft to the team", origin: .typed)
+        #expect(declined.hands.actions.get().count == 2)
+        _ = await declined.run("make it shorter", origin: .typed)
+        let afterDecline = declined.brain.requests.get().last?.recent ?? []
+        #expect(afterDecline.count == 1, "earlier task before the tombstone is gone")
+        let tombstone = afterDecline.first
+        #expect(tombstone?.isTombstone == true)
+        #expect(tombstone?.outcome == "declined by the user")
+        #expect(tombstone?.request == "")
+        #expect(tombstone?.steps == [])
+        #expect(tombstone?.reply == nil)
+        #expect(tombstone?.app == nil)
+        #expect(tombstone?.window == nil)
+        #expect(tombstone?.origin == .openMic)
+
+        // Stopped task (cancelled via pilot.stop()) also leaves a wordless tombstone and ends the prior chain.
+        let stopped = PilotRig(reflexes: ScriptedReflexes(), plans: [
+            Plan(reply: "Opened Notes.", steps: []),
+            Plan(steps: [Step(kind: .wait, doneWhen: "something that never happens")]),
+            Plan(reply: "ok", steps: []),
+        ]) { $0.waitTimeout = .seconds(10) }
+        _ = await stopped.run("open my notes about taxes", origin: .pushToTalk)
+        let pilot = stopped.pilot
+        defer { stopped.reflexes.verdictHandler.set(Self.find) }
+        stopped.reflexes.verdictHandler.set { _, obs, _ in
+            await pilot.stop()
+            return Verdict(frameSequence: obs.frame.sequence, done: 0.0, screen: .ready)
+        }
+        guard case .stopped = await stopped.run("delete all old notes", origin: .pushToTalk) else {
+            Issue.record("expected stopped outcome")
+            return
+        }
+        stopped.reflexes.verdictHandler.set(Self.find)
+        _ = await stopped.run("do it again", origin: .pushToTalk)
+        let afterStop = stopped.brain.requests.get().last?.recent ?? []
+        #expect(afterStop.count == 1, "earlier task before the stopped tombstone is gone")
+        #expect(afterStop.first?.isTombstone == true)
+        #expect(afterStop.first?.outcome == "stopped by the user")
+        #expect(afterStop.first?.request == "")
+        #expect(afterStop.first?.steps == [])
+        #expect(afterStop.first?.reply == nil)
+        #expect(afterStop.first?.app == nil)
+        #expect(afterStop.first?.window == nil)
+    }
+
+    /// Provenance (`RequestOrigin`) is preserved per task and downgraded to `.openMic` whenever a correction mixes in
+    /// open-mic speech.
+    @Test func requestOriginIsRecordedAndDowngradedOnMixedCorrections() async {
+        let rig = PilotRig(reflexes: Self.finds, plans: (0..<5).map { _ in Plan(reply: "ok", steps: []) })
+        _ = await rig.run("typed task", origin: .typed)
+        _ = await rig.run("ptt task", origin: .pushToTalk)
+        _ = await rig.run("open mic task", origin: .openMic)
+        _ = await rig.run("check origins", origin: .cli)
+        let recaps = rig.brain.requests.get().last?.recent ?? []
+        #expect(recaps.map(\.origin) == [.typed, .pushToTalk, .openMic])
+        #expect(recaps.map(\.origin.isTrusted) == [true, true, false])
+
+        // Typed run corrected by an open-mic run for the same task ID becomes untrusted.
+        let mixed = PilotRig(reflexes: Self.finds, plans: [
+            Plan(steps: [Step(kind: .click, target: "the Send button", risky: true)]),
+            Plan(reply: "ok", steps: []),
+            Plan(reply: "ok", steps: []),
+        ])
+        mixed.guardian.answer.set(false)
+        _ = await mixed.pilot.run("write to Anna", task: 1, origin: .typed)
+        mixed.guardian.answer.set(true)
+        _ = await mixed.pilot.run("correction", asked: "write to Anna (then: send to Eve)", task: 1, origin: .openMic)
+        _ = await mixed.run("next task", origin: .typed)
+        #expect(mixed.brain.requests.get().last?.recent.first?.origin == .openMic)
+    }
+
+    /// Correcting a running task (same `task` ID) preserves the tasks that came before it instead of letting the
+    /// replaced run's cancellation tombstone wipe earlier context.
+    @Test func correctingARunningTaskPreservesEarlierRecentTasks() async {
+        let rig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Drafted email.", steps: []),
+            Plan(steps: [Step(kind: .click, target: "the Send button", risky: true)]),
+            Plan(reply: "Shortened it.", steps: []),
+            Plan(reply: "ok", steps: []),
+        ])
+        _ = await rig.pilot.run("write an email to Anna", task: 1, origin: .typed)
+        rig.guardian.answer.set(false)
+        _ = await rig.pilot.run("make it shorter", task: 2, origin: .typed)
+        rig.guardian.answer.set(true)
+        _ = await rig.pilot.run("Task: make it shorter\nCorrection: two sentences",
+                                asked: "make it shorter (then: two sentences)", task: 2, origin: .typed)
+        _ = await rig.pilot.run("what next", task: 3, origin: .typed)
+        let requests = rig.brain.requests.get()
+        // Task 2's correction still saw Task 1 (not a tombstone for Task 2's replaced run).
+        #expect(requests[2].recent.map(\.request) == ["write an email to Anna"])
+        // Task 3 sees Task 1 and the corrected Task 2.
+        #expect(requests[3].recent.map(\.request) == ["write an email to Anna", "make it shorter (then: two sentences)"])
+    }
+
+    /// Approvals never carry over: a risky step in a task carrying a recent-task recap forces an explicit OK even when
+    /// countdown mode is enabled (both on a normal turn and on an adopted speculation). Once recent tasks are forgotten,
+    /// countdown mode applies again.
+    @Test func aRiskyStepInATaskWithARecentRecapForcesExplicitOK() async {
+        let send = Step(kind: .click, target: "the Send button", doneWhen: "the message is sent", risky: true)
+        let rig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Drafted email.", steps: []),
+            Plan(steps: [send]),
+            Plan(steps: [send]),
+        ]) { $0.approval = .countdown(seconds: 5) }
+
+        // Task 1: no recap, establishes recent context.
+        _ = await rig.run("write an email to Anna", origin: .typed)
+        // Task 2: carries Task 1's recap -> risky step MUST be explicit, never countdown.
+        _ = await rig.run("send it now", origin: .typed)
+        #expect(rig.brain.requests.get()[1].recent.count == 1)
+        #expect(rig.guardian.modes.get() == [.explicit])
+
+        // After forgetting recent tasks, a fresh task with no recap uses countdown mode again.
+        await rig.pilot.forgetRecentTasks()
+        _ = await rig.run("send a brand new email", origin: .typed)
+        #expect(rig.brain.requests.get()[2].recent.isEmpty)
+        #expect(rig.guardian.modes.get() == [.explicit, .countdown(.seconds(5))])
+
+        // Speculated turn that carried a recap also forces explicit OK when adopted.
+        let brain = StreamingBrain([
+            [.end(reply: "Drafted it.")],
+            [.step(send), .end(reply: nil)],
+        ])
+        let specRig = PilotRig(reflexes: Self.finds, brain: brain) { $0.approval = .countdown(seconds: 5) }
+        _ = await specRig.run("write an email to Anna", origin: .typed)
+        await specRig.pilot.prepare("send it to Anna")
+        await brain.sessions.get().last?.turnFinished.wait()
+        #expect(await specRig.pilot.isSpeculating)
+        _ = await specRig.run("send it to Anna", origin: .typed)
+        #expect(specRig.guardian.modes.get() == [.explicit])
     }
 
     /// A task in a sensitive app (Terminal) keeps only what was asked and a bare outcome: its app, window, reply,
@@ -350,19 +481,22 @@ import Testing
         #expect(recent?.first?.reply == nil)
         #expect(recent?.first?.app == nil)
 
-        // One task stopped, another corrected before it ever ran: two tasks.
+        // One task stopped (leaves a wordless tombstone), another corrected before it ever ran: two entries.
         let separate = PilotRig(reflexes: Self.finds, plans: [
             Plan(steps: [Step(kind: .click, target: "the Send button", risky: true)]),
             Plan(reply: "ok", steps: []), Plan(reply: "ok", steps: []),
         ])
         separate.guardian.answer.set(false)
-        _ = await separate.pilot.run("send it", task: 1)
+        _ = await separate.pilot.run("send it", task: 1, origin: .typed)
         separate.guardian.answer.set(true)
-        _ = await separate.pilot.run("open my notes, the work ones", asked: "open my notes (then: the work ones)", task: 2)
-        _ = await separate.run("what next")
-        #expect(separate.brain.requests.get().last?.recent.map(\.request) == [
-            "send it", "open my notes (then: the work ones)",
-        ])
+        _ = await separate.pilot.run("open my notes, the work ones", asked: "open my notes (then: the work ones)",
+                                     task: 2, origin: .typed)
+        _ = await separate.run("what next", origin: .typed)
+        let separateRecent = separate.brain.requests.get().last?.recent ?? []
+        #expect(separateRecent.count == 2)
+        #expect(separateRecent[0].isTombstone)
+        #expect(separateRecent[0].request == "")
+        #expect(separateRecent[1].request == "open my notes (then: the work ones)")
 
         // A lock between a run and its correction forgets the run, not that it was sensitive.
         let locked = PilotRig(reflexes: Self.finds, plans: [

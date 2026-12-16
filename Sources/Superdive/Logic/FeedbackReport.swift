@@ -200,14 +200,15 @@ struct FeedbackLog: Equatable {
     }
 }
 
-/// The app's own menu items: the menu-bar menu has all of them, the Dock menu (with Show in Dock) the first four.
+/// The app's own menu items: the menu-bar menu has all of them, the Dock menu (with Show in Dock) the four in `dock`.
 enum AppMenuItem: CaseIterable, Equatable {
-    case talk, type, sendFeedback, settings, quit
+    case talk, type, forgetRecentTasks, sendFeedback, settings, quit
 
     var title: String {
         switch self {
         case .talk: "Talk"
         case .type: "Type"
+        case .forgetRecentTasks: "Forget recent tasks"
         case .sendFeedback: "Send Feedback…"
         case .settings: "Settings…"
         case .quit: "Quit Superdive"

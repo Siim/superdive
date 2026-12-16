@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import SuperdiveCore
+import SuperdiveMac
 import Synchronization
 import Testing
 
@@ -681,5 +683,136 @@ private func until(_ condition: () -> Bool) async {
     @Test func masksAllButTheLastFour() {
         #expect(KeyFormat.masked("sk-0123456789abcdef") == "••••••••cdef")
         #expect(!KeyFormat.masked("sk-0123456789abcdef").contains("0123"))
+    }
+}
+
+private final class LifecycleMemorySecrets: SecretStore {
+    private let values = Mutex<[String: String]>([:])
+
+    func read(account: String) throws -> String? { values.withLock { $0[account] } }
+    func write(_ secret: String, account: String) throws { values.withLock { $0[account] = secret } }
+    func delete(account: String) throws { values.withLock { $0[account] = nil } }
+}
+
+private struct LifecycleNoOpKeyTransport: KeyTestTransport {
+    func fetch(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        (Data(), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+/// Deterministic lifecycle tests for recent-task clearing: screen lock, system sleep (`NSWorkspace.willSleepNotification`),
+/// mic mute, Brain harness/model/API key changes, and "Forget recent tasks".
+@MainActor
+@Suite struct RecentTasksLifecycleTests {
+    private func makeStore() -> SettingsStore {
+        SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.recent-lifecycle.\(UUID().uuidString)")!)
+    }
+
+    private func untilOnMain(_ condition: () -> Bool) async {
+        for _ in 0..<200 {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @Test func screenLockSleepMuteBrainModelKeyAndForgetAllClearRecentTasks() async {
+        let store = makeStore()
+        let secrets = LifecycleMemorySecrets()
+        let keyStore = KeyStore(secrets: secrets, environment: [:], devFiles: [], transport: LifecycleNoOpKeyTransport())
+        try? keyStore.save("sk-jev-initial-0001", for: .jev)
+        try? keyStore.save("sk-el-initial-0001", for: .elevenLabs)
+        let keyCenter = KeyCenter(store: keyStore)
+
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+        var cleared: [RecentTasksLifecycle.Reason] = []
+        let lifecycle = RecentTasksLifecycle(settings: store, readKey: { keyStore.key($0) },
+                                             workspaceCenter: workspace, distributedCenter: distributed) { reason in
+            cleared.append(reason)
+        }
+        keyCenter.onKeyChanged = { _ in lifecycle.keysChanged() }
+        lifecycle.start()
+        defer { lifecycle.stop() }
+        #expect(cleared.isEmpty, "starting does not spuriously clear")
+
+        // 1. Screen lock notification.
+        distributed.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        #expect(cleared == [.screenLock])
+
+        // 2. System sleep notification.
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(cleared == [.screenLock, .systemSleep])
+
+        // 3. Mic mute.
+        lifecycle.micMuted()
+        #expect(cleared == [.screenLock, .systemSleep, .micMute])
+
+        // 4. Brain harness change (and switching back still cleared on the transition).
+        store.selectHarness(.codex)
+        await untilOnMain { cleared.count == 4 }
+        #expect(cleared.last == .brainChanged)
+
+        // 5. Brain model change.
+        store.service.brainModel = "gpt-6-luna"
+        await untilOnMain { cleared.count == 5 }
+        #expect(cleared.last == .modelChanged)
+
+        // 6. API key change via KeyCenter (Jev key, then ElevenLabs key).
+        keyCenter.save("sk-jev-updated-0002", for: .jev)
+        #expect(cleared.count == 6)
+        #expect(cleared.last == .keyChanged)
+
+        keyCenter.save("sk-el-updated-0002", for: .elevenLabs)
+        #expect(cleared.count == 7)
+        #expect(cleared.last == .keyChanged)
+
+        // Saving the exact same key does not spuriously clear.
+        keyCenter.save("sk-el-updated-0002", for: .elevenLabs)
+        #expect(cleared.count == 7)
+
+        // External key change (e.g. Keychain Access or dev.env) is caught by checkIdentity().
+        try? keyStore.save("sk-jev-external-0003", for: .jev)
+        lifecycle.checkIdentity()
+        #expect(cleared.count == 8)
+        #expect(cleared.last == .keyChanged)
+
+        // 7. Explicit "Forget recent tasks" action.
+        lifecycle.forgetByUser()
+        #expect(cleared.count == 9)
+        #expect(cleared.last == .userRequested)
+    }
+
+    /// Verifies the app target wires "Forget recent tasks" and every lifecycle trigger into the menu bar, Settings,
+    /// AppModel and LiveSessionController.
+    @Test func appWiresForgetRecentTasksAndLifecycleTriggers() throws {
+        #expect(AppMenuItem.forgetRecentTasks.title == "Forget recent tasks")
+        #expect(HUDCopy.forgotRecentTasks == "Recent tasks forgotten.")
+
+        let app = try AppSource("Sources/Superdive/SuperdiveApp.swift")
+        let menu = try #require(app.body(of: "struct MenuContent: View"))
+        #expect(menu.contains("Button(AppMenuItem.forgetRecentTasks.title) { app.forgetRecentTasks() }"))
+
+        let model = try AppSource("Sources/Superdive/AppModel.swift")
+        let start = try #require(model.body(of: "func start()"))
+        #expect(start.contains("keys.onKeyChanged = { [weak self] _ in self?.session.keysChanged() }"))
+        #expect(start.contains("session.submit(request, origin: .cli)"))
+        let forget = try #require(model.body(of: "func forgetRecentTasks()"))
+        #expect(forget.contains("session.forgetRecentTasks(confirm: true)"))
+
+        let session = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
+        let mute = try #require(session.body(of: "func setMicMuted(_ muted: Bool)"))
+        #expect(mute.contains("recentLifecycle.micMuted()"))
+        let userForget = try #require(session.body(of: "func forgetRecentTasks(confirm: Bool)"))
+        #expect(userForget.contains("recentLifecycle.forgetByUser()"))
+        #expect(userForget.contains("HUDCopy.forgotRecentTasks"))
+        let lock = try #require(session.body(of: "private func screenLocked()"))
+        #expect(lock.contains("clearRecentTasks()"))
+        let sessionStart = try #require(session.body(of: "func start(hudFrame: HUDFrameBox, overlayDismissFrame: HUDFrameBox? = nil)"))
+        #expect(sessionStart.contains("recentLifecycle.start()"))
+
+        let settings = try AppSource("Sources/Superdive/Settings/SettingsView.swift")
+        let brain = try #require(settings.body(of: "private var brainSection: some View"))
+        #expect(brain.contains("Button(AppMenuItem.forgetRecentTasks.title)"))
+        #expect(brain.contains("HUDCopy.forgotRecentTasks"))
     }
 }

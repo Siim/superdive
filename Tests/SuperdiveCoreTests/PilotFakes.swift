@@ -352,8 +352,8 @@ struct PilotRig {
         Task { for await event in stream { events.mutate { $0.append(event) } } }
     }
 
-    func run(_ request: String) async -> Outcome {
-        let outcome = await pilot.run(request)
+    func run(_ request: String, origin: RequestOrigin = .openMic) async -> Outcome {
+        let outcome = await pilot.run(request, origin: origin)
         try? await Task.sleep(for: .milliseconds(10))
         return outcome
     }
