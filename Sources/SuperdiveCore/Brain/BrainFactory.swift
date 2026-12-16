@@ -30,7 +30,7 @@ public enum BrainFactory {
     /// `~/.codex/models_cache.json`) after the static suggestions, deduplicated case-insensitively.
     public static func liveSuggestedModels(
         for kind: HarnessKind,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
+        home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
     ) -> [String] {
         let base = suggestedModels(for: kind)
         guard kind == .codex else { return base }

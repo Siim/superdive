@@ -5,8 +5,9 @@ let strict: [SwiftSetting] = [.swiftLanguageMode(.v6)]
 
 let package = Package(
     name: "Superdive",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v26), .iOS("18.4")],
     products: [
+        .library(name: "SuperdiveCore", targets: ["SuperdiveCore"]),
         .executable(name: "Superdive", targets: ["Superdive"]),
         .executable(name: "superdive-cli", targets: ["superdive-cli"]),
         .executable(name: "BackgroundFixture", targets: ["BackgroundFixture"]),

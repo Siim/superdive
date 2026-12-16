@@ -33,7 +33,7 @@ public final class DiagnosticLog: DiagnosticSink, Sendable {
     public static let filePermissions: mode_t = 0o600
     public static let directoryPermissions = 0o700
 
-    public static func defaultURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+    public static func defaultURL(home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) -> URL {
         home.appendingPathComponent("Library/Logs/Superdive/superdive.log", isDirectory: false)
     }
 

@@ -1,0 +1,84 @@
+name: SuperdiveCar
+
+options:
+  bundleIdPrefix: com.haugas.superdive
+  deploymentTarget:
+    iOS: "18.4"
+  xcodeVersion: "27.2"
+
+packages:
+  Superdive:
+    path: ..
+
+targets:
+  SuperdiveCar:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.4"
+    sources:
+      - path: Sources
+      - path: Resources/Info.plist
+        buildPhase: none
+      - path: Resources/SuperdiveCar.entitlements
+        buildPhase: none
+    dependencies:
+      - package: Superdive
+        product: SuperdiveCore
+      - sdk: CarPlay.framework
+      - sdk: AVFoundation.framework
+      - sdk: AppIntents.framework
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.haugas.superdive.car
+        INFOPLIST_FILE: Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Resources/SuperdiveCar.entitlements
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: YES
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
+
+  SuperdiveCarTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.4"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: SuperdiveCar
+      - package: Superdive
+        product: SuperdiveCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.haugas.superdive.car.tests
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: YES
+        CODE_SIGN_STYLE: Automatic
+
+schemes:
+  SuperdiveCar:
+    build:
+      targets:
+        SuperdiveCar: all
+        SuperdiveCarTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SuperdiveCarTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

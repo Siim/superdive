@@ -89,7 +89,7 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
                 executable: URL? = nil,
                 transport: AntigravityTransport = .automatic,
                 timeout: Duration = .seconds(90), pollInterval: Duration = .milliseconds(100),
-                maxSteps: Int = PlanSchema.maxSteps, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                maxSteps: Int = PlanSchema.maxSteps, home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
                 keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60)) {
         self.init(model: model, effort: effort, runner: runner, executable: executable, transport: transport,
                   server: nil, timeout: timeout, pollInterval: pollInterval, maxSteps: maxSteps, home: home,
@@ -263,7 +263,7 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
         guard transport != .agentAPI else { return nil }
         if searchedACP { return acpExecutable }
         searchedACP = true
-        let isRealHome = home.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        let isRealHome = home.standardizedFileURL == URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).standardizedFileURL
         if transport == .acp || isRealHome {
             let env = await runner.environment()
             acpExecutable = HarnessLocator.locate("agy", environment: env, knownPaths: Self.knownACPPaths, home: home)

@@ -192,8 +192,16 @@ public struct T3CodePairingLink: Sendable, Equatable, CustomStringConvertible, C
 
     // MARK: - Pairing Parsers
 
-    private static let tokenParamNames = ["token", "pairingtoken", "pairing_token", "code", "authtoken", "auth_token", "bearertoken", "credential"]
-    private static let urlParamNames = ["url", "serverurl", "server_url", "server", "baseurl", "base_url", "origin", "endpoint"]
+    private static let tokenParamNames = [
+        "token", "pairingtoken", "pairing_token", "code", "pairingcode", "pairing_code",
+        "authtoken", "auth_token", "bearertoken", "credential", "subject_token",
+        "bootstraptoken", "bootstrap_token",
+    ]
+    private static let urlParamNames = [
+        "pairingurl", "pairing_url", "url", "serverurl", "server_url", "server",
+        "baseurl", "base_url", "origin", "endpoint", "targeturl", "target_url",
+        "hosturl", "host_url", "environmenturl", "environment_url",
+    ]
     private static let labelParamNames = ["label", "name", "title", "env", "environment", "hostlabel", "host_label"]
 
     private static func parseDeepLink(_ raw: String, fallbackServerURL: String) -> T3CodePairingLink? {
@@ -238,8 +246,9 @@ public struct T3CodePairingLink: Sendable, Equatable, CustomStringConvertible, C
         return T3CodePairingLink(serverURL: serverURL, token: cleanToken, label: cleanLabel(label))
     }
 
-    private static func parseWebPairingURL(_ raw: String) -> T3CodePairingLink? {
-        guard let components = URLComponents(string: raw),
+    private static func parseWebPairingURL(_ raw: String, depth: Int = 0) -> T3CodePairingLink? {
+        guard depth < 3,
+              let components = URLComponents(string: raw),
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = components.host, !host.isEmpty else {
@@ -250,12 +259,28 @@ public struct T3CodePairingLink: Sendable, Equatable, CustomStringConvertible, C
             queryItems: components.queryItems,
             percentEncodedFragment: components.percentEncodedFragment
         )
-        guard let token = cleanToken(firstNonEmptyParam(in: params, keys: tokenParamNames)),
+
+        let token = firstNonEmptyParam(in: params, keys: tokenParamNames)
+        let label = firstNonEmptyParam(in: params, keys: labelParamNames)
+
+        // Unwrap nested pairing/server URLs (e.g. https://app.t3.codes/pair?pairingUrl=https%3A%2F%2Fhost%2Fpair%23token%3D...).
+        if let nestedRawURL = firstNonEmptyParam(in: params, keys: urlParamNames),
+           nestedRawURL != raw {
+            if let nested = parseWebPairingURL(nestedRawURL, depth: depth + 1) {
+                let finalToken = cleanToken(token) ?? nested.token
+                let finalLabel = cleanLabel(label) ?? nested.label
+                return T3CodePairingLink(serverURL: nested.serverURL, token: finalToken, label: finalLabel)
+            } else if let normalizedNested = normalizeServerURL(nestedRawURL),
+                      let cleanTok = cleanToken(token) {
+                return T3CodePairingLink(serverURL: normalizedNested, token: cleanTok, label: cleanLabel(label))
+            }
+        }
+
+        guard let cleanTok = cleanToken(token),
               let serverURL = normalizeServerURL(raw) else {
             return nil
         }
-        let label = cleanLabel(firstNonEmptyParam(in: params, keys: labelParamNames))
-        return T3CodePairingLink(serverURL: serverURL, token: token, label: label)
+        return T3CodePairingLink(serverURL: serverURL, token: cleanTok, label: cleanLabel(label))
     }
 
     private static func parseJSON(_ raw: String, fallbackServerURL: String) -> T3CodePairingLink? {

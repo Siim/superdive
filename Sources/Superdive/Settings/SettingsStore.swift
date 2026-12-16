@@ -11,6 +11,7 @@ import enum SuperdiveCore.BrainSpeedTier
 import struct SuperdiveCore.MemoryEntry
 import class SuperdiveCore.MemoryStore
 import struct SuperdiveCore.OnScreenTextStyle
+import struct SuperdiveCore.RemoteRelaySettings
 import struct SuperdiveCore.SoundTriggerSettings
 import enum SuperdiveCore.SpeedPreset
 import struct SuperdiveCore.T3CodeSettings
@@ -56,6 +57,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var subtitlesEnabled = true
     /// Direct T3 Code server connection preferences (bearer token lives only in macOS Keychain).
     var t3Code = T3CodeSettings()
+    /// Opt-in Mac Remote Relay preferences for CarPlay and iPhone control (off by default; tokens live only in Keychain).
+    var remoteRelay = RemoteRelaySettings()
 
     static let customInstructionsLimit = 1000
 
@@ -66,7 +69,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case listenToComputerAudio, talkShortcut, typeShortcut, showDebugStrip
         case autoResume, autoResumeSeconds, voiceMode, voiceLanguage, secondaryVoiceLanguage
         case customInstructions, showInDock, panelAnchor, textStyle
-        case voiceReply, subtitlesEnabled, t3Code
+        case voiceReply, subtitlesEnabled, t3Code, remoteRelay
     }
 
     init() {}
@@ -104,6 +107,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         voiceReply = (try? container.decodeIfPresent(VoiceReplySettings.self, forKey: .voiceReply)) ?? defaults.voiceReply
         subtitlesEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .subtitlesEnabled)) ?? defaults.subtitlesEnabled
         t3Code = (try? container.decodeIfPresent(T3CodeSettings.self, forKey: .t3Code)) ?? defaults.t3Code
+        remoteRelay = (try? container.decodeIfPresent(RemoteRelaySettings.self, forKey: .remoteRelay)) ?? defaults.remoteRelay
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -125,6 +129,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(voiceReply, forKey: .voiceReply)
         try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)
         try container.encode(t3Code, forKey: .t3Code)
+        try container.encode(remoteRelay, forKey: .remoteRelay)
     }
 
     /// The custom instructions as the Brain gets them: trimmed, nil when there are none.

@@ -252,7 +252,7 @@ public enum CodexModelCatalog {
 
     /// Reads visible Codex model metadata from `home/.codex/models_cache.json`. Returns `[]` if the file is missing,
     /// unreadable, oversized, or malformed. Never reads credentials.
-    public static func availableModelInfos(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [ModelInfo] {
+    public static func availableModelInfos(home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) -> [ModelInfo] {
         let url = home
             .appendingPathComponent(".codex", isDirectory: true)
             .appendingPathComponent("models_cache.json", isDirectory: false)
@@ -264,7 +264,7 @@ public enum CodexModelCatalog {
 
     /// Reads visible Codex model slugs from `home/.codex/models_cache.json`. Returns `[]` if the file is missing,
     /// unreadable, oversized, or malformed. Never reads credentials.
-    public static func availableModels(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+    public static func availableModels(home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) -> [String] {
         availableModelInfos(home: home).map(\.slug)
     }
 

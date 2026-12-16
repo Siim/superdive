@@ -144,7 +144,7 @@ public actor MemoryStore: MemoryStoring {
     /// Default storage location: `~/Library/Application Support/Superdive/memory.json`.
     public static var defaultURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support",
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support",
                                                                                       isDirectory: true)
         return appSupport
             .appendingPathComponent("Superdive", isDirectory: true)

@@ -191,6 +191,23 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         #expect(deepURL.token == "deep_tok_123")
         #expect(deepURL.label == "Local")
 
+        let deepPairingURL = try #require(
+            T3CodePairingLink.parse(
+                "t3code://pair?pairingUrl=https%3A%2F%2Fmac.tailnet.ts.net%2Fpair%23token%3Dpair_v2_999&label=MacBook"
+            )
+        )
+        #expect(deepPairingURL.serverURL.absoluteString == "https://mac.tailnet.ts.net")
+        #expect(deepPairingURL.token == "pair_v2_999")
+        #expect(deepPairingURL.label == "MacBook")
+
+        let nestedHostedWebURL = try #require(
+            T3CodePairingLink.parse(
+                "https://app.t3.codes/pair?pairingUrl=http%3A%2F%2F192.168.1.42%3A3773%2Fpair%23token%3Dlan_tok_555"
+            )
+        )
+        #expect(nestedHostedWebURL.serverURL.absoluteString == "http://192.168.1.42:3773")
+        #expect(nestedHostedWebURL.token == "lan_tok_555")
+
         let deepHostPort = try #require(
             T3CodePairingLink.parse("t3code://pair?host=100.64.0.12&port=3773&pairingToken=tailscale_tok_77")
         )
@@ -344,29 +361,44 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
 @Suite struct T3CodeClientTests {
     private let baseURL = URL(string: "http://127.0.0.1:3773")!
 
-    @Test func pairingExchangesTokenAtPrimaryBootstrapBearerEndpoint() async throws {
+    @Test func pairingExchangesTokenAtPrimaryV2OAuthTokenEndpoint() async throws {
         let http = MockT3HTTPTransport { request in
-            #expect(request.url?.path == "/api/auth/bootstrap/bearer")
+            #expect(request.url?.path == "/oauth/token")
             #expect(request.httpMethod == "POST")
-            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer pair_secret_123")
-            let body = try parseJSONDict(request.httpBody)
-            #expect(body["token"] as? String == "pair_secret_123")
-            return (200, #"{"token":"durable_bearer_999"}"#)
+            #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/x-www-form-urlencoded")
+            let formBody = String(decoding: try #require(request.httpBody), as: UTF8.self)
+            var components = URLComponents()
+            components.percentEncodedQuery = formBody
+            let params = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            #expect(params["grant_type"] == "urn:ietf:params:oauth:grant-type:token-exchange")
+            #expect(params["subject_token"] == "pair_secret_v2_123")
+            #expect(params["subject_token_type"] == "urn:t3:params:oauth:token-type:environment-bootstrap")
+            #expect(params["requested_token_type"] == "urn:ietf:params:oauth:token-type:access_token")
+            #expect(params["client_label"] == "Superdive")
+            return (
+                200,
+                #"{"access_token":"durable_v2_bearer_999","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":2592000,"scope":"orchestration:read orchestration:operate"}"#
+            )
         }
         let ws = MockT3WebSocketTransport { _, _, _ in [] }
         let client = T3CodeClient(http: http, webSocket: ws)
 
-        let link = try #require(T3CodePairingLink.parse("http://127.0.0.1:3773/pair#token=pair_secret_123"))
+        let link = try #require(T3CodePairingLink.parse("http://127.0.0.1:3773/pair#token=pair_secret_v2_123"))
         let result = try await client.pair(with: link)
         #expect(result.serverURL.absoluteString == "http://127.0.0.1:3773")
-        #expect(result.bearerToken == "durable_bearer_999")
+        #expect(result.bearerToken == "durable_v2_bearer_999")
         #expect(http.requests.count == 1)
     }
 
-    @Test func pairingFallsBackToBootstrapOn404AndAcceptsAlternateTokenKeys() async throws {
+    @Test func pairingFallsBackToLegacyBootstrapEndpointsOnOAuth404() async throws {
         let http = MockT3HTTPTransport { request in
             switch request.url?.path {
+            case "/oauth/token":
+                return (404, #"{"error":"not found"}"#)
             case "/api/auth/bootstrap/bearer":
+                let body = try parseJSONDict(request.httpBody)
+                #expect(body["credential"] as? String == "pair_tok_v1")
+                #expect(body["token"] as? String == "pair_tok_v1")
                 return (404, #"{"error":"not found"}"#)
             case "/api/auth/bootstrap":
                 return (200, #"{"sessionToken":"fallback_session_tok"}"#)
@@ -380,13 +412,13 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         let link = T3CodePairingLink(serverURL: baseURL, token: "pair_tok_v1")
         let result = try await client.pair(with: link)
         #expect(result.bearerToken == "fallback_session_tok")
-        #expect(http.requests.map(\.url.path) == ["/api/auth/bootstrap/bearer", "/api/auth/bootstrap"])
+        #expect(http.requests.map(\.url.path) == ["/oauth/token", "/api/auth/bootstrap/bearer", "/api/auth/bootstrap"])
     }
 
     @Test func pairingAcceptsAlreadyExchangedBearerTokenViaAuthSession() async throws {
         let http = MockT3HTTPTransport { request in
             switch request.url?.path {
-            case "/api/auth/bootstrap/bearer":
+            case "/oauth/token":
                 return (401, #"{"message":"invalid pairing code"}"#)
             case "/api/auth/session":
                 #expect(request.httpMethod == "GET")
@@ -402,14 +434,33 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         let link = T3CodePairingLink(serverURL: baseURL, token: "already_valid_bearer")
         let result = try await client.pair(with: link)
         #expect(result.bearerToken == "already_valid_bearer")
-        #expect(http.requests.map(\.url.path) == ["/api/auth/bootstrap/bearer", "/api/auth/session"])
+        #expect(http.requests.map(\.url.path) == ["/oauth/token", "/api/auth/session"])
+    }
+
+    @Test func pairingGivesActionableGuidanceWhenPointedAtHostedAppT3Codes() async {
+        let http = MockT3HTTPTransport { _ in (404, #"{"error":"not found"}"#) }
+        let ws = MockT3WebSocketTransport { _, _, _ in [] }
+        let client = T3CodeClient(http: http, webSocket: ws)
+
+        do {
+            _ = try await client.pair(
+                with: T3CodePairingLink(serverURL: URL(string: "https://app.t3.codes")!, token: "secret_tok_9999")
+            )
+            Issue.record("expected 404 failure")
+        } catch let error as SuperdiveError {
+            #expect(error.description.contains("app.t3.codes"))
+            #expect(error.description.contains("t3 pair"))
+            #expect(!error.description.contains("secret_tok_9999"))
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
     }
 
     @Test func pairingRejectsUnauthenticatedSessionAndNeverLeaksToken() async {
         let secret = "pair_secret_never_leak_42"
         let http = MockT3HTTPTransport { request in
             switch request.url?.path {
-            case "/api/auth/bootstrap/bearer":
+            case "/oauth/token":
                 return (401, #"{"message":"rejected \#(secret)"}"#)
             case "/api/auth/session":
                 return (200, #"{"authenticated":false}"#)
@@ -430,12 +481,69 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         }
     }
 
-    @Test func effectRPCSnapshotRequestsTicketConnectsWSAndDecodesProjectsAndThreads() async throws {
+    @Test func v2ShellSnapshotFetchesProjectsThreadsAndLatestVisibleMessage() async throws {
         let http = MockT3HTTPTransport { request in
-            #expect(request.url?.path == "/api/auth/websocket-ticket/rpc")
-            #expect(request.httpMethod == "POST")
-            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer bearer_xyz")
-            return (200, #"{"ticket":"ws_ticket_abc"}"#)
+            #expect(request.url?.path == "/api/orchestration/shell")
+            #expect(request.httpMethod == "GET")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer v2_bearer")
+            #expect(request.value(forHTTPHeaderField: "x-t3-orchestration-protocol") == "2")
+            return (
+                200,
+                """
+                {
+                  "projects": [
+                    { "id": "proj-1", "title": "Superdive", "workspaceRoot": "/Users/dev/skyclone" }
+                  ],
+                  "threads": [
+                    {
+                      "id": "thr-1",
+                      "projectId": "proj-1",
+                      "title": "CarPlay companion",
+                      "status": "running",
+                      "updatedAt": "2026-12-16T12:00:00Z",
+                      "modelSelection": { "instanceId": "codex-default", "model": "gpt-6.3-astra" },
+                      "latestVisibleMessage": { "id": "m1", "role": "assistant", "text": "Building CarPlay target" }
+                    }
+                  ]
+                }
+                """
+            )
+        }
+        let ws = MockT3WebSocketTransport { _, _, _ in
+            Issue.record("WebSocket must not be opened when GET /api/orchestration/shell succeeds")
+            return []
+        }
+
+        let client = T3CodeClient(http: http, webSocket: ws)
+        let snapshot = try await client.snapshot(serverURL: baseURL, bearerToken: "v2_bearer")
+        #expect(snapshot.projects == [
+            T3CodeProject(id: "proj-1", name: "Superdive", workspaceRoot: "/Users/dev/skyclone"),
+        ])
+        #expect(snapshot.threads == [
+            T3CodeThread(
+                id: "thr-1",
+                projectId: "proj-1",
+                title: "CarPlay companion",
+                status: "running",
+                updatedAt: "2026-12-16T12:00:00Z",
+                latestTurnSummary: "Building CarPlay target"
+            ),
+        ])
+        #expect(ws.attempts.isEmpty)
+    }
+
+    @Test func effectRPCSnapshotFallsBackToWebSocketWhenShellEndpointReturns404() async throws {
+        let http = MockT3HTTPTransport { request in
+            switch request.url?.path {
+            case "/api/orchestration/shell":
+                return (404, #"{"error":"not found"}"#)
+            case "/api/auth/websocket-ticket/rpc":
+                #expect(request.httpMethod == "POST")
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer bearer_xyz")
+                return (200, #"{"ticket":"ws_ticket_abc"}"#)
+            default:
+                return (404, "{}")
+            }
         }
 
         let ws = MockT3WebSocketTransport { url, headers, frame in
@@ -452,7 +560,6 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
             #expect(req["tag"] as? String == "orchestration.getSnapshot")
             let reqID = try #require(req["id"] as? String)
 
-            // Include an unrelated Pong frame before the matching Exit/Success frame.
             let pong = #"{"_tag":"Pong"}"#
             let response = """
             {
@@ -502,8 +609,11 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
     }
 
     @Test func effectRPCSupportsBatchedChunkFramesAndWsTicketKey() async throws {
-        let http = MockT3HTTPTransport { _ in
-            (200, #"{"wsTicket":"ws_ticket_chunk"}"#)
+        let http = MockT3HTTPTransport { request in
+            if request.url?.path == "/api/orchestration/shell" {
+                return (404, "{}")
+            }
+            return (200, #"{"wsTicket":"ws_ticket_chunk"}"#)
         }
         let ws = MockT3WebSocketTransport { _, _, frame in
             let req = try parseJSONDict(frame)
@@ -532,12 +642,22 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         #expect(snapshot.threads.first?.title == "Chunk Thread")
     }
 
-    @Test func effectRPCDispatchesCreateTurnStartInterruptAndVisitCommands() async throws {
-        let http = MockT3HTTPTransport { _ in (200, #"{"ticket":"tkt_cmd"}"#) }
+    @Test func effectRPCDispatchesV2LaunchMessageDispatchStopAndVisitCommands() async throws {
+        let http = MockT3HTTPTransport { request in
+            switch request.url?.path {
+            case "/api/orchestration/shell":
+                return (
+                    200,
+                    #"{"projects":[{"id":"proj-1","title":"Superdive"}],"threads":[{"id":"thr-9","projectId":"proj-1","title":"Existing","status":"idle","modelSelection":{"instanceId":"codex-1","model":"gpt-6.3-astra"}}]}"#
+                )
+            default:
+                return (200, #"{"ticket":"tkt_cmd"}"#)
+            }
+        }
         let ws = MockT3WebSocketTransport { _, _, frame in
             let req = try parseJSONDict(frame)
             let reqID = try #require(req["id"] as? String)
-            return [#"{"_tag":"Exit","requestId":"\#(reqID)","exit":{"_tag":"Success","value":{"ok":true}}}"#]
+            return [#"{"_tag":"Exit","requestId":"\#(reqID)","exit":{"_tag":"Success","value":{"ok":true,"sequence":1}}}"#]
         }
 
         let idCounter = Mutex<Int>(0)
@@ -548,7 +668,7 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
             }
         }
 
-        // 1. createThread sends thread.create followed by thread.turn.start.
+        // 1. createThread sends V2 `orchestration.launchThread` using the server's active modelSelection.
         let createdThreadID = try await client.createThread(
             prompt: "Add dark mode support",
             projectID: "proj-1",
@@ -558,50 +678,47 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         )
         #expect(createdThreadID == "id-1")
 
-        // 2. sendMessage sends thread.turn.start.
+        // 2. sendMessage sends V2 `message.dispatch`.
         try await client.sendMessage("Run swift test", threadID: "thr-9", serverURL: baseURL, bearerToken: "bearer_1")
 
-        // 3. interruptThread sends thread.turn.interrupt.
+        // 3. interruptThread sends V2 `thread.stop`.
         try await client.interruptThread(threadID: "thr-9", serverURL: baseURL, bearerToken: "bearer_1")
 
-        // 4. visitThread sends thread.visit.
+        // 4. visitThread sends `thread.visit` with `visitedAt` + `opened`.
         try await client.visitThread(threadID: "thr-9", serverURL: baseURL, bearerToken: "bearer_1")
 
         let frames = try ws.allSentFrames.map { try parseJSONDict($0) }
-        #expect(frames.count == 5)
+        #expect(frames.count == 4)
 
-        for frame in frames {
-            #expect(frame["_tag"] as? String == "Request")
-            #expect(frame["tag"] as? String == "orchestration.dispatchCommand")
-        }
+        #expect(frames[0]["tag"] as? String == "orchestration.launchThread")
+        let launchPayload = try #require(frames[0]["payload"] as? [String: Any])
+        #expect(launchPayload["projectId"] as? String == "proj-1")
+        #expect(launchPayload["threadId"] as? String == createdThreadID)
+        #expect(launchPayload["title"] as? String == "Dark mode")
+        let modelSel = try #require(launchPayload["modelSelection"] as? [String: Any])
+        #expect(modelSel["instanceId"] as? String == "codex-1")
+        #expect(modelSel["model"] as? String == "gpt-6.3-astra")
+        let initMsg = try #require(launchPayload["initialMessage"] as? [String: Any])
+        #expect(initMsg["text"] as? String == "Add dark mode support")
 
-        let createPayload = try #require(frames[0]["payload"] as? [String: Any])
-        #expect(createPayload["type"] as? String == "thread.create")
-        #expect(createPayload["projectId"] as? String == "proj-1")
-        #expect(createPayload["threadId"] as? String == createdThreadID)
-        #expect(createPayload["title"] as? String == "Dark mode")
-
-        let firstTurnPayload = try #require(frames[1]["payload"] as? [String: Any])
-        #expect(firstTurnPayload["type"] as? String == "thread.turn.start")
-        #expect(firstTurnPayload["threadId"] as? String == createdThreadID)
-        let firstMessage = try #require(firstTurnPayload["message"] as? [String: Any])
-        #expect(firstMessage["role"] as? String == "user")
-        #expect(firstMessage["text"] as? String == "Add dark mode support")
-        #expect((firstMessage["messageId"] as? String)?.isEmpty == false)
-
-        let sendPayload = try #require(frames[2]["payload"] as? [String: Any])
-        #expect(sendPayload["type"] as? String == "thread.turn.start")
+        #expect(frames[1]["tag"] as? String == "orchestration.dispatchCommand")
+        let sendPayload = try #require(frames[1]["payload"] as? [String: Any])
+        #expect(sendPayload["type"] as? String == "message.dispatch")
         #expect(sendPayload["threadId"] as? String == "thr-9")
-        let sendMessage = try #require(sendPayload["message"] as? [String: Any])
-        #expect(sendMessage["text"] as? String == "Run swift test")
+        #expect(sendPayload["text"] as? String == "Run swift test")
+        #expect(sendPayload["createdBy"] as? String == "user")
 
-        let interruptPayload = try #require(frames[3]["payload"] as? [String: Any])
-        #expect(interruptPayload["type"] as? String == "thread.turn.interrupt")
-        #expect(interruptPayload["threadId"] as? String == "thr-9")
+        #expect(frames[2]["tag"] as? String == "orchestration.dispatchCommand")
+        let stopPayload = try #require(frames[2]["payload"] as? [String: Any])
+        #expect(stopPayload["type"] as? String == "thread.stop")
+        #expect(stopPayload["threadId"] as? String == "thr-9")
 
-        let visitPayload = try #require(frames[4]["payload"] as? [String: Any])
+        #expect(frames[3]["tag"] as? String == "orchestration.dispatchCommand")
+        let visitPayload = try #require(frames[3]["payload"] as? [String: Any])
         #expect(visitPayload["type"] as? String == "thread.visit")
         #expect(visitPayload["threadId"] as? String == "thr-9")
+        #expect((visitPayload["visitedAt"] as? String)?.isEmpty == false)
+        #expect(visitPayload["opened"] as? Bool == true)
     }
 
     @Test func effectRPCFailureRedactsSecretsFromErrorMessages() async {
@@ -644,7 +761,7 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
     @Test func fallsBackToHTTPDispatchAndSnapshotWhenWebSocketTicketReturns404() async throws {
         let http = MockT3HTTPTransport { request in
             switch request.url?.path {
-            case "/api/auth/websocket-ticket/rpc":
+            case "/api/orchestration/shell", "/api/auth/websocket-ticket/rpc", "/api/auth/websocket-ticket":
                 return (404, #"{"error":"not found"}"#)
             case "/api/orchestration/snapshot":
                 #expect(request.httpMethod == "GET")

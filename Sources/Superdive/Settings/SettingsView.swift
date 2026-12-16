@@ -14,6 +14,10 @@ struct SettingsView: View {
     var forgetRecentTasks: () -> Void = {}
     /// Speaks a short sample phrase using the current ElevenLabs voice reply settings.
     var onTestVoice: () -> Void = {}
+    /// Live observable state for the opt-in Mac Remote Relay (`CarPlay & iPhone Remote`).
+    var remoteRelayState = RemoteRelayViewState()
+    var onRegenerateRemoteQR: @MainActor () async -> Void = {}
+    var onRevokeRemoteDevices: @MainActor () async -> Void = {}
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
     @State private var newRuleCommand = ""
@@ -29,6 +33,7 @@ struct SettingsView: View {
             memorySection
             brainSection
             t3CodeSection
+            remoteRelaySection
             speedSection
             jevSection
             controlSection
@@ -238,6 +243,21 @@ struct SettingsView: View {
             onScanQR: { await scanT3CodeQR() },
             onRefresh: { await refreshT3CodeSnapshot() },
             onDisconnect: { disconnectT3Code() }
+        )
+    }
+
+    // MARK: CarPlay & iPhone Remote
+
+    private var remoteRelaySection: some View {
+        RemoteRelaySettingsSection(
+            settings: $settings.app.remoteRelay,
+            isRunning: remoteRelayState.isRunning,
+            listeningPort: remoteRelayState.listeningPort,
+            pairingToken: remoteRelayState.pairingToken,
+            pairedCount: remoteRelayState.pairedCount,
+            serverError: remoteRelayState.serverError,
+            onRegenerateQR: onRegenerateRemoteQR,
+            onRevokeAll: onRevokeRemoteDevices
         )
     }
 
@@ -471,7 +491,7 @@ struct SettingsView: View {
     private var voiceRepliesSection: some View {
         Section {
             Toggle("Floating subtitles", isOn: $settings.app.subtitlesEnabled)
-                .help("Shows live voice captions and spoken answers at the bottom of the screen. Style them anytime by voice, e.g. “yellow subtitles on black”, “bigger subtitles”, or “suuremad subtiitrid”.")
+                .help("Shows Superdive's responses at the bottom of the screen. Style them anytime by voice, e.g. “yellow subtitles on black”, “bigger subtitles”, or “suuremad subtiitrid”.")
 
             Toggle("Speak answers aloud (ElevenLabs)", isOn: $settings.app.voiceReply.enabled)
                 .help("Speaks Superdive's answers aloud with ElevenLabs. Toggle anytime by voice (“turn on voice”, “mute voice”, “hääl sisse”, “hääl välja”), the HUD speaker button, or the menu bar.")

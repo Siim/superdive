@@ -90,7 +90,7 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     public init(model: String = "gpt-6-sol", effort: String = "low", speedTier: BrainSpeedTier = .standard,
                 runner: any ProcessRunner = FoundationProcessRunner(),
                 executable: URL? = nil, timeout: Duration = .seconds(120), maxSteps: Int = PlanSchema.maxSteps,
-                home: URL = FileManager.default.homeDirectoryForCurrentUser, transport: CodexTransport = .automatic,
+                home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true), transport: CodexTransport = .automatic,
                 keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60)) {
         self.init(model: model, effort: effort, speedTier: speedTier, runner: runner, executable: executable,
                   timeout: timeout, maxSteps: maxSteps, home: home, transport: transport, server: nil,

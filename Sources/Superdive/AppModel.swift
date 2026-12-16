@@ -3,6 +3,15 @@ import Observation
 import SuperdiveMac
 import SwiftUI
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
+import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.Outcome
+import enum SuperdiveCore.PilotState
+import struct SuperdiveCore.RemoteCommandRequest
+import struct SuperdiveCore.RemoteCommandResponse
+import enum SuperdiveCore.RemoteControlAction
+import struct SuperdiveCore.RemoteMacStatus
+import struct SuperdiveCore.RemotePendingReview
+import struct SuperdiveCore.RemoteRelaySettings
 import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.TypedTexts
 
@@ -33,6 +42,17 @@ final class ActionMenuItem: NSMenuItem {
     }
 }
 
+/// Live observable state for the opt-in Mac Remote Relay (`RemoteRelayServer`), consumed by Settings.
+@MainActor
+@Observable
+final class RemoteRelayViewState {
+    var isRunning = false
+    var listeningPort: UInt16?
+    var pairingToken: String?
+    var pairedCount = 0
+    var serverError: String?
+}
+
 /// Wires the session, HUD, overlay, shortcuts and windows together.
 @MainActor
 @Observable
@@ -46,6 +66,7 @@ final class AppModel {
     let session: any SessionController
     let hud: HUDModel
     let overlay = OverlayModel()
+    let remoteRelayState = RemoteRelayViewState()
 
     @ObservationIgnored private(set) var hudController: HUDController?
     @ObservationIgnored private var overlayController: OverlayController?
@@ -59,6 +80,9 @@ final class AppModel {
     /// Dedicated ElevenLabs TTS speaker used by Settings' "Test voice" button.
     @ObservationIgnored private let previewSpeaker = ElevenLabsSpeaker()
     @ObservationIgnored private var voiceTestTask: Task<Void, Never>?
+    /// Opt-in HTTP server for CarPlay / iPhone remote control. Strictly off until enabled in Settings.
+    @ObservationIgnored private let remoteRelayServer = RemoteRelayServer()
+    @ObservationIgnored private var remoteRelaySyncTask: Task<Void, Never>?
 
     private init() {
         let settings = self.settings
@@ -150,6 +174,18 @@ final class AppModel {
             let enabled = self.settings.app.subtitlesEnabled
             if self.overlay.subtitlesEnabled != enabled { self.overlay.subtitlesEnabled = enabled }
         }
+        // Opt-in Mac Remote Relay for CarPlay / iPhone: stays strictly off (zero listening ports) unless enabled.
+        remoteRelayState.pairedCount = remoteRelayServer.tokenStore.deviceCount
+        var lastRelayEnabled = false
+        var lastRelayPort: UInt16 = 0
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let relay = self.settings.app.remoteRelay
+            guard relay.enabled != lastRelayEnabled || (relay.enabled && relay.port != lastRelayPort) else { return }
+            lastRelayEnabled = relay.enabled
+            lastRelayPort = relay.port
+            self.syncRemoteRelayServer()
+        }
         setStatusItemTooltip()
         if let panel = options.panel { hud.openSession(minimized: panel == .orb) }
 
@@ -170,7 +206,197 @@ final class AppModel {
     func shutdown() {
         voiceTestTask?.cancel()
         voiceTestTask = nil
+        remoteRelaySyncTask?.cancel()
+        remoteRelaySyncTask = nil
+        let relay = remoteRelayServer
+        Task { await relay.stop() }
         (session as? LiveSessionController)?.shutdown()
+    }
+
+    // MARK: Mac Remote Relay (CarPlay & iPhone)
+
+    private func syncRemoteRelayServer() {
+        let desired = settings.app.remoteRelay
+        remoteRelaySyncTask?.cancel()
+        remoteRelaySyncTask = Task { [weak self] in
+            guard let self else { return }
+            if !desired.enabled {
+                await self.remoteRelayServer.stop()
+                guard !Task.isCancelled else { return }
+                self.remoteRelayState.isRunning = false
+                self.remoteRelayState.listeningPort = nil
+                self.remoteRelayState.pairingToken = nil
+                self.remoteRelayState.serverError = nil
+                self.remoteRelayState.pairedCount = self.remoteRelayServer.tokenStore.deviceCount
+                return
+            }
+
+            let port = desired.port > 0 ? desired.port : RemoteRelaySettings.defaultPort
+            let handlers = RemoteRelayHandlers(
+                status: { [weak self] in
+                    guard let self else { return RemoteMacStatus() }
+                    return await MainActor.run { self.buildRemoteMacStatus() }
+                },
+                command: { [weak self] request in
+                    guard let self else {
+                        return RemoteCommandResponse(accepted: false, reply: "Superdive is unavailable.", status: RemoteMacStatus())
+                    }
+                    return await MainActor.run { self.handleRemoteCommand(request) }
+                },
+                control: { [weak self] action in
+                    guard let self else { return RemoteMacStatus() }
+                    return await MainActor.run { self.handleRemoteControl(action) }
+                },
+                allowRemoteApproval: { [weak self] in
+                    guard let self else { return false }
+                    return await MainActor.run { self.settings.app.remoteRelay.allowRemoteApproval }
+                }
+            )
+
+            self.remoteRelayState.serverError = nil
+            do {
+                let boundPort = try await self.remoteRelayServer.start(port: port, handlers: handlers)
+                let token: String
+                if let existing = await self.remoteRelayServer.activePendingPairing {
+                    token = existing.token
+                } else {
+                    token = await self.remoteRelayServer.issuePairingCode()
+                }
+                guard !Task.isCancelled else { return }
+                self.remoteRelayState.isRunning = true
+                self.remoteRelayState.listeningPort = boundPort
+                self.remoteRelayState.pairingToken = token
+                self.remoteRelayState.pairedCount = self.remoteRelayServer.tokenStore.deviceCount
+                self.remoteRelayState.serverError = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.remoteRelayState.isRunning = false
+                self.remoteRelayState.listeningPort = nil
+                self.remoteRelayState.pairingToken = nil
+                self.remoteRelayState.serverError = error.localizedDescription
+            }
+        }
+    }
+
+    func regenerateRemoteRelayQR() async {
+        guard settings.app.remoteRelay.enabled else { return }
+        if !(await remoteRelayServer.isRunning) {
+            syncRemoteRelayServer()
+            return
+        }
+        let token = await remoteRelayServer.issuePairingCode()
+        remoteRelayState.pairingToken = token
+        remoteRelayState.pairedCount = remoteRelayServer.tokenStore.deviceCount
+    }
+
+    func revokeAllRemoteRelayDevices() async {
+        try? remoteRelayServer.tokenStore.revokeAll()
+        remoteRelayState.pairedCount = remoteRelayServer.tokenStore.deviceCount
+    }
+
+    func refreshRemoteRelayUIState() {
+        remoteRelayState.pairedCount = remoteRelayServer.tokenStore.deviceCount
+        Task { [weak self] in
+            guard let self else { return }
+            let running = await self.remoteRelayServer.isRunning
+            let port = await self.remoteRelayServer.listeningPort
+            let pending = await self.remoteRelayServer.activePendingPairing?.token
+            self.remoteRelayState.isRunning = running
+            self.remoteRelayState.listeningPort = port
+            self.remoteRelayState.pairingToken = pending
+            self.remoteRelayState.pairedCount = self.remoteRelayServer.tokenStore.deviceCount
+        }
+    }
+
+    private func buildRemoteMacStatus() -> RemoteMacStatus {
+        let customLabel = settings.app.remoteRelay.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let machineName = customLabel.isEmpty ? RemoteRelayServer.defaultMachineName() : customLabel
+
+        let stateLabel: String = switch hud.pilotState {
+        case .idle: "idle"
+        case .routing, .planning: "planning"
+        case .acting: "acting"
+        case .waiting: "waiting"
+        case .confirming: "confirming"
+        case .paused: "paused"
+        case .done: "done"
+        case .failed: "failed"
+        case .stopped: "stopped"
+        }
+
+        let frontmostApp = session.frontApp
+            ?? hud.appName
+            ?? NSWorkspace.shared.frontmostApplication?.localizedName
+
+        let lastError: String? = switch hud.outcome {
+        case .failed(let message): message
+        default: nil
+        }
+
+        let pendingReview: RemotePendingReview? = hud.review.map { review in
+            let app = review.rows.first(where: { $0.label == "In" })?.value ?? session.reviewPlace?.app
+            let warning = review.rows.first(where: { $0.emphasized })?.value
+            let isExplicit: Bool = switch session.confirmMode {
+            case .explicit: true
+            case .countdown: false
+            }
+            return RemotePendingReview(
+                summary: review.title,
+                app: app,
+                warning: warning,
+                isExplicit: isExplicit
+            )
+        }
+
+        return RemoteMacStatus(
+            machineName: machineName,
+            state: stateLabel,
+            frontmostApp: frontmostApp,
+            activeRequest: session.hasTask ? session.request : nil,
+            lastReply: hud.reply,
+            lastError: lastError,
+            pendingReview: pendingReview,
+            updatedAt: Date(),
+            t3CodeConnected: settings.app.t3Code.enabled && T3CodeTokenStore().hasToken
+        )
+    }
+
+    private func handleRemoteCommand(_ request: RemoteCommandRequest) -> RemoteCommandResponse {
+        let trimmed = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return RemoteCommandResponse(
+                accepted: false,
+                reply: "Say or type a command first.",
+                status: buildRemoteMacStatus()
+            )
+        }
+        session.submit(trimmed, origin: .cli)
+        refreshRemoteRelayUIState()
+        return RemoteCommandResponse(
+            accepted: true,
+            reply: "Sent to \(buildRemoteMacStatus().machineName).",
+            status: buildRemoteMacStatus()
+        )
+    }
+
+    private func handleRemoteControl(_ action: RemoteControlAction) -> RemoteMacStatus {
+        switch action {
+        case .stop:
+            session.stop()
+        case .pause:
+            session.pause()
+        case .resume:
+            session.resume()
+        case .approve:
+            session.answerConfirm(true)
+        case .decline:
+            session.answerConfirm(false)
+        case .muteVoice:
+            session.stopSpeaking()
+        }
+        return buildRemoteMacStatus()
     }
 
     /// `--trace`: the HUD's phase, the request and each sensor, whenever one changes (`EventTrace.sensors`).
@@ -414,7 +640,10 @@ final class AppModel {
                                         (self?.session as? LiveSessionController)?.computerAudioProblem
                                     },
                                     forgetRecentTasks: { [weak self] in self?.forgetRecentTasks() },
-                                    onTestVoice: { [weak self] in self?.testVoiceReply() })
+                                    onTestVoice: { [weak self] in self?.testVoiceReply() },
+                                    remoteRelayState: remoteRelayState,
+                                    onRegenerateRemoteQR: { [weak self] in await self?.regenerateRemoteRelayQR() },
+                                    onRevokeRemoteDevices: { [weak self] in await self?.revokeAllRemoteRelayDevices() })
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.
@@ -423,6 +652,7 @@ final class AppModel {
                 ShortcutRecording.end()
             }
         }
+        refreshRemoteRelayUIState()
         present(settingsWindow)
     }
 

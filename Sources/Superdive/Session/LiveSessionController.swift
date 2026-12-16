@@ -2094,12 +2094,8 @@ final class LiveSessionController: SessionController {
             let partial = self.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             if live, !partial.isEmpty {
                 // Immediate TTS barge-in as soon as live voice partials arrive.
+                // Spoken input is already displayed in the HUD; floating subtitles are reserved for agent responses.
                 self.stopSpeaking()
-                self.syncSubtitleAnchor()
-                self.showingListeningSubtitle = true
-                self.overlay?.showSubtitle(partial, kind: .listening)
-            } else if self.showingListeningSubtitle {
-                self.clearListeningSubtitle()
             }
         }
     }

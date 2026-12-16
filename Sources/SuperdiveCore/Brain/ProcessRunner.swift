@@ -1,5 +1,7 @@
 import Foundation
+#if os(macOS)
 import Synchronization
+#endif
 
 /// One child process to run. Arguments go as an array (never through a shell).
 public struct ProcessRequest: Sendable, Equatable {
@@ -97,13 +99,16 @@ public protocol ProcessRunner: Sendable {
 /// posix_spawn in its own process group, so a timeout or a cancel ends the CLI and everything it started.
 public final class FoundationProcessRunner: ProcessRunner {
     private let inherited: [String: String]
+    #if os(macOS)
     private let resolved = Mutex<Task<[String: String], Never>?>(nil)
+    #endif
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         inherited = environment
     }
 
     public func environment() async -> [String: String] {
+        #if os(macOS)
         let inherited = inherited
         let task = resolved.withLock { slot -> Task<[String: String], Never> in
             if let slot { return slot }
@@ -112,8 +117,12 @@ public final class FoundationProcessRunner: ProcessRunner {
             return task
         }
         return await task.value
+        #else
+        return inherited
+        #endif
     }
 
+    #if os(macOS)
     /// `/bin/zsh -lc 'printf %s "$PATH"'`, run once. Keeps the inherited PATH when the shell fails.
     static func loginShellEnvironment(_ inherited: [String: String]) async -> [String: String] {
         var environment = inherited
@@ -126,6 +135,7 @@ public final class FoundationProcessRunner: ProcessRunner {
         }
         return environment
     }
+    #endif
 
     /// The PATH printed by a login shell. A noisy `.zprofile` may print lines first, so the last line counts.
     static func loginShellPATH(from output: String) -> String? {
@@ -136,17 +146,26 @@ public final class FoundationProcessRunner: ProcessRunner {
     }
 
     public func run(_ request: ProcessRequest) async throws -> ProcessResult {
+        #if os(macOS)
         try await PosixProcess.runToEnd(request)
+        #else
+        throw SuperdiveError.brain("Local CLI subprocesses are only available on macOS.")
+        #endif
     }
 
     public func start(_ request: ProcessRequest) async throws -> any RunningProcess {
+        #if os(macOS)
         try Task.checkCancellation()
         let process = try PosixProcess(request, keepsRawStdout: false)
         if !request.stdin.isEmpty { try await process.write(request.stdin) }
         return process
+        #else
+        throw SuperdiveError.brain("Local CLI subprocesses are only available on macOS.")
+        #endif
     }
 }
 
+#if os(macOS)
 // MARK: - posix_spawn process
 
 final class PosixProcess: RunningProcess {
@@ -429,3 +448,4 @@ final class PosixProcess: RunningProcess {
         closeStdin()
     }
 }
+#endif

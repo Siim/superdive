@@ -104,8 +104,32 @@ private final class URLSessionT3CodeWebSocketConnection: T3CodeWebSocketConnecti
 
 // MARK: - Wire Payloads
 
+private enum T3CodeOAuthConstants {
+    static let tokenExchangeGrantType = "urn:ietf:params:oauth:grant-type:token-exchange"
+    static let environmentBootstrapTokenType = "urn:t3:params:oauth:token-type:environment-bootstrap"
+    static let accessTokenType = "urn:ietf:params:oauth:token-type:access_token"
+    static let orchestrationProtocolHeader = "x-t3-orchestration-protocol"
+    static let orchestrationProtocolVersion = "2"
+
+    #if os(iOS)
+    static let clientDeviceType = "mobile"
+    static let clientOS = "iOS"
+    static let creationSource = "mobile"
+    #else
+    static let clientDeviceType = "desktop"
+    static let clientOS = "macOS"
+    static let creationSource = "web"
+    #endif
+}
+
 private struct PairBootstrapBody: Encodable, Sendable {
+    let credential: String
     let token: String
+
+    init(token: String) {
+        self.credential = token
+        self.token = token
+    }
 }
 
 private struct EmptyRPCPayload: Encodable, Sendable {}
@@ -126,6 +150,100 @@ private struct EffectRPCRequestFrame<Payload: Encodable & Sendable>: Encodable, 
     }
 }
 
+private struct ModelSelectionPayload: Encodable, Sendable, Equatable {
+    let instanceId: String
+    let model: String
+}
+
+private struct EmptyAttachment: Encodable, Sendable {}
+
+private struct WorkspaceRootStrategy: Encodable, Sendable {
+    let type = "root"
+}
+
+private struct DispatchModeStartImmediately: Encodable, Sendable {
+    let type = "start_immediately"
+}
+
+/// T3 Code V2 `message.dispatch` command.
+private struct V2MessageDispatchCommand: Encodable, Sendable {
+    let type = "message.dispatch"
+    let createdBy = "user"
+    let creationSource: String
+    let commandId: String
+    let threadId: String
+    let messageId: String
+    let text: String
+    let attachments: [EmptyAttachment] = []
+    let dispatchMode = DispatchModeStartImmediately()
+
+    init(commandId: String, threadId: String, messageId: String, text: String) {
+        self.creationSource = T3CodeOAuthConstants.creationSource
+        self.commandId = commandId
+        self.threadId = threadId
+        self.messageId = messageId
+        self.text = text
+    }
+}
+
+/// T3 Code V2 `thread.stop` command.
+private struct V2ThreadStopCommand: Encodable, Sendable {
+    let type = "thread.stop"
+    let commandId: String
+    let threadId: String
+    let reason: String
+
+    init(commandId: String, threadId: String, reason: String = "Stopped by user") {
+        self.commandId = commandId
+        self.threadId = threadId
+        self.reason = reason
+    }
+}
+
+/// T3 Code V2 `orchestration.launchThread` RPC payload.
+private struct V2LaunchThreadInput: Encodable, Sendable {
+    struct InitialMessage: Encodable, Sendable {
+        let messageId: String
+        let text: String
+        let attachments: [EmptyAttachment] = []
+    }
+
+    let commandId: String
+    let creationSource: String
+    let threadId: String
+    let projectId: String
+    let title: String
+    let generateTitle: Bool
+    let modelSelection: ModelSelectionPayload
+    let runtimeMode: String
+    let interactionMode: String
+    let workspaceStrategy = WorkspaceRootStrategy()
+    let initialMessage: InitialMessage
+
+    init(
+        commandId: String,
+        threadId: String,
+        projectId: String,
+        title: String,
+        generateTitle: Bool,
+        modelSelection: ModelSelectionPayload,
+        messageId: String,
+        prompt: String
+    ) {
+        self.commandId = commandId
+        self.creationSource = T3CodeOAuthConstants.creationSource
+        self.threadId = threadId
+        self.projectId = projectId
+        self.title = title
+        self.generateTitle = generateTitle
+        self.modelSelection = modelSelection
+        self.runtimeMode = "full-access"
+        self.interactionMode = "default"
+        self.initialMessage = InitialMessage(messageId: messageId, text: prompt)
+    }
+}
+
+/// Legacy V1 `thread.create` command.
 private struct ThreadCreateCommand: Encodable, Sendable {
     let type: String
     let commandId: String
@@ -142,6 +260,7 @@ private struct ThreadCreateCommand: Encodable, Sendable {
     }
 }
 
+/// Legacy V1 `thread.turn.start` command.
 private struct ThreadTurnStartCommand: Encodable, Sendable {
     struct Message: Encodable, Sendable {
         let messageId: String
@@ -162,6 +281,7 @@ private struct ThreadTurnStartCommand: Encodable, Sendable {
     }
 }
 
+/// Legacy V1 `thread.turn.interrupt` command.
 private struct ThreadTurnInterruptCommand: Encodable, Sendable {
     let type: String
     let commandId: String
@@ -174,15 +294,20 @@ private struct ThreadTurnInterruptCommand: Encodable, Sendable {
     }
 }
 
+/// Compatible with both V2 (`visitedAt` + `opened`) and V1 `thread.visit`.
 private struct ThreadVisitCommand: Encodable, Sendable {
     let type: String
     let commandId: String
     let threadId: String
+    let visitedAt: String
+    let opened: Bool
 
-    init(commandId: String, threadId: String) {
+    init(commandId: String, threadId: String, visitedAt: String, opened: Bool = true) {
         self.type = "thread.visit"
         self.commandId = commandId
         self.threadId = threadId
+        self.visitedAt = visitedAt
+        self.opened = opened
     }
 }
 
@@ -207,6 +332,7 @@ public actor T3CodeClient {
     private let webSocket: any T3CodeWebSocketTransport
     private let rpcTimeout: Duration
     private let idGenerator: @Sendable () -> String
+    private var cachedModelSelections: [String: ModelSelectionPayload] = [:]
 
     public init(
         http: any HTTPTransport = URLSessionT3CodeHTTPTransport(),
@@ -233,13 +359,12 @@ public actor T3CodeClient {
 
     // MARK: - Pairing
 
-    /// Exchanges a pairing token for a durable bearer token.
+    /// Exchanges a one-time pairing credential for a durable bearer access token.
     ///
     /// Order:
-    /// 1. `POST /api/auth/bootstrap/bearer`
-    /// 2. If 404/405, fallback `POST /api/auth/bootstrap`
-    /// 3. If bootstrap rejects or yields no token (e.g. user pasted an already-exchanged bearer token),
-    ///    verify `GET /api/auth/session` with `Authorization: Bearer <token>` and accept on 200.
+    /// 1. Modern T3 Code V2: `POST /oauth/token` (`application/x-www-form-urlencoded`, RFC 8693 token exchange)
+    /// 2. Legacy T3 Code V1: if 404/405, `POST /api/auth/bootstrap/bearer` (and `POST /api/auth/bootstrap`) with JSON `{"credential": ..., "token": ...}`
+    /// 3. Already-exchanged bearer token: verify `GET /api/auth/session` with `Authorization: Bearer <token>` and accept on 200 authenticated.
     public func pair(with link: T3CodePairingLink) async throws -> (serverURL: URL, bearerToken: String) {
         let baseURL = try Self.validatedBaseURL(link.serverURL)
         let pairingToken = link.token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -247,34 +372,56 @@ public actor T3CodeClient {
             throw SuperdiveError.refused("Paste a T3 Code pairing link or authorization code first.")
         }
 
-        let body = try JSONEncoder().encode(PairBootstrapBody(token: pairingToken))
-
-        // 1. Primary bootstrap endpoint.
-        let primaryURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/bootstrap/bearer")
-        let (primaryData, primaryResponse) = try await performHTTP(
-            makeJSONRequest(url: primaryURL, method: "POST", bearerToken: pairingToken, body: body),
+        // 1. Modern T3 Code V2 OAuth 2.0 Token Exchange (`POST /oauth/token`, form-urlencoded).
+        let oauthURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/oauth/token")
+        let oauthBody = Self.formURLEncodedBody([
+            ("grant_type", T3CodeOAuthConstants.tokenExchangeGrantType),
+            ("subject_token", pairingToken),
+            ("subject_token_type", T3CodeOAuthConstants.environmentBootstrapTokenType),
+            ("requested_token_type", T3CodeOAuthConstants.accessTokenType),
+            ("client_label", "Superdive"),
+            ("client_device_type", T3CodeOAuthConstants.clientDeviceType),
+            ("client_os", T3CodeOAuthConstants.clientOS),
+        ])
+        let (oauthData, oauthResponse) = try await performHTTP(
+            makeFormRequest(url: oauthURL, body: oauthBody),
             secretsToRedact: [pairingToken]
         )
 
-        var lastStatus = primaryResponse.statusCode
-        var lastData = primaryData
+        var lastStatus = oauthResponse.statusCode
+        var lastData = oauthData
 
-        if (200..<300).contains(primaryResponse.statusCode) {
-            if let bearer = Self.extractBearerToken(from: primaryData) {
+        if (200..<300).contains(oauthResponse.statusCode) {
+            if let bearer = Self.extractBearerToken(from: oauthData) {
                 return (baseURL, bearer)
             }
-        } else if primaryResponse.statusCode == 404 || primaryResponse.statusCode == 405 {
-            // 2. Fallback bootstrap endpoint.
-            let fallbackURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/bootstrap")
-            let (fallbackData, fallbackResponse) = try await performHTTP(
-                makeJSONRequest(url: fallbackURL, method: "POST", bearerToken: pairingToken, body: body),
+        } else if oauthResponse.statusCode == 404 || oauthResponse.statusCode == 405 {
+            // 2. Legacy T3 Code bootstrap endpoints.
+            let body = try JSONEncoder().encode(PairBootstrapBody(token: pairingToken))
+            let primaryURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/bootstrap/bearer")
+            let (primaryData, primaryResponse) = try await performHTTP(
+                makeJSONRequest(url: primaryURL, method: "POST", bearerToken: pairingToken, body: body),
                 secretsToRedact: [pairingToken]
             )
-            lastStatus = fallbackResponse.statusCode
-            lastData = fallbackData
-            if (200..<300).contains(fallbackResponse.statusCode),
-               let bearer = Self.extractBearerToken(from: fallbackData) {
-                return (baseURL, bearer)
+            lastStatus = primaryResponse.statusCode
+            lastData = primaryData
+
+            if (200..<300).contains(primaryResponse.statusCode) {
+                if let bearer = Self.extractBearerToken(from: primaryData) {
+                    return (baseURL, bearer)
+                }
+            } else if primaryResponse.statusCode == 404 || primaryResponse.statusCode == 405 {
+                let fallbackURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/bootstrap")
+                let (fallbackData, fallbackResponse) = try await performHTTP(
+                    makeJSONRequest(url: fallbackURL, method: "POST", bearerToken: pairingToken, body: body),
+                    secretsToRedact: [pairingToken]
+                )
+                lastStatus = fallbackResponse.statusCode
+                lastData = fallbackData
+                if (200..<300).contains(fallbackResponse.statusCode),
+                   let bearer = Self.extractBearerToken(from: fallbackData) {
+                    return (baseURL, bearer)
+                }
             }
         }
 
@@ -299,10 +446,40 @@ public actor T3CodeClient {
     // MARK: - Snapshot & Orchestration Commands
 
     /// Fetches the current projects and threads snapshot from the T3 Code server.
+    ///
+    /// Order:
+    /// 1. T3 Code V2 HTTP shell snapshot: `GET /api/orchestration/shell` (`x-t3-orchestration-protocol: 2`)
+    /// 2. Legacy Effect-RPC over WebSocket: `orchestration.getSnapshot`
+    /// 3. Legacy V1 HTTP fallback: `GET /api/orchestration/snapshot`
     public func snapshot(serverURL: URL, bearerToken: String) async throws -> T3CodeSnapshot {
         let baseURL = try Self.validatedBaseURL(serverURL)
         let token = try Self.validatedBearerToken(bearerToken)
 
+        // 1. T3 Code V2 HTTP shell snapshot.
+        let shellURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/orchestration/shell")
+        var shellRequest = makeRequest(url: shellURL, method: "GET", bearerToken: token)
+        shellRequest.setValue(
+            T3CodeOAuthConstants.orchestrationProtocolVersion,
+            forHTTPHeaderField: T3CodeOAuthConstants.orchestrationProtocolHeader
+        )
+        let (shellData, shellResponse) = try await performHTTP(shellRequest, secretsToRedact: [token])
+
+        if (200..<300).contains(shellResponse.statusCode) {
+            if let model = Self.extractDefaultModelSelection(from: shellData) {
+                cachedModelSelections[baseURL.absoluteString] = model
+            }
+            return try Self.decodeSnapshot(from: shellData)
+        }
+        if shellResponse.statusCode == 401 || shellResponse.statusCode == 403 {
+            throw SuperdiveError.refused("T3 Code session expired or unauthorized. Pair again in Settings.")
+        }
+        guard shellResponse.statusCode == 404 || shellResponse.statusCode == 405 else {
+            let detail = Self.httpErrorDetail(from: shellData, secretsToRedact: [token])
+            let suffix = detail.map { ": \($0)" } ?? ""
+            throw SuperdiveError.refused("T3 Code snapshot failed with HTTP \(shellResponse.statusCode)\(suffix).")
+        }
+
+        // 2 & 3. Legacy WebSocket RPC (`orchestration.getSnapshot`) or V1 HTTP snapshot.
         let ticketResult = try await requestWebSocketTicket(baseURL: baseURL, bearerToken: token)
         switch ticketResult {
         case .ticket(let wsTicket):
@@ -313,10 +490,12 @@ public actor T3CodeClient {
                 tag: "orchestration.getSnapshot",
                 payload: EmptyRPCPayload()
             )
+            if let model = Self.extractDefaultModelSelection(from: payloadData) {
+                cachedModelSelections[baseURL.absoluteString] = model
+            }
             return try Self.decodeSnapshot(from: payloadData)
 
         case .endpointNotFound:
-            // V1 HTTP fallback.
             return try await fetchSnapshotHTTPFallback(baseURL: baseURL, bearerToken: token)
         }
     }
@@ -339,12 +518,40 @@ public actor T3CodeClient {
             throw SuperdiveError.refused("Say or type a message to send to T3 Code.")
         }
 
-        let command = ThreadTurnStartCommand(
-            commandId: idGenerator(),
-            threadId: cleanThreadID,
-            message: .init(messageId: idGenerator(), role: "user", text: cleanText)
-        )
-        _ = try await dispatchCommand(command, baseURL: baseURL, bearerToken: token)
+        let ticketResult = try await requestWebSocketTicket(baseURL: baseURL, bearerToken: token)
+        switch ticketResult {
+        case .ticket(let wsTicket):
+            let v2Command = V2MessageDispatchCommand(
+                commandId: idGenerator(),
+                threadId: cleanThreadID,
+                messageId: idGenerator(),
+                text: cleanText
+            )
+            do {
+                _ = try await callRPC(
+                    baseURL: baseURL,
+                    bearerToken: token,
+                    wsTicket: wsTicket,
+                    tag: "orchestration.dispatchCommand",
+                    payload: v2Command
+                )
+            } catch let error as SuperdiveError where Self.looksLikeLegacyCommandMismatch(error) {
+                let legacyCommand = ThreadTurnStartCommand(
+                    commandId: idGenerator(),
+                    threadId: cleanThreadID,
+                    message: .init(messageId: idGenerator(), role: "user", text: cleanText)
+                )
+                _ = try await dispatchCommand(legacyCommand, baseURL: baseURL, bearerToken: token)
+            }
+
+        case .endpointNotFound:
+            let legacyCommand = ThreadTurnStartCommand(
+                commandId: idGenerator(),
+                threadId: cleanThreadID,
+                message: .init(messageId: idGenerator(), role: "user", text: cleanText)
+            )
+            _ = try await dispatchCommandHTTPFallback(legacyCommand, baseURL: baseURL, bearerToken: token)
+        }
     }
 
     /// Creates a new thread in `projectID` and immediately starts its first turn with `prompt`.
@@ -369,23 +576,71 @@ public actor T3CodeClient {
 
         let requestedThreadID = idGenerator()
         let effectiveTitle = Self.resolvedThreadTitle(explicit: title, prompt: cleanPrompt)
+        let ticketResult = try await requestWebSocketTicket(baseURL: baseURL, bearerToken: token)
 
-        let createCommand = ThreadCreateCommand(
-            commandId: idGenerator(),
-            threadId: requestedThreadID,
-            projectId: cleanProjectID,
-            title: effectiveTitle
-        )
-        let createResponse = try await dispatchCommand(createCommand, baseURL: baseURL, bearerToken: token)
-        let resolvedThreadID = Self.extractThreadID(from: createResponse) ?? requestedThreadID
+        switch ticketResult {
+        case .ticket(let wsTicket):
+            // Try V2 `orchestration.launchThread` when we know a valid model selection from this server.
+            if let modelSelection = await resolveModelSelection(baseURL: baseURL, bearerToken: token) {
+                let launchInput = V2LaunchThreadInput(
+                    commandId: idGenerator(),
+                    threadId: requestedThreadID,
+                    projectId: cleanProjectID,
+                    title: effectiveTitle,
+                    generateTitle: title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
+                    modelSelection: modelSelection,
+                    messageId: idGenerator(),
+                    prompt: cleanPrompt
+                )
+                do {
+                    let response = try await callRPC(
+                        baseURL: baseURL,
+                        bearerToken: token,
+                        wsTicket: wsTicket,
+                        tag: "orchestration.launchThread",
+                        payload: launchInput
+                    )
+                    return Self.extractThreadID(from: response) ?? requestedThreadID
+                } catch let error as SuperdiveError where Self.looksLikeLegacyCommandMismatch(error) {
+                    // Fall through to legacy thread.create + thread.turn.start.
+                }
+            }
 
-        let turnCommand = ThreadTurnStartCommand(
-            commandId: idGenerator(),
-            threadId: resolvedThreadID,
-            message: .init(messageId: idGenerator(), role: "user", text: cleanPrompt)
-        )
-        _ = try await dispatchCommand(turnCommand, baseURL: baseURL, bearerToken: token)
-        return resolvedThreadID
+            let createCommand = ThreadCreateCommand(
+                commandId: idGenerator(),
+                threadId: requestedThreadID,
+                projectId: cleanProjectID,
+                title: effectiveTitle
+            )
+            let createResponse = try await dispatchCommand(createCommand, baseURL: baseURL, bearerToken: token)
+            let resolvedThreadID = Self.extractThreadID(from: createResponse) ?? requestedThreadID
+
+            let turnCommand = ThreadTurnStartCommand(
+                commandId: idGenerator(),
+                threadId: resolvedThreadID,
+                message: .init(messageId: idGenerator(), role: "user", text: cleanPrompt)
+            )
+            _ = try await dispatchCommand(turnCommand, baseURL: baseURL, bearerToken: token)
+            return resolvedThreadID
+
+        case .endpointNotFound:
+            let createCommand = ThreadCreateCommand(
+                commandId: idGenerator(),
+                threadId: requestedThreadID,
+                projectId: cleanProjectID,
+                title: effectiveTitle
+            )
+            let createResponse = try await dispatchCommandHTTPFallback(createCommand, baseURL: baseURL, bearerToken: token)
+            let resolvedThreadID = Self.extractThreadID(from: createResponse) ?? requestedThreadID
+
+            let turnCommand = ThreadTurnStartCommand(
+                commandId: idGenerator(),
+                threadId: resolvedThreadID,
+                message: .init(messageId: idGenerator(), role: "user", text: cleanPrompt)
+            )
+            _ = try await dispatchCommandHTTPFallback(turnCommand, baseURL: baseURL, bearerToken: token)
+            return resolvedThreadID
+        }
     }
 
     /// Interrupts an in-progress turn on `threadID`.
@@ -401,11 +656,33 @@ public actor T3CodeClient {
             throw SuperdiveError.refused("Select a T3 Code thread first.")
         }
 
-        let command = ThreadTurnInterruptCommand(
-            commandId: idGenerator(),
-            threadId: cleanThreadID
-        )
-        _ = try await dispatchCommand(command, baseURL: baseURL, bearerToken: token)
+        let ticketResult = try await requestWebSocketTicket(baseURL: baseURL, bearerToken: token)
+        switch ticketResult {
+        case .ticket(let wsTicket):
+            let v2Stop = V2ThreadStopCommand(commandId: idGenerator(), threadId: cleanThreadID)
+            do {
+                _ = try await callRPC(
+                    baseURL: baseURL,
+                    bearerToken: token,
+                    wsTicket: wsTicket,
+                    tag: "orchestration.dispatchCommand",
+                    payload: v2Stop
+                )
+            } catch let error as SuperdiveError where Self.looksLikeLegacyCommandMismatch(error) {
+                let legacyInterrupt = ThreadTurnInterruptCommand(
+                    commandId: idGenerator(),
+                    threadId: cleanThreadID
+                )
+                _ = try await dispatchCommand(legacyInterrupt, baseURL: baseURL, bearerToken: token)
+            }
+
+        case .endpointNotFound:
+            let legacyInterrupt = ThreadTurnInterruptCommand(
+                commandId: idGenerator(),
+                threadId: cleanThreadID
+            )
+            _ = try await dispatchCommandHTTPFallback(legacyInterrupt, baseURL: baseURL, bearerToken: token)
+        }
     }
 
     /// Visits / focuses `threadID` on the T3 Code server.
@@ -423,9 +700,31 @@ public actor T3CodeClient {
 
         let command = ThreadVisitCommand(
             commandId: idGenerator(),
-            threadId: cleanThreadID
+            threadId: cleanThreadID,
+            visitedAt: Date().ISO8601Format()
         )
         _ = try await dispatchCommand(command, baseURL: baseURL, bearerToken: token)
+    }
+
+    private func resolveModelSelection(baseURL: URL, bearerToken: String) async -> ModelSelectionPayload? {
+        if let cached = cachedModelSelections[baseURL.absoluteString] {
+            return cached
+        }
+        guard let shellURL = try? Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/orchestration/shell") else {
+            return nil
+        }
+        var request = makeRequest(url: shellURL, method: "GET", bearerToken: bearerToken)
+        request.setValue(
+            T3CodeOAuthConstants.orchestrationProtocolVersion,
+            forHTTPHeaderField: T3CodeOAuthConstants.orchestrationProtocolHeader
+        )
+        guard let (data, response) = try? await performHTTP(request, secretsToRedact: [bearerToken]),
+              (200..<300).contains(response.statusCode),
+              let model = Self.extractDefaultModelSelection(from: data) else {
+            return nil
+        }
+        cachedModelSelections[baseURL.absoluteString] = model
+        return model
     }
 
     // MARK: - Dispatch & Effect-RPC Core
@@ -455,10 +754,16 @@ public actor T3CodeClient {
     private func requestWebSocketTicket(baseURL: URL, bearerToken: String) async throws -> TicketOutcome {
         let ticketURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket/rpc")
         let request = makeRequest(url: ticketURL, method: "POST", bearerToken: bearerToken)
-        let (data, response) = try await performHTTP(request, secretsToRedact: [bearerToken])
+        var (data, response) = try await performHTTP(request, secretsToRedact: [bearerToken])
 
         if response.statusCode == 404 {
-            return .endpointNotFound
+            // Older T3 Code servers mint tickets at the bare `/api/auth/websocket-ticket` route.
+            let legacyTicketURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket")
+            let legacyRequest = makeRequest(url: legacyTicketURL, method: "POST", bearerToken: bearerToken)
+            (data, response) = try await performHTTP(legacyRequest, secretsToRedact: [bearerToken])
+            if response.statusCode == 404 {
+                return .endpointNotFound
+            }
         }
         if response.statusCode == 401 || response.statusCode == 403 {
             throw SuperdiveError.refused("T3 Code session expired or unauthorized. Pair again in Settings.")
@@ -604,6 +909,39 @@ public actor T3CodeClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
         return request
+    }
+
+    private func makeFormRequest(url: URL, body: Data) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+        return request
+    }
+
+    private static func formURLEncodedBody(_ pairs: [(String, String)]) -> Data {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encoded = pairs.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+        return Data(encoded.utf8)
+    }
+
+    private static func looksLikeLegacyCommandMismatch(_ error: SuperdiveError) -> Bool {
+        let lower = error.description.lowercased()
+        return lower.contains("invalid")
+            || lower.contains("unknown")
+            || lower.contains("expected")
+            || lower.contains("schema")
+            || lower.contains("parse")
+            || lower.contains("not found")
+            || lower.contains("unsupported")
     }
 
     private func performHTTP(
@@ -965,8 +1303,10 @@ public actor T3CodeClient {
                 ?? stringOrNumber(dict["createdAt"])
 
             let latestTurnMessage = latestTurnDict?["message"] as? [String: Any]
+            let latestVisibleMessage = dict["latestVisibleMessage"] as? [String: Any]
             let latestTurnSummary = nonEmptyString(dict["latestTurnSummary"])
                 ?? nonEmptyString(dict["latest_turn_summary"])
+                ?? nonEmptyString(latestVisibleMessage?["text"])
                 ?? nonEmptyString(latestTurnDict?["summary"])
                 ?? nonEmptyString(latestTurnDict?["text"])
                 ?? nonEmptyString(latestTurnDict?["prompt"])
@@ -1012,6 +1352,34 @@ public actor T3CodeClient {
         return nil
     }
 
+    private static func extractDefaultModelSelection(from data: Data) -> ModelSelectionPayload? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let container = unwrapSnapshotContainer(root)
+        let candidateCollections: [Any?] = [container["threads"], container["projects"]]
+        for raw in candidateCollections {
+            let dicts: [[String: Any]]
+            if let array = raw as? [Any] {
+                dicts = array.compactMap { $0 as? [String: Any] }
+            } else if let map = raw as? [String: Any] {
+                dicts = map.values.compactMap { $0 as? [String: Any] }
+            } else {
+                continue
+            }
+            for item in dicts {
+                for key in ["modelSelection", "defaultModelSelection"] {
+                    if let sel = item[key] as? [String: Any],
+                       let model = nonEmptyString(sel["model"]),
+                       let instanceId = nonEmptyString(sel["instanceId"]) ?? nonEmptyString(sel["provider"]) {
+                        return ModelSelectionPayload(instanceId: instanceId, model: model)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     // MARK: - Error Sanitization
 
     private static func pairingFailure(
@@ -1024,8 +1392,15 @@ public actor T3CodeClient {
         case 401, 403:
             return .refused("T3 Code rejected the pairing code. Generate a fresh code and try again.")
         case 404:
-            let host = baseURL.host ?? "the T3 Code server"
-            return .refused("No T3 Code pairing endpoint found at \(host). Check the server URL.")
+            let host = (baseURL.host ?? "").lowercased()
+            if host == "app.t3.codes" || host.hasSuffix(".t3.codes") {
+                return .refused(
+                    "app.t3.codes is the hosted web app, not your host server. Paste the direct pairing link from T3 Code Settings → Sharing & access → Network access (or run `t3 pair`)."
+                )
+            }
+            return .refused(
+                "No T3 Code pairing endpoint found at \(baseURL.absoluteString). Check the Server URL or paste a fresh pairing link from `t3 pair` / Settings → Sharing & access."
+            )
         default:
             let detail = httpErrorDetail(from: data, secretsToRedact: secretsToRedact)
             let suffix = detail.map { ": \($0)" } ?? ""

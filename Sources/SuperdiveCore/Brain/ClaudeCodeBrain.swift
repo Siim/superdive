@@ -83,7 +83,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
                 runner: any ProcessRunner = FoundationProcessRunner(), executable: URL? = nil,
                 timeout: Duration = .seconds(90), keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60),
                 sessionLifetime: Duration = .seconds(30 * 60), maxSteps: Int = PlanSchema.maxSteps,
-                home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+                home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) {
         self.init(model: model, effort: effort, speedTier: speedTier, runner: runner, executable: executable,
                   timeout: timeout, keepsWarmSpare: keepsWarmSpare, spareLifetime: spareLifetime,
                   sessionLifetime: sessionLifetime, refillDelay: .milliseconds(250), maxSteps: maxSteps, home: home)
