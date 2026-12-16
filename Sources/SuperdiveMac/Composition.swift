@@ -14,7 +14,8 @@ public final class Services: Sendable {
     public let reflexes: JevReflexes
     public let service: ServiceSettings
 
-    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed = .instant) {
+    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed = .instant,
+                jevTransport: any HTTPTransport = URLSessionTransport()) {
         self.service = service
         eyes = ScreenCaptureEyes(settings: service)
         accessibility = .shared
@@ -22,7 +23,7 @@ public final class Services: Sendable {
         let brake = ActionBrake()
         self.brake = brake
         hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: cursor, brake: brake)
-        jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: URLSessionTransport())
+        jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: jevTransport)
         reflexes = JevReflexes(client: jev)
     }
 

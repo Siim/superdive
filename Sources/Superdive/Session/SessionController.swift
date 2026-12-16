@@ -79,7 +79,8 @@ protocol SessionController: AnyObject {
     /// Returns once no action of the Pilot's is in flight (it is paused first), so the HUD can take the keyboard
     /// without catching the end of the Pilot's typing. At once when no task runs.
     func untilActionsFinish() async
-    /// A shortcut was pressed: open the Jev connection now, so the first decision doesn't pay for it.
+    /// A shortcut was pressed: open the Jev connection and warm the Brain's spare on first use, so the first decision
+    /// doesn't pay for them.
     func prewarm()
 }
 

@@ -22,8 +22,33 @@ import Testing
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--system-prompt", BrainPrompt.streamingSystem, "--tools", "",
             "--no-session-persistence", "--safe-mode", "--model", "claude-haiku-5-5", "--effort", "medium",
-            "--strict-mcp-config", "--disable-slash-commands",
+            "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
         ])
+    }
+
+    @Test func isolatesTheEnvironmentFromNonessentialTrafficAndIDEIntegration() {
+        let base = [
+            "PATH": "/opt/homebrew/bin:/usr/bin",
+            "HOME": "/Users/test",
+            "ENABLE_IDE_INTEGRATION": "true",
+            "CLAUDE_CODE_AUTO_CONNECT_IDE": "true",
+            "CLAUDE_CODE_SSE_PORT": "51234",
+            "CLAUDE_CODE_IDE_HOST_OVERRIDE": "192.168.1.5",
+            "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        ]
+        let isolated = ClaudeCodeBrain.environment(base)
+        #expect(isolated["PATH"] == "/opt/homebrew/bin:/usr/bin")
+        #expect(isolated["HOME"] == "/Users/test")
+        #expect(isolated["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1")
+        #expect(isolated["DISABLE_AUTOUPDATER"] == "1")
+        #expect(isolated["DISABLE_TELEMETRY"] == "1")
+        #expect(isolated["DISABLE_ERROR_REPORTING"] == "1")
+        #expect(isolated["CLAUDE_CODE_AUTO_CONNECT_IDE"] == "false")
+        #expect(isolated["CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL"] == "1")
+        #expect(isolated["ENABLE_IDE_INTEGRATION"] == "false")
+        #expect(isolated["CLAUDE_CODE_SSE_PORT"] == nil)
+        #expect(isolated["CLAUDE_CODE_IDE_HOST_OVERRIDE"] == nil)
+        #expect(isolated["CLAUDE_CODE_ENABLE_TELEMETRY"] == nil)
     }
 
     @Test func messageWithImageIsOneUserLineWithThePromptThenTheImage() throws {
@@ -72,7 +97,7 @@ import Testing
         let request = try #require(runner.starts.first)
         #expect(request.executable == Self.claude)
         #expect(request.arguments == ClaudeCodeBrain.arguments(model: "claude-sonnet-5-5", effort: "low"))
-        #expect(request.environment == runner.env)
+        #expect(request.environment == ClaudeCodeBrain.environment(runner.env))
         #expect(request.stdin.isEmpty)
         #expect(request.workingDirectory.path.contains("Superdive-brain"))
         // The working folder is gone once the plan returns.
@@ -111,10 +136,17 @@ import Testing
     }
 
     @Test func prewarmMakesTheFirstPlanWarm() async throws {
-        let runner = FakeRunner(makeProcess: { _ in FakeProcess(reply: brainFixtureLines(BrainFixtures.claudeStream)) })
+        let runner = FakeRunner(env: [
+            "PATH": "/opt/fake/bin",
+            "CLAUDE_CODE_SSE_PORT": "9999",
+            "ENABLE_IDE_INTEGRATION": "true",
+        ], makeProcess: { _ in FakeProcess(reply: brainFixtureLines(BrainFixtures.claudeStream)) })
         let brain = Self.brain(runner, spare: true)
         await brain.prewarm()
         #expect(runner.starts.count == 1)
+        let spareStart = try #require(runner.starts.first)
+        #expect(spareStart.arguments.contains("--no-chrome"))
+        #expect(spareStart.environment == ClaudeCodeBrain.environment(runner.env))
         _ = try await brain.plan(BrainRequest(task: "a"))
         #expect(await brain.lastPlanUsedWarmSpare)
         await brain.shutdown()
@@ -209,6 +241,7 @@ import Testing
         })
         #expect(await Self.brain(runner).status() == .ready(version: "2.1.347"))
         #expect(runner.runs.map(\.arguments) == [["--version"], ["--help"], ["auth", "status", "--json"]])
+        #expect(runner.runs.allSatisfy { $0.environment == ClaudeCodeBrain.environment(runner.env) })
     }
 
     @Test func statusReportsSignedOutAndOldVersions() async {

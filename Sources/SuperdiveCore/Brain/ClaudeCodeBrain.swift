@@ -43,7 +43,25 @@ public actor ClaudeCodeBrain: HarnessBrain {
     static let requiredFlags = [
         "--print", "--input-format", "--output-format", "--verbose", "--include-partial-messages", "--system-prompt", "--tools",
         "--no-session-persistence", "--safe-mode", "--model", "--effort", "--strict-mcp-config",
-        "--disable-slash-commands",
+        "--disable-slash-commands", "--no-chrome",
+    ]
+    /// Environment variables set on every `claude` process so it makes no non-essential background calls, IDE
+    /// auto-connects or extension installs that could probe local networks or parent editors.
+    static let isolatedEnvironment: [String: String] = [
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "DISABLE_TELEMETRY": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "CLAUDE_CODE_AUTO_CONNECT_IDE": "false",
+        "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL": "1",
+        "ENABLE_IDE_INTEGRATION": "false",
+    ]
+    /// Inherited editor/telemetry variables stripped so a `claude` child never dials a parent IDE bridge or local OTel
+    /// collector.
+    static let strippedEnvironmentKeys = [
+        "CLAUDE_CODE_SSE_PORT",
+        "CLAUDE_CODE_IDE_HOST_OVERRIDE",
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
     ]
     static let installHint = "Install Claude Code from claude.com/code, then run claude once in Terminal to sign in."
     static let signInHint = "Open Terminal, run claude, and sign in."
@@ -77,8 +95,17 @@ public actor ClaudeCodeBrain: HarnessBrain {
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--system-prompt", BrainPrompt.streamingSystem, "--tools", "",
             "--no-session-persistence", "--safe-mode", "--model", model, "--effort", effort,
-            "--strict-mcp-config", "--disable-slash-commands",
+            "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
         ]
+    }
+
+    /// `base` with non-essential background traffic, IDE auto-connect/install and inherited editor/telemetry bridges
+    /// switched off, while keeping `PATH` and the user's auth environment intact.
+    public static func environment(_ base: [String: String]) -> [String: String] {
+        var environment = base
+        for key in strippedEnvironmentKeys { environment.removeValue(forKey: key) }
+        for (key, value) in isolatedEnvironment { environment[key] = value }
+        return environment
     }
 
     /// One stream-json user message: the prompt, then the screenshot when there is one (dynamic content last).
@@ -161,7 +188,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
     }
 
     public func status() async -> HarnessStatus {
-        let environment = await runner.environment()
+        let environment = Self.environment(await runner.environment())
         guard let executable = locate(environment) else { return .missing(hint: Self.installHint) }
         guard let workspace = try? HarnessWorkspace.make() else { return .unavailable(reason: "Couldn't create a private working folder.") }
         defer { workspace.remove() }
@@ -215,7 +242,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
 
     private func spawn() async throws -> Spare {
         let executable = try await resolveExecutable()
-        let environment = await runner.environment()
+        let environment = Self.environment(await runner.environment())
         let workspace = try HarnessWorkspace.make()
         do {
             let process = try await runner.start(ProcessRequest(
