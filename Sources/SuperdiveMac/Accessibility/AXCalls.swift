@@ -36,7 +36,6 @@ enum AX {
     static let document = "AXDocument"
     static let focused = "AXFocused"
     static let selected = "AXSelected"
-    static let selectedText = "AXSelectedText"
     static let selectedTextRange = "AXSelectedTextRange"
     static let numberOfCharacters = "AXNumberOfCharacters"
     static let main = "AXMain"
