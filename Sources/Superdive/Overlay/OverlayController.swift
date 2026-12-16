@@ -48,8 +48,8 @@ final class OverlayController {
         let height = primary.frame.height
         let globals = NSScreen.screens.map { ScreenGeometry.globalRect(fromAppKit: $0.frame, primaryHeight: height) }
         for (screen, global) in zip(NSScreen.screens, globals) {
-            let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
-                                backing: .buffered, defer: false)
+            let panel = OverlayPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                                     backing: .buffered, defer: false)
             panel.level = .screenSaver
             panel.ignoresMouseEvents = true
             panel.isOpaque = false
@@ -67,4 +67,12 @@ final class OverlayController {
             if ordered { panel.orderFrontRegardless() }
         }
     }
+}
+
+/// Click-through overlay panels draw only visual highlights and must never enter AppKit/SwiftUI accessibility on
+/// background hit-test queries.
+private final class OverlayPanel: NSPanel {
+    override func isAccessibilityElement() -> Bool { false }
+    override func accessibilityChildren() -> [Any]? { [] }
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? { nil }
 }

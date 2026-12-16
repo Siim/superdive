@@ -41,8 +41,15 @@ enum AX {
     /// `elementAttributes` plus the identifier, which names Apple menu extras ("com.apple.menuextra.wifi").
     static let labelledAttributes = elementAttributes + [identifier]
 
+    static let ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+
+    static func isOwnProcess(_ element: AXUIElement) -> Bool {
+        pid(element) == ownPID
+    }
+
     /// Reads `attributes` in one IPC round trip. Missing or failed attributes come back nil.
     static func values(_ element: AXUIElement, _ attributes: [String]) -> [AnyObject?] {
+        guard !isOwnProcess(element) else { return Array(repeating: nil, count: attributes.count) }
         var raw: CFArray?
         let error = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &raw)
         guard error == .success, let array = raw as? [AnyObject], array.count == attributes.count else {
@@ -57,6 +64,7 @@ enum AX {
     }
 
     static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        guard !isOwnProcess(element) else { return nil }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value
@@ -97,6 +105,7 @@ enum AX {
     }
 
     static func actions(_ element: AXUIElement) -> [String] {
+        guard !isOwnProcess(element) else { return [] }
         var names: CFArray?
         guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
         return (names as? [String]) ?? []
@@ -104,6 +113,7 @@ enum AX {
 
     /// Up to `limit` children, fetched in batches of 100 so huge tables and lists are never copied whole.
     static func children(_ element: AXUIElement, limit: Int) -> [AXUIElement] {
+        guard !isOwnProcess(element) else { return [] }
         var result: [AXUIElement] = []
         var index = 0
         while result.count < limit {
