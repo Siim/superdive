@@ -15,6 +15,7 @@ struct SettingsView: View {
         Form {
             instructionsSection
             brainSection
+            speedSection
             jevSection
             controlSection
             listeningSection
@@ -67,23 +68,81 @@ struct SettingsView: View {
 
     // MARK: Brain
 
+    private var brainModelBinding: Binding<String> {
+        Binding(get: {
+            settings.service.speedPreset == .custom ? settings.service.brainModel : settings.service.effectiveBrainModel
+        }, set: { value in
+            guard value != (settings.service.speedPreset == .custom ? settings.service.brainModel : settings.service.effectiveBrainModel) else { return }
+            settings.setCustomBrainModel(value)
+        })
+    }
+
+    private var brainEffortBinding: Binding<String> {
+        Binding(get: {
+            settings.service.speedPreset == .custom ? settings.service.brainEffort : settings.service.effectiveBrainEffort
+        }, set: { value in
+            guard value != (settings.service.speedPreset == .custom ? settings.service.brainEffort : settings.service.effectiveBrainEffort) else { return }
+            settings.setCustomBrainEffort(value)
+        })
+    }
+
     private var brainSection: some View {
         Section {
             Picker("Brain", selection: Binding(get: { settings.service.brain }, set: { settings.selectHarness($0) })) {
                 ForEach(HarnessKind.allCases, id: \.self) { Text($0.label).tag($0) }
             }
-            SuggestedField(title: "Model", text: $settings.service.brainModel,
+            SuggestedField(title: "Model", text: brainModelBinding,
                            suggestions: BrainFactory.suggestedModels(for: settings.service.brain))
             let efforts = BrainFactory.efforts[settings.service.brain] ?? []
             if efforts.isEmpty {
                 LabeledContent("Effort") { Text("Not used by \(settings.service.brain.label)").foregroundStyle(.secondary) }
             } else {
-                SuggestedField(title: "Effort", text: $settings.service.brainEffort, suggestions: efforts)
+                SuggestedField(title: "Effort", text: brainEffortBinding, suggestions: efforts)
             }
         } header: {
             Text("Brain")
         } footer: {
             Text("The Brain plans multi-step tasks and writes the text Superdive types. It runs through the CLI you're signed in to.")
+        }
+    }
+
+    // MARK: Speed
+
+    private var settleQuietMilliseconds: Binding<Int> {
+        Binding(get: {
+            let duration = settings.service.settleQuietDuration
+            let ms = Int((Double(duration.components.seconds) * 1000
+                          + Double(duration.components.attoseconds) / 1e15).rounded())
+            return min(max(ms, SpeedPreset.customSettleQuietRangeMs.lowerBound),
+                       SpeedPreset.customSettleQuietRangeMs.upperBound)
+        }, set: { ms in
+            settings.setCustomSettleQuietDuration(.milliseconds(ms))
+        })
+    }
+
+    private var speedSection: some View {
+        Section {
+            Picker("Speed preset", selection: $settings.service.speedPreset) {
+                ForEach(SpeedPreset.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            if settings.service.speedPreset == .custom {
+                Stepper(value: settleQuietMilliseconds, in: SpeedPreset.customSettleQuietRangeMs, step: 5) {
+                    LabeledContent("Settle quiet window", value: "\(settleQuietMilliseconds.wrappedValue) ms")
+                }
+            }
+            Picker("Action speed", selection: $settings.app.actionSpeed) {
+                ForEach(ActionSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            Text("Speed")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(settings.service.resolvedSpeed(pilot: settings.pilot).summary(for: settings.service.brain))
+                Text(settings.app.actionSpeed.detail)
+                Text("Applies to the next task")
+            }
         }
     }
 
@@ -127,10 +186,6 @@ struct SettingsView: View {
                     LabeledContent("Countdown", value: "\(countdownSeconds.wrappedValue) s")
                 }
             }
-            Picker("Cursor speed", selection: $settings.app.cursorSpeed) {
-                ForEach(CursorSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.segmented)
             Toggle("Go on by itself after I let go of the mouse", isOn: $settings.app.autoResume)
                 .help("Off: after you take over, Superdive waits for Resume. On: once you let go of the mouse and keyboard, the HUD counts down and Superdive looks at the screen again and goes on. Touching the mouse or keyboard during the countdown cancels it, and Superdive waits for Resume.")
             if settings.app.autoResume {
@@ -143,7 +198,7 @@ struct SettingsView: View {
         } footer: {
             Text(approvalIsCountdown.wrappedValue
                  ? "Escape, Cancel or touching the mouse stops the countdown. Steps in a re-plan, deleting several files, Terminal, password managers and System Settings always ask."
-                 : "Superdive shows what it's about to do and waits for you. Return never approves. \(settings.app.cursorSpeed.detail)")
+                 : "Superdive shows what it's about to do and waits for you. Return never approves.")
         }
     }
 

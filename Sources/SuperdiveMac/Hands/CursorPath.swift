@@ -1,14 +1,24 @@
 import CoreGraphics
 import Foundation
+import SuperdiveCore
 
-/// How visibly the pointer travels to a target. A user setting.
+/// Legacy cursor-travel setting kept for backward compatibility with saved preferences and CLI flags.
+/// New code should use `ActionSpeed` and `ActionPacing`.
 public enum CursorSpeed: String, Sendable, CaseIterable, Codable, Equatable {
-    /// Jumps straight to the target. The default: tasks finish as fast as possible.
+    /// Jumps straight to the target. Maps to `ActionSpeed.fast`.
     case instant
-    /// A quick ease-out glide, at most 100 ms.
+    /// A quick ease-out glide, at most 100 ms. Maps to `ActionSpeed.balanced`.
     case fast
-    /// An easy-to-follow glide of about 600 ms.
+    /// An easy-to-follow glide of about 600 ms. Maps to `ActionSpeed.deliberate`.
     case slow
+
+    public init(actionSpeed: ActionSpeed) {
+        switch actionSpeed {
+        case .deliberate: self = .slow
+        case .balanced: self = .fast
+        case .fast: self = .instant
+        }
+    }
 
     /// Travel time for a move of `distance` points.
     public func duration(forDistance distance: CGFloat) -> Duration {
@@ -22,6 +32,17 @@ public enum CursorSpeed: String, Sendable, CaseIterable, Codable, Equatable {
         case .slow:
             let ms = min(700, 450 + Double(distance) / 10)
             return .milliseconds(Int(ms.rounded()))
+        }
+    }
+}
+
+extension ActionSpeed {
+    /// Migrates a legacy `CursorSpeed` to the corresponding `ActionSpeed`.
+    public init(cursorSpeed: CursorSpeed) {
+        switch cursorSpeed {
+        case .slow: self = .deliberate
+        case .fast: self = .balanced
+        case .instant: self = .fast
         }
     }
 }

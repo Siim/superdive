@@ -65,8 +65,10 @@ public final class WindowEyes: CapturingEyes, Sendable {
     public convenience init(target: TargetWindow, settings: ServiceSettings = ServiceSettings(),
                             accessibility: ScopedAccessibility? = nil) {
         let scoped = accessibility ?? ScopedAccessibility(target: target)
+        let quiet = settings.effectiveSettleQuietDuration
+        let settle = SettleConfig(quietDuration: quiet, minIdleConfirmationLag: min(.milliseconds(35), quiet))
         self.init(target: target, settings: settings, source: ScreenshotWindowSource(),
-                  minimized: { await scoped.isMinimized() })
+                  minimized: { await scoped.isMinimized() }, settle: settle)
     }
 
     init(target: TargetWindow, settings: ServiceSettings = ServiceSettings(), source: any WindowShotSource,
@@ -89,6 +91,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
     }
 
     public var isRunning: Bool { state.withLock { $0.running } }
+
+    var settleQuietDuration: Duration { state.withLock { $0.settle.config.quietDuration } }
 
     /// Screenshot call times in ms (p50, p95) and how many, since this eyes was made.
     public var captureStats: (count: Int, p50: Double, p95: Double) {
@@ -124,9 +128,11 @@ public final class WindowEyes: CapturingEyes, Sendable {
         }
         guard started else { return }
         if let first = try? await shot(after: nil) {
-            for detail in [FrameDetail.glance, .look] {
-                let size = EyesGeometry.encodeSize(sourcePixelSize: first.bufferSize.cgSize, detail: detail, settings: settings)
-                try? encoder.warmUp(width: size.width, height: size.height)
+            let glance = EyesGeometry.encodeSize(sourcePixelSize: first.bufferSize.cgSize, detail: .glance, settings: settings)
+            let look = EyesGeometry.encodeSize(sourcePixelSize: first.bufferSize.cgSize, detail: .look, settings: settings)
+            try? encoder.warmUp(width: glance.width, height: glance.height)
+            if look != glance {
+                try? encoder.warmUp(width: look.width, height: look.height)
             }
         }
     }

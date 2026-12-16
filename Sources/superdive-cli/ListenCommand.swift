@@ -11,9 +11,27 @@ enum ListenCommand {
             service.brain = brain
             service.brainModel = BrainFactory.defaultModel(for: brain)
         }
-        if let model = options.flags["model"] { service.brainModel = model }
+        if let speed = options.flags["speed"].flatMap(SpeedPreset.init(rawValue:)) {
+            service.speedPreset = speed
+        }
+        if let model = options.flags["model"] {
+            service.brainModel = model
+            service.speedPreset = .custom
+        }
+        if let effort = options.flags["effort"] {
+            service.brainEffort = effort
+            service.speedPreset = .custom
+        }
+        let actionSpeed: ActionSpeed
+        if let configured = options.flags["action-speed"].flatMap(ActionSpeed.init(rawValue:)) {
+            actionSpeed = configured
+        } else if let cursor = options.flags["cursor"].flatMap(CursorSpeed.init(rawValue:)) {
+            actionSpeed = ActionSpeed(cursorSpeed: cursor)
+        } else {
+            actionSpeed = .balanced
+        }
         let keys = KeyStore()
-        let services = Services(service: service, jevKey: keys.key(.jev))
+        let services = Services(service: service, jevKey: keys.key(.jev), actionSpeed: actionSpeed)
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
         let pilot = services.pilot(brain: BrainChoice.make(options.flags["brain"] == "none" ? nil : service),

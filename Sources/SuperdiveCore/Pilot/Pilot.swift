@@ -336,7 +336,7 @@ public actor Pilot {
         guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
-        guard let (observation, place) = await brainObservation(after: nil, detail: .look) else { return }
+        guard let (observation, place) = await brainObservation(after: nil, detail: settings.locateDetail) else { return }
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
@@ -538,7 +538,7 @@ public actor Pilot {
                 if let adopted = await adoptSpeculation(for: request) {
                     first = adopted
                 } else {
-                    first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort)
+                    first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort)
                 }
                 userDirected = false
             }
@@ -693,7 +693,7 @@ public actor Pilot {
                 // The Brain asked for another look once these steps verified: a continuation turn on the new screen.
                 turnSaid = nil
                 emit(.note("Looking again"))
-                current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort)
+                current = try await startTurn(task: task, reason: Self.continueReason, detail: settings.locateDetail, effort: taskEffort)
                 plans += 1
                 userDirected = false
                 index = 0
@@ -778,7 +778,8 @@ public actor Pilot {
                 emit(.note("Re-planning: \(replan.reason)"))
                 emit(.note("Plan updated"))
             }
-            current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
+            current = try await startTurn(task: task, reason: replan.reason,
+                                          detail: replan.look ? settings.locateDetail : settings.verifyDetail,
                                           effort: effort)
             plans += 1
             userDirected = false
@@ -818,7 +819,7 @@ public actor Pilot {
     private func holdsNow(_ condition: String) async throws -> Bool {
         try await waitIfPaused()
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        let observation = try await ports.eyes.observe(after: lastAction, detail: settings.verifyDetail)
         let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
         usage = usage + verdict.usage
         return (verdict.done ?? 0) >= settings.doneThreshold
@@ -979,7 +980,7 @@ public actor Pilot {
         let mark = pauseCount
         let start = ContinuousClock.now
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-        let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        let observation = try await ports.eyes.observe(after: lastAction, detail: settings.verifyDetail)
         saw(observation.app, mark: mark)
         let observed = ContinuousClock.now
         let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
@@ -1773,7 +1774,7 @@ public actor Pilot {
             let mark = pauseCount
             let start = ContinuousClock.now
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .look)
+            let observation = try await ports.eyes.observe(after: lastAction, detail: settings.locateDetail)
             let observed = ContinuousClock.now
             let display = observation.frame.displayFrame
             // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
@@ -2191,7 +2192,7 @@ public actor Pilot {
             let mark = pauseCount
             let start = ContinuousClock.now
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            let observation = try await ports.eyes.observe(after: lastAction, detail: settings.verifyDetail)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
@@ -2240,7 +2241,7 @@ public actor Pilot {
             try await waitIfPaused()
             let mark = pauseCount
             let start = ContinuousClock.now
-            let observation = try await ports.eyes.observe(after: nil, detail: .glance)
+            let observation = try await ports.eyes.observe(after: nil, detail: settings.verifyDetail)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
@@ -2741,7 +2742,7 @@ public actor Pilot {
             let mark = pauseCount
             let start = ContinuousClock.now
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
-            let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            let observation = try await ports.eyes.observe(after: lastAction, detail: settings.verifyDetail)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(screen: true), in: observation)
             let answered = ContinuousClock.now

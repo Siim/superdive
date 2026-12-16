@@ -163,8 +163,9 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 |---|---|
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity) |
+| Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default). Applies to the next task |
 | Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (24 by default) |
-| Staying in control | Ask every time, or count down before risky steps; cursor speed (Instant, Fast or Slow); go on by itself after you let go of the mouse (off by default) |
+| Staying in control | Ask every time, or count down before risky steps; go on by itself after you let go of the mouse (off by default) |
 | Listening | Voice: open mic (the default), push to talk or wake phrase; the language; listen to computer audio, so you can say "reply to what she just said". What the computer says is kept in memory for 5 minutes only. |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |

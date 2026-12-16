@@ -14,16 +14,20 @@ public final class Services: Sendable {
     public let reflexes: JevReflexes
     public let service: ServiceSettings
 
-    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed = .instant) {
+    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, actionSpeed: ActionSpeed = .balanced) {
         self.service = service
         eyes = ScreenCaptureEyes(settings: service)
         accessibility = .shared
         apps = .shared
         let brake = ActionBrake()
         self.brake = brake
-        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: cursor, brake: brake)
+        hands = CGEventHands(accessibility: .shared, apps: InstalledApps.shared, actionSpeed: actionSpeed, brake: brake)
         jev = JevClient(apiKey: jevKey, model: service.jevModel, transport: URLSessionTransport())
         reflexes = JevReflexes(client: jev)
+    }
+
+    public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed) {
+        self.init(service: service, jevKey: jevKey, actionSpeed: ActionSpeed(cursorSpeed: cursor))
     }
 
     /// Pays the first-call costs up front, in parallel: the Jev connection and the first walk of the apps
@@ -42,7 +46,7 @@ public final class Services: Sendable {
                       overhearing: (any Overhearing)? = nil, eyes: (any Eyes)? = nil, hands: (any Hands)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing),
-              settings: settings)
+              settings: service.effectivePilotSettings(from: settings))
     }
 }
 
@@ -50,8 +54,7 @@ public final class Services: Sendable {
 public enum BrainChoice {
     public static func make(_ service: ServiceSettings?) -> any Brain {
         guard let service else { return NoBrain(reason: "Started with --brain none.") }
-        return BrainFactory.make(kind: service.brain, model: service.brainModel, effort: service.brainEffort,
-                                 runner: FoundationProcessRunner())
+        return BrainFactory.make(settings: service, runner: FoundationProcessRunner())
     }
 }
 

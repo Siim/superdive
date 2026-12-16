@@ -5,6 +5,7 @@ import SuperdiveMac
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.Action
 import protocol SuperdiveCore.ActionGuard
+import enum SuperdiveCore.ActionSpeed
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import struct SuperdiveCore.JevClient
@@ -631,7 +632,9 @@ final class LiveSessionController: SessionController {
         }
         // A correction keeps the engine its task started with; settings and keys apply from the next task.
         let engine = continuing ? (self.engine ?? currentEngine(jevKey: jevKey)) : currentEngine(jevKey: jevKey)
-        await settings.pilotSetup.apply(to: engine.pilot)
+        let setup = PilotSetup(settings: engine.config.service.effectivePilotSettings(from: settings.pilot),
+                               instructions: settings.app.brainInstructions)
+        await setup.apply(to: engine.pilot)
         do {
             try await engine.eyes.begin()
         } catch let SuperdiveError.permission(name) {
@@ -1171,7 +1174,7 @@ final class LiveSessionController: SessionController {
     private final class Engine {
         struct Config: Equatable {
             var service: ServiceSettings
-            var cursor: CursorSpeed
+            var actionSpeed: ActionSpeed
             var jevKey: String?
             var brainOff: Bool
         }
@@ -1186,7 +1189,7 @@ final class LiveSessionController: SessionController {
         init(config: Config, guardian: any ActionGuard, settings: PilotSettings, overhearing: any Overhearing,
              beforeAction: @escaping @Sendable (Action) async -> Bool) {
             self.config = config
-            services = Services(service: config.service, jevKey: config.jevKey, cursor: config.cursor)
+            services = Services(service: config.service, jevKey: config.jevKey, actionSpeed: config.actionSpeed)
             eyes = TaskEyes(services.eyes)
             hands = TaskHands(services.hands, beforeAction: beforeAction)
             brain = BrainChoice.make(config.brainOff ? nil : config.service)
@@ -1215,7 +1218,7 @@ final class LiveSessionController: SessionController {
             service.brainModel = BrainFactory.defaultModel(for: kind)
         case nil: break
         }
-        let config = Engine.Config(service: service, cursor: settings.app.cursorSpeed, jevKey: jevKey, brainOff: brainOff)
+        let config = Engine.Config(service: service, actionSpeed: settings.app.actionSpeed, jevKey: jevKey, brainOff: brainOff)
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let fresh = Engine(config: config, guardian: gate, settings: settings.pilot, overhearing: listener.ears,

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum ApprovalMode: Sendable, Equatable, Codable {
@@ -6,6 +7,219 @@ public enum ApprovalMode: Sendable, Equatable, Codable {
     /// Risky steps go ahead after a countdown unless cancelled. Never used for steps first seen in a re-plan
     /// or in sensitive apps.
     case countdown(seconds: Int)
+}
+
+/// Model and loop speed preset (G17). Controls effective Brain model/effort, frame detail/size, and settle timings.
+public enum SpeedPreset: String, Sendable, Equatable, Codable, CaseIterable {
+    /// Balanced model, standard effort, full 1024 px look frames, and standard 85 ms settle quiet window.
+    case `default`
+    /// Faster harness model, low effort, compact 768 px glance-size frames, and shorter 40 ms settle quiet window.
+    case fastest
+    /// Preserves the user's custom model, effort, image-size, and settle overrides.
+    case custom
+
+    public var label: String {
+        switch self {
+        case .default: "Default"
+        case .fastest: "Fastest"
+        case .custom: "Custom"
+        }
+    }
+
+    public static let defaultLookPixels = 1024
+    public static let defaultGlancePixels = 768
+    public static let fastestLookPixels = 768
+    public static let fastestGlancePixels = 768
+    public static let defaultSettleQuietDuration: Duration = EyesLimits.defaultQuietDuration
+    public static let fastestSettleQuietDuration: Duration = EyesLimits.fastestQuietDuration
+    public static let defaultSettleTimeout: Duration = .milliseconds(600)
+    public static let fastestSettleTimeout: Duration = .milliseconds(300)
+    /// Allowed custom settle quiet window range in milliseconds.
+    public static let customSettleQuietRangeMs = 20...200
+}
+
+/// Effective model, effort, frame-sizing, and settle parameters resolved from `SpeedPreset` and user overrides.
+public struct SpeedProfile: Sendable, Equatable {
+    public var preset: SpeedPreset
+    public var model: String
+    public var effort: String
+    public var lookPixels: Int
+    public var glancePixels: Int
+    public var locateDetail: FrameDetail
+    public var verificationDetail: FrameDetail
+    public var settleQuietDuration: Duration
+    public var settleTimeout: Duration
+
+    public init(
+        preset: SpeedPreset,
+        model: String,
+        effort: String,
+        lookPixels: Int,
+        glancePixels: Int,
+        locateDetail: FrameDetail,
+        verificationDetail: FrameDetail,
+        settleQuietDuration: Duration,
+        settleTimeout: Duration
+    ) {
+        self.preset = preset
+        self.model = model
+        self.effort = effort
+        self.lookPixels = lookPixels
+        self.glancePixels = glancePixels
+        self.locateDetail = locateDetail
+        self.verificationDetail = verificationDetail
+        self.settleQuietDuration = settleQuietDuration
+        self.settleTimeout = settleTimeout
+    }
+
+    /// Short description of the resolved settings for Settings UI footers.
+    public func summary(for harness: HarnessKind) -> String {
+        let quietMs = Int((Double(settleQuietDuration.components.seconds) * 1000
+                           + Double(settleQuietDuration.components.attoseconds) / 1e15).rounded())
+        var parts = [model]
+        if !effort.isEmpty, BrainFactory.efforts[harness]?.isEmpty == false {
+            parts.append("\(effort) effort")
+        }
+        parts.append("\(lookPixels) px")
+        parts.append("\(quietMs) ms settle")
+        return "\(preset.label): \(parts.joined(separator: ", "))."
+    }
+}
+
+/// How visibly and quickly Superdive paces pointer movement, clicks, typing, and key presses (G17).
+public enum ActionSpeed: String, Sendable, Equatable, Codable, CaseIterable {
+    /// Slow, easy-to-follow cursor glide, click holds, and typing cadence.
+    case deliberate
+    /// Crisp, visible glide (~100 ms) with natural click and typing pacing. The default.
+    case balanced
+    /// Instant pointer jumps and minimal delays for maximum throughput.
+    case fast
+
+    public var label: String {
+        switch self {
+        case .deliberate: "Deliberate"
+        case .balanced: "Balanced"
+        case .fast: "Fast"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .deliberate: "Moves, clicks and types slowly enough to follow every step."
+        case .balanced: "Quick cursor glide with balanced click and typing pace."
+        case .fast: "Jumps straight to targets with minimal click and typing delays."
+        }
+    }
+
+    public func pacing(reduceMotion: Bool = false) -> ActionPacing {
+        ActionPacing.forSpeed(self, reduceMotion: reduceMotion)
+    }
+}
+
+/// Concrete timing table derived from `ActionSpeed` (and macOS Reduce Motion). Pure and deterministic.
+public struct ActionPacing: Sendable, Equatable {
+    /// Base glide duration for a move longer than 1 pt (when `reduceMotion` is false).
+    public var glideBase: Duration
+    /// Maximum glide duration across a large display (when `reduceMotion` is false).
+    public var glideMax: Duration
+    /// Distance divisor (points per ms added above `glideBase`); 0 when moves are instant.
+    public var glidePointsPerMillisecond: Double
+    /// How long a mouse button stays down in a click.
+    public var clickHold: Duration
+    /// Pause between consecutive clicks in a double or triple click.
+    public var multiClickGap: Duration
+    /// Pause between typed graphemes or chunks in a single typing action.
+    public var typingInterval: Duration
+    /// How long a pressed key stays down before releasing.
+    public var keyTapDuration: Duration
+    /// Pause between chord modifier presses and before/after tapped keys in a sequence.
+    public var interKeyDelay: Duration
+    /// When true (macOS Reduce Motion), pointer glides collapse to `.zero` while click and key pacing stays intact.
+    public var reduceMotion: Bool
+
+    public init(
+        glideBase: Duration,
+        glideMax: Duration,
+        glidePointsPerMillisecond: Double,
+        clickHold: Duration,
+        multiClickGap: Duration,
+        typingInterval: Duration,
+        keyTapDuration: Duration,
+        interKeyDelay: Duration,
+        reduceMotion: Bool = false
+    ) {
+        self.glideBase = glideBase
+        self.glideMax = glideMax
+        self.glidePointsPerMillisecond = glidePointsPerMillisecond
+        self.clickHold = clickHold
+        self.multiClickGap = multiClickGap
+        self.typingInterval = typingInterval
+        self.keyTapDuration = keyTapDuration
+        self.interKeyDelay = interKeyDelay
+        self.reduceMotion = reduceMotion
+    }
+
+    /// Deliberate pacing: ~400–600 ms cursor glide, 40 ms click hold, 30 ms typing interval, 30 ms key tap.
+    public static let deliberate = ActionPacing(
+        glideBase: .milliseconds(400),
+        glideMax: .milliseconds(600),
+        glidePointsPerMillisecond: 10,
+        clickHold: .milliseconds(40),
+        multiClickGap: .milliseconds(60),
+        typingInterval: .milliseconds(30),
+        keyTapDuration: .milliseconds(30),
+        interKeyDelay: .milliseconds(25)
+    )
+
+    /// Balanced pacing (default): ~40–100 ms cursor glide, 18 ms click hold, 8 ms typing interval, 12 ms key tap.
+    public static let balanced = ActionPacing(
+        glideBase: .milliseconds(40),
+        glideMax: .milliseconds(100),
+        glidePointsPerMillisecond: 25,
+        clickHold: .milliseconds(18),
+        multiClickGap: .milliseconds(35),
+        typingInterval: .milliseconds(8),
+        keyTapDuration: .milliseconds(12),
+        interKeyDelay: .milliseconds(8)
+    )
+
+    /// Fast pacing: instant pointer moves (0 ms), 10 ms click hold, 2 ms typing interval, 6 ms key tap.
+    public static let fast = ActionPacing(
+        glideBase: .zero,
+        glideMax: .zero,
+        glidePointsPerMillisecond: 0,
+        clickHold: .milliseconds(10),
+        multiClickGap: .milliseconds(25),
+        typingInterval: .milliseconds(2),
+        keyTapDuration: .milliseconds(6),
+        interKeyDelay: .milliseconds(2)
+    )
+
+    public static func forSpeed(_ speed: ActionSpeed, reduceMotion: Bool = false) -> ActionPacing {
+        var pacing: ActionPacing
+        switch speed {
+        case .deliberate: pacing = .deliberate
+        case .balanced: pacing = .balanced
+        case .fast: pacing = .fast
+        }
+        pacing.reduceMotion = reduceMotion
+        return pacing
+    }
+
+    /// Pointer travel duration for a move of `distance` points. Always `.zero` when `reduceMotion` is on, for
+    /// `.fast` (instant), or for sub-point moves.
+    public func glideDuration(forDistance distance: CGFloat) -> Duration {
+        guard !reduceMotion, distance > 1, glideMax > .zero else { return .zero }
+        let baseMs = Self.milliseconds(glideBase)
+        let maxMs = Self.milliseconds(glideMax)
+        let added = glidePointsPerMillisecond > 0 ? Double(distance) / glidePointsPerMillisecond : 0
+        let ms = min(maxMs, baseMs + added)
+        return .milliseconds(Int(ms.rounded()))
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Double {
+        Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+    }
 }
 
 /// Thresholds and limits for the Pilot. Every value is a user setting.
@@ -46,7 +260,7 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// half-drawn page that is still (an empty canvas) isn't loading. Spinners and pages still drawing change pixels.
     public var stillLoadingGrace: Duration = .milliseconds(1500)
     /// Upper bound on waiting for the screen to settle after an action.
-    public var settleTimeout: Duration = .milliseconds(600)
+    public var settleTimeout: Duration = SpeedPreset.defaultSettleTimeout
     /// How long to keep checking `doneWhen` after an action before a re-fire or re-plan.
     public var verifyTimeout: Duration = .milliseconds(2500)
     /// How long a `wait` step may wait.
@@ -56,6 +270,10 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var replanEffort: String? = nil
     /// Brain effort for requests that start with "think hard" or "carefully".
     public var deepEffort: String = "xhigh"
+    /// Frame detail used when locating targets and taking the Brain's look (`.look` in Default, `.glance` in Fastest).
+    public var locateDetail: FrameDetail = .look
+    /// Frame detail used when verifying `doneWhen` and screen readiness (`.glance`).
+    public var verifyDetail: FrameDetail = .glance
     /// Bundle IDs where every action needs an explicit OK (terminals, password managers, System Settings), whether the
     /// app is frontmost, owns the control acted on or has keyboard focus, or owns the window a click lands on. A bundle
     /// ID under a listed one ("com.apple.Passwords.MenuBarExtra") counts as that app. The built-in ones
@@ -106,6 +324,8 @@ extension PilotSettings {
         try read(.approval, &approval)
         try read(.replanEffort, &replanEffort)
         try read(.deepEffort, &deepEffort)
+        if let found = try? saved.decodeIfPresent(FrameDetail.self, forKey: .locateDetail) { locateDetail = found }
+        if let found = try? saved.decodeIfPresent(FrameDetail.self, forKey: .verifyDetail) { verifyDetail = found }
         try read(.sensitiveApps, &sensitiveApps)
         try read(.slowTypingApps, &slowTypingApps)
     }
@@ -116,15 +336,143 @@ public struct ServiceSettings: Sendable, Equatable, Codable {
     /// Pinned because Box questions need Jev 1.14 and the alias can move.
     public var jevModel: String = "jev-1.14.0"
     public var brain: HarnessKind = .claudeCode
+    /// Speed preset governing effective Brain model/effort, frame sizing, and settle timings.
+    public var speedPreset: SpeedPreset = .default
+    /// Custom Brain model override (preserved across preset switches; used when `speedPreset == .custom`).
     public var brainModel: String = "claude-sonnet-5-5"
+    /// Custom Brain effort override (preserved across preset switches; used when `speedPreset == .custom`).
     public var brainEffort: String = "low"
     public var scribeModel: String = "scribe_v3_live"
-    /// Long side in pixels for `FrameDetail.look` and `.glance`.
-    public var lookPixels: Int = 1024
-    public var glancePixels: Int = 768
+    /// Custom long side in pixels for `FrameDetail.look` and `.glance` (used when `speedPreset == .custom`).
+    public var lookPixels: Int = SpeedPreset.defaultLookPixels
+    public var glancePixels: Int = SpeedPreset.defaultGlancePixels
+    /// Custom quiet window required before reporting the screen settled (used when `speedPreset == .custom`).
+    public var settleQuietDuration: Duration = SpeedPreset.defaultSettleQuietDuration
     public var framesPerSecond: Int = 24
 
     public init() {}
+}
+
+extension ServiceSettings {
+    /// Reads saved service settings. Missing keys keep their defaults; an older copy without `speedPreset` that saved
+    /// custom model, effort, image-size, or settle overrides migrates to `.custom` so those choices are preserved.
+    public init(from decoder: any Decoder) throws {
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        func read<Value: Decodable>(_ key: CodingKeys, _ value: inout Value) throws {
+            if let found = try saved.decodeIfPresent(Value.self, forKey: key) { value = found }
+        }
+        try read(.jevModel, &jevModel)
+        try read(.brain, &brain)
+        let savedModel = try saved.decodeIfPresent(String.self, forKey: .brainModel)
+        if let savedModel {
+            brainModel = savedModel
+        } else {
+            brainModel = BrainFactory.defaultModel(for: brain)
+        }
+        let savedEffort = try saved.decodeIfPresent(String.self, forKey: .brainEffort)
+        if let savedEffort { brainEffort = savedEffort }
+        try read(.scribeModel, &scribeModel)
+        try read(.lookPixels, &lookPixels)
+        try read(.glancePixels, &glancePixels)
+        try read(.settleQuietDuration, &settleQuietDuration)
+        try read(.framesPerSecond, &framesPerSecond)
+
+        if saved.contains(.speedPreset) {
+            // An unknown preset from a newer build falls back to `.default` rather than dropping every setting.
+            speedPreset = (try? saved.decode(SpeedPreset.self, forKey: .speedPreset)) ?? .default
+        } else {
+            let hasEffort = BrainFactory.efforts[brain]?.isEmpty == false
+            let defaultModel = BrainFactory.defaultModel(for: brain)
+            let defaultEffort = BrainFactory.defaultEffort(for: brain)
+            let customModel = savedModel.map {
+                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !trimmed.isEmpty && trimmed != defaultModel
+            } ?? false
+            let customEffort = hasEffort && (savedEffort.map {
+                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !trimmed.isEmpty && trimmed != defaultEffort
+            } ?? false)
+            let customSizing = lookPixels != SpeedPreset.defaultLookPixels
+                || glancePixels != SpeedPreset.defaultGlancePixels
+                || settleQuietDuration != SpeedPreset.defaultSettleQuietDuration
+            speedPreset = (customModel || customEffort || customSizing) ? .custom : .default
+        }
+    }
+
+    /// Resolves effective model, effort, image sizing, and settle timings for the active `speedPreset`.
+    public func resolvedSpeed(pilot: PilotSettings = PilotSettings()) -> SpeedProfile {
+        let harnessHasEffort = BrainFactory.efforts[brain]?.isEmpty == false
+        switch speedPreset {
+        case .default:
+            return SpeedProfile(
+                preset: .default,
+                model: BrainFactory.defaultModel(for: brain),
+                effort: BrainFactory.defaultEffort(for: brain),
+                lookPixels: SpeedPreset.defaultLookPixels,
+                glancePixels: SpeedPreset.defaultGlancePixels,
+                locateDetail: .look,
+                verificationDetail: .glance,
+                settleQuietDuration: SpeedPreset.defaultSettleQuietDuration,
+                settleTimeout: SpeedPreset.defaultSettleTimeout
+            )
+        case .fastest:
+            return SpeedProfile(
+                preset: .fastest,
+                model: BrainFactory.fastestModel(for: brain),
+                effort: BrainFactory.fastestEffort(for: brain),
+                lookPixels: SpeedPreset.fastestLookPixels,
+                glancePixels: SpeedPreset.fastestGlancePixels,
+                locateDetail: .glance,
+                verificationDetail: .glance,
+                settleQuietDuration: SpeedPreset.fastestSettleQuietDuration,
+                settleTimeout: SpeedPreset.fastestSettleTimeout
+            )
+        case .custom:
+            let trimmedModel = brainModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let model = trimmedModel.isEmpty ? BrainFactory.defaultModel(for: brain) : trimmedModel
+            let trimmedEffort = brainEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effort = harnessHasEffort ? (trimmedEffort.isEmpty ? BrainFactory.defaultEffort(for: brain) : trimmedEffort) : ""
+            return SpeedProfile(
+                preset: .custom,
+                model: model,
+                effort: effort,
+                lookPixels: lookPixels,
+                glancePixels: glancePixels,
+                locateDetail: pilot.locateDetail,
+                verificationDetail: pilot.verifyDetail,
+                settleQuietDuration: max(.zero, settleQuietDuration),
+                settleTimeout: pilot.settleTimeout
+            )
+        }
+    }
+
+    public var resolvedSpeed: SpeedProfile { resolvedSpeed(pilot: PilotSettings()) }
+    public var effectiveBrainModel: String { resolvedSpeed.model }
+    public var effectiveBrainEffort: String { resolvedSpeed.effort }
+    public var effectiveLookPixels: Int { resolvedSpeed.lookPixels }
+    public var effectiveGlancePixels: Int { resolvedSpeed.glancePixels }
+    public var effectiveSettleQuietDuration: Duration { resolvedSpeed.settleQuietDuration }
+
+    /// Applies `speedPreset`'s verification detail and settle overrides onto `base` without mutating stored preferences.
+    public func effectivePilotSettings(from base: PilotSettings) -> PilotSettings {
+        let profile = resolvedSpeed(pilot: base)
+        var effective = base
+        switch speedPreset {
+        case .default:
+            effective.locateDetail = profile.locateDetail
+            effective.verifyDetail = profile.verificationDetail
+            effective.settleTimeout = profile.settleTimeout
+        case .fastest:
+            effective.locateDetail = profile.locateDetail
+            effective.verifyDetail = profile.verificationDetail
+            effective.settleTimeout = profile.settleTimeout
+            effective.replanEffort = nil
+        case .custom:
+            break
+        }
+        return effective
+    }
 }
 
 public enum HarnessKind: String, Sendable, Equatable, Codable, CaseIterable {

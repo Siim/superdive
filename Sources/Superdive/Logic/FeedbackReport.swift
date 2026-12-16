@@ -82,13 +82,15 @@ struct FeedbackReport: Equatable {
         func onOff(_ value: Bool) -> String { value ? "on" : "off" }
         // Free text fields: a private model id or a pasted key never goes in the link.
         func suggested(_ value: String, _ known: [String]) -> String { known.contains(value) ? value : "custom" }
-        let model = suggested(service.brainModel, BrainFactory.suggestedModels.values.flatMap { $0 })
-        let effort = suggested(service.brainEffort, BrainFactory.efforts.values.flatMap { $0 })
+        let speed = service.resolvedSpeed(pilot: pilot)
+        let model = suggested(speed.model, BrainFactory.suggestedModels.values.flatMap { $0 })
+        let effort = speed.effort.isEmpty ? "none" : suggested(speed.effort, BrainFactory.efforts.values.flatMap { $0 })
         var lines = [
             "brain: \(service.brain.rawValue), model \(model), effort \(effort)",
             "jev: \(suggested(service.jevModel, [ServiceSettings().jevModel])), \(service.framesPerSecond) fps",
+            "speed preset: \(service.speedPreset.rawValue)",
             "approval: \(approval)",
-            "cursor: \(app.cursorSpeed.rawValue)",
+            "action speed: \(app.actionSpeed.rawValue)",
             "computer audio: \(onOff(app.listenToComputerAudio))",
             "show in Dock: \(onOff(app.showInDock))",
             "panel: \(app.panelAnchor.rawValue)",

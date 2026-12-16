@@ -113,6 +113,7 @@ import struct SuperdiveCore.Usage
 
     @Test func typedModelsAndEffortShowAsCustom() {
         var service = ServiceSettings()
+        service.speedPreset = .custom
         service.brainModel = "sk-SECRET-1"
         service.brainEffort = "SECRET-2"
         service.jevModel = "SECRET-3"
@@ -120,9 +121,22 @@ import struct SuperdiveCore.Usage
             .joined(separator: "\n")
         #expect(!text.contains("SECRET"))
         #expect(text.contains("brain: claude-code, model custom, effort custom\njev: custom, 24 fps"))
+        #expect(text.contains("speed preset: custom"))
+        #expect(text.contains("action speed: balanced"))
+
+        // Secrets left in custom model/effort fields never leak when another preset is active either.
+        service.speedPreset = .fastest
+        let fastestText = FeedbackReport.settingsLines(pilot: PilotSettings(), service: service, app: AppPreferences())
+            .joined(separator: "\n")
+        #expect(!fastestText.contains("SECRET"))
+        #expect(fastestText.contains("brain: claude-code, model claude-haiku-5-5, effort low"))
+        #expect(fastestText.contains("speed preset: fastest"))
+
         let suggested = FeedbackReport.settingsLines(pilot: PilotSettings(), service: ServiceSettings(), app: AppPreferences())
         #expect(suggested.contains("brain: claude-code, model claude-sonnet-5-5, effort low"))
         #expect(suggested.contains("jev: jev-1.14.0, 24 fps"))
+        #expect(suggested.contains("speed preset: default"))
+        #expect(suggested.contains("action speed: balanced"))
     }
 
     @Test func itOpensAPrefilledGitHubIssue() throws {

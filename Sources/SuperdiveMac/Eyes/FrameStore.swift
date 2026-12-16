@@ -71,6 +71,10 @@ internal final class FrameStore: Sendable {
         state.withLock { $0.activeDisplayID }
     }
 
+    var settleQuietDuration: Duration {
+        state.withLock { $0.settleMachine.config.quietDuration }
+    }
+
     /// Marks capture active and resets counters for a fresh capture session.
     func markStarted(displayID: CGDirectDisplayID, displayFrame: CGRect, at now: ContinuousClock.Instant) {
         state.withLock { state in
