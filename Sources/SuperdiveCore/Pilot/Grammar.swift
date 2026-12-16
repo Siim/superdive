@@ -52,10 +52,12 @@ public enum Grammar {
             var name = rest
             for prefix in ["the app ", "the "] where name.hasPrefix(prefix) { name.removeFirst(prefix.count) }
             for suffix in [" app", " application"] where name.hasSuffix(suffix) { name.removeLast(suffix.count) }
+            guard !isDeictic(name) else { return nil }
             return AppMatcher.match(name, in: apps).map(Command.openApp)
         }
         if !text.hasPrefix("show me how"),
            let rest = strip(text, prefixes: ["where is ", "where's ", "where are ", "show me ", "point at ", "point to "]) {
+            guard !namesApp(rest, in: apps) else { return nil }
             return target(rest).map(Command.point)
         }
         return nil
@@ -129,8 +131,34 @@ public enum Grammar {
         var value = rest
         if value.hasPrefix("on ") { value.removeFirst(3) }
         value = value.trimmingCharacters(in: .whitespaces)
-        guard value.count >= 2 else { return nil }
+        guard value.count >= 2, !isDeictic(value) else { return nil }
         return value.hasPrefix("the ") || value.hasPrefix("a ") || value.hasPrefix("an ") ? value : "the " + value
+    }
+
+    /// Whether `target` refers to context only the Brain has (the pointer, the selection, or an earlier task) rather
+    /// than a literal control name Jev can find on its own.
+    static func isDeictic(_ target: String) -> Bool {
+        let lower = target.lowercased()
+        let bare: Set<String> = ["it", "this", "that", "these", "those", "them", "here", "there", "over here", "over there"]
+        if bare.contains(lower) { return true }
+        let prefixes = ["this ", "that ", "these ", "those ", "here ", "there ",
+                        "it again", "it now", "it once", "it twice"]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        let pointerPhrases = ["under the pointer", "under my pointer", "under the cursor", "under my cursor",
+                              "under the mouse", "under my mouse", "at the pointer", "at my pointer",
+                              "at the cursor", "at my cursor"]
+        return pointerPhrases.contains(where: { lower.contains($0) })
+    }
+
+    /// Whether `rest` ends with "in <installed app>" ("Dark Mode in System Settings"), which needs the Brain to open
+    /// or navigate that app rather than pointing on whatever window happens to be in front.
+    private static func namesApp(_ rest: String, in apps: [String]) -> Bool {
+        guard let range = rest.range(of: " in ", options: .backwards) else { return false }
+        var candidate = String(rest[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        for prefix in ["the app ", "the "] where candidate.hasPrefix(prefix) { candidate.removeFirst(prefix.count) }
+        for suffix in [" app", " application"] where candidate.hasSuffix(suffix) { candidate.removeLast(suffix.count) }
+        guard !candidate.isEmpty, !isDeictic(candidate) else { return false }
+        return AppMatcher.match(candidate, in: apps) != nil
     }
 
     static func chord(_ rest: String) -> KeyChord? {

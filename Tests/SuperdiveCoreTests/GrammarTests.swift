@@ -59,6 +59,22 @@ import Testing
         #expect(Grammar.parse("press the Continue button", apps: apps) == .click(target: "the Continue button", kind: .click))
     }
 
+    /// Deictic targets ("it", "this", "that", "here", "under my cursor") and app-scoped "where is … in <App>"
+    /// questions need the Brain's pointer, selection, and recent-task context rather than a blind fast path.
+    @Test func deicticAndAppScopedRequestsGoToTheBrain() {
+        let withITerm = apps + ["iTerm"]
+        for request in [
+            "click it", "click it for me", "click on it", "click this", "click that", "click that button",
+            "double click this", "right-click that icon", "point at that", "show me this", "click here",
+            "click the button under my cursor", "press on it", "open it", "open that",
+            "where is Dark Mode in System Settings?",
+        ] {
+            #expect(Grammar.parse(request, apps: withITerm) == nil, "\(request)")
+        }
+        // Real control names that happen to start with "IT" still parse cleanly.
+        #expect(Grammar.parse("click IT Support", apps: withITerm) == .click(target: "the IT Support", kind: .click))
+    }
+
     @Test func appMatcher() {
         #expect(AppMatcher.match("chrome", in: apps) == "Google Chrome")
         #expect(AppMatcher.match("SAFARI.app", in: apps) == "Safari")

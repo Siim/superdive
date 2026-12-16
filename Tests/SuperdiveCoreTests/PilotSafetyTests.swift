@@ -45,6 +45,8 @@ private final class SelectingAccessibility: Accessibility, @unchecked Sendable {
     func focusedWindowTitle() async -> String? { await base.focusedWindowTitle() }
     func focusedWindowFrame() async -> CGRect? { await base.focusedWindowFrame() }
     func pointerLocation() async -> CGPoint? { await base.pointerLocation() }
+    func elementUnderPointer(at point: CGPoint) async -> UIElement? { await base.elementUnderPointer(at: point) }
+    func selectedText() async -> String? { await base.selectedText() }
     func selectedItemCount() async -> Int? { selected.get() }
 }
 

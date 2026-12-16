@@ -89,6 +89,8 @@ public actor Pilot {
     /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
     /// the screen never confirmed (`finished`).
     private var workedSteps: [String] = []
+    /// The last target a `point` step succeeded in highlighting this task, for follow-up recaps (`remember`).
+    private var lastPointed: PointedTarget?
     private var usage = Usage()
     /// Effort for every Brain call in this task ("think hard" requests); nil means the harness default.
     private var taskEffort: String?
@@ -460,7 +462,10 @@ public actor Pilot {
         if !sensitive {
             recap.app = taskApp?.name
             recap.window = focus?.window
-            if !stopped { recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps)) }
+            if !stopped {
+                recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps))
+                recap.pointed = lastPointed
+            }
         }
         recent.append(Remembered(recap: recap, endedAt: .now, task: task))
         lastRun = task.map { ($0, sensitive) }
@@ -478,6 +483,7 @@ public actor Pilot {
         firedRisky = false
         touchedSensitive = false
         workedSteps = []
+        lastPointed = nil
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
         // task once, as this run, which is as sensitive as that one was.
         if let task, let lastRun, lastRun.task == task {
@@ -613,6 +619,25 @@ public actor Pilot {
         let reading = await readPlace()
         observation.window = reading.focus.window
         observation.focus = reading.element
+        if let pointer = await accessibility.pointerLocation(), pointer.x.isFinite, pointer.y.isFinite {
+            observation.pointer = pointer
+            if let hovered = await accessibility.elementUnderPointer(at: pointer), !hovered.isSecure {
+                let frontOwner = observation.app?.ownerBundleID ?? observation.app?.bundleID
+                let hoveredIsForeignSensitive = hovered.ownerBundleID != nil
+                    && hovered.ownerBundleID != frontOwner
+                    && hovered.ownerBundleID != observation.app?.bundleID
+                    && isSensitive(nil, owners: [hovered.ownerBundleID])
+                if !hoveredIsForeignSensitive { observation.elementUnderPointer = hovered }
+            }
+        }
+        let secureFocus = accessibility.isSecureInputActive() || reading.element?.isSecure == true
+        let sensitiveFocus = isSensitive(observation.app, owners: [reading.focus.owner, reading.focus.app])
+        if !secureFocus, !sensitiveFocus,
+           let selected = await accessibility.selectedText(),
+           !accessibility.isSecureInputActive(),
+           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            observation.selectedText = selected
+        }
         return (observation, reading.focus)
     }
 
@@ -1190,11 +1215,23 @@ public actor Pilot {
             if step.kind == .point {
                 report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                        ground: located.groundTime)
+                let trimmed = step.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (trimmed?.isEmpty == false ? trimmed : nil) ?? target
+                if isSensitive(located.observation.app, owners: await owners(of: located)) {
+                    touchedSensitive = true
+                }
                 emit(.annotation(rect, label: step.text ?? target))
-                guard let doneWhen = step.doneWhen else { return .done }
+                let targetPointed = PointedTarget(label: label, rect: rect)
+                guard let doneWhen = step.doneWhen else {
+                    lastPointed = targetPointed
+                    return .done
+                }
                 // Teach mode: the user does it; wait for the screen to show it.
                 emit(.state(.waiting))
-                return try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4, failure: "Waited for you to \(step.summary)")
+                let result = try await waitUntil(doneWhen, timeout: settings.waitTimeout * 4,
+                                                 failure: "Waited for you to \(step.summary)")
+                if result == .done { lastPointed = targetPointed }
+                return result
             }
 
             let label = located.element?.label ?? located.pointLabel
@@ -2683,7 +2720,7 @@ public actor Pilot {
     /// included.
     private func plannedOn(_ observation: Observation, place: Focus, mark: Int) {
         // The Brain saw that app, paused or not: its reply may quote it.
-        if isSensitive(observation.app, owners: []) { touchedSensitive = true }
+        if isSensitive(observation.app, owners: [place.owner, place.app]) { touchedSensitive = true }
         guard mark == pauseCount, !paused else { return }
         if let app = observation.app { taskApp = app }
         // The turn's steps are planned for this focus, wherever an earlier pause left it.

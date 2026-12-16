@@ -15,6 +15,7 @@ enum AX {
     static let parent = "AXParent"
     static let children = "AXChildren"
     static let value = "AXValue"
+    static let selectedText = "AXSelectedText"
     static let window = "AXWindow"
     static let focusedUIElement = "AXFocusedUIElement"
     static let focusedApplication = "AXFocusedApplication"

@@ -27,6 +27,176 @@ import Testing
         #expect(observation?.focus?.label == "Ask anything")
     }
 
+    @Test func theBrainHearsPointerHoveredElementAndSelectedText() async {
+        let rig = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "Nothing to do.", steps: [])])
+        let toolbarButton = button(2, "Share", CGRect(x: 700, y: 40, width: 36, height: 28))
+        rig.ax.elements.set([toolbarButton])
+        rig.ax.pointer.set(CGPoint(x: 718, y: 54))
+        rig.ax.selected.set("quarterly budget")
+        _ = await rig.run("circle that toolbar button")
+        let observation = rig.brain.requests.get().first?.observation
+        #expect(observation?.pointer == CGPoint(x: 718, y: 54))
+        #expect(observation?.elementUnderPointer == toolbarButton)
+        #expect(observation?.selectedText == "quarterly budget")
+    }
+
+    /// Selected text is never exposed for secure text fields, during secure input, or inside sensitive apps.
+    @Test func secureFieldsSecureInputAndSensitiveAppsNeverExposeSelectedText() async {
+        // Secure input active.
+        let secureInput = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "ok", steps: [])])
+        secureInput.ax.secureInput.set(true)
+        secureInput.ax.selected.set("hunter2")
+        _ = await secureInput.run("make this bold")
+        #expect(secureInput.brain.requests.get().first?.observation?.selectedText == nil)
+
+        // Secure focused element.
+        let secureField = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "ok", steps: [])])
+        secureField.ax.focused.set(UIElement(id: 1, role: "AXTextField", subrole: "AXSecureTextField",
+                                             label: "Password", frame: CGRect(x: 100, y: 100, width: 200, height: 24),
+                                             isSecure: true))
+        secureField.ax.selected.set("hunter2")
+        _ = await secureField.run("make this bold")
+        #expect(secureField.brain.requests.get().first?.observation?.selectedText == nil)
+
+        // Sensitive frontmost app (Terminal).
+        let sensitiveApp = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "ok", steps: [])])
+        sensitiveApp.eyes.app.set(Self.terminal)
+        sensitiveApp.ax.front.set(Self.terminal)
+        sensitiveApp.ax.selected.set("export SECRET=hunter2")
+        _ = await sensitiveApp.run("explain this command")
+        #expect(sensitiveApp.brain.requests.get().first?.observation?.selectedText == nil)
+
+        // Secure element under pointer is omitted, and a foreign sensitive app's element under the pointer is omitted.
+        let hovered = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "ok", steps: []), Plan(reply: "ok", steps: [])])
+        hovered.ax.pointer.set(CGPoint(x: 150, y: 112))
+        hovered.ax.hovered.set(UIElement(id: 2, role: "AXTextField", subrole: "AXSecureTextField",
+                                         label: "Password", frame: CGRect(x: 100, y: 100, width: 200, height: 24),
+                                         isSecure: true))
+        _ = await hovered.run("circle that field")
+        #expect(hovered.brain.requests.get().first?.observation?.elementUnderPointer == nil)
+
+        hovered.eyes.app.set(Self.safari)
+        hovered.ax.front.set(Self.safari)
+        hovered.ax.hovered.set(UIElement(id: 3, role: "AXStaticText", label: "vault secret",
+                                         frame: CGRect(x: 100, y: 100, width: 200, height: 24),
+                                         ownerBundleID: "com.1password.1password"))
+        _ = await hovered.run("circle that button")
+        #expect(hovered.brain.requests.get().last?.observation?.elementUnderPointer == nil)
+    }
+
+    /// A `point` step (including Grammar fast path and teach steps) records its target label and rect in recent-task
+    /// context for follow-ups; a failed teach step, a stopped task, and a sensitive task omit it.
+    @Test func aPointStepRecordsItsTargetForFollowUpsExceptWhenStoppedOrSensitive() async {
+        // Plain `point` step with explicit label text.
+        let exportRect = CGRect(x: 480, y: 480, width: 40, height: 40)
+        let rig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Showing Export.", steps: [
+                Step(kind: .point, target: "the Export button", text: "Export"),
+            ]),
+            Plan(reply: "Done.", steps: []),
+        ])
+        rig.ax.elements.set([button(1, "Export", exportRect)])
+        _ = await rig.run("find and highlight the Export button")
+        _ = await rig.run("click it for me")
+        #expect(rig.brain.requests.get().count == 2)
+        let recap = rig.brain.requests.get().last?.recent.first
+        #expect(recap?.pointed == PointedTarget(label: "Export", rect: exportRect))
+        // Still carried within the 2-minute window.
+        let withinTwoMin = await rig.pilot.recentTasks(now: .now + .seconds(119))
+        #expect(withinTwoMin.first?.pointed == PointedTarget(label: "Export", rect: exportRect))
+
+        // Grammar fast path ("where is the Export button?") records pointed target too.
+        let grammarRig = PilotRig(reflexes: Self.finds, plans: [Plan(reply: "Done.", steps: [])])
+        grammarRig.ax.elements.set([button(1, "Export", exportRect)])
+        _ = await grammarRig.run("Where is the Export button?")
+        _ = await grammarRig.run("click it for me")
+        #expect(grammarRig.brain.requests.get().count == 1)
+        #expect(grammarRig.brain.requests.get().last?.recent.first?.pointed
+            == PointedTarget(label: "the Export button", rect: exportRect))
+
+        // Teach step (`point` with `doneWhen`): records when it succeeds, omits when `doneWhen` times out.
+        let teachRect = CGRect(x: 475, y: 475, width: 50, height: 50)
+        let teachOK = PilotRig(reflexes: Self.finds, plans: [
+            Plan(steps: [Step(kind: .point, target: "the Appearance button", text: "Appearance",
+                              doneWhen: "Appearance is open")]),
+            Plan(reply: "Done.", steps: []),
+        ])
+        teachOK.ax.elements.set([button(1, "Appearance", teachRect)])
+        _ = await teachOK.run("show me how to open Appearance")
+        _ = await teachOK.run("turn it on for me")
+        #expect(teachOK.brain.requests.get().last?.recent.first?.pointed
+            == PointedTarget(label: "Appearance", rect: teachRect))
+
+        let teachTimedOut = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : Verdict(frameSequence: obs.frame.sequence, done: 0.1)
+        }, plans: [
+            Plan(steps: [Step(kind: .point, target: "the Appearance button", text: "Appearance",
+                              doneWhen: "Appearance is open")]),
+            Plan(reply: "Done.", steps: []),
+        ]) { $0.maxReplans = 0; $0.waitTimeout = .milliseconds(20) }
+        teachTimedOut.ax.elements.set([button(1, "Appearance", teachRect)])
+        _ = await teachTimedOut.run("show me how to open Appearance")
+        _ = await teachTimedOut.run("turn it on for me")
+        #expect(teachTimedOut.brain.requests.get().last?.recent.first?.pointed == nil)
+
+        // Stopped task (point succeeded, then a risky step was declined) omits pointed target.
+        let stoppedRig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(steps: [
+                Step(kind: .point, target: "the Export button", text: "Export"),
+                Step(kind: .click, target: "the Delete button", doneWhen: "deleted", risky: true),
+            ]),
+            Plan(reply: "ok", steps: []),
+        ])
+        stoppedRig.ax.elements.set([button(1, "Export", exportRect)])
+        stoppedRig.guardian.answer.set(false)
+        _ = await stoppedRig.run("show Export then delete the old copy")
+        _ = await stoppedRig.run("click it for me")
+        let stoppedRecap = stoppedRig.brain.requests.get().last?.recent.first
+        #expect(stoppedRecap?.outcome == "stopped by the user")
+        #expect(stoppedRecap?.pointed == nil)
+
+        // Sensitive task (System Settings frontmost) omits pointed target per PR #56 bare sensitive recap rule.
+        let systemSettings = AppInfo(name: "System Settings", bundleID: "com.apple.systempreferences", pid: 7)
+        let sensitiveRig = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Showing Dark Mode.", steps: [
+                Step(kind: .point, target: "the Dark Mode option", text: "Dark Mode"),
+            ]),
+            Plan(reply: "ok", steps: []),
+        ])
+        sensitiveRig.eyes.app.set(systemSettings)
+        sensitiveRig.ax.front.set(systemSettings)
+        sensitiveRig.ax.elements.set([button(1, "Dark Mode", exportRect)])
+        _ = await sensitiveRig.run("where is Dark Mode in System Settings?")
+        _ = await sensitiveRig.run("turn it on for me")
+        let sensitiveRecap = sensitiveRig.brain.requests.get().last?.recent.first
+        #expect(sensitiveRecap?.request == "where is Dark Mode in System Settings?")
+        #expect(sensitiveRecap?.outcome == "done")
+        #expect(sensitiveRecap?.pointed == nil)
+        #expect(sensitiveRecap?.steps == [])
+        #expect(sensitiveRecap?.reply == nil)
+
+        // Pointing at a control owned by a sensitive app while another app is frontmost also keeps the recap bare.
+        let foreignSensitive = PilotRig(reflexes: Self.finds, plans: [
+            Plan(reply: "Showing Passwords.", steps: [
+                Step(kind: .point, target: "the Passwords menu item", text: "Passwords"),
+            ]),
+            Plan(reply: "ok", steps: []),
+        ])
+        foreignSensitive.eyes.app.set(Self.safari)
+        foreignSensitive.ax.front.set(Self.safari)
+        foreignSensitive.ax.elements.set([UIElement(id: 1, role: "AXMenuBarItem", label: "Passwords",
+                                                    frame: exportRect, ownerBundleID: "com.apple.Passwords")])
+        _ = await foreignSensitive.run("highlight the Passwords menu icon")
+        _ = await foreignSensitive.run("click it")
+        #expect(foreignSensitive.brain.requests.get().count == 2)
+        let foreignRecap = foreignSensitive.brain.requests.get().last?.recent.first
+        #expect(foreignRecap?.request == "highlight the Passwords menu icon")
+        #expect(foreignRecap?.outcome == "done")
+        #expect(foreignRecap?.pointed == nil)
+        #expect(foreignRecap?.steps == [])
+        #expect(foreignRecap?.reply == nil)
+    }
+
     /// The steps that worked are the ones that acted: a say step's words may be a claim the screen never confirmed.
     @Test func theNextTaskHearsWhatTheLastOneDid() async {
         let rig = PilotRig(reflexes: Self.finds, plans: [

@@ -52,6 +52,13 @@ public protocol Accessibility: Sendable {
     func focusedWindowFrame() async -> CGRect?
     /// Where the pointer is (global points, y down), nil when unknown.
     func pointerLocation() async -> CGPoint?
+    /// The Accessibility element under `point` (global points), for the Brain's context: the enclosing actionable
+    /// control when there is one, else the hit element itself when meaningful. Never a password field, and never
+    /// Superdive's own windows. Nil when unknown.
+    func elementUnderPointer(at point: CGPoint) async -> UIElement?
+    /// The text currently selected in the focused element, nil when empty, unavailable, in a password field, or while
+    /// secure event input is active.
+    func selectedText() async -> String?
     /// How many items the focused list, outline, table or icon view has selected (Finder's files), nil when unknown or
     /// when the focus isn't one. A delete there deletes them all.
     func selectedItemCount() async -> Int?
@@ -63,6 +70,8 @@ extension Accessibility {
     public func focusedWindowTitle() async -> String? { nil }
     public func focusedWindowFrame() async -> CGRect? { nil }
     public func pointerLocation() async -> CGPoint? { nil }
+    public func elementUnderPointer(at point: CGPoint) async -> UIElement? { nil }
+    public func selectedText() async -> String? { nil }
     public func selectedItemCount() async -> Int? { nil }
 }
 
@@ -113,9 +122,22 @@ public struct BrainRequest: Sendable, Equatable {
     }
 }
 
+/// What a `point` step highlighted on screen, kept in `TaskRecap` so a follow-up ("turn it on for me", "click it")
+/// knows what was pointed at.
+public struct PointedTarget: Sendable, Equatable {
+    public var label: String
+    /// Global CoreGraphics points (y down), same space as `Frame.displayFrame`.
+    public var rect: CGRect
+
+    public init(label: String, rect: CGRect) {
+        self.label = label
+        self.rect = rect
+    }
+}
+
 /// A task that ended, as the next tasks' Brain hears of it: what was asked, how it ended, where, and the steps that
 /// worked. A task that touched a sensitive app (a password manager, a terminal) keeps only what was asked and how it
-/// ended; one the user stopped keeps no steps.
+/// ended; one the user stopped keeps no steps or pointed target.
 public struct TaskRecap: Sendable, Equatable {
     public var request: String
     /// "done", "failed: <why>" or "stopped by the user".
@@ -127,17 +149,20 @@ public struct TaskRecap: Sendable, Equatable {
     public var window: String?
     /// The steps that worked, oldest first (their summaries, as the history has them).
     public var steps: [String]
+    /// The last target a `point` step highlighted in this task (its label and screen rect), nil if none.
+    public var pointed: PointedTarget?
     /// How long before this request it ended.
     public var secondsAgo: Int
 
     public init(request: String, outcome: String, reply: String? = nil, app: String? = nil, window: String? = nil,
-                steps: [String] = [], secondsAgo: Int = 0) {
+                steps: [String] = [], pointed: PointedTarget? = nil, secondsAgo: Int = 0) {
         self.request = request
         self.outcome = outcome
         self.reply = reply
         self.app = app
         self.window = window
         self.steps = steps
+        self.pointed = pointed
         self.secondsAgo = secondsAgo
     }
 }
