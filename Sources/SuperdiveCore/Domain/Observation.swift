@@ -21,15 +21,19 @@ public struct Frame: Sendable, Equatable {
     public var pixelSize: CGSize
     /// The captured display in global CoreGraphics points (origin at the top-left of the main display, y down).
     public var displayFrame: CGRect
+    /// Sequence number of the newest frame in which pixels changed anywhere on screen (`0` when none since capture
+    /// started), or `nil` when the frame source doesn't report it.
+    public var lastChangeSequence: UInt64?
 
     public init(sequence: UInt64, capturedAt: ContinuousClock.Instant, image: Data, format: ImageFormat,
-                pixelSize: CGSize, displayFrame: CGRect) {
+                pixelSize: CGSize, displayFrame: CGRect, lastChangeSequence: UInt64? = nil) {
         self.sequence = sequence
         self.capturedAt = capturedAt
         self.image = image
         self.format = format
         self.pixelSize = pixelSize
         self.displayFrame = displayFrame
+        self.lastChangeSequence = lastChangeSequence
     }
 }
 

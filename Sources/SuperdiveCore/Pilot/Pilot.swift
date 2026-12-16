@@ -53,19 +53,26 @@ public actor Pilot {
     private let sink: AsyncStream<PilotEvent>.Continuation
     private let ports: PilotPorts
     public private(set) var settings: PilotSettings
+    private let now: @Sendable () -> ContinuousClock.Instant
 
     private var current: Task<Outcome, Never>?
     /// Bumped by every `run`: of several waiting for the running task to end, only the newest starts its own.
     private var runTicket = 0
     private var paused = false
+    private var reviewing = false
     private var pauseCount = 0
-    private var pausedSince: ContinuousClock.Instant?
+    /// When active task time stopped advancing (a pause, a review card, or both overlapping).
+    private var frozenSince: ContinuousClock.Instant?
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     // Per task.
-    private var startedAt = ContinuousClock.now
-    /// Time paused or waiting on a review, which doesn't count against the time limit.
+    private var startedAt: ContinuousClock.Instant
+    /// Time paused or waiting on a review, which doesn't count against the time limit or task sense of time.
     private var excluded: Duration = .zero
+    /// Active task time (`spentTime`) when the screen last changed, an action fired, or the task started.
+    private var screenChangedAt: Duration = .zero
+    /// `Frame.lastChangeSequence` seen at the last observation of the current task, nil before the first one.
+    private var lastChangeSequence: UInt64?
     /// When the last action finished posting its input. Observations must come after it (the epoch rule).
     private var lastAction: ContinuousClock.Instant?
     private var lastActDuration: Duration = .zero
@@ -116,7 +123,7 @@ public actor Pilot {
     private var askedToLocate: Set<String> = []
     /// What happened so far, oldest first. Every turn gets all of it (`BrainRequest.history`); a session that keeps
     /// context sends only the lines it hasn't sent yet.
-    private var history: [String] = []
+    private var history: [HistoryEntry] = []
     /// The pause mark of the Pilot's last check of the screen for an action (`locate`, `reobserve`), or of the task's
     /// start. While it is current, what the Pilot knows of the screen (`taskApp`, `inTheWay`, `focus`) follows what it
     /// sees and does, and a step with no target to find again acts on it. Once a pause or a held action (`markStale`)
@@ -204,10 +211,13 @@ public actor Pilot {
     /// Speculation older than this is never adopted.
     static let speculationMaxAge: Duration = .seconds(10)
 
-    public init(ports: PilotPorts, settings: PilotSettings = PilotSettings()) {
+    public init(ports: PilotPorts, settings: PilotSettings = PilotSettings(),
+                now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         (events, sink) = AsyncStream.makeStream(of: PilotEvent.self, bufferingPolicy: .unbounded)
         self.ports = ports
         self.settings = settings
+        self.now = now
+        self.startedAt = now()
     }
 
     deinit { sink.finish() }
@@ -284,7 +294,7 @@ public actor Pilot {
         guard current != nil, !paused else { return }
         paused = true
         markStale()
-        pausedSince = .now
+        if frozenSince == nil { frozenSince = now() }
         emit(.state(.paused))
     }
 
@@ -292,8 +302,10 @@ public actor Pilot {
     public func resume() {
         guard paused else { return }
         paused = false
-        if let since = pausedSince { excluded += since.duration(to: .now) }
-        pausedSince = nil
+        if !reviewing, let since = frozenSince {
+            excluded += since.duration(to: now())
+            frozenSince = nil
+        }
         releaseWaiters()
         emit(.state(.acting))
     }
@@ -302,7 +314,8 @@ public actor Pilot {
     /// every later task's time as a fixed negative amount, which turns the time limit off.
     private func endPause() {
         paused = false
-        pausedSince = nil
+        reviewing = false
+        frozenSince = nil
         releaseWaiters()
     }
 
@@ -330,7 +343,7 @@ public actor Pilot {
         let generation = speculationGeneration
         func superseded() -> Bool { generation != speculationGeneration || current != nil }
         if let dropped { await dropped.session.close() }
-        let began = ContinuousClock.now
+        let began = now()
 
         let apps = await ports.apps.appNames()
         guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
@@ -391,7 +404,7 @@ public actor Pilot {
         // Planned in the conversation in front then: another one now plans afresh. A stop or a lock
         // (`forgetRecentTasks`) while it read drops it.
         let matches = generation == speculationGeneration && Grammar.normalize(request) == candidate.text
-            && candidate.startedAt.duration(to: .now) < Self.speculationMaxAge
+            && candidate.startedAt.duration(to: now()) < Self.speculationMaxAge
             && candidate.pid != nil && front?.pid == candidate.pid
             && Focus.steadyTitle(window) == Focus.steadyTitle(candidate.window)
             && candidate.feed.failure == nil
@@ -404,6 +417,7 @@ public actor Pilot {
         turns = 1
         feed = candidate.feed
         turnLook = candidate.look
+        lastChangeSequence = candidate.look.frame.lastChangeSequence
         // Its look is the task's first; the task's pause mark from its start goes with it (`drive`). Its steps are
         // planned for the focus then, not as the task began (`plannedOn`): a field the app focused since never gets them.
         if let app = candidate.app { taskApp = app }
@@ -421,11 +435,13 @@ public actor Pilot {
     static let recentWindow: Duration = .seconds(600)
 
     /// The tasks that ended in the last `recentWindow`, oldest first, each with how long ago (`TaskRecap.secondsAgo`).
-    func recentTasks(now: ContinuousClock.Instant = .now) -> [TaskRecap] {
-        recent.removeAll { $0.endedAt.duration(to: now) > Self.recentWindow }
+    func recentTasks() -> [TaskRecap] { recentTasks(now: now()) }
+
+    func recentTasks(now current: ContinuousClock.Instant) -> [TaskRecap] {
+        recent.removeAll { $0.endedAt.duration(to: current) > Self.recentWindow }
         return recent.map { entry in
             var recap = entry.recap
-            recap.secondsAgo = Int(entry.endedAt.duration(to: now).components.seconds)
+            recap.secondsAgo = Int(entry.endedAt.duration(to: current).components.seconds)
             return recap
         }
     }
@@ -461,7 +477,7 @@ public actor Pilot {
             recap.window = focus?.window
             if !stopped { recap.steps = Array(workedSteps.suffix(BrainPrompt.maxRecentSteps)) }
         }
-        recent.append(Remembered(recap: recap, endedAt: .now, task: task))
+        recent.append(Remembered(recap: recap, endedAt: now(), task: task))
         lastRun = task.map { ($0, sensitive) }
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
     }
@@ -469,10 +485,13 @@ public actor Pilot {
     // MARK: - Task
 
     private func drive(_ request: String, asked: String, task: Int?) async -> Outcome {
-        startedAt = .now
+        startedAt = now()
         excluded = .zero
+        reviewing = false
         // Only a pause begun for this task (after `run`, before it started) carries in, and only from its start.
-        pausedSince = paused ? startedAt : nil
+        frozenSince = paused ? startedAt : nil
+        screenChangedAt = .zero
+        lastChangeSequence = nil
         lastAction = nil
         firedRisky = false
         touchedSensitive = false
@@ -576,10 +595,10 @@ public actor Pilot {
     }
 
     private func routed(_ request: String, apps: [String]) async -> Plan? {
-        let asked = ContinuousClock.now
+        let asked = now()
         guard let route = try? await ports.reflexes.route(request, apps: apps) else { return nil }
         usage = usage + route.usage
-        report(.route, reflex: asked.duration(to: .now))
+        report(.route, reflex: asked.duration(to: now()))
         emit(.route(route))
         guard route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold else { return nil }
         switch route.intent {
@@ -618,7 +637,8 @@ public actor Pilot {
     /// Starts the next Brain turn on the task's session (opening one for the first turn, after a dead turn closed the
     /// last, or when the last broke between turns) and starts reading it. The turn gets the whole history: the
     /// session sends what it hasn't sent.
-    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?) async throws -> TurnFeed {
+    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?,
+                           isReplan: Bool = false) async throws -> TurnFeed {
         guard turns < settings.maxTurns else {
             throw LimitReached(message: "Stopped after \(settings.maxTurns) Brain turns.")
         }
@@ -626,6 +646,7 @@ public actor Pilot {
         let mark = markNow
         let looked = await brainObservation(after: lastAction, detail: detail)
         let observation = looked?.observation
+        if let observation { noteObserved(observation) }
         // The turn's steps are decided on this look. Its window frame is read alongside, off the request's path.
         turnLook = nil
         let accessibility = ports.accessibility
@@ -647,8 +668,16 @@ public actor Pilot {
             try Task.checkCancellation()
         }
         turns += 1
+        let unchanged: Duration?
+        if isReplan, observation != nil {
+            let duration = max(.zero, spentTime - screenChangedAt)
+            unchanged = duration >= .seconds(1) ? duration : nil
+        } else {
+            unchanged = nil
+        }
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
-                                   heard: heard, effort: effort, instructions: instructions, recent: recentTasks())
+                                   screenUnchanged: unchanged, heard: heard, effort: effort,
+                                   instructions: instructions, recent: recentTasks())
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)
@@ -701,7 +730,7 @@ public actor Pilot {
                 continue
             case .failed(let reason):
                 // The turn died: nothing it sent that hasn't run yet will run.
-                history.append("The plan broke off: \(reason)")
+                recordHistory("The plan broke off: \(reason)")
                 replan = (reason, false)
                 locateAsk = false
             case .step(let step):
@@ -713,7 +742,7 @@ public actor Pilot {
                 switch try await runStep(step, userDirected: userDirected, explicitOnly: plans > 1) {
                 case .done:
                     emit(.stepFinished(index: index))
-                    history.append("Done: \(step.summary)")
+                    recordHistory("Done: \(step.summary)")
                     if step.kind != .say { workedSteps.append(step.summary) }
                     // Held like the reply: the steps after it may be the ones meant to produce what it says.
                     if step.kind == .say { turnSaid = step.text }
@@ -731,7 +760,7 @@ public actor Pilot {
                 case .skipped:
                     emit(.note("Already true, skipped: \(step.doneWhen ?? step.summary)"))
                     emit(.stepFinished(index: index))
-                    history.append("Already true, skipped: \(step.summary)")
+                    recordHistory("Already true, skipped: \(step.summary)")
                     verified = true
                     unmet = nil
                     unmetCondition = nil
@@ -740,7 +769,7 @@ public actor Pilot {
                 case .declined:
                     return stopped()
                 case .replan(let reason, let look), .blocked(let reason, let look):
-                    history.append("Problem at \"\(step.summary)\": \(reason)")
+                    recordHistory("Problem at \"\(step.summary)\": \(reason)")
                     replan = (reason, look)
                     if doneCheckFailed {
                         unmet = reason
@@ -779,7 +808,7 @@ public actor Pilot {
                 emit(.note("Plan updated"))
             }
             current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
-                                          effort: effort)
+                                          effort: effort, isReplan: true)
             plans += 1
             userDirected = false
             index = 0
@@ -819,6 +848,7 @@ public actor Pilot {
         try await waitIfPaused()
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
         let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        noteObserved(observation)
         let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
         usage = usage + verdict.usage
         return (verdict.done ?? 0) >= settings.doneThreshold
@@ -857,7 +887,7 @@ public actor Pilot {
 
         if !step.unless.isEmpty, let branch = try await matchingContingency(step.unless) {
             emit(.note("Unless \(branch.when)"))
-            history.append("Blocked at \"\(step.summary)\"; \(branch.when)")
+            recordHistory("Blocked at \"\(step.summary)\"; \(branch.when)")
             /// The branch's say text. With steps that act, it is held for the plan's end like the plan's own
             /// (`branchSaid`, `finished`): what it says may come from the step retried after the branch, so it counts
             /// only if that step is seen to work, and a re-plan drops it.
@@ -867,12 +897,12 @@ public actor Pilot {
                 // Screen content chose this branch, so its risky steps always need an explicit OK.
                 switch try await attempt(branchStep, userDirected: false, explicitOnly: true) {
                 case .done:
-                    history.append("Done: \(branchStep.summary)")
+                    recordHistory("Done: \(branchStep.summary)")
                     if branchStep.kind != .say { workedSteps.append(branchStep.summary) }
                     if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
                     emit(.note("Already true, skipped: \(branchStep.doneWhen ?? branchStep.summary)"))
-                    history.append("Already true, skipped: \(branchStep.summary)")
+                    recordHistory("Already true, skipped: \(branchStep.summary)")
                 case .declined:
                     return .declined
                 case .replan(let reason, let look), .blocked(let reason, let look):
@@ -977,14 +1007,15 @@ public actor Pilot {
         try await waitIfPaused()
         try checkTime()
         let mark = pauseCount
-        let start = ContinuousClock.now
+        let start = now()
         if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
         let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        noteObserved(observation)
         saw(observation.app, mark: mark)
-        let observed = ContinuousClock.now
+        let observed = now()
         let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
         usage = usage + checked.usage
-        report(.unless, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
+        report(.unless, observe: start.duration(to: observed), reflex: observed.duration(to: now()))
         let best = checked.probabilities.indices.max { checked.probabilities[$0] < checked.probabilities[$1] }
         guard let best, contingencies.indices.contains(best),
               checked.probabilities[best] >= Self.contingencyThreshold else { return nil }
@@ -1246,6 +1277,7 @@ public actor Pilot {
             // again (and ask again).
             let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
                                                          since: located.observation.frame.sequence)
+            if regionChanged { noteScreenChanged() }
             let appChanged = await frontmostChanged(from: located.observation.app)
             var elsewhere = false
             if let given {
@@ -1399,6 +1431,7 @@ public actor Pilot {
             // and both ends (their controls, windows and apps) are as they were found.
             let regionChanged = await ports.eyes.changed(bounds.insetBy(dx: -8, dy: -8),
                                                          since: located.observation.frame.sequence)
+            if regionChanged { noteScreenChanged() }
             let appChanged = await frontmostChanged(from: app)
             var elsewhere = false
             if let given {
@@ -1569,6 +1602,7 @@ public actor Pilot {
         if let located {
             let regionChanged = await ports.eyes.changed(located.box.insetBy(dx: -8, dy: -8),
                                                          since: located.observation.frame.sequence)
+            if regionChanged { noteScreenChanged() }
             let appChanged = await frontmostChanged(from: app)
             let elsewhere = await destination(of: located) != given
             if regionChanged || appChanged || elsewhere {
@@ -1630,7 +1664,7 @@ public actor Pilot {
     private func type(_ text: String, into: CGPoint?, slow: Bool, cleared: (apps: [String], terminal: UIElement?),
                       pauseMark: Int) async throws {
         guard slow else { return try await fire(.type(text, into: into), pauseMark: pauseMark) }
-        let started = ContinuousClock.now
+        let started = now()
         var typed = 0
         for character in text {
             if typed > 0 {
@@ -1657,7 +1691,7 @@ public actor Pilot {
             // Part of a risky text is in: should Stop or a cut end the rest, it wasn't "Nothing sent".
             if riskyInFlight { firedRisky = true }
         }
-        lastActDuration = started.duration(to: .now)
+        lastActDuration = started.duration(to: now())
     }
 
     /// Slow typing stopped part-way: the focus moved somewhere the step wasn't cleared for (`type`).
@@ -1757,7 +1791,7 @@ public actor Pilot {
 
     private func locate(_ step: Step, target: String, askDone: Bool, askRisk: Bool) async throws -> Locating {
         var misses = 0
-        var loadingSince: ContinuousClock.Instant?
+        var loadingSince: Duration?
         /// The frame Jev first called loading on (`stillLoadingGrace`), whether the step waits on loading, and whether a
         /// still screen was taken as ready.
         var loadingFrom: UInt64?, waiting = false, stillNoted = false
@@ -1771,17 +1805,19 @@ public actor Pilot {
             try await waitIfPaused()
             try checkTime()
             let mark = pauseCount
-            let start = ContinuousClock.now
+            let start = now()
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
             let observation = try await ports.eyes.observe(after: lastAction, detail: .look)
-            let observed = ContinuousClock.now
+            noteObserved(observation)
+            let observed = now()
             let display = observation.frame.displayFrame
             // Jev's box is unreliable on tiny menu-bar items, so look them up by label while Jev answers: no added time.
             async let labelled: [UIElement] = menuBar ? accessibility.labelled(target, near: nil) : []
             let ask = ReflexAsk(doneWhen: askDone ? step.doneWhen : nil, target: target, screen: true,
                                 risk: askRisk ? "\(step.summary), the control as it appears in `screen`" : nil, count: true)
             let verdict = try await ports.reflexes.verdict(ask, in: observation)
-            let answered = ContinuousClock.now
+            let answered = now()
+            let answeredSpent = spentTime(at: answered)
             usage = usage + verdict.usage
             // A check of the screen: the step goes by what this look found, wherever it was blocked before.
             checked(mark: mark)
@@ -1793,7 +1829,7 @@ public actor Pilot {
             defer {
                 if !locateHandedOver {
                     report(Self.timingKind(step), observe: start.duration(to: observed),
-                           reflex: observed.duration(to: answered), ground: answered.duration(to: .now))
+                           reflex: observed.duration(to: answered), ground: answered.duration(to: now()))
                 }
             }
             if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
@@ -1816,7 +1852,7 @@ public actor Pilot {
                                       pointOwner: element == nil ? pointHit?.ownerBundleID : nil,
                                       pointLabel: element == nil ? pointLabel : nil, pauseMark: mark,
                                       observeTime: start.duration(to: observed), reflexTime: observed.duration(to: answered),
-                                      groundTime: answered.duration(to: .now)))
+                                      groundTime: answered.duration(to: now())))
             }
             /// `item`, found by label, when a click at its centre lands on it.
             func foundByLabel(_ item: UIElement) async -> Locating? {
@@ -1849,16 +1885,22 @@ public actor Pilot {
             let visible = verdict.targetVisible ?? 0
             switch blocker(verdict) {
             case .loading:
-                let since = loadingSince ?? answered
+                let since = loadingSince ?? answeredSpent
                 loadingSince = since
                 let from = loadingFrom ?? observation.frame.sequence
                 loadingFrom = from
                 // Jev calls a blank or half-drawn page loading, and an empty canvas is one. Pixels that haven't moved
                 // since it first said so (a spinner or a page still drawing moves them) make a screen that is ready.
-                let isStill = since.duration(to: answered) >= settings.stillLoadingGrace
-                    ? !(await ports.eyes.changed(nil, since: from)) : false
+                let isStill: Bool
+                if answeredSpent - since >= settings.stillLoadingGrace {
+                    let moved = await ports.eyes.changed(nil, since: from)
+                    if moved { noteScreenChanged() }
+                    isStill = !moved
+                } else {
+                    isStill = false
+                }
                 guard isStill else {
-                    if since.duration(to: answered) > settings.loadingCap {
+                    if answeredSpent - since > settings.loadingCap {
                         return .result(.replan("\(observation.app?.name ?? "The app") kept loading."))
                     }
                     waiting = true
@@ -2101,8 +2143,11 @@ public actor Pilot {
     /// have moved what the Brain pointed at). Nil otherwise: Jev grounds the step as usual.
     private func brainSpot(_ at: [Double], on observation: Observation) async -> CGRect? {
         guard let look = turnLook, look.frame.displayFrame == observation.frame.displayFrame,
-              let spot = Grounding.rect(fractions: at, in: look.frame),
-              !(await ports.eyes.changed(spot.insetBy(dx: -8, dy: -8), since: look.frame.sequence)) else { return nil }
+              let spot = Grounding.rect(fractions: at, in: look.frame) else { return nil }
+        if await ports.eyes.changed(spot.insetBy(dx: -8, dy: -8), since: look.frame.sequence) {
+            noteScreenChanged()
+            return nil
+        }
         return spot
     }
 
@@ -2183,46 +2228,51 @@ public actor Pilot {
         // Where the action left the task (its app and the focus), before any pause while it is checked.
         try await settleAfterAction()
         var refired = false
-        var deadline = ContinuousClock.now + settings.verifyTimeout
-        let loadingDeadline = ContinuousClock.now + settings.loadingCap
+        var deadline = spentTime + settings.verifyTimeout
+        let loadingDeadline = spentTime + settings.loadingCap
         while true {
             try await waitIfPaused()
             try checkTime()
             let mark = pauseCount
-            let start = ContinuousClock.now
+            let start = now()
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
             let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+            noteObserved(observation)
             saw(observation.app, mark: mark)
-            let observed = ContinuousClock.now
+            let observed = now()
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
             usage = usage + verdict.usage
             judged(verdict, mark: mark)
-            report(.verify, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
+            let finished = now()
+            report(.verify, observe: start.duration(to: observed), reflex: observed.duration(to: finished))
             if (verdict.done ?? 0) >= settings.doneThreshold {
                 // The screen as the step left it, for the next one: the focus may have moved with what it opened.
                 await notePlace()
                 return .done
             }
-            let now = ContinuousClock.now
-            if blocker(verdict) == .loading, now < loadingDeadline {
-                deadline = max(deadline, min(now + .milliseconds(500), loadingDeadline))
+            let current = spentTime(at: finished)
+            if blocker(verdict) == .loading, current < loadingDeadline {
+                deadline = max(deadline, min(current + .milliseconds(500), loadingDeadline))
             }
-            guard now >= deadline else { continue }
+            guard current >= deadline else { continue }
             // One re-fire, only for clicks that visibly did nothing, using the other actuation method. Never after a pause
             // since the target was found, nor once the app, the focus or the control there changed (`stands`): the user
             // may have changed the screen, so what was found no longer stands.
-            if let refire, !refired, refire.located.pauseMark == pauseCount,
-               !(await ports.eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)),
-               await stands(refire) {
-                refired = true
-                do {
-                    try await fire(refire.action, pauseMark: refire.located.pauseMark)
-                    report(Self.timingKind(step), act: lastActDuration)
-                } catch is Interrupted {
-                    // Paused just before the re-fire: it doesn't happen.
+            if let refire, !refired, refire.located.pauseMark == pauseCount {
+                let moved = await ports.eyes.changed(refire.located.box, since: refire.located.observation.frame.sequence)
+                if moved {
+                    noteScreenChanged()
+                } else if await stands(refire) {
+                    refired = true
+                    do {
+                        try await fire(refire.action, pauseMark: refire.located.pauseMark)
+                        report(Self.timingKind(step), act: lastActDuration)
+                    } catch is Interrupted {
+                        // Paused just before the re-fire: it doesn't happen.
+                    }
+                    deadline = spentTime + settings.verifyTimeout
+                    continue
                 }
-                deadline = ContinuousClock.now + settings.verifyTimeout
-                continue
             }
             doneCheckFailed = true
             failedCondition = doneWhen
@@ -2235,17 +2285,18 @@ public actor Pilot {
             try await Task.sleep(for: .seconds(1))
             return .done
         }
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
+        let deadline = spentTime + timeout
+        while spentTime < deadline {
             try await waitIfPaused()
             let mark = pauseCount
-            let start = ContinuousClock.now
+            let start = now()
             let observation = try await ports.eyes.observe(after: nil, detail: .glance)
+            noteObserved(observation)
             saw(observation.app, mark: mark)
-            let observed = ContinuousClock.now
+            let observed = now()
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
             usage = usage + verdict.usage
-            report(.wait, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
+            report(.wait, observe: start.duration(to: observed), reflex: observed.duration(to: now()))
             if (verdict.done ?? 0) >= settings.doneThreshold {
                 // The screen changed as the step waited for (in a teach step, the user did it): what the Pilot knew of
                 // it goes, as after an action of its own, and where the task now is is read again.
@@ -2280,9 +2331,16 @@ public actor Pilot {
         let mode = confirmMode(sensitive: sensitive, explicitOnly: explicitOnly)
         emit(.confirm(step))
         emit(.state(.confirming))
-        let started = ContinuousClock.now
+        reviewing = true
+        if frozenSince == nil { frozenSince = now() }
         let approved = await ports.guardian.confirm(step, mode: mode)
-        excluded += started.duration(to: .now)
+        if reviewing {
+            reviewing = false
+            if !paused, let since = frozenSince {
+                excluded += since.duration(to: now())
+                frozenSince = nil
+            }
+        }
         try Task.checkCancellation()
         emit(.state(.acting))
         return approved
@@ -2407,7 +2465,7 @@ public actor Pilot {
         } while ports.accessibility.isSecureInputActive() && current != nil
         if pauseMark != pauseCount { throw Interrupted() }
         if !begun, let failure = feed?.failure { throw TurnDied(reason: failure) }
-        let started = ContinuousClock.now
+        let started = now()
         do {
             try await ports.hands.perform(action)
         } catch is ActionHeld {
@@ -2416,7 +2474,7 @@ public actor Pilot {
             throw Interrupted()
         } catch let cut as ActionInterrupted {
             // Looks must come after what of it went out, as after any action (the epoch rule).
-            let cutAt = ContinuousClock.now
+            let cutAt = now()
             lastAction = cutAt
             lastActDuration = started.duration(to: cutAt)
             // Part of a risky action landed (the Return of "Hi\nSee you at 5"): Stop can't say nothing was sent.
@@ -2429,10 +2487,11 @@ public actor Pilot {
             if pauseMark == pauseCount { markStale() }
             let summary = stepInFlight?.summary ?? "the step"
             emit(.note("Interrupted: \(summary)"))
-            history.append(cut.partial ? "Interrupted part-way when the user took over: \(summary)"
-                                       : "Interrupted before it acted when the user took over: \(summary)")
+            recordHistory(cut.partial ? "Interrupted part-way when the user took over: \(summary)"
+                                      : "Interrupted before it acted when the user took over: \(summary)")
             guard cut.partial else { throw Interrupted() }
             // Part of it landed: the screen is its doing, as after any action.
+            noteScreenChanged()
             inTheWay = nil
             focus = nil
             unsettled = true
@@ -2441,9 +2500,10 @@ public actor Pilot {
         }
         // The cutoff for looks is once the action's last input was posted, not when it began: a frame from the pointer's
         // glide to the target shows the screen before the click.
-        let finished = ContinuousClock.now
+        let finished = now()
         lastAction = finished
         lastActDuration = started.duration(to: finished)
+        noteScreenChanged()
         // The screen is the action's doing from here: what the Pilot knew of it goes until it is read again
         // (`settleAfterAction`, `judged`).
         inTheWay = nil
@@ -2734,17 +2794,19 @@ public actor Pilot {
     /// (a scroll) goes ahead, but a moved or unknown focus is kept for the next key or typing (`focusDoubt`).
     private func reobserve(app: AppInfo?, focusMatters: Bool) async throws -> Reobserved {
         let before = known ?? Known(inTheWay: inTheWay, focus: focus, unsettled: unsettled)
-        var loadingSince: ContinuousClock.Instant?
+        var loadingSince: Duration?
         while true {
             try await waitIfPaused()
             try checkTime()
             let mark = pauseCount
-            let start = ContinuousClock.now
+            let start = now()
             if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
             let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
-            let observed = ContinuousClock.now
+            noteObserved(observation)
+            let observed = now()
             let verdict = try await ports.reflexes.verdict(ReflexAsk(screen: true), in: observation)
-            let answered = ContinuousClock.now
+            let answered = now()
+            let answeredSpent = spentTime(at: answered)
             usage = usage + verdict.usage
             report(.look, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
             checked(mark: mark)
@@ -2753,9 +2815,9 @@ public actor Pilot {
             }
             let state = blocker(verdict)
             if state == .loading {
-                let since = loadingSince ?? answered
+                let since = loadingSince ?? answeredSpent
                 loadingSince = since
-                if since.duration(to: answered) > settings.loadingCap {
+                if answeredSpent - since > settings.loadingCap {
                     return .problem(.replan("\(observation.app?.name ?? "The app") kept loading."))
                 }
                 emit(.state(.waiting))
@@ -2811,12 +2873,33 @@ public actor Pilot {
         if spentTime > settings.timeLimit { throw LimitReached(message: "Took longer than the time limit.") }
     }
 
-    /// Task time so far. Time paused or waiting on a review doesn't count.
-    private var spentTime: Duration {
-        var spent = startedAt.duration(to: .now) - excluded
-        if let pausedSince { spent -= pausedSince.duration(to: .now) }
-        return spent
+    /// Appends a history line stamped with active elapsed time since task start (paused and review time excluded).
+    private func recordHistory(_ text: String) {
+        history.append(HistoryEntry(text, elapsed: spentTime))
     }
+
+    /// Marks the screen as having just changed (action fire or frame-change signal).
+    private func noteScreenChanged() {
+        screenChangedAt = spentTime
+    }
+
+    /// Updates screen-change tracking from a newly observed frame.
+    private func noteObserved(_ observation: Observation) {
+        guard let changeSequence = observation.frame.lastChangeSequence else { return }
+        if let previous = lastChangeSequence, changeSequence != previous {
+            screenChangedAt = spentTime
+        }
+        lastChangeSequence = changeSequence
+    }
+
+    private func spentTime(at current: ContinuousClock.Instant) -> Duration {
+        var spent = startedAt.duration(to: current) - excluded
+        if let frozenSince { spent -= frozenSince.duration(to: current) }
+        return max(.zero, spent)
+    }
+
+    /// Task time so far. Time paused or waiting on a review doesn't count.
+    private var spentTime: Duration { spentTime(at: now()) }
 
     /// Waits on `turn` with `read` (given a deadline), but never past the task's time limit, and gives a streaming
     /// turn up once it has sent nothing for `turnStallTimeout` (zero or less turns that off): a stalled harness would

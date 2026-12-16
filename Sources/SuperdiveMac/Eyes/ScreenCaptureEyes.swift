@@ -126,7 +126,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             image: jpegData,
             format: .jpeg,
             pixelSize: targetSize.cgSize,
-            displayFrame: stored.displayFrame
+            displayFrame: stored.displayFrame,
+            lastChangeSequence: stored.lastChangeSequence
         )
         return Observation(
             frame: frame,
@@ -172,7 +173,8 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             image: jpegData,
             format: .jpeg,
             pixelSize: plan.encodedPixelSize.cgSize,
-            displayFrame: plan.coveredDisplayFrame
+            displayFrame: plan.coveredDisplayFrame,
+            lastChangeSequence: stored.lastChangeSequence
         )
     }
 

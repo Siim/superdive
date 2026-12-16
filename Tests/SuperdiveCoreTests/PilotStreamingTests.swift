@@ -229,8 +229,8 @@ private let request = "select everything and then bold it"
         #expect(brain.closed == 1)
         // Every turn gets the whole history; the session sends only what it hasn't sent (`BrainRequest.history`).
         #expect(requests[0].history.isEmpty)
-        #expect(requests[1].history == ["Done: Press cmd+a"])
-        #expect(requests[2].history == ["Done: Press cmd+a", "Done: Press cmd+b"])
+        #expect(requests[1].history.map(\.text) == ["Done: Press cmd+a"])
+        #expect(requests[2].history.map(\.text) == ["Done: Press cmd+a", "Done: Press cmd+b"])
         #expect(requests[1].replanReason == Pilot.continueReason)
         let sequences = requests.compactMap { $0.observation?.frame.sequence }
         #expect(sequences.count == 3)
@@ -247,7 +247,7 @@ private let request = "select everything and then bold it"
             Plan(reply: "ok", steps: []),
         ])
         #expect(await rig.run(request) == .done("ok"))
-        #expect(rig.brain.requests.get().last?.history == ["Done: Press cmd+a", "Done: Press cmd+b"])
+        #expect(rig.brain.requests.get().last?.history.map(\.text) == ["Done: Press cmd+a", "Done: Press cmd+b"])
         #expect(rig.brain.opened.get() == 1)
     }
 

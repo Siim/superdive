@@ -13,6 +13,8 @@ internal struct StoredFrame: Sendable {
     /// Captured display bounds in global CoreGraphics points (origin top-left of main display, y down).
     var displayFrame: CGRect
     var displayID: CGDirectDisplayID
+    /// Sequence number of the newest frame in which pixels changed anywhere on screen.
+    var lastChangeSequence: UInt64
 }
 
 /// Lock-based (`Mutex`) latest-frame store fed directly from the serial `.userInteractive` capture queue.
@@ -95,6 +97,7 @@ internal final class FrameStore: Sendable {
             state.activeDisplayID = displayID
             state.activeDisplayFrame = displayFrame
             state.latest = nil
+            state.nextSequence += 1
             let seq = state.nextSequence
             state.history.recordDisplaySwitch(atSequence: seq, newDisplayFrame: displayFrame)
             state.settleMachine.onDisplaySwitch(at: now)
@@ -141,18 +144,6 @@ internal final class FrameStore: Sendable {
             state.nextSequence += 1
             let seq = state.nextSequence
 
-            let stored = StoredFrame(
-                sequence: seq,
-                capturedAt: now,
-                pixelBuffer: pixelBuffer,
-                bufferSize: bufferSize,
-                displayFrame: displayFrame,
-                displayID: displayID
-            )
-            state.latest = stored
-            state.framesCaptured += 1
-            state.fpsCounter.recordFrame(at: now)
-
             state.history.record(
                 FrameChangeRecord(
                     sequence: seq,
@@ -161,6 +152,19 @@ internal final class FrameStore: Sendable {
                     dirtyRects: dirtyRects
                 )
             )
+            let stored = StoredFrame(
+                sequence: seq,
+                capturedAt: now,
+                pixelBuffer: pixelBuffer,
+                bufferSize: bufferSize,
+                displayFrame: displayFrame,
+                displayID: displayID,
+                lastChangeSequence: state.history.lastAnyChangeSequence
+            )
+            state.latest = stored
+            state.framesCaptured += 1
+            state.fpsCounter.recordFrame(at: now)
+
             state.settleMachine.onFrame(
                 at: now,
                 changedFraction: changedCells.changedFraction,
@@ -200,7 +204,6 @@ internal final class FrameStore: Sendable {
                     state.nextSequence += 1
                     latest.sequence = state.nextSequence
                     latest.capturedAt = now
-                    state.latest = latest
                     state.history.record(
                         FrameChangeRecord(
                             sequence: latest.sequence,
@@ -209,6 +212,8 @@ internal final class FrameStore: Sendable {
                             dirtyRects: []
                         )
                     )
+                    latest.lastChangeSequence = state.history.lastAnyChangeSequence
+                    state.latest = latest
                     obs = drainObserveWaitersLocked(&state, frame: latest)
                 }
             }
@@ -394,7 +399,6 @@ internal final class FrameStore: Sendable {
             state.nextSequence += 1
             latest.sequence = state.nextSequence
             latest.capturedAt = stamp
-            state.latest = latest
             state.history.record(
                 FrameChangeRecord(
                     sequence: latest.sequence,
@@ -403,6 +407,8 @@ internal final class FrameStore: Sendable {
                     dirtyRects: []
                 )
             )
+            latest.lastChangeSequence = state.history.lastAnyChangeSequence
+            state.latest = latest
             return (waiter, latest)
         }
         if let (waiter, frame) = promoted {

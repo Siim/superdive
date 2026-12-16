@@ -25,7 +25,8 @@ private func end(_ reply: String? = nil) -> String {
 }
 
 /// The history lines a message carries: under "History (oldest first…" in a first message, or "New history since
-/// your last answer (oldest first…" in a follow-up.
+/// your last answer (oldest first…" in a follow-up. Verifies each line carries an elapsed timestamp `[+N.Ns] ` and
+/// returns the text after it.
 private func historyLines(_ prompt: String?) -> [String] {
     guard let prompt else { return [] }
     var lines: [String] = []
@@ -37,7 +38,12 @@ private func historyLines(_ prompt: String?) -> [String] {
         }
         guard inside else { continue }
         guard line.hasPrefix("- ") else { break }
-        lines.append(String(line.dropFirst(2)))
+        let body = String(line.dropFirst(2))
+        if let match = body.firstMatch(of: #/^\[\+\d+\.\ds\] /#) {
+            lines.append(String(body[match.range.upperBound...]))
+        } else {
+            lines.append("[missing timestamp] " + body)
+        }
     }
     return lines
 }

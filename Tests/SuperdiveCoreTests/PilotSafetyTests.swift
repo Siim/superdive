@@ -167,7 +167,7 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(asksWhilePaused.get() == 1, "the re-plan waits for Resume, so it sees what the user did")
         let replan = rig.brain.requests.get().last
         #expect(replan?.replanReason == Pilot.cutOffReason(typing))
-        #expect(replan?.history.contains("Interrupted part-way when the user took over: Type \"hello there\"") == true)
+        #expect(replan?.history.map(\.text).contains("Interrupted part-way when the user took over: Type \"hello there\"") == true)
     }
 
     @Test func takeoversPartWayThroughActionsDontUseUpTheRePlans() async {
