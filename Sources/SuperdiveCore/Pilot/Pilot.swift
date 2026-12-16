@@ -11,9 +11,15 @@ public struct PilotPorts: Sendable {
     public var guardian: any ActionGuard
     public var apps: any AppCatalog
     public var overhearing: (any Overhearing)?
+    /// Local diagnostic log (numbers and enums only). Nil by default so tests write nothing to disk.
+    public var diagnostics: (any DiagnosticSink)?
+    /// Classifies an app into an `AppClass` for diagnostic logs. Falls back to bundle-ID classification when nil.
+    public var classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)?
 
     public init(eyes: any Eyes, accessibility: any Accessibility, reflexes: any Reflexes, brain: any Brain,
-                hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog, overhearing: (any Overhearing)? = nil) {
+                hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog,
+                overhearing: (any Overhearing)? = nil, diagnostics: (any DiagnosticSink)? = nil,
+                classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
         self.reflexes = reflexes
@@ -22,6 +28,8 @@ public struct PilotPorts: Sendable {
         self.guardian = guardian
         self.apps = apps
         self.overhearing = overhearing
+        self.diagnostics = diagnostics
+        self.classifyApp = classifyApp
     }
 }
 
@@ -189,6 +197,25 @@ public actor Pilot {
     /// Grammar and Router plans, and for a turn planned without a look.
     private var turnLook: TurnLook?
 
+    // Diagnostics (active only when `ports.diagnostics != nil`).
+    private var diagnosticsRun: DiagnosticRun?
+    private var currentStepIndex: Int?
+    private var runReplans = 0
+    private var sessionTurnsStarted = 0
+    private var sessionTurnMap: [Int: Int] = [:]
+    private var activeTurn: ActiveTurn?
+
+    private struct ActiveTurn {
+        var globalTurn: Int
+        var sessionTurn: Int
+        var reason: DiagnosticTurnReason
+        var speculated: Bool
+        var sessionKind: DiagnosticBrainSessionKind
+        var warmSpare: Bool?
+        var feed: TurnFeed
+        var recorded: Bool
+    }
+
     // Speculation (planning on a stable partial transcript).
     private var speculation: Speculation?
     private var speculationGeneration = 0
@@ -255,7 +282,8 @@ public actor Pilot {
     /// their words, as the next tasks hear of it (`recentTasks`), when `request` adds more (a correction's "Already
     /// done" steps). `task` names the user's task the run is for: a task's runs (its corrections') are kept as one.
     @discardableResult
-    public func run(_ request: String, asked: String? = nil, task: Int? = nil) async -> Outcome {
+    public func run(_ request: String, asked: String? = nil, task: Int? = nil,
+                    sessionKind: DiagnosticSessionKind = .other) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
         // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
@@ -276,7 +304,7 @@ public actor Pilot {
             running = current == previous ? nil : current
         }
         let userTask = task
-        let task = Task { await self.drive(request, asked: asked ?? request, task: userTask) }
+        let task = Task { await self.drive(request, asked: asked ?? request, task: userTask, sessionKind: sessionKind) }
         current = task
         let outcome = await task.value
         // A newer `run` stopped this task and owns the Pilot from here on.
@@ -431,6 +459,14 @@ public actor Pilot {
         session = candidate.session
         watchTelemetry(of: candidate.session)
         turns = 1
+        sessionTurnsStarted = 1
+        sessionTurnMap = [1: 1]
+        activeTurn = ActiveTurn(
+            globalTurn: 1, sessionTurn: 1, reason: .initial, speculated: true,
+            sessionKind: candidate.session.diagnosticSessionKind,
+            warmSpare: await candidate.session.diagnosticWarmSpare,
+            feed: candidate.feed, recorded: false
+        )
         feed = candidate.feed
         turnLook = candidate.look
         // Its look is the task's first; the task's pause mark from its start goes with it (`drive`). Its steps are
@@ -500,7 +536,8 @@ public actor Pilot {
 
     // MARK: - Task
 
-    private func drive(_ request: String, asked: String, task: Int?) async -> Outcome {
+    private func drive(_ request: String, asked: String, task: Int?,
+                       sessionKind: DiagnosticSessionKind) async -> Outcome {
         startedAt = clockNow()
         excluded = .zero
         inReview = false
@@ -549,12 +586,33 @@ public actor Pilot {
         // Grammar and Router plans have no look; a Brain turn sets one.
         turnLook = nil
         scheduleReminder()
+        currentStepIndex = nil
+        runReplans = 0
+        sessionTurnsStarted = 0
+        sessionTurnMap = [:]
+        activeTurn = nil
+        diagnosticsRun = ports.diagnostics.map {
+            DiagnosticRun(sink: $0, sessionKind: sessionKind, brainKind: ports.brain.diagnosticBrainKind,
+                          startedAt: startedAt)
+        }
         // Where the user is as they ask: where a command the Grammar or the Router plans goes.
         await notePlace()
+        diagnosticsRun?.emitStart(appClass: classify(taskApp), approval: settings.approval)
+        if paused {
+            diagnosticsRun?.transition(to: .paused, appClass: classify(taskApp))
+        }
         let outcome = await plan(request)
         taskRunning = false
         cancelReminder()
         await endConversation()
+        if var run = diagnosticsRun {
+            var excludedTotal = excluded
+            if let excludedSince { excludedTotal += excludedSince.duration(to: clockNow()) }
+            run.finish(outcome: outcome, stepsExecuted: executed, replans: runReplans,
+                       excluded: excludedTotal, appClass: classify(taskApp))
+            diagnosticsRun = nil
+            await run.sink.flush()
+        }
         remember(asked, outcome: outcome, task: task)
         return outcome
     }
@@ -568,22 +626,26 @@ public actor Pilot {
             let userDirected: Bool
             if let command = Grammar.parse(request, apps: apps) {
                 await discardSpeculation()
+                diagnosticsRun?.fastPath = .grammar
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
             } else if !Grammar.isCompound(Grammar.normalize(request)), let routed = await routed(request, apps: apps) {
                 // Compound requests ("open Mail and …") skip the Router: it can't take them, so asking only costs time.
                 await discardSpeculation()
+                diagnosticsRun?.fastPath = .router
                 first = TurnFeed.finished(routed, emit: emitter)
                 // Jev's reading of the request, not the user's words: a Return it read goes through the Guard, as a
                 // Brain's does (`mightSend`).
                 userDirected = false
             } else {
+                diagnosticsRun?.fastPath = .brain
                 taskEffort = deep ? settings.deepEffort : nil
                 if let adopted = await adoptSpeculation(for: request) {
                     first = adopted
                 } else {
-                    first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort)
+                    first = try await startTurn(task: task, reason: nil, detail: .look, effort: taskEffort,
+                                                turnReason: .initial)
                 }
                 userDirected = false
             }
@@ -603,13 +665,19 @@ public actor Pilot {
 
     /// Cancels the turn being read and closes the task's Brain session.
     private func endConversation() async {
+        await recordActiveTurnIfNeeded()
+        await syncSessionBrainUsage()
         feed?.cancel()
         feed = nil
+        activeTurn = nil
         await closeSession(draining: !Task.isCancelled)
     }
 
     /// Closes the task's Brain session, if one is open. The next turn opens a fresh one.
     private func closeSession(draining: Bool = false) async {
+        await syncSessionBrainUsage()
+        sessionTurnsStarted = 0
+        sessionTurnMap = [:]
         let task = telemetryTask
         telemetryTask = nil
         if let open = session {
@@ -651,8 +719,11 @@ public actor Pilot {
     private func routed(_ request: String, apps: [String]) async -> Plan? {
         let asked = ContinuousClock.now
         guard let route = try? await ports.reflexes.route(request, apps: apps) else { return nil }
+        let jevElapsed = asked.duration(to: .now)
         usage = usage + route.usage
-        report(.route, reflex: asked.duration(to: .now))
+        report(.route, reflex: jevElapsed)
+        diagnosticsRun?.recordJevCall(kind: .route, jev: jevElapsed, usage: route.usage,
+                                      intent: route.intent, appClass: classify(taskApp))
         emit(.route(route))
         guard route.probability >= settings.routeThreshold, (route.single ?? 0) >= settings.singleThreshold else { return nil }
         switch route.intent {
@@ -710,10 +781,13 @@ public actor Pilot {
     /// Starts the next Brain turn on the task's session (opening one for the first turn, after a dead turn closed the
     /// last, or when the last broke between turns) and starts reading it. The turn gets the whole history: the
     /// session sends what it hasn't sent.
-    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?) async throws -> TurnFeed {
+    private func startTurn(task: String, reason: String?, detail: FrameDetail, effort: String?,
+                           turnReason: DiagnosticTurnReason = .replan) async throws -> TurnFeed {
         guard turns < settings.maxTurns else {
             throw LimitReached(message: "Stopped after \(settings.maxTurns) Brain turns.")
         }
+        await recordActiveTurnIfNeeded()
+        await syncSessionBrainUsage()
         emit(.state(.planning))
         let mark = markNow
         let looked = await brainObservation(after: lastAction, detail: detail)
@@ -737,15 +811,25 @@ public actor Pilot {
             conversation = await ports.brain.open()
             session = conversation
             watchTelemetry(of: conversation)
+            sessionTurnsStarted = 0
+            sessionTurnMap = [:]
             try Task.checkCancellation()
         }
         turns += 1
+        sessionTurnsStarted += 1
+        sessionTurnMap[sessionTurnsStarted] = turns
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
                                    heard: heard, effort: effort, instructions: instructions, recent: recentTasks())
         // Only "think hard" and raised re-plan efforts set one, and they think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: effort != nil, emit: emitter)
         feed = next
+        activeTurn = ActiveTurn(
+            globalTurn: turns, sessionTurn: sessionTurnsStarted, reason: turnReason, speculated: false,
+            sessionKind: conversation.diagnosticSessionKind,
+            warmSpare: await conversation.diagnosticWarmSpare,
+            feed: next, recorded: false
+        )
         if let observation { turnLook = TurnLook(frame: observation.frame, window: await windowFrame) }
         return next
     }
@@ -773,10 +857,15 @@ public actor Pilot {
 
         while true {
             try checkTime()
+            if let turn = activeTurn, !turn.recorded, turn.feed.hasEnded {
+                await recordActiveTurnIfNeeded()
+            }
             let replan: (reason: String, look: Bool)
             let turn = current
             switch try await waitOn(turn, { try await turn.item(at: index, until: $0) }) {
             case .end(let turnReply, let more):
+                currentStepIndex = nil
+                await recordActiveTurnIfNeeded()
                 if let said = turnSaid { reply = said } else if let turnReply { reply = turnReply }
                 guard more else {
                     return try await finished(reply, verified: verified, unmet: unmet, condition: unmetCondition)
@@ -786,13 +875,16 @@ public actor Pilot {
                 // The Brain asked for another look once these steps verified: a continuation turn on the new screen.
                 turnSaid = nil
                 emit(.note("Looking again"))
-                current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort)
+                current = try await startTurn(task: task, reason: Self.continueReason, detail: .look, effort: taskEffort,
+                                              turnReason: .continuation)
                 plans += 1
                 userDirected = false
                 index = 0
                 verified = unmet == nil
                 continue
             case .failed(let reason):
+                currentStepIndex = nil
+                await recordActiveTurnIfNeeded()
                 // The turn died: nothing it sent that hasn't run yet will run.
                 history.append("The plan broke off: \(reason)")
                 replan = (reason, false)
@@ -800,6 +892,7 @@ public actor Pilot {
                 loadingReplan = false
             case .step(let step):
                 try checkLimits()
+                currentStepIndex = index
                 emit(.step(index: index, step))
                 emit(.state(.acting))
                 doneCheckFailed = false
@@ -843,6 +936,7 @@ public actor Pilot {
                 }
             }
 
+            let nextTurnReason: DiagnosticTurnReason = replanByUser ? .userTakeover : (locateAsk ? .locateAsk : .replan)
             if replanByUser {
                 // The user took over part-way through an action: the plan didn't fail, so this re-plan is free.
                 replanByUser = false
@@ -859,8 +953,11 @@ public actor Pilot {
                 guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
                 replans += 1
             }
+            runReplans += 1
+            currentStepIndex = nil
             // Stop reading the old turn first: its unexecuted steps never fire. Its failure is final once cancelled.
             current.cancel()
+            await recordActiveTurnIfNeeded()
             if current.failure != nil {
                 // The turn died (its stream threw, was cut off, sent a step that doesn't validate, or went quiet), so
                 // its session may be broken or still busy with it: the re-plan runs on a fresh one, which gets the
@@ -877,7 +974,7 @@ public actor Pilot {
                 emit(.note("Plan updated"))
             }
             current = try await startTurn(task: task, reason: replan.reason, detail: replan.look ? .look : .glance,
-                                          effort: effort)
+                                          effort: effort, turnReason: nextTurnReason)
             plans += 1
             userDirected = false
             index = 0
@@ -915,11 +1012,20 @@ public actor Pilot {
     /// One look on a fresh screen at whether `condition` holds: no waiting, no re-fire.
     private func holdsNow(_ condition: String) async throws -> Bool {
         try await waitIfPaused()
-        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .holdsNow) }
+        let observeStart = ContinuousClock.now
         let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
+        let observed = ContinuousClock.now
         let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
+        let answered = ContinuousClock.now
         usage = usage + verdict.usage
-        return (verdict.done ?? 0) >= settings.doneThreshold
+        let passed = (verdict.done ?? 0) >= settings.doneThreshold
+        diagnosticsRun?.recordJevCall(kind: .holdsNow, stepIndex: currentStepIndex,
+                                      observe: observeStart.duration(to: observed),
+                                      jev: observed.duration(to: answered),
+                                      usage: verdict.usage, passed: passed,
+                                      appClass: classify(observation.app ?? taskApp))
+        return passed
     }
 
     /// Whether a finished step was seen to work on screen: its doneWhen held (every step that acts checks it). Nil
@@ -1023,6 +1129,8 @@ public actor Pilot {
                 // A scroll that went is a step taken, as any that acted (`attempt`).
                 executed += 1
                 report(.scroll, act: lastActDuration)
+                diagnosticsRun?.recordAction(stepKind: .scroll, stepIndex: currentStepIndex, act: lastActDuration,
+                                             risky: false, appClass: classify(taskApp))
                 try await settleAfterAction()
             } catch is Interrupted {
                 // Paused since the step last looked: it looks again instead of scrolling on what it saw before.
@@ -1078,17 +1186,28 @@ public actor Pilot {
         try checkTime()
         let mark = pauseCount
         let start = ContinuousClock.now
-        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .unless) }
+        let afterSettle = ContinuousClock.now
         let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
         saw(observation.app, mark: mark)
         let observed = ContinuousClock.now
         let checked = try await ports.reflexes.check(contingencies.map(\.when), in: observation)
+        let answered = ContinuousClock.now
         usage = usage + checked.usage
-        report(.unless, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
+        report(.unless, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
         let best = checked.probabilities.indices.max { checked.probabilities[$0] < checked.probabilities[$1] }
-        guard let best, contingencies.indices.contains(best),
-              checked.probabilities[best] >= Self.contingencyThreshold else { return nil }
-        return contingencies[best]
+        let matched: Contingency? = if let best, contingencies.indices.contains(best),
+                                       checked.probabilities[best] >= Self.contingencyThreshold {
+            contingencies[best]
+        } else {
+            nil
+        }
+        diagnosticsRun?.recordJevCall(kind: .unless, stepKind: stepInFlight?.kind, stepIndex: currentStepIndex,
+                                      observe: afterSettle.duration(to: observed),
+                                      jev: observed.duration(to: answered),
+                                      usage: checked.usage, passed: matched != nil,
+                                      appClass: classify(observation.app ?? taskApp))
+        return matched
     }
 
     static let waitingForPlanNote = "Waiting for the whole plan before asking"
@@ -1225,6 +1344,8 @@ public actor Pilot {
                 continue
             }
             report(Self.timingKind(step), act: lastActDuration)
+            diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
+                                         risky: risky, appClass: classify(front ?? taskApp))
             if risky { firedRisky = true }
             return try await verifyDone(step, refire: nil)
         }
@@ -1396,6 +1517,8 @@ public actor Pilot {
             if risky || Self.sends(target) { firedRisky = true }
             report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                    ground: located.groundTime, act: lastActDuration)
+            diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
+                                         risky: risky || Self.sends(target), appClass: classify(app ?? taskApp))
             let refire = before.map { Refire(located: located, action: other, focus: $0) }
             return try await verifyDone(step, refire: refire)
         }
@@ -1538,6 +1661,8 @@ public actor Pilot {
             }
             if risky { firedRisky = true }
             timed(act: lastActDuration)
+            diagnosticsRun?.recordAction(stepKind: .drag, stepIndex: currentStepIndex, act: lastActDuration,
+                                         risky: risky, appClass: classify(app ?? taskApp))
             return try await verifyDone(step, refire: nil)
         }
     }
@@ -1600,6 +1725,8 @@ public actor Pilot {
             if step.risky { firedRisky = true }
             report(.scroll, observe: located.observeTime, reflex: located.reflexTime, ground: located.groundTime,
                    act: lastActDuration)
+            diagnosticsRun?.recordAction(stepKind: .scroll, stepIndex: currentStepIndex, act: lastActDuration,
+                                         risky: step.risky, appClass: classify(app ?? taskApp))
             return try await verifyDone(step, refire: nil)
         }
     }
@@ -1758,6 +1885,8 @@ public actor Pilot {
         }
         report(.type, observe: located?.observeTime ?? .zero, reflex: located?.reflexTime ?? .zero,
                ground: located?.groundTime ?? .zero, act: lastActDuration)
+        diagnosticsRun?.recordAction(stepKind: .type, stepIndex: currentStepIndex, act: lastActDuration,
+                                     risky: risky, appClass: classify(app ?? taskApp))
         if risky { firedRisky = true }
         try await settleAfterAction()
         // Typing is never re-typed. A doneWhen is checked by Jev, as for a click: the field holding the text says
@@ -1963,13 +2092,16 @@ public actor Pilot {
         /// For a target not placed in the menu bar: whether the lookup by label made on a miss has run (once per
         /// locate), and whether it found the menu-bar item meant where a click wouldn't land on it.
         var lookedUp = false, coveredInMenuBar = false
+        var lookAttempt = 0
         let accessibility = ports.accessibility
         while true {
             try await waitIfPaused()
             try checkTime()
+            lookAttempt += 1
             let mark = pauseCount
             let start = ContinuousClock.now
-            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
+            let afterSettle = ContinuousClock.now
             let observation = try await ports.eyes.observe(after: lastAction, detail: .look)
             let observed = ContinuousClock.now
             let display = observation.frame.displayFrame
@@ -1984,13 +2116,25 @@ public actor Pilot {
             checked(mark: mark)
             saw(observation.app, mark: mark)
             judged(verdict, mark: mark)
+            /// Nested Jev calls inside grounding (`refine`, `pick`), logged separately so `ground_ms` excludes them.
+            var nestedJevTime: Duration = .zero
             /// A target handed over is reported by the step once it has done something with it; every other verdict
             /// (skipped, loading, blocked, missed, ambiguous) is reported here, as it is decided.
             locateHandedOver = false
+            let attempt = lookAttempt
             defer {
+                let groundDuration = answered.duration(to: .now)
+                diagnosticsRun?.recordJevCall(
+                    kind: .locate, stepKind: step.kind, stepIndex: currentStepIndex, poll: attempt,
+                    observe: afterSettle.duration(to: observed),
+                    jev: observed.duration(to: answered),
+                    ground: max(.zero, groundDuration - nestedJevTime),
+                    usage: verdict.usage, screen: verdict.screen,
+                    appClass: classify(observation.app ?? taskApp)
+                )
                 if !locateHandedOver {
                     report(Self.timingKind(step), observe: start.duration(to: observed),
-                           reflex: observed.duration(to: answered), ground: answered.duration(to: .now))
+                           reflex: observed.duration(to: answered), ground: groundDuration)
                 }
             }
             if askDone, let done = verdict.done, done >= settings.doneThreshold { return .result(.skipped) }
@@ -2203,17 +2347,21 @@ public actor Pilot {
                 element = found.control
                 point = found.item.frame.center
                 byLabel = true
-            } else if element == nil, Grounding.needsRefine(box, below: settings.refineBelow),
-                      let refined = try await refine(target, around: boxRect, in: observation) {
-                point = refined
-                byRefine = true
-                let refinedHit = await ports.accessibility.actionableElement(at: refined)
-                if let refinedHit { pointHit = refinedHit }
-                if let found = refinedHit, found.frame.contains(refined),
-                   Grounding.accepts(found, for: CGRect(origin: refined, size: .zero).insetBy(dx: -12, dy: -12),
-                                     display: observation.frame.displayFrame) {
-                    element = found
-                    point = found.frame.center
+            } else if element == nil, Grounding.needsRefine(box, below: settings.refineBelow) {
+                let refineStart = ContinuousClock.now
+                let refined = try await refine(target, around: boxRect, in: observation)
+                nestedJevTime += refineStart.duration(to: .now)
+                if let refined {
+                    point = refined
+                    byRefine = true
+                    let refinedHit = await ports.accessibility.actionableElement(at: refined)
+                    if let refinedHit { pointHit = refinedHit }
+                    if let found = refinedHit, found.frame.contains(refined),
+                       Grounding.accepts(found, for: CGRect(origin: refined, size: .zero).insetBy(dx: -12, dy: -12),
+                                         display: observation.frame.displayFrame) {
+                        element = found
+                        point = found.frame.center
+                    }
                 }
             }
 
@@ -2271,7 +2419,13 @@ public actor Pilot {
                     let candidates = [chosen] + twins
                     let display = observation.frame.displayFrame
                     let labels = candidates.map { "\($0.label ?? $0.role) at the \(Grounding.region(of: $0.frame, in: display))" }
-                    let pick = try await ports.reflexes.pick(labels, for: target)
+                    let pickStart = ContinuousClock.now
+                    let pick = try await ports.reflexes.pickMeasured(labels, for: target)
+                    let pickElapsed = pickStart.duration(to: .now)
+                    nestedJevTime += pickElapsed
+                    diagnosticsRun?.recordJevCall(kind: .pick, stepKind: step.kind, stepIndex: currentStepIndex,
+                                                  jev: pickElapsed, usage: pick.usage,
+                                                  appClass: classify(observation.app ?? taskApp))
                     guard candidates.indices.contains(pick.index), pick.probability >= 0.6,
                           candidates[pick.index].frame.contains(boxRect.center) || candidates[pick.index] == chosen else {
                         return .result(locateReplan("Several things match \(target). Describe it more specifically."))
@@ -2343,13 +2497,26 @@ public actor Pilot {
     /// Second Box question on a sharper crop; accepted only when it agrees with the first box.
     private func refine(_ target: String, around box: CGRect, in observation: Observation) async throws -> CGPoint? {
         let region = Grounding.refineRegion(around: box, display: observation.frame.displayFrame)
+        let cropStart = ContinuousClock.now
         guard let crop = try? await ports.eyes.crop(region) else { return nil }
+        let cropped = ContinuousClock.now
         let verdict = try await ports.reflexes.verdict(ReflexAsk(target: target, screen: false),
                                                        in: Observation(frame: crop, app: observation.app))
+        let answered = ContinuousClock.now
         usage = usage + verdict.usage
-        guard (verdict.targetVisible ?? 0) >= settings.visibleThreshold, let refinedBox = verdict.target else { return nil }
-        let refined = Grounding.rect(of: refinedBox, in: crop).center
-        return Grounding.agrees(refined: refined, with: box, frame: observation.frame) ? refined : nil
+        let refined: CGPoint?
+        if (verdict.targetVisible ?? 0) >= settings.visibleThreshold, let refinedBox = verdict.target {
+            let candidate = Grounding.rect(of: refinedBox, in: crop).center
+            refined = Grounding.agrees(refined: candidate, with: box, frame: observation.frame) ? candidate : nil
+        } else {
+            refined = nil
+        }
+        diagnosticsRun?.recordJevCall(kind: .refine, stepKind: stepInFlight?.kind, stepIndex: currentStepIndex,
+                                      observe: cropStart.duration(to: cropped),
+                                      jev: cropped.duration(to: answered),
+                                      usage: verdict.usage, passed: refined != nil,
+                                      appClass: classify(observation.app ?? taskApp))
+        return refined
     }
 
     // MARK: - VERIFY
@@ -2381,22 +2548,32 @@ public actor Pilot {
         // Where the action left the task (its app and the focus), before any pause while it is checked.
         try await settleAfterAction()
         var refired = false
+        var poll = 0
         var deadline = ContinuousClock.now + settings.verifyTimeout
         let loadingDeadline = ContinuousClock.now + settings.loadingCap
         while true {
             try await waitIfPaused()
             try checkTime()
+            poll += 1
             let mark = pauseCount
             let start = ContinuousClock.now
-            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .verify) }
+            let afterSettle = ContinuousClock.now
             let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: doneWhen, screen: true), in: observation)
+            let answered = ContinuousClock.now
             usage = usage + verdict.usage
             judged(verdict, mark: mark)
-            report(.verify, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
-            if (verdict.done ?? 0) >= settings.doneThreshold {
+            report(.verify, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+            let passed = (verdict.done ?? 0) >= settings.doneThreshold
+            diagnosticsRun?.recordJevCall(kind: .verify, stepKind: step.kind, stepIndex: currentStepIndex, poll: poll,
+                                          observe: afterSettle.duration(to: observed),
+                                          jev: observed.duration(to: answered),
+                                          usage: verdict.usage, passed: passed, screen: verdict.screen,
+                                          appClass: classify(observation.app ?? taskApp))
+            if passed {
                 // The screen as the step left it, for the next one: the focus may have moved with what it opened.
                 await notePlace()
                 return .done
@@ -2417,6 +2594,9 @@ public actor Pilot {
                 do {
                     try await fire(refire.action, pauseMark: refire.located.pauseMark)
                     report(Self.timingKind(step), act: lastActDuration)
+                    diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex,
+                                                 act: lastActDuration, risky: false, refire: true,
+                                                 appClass: classify(refire.located.observation.app ?? taskApp))
                 } catch is Interrupted {
                     // Paused just before the re-fire: it doesn't happen.
                 }
@@ -2436,25 +2616,33 @@ public actor Pilot {
             return .done
         }
         let deadline = ContinuousClock.now + timeout
+        var poll = 0
         while ContinuousClock.now < deadline {
             try await waitIfPaused()
             try checkTime()
+            poll += 1
             let mark = pauseCount
             let start = ContinuousClock.now
             let observation = try await ports.eyes.observe(after: nil, detail: .glance)
             saw(observation.app, mark: mark)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(doneWhen: condition, screen: false), in: observation)
+            let answered = ContinuousClock.now
             usage = usage + verdict.usage
-            report(.wait, observe: start.duration(to: observed), reflex: observed.duration(to: .now))
-            if (verdict.done ?? 0) >= settings.doneThreshold {
+            report(.wait, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+            let passed = (verdict.done ?? 0) >= settings.doneThreshold
+            diagnosticsRun?.recordJevCall(kind: .wait, stepKind: stepInFlight?.kind, stepIndex: currentStepIndex,
+                                          poll: poll, observe: start.duration(to: observed),
+                                          jev: observed.duration(to: answered), usage: verdict.usage, passed: passed,
+                                          appClass: classify(observation.app ?? taskApp))
+            if passed {
                 // The screen changed as the step waited for (in a teach step, the user did it): what the Pilot knew of
                 // it goes, as after an action of its own, and where the task now is is read again.
                 if isCurrent(mark) { inTheWay = nil }
                 await notePlace()
                 return .done
             }
-            try await ports.eyes.settle(after: observation.frame.capturedAt, timeout: .milliseconds(400))
+            try await settle(after: observation.frame.capturedAt, timeout: .milliseconds(400), reason: .wait)
         }
         doneCheckFailed = true
         failedCondition = condition
@@ -2483,9 +2671,14 @@ public actor Pilot {
         emit(.state(.confirming))
         inReview = true
         freezeTime()
+        let reviewStarted = clockNow()
         let approved = await ports.guardian.confirm(step, mode: mode)
         inReview = false
+        let wait = reviewStarted.duration(to: clockNow())
         unfreezeTime(reschedule: approved)
+        let reviewResult: DiagnosticReviewResult = Task.isCancelled ? .cancelled : (approved ? .approved : .declined)
+        diagnosticsRun?.recordReview(stepKind: step.kind, stepIndex: currentStepIndex, mode: mode, wait: wait,
+                                     result: reviewResult, sensitive: sensitive, appClass: classify(app ?? taskApp))
         try Task.checkCancellation()
         emit(.state(.acting))
         return approved
@@ -2688,6 +2881,8 @@ public actor Pilot {
             do {
                 try await fire(next, pauseMark: mark)
                 report(Self.timingKind(step), act: lastActDuration)
+                diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex, act: lastActDuration,
+                                             risky: step.risky, appClass: classify(app ?? taskApp))
                 return nil
             } catch is Interrupted {
                 switch try await reobserve(app: app, focusMatters: focusMatters) {
@@ -2946,13 +3141,19 @@ public actor Pilot {
             try checkTime()
             let mark = pauseCount
             let start = ContinuousClock.now
-            if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+            if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .reobserve) }
+            let afterSettle = ContinuousClock.now
             let observation = try await ports.eyes.observe(after: lastAction, detail: .glance)
             let observed = ContinuousClock.now
             let verdict = try await ports.reflexes.verdict(ReflexAsk(screen: true), in: observation)
             let answered = ContinuousClock.now
             usage = usage + verdict.usage
             report(.look, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
+            diagnosticsRun?.recordJevCall(kind: .look, stepKind: stepInFlight?.kind, stepIndex: currentStepIndex,
+                                          observe: afterSettle.duration(to: observed),
+                                          jev: observed.duration(to: answered),
+                                          usage: verdict.usage, screen: verdict.screen,
+                                          appClass: classify(observation.app ?? taskApp))
             checked(mark: mark)
             if await frontmostChanged(from: app) {
                 return .problem(.replan("\(app?.name ?? "The app") is no longer in front.", look: true))
@@ -3000,8 +3201,56 @@ public actor Pilot {
     /// Waits for the screen to settle after the last action, then notes where the task is (`notePlace`): the action may
     /// have opened another app or moved the focus.
     private func settleAfterAction() async throws {
-        if let lastAction { try await ports.eyes.settle(after: lastAction, timeout: settings.settleTimeout) }
+        if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .afterAction) }
         await notePlace()
+    }
+
+    private func settle(after instant: ContinuousClock.Instant, timeout: Duration,
+                        reason: DiagnosticSettleReason) async throws {
+        let started = ContinuousClock.now
+        try await ports.eyes.settle(after: instant, timeout: timeout)
+        diagnosticsRun?.recordSettle(reason: reason, duration: started.duration(to: .now),
+                                     timeout: timeout, stepIndex: currentStepIndex)
+    }
+
+    private func classify(_ app: AppInfo?) -> DiagnosticAppClass {
+        guard let app else { return .unknown }
+        let sensitive = settings.sensitiveApps + PilotSettings.builtInSensitiveApps
+        if let classify = ports.classifyApp {
+            return DiagnosticAppClass(classify(app, sensitive))
+        }
+        return DiagnosticAppClass(AppClass.classify(AppTraits(bundleID: app.bundleID), sensitiveApps: sensitive))
+    }
+
+    private func recordActiveTurnIfNeeded() async {
+        guard diagnosticsRun != nil, var turn = activeTurn, !turn.recorded else { return }
+        turn.recorded = true
+        activeTurn = turn
+        let stats = turn.feed.stats
+        let usages = await session?.turnUsages ?? [:]
+        diagnosticsRun?.recordBrainTurn(
+            turn: turn.globalTurn,
+            reason: turn.reason,
+            sessionKind: turn.sessionKind,
+            warmSpare: turn.warmSpare,
+            speculated: turn.speculated,
+            firstStep: stats.firstStep,
+            turnDuration: stats.turn ?? stats.elapsed,
+            steps: stats.steps,
+            more: stats.more,
+            failed: stats.failed,
+            usage: usages[turn.sessionTurn],
+            appClass: classify(taskApp)
+        )
+    }
+
+    private func syncSessionBrainUsage() async {
+        guard diagnosticsRun != nil, let session, !sessionTurnMap.isEmpty else { return }
+        let usages = await session.turnUsages
+        for sessionTurn in sessionTurnMap.keys.sorted() {
+            guard let globalTurn = sessionTurnMap[sessionTurn], let usage = usages[sessionTurn] else { continue }
+            diagnosticsRun?.reconcileBrainUsage(turn: globalTurn, usage: usage)
+        }
     }
 
     // MARK: - Helpers
@@ -3176,7 +3425,12 @@ public actor Pilot {
         return [ScreenState.loading, .dialog, .error].max { (probabilities[$0] ?? 0) < (probabilities[$1] ?? 0) }
     }
 
-    private func emit(_ event: PilotEvent) { sink.yield(event) }
+    private func emit(_ event: PilotEvent) {
+        if case .state(let state) = event {
+            diagnosticsRun?.transition(to: state, appClass: classify(taskApp))
+        }
+        sink.yield(event)
+    }
 
     /// Reports one decision, with the run's Jev usage so far.
     private func report(_ kind: Timing.Kind, observe: Duration = .zero, reflex: Duration = .zero,

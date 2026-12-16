@@ -53,6 +53,12 @@ public actor CodexSession: BrainSession {
     /// The turn of each usage report, oldest first, interrupted turns' skipped. Codex reports once per model request,
     /// so a turn listed twice made a second request (it called a tool). For diagnostics and tests.
     private(set) var usageReports: [String] = []
+    /// Whether this session was handed out from `CodexBrain`'s warm spare thread.
+    public private(set) var usedWarmSpare = false
+    /// Maps Codex turn ids to 1-based turn numbers in this session.
+    private var turnIDToNumber: [String: Int] = [:]
+    /// Token usage recorded per 1-based turn number.
+    private var recordedTurnUsages: [Int: BrainUsage] = [:]
 
     private let server: CodexAppServer
     private let events: AsyncStream<CodexEvent>
@@ -214,6 +220,12 @@ public actor CodexSession: BrainSession {
     /// Whether the session can take another turn.
     public var isOpen: Bool { !closed && failure == nil }
 
+    public nonisolated var diagnosticSessionKind: DiagnosticBrainSessionKind { .codexAppServer }
+    public var diagnosticWarmSpare: Bool? { usedWarmSpare }
+    public var turnUsages: [Int: BrainUsage] { recordedTurnUsages }
+
+    func markUsedWarmSpare() { usedWarmSpare = true }
+
     /// Whether the thread is running a turn, including a dropped one being absorbed.
     var isTurnRunning: Bool { current != nil }
 
@@ -328,6 +340,7 @@ public actor CodexSession: BrainSession {
                 throw SuperdiveError.invalidOutput("Codex started a turn without an id.")
             }
             turn.id = id
+            turnIDToNumber[id] = turn.number
             commit(outgoing)
             let held = early
             early = []
@@ -484,10 +497,13 @@ public actor CodexSession: BrainSession {
             guard !interruptedTurns.contains(id) else { return }
             lastUsage = usage
             usageReports.append(id)
-            telemetrySink.yield(.usage(BrainUsage(inputTokens: usage.inputTokens,
-                                                  outputTokens: usage.outputTokens,
-                                                  cachedInputTokens: usage.cachedInputTokens),
-                                       duration: nil))
+            let brainUsage = BrainUsage(inputTokens: usage.inputTokens,
+                                        outputTokens: usage.outputTokens,
+                                        cachedInputTokens: usage.cachedInputTokens)
+            telemetrySink.yield(.usage(brainUsage, duration: nil))
+            if let number = turnIDToNumber[id] ?? current?.number {
+                recordedTurnUsages[number] = brainUsage
+            }
         case .rateLimit(let status):
             // Ignore server-wide rate-limit broadcasts while sitting idle as a warm spare.
             guard turnsSent > 0 else { return }
