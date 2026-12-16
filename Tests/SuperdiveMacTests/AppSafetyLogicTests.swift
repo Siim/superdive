@@ -269,6 +269,57 @@ import Testing
     }
 }
 
+@Suite struct AppSensitiveDataCardTests {
+    @Test func reviewCardHighlightsSensitiveDataAndMasksRawCardForTypeStep() {
+        let step = Step(kind: .type, target: "the message body", text: "email the card number 4111 1111 1111 1111")
+        let card = ReviewSummary.make(step: step, plan: Plan(steps: [step]), index: 0, app: "Mail",
+                                      place: ReviewPlace(app: "Mail", window: "New Message"))
+        #expect(card.title == "Type sensitive data?")
+        #expect(card.sensitiveFindings.map(\.label) == ["Card number (•••• 1111)"])
+        #expect(card.rows.contains(ReviewSummary.Row(label: ReviewSummary.sensitiveDataLabel,
+                                                     value: "Card number (•••• 1111)", emphasized: true)))
+        #expect(!card.title.contains("4111 1111 1111 1111"))
+        #expect(!card.rows.contains { $0.value.contains("4111 1111 1111 1111") }, "\(card.rows)")
+        #expect(card.rows.contains { $0.label == "Action" && $0.value.contains("[redacted card ••••1111]") })
+    }
+
+    @Test func reviewCardHighlightsSensitiveDataTypedEarlierBeforeSending() {
+        let key = ["sk-", "ant-", "api03-1234567890abcdef1234567890"].joined()
+        let plan = Plan(steps: [
+            Step(kind: .openApp, app: "Mail"),
+            Step(kind: .type, target: "the To field", text: "me@example.com"),
+            Step(kind: .type, target: "the message body", text: "Card 4111 1111 1111 1111 and key \(key)"),
+            Step(kind: .click, target: "the Send button", risky: true),
+        ])
+        let card = ReviewSummary.make(step: plan.steps[3], plan: plan, index: 3, app: nil,
+                                      place: ReviewPlace(app: "Mail", window: "New Message", recipient: "me@example.com"))
+        #expect(card.title == "Send email to me@example.com?")
+        #expect(card.rows.contains(ReviewSummary.Row(label: ReviewSummary.sensitiveDataLabel,
+                                                     value: "Card number (•••• 1111), API key (sk-a••••)",
+                                                     emphasized: true)))
+        #expect(!card.rows.contains { $0.value.contains("4111 1111 1111 1111") })
+        #expect(!card.rows.contains { $0.value.contains("1234567890abcdef") })
+        #expect(card.rows.contains(ReviewSummary.Row(label: "Message",
+                                                     value: "“Card [redacted card ••••1111] and key [redacted API key]”")))
+    }
+
+    @MainActor
+    @Test func hudNeverCountsDownOnSensitiveReviewAndMasksReplies() {
+        let session = HUDTestSession()
+        session.confirmMode = .countdown(.seconds(5))
+        let hud = HUDModel(session: session, settings: SettingsStore(defaults: UserDefaults(suiteName: "superdive.tests.sensitive.\(UUID().uuidString)")!))
+        let step = Step(kind: .type, text: "email the card number 4111 1111 1111 1111")
+        [PilotEvent.state(.routing), .state(.acting), .confirm(step), .state(.confirming)].forEach(hud.apply)
+        #expect(hud.phase == .needsYou)
+        #expect(hud.countdown == nil, "sensitive review card never counts down")
+        #expect(hud.review?.sensitiveFindings.map(\.label) == ["Card number (•••• 1111)"])
+
+        let key = ["sk-", "ant-", "api03-1234567890abcdef1234567890"].joined()
+        hud.apply(.reply("API key \(key)"))
+        #expect(hud.reply == "API key [redacted API key]")
+    }
+}
+
 @Suite struct ScreenLockTests {
     @Test func theSessionDictionarySaysWhenTheMacIsLocked() {
         #expect(!ScreenLock.isLocked(session: ["kCGSSessionOnConsoleKey": true]))

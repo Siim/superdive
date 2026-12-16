@@ -105,12 +105,15 @@ public actor Pilot {
     /// The last run's task and whether it was sensitive, which a lock doesn't forget: a later run for that task (a
     /// correction) is as sensitive (`drive`).
     private var lastRun: (task: Int, sensitive: Bool)?
-    /// This task was in, acted in or was asked about a sensitive app (`isSensitive`): its recap keeps only what was
-    /// asked and how it ended.
+    /// This task was in, acted in or was asked about a sensitive app (`isSensitive`), or handled sensitive data: its
+    /// recap keeps only what was asked and how it ended.
     private var touchedSensitive = false
     /// This task was an explicit memory command (remember/forget/reset): kept out of `recent` task recaps so a
     /// forgotten or reset fact never lingers in the next task's recent-task context.
     private var ranMemoryCommand = false
+    /// Deduplicated sensitive findings in text this task has typed (reset on every run): a later send step in the same
+    /// task also forces an explicit review highlighting them.
+    private var typedSensitive: [SensitiveDataScanner.Finding] = []
     /// The summaries of this task's steps that acted and worked, oldest first: no say steps, whose words may be a claim
     /// the screen never confirmed (`finished`).
     private var workedSteps: [String] = []
@@ -615,6 +618,7 @@ public actor Pilot {
         firedRisky = false
         touchedSensitive = false
         ranMemoryCommand = false
+        typedSensitive = []
         workedSteps = []
         lastPointed = nil
         // A later run for a task (a correction) takes the place of its last one from the start: the Brain hears of the
@@ -1118,7 +1122,8 @@ public actor Pilot {
             case .step(let step):
                 try checkLimits()
                 currentStepIndex = index
-                emit(.step(index: index, step))
+                let shown = Self.forDisplay(step)
+                emit(.step(index: index, shown))
                 emit(.state(.acting))
                 doneCheckFailed = false
                 failedCondition = nil
@@ -1132,8 +1137,8 @@ public actor Pilot {
                         history.append("Restyle rejected: \(restyled.message)")
                         turnSaid = restyled.message
                     } else {
-                        history.append("Done: \(step.summary)")
-                        if step.kind != .say { workedSteps.append(step.summary) }
+                        history.append("Done: \(shown.summary)")
+                        if step.kind != .say { workedSteps.append(shown.summary) }
                         if let restyled = restyleReply { restyleFallbackReply = restyled.message }
                     }
                     restyleReply = nil
@@ -1152,9 +1157,9 @@ public actor Pilot {
                     index += 1
                     continue
                 case .skipped:
-                    emit(.note("Already true, skipped: \(step.doneWhen ?? step.summary)"))
+                    emit(.note("Already true, skipped: \(step.doneWhen ?? shown.summary)"))
                     emit(.stepFinished(index: index))
-                    history.append("Already true, skipped: \(step.summary)")
+                    history.append("Already true, skipped: \(shown.summary)")
                     verified = true
                     unmet = nil
                     unmetCondition = nil
@@ -1166,7 +1171,7 @@ public actor Pilot {
                 case .failed(let message):
                     return .failed(message)
                 case .replan(let reason, let look), .blocked(let reason, let look):
-                    history.append("Problem at \"\(step.summary)\": \(reason)")
+                    history.append("Problem at \"\(shown.summary)\": \(SensitiveDataScanner.redact(in: reason))")
                     replan = (reason, look, step.display)
                     if doneCheckFailed {
                         unmet = reason
@@ -1249,8 +1254,11 @@ public actor Pilot {
             emit(.note("The reply isn't reported: the last step wasn't checked on screen"))
             return .done(nil)
         }
-        emit(.reply(reply))
-        return .done(reply)
+        // Mask any credentials, keys, cards, IBANs or IDs read off screen before showing or logging the reply.
+        let safeReply = SensitiveDataScanner.redact(in: reply)
+        if safeReply != reply { touchedSensitive = true }
+        emit(.reply(safeReply))
+        return .done(safeReply)
     }
 
     /// One look on a fresh screen at whether `condition` holds: no waiting, no re-fire.
@@ -1309,7 +1317,7 @@ public actor Pilot {
 
         if !step.unless.isEmpty, let branch = try await matchingContingency(step.unless, display: step.display) {
             emit(.note("Unless \(branch.when)"))
-            history.append("Blocked at \"\(step.summary)\"; \(branch.when)")
+            history.append("Blocked at \"\(Self.forDisplay(step).summary)\"; \(branch.when)")
             /// The branch's say text. With steps that act, it is held for the plan's end like the plan's own
             /// (`branchSaid`, `finished`): what it says may come from the step retried after the branch, so it counts
             /// only if that step is seen to work, and a re-plan drops it.
@@ -1318,15 +1326,16 @@ public actor Pilot {
                 try checkLimits()
                 var effectiveStep = branchStep
                 if effectiveStep.display == nil { effectiveStep.display = step.display }
+                let shownBranch = Self.forDisplay(branchStep)
                 // Screen content chose this branch, so its risky steps always need an explicit OK.
                 switch try await attempt(effectiveStep, userDirected: false, explicitOnly: true) {
                 case .done:
-                    history.append("Done: \(branchStep.summary)")
-                    if branchStep.kind != .say { workedSteps.append(branchStep.summary) }
+                    history.append("Done: \(shownBranch.summary)")
+                    if branchStep.kind != .say { workedSteps.append(shownBranch.summary) }
                     if branchStep.kind == .say { said = branchStep.text }
                 case .skipped:
-                    emit(.note("Already true, skipped: \(branchStep.doneWhen ?? branchStep.summary)"))
-                    history.append("Already true, skipped: \(branchStep.summary)")
+                    emit(.note("Already true, skipped: \(branchStep.doneWhen ?? shownBranch.summary)"))
+                    history.append("Already true, skipped: \(shownBranch.summary)")
                 case .declined:
                     return .declined
                 case .failed(let message):
@@ -1337,7 +1346,11 @@ public actor Pilot {
             }
             if branch.steps.allSatisfy({ $0.kind == .say }) {
                 // Only words about the blocker Jev just saw (its `when`): nothing they claim waits on a step.
-                if let said { emit(.reply(said)) }
+                if let said {
+                    let safeSaid = SensitiveDataScanner.redact(in: said)
+                    if safeSaid != said { touchedSensitive = true }
+                    emit(.reply(safeSaid))
+                }
             } else {
                 branchSaid = said
             }
@@ -1778,21 +1791,31 @@ public actor Pilot {
             // several selected items is, whatever the key: plain Delete in Mail's message list deletes all of them.
             // That shows how many, on a card that never counts down.
             let wipes = selectedAll && deletes && !SafetyRules.clearsOnlyAField(focused)
+            let sendChord = [front?.bundleID, focus].contains { SafetyRules.isSend(chord, app: $0) }
+            let isSend = sends || sendChord || (step.risky && chord.key == "return")
+            let sensitiveFindings: [SensitiveDataScanner.Finding] = isSend
+                ? SensitiveDataScanner.unique(typedSensitive + (await focusedSensitiveFindings()))
+                : []
+            let hasSensitive = !sensitiveFindings.isEmpty
             let flagged = step.risky || sends || wipes
                 || [front?.bundleID, focus].contains { SafetyRules.isRisky(chord, app: $0) }
             let many = deletes && !SafetyRules.editsText(focused)
                 ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
-            let risky = flagged || many != nil
-            let explicitly = many != nil || SafetyRules.isEditorTerminal(focused)
+            let risky = flagged || many != nil || hasSensitive
+            let explicitly = many != nil || SafetyRules.isEditorTerminal(focused) || hasSensitive
             let sensitive = explicitly || isSensitive(front, owners: [place.owner])
-            if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many) {
-                guard try await approve(step, risky: risky, app: front, owners: [place.owner], explicitly: explicitly,
+            if clearance.needsAsking(risky: risky, sensitive: sensitive, many: many,
+                                     sensitiveFindings: sensitiveFindings) {
+                let asked = hasSensitive ? Self.highlightingSensitive(step, findings: sensitiveFindings) : step
+                if hasSensitive { emit(.note(Self.sensitiveNote(sensitiveFindings))) }
+                guard try await approve(asked, risky: risky, app: front, owners: [place.owner], explicitly: explicitly,
                                         explicitOnly: explicitOnly, previewRegion: focused?.frame) else { return .declined }
                 clearance.cleared(risky: risky, sensitive: sensitive, many: many,
+                                  sensitiveFindings: sensitiveFindings,
                                   mode: confirmMode(sensitive: sensitive, explicitOnly: explicitOnly))
                 // The OK may take long (a countdown): a delete is judged again on the selection as it is right before
-                // its key goes down, and asked again when the user selected more, or others, meanwhile.
-                if deletes, risky || sensitive { continue }
+                // its key goes down, and a send re-checks whether sensitive data appeared meanwhile.
+                if (deletes || isSend), risky || sensitive { continue }
             }
             if await drifted(from: front, focus: place) { return .replan(Self.driftedReason, look: true) }
             riskyInFlight = risky
@@ -1841,19 +1864,26 @@ public actor Pilot {
         var guarded = false
         var explicitOK = false
         var many: ManyItems?
+        var sensitiveFindings: [SensitiveDataScanner.Finding] = []
 
-        func needsAsking(risky: Bool, sensitive: Bool, many: ManyItems?) -> Bool {
+        func needsAsking(risky: Bool, sensitive: Bool, many: ManyItems?,
+                         sensitiveFindings: [SensitiveDataScanner.Finding] = []) -> Bool {
             let needsGuard = risky || sensitive
             return !asked || (needsGuard && !guarded) || (sensitive && !explicitOK)
                 || (many != nil && many != self.many)
+                || (!sensitiveFindings.isEmpty && sensitiveFindings != self.sensitiveFindings)
         }
 
-        mutating func cleared(risky: Bool, sensitive: Bool, many: ManyItems?, mode: ConfirmMode) {
+        mutating func cleared(risky: Bool, sensitive: Bool, many: ManyItems?,
+                              sensitiveFindings: [SensitiveDataScanner.Finding] = [], mode: ConfirmMode) {
             let needsGuard = risky || sensitive
             asked = true
             guarded = guarded || needsGuard
             explicitOK = explicitOK || (needsGuard && mode == .explicit)
-            if needsGuard { self.many = many }
+            if needsGuard {
+                self.many = many
+                self.sensitiveFindings = sensitiveFindings
+            }
         }
     }
 
@@ -1874,6 +1904,8 @@ public actor Pilot {
         /// The selected items that OK covers deleting (`manyItemsSelected`): a delete that now takes several, or another
         /// number of them, asks again.
         var approvedMany: ManyItems?
+        /// The sensitive findings that OK covers sending: new or changed sensitive data asks again explicitly.
+        var approvedSensitive: [SensitiveDataScanner.Finding] = []
         /// What a click at `approved`'s point landed on as the Guard was asked (`Landing`). The click goes on that OK only
         /// while it still does, after a re-locate that finds the same control too: never on another control that came
         /// on top there since (Don't Save over Save, in the same app).
@@ -1896,11 +1928,11 @@ public actor Pilot {
                 report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
                        ground: located.groundTime)
                 let trimmed = step.text?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let label = (trimmed?.isEmpty == false ? trimmed : nil) ?? target
+                let label = SensitiveDataScanner.redact(in: (trimmed?.isEmpty == false ? trimmed : nil) ?? target)
                 if isSensitive(located.observation.app, owners: await owners(of: located)) {
                     touchedSensitive = true
                 }
-                emit(.annotation(rect, label: step.text ?? target))
+                emit(.annotation(rect, label: SensitiveDataScanner.redact(in: step.text ?? target)))
                 let targetPointed = PointedTarget(label: label, rect: rect)
                 guard let doneWhen = step.doneWhen else {
                     lastPointed = targetPointed
@@ -1935,7 +1967,19 @@ public actor Pilot {
             // Jev made of the control (a Move to Trash with no label to read): it is risky by rule.
             let deletes = SafetyRules.deletesSelection(label: label, target: target)
             let many = deletes ? await manyItemsSelected(in: app, unreadMayBeMany: true) : nil
-            let risky = flagged || many != nil
+            // Sending or sharing content that carries sensitive data (in step text, typed earlier in this task, or in
+            // the focused field) always forces an explicit review highlighting the match.
+            let isSend = SafetyRules.sendsContent(label: label, target: target)
+            var rawFindings = step.text.map { SafetyRules.sensitiveData(in: $0).map(\.finding) } ?? []
+            if isSend {
+                rawFindings.append(contentsOf: typedSensitive)
+                rawFindings.append(contentsOf: await focusedSensitiveFindings())
+            } else if step.risky {
+                rawFindings.append(contentsOf: typedSensitive)
+            }
+            let sensitiveFindings = SensitiveDataScanner.unique(rawFindings)
+            let hasSensitive = !sensitiveFindings.isEmpty
+            let risky = flagged || many != nil || hasSensitive
             /// Where this control's OK was given: the conversation and the apps at the point, read as right before the
             /// click (`destination(of:)`), so only a change while the Guard asks tells them apart, and what a click there
             /// landed on then (`landed`).
@@ -1948,18 +1992,25 @@ public actor Pilot {
                 let owners = [located.owner] + here.owners
                 let found = (role: located.element?.role, label: label, point: located.point, window: window,
                              owners: owners, app: app)
-                if (approved.map({ $0 != found }) ?? true) || (many != nil && many != approvedMany) {
+                if (approved.map({ $0 != found }) ?? true) || (many != nil && many != approvedMany)
+                    || (hasSensitive && sensitiveFindings != approvedSensitive) {
                     let landing = await landing(at: located.point)
                     // The card says it deletes, and how many, whatever the control's label says ("Move to Bin").
                     var asked = Self.asFound(step, label: label, owners: owners, app: app)
                     if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
+                    if hasSensitive {
+                        asked = Self.highlightingSensitive(asked, findings: sensitiveFindings)
+                        emit(.note(Self.sensitiveNote(sensitiveFindings)))
+                    }
                     let preview = Grounding.refineRegion(around: rect, display: located.observation.frame.displayFrame)
-                    guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: many != nil,
+                    guard try await approve(asked, risky: risky, app: app, owners: owners,
+                                            explicitly: many != nil || hasSensitive,
                                             explicitOnly: explicitOnly, previewRegion: preview) else {
                         return .declined
                     }
                     approved = found
                     approvedMany = many
+                    approvedSensitive = sensitiveFindings
                     landed = landing
                 }
                 given = (here.window, here.owners, landed)
@@ -1982,6 +2033,15 @@ public actor Pilot {
             // items, or another number of them, than the OK covers asks again.
             if deletes, let now = await manyItemsSelected(in: app, unreadMayBeMany: true), now != approvedMany {
                 elsewhere = true
+            }
+            if isSend {
+                let nowFindings = SensitiveDataScanner.unique(
+                    (step.text.map { SafetyRules.sensitiveData(in: $0).map(\.finding) } ?? [])
+                        + typedSensitive + (await focusedSensitiveFindings())
+                )
+                if !nowFindings.isEmpty, nowFindings != approvedSensitive {
+                    elsewhere = true
+                }
             }
             if regionChanged || appChanged || elsewhere {
                 report(Self.timingKind(step), observe: located.observeTime, reflex: located.reflexTime,
@@ -2385,8 +2445,17 @@ public actor Pilot {
         let mailComposeBody = mailBodySnapshot != nil
         let sends = breaksLine && !mailComposeBody
             ? await mightSend(userDirected: userDirected, app: app, owners: owners) : false
-        let risky = step.risky || sends
-        let asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
+        // Scan text to type locally for sensitive data (cards, IBANs, API keys, secrets, IDs). Any hit forces an
+        // explicit Guard card (never a countdown) with a safely masked highlight.
+        let textFindings = SafetyRules.sensitiveData(in: text).map(\.finding)
+        let sensitiveFindings = SensitiveDataScanner.unique(sends ? textFindings + typedSensitive : textFindings)
+        let hasSensitive = !sensitiveFindings.isEmpty
+        let risky = step.risky || sends || hasSensitive
+        var asked = located == nil ? step : Self.asFound(step, label: field?.label, owners: owners, app: app)
+        if hasSensitive {
+            asked = Self.highlightingSensitive(asked, findings: sensitiveFindings)
+            emit(.note(Self.sensitiveNote(sensitiveFindings)))
+        }
         let previewRegion: CGRect? = if let located {
             Grounding.refineRegion(around: located.element?.frame ?? located.box,
                                    display: located.observation.frame.displayFrame)
@@ -2394,8 +2463,8 @@ public actor Pilot {
             field?.frame
         }
         guard try await approve(asked, risky: risky, app: app, owners: owners,
-                                explicitly: SafetyRules.isEditorTerminal(field), explicitOnly: explicitOnly,
-                                previewRegion: previewRegion) else {
+                                explicitly: SafetyRules.isEditorTerminal(field) || hasSensitive,
+                                explicitOnly: explicitOnly, previewRegion: previewRegion) else {
             return .declined
         }
         // Waiting for the plan and the OK may take long. Another app in front, the target's region changed, or the same
@@ -2449,6 +2518,9 @@ public actor Pilot {
         diagnosticsRun?.recordAction(stepKind: .type, stepIndex: currentStepIndex, act: lastActDuration,
                                      risky: risky, appClass: classify(app ?? taskApp))
         if risky { firedRisky = true }
+        if !textFindings.isEmpty {
+            typedSensitive = SensitiveDataScanner.unique(typedSensitive + textFindings)
+        }
         try await settleAfterAction()
         // Typing is never re-typed. A doneWhen is checked by Jev, as for a click: the field holding the text says
         // nothing of what it did (Calculator in RPN mode shows 127 for "12*7="). Without one, the field's real value
@@ -3369,7 +3441,41 @@ public actor Pilot {
     private struct PartlyDone: Error { let reason: String }
 
     static func cutOffReason(_ step: Step?) -> String {
-        "You took over in the middle of \"\(step?.summary ?? "the step")\", and only part of it happened."
+        "You took over in the middle of \"\(step.map { Self.forDisplay($0).summary } ?? "the step")\", and only part of it happened."
+    }
+
+    /// Note emitted when sensitive data is caught before typing or sending: safely masked, never raw.
+    static func sensitiveNote(_ findings: [SensitiveDataScanner.Finding]) -> String {
+        "Sensitive data detected: \(SensitiveDataScanner.summary(of: findings))"
+    }
+
+    /// `step` as shown to the Guard when sensitive data is present: any raw secret in `text` is masked and
+    /// `sensitiveFindings` carries the category and masked snippets for the card and trace.
+    static func highlightingSensitive(_ step: Step, findings: [SensitiveDataScanner.Finding]) -> Step {
+        let unique = SensitiveDataScanner.unique(findings)
+        guard !unique.isEmpty else { return step }
+        var highlighted = step
+        if let text = highlighted.text {
+            highlighted.text = SensitiveDataScanner.redact(in: text)
+        }
+        highlighted.sensitiveFindings = unique
+        return highlighted
+    }
+
+    /// `step` with any raw secrets in its text masked, for UI events, history and interruption notes.
+    private static func forDisplay(_ step: Step) -> Step {
+        guard let text = step.text, !text.isEmpty else { return step }
+        let redacted = SensitiveDataScanner.redact(in: text)
+        guard redacted != text else { return step }
+        var safe = step
+        safe.text = redacted
+        return safe
+    }
+
+    /// Sensitive findings currently sitting in the focused text field (when readable; secure fields return nil).
+    private func focusedSensitiveFindings() async -> [SensitiveDataScanner.Finding] {
+        guard let value = await ports.accessibility.focusedValue(), !value.isEmpty else { return [] }
+        return SensitiveDataScanner.scan(value).map(\.finding)
     }
 
     /// Posts one action. A pause since `pauseMark` (the pause count of the look it was decided on) means what was seen
@@ -3449,7 +3555,7 @@ public actor Pilot {
             // pause may not have arrived yet; a locked screen's never does.
             if !paused { pause() }
             if pauseMark == pauseCount { markStale() }
-            let summary = stepInFlight?.summary ?? "the step"
+            let summary = stepInFlight.map { Self.forDisplay($0).summary } ?? "the step"
             emit(.note("Interrupted: \(summary)"))
             history.append(cut.partial ? "Interrupted part-way when the user took over: \(summary)"
                                        : "Interrupted before it acted when the user took over: \(summary)")

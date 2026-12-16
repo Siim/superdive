@@ -48,7 +48,16 @@ final class TurnFeed: Sendable {
 
         var finished: Bool { trailer != nil || failure != nil || cancelled }
 
-        var planSoFar: Plan { Plan(reply: trailer?.reply, steps: steps, more: trailer?.more ?? false) }
+        var planSoFar: Plan {
+            Plan(reply: trailer?.reply.map(SensitiveDataScanner.redact(in:)),
+                 steps: steps.map { step in
+                     guard step.kind == .say, let text = step.text else { return step }
+                     var safe = step
+                     safe.text = SensitiveDataScanner.redact(in: text)
+                     return safe
+                 },
+                 more: trailer?.more ?? false)
+        }
 
         /// The turn's times so far, as a Brain decision.
         var timing: Timing {

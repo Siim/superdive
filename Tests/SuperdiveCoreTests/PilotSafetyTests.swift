@@ -1505,3 +1505,132 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(!SafetyRules.isAppleMailComposeBody(app: mail, field: nil, focusOwner: "com.apple.mail"))
     }
 }
+
+// MARK: - Sensitive data scanning (G20)
+
+@Suite struct PilotSensitiveDataTests {
+    @Test func typingACardNumberForcesAnExplicitCardEvenInCountdownMode() async {
+        let secret = "email the card number 4111 1111 1111 1111"
+        let declined = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: secret)])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        declined.guardian.answer.set(false)
+        #expect(await declined.run(request) == .stopped("Stopped. Nothing sent."))
+        #expect(declined.guardian.modes.get() == [.explicit], "never counts down on sensitive data")
+        #expect(declined.hands.actions.get().isEmpty, "nothing typed when declined")
+        let asked = declined.guardian.steps.get().first
+        #expect(asked?.sensitiveFindings.map(\.label) == ["Card number (•••• 1111)"])
+        #expect(asked?.summary.contains("Card number (•••• 1111)") == true)
+        #expect(asked?.summary.contains("4111 1111 1111 1111") == false, "never leaks raw card in Guard step")
+        #expect(declined.notes.contains("Sensitive data detected: Card number (•••• 1111)"))
+        #expect(!declined.notes.contains { $0.contains("4111 1111 1111 1111") }, "never leaks raw card in notes")
+
+        // When explicitly approved, the original text is typed and the task recap stays bare.
+        let approved = SafetyRig(plans: [
+            Plan(reply: "Typed it.", steps: [Step(kind: .type, text: secret, doneWhen: "the text appears")]),
+            Plan(reply: "ok", steps: []),
+        ]) { $0.approval = .countdown(seconds: 5) }
+        #expect(await approved.run(request) == .done("Typed it."))
+        #expect(approved.guardian.modes.get() == [.explicit])
+        #expect(approved.hands.actions.get() == [.type(secret, into: nil)])
+        _ = await approved.run("what did I just do")
+        let recap = approved.brain.requests.get().last?.recent.first
+        #expect(recap?.reply == nil && recap?.steps.isEmpty == true, "sensitive task keeps a bare recap")
+    }
+
+    @Test func fastPathTypingSensitiveDataAlsoForcesExplicitReview() async {
+        let key = ["sk-", "ant-", "api03-1234567890abcdef1234567890"].joined()
+        let rig = SafetyRig { $0.approval = .countdown(seconds: 5) }
+        rig.guardian.answer.set(false)
+        #expect(await rig.run("type \(key)") == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.modes.get() == [.explicit])
+        #expect(rig.guardian.steps.get().first?.sensitiveFindings.map(\.label) == ["API key (sk-a••••)"])
+        #expect(rig.guardian.steps.get().first?.summary.contains(key) == false)
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func sendStepsWithSensitiveDataForceExplicitReviewEvenInCountdownMode() async {
+        // 1) Click Send after typing a card number earlier in the same task.
+        let cardStep = Step(kind: .type, text: "4111 1111 1111 1111")
+        let sendClick = Step(kind: .click, target: "the Send button", risky: true)
+        let afterType = SafetyRig(plans: [Plan(steps: [cardStep, sendClick])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        afterType.ax.value.set("4111 1111 1111 1111")
+        afterType.ax.elements.set([button(1, "Send", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        #expect(await afterType.run(request) == .done(nil))
+        #expect(afterType.guardian.modes.get() == [.explicit, .explicit], "both type and Send are explicit")
+        #expect(afterType.guardian.steps.get().last?.sensitiveFindings.map(\.label) == ["Card number (•••• 1111)"])
+
+        // 2) Send chord (cmd+return) when the focused field already holds an IBAN.
+        let ibanKey = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: "cmd+return")])]) {
+            $0.approval = .countdown(seconds: 5)
+        }
+        ibanKey.ax.value.set("Transfer to EE38 2200 2210 2014 5685")
+        ibanKey.guardian.answer.set(false)
+        #expect(await ibanKey.run(request) == .stopped("Stopped. Nothing sent."))
+        #expect(ibanKey.guardian.modes.get() == [.explicit])
+        #expect(ibanKey.guardian.steps.get().first?.sensitiveFindings.map(\.label) == ["IBAN (EE•• •••• 5685)"])
+        #expect(ibanKey.hands.actions.get().isEmpty)
+
+        // 3) Click Send when the focused field holds an API key.
+        let keySend = SafetyRig(plans: [Plan(steps: [sendClick])]) { $0.approval = .countdown(seconds: 5) }
+        keySend.ax.elements.set([button(1, "Send", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        keySend.ax.value.set("Key: " + ["sk-", "ant-", "api03-1234567890abcdef1234567890"].joined())
+        keySend.guardian.answer.set(false)
+        #expect(await keySend.run(request) == .stopped("Stopped. Nothing sent."))
+        #expect(keySend.guardian.modes.get() == [.explicit])
+        #expect(keySend.guardian.steps.get().first?.sensitiveFindings.map(\.label) == ["API key (sk-a••••)"])
+        #expect(keySend.hands.actions.get().isEmpty)
+    }
+
+    @Test func brainRepliesAndSayStepsMaskSecretsReadFromScreen() async {
+        let rawKey = ["sk-", "ant-", "api03-1234567890abcdef1234567890"].joined()
+        let rawCard = "4111 1111 1111 1111"
+        let rawIBAN = "EE38 2200 2210 2014 5685"
+
+        // Plan.reply with API key + card number read off screen.
+        let replyRig = SafetyRig(plans: [
+            Plan(reply: "Found key \(rawKey) and card \(rawCard) on screen.", steps: []),
+            Plan(reply: "ok", steps: []),
+        ])
+        let outcome = await replyRig.run(request)
+        let expected = "Found key [redacted API key] and card [redacted card ••••1111] on screen."
+        #expect(outcome == .done(expected))
+        let replies = replyRig.events.get().compactMap { if case .reply(let text) = $0 { text } else { nil } }
+        #expect(replies == [expected])
+        for event in replyRig.events.get() {
+            let dump = String(describing: event)
+            #expect(!dump.contains(rawKey), "raw key leaked in event: \(dump)")
+            #expect(!dump.contains(rawCard), "raw card leaked in event: \(dump)")
+        }
+        // Sensitive reply keeps the next task's recap bare.
+        _ = await replyRig.run("next task")
+        #expect(replyRig.brain.requests.get().last?.recent.first?.reply == nil)
+
+        // Say step with IBAN + password assignment.
+        let sayRig = SafetyRig(plans: [
+            Plan(steps: [Step(kind: .say, text: "IBAN \(rawIBAN), password=hunter2")]),
+        ])
+        let sayOutcome = await sayRig.run(request)
+        #expect(sayOutcome == .done("IBAN [redacted IBAN ••••5685], [redacted secret]"))
+        let sayReplies = sayRig.events.get().compactMap { if case .reply(let text) = $0 { text } else { nil } }
+        #expect(sayReplies == ["IBAN [redacted IBAN ••••5685], [redacted secret]"])
+        for event in sayRig.events.get() {
+            let dump = String(describing: event)
+            #expect(!dump.contains(rawIBAN), "raw IBAN leaked in event: \(dump)")
+            #expect(!dump.contains("hunter2"), "raw password leaked in event: \(dump)")
+        }
+
+        // Contingency say-only branch echoing an API key.
+        let blocked = Step(kind: .click, target: "the Export button",
+                           unless: [Contingency(when: "a key dialog is shown",
+                                                steps: [Step(kind: .say, text: "Screen shows \(rawKey)")])])
+        let branchRig = SafetyRig(reflexes: ScriptedReflexes { ask, obs, _ in
+            ask.target != nil ? .screen(obs, .dialog, visible: 0.1) : .done(obs)
+        }, plans: [Plan(steps: [blocked]), Plan(reply: nil, steps: [])])
+        _ = await branchRig.run(request)
+        let branchReplies = branchRig.events.get().compactMap { if case .reply(let text) = $0 { text } else { nil } }
+        #expect(branchReplies == ["Screen shows [redacted API key]"])
+    }
+}
