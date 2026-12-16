@@ -32,6 +32,7 @@ import enum SuperdiveCore.StandingRuleCommand
 import enum SuperdiveCore.StandingRuleGrammar
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
+import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.TypedTexts
 
 /// Runs real tasks: bridges the HUD to the Pilot over the real adapters (`Services`), as the CLI's `run` does.
@@ -120,6 +121,7 @@ final class LiveSessionController: SessionController {
     /// Why computer audio went off although it was turned on, for Settings.
     var computerAudioProblem: String? { listener.computerAudioProblem }
     @ObservationIgnored private(set) var reviewPlace: ReviewPlace?
+    private(set) var foregroundRequest: ForegroundRequest?
     var frontApp: String? { userApp?.localizedName }
     private(set) var notice: String?
 
@@ -203,6 +205,8 @@ final class LiveSessionController: SessionController {
         let step: Step
         /// The app in front when the Pilot asked.
         let app: NSRunningApplication?
+        /// Non-nil when this review is an explicit bring-forward request (`ActionGuard.allowForeground`).
+        var foreground: ForegroundRequest? = nil
     }
 
     /// `audioFile` (`--audio-file`) stands in for the microphone.
@@ -248,6 +252,9 @@ final class LiveSessionController: SessionController {
         listener.onSoundTrigger = { [weak self] match in self?.soundTriggered(match) }
         gate.onResolve = { [weak self] number in
             Task { @MainActor in self?.reviewEnded(number) }
+        }
+        gate.onBringForward = { [weak self] number, request in
+            Task { @MainActor in self?.bringForwardAsked(number: number, request: request) }
         }
         screenLock.onLock = { [weak self] in self?.screenLocked() }
         screenLock.onUnlock = { [weak self] in self?.screenUnlocked() }
@@ -375,6 +382,20 @@ final class LiveSessionController: SessionController {
     func retry() {
         guard let original = request, runner == nil || stopping else { return }
         startTask(original, corrections: corrections, replacing: runner, sessionKind: .appRetry)
+    }
+
+    func showBackgroundApp(_ target: TargetWindow) {
+        let app: NSRunningApplication?
+        if target.app.pid > 0, let byPID = NSRunningApplication(processIdentifier: target.app.pid), !byPID.isTerminated {
+            app = byPID
+        } else if let bundleID = target.app.bundleID {
+            app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first { !$0.isTerminated }
+        } else {
+            app = nil
+        }
+        guard let app else { return }
+        NSApp.yieldActivation(to: app)
+        app.activate()
     }
 
     /// Talk. During a task the HUD has already paused it (push to talk), or not (the open mic), and the sentence is a
@@ -530,6 +551,7 @@ final class LiveSessionController: SessionController {
         let reshown = reviewReshown
         review = nil
         countdownReview = nil
+        foregroundRequest = nil
         reviewHeld = false
         reviewReshown = nil
         updateMonitor()
@@ -859,9 +881,24 @@ final class LiveSessionController: SessionController {
     private func clearReview() {
         review = nil
         countdownReview = nil
+        foregroundRequest = nil
         reviewHeld = false
         reviewReshown = nil
         updateMonitor()
+    }
+
+    /// The Pilot asked `allowForeground(step, app, reason)`: show the explicit bring-forward card with no countdown.
+    private func bringForwardAsked(number: Int, request: ForegroundRequest) {
+        guard !relay.fromReplacedRun, gate.isPending(request: number) else { return }
+        reviewPlace = nil
+        confirmMode = .explicit
+        foregroundRequest = request
+        review = ShownReview(number: number, step: request.step, app: nil, foreground: request)
+        countdownReview = nil
+        reviewHeld = false
+        reviewReshown = nil
+        updateMonitor()
+        continuation.yield(.state(.confirming))
     }
 
     private func endReview() {
@@ -906,8 +943,13 @@ final class LiveSessionController: SessionController {
         confirmMode = .explicit
         updateMonitor()
         // Straight to the HUD: the relay and the watch have seen this review already.
-        continuation.yield(.confirm(held.step))
-        continuation.yield(.state(.confirming))
+        if let foreground = held.foreground {
+            foregroundRequest = foreground
+            continuation.yield(.state(.confirming))
+        } else {
+            continuation.yield(.confirm(held.step))
+            continuation.yield(.state(.confirming))
+        }
     }
 
     /// The user took over (on the tap thread, which has already asked the Pilot to pause and engaged the brake), or gave

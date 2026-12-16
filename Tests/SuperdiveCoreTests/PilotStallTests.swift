@@ -236,15 +236,16 @@ private struct SlowOneShotBrain: Brain {
         let limit = Starved.lag
         let rig = PilotRig(brain: brain) { $0.timeLimit = limit }
         let pilot = rig.pilot
-        rig.hands.onPerform.set { action in
-            guard action == pressed("cmd+a") else { return }
-            Task {
-                await pilot.pause()
-                try? await Task.sleep(for: limit + .milliseconds(250))
-                more.open()
-                await pilot.resume()
-            }
+        let events = rig.events
+        let paused = Task {
+            let settled = await Starved.eventually { events.get().contains(.stepFinished(index: 0)) }
+            guard settled else { return }
+            await pilot.pause()
+            try? await Task.sleep(for: limit + .milliseconds(250))
+            more.open()
+            await pilot.resume()
         }
+        defer { paused.cancel() }
         #expect(await run(rig) == .done(nil))
         #expect(rig.hands.actions.get() == [pressed("cmd+a"), pressed("cmd+b")])
     }
@@ -486,6 +487,9 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.sensitiveApps = ["com.example.vault"]
         custom.slowTypingApps = ["com.example.slow"]
         custom.privateBackgroundClicksEnabled = true
+        custom.backgroundModeEnabled = true
+        custom.allowPrivateBackgroundClicks = true
+        custom.alwaysInFrontApps = ["com.example.front"]
         // Every setting differs from its default, so a key the decoder forgets shows up as a mismatch.
         for (changed, original) in zip(Mirror(reflecting: custom).children, Mirror(reflecting: PilotSettings()).children) {
             #expect(String(describing: changed.value) != String(describing: original.value),
@@ -497,12 +501,18 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         var older = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         older.removeValue(forKey: "turnStallTimeout")
         older.removeValue(forKey: "privateBackgroundClicksEnabled")
+        older.removeValue(forKey: "backgroundModeEnabled")
+        older.removeValue(forKey: "allowPrivateBackgroundClicks")
+        older.removeValue(forKey: "alwaysInFrontApps")
         older.removeValue(forKey: "maxTurns")
         older.removeValue(forKey: "runningReminder")
         let decoded = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
         var expected = custom
         expected.turnStallTimeout = .seconds(30)
         expected.privateBackgroundClicksEnabled = false
+        expected.backgroundModeEnabled = false
+        expected.allowPrivateBackgroundClicks = false
+        expected.alwaysInFrontApps = []
         expected.maxTurns = 20
         expected.runningReminder = .seconds(300)
         #expect(decoded == expected)

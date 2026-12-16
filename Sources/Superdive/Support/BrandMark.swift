@@ -226,6 +226,18 @@ enum BrandMark {
         return Facet.path(gap: Double(seam) / k, scale: k) { CGPoint(x: dx + $0.x * k, y: dy + $0.y * k) }
     }
 
+    /// The Facet pointer `height` points tall with its tip at `tip` (y down), split down its spine by a seam `seam`
+    /// points wide: the drawn background agent cursor. Pure geometry, so SwiftUI shapes can draw it off the main thread.
+    nonisolated static func agentCursorPath(tip: CGPoint = .zero, height: CGFloat = 24, seam: CGFloat = 1.4) -> NSBezierPath {
+        let outline: [CGPoint] = Facet.corners(gap: 0).map { Facet.screen($0.u, $0.v) }
+        let ys: [CGFloat] = outline.map(\.y)
+        let minY = ys.min() ?? 0, maxY = ys.max() ?? 1
+        let span = maxY - minY
+        guard height > 0, span > 0 else { return NSBezierPath() }
+        let k = Double(height / span)
+        return Facet.path(gap: Double(seam) / k, scale: k) { CGPoint(x: tip.x + $0.x * k, y: tip.y + $0.y * k) }
+    }
+
     /// Places the pointer (units to points) centred in `rect`, and the points per unit. The icon family makes the
     /// rounded outline 0.585 of the tile tall; measured here by its corners (a little taller than its fillets), that is
     /// 0.6.
