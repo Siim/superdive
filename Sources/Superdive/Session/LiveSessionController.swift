@@ -14,6 +14,7 @@ import class SuperdiveCore.URLSessionTransport
 import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.Grammar
 import protocol SuperdiveCore.HarnessBrain
 import protocol SuperdiveCore.Overhearing
 import enum SuperdiveCore.Outcome
@@ -22,6 +23,9 @@ import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.ServiceSettings
+import struct SuperdiveCore.SoundTriggerMatch
+import enum SuperdiveCore.StandingRuleCommand
+import enum SuperdiveCore.StandingRuleGrammar
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
 import struct SuperdiveCore.TypedTexts
@@ -229,6 +233,11 @@ final class LiveSessionController: SessionController {
         }
         listener.onSystemStop = { [weak self] in self?.voice.cutOff() }
         listener.onProblem = { [weak self] problem in self?.voiceFailed(problem) }
+        listener.frontmostApp = { [weak self] in
+            let app = self?.frontmostUserApp()
+            return (app?.localizedName, app?.bundleIdentifier)
+        }
+        listener.onSoundTrigger = { [weak self] match in self?.soundTriggered(match) }
         gate.onResolve = { [weak self] number in
             Task { @MainActor in self?.reviewEnded(number) }
         }
@@ -250,6 +259,11 @@ final class LiveSessionController: SessionController {
             _ = self.settings.app.listenToComputerAudio
             self.listener.syncComputerAudio()
         }
+        observeChanges { [weak self] in
+            guard let self else { return }
+            _ = self.settings.soundTriggers
+            self.listener.syncSoundTriggers()
+        }
         // Escape twice stops at every moment, also while the user talks a request in.
         observeChanges { [weak self] in
             guard let self else { return }
@@ -264,11 +278,47 @@ final class LiveSessionController: SessionController {
     func submit(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if runner == nil, let ruleCommand = Grammar.parseStandingRule(text) {
+            handleStandingRule(ruleCommand, requested: text)
+            return
+        }
         if runner != nil, !stopping, request != nil {
             correct(text, staysPaused: false)
         } else {
             startTask(text, corrections: [], replacing: runner)
         }
+    }
+
+    /// Applies a standing sound-trigger rule command ("when I snap, send the draft", "list sound rules", etc.)
+    /// deterministically without starting screen capture or the Brain.
+    private func handleStandingRule(_ command: StandingRuleCommand, requested: String) {
+        dropUnusedPlanAhead()
+        var updated = settings.soundTriggers
+        let reply = StandingRuleGrammar.apply(
+            command,
+            to: &updated.standingRules,
+            soundTriggersEnabled: updated.soundTriggersEnabled
+        )
+        if updated != settings.soundTriggers {
+            settings.soundTriggers = updated
+        }
+        listener.syncSoundTriggers()
+        request = requested
+        corrections = []
+        tasksStarted += 1
+        voice.taskEnded(.stopped(""), stopping: true)
+        continuation.yield(.state(.routing))
+        continuation.yield(.reply(reply))
+        continuation.yield(.state(.done))
+        continuation.yield(.outcome(.done(reply)))
+    }
+
+    /// Runs a matched standing sound-trigger rule through the normal Pilot + ActionGuard + SafetyRules pipeline.
+    private func soundTriggered(_ match: SoundTriggerMatch) {
+        guard runner == nil, !reviewWaiting, !voice.checking, !ScreenLock.isLocked() else { return }
+        let command = match.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty, Grammar.parseStandingRule(command) == nil else { return }
+        startTask(command, corrections: [], replacing: nil)
     }
 
     /// Restarts the running task with `text` as its newest correction. `staysPaused`: the user has paused the task (took
@@ -1169,6 +1219,7 @@ final class LiveSessionController: SessionController {
         // Without a Jev key the request can't run, so the Brain isn't asked for nothing. The Pilot plans only partials
         // of 3 words or more: capture doesn't start for less.
         guard runner == nil, let engine, engine.config.jevKey != nil,
+              Grammar.parseStandingRule(partial) == nil,
               partial.split(whereSeparator: \.isWhitespace).count >= 3 else { return }
         planningAhead = true
         engine.eyes.beginEarly()

@@ -333,7 +333,8 @@ public actor Pilot {
         let began = ContinuousClock.now
 
         let apps = await ports.apps.appNames()
-        guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil else { return }
+        guard !superseded(), Grammar.parse(trimmed, apps: apps) == nil,
+              Grammar.parseStandingRule(trimmed) == nil else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
         guard let (observation, place) = await brainObservation(after: nil, detail: .look) else { return }

@@ -61,6 +61,12 @@ public enum Grammar {
         return nil
     }
 
+    /// Deterministic parser for standing sound-trigger rule commands
+    /// (e.g. "when I snap, send the draft", "list sound rules", "remove snap rule").
+    public static func parseStandingRule(_ request: String) -> StandingRuleCommand? {
+        StandingRuleGrammar.parse(request)
+    }
+
     // MARK: - Pieces
 
     /// "type hello" / "type: hello" / write "hello" — exact words only.
