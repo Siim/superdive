@@ -114,12 +114,14 @@ import Testing
             + "doesn't say)"))
     }
 
-    /// Pilot.typeStep checks a doneWhen on screen; only a typing step without one has the field's value read, and never
-    /// for text with a line break.
+    /// Pilot.typeStep checks a doneWhen on screen; only a typing step without one has the field's value read, where it
+    /// can be read and either the text has no line break or it is typed into Apple Mail's multi-line compose body.
     @Test func theSafetyPageSaysWhenTypedTextIsCheckedAgainstTheField() throws {
         let safety = try read("docs/safety.md")
         #expect(safety.contains("A typing step that doesn't say what should show has the field's value checked for the "
-            + "text instead, where it can be read and the text has no line break."))
+            + "text instead, where it can be read and either the text has no line break or it is typed into Apple "
+            + "Mail's compose body."))
+        #expect(safety.contains("typing line breaks into Apple Mail's own multi-line compose body"))
         #expect(!safety.contains("typed text is checked against the field's value where it can be read"))
     }
 

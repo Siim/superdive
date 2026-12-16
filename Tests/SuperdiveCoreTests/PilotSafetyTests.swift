@@ -18,16 +18,26 @@ private final class CuttingHands: Hands, @unchecked Sendable {
     }
 }
 
-/// `FakeAccessibility` that also answers how many items the focused view has selected.
+/// `FakeAccessibility` that also answers how many items the focused view has selected and observes focus reads.
 private final class SelectingAccessibility: Accessibility, @unchecked Sendable {
     let base = FakeAccessibility()
     let selected = Locked<Int?>(nil)
+    let focusedReads = Locked(0)
+    let focusedValueReads = Locked(0)
+    let onFocusedElement = Locked<@Sendable (Int) -> Void>({ _ in })
 
     func frontmostApp() async -> AppInfo? { await base.frontmostApp() }
     func actionableElement(at point: CGPoint) async -> UIElement? { await base.actionableElement(at: point) }
     func lookalikes(of element: UIElement) async -> [UIElement] { await base.lookalikes(of: element) }
-    func focusedElement() async -> UIElement? { await base.focusedElement() }
-    func focusedValue() async -> String? { await base.focusedValue() }
+    func focusedElement() async -> UIElement? {
+        let count = focusedReads.mutate { value -> Int in value += 1; return value }
+        onFocusedElement.get()(count)
+        return await base.focusedElement()
+    }
+    func focusedValue() async -> String? {
+        focusedValueReads.mutate { $0 += 1 }
+        return await base.focusedValue()
+    }
     func summary(limit: Int) async -> [UIElement] { await base.summary(limit: limit) }
     func isSecureInputActive() -> Bool { base.isSecureInputActive() }
     func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { await base.labelled(target, near: near) }
@@ -1147,5 +1157,349 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
         #expect(TypingPace.isSlow("com.example.slow", list: ["com.example.slow"]))
         #expect(TypingPace.isSlow("com.example.slow.helper", list: ["com.example.slow"]))
         #expect(!TypingPace.isSlow("com.example.slower", list: ["com.example.slow"]))
+    }
+}
+
+// MARK: - Apple Mail multi-line compose body fast typing (#44)
+
+@Suite struct PilotMailComposeBodyTests {
+    private let mail = AppInfo(name: "Mail", bundleID: "com.apple.mail", pid: 8, ownerBundleID: "com.apple.mail")
+    private let paragraph = "Hi Anna,\n\nAre you free for lunch tomorrow?\n\nBest,\nSiim"
+    private let bodyFrame = CGRect(x: 100, y: 260, width: 620, height: 420)
+
+    private func mailBody(id: Int = 1, role: String = "AXWebArea", label: String? = "Message body",
+                          owner: String? = "com.apple.mail", isEnabled: Bool = true,
+                          subrole: String? = nil) -> UIElement {
+        UIElement(id: id, role: role, subrole: subrole, label: label, frame: bodyFrame,
+                  isEnabled: isEnabled, inWebArea: role == "AXWebArea", ownerBundleID: owner)
+    }
+
+    @Test(arguments: [
+        ("AXWebArea", "Message body"),
+        ("AXWebArea", nil),
+        ("AXTextArea", "Message body"),
+        ("AXTextArea", nil),
+    ] as [(String, String?)])
+    func appleMailComposeBodyTypesMultiLineWithoutACardAndVerifiesValue(role: String, label: String?) async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
+        rig.eyes.app.set(mail)
+        rig.ax.front.set(mail)
+        rig.ax.windowTitle.set("New Message")
+        rig.ax.focused.set(mailBody(role: role, label: label))
+        let readsAtFire = Locked<Int?>(nil)
+        rig.hands.onPerform.set { [value = rig.ax.value, reads = rig.access.focusedReads] action in
+            if case .type(let typed, _) = action {
+                readsAtFire.set(reads.get())
+                value.set(typed)
+            }
+        }
+        let outcome = await rig.run("write Anna an email about lunch tomorrow")
+        #expect(outcome == .done(nil), "\(role) \(label ?? "nil")")
+        #expect(rig.guardian.steps.get().isEmpty, "no Type it? card for Apple Mail compose body")
+        #expect(rig.hands.actions.get() == [.type(paragraph, into: nil)])
+        // Initial drive notePlace (1), brainObservation (2), typeStep initial read (3), pre-fire re-check (4).
+        #expect((readsAtFire.get() ?? 0) >= 4, "re-checked focus right before firing")
+        #expect(rig.access.focusedValueReads.get() == 1, "verified text landed via AXValue")
+    }
+
+    @Test func appleMailComposeBodyReplansWhenAXValueDoesNotShowTheTypedText() async {
+        let rig = SafetyRig(plans: [
+            Plan(steps: [Step(kind: .type, text: paragraph)]),
+            Plan(reply: "Body stayed empty.", steps: []),
+        ])
+        rig.eyes.app.set(mail)
+        rig.ax.front.set(mail)
+        rig.ax.focused.set(mailBody(role: "AXWebArea"))
+        rig.ax.value.set("")
+        let outcome = await rig.run("write Anna an email about lunch tomorrow")
+        #expect(outcome == .done("Body stayed empty."))
+        #expect(rig.guardian.steps.get().isEmpty)
+        #expect(rig.hands.actions.get() == [.type(paragraph, into: nil)], "never typed twice")
+        #expect(rig.access.focusedValueReads.get() == 1)
+        #expect(rig.brain.requests.get().last?.replanReason?.contains("doesn't show the text") == true)
+    }
+
+    @Test func targetedAppleMailComposeBodySkipsCardOnlyWhenFocusAndAllOwnersAreMailBody() async {
+        let body = mailBody(role: "AXWebArea", label: "Message body")
+        let reflexes = ScriptedReflexes { ask, obs, _ in
+            ask.target != nil ? .found(obs, x: 0.41, y: 0.47) : .done(obs)
+        }
+        let ok = SafetyRig(reflexes: reflexes,
+                           plans: [Plan(steps: [Step(kind: .type, target: "the message body", text: paragraph)])])
+        ok.eyes.app.set(mail)
+        ok.ax.front.set(mail)
+        ok.ax.elements.set([body])
+        ok.ax.focused.set(body)
+        ok.ax.windowOwnerAnswer.set { _ in "com.apple.mail" }
+        ok.hands.onPerform.set { [value = ok.ax.value] action in
+            if case .type(let typed, _) = action { value.set(typed) }
+        }
+        #expect(await ok.run("write Anna an email about lunch tomorrow") == .done(nil))
+        #expect(ok.guardian.steps.get().isEmpty)
+        guard case .type(let typed, let into?)? = ok.hands.actions.get().first, ok.hands.actions.get().count == 1 else {
+            Issue.record("expected one targeted type action, got \(ok.hands.actions.get())")
+            return
+        }
+        #expect(typed == paragraph)
+        #expect(abs(into.x - bodyFrame.midX) < 0.5 && abs(into.y - bodyFrame.midY) < 0.5)
+
+        // Fail closed when windowOwner is unknown (nil) or focus is still on Subject.
+        for (name, focused, windowOwner) in [
+            ("unknown window owner", body, nil as String?),
+            ("mixed window owner", body, "com.tinyspeck.slackmacgap"),
+            ("focus still in Subject", UIElement(id: 2, role: "AXTextField", label: "Subject",
+                                                 frame: CGRect(x: 100, y: 180, width: 500, height: 22),
+                                                 ownerBundleID: "com.apple.mail"), "com.apple.mail"),
+        ] {
+            let blocked = SafetyRig(reflexes: reflexes,
+                                    plans: [Plan(steps: [Step(kind: .type, target: "the message body", text: paragraph)])])
+            blocked.eyes.app.set(mail)
+            blocked.ax.front.set(mail)
+            blocked.ax.elements.set([body])
+            blocked.ax.focused.set(focused)
+            blocked.ax.windowOwnerAnswer.set { _ in windowOwner }
+            blocked.guardian.answer.set(false)
+            #expect(await blocked.run("write Anna an email about lunch tomorrow") == .stopped("Stopped. Nothing sent."), "\(name)")
+            #expect(blocked.guardian.steps.get().count == 1, "\(name)")
+            #expect(blocked.hands.actions.get().isEmpty, "\(name)")
+        }
+    }
+
+    @Test func focusShiftingAwayFromAppleMailBodyBeforeTypingNeverBypassesTheGuard() async {
+        let body = mailBody(role: "AXWebArea", label: "Message body")
+        let subject = UIElement(id: 2, role: "AXTextField", label: "Subject",
+                                frame: CGRect(x: 100, y: 180, width: 500, height: 22), ownerBundleID: "com.apple.mail")
+        let toField = UIElement(id: 3, role: "AXTextField", label: "To",
+                                frame: CGRect(x: 100, y: 120, width: 500, height: 22), ownerBundleID: "com.apple.mail")
+        let chrome = AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 9)
+        let gmailBody = UIElement(id: 4, role: "AXWebArea", label: "Message Body", frame: bodyFrame,
+                                  inWebArea: true, ownerBundleID: "com.google.Chrome")
+        let otherBody = mailBody(id: 99, role: "AXWebArea", label: "Message body")
+
+        // Case 1: Focus shifts right before firing (after initial check passed, caught by pre-fire re-check).
+        // On re-plan with focus now in the new field/app, the guard MUST be shown (does not bypass).
+        let shifts: [(String, @Sendable (SafetyRig) -> Void)] = [
+            ("to Subject", { $0.ax.focused.set(subject) }),
+            ("to To field", { $0.ax.focused.set(toField) }),
+            ("to Chrome", { rig in
+                rig.eyes.app.set(chrome)
+                rig.ax.front.set(chrome)
+                rig.ax.focused.set(gmailBody)
+            }),
+            ("to different element identity", { $0.ax.focused.set(otherBody) }),
+            ("to nil focus", { $0.ax.focused.set(nil) }),
+        ]
+        for (name, shift) in shifts {
+            // For shifts onto another Mail compose body (`id: 99`), Plan 1 must abort on the pre-fire re-check and
+            // replan; Plan 2 stops cleanly without typing so we assert Plan 1 never fired. For shifts onto a non-body
+            // control or another app, Plan 2 retries the type step and must ask the Guard.
+            let secondPlan = name == "to different element identity"
+                ? Plan(steps: [])
+                : Plan(steps: [Step(kind: .type, text: paragraph)])
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)]), secondPlan])
+            rig.eyes.app.set(mail)
+            rig.ax.front.set(mail)
+            rig.ax.focused.set(body)
+            rig.guardian.answer.set(false)
+            // Read 1: drive notePlace; Read 2: brainObservation; Read 3: typeStep initial check; Read 4: pre-fire re-check.
+            rig.access.onFocusedElement.set { count in
+                if count == 4 { shift(rig) }
+            }
+            _ = await rig.run("write Anna an email about lunch tomorrow")
+            #expect(rig.hands.actions.get().isEmpty, "never typed after focus shifted \(name)")
+            #expect(rig.brain.requests.get().last?.replanReason == Pilot.driftedReason, "aborted and replanned \(name)")
+            if name != "to different element identity" {
+                #expect(rig.guardian.steps.get().count == 1, "re-plan with shifted focus asks guard \(name)")
+            }
+        }
+
+        // Case 2: Focus shifts while the Brain is planning (before typeStep even evaluates the guard).
+        let planned = Gate(), written = Gate()
+        let streaming = StreamingBrain([[.mark(planned), .hold(written), .step(Step(kind: .type, text: paragraph)), .end()]])
+        let rig = SafetyRig(streaming: streaming)
+        rig.eyes.app.set(mail)
+        rig.ax.front.set(mail)
+        rig.ax.focused.set(body)
+        rig.guardian.answer.set(false)
+        let run = Task { await rig.run("write Anna an email about lunch tomorrow") }
+        await planned.wait()
+        rig.ax.focused.set(subject)
+        written.open()
+        #expect(await run.value == .stopped("Stopped. Nothing sent."))
+        #expect(rig.guardian.steps.get().count == 1, "guard was asked when focus shifted to Subject")
+        #expect(rig.hands.actions.get().isEmpty)
+    }
+
+    @Test func slowTypingInAppleMailBodyStopsIfFocusShiftsMidText() async {
+        let body = mailBody(role: "AXTextArea", label: "Message body")
+        let subject = UIElement(id: 2, role: "AXTextField", label: "Subject",
+                                frame: CGRect(x: 100, y: 180, width: 500, height: 22), ownerBundleID: "com.apple.mail")
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Hi\nBye")]), Plan(steps: [])]) {
+            $0.slowTypingApps = [SafetyRules.mail]
+        }
+        rig.eyes.app.set(mail)
+        rig.ax.front.set(mail)
+        rig.ax.focused.set(body)
+        rig.hands.onPerform.set { [focused = rig.ax.focused] action in
+            if action == .type("i", into: nil) { focused.set(subject) }
+        }
+        _ = await rig.run("write Anna an email about lunch tomorrow")
+        #expect(rig.guardian.steps.get().isEmpty)
+        #expect(rig.hands.actions.get() == [.type("H", into: nil), .type("i", into: nil)], "stopped before newline")
+        #expect(rig.brain.requests.get().last?.replanReason == Pilot.focusMovedMidTextReason)
+    }
+
+    @Test func riskyFlagDestructiveTextAndKeyStepsInAppleMailStillKeepGuards() async {
+        let body = mailBody(role: "AXWebArea", label: "Message body")
+        // Explicit risky flag on step still asks Guard.
+        let risky = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph, risky: true)])])
+        risky.eyes.app.set(mail)
+        risky.ax.front.set(mail)
+        risky.ax.focused.set(body)
+        risky.guardian.answer.set(false)
+        #expect(await risky.run("write Anna an email") == .stopped("Stopped. Nothing sent."))
+        #expect(risky.guardian.steps.get().count == 1)
+        #expect(risky.hands.actions.get().isEmpty)
+
+        // Destructive shell text is still refused outright without a card.
+        let destructive = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: "Hi\nsudo rm -rf /")])])
+        destructive.eyes.app.set(mail)
+        destructive.ax.front.set(mail)
+        destructive.ax.focused.set(body)
+        guard case .failed(let message) = await destructive.run("write Anna an email") else {
+            Issue.record("destructive text not refused")
+            return
+        }
+        #expect(message.hasPrefix("Superdive won't"))
+        #expect(destructive.guardian.steps.get().isEmpty)
+        #expect(destructive.hands.actions.get().isEmpty)
+
+        // Key steps (Return, Cmd+Return, Cmd+Shift+D) in Apple Mail compose body still ask Guard.
+        for keys in ["return", "cmd+return", "cmd+shift+d"] {
+            let keyRig = SafetyRig(plans: [Plan(steps: [Step(kind: .key, keys: keys)])])
+            keyRig.eyes.app.set(mail)
+            keyRig.ax.front.set(mail)
+            keyRig.ax.focused.set(body)
+            keyRig.guardian.answer.set(false)
+            #expect(await keyRig.run("send the email now") == .stopped("Stopped. Nothing sent."), "\(keys)")
+            #expect(keyRig.guardian.steps.get().map(\.keys) == [keys], "\(keys)")
+            #expect(keyRig.hands.actions.get().isEmpty, "\(keys)")
+        }
+    }
+
+    // Negative control 1: Gmail / webmail in ANY browser MUST still ask "Type it?" for line breaks.
+    @Test(arguments: [
+        ("Safari", "com.apple.Safari"),
+        ("Google Chrome", "com.google.Chrome"),
+        ("Arc", "company.thebrowser.Browser"),
+        ("Firefox", "org.mozilla.firefox"),
+        ("Brave Browser", "com.brave.Browser"),
+        ("Microsoft Edge", "com.microsoft.edgemac"),
+    ] as [(String, String)])
+    func gmailInAnyBrowserStillAsksForLineBreaks(name: String, bundleID: String) async {
+        let browser = AppInfo(name: name, bundleID: bundleID, pid: 14, ownerBundleID: bundleID)
+        for role in ["AXWebArea", "AXTextArea"] {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
+            rig.eyes.app.set(browser)
+            rig.ax.front.set(browser)
+            rig.ax.windowTitle.set("Inbox - anna@gmail.com - Gmail")
+            rig.ax.focused.set(UIElement(id: 1, role: role, label: "Message Body", frame: bodyFrame,
+                                         inWebArea: true, ownerBundleID: bundleID))
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("write Anna an email in Gmail") == .stopped("Stopped. Nothing sent."), "\(name) \(role)")
+            #expect(rig.guardian.steps.get().count == 1, "\(name) \(role)")
+            #expect(rig.hands.actions.get().isEmpty, "\(name) \(role)")
+        }
+    }
+
+    // Negative control 2: Apple Mail single-line fields (To, Cc, Bcc, Subject, Search) & non-body controls MUST still ask.
+    @Test(arguments: [
+        ("AXTextField", nil, "To:"),
+        ("AXTokenField", nil, "To recipients"),
+        ("AXComboBox", nil, "To"),
+        ("AXTextField", nil, "Cc:"),
+        ("AXTextField", nil, "Bcc:"),
+        ("AXTextField", nil, "Subject:"),
+        ("AXSearchField", "AXSearchField", "Search"),
+        ("AXTextField", "AXSearchField", "Search Mail"),
+        ("AXButton", nil, "Send"),
+        ("AXMenuItem", nil, "Send"),
+        ("AXTextArea", nil, "To:"),
+        ("AXTextArea", nil, "Subject:"),
+        ("AXTextArea", nil, "Search Mail"),
+    ] as [(String, String?, String?)])
+    func appleMailSingleLineAndNonBodyFieldsStillAskForLineBreaks(role: String, subrole: String?, label: String?) async {
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
+        rig.eyes.app.set(mail)
+        rig.ax.front.set(mail)
+        rig.ax.focused.set(UIElement(id: 1, role: role, subrole: subrole, label: label,
+                                     frame: CGRect(x: 100, y: 120, width: 500, height: 24),
+                                     ownerBundleID: "com.apple.mail"))
+        rig.guardian.answer.set(false)
+        #expect(await rig.run("write Anna an email") == .stopped("Stopped. Nothing sent."), "\(role) \(label ?? "")")
+        #expect(rig.guardian.steps.get().count == 1, "\(role) \(label ?? "")")
+        #expect(rig.hands.actions.get().isEmpty, "\(role) \(label ?? "")")
+    }
+
+    // Negative control 3: Chat apps MUST still ask for line breaks.
+    @Test(arguments: [
+        ("Messages", "com.apple.MobileSMS"),
+        ("Slack", "com.tinyspeck.slackmacgap"),
+        ("Discord", "com.hnc.Discord"),
+        ("WhatsApp", "net.whatsapp.WhatsApp"),
+        ("Telegram", "ru.keepcoder.Telegram"),
+        ("Microsoft Teams", "com.microsoft.teams2"),
+    ] as [(String, String)])
+    func chatAppsStillAskForLineBreaks(name: String, bundleID: String) async {
+        let chat = AppInfo(name: name, bundleID: bundleID, pid: 15, ownerBundleID: bundleID)
+        let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
+        rig.eyes.app.set(chat)
+        rig.ax.front.set(chat)
+        rig.ax.focused.set(UIElement(id: 1, role: "AXTextArea", label: "Message", frame: bodyFrame,
+                                     ownerBundleID: bundleID))
+        rig.guardian.answer.set(false)
+        #expect(await rig.run("message Anna about lunch") == .stopped("Stopped. Nothing sent."), "\(name)")
+        #expect(rig.guardian.steps.get().count == 1, "\(name)")
+        #expect(rig.hands.actions.get().isEmpty, "\(name)")
+    }
+
+    // Negative control 4: Unknown or mixed owners fail closed and MUST still ask.
+    @Test func unknownOrMixedOwnersFailClosedAndStillAsk() async {
+        let cases: [(String, AppInfo, UIElement)] = [
+            ("nil element owner", mail, mailBody(role: "AXWebArea", owner: nil)),
+            ("different element owner", mail, mailBody(role: "AXWebArea", owner: "com.apple.Safari")),
+            ("mail helper frontmost", AppInfo(name: "Mail", bundleID: "com.apple.mail.helper", pid: 8),
+             mailBody(role: "AXWebArea", owner: "com.apple.mail")),
+            ("nil frontmost bundleID", AppInfo(name: "Mail", bundleID: nil, pid: 8),
+             mailBody(role: "AXWebArea", owner: "com.apple.mail")),
+            ("mismatched app ownerBundleID", AppInfo(name: "Mail", bundleID: "com.apple.mail", pid: 8,
+                                                     ownerBundleID: "com.other.host"),
+             mailBody(role: "AXWebArea", owner: "com.apple.mail")),
+            ("disabled body", mail, mailBody(role: "AXWebArea", isEnabled: false)),
+        ]
+        for (name, front, focused) in cases {
+            let rig = SafetyRig(plans: [Plan(steps: [Step(kind: .type, text: paragraph)])])
+            rig.eyes.app.set(front)
+            rig.ax.front.set(front)
+            rig.ax.focused.set(focused)
+            rig.guardian.answer.set(false)
+            #expect(await rig.run("write Anna an email") == .stopped("Stopped. Nothing sent."), "\(name)")
+            #expect(rig.guardian.steps.get().count == 1, "\(name)")
+            #expect(rig.hands.actions.get().isEmpty, "\(name)")
+        }
+    }
+
+    @Test func isAppleMailComposeBodyNormalizesAndFailsClosed() {
+        let normalizedMail = AppInfo(name: "Mail", bundleID: " COM.APPLE.MAIL \n", pid: 8, ownerBundleID: "Com.Apple.Mail")
+        let body = mailBody(role: "AXWebArea", owner: " com.apple.MAIL ")
+        #expect(SafetyRules.isAppleMailComposeBody(app: normalizedMail, field: body,
+                                                   focusOwner: "COM.APPLE.MAIL",
+                                                   owners: ["com.apple.mail", " COM.APPLE.MAIL "]))
+        #expect(!SafetyRules.isAppleMailComposeBody(app: mail, field: body, focusOwner: nil))
+        #expect(!SafetyRules.isAppleMailComposeBody(app: mail, field: body, focusOwner: "com.apple.mail",
+                                                    owners: ["com.apple.mail", nil]))
+        #expect(!SafetyRules.isAppleMailComposeBody(app: mail, field: body, focusOwner: "com.apple.mail",
+                                                    owners: ["com.apple.mail", "com.google.Chrome"]))
+        #expect(!SafetyRules.isAppleMailComposeBody(app: mail, field: nil, focusOwner: "com.apple.mail"))
     }
 }
