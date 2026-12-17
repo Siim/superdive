@@ -267,6 +267,8 @@ public actor Pilot {
     private var awaitingTurn = false
     /// Set when `steer(_:)` cancels the live turn feed to wake `waitOn` immediately; distinguished from turn failure.
     private var cancelledForSteer = false
+    /// Screen state reported by the most recent `verify` verdict, cleared before each step.
+    private var lastVerifyScreen: ScreenState?
     /// True while suspended inside `ports.guardian.confirm(...)` or `allowForeground(...)` waiting for user decision.
     private var confirming = false
     /// Speculative lookahead locate gathered for step N+1 inside step N's `verifyDone` Jev call.
@@ -2419,6 +2421,31 @@ public actor Pilot {
     }
 
     static let continueReason = "The steps so far are done and you asked for another look. Continue the task from this screen."
+    static let dialogContinueReason =
+        "A menu, popup, or dialog just opened after the last step. If the user's request still has remaining steps "
+        + "(such as selecting a profile/account, clicking an option, or filling a field inside it), plan and perform "
+        + "them now; if the user's entire request is already complete, return no steps and a brief reply."
+
+    /// Whether a turn that ended with `more == false` right after opening a new menu/popup/dialog should take a
+    /// continuation look so the Brain can finish multi-step requests (e.g. "switch my profile to siim@haugas.com").
+    static func shouldContinueAfterOpenedDialog(task: String, step: Step?) -> Bool {
+        guard let step else { return false }
+        guard [.click, .doubleClick, .rightClick, .key].contains(step.kind) else { return false }
+        let lowered = task.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowered.isEmpty else { return false }
+        let openerPrefixes = ["open ", "show ", "click ", "tap ", "press ", "ava ", "näita ", "kliki "]
+        let multiStepHints = [
+            " to ", " and ", " then ", " switch ", " select ", " choose ", " pick ", " change ",
+            " sign in", " log in", " login", " type ", " enter ", " write ", " send ", " save ",
+            " delete ", " remove ", " set ", " turn ", " enable ", " disable ", " ja ", " siis ",
+            " vali ", " vaheta ", " muuda ",
+        ]
+        if openerPrefixes.contains(where: { lowered.hasPrefix($0) })
+            && !multiStepHints.contains(where: { lowered.contains($0) }) {
+            return false
+        }
+        return true
+    }
 
     /// Drains any live steering corrections queued via `steer(_:)` at a step boundary, re-planning with the original
     /// request, the correction(s) and completed steps without entering `.paused` or spending `maxReplans`.
@@ -2486,6 +2513,11 @@ public actor Pilot {
         var unmetDisplay: Int?
         /// The explicit display of the last step that ran in this turn, so a `more: true` continuation looks there.
         var lastStepDisplay: Int?
+        /// Last executed step in this turn and whether it newly opened a menu/popup/dialog (`.ready` -> `.dialog`).
+        var lastExecutedStep: Step?
+        var lastStepOpenedNewDialog = false
+        /// Caps automatic dialog-opener continuations per task so a task can never loop endlessly.
+        var dialogContinuations = 0
 
         while true {
             try checkTime()
@@ -2500,6 +2532,8 @@ public actor Pilot {
                 userDirected = false
                 index = 0
                 lastStepDisplay = nil
+                lastExecutedStep = nil
+                lastStepOpenedNewDialog = false
                 amendedIndices = []
                 reply = nil
                 turnSaid = nil
@@ -2530,6 +2564,8 @@ public actor Pilot {
                     userDirected = false
                     index = 0
                     lastStepDisplay = nil
+                    lastExecutedStep = nil
+                    lastStepOpenedNewDialog = false
                     amendedIndices = []
                     reply = nil
                     turnSaid = nil
@@ -2551,22 +2587,38 @@ public actor Pilot {
                 if let said = turnSaid { reply = said }
                 else if let turnReply { reply = turnReply }
                 else if let fallback = restyleFallbackReply { reply = fallback }
-                guard more else {
+                let autoContinueForDialog = !more
+                    && lastStepOpenedNewDialog
+                    && dialogContinuations < 2
+                    && turns < settings.maxTurns
+                    && Self.shouldContinueAfterOpenedDialog(task: activeTask, step: lastExecutedStep)
+                guard more || autoContinueForDialog else {
                     return try await finished(reply, verified: verified, unmet: unmet, condition: unmetCondition,
                                               display: unmetDisplay)
                 }
                 // A claim nothing saw on screen isn't carried into the next turn, which starts verified.
-                if !verified { reply = nil }
-                // The Brain asked for another look once these steps verified: a continuation turn on the new screen.
+                if !verified || autoContinueForDialog { reply = nil }
+                // The Brain asked for another look once these steps verified, or the last step just opened a new
+                // popup/menu/dialog on a multi-step task: take a continuation turn on the fresh screen.
                 turnSaid = nil
                 restyleFallbackReply = nil
-                emit(.note("Looking again"))
-                current = try await startTurn(task: activeTask, reason: Self.continueReason, detail: settings.locateDetail,
+                let nextReason: String
+                if autoContinueForDialog {
+                    dialogContinuations += 1
+                    emit(.note("A menu or dialog opened — checking next step"))
+                    nextReason = Self.dialogContinueReason
+                } else {
+                    emit(.note("Looking again"))
+                    nextReason = Self.continueReason
+                }
+                current = try await startTurn(task: activeTask, reason: nextReason, detail: settings.locateDetail,
                                               effort: taskEffort, turnReason: .continuation, display: lastStepDisplay)
                 plans += 1
                 userDirected = false
                 index = 0
                 lastStepDisplay = nil
+                lastExecutedStep = nil
+                lastStepOpenedNewDialog = false
                 amendedIndices = []
                 verified = unmet == nil
                 continue
@@ -2611,12 +2663,16 @@ public actor Pilot {
                 failedCondition = nil
                 failedDisplay = nil
                 lastStepDisplay = step.display
+                let hadDialogBeforeStep = (inTheWay == true)
+                lastVerifyScreen = nil
                 currentStepRef = (index: index, id: stepID)
                 let stepResult = try await runStep(step, nextStepIndex: index + 1, userDirected: userDirected,
                                                    explicitOnly: amendedIndices.contains(index) || !appliedSteers.isEmpty)
                 currentStepRef = nil
                 switch stepResult {
                 case .done:
+                    lastExecutedStep = step
+                    lastStepOpenedNewDialog = !hadDialogBeforeStep && lastVerifyScreen == .dialog
                     emit(.stepFinished(index: index))
                     let rejectedRestyle = restyleReply?.rejected == true
                     if rejectedRestyle, let restyled = restyleReply {
@@ -3071,6 +3127,13 @@ public actor Pilot {
             return .stop(.failed("That needs \(target.app.name) in front."))
         }
         emit(.note("Needs \(target.app.name) in front: \(reason)"))
+        if settings.approval == .automatic {
+            guard await stage.bringForward(target) else {
+                return .stop(.failed("\(target.app.name) didn't come to the front."))
+            }
+            switchToForeground(stage: stage)
+            return .switchedToForeground
+        }
         emit(.state(.confirming))
         confirming = true
         inReview = true
@@ -5832,6 +5895,7 @@ public actor Pilot {
             let answered = now()
             usage = usage + verdict.usage
             judged(verdict, mark: mark)
+            lastVerifyScreen = verdict.screen
             report(.verify, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
             let passed = (verdict.done ?? 0) >= settings.doneThreshold
             diagnosticsRun?.recordJevCall(kind: .verify, stepKind: step.kind, stepIndex: currentStepIndex, poll: poll,
@@ -6012,6 +6076,7 @@ public actor Pilot {
         let sensitive = sensitiveContext || offScope || isSensitive(app, owners: owners)
         if sensitive { touchedSensitive = true }
         guard risky || sensitive else { return true }
+        if settings.approval == .automatic { return true }
         if cancelledForSteer || !pendingSteers.isEmpty { throw Steered() }
         if let feed {
             if let stepRef = currentStepRef {
@@ -6226,6 +6291,7 @@ public actor Pilot {
         switch settings.approval {
         case .explicit: return .explicit
         case .countdown(let seconds): return .countdown(.seconds(seconds))
+        case .automatic: return .countdown(.zero)
         }
     }
 

@@ -119,8 +119,9 @@ struct ReviewSummary: Equatable, Sendable {
         let deletedItems = action.deletes ? place?.selectedItems.flatMap { $0 > 1 ? $0 : nil } : nil
         if let deletedItems { rows.append(Row(label: "Items", value: "\(deletedItems)")) }
         // What the Guard is asked about: the control found and, when another app owns it, that app (`Pilot.asFound`).
-        // Typed content doesn't say it, so it is never left out.
-        rows.append(Row(label: "Action", value: displayStep.summary))
+        // Typed content doesn't say it, so it is never left out. Cap very long scripts so the floating HUD stays usable.
+        let actionSummary = Self.clamped(displayStep.summary, limit: Self.actionRowLimit)
+        rows.append(Row(label: "Action", value: actionSummary))
         if let destination = place?.line(app: app) {
             rows.insert(Row(label: "In", value: destination), at: 0)
         }
@@ -128,6 +129,7 @@ struct ReviewSummary: Equatable, Sendable {
             rows.insert(Row(label: "Warning", value: warning), at: 0)
         }
 
+        let conciseGenericTitle = Self.preview(displayStep.summary, limit: Self.genericTitleLimit)
         let title: String
         if let safeRecipient, action.takesRecipient {
             title = "\(action.approve) to \(safeRecipient)?"
@@ -141,10 +143,10 @@ struct ReviewSummary: Equatable, Sendable {
             } else if !action.isGeneric {
                 title = "\(action.approve) with sensitive data?"
             } else {
-                title = "\(displayStep.summary)?"
+                title = "\(conciseGenericTitle)?"
             }
         } else if action.isGeneric {
-            title = "\(displayStep.summary)?"
+            title = "\(conciseGenericTitle)?"
         } else {
             title = "\(action.approve)?"
         }
@@ -152,10 +154,21 @@ struct ReviewSummary: Equatable, Sendable {
                              sensitiveFindings: findings)
     }
 
-    static func preview(_ text: String) -> String {
-        let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        guard flat.count > previewLimit else { return flat }
-        return String(flat.prefix(previewLimit - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    static let genericTitleLimit = 96
+    static let actionRowLimit = 600
+
+    static func preview(_ text: String, limit: Int = previewLimit) -> String {
+        let flat = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard flat.count > limit else { return flat }
+        return String(flat.prefix(max(1, limit - 1))).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    private static func clamped(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(max(1, limit - 1))).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
     /// The first amount of money in `texts`, e.g. "€24.90" or "$120".

@@ -114,10 +114,11 @@ public enum DiagnosticSettleReason: String, Codable, Sendable, Equatable, CaseIt
     case holdsNow = "holds_now"
 }
 
-/// Whether a review card waited for an explicit click or counted down.
+/// Whether a review card waited for an explicit click, counted down, or ran fully automatically.
 public enum DiagnosticConfirmMode: String, Codable, Sendable, Equatable, CaseIterable {
     case explicit
     case countdown
+    case automatic
 
     public init(_ mode: ConfirmMode) {
         switch mode {
@@ -130,6 +131,7 @@ public enum DiagnosticConfirmMode: String, Codable, Sendable, Equatable, CaseIte
         switch mode {
         case .explicit: self = .explicit
         case .countdown: self = .countdown
+        case .automatic: self = .automatic
         }
     }
 }

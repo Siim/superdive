@@ -285,6 +285,20 @@ import Testing
         #expect(ReviewSummary.preview(long).count == ReviewSummary.previewLimit)
         #expect(ReviewSummary.preview(long).hasSuffix("…"))
     }
+
+    @Test func longMultilineTerminalScriptKeepsReviewTitleAndActionCompact() {
+        let script = (1...45).map { "echo \"line \($0): drawing cool terminal art ############\"" }.joined(separator: "\n")
+        let step = Step(kind: .type, text: script)
+        let card = ReviewSummary.make(step: step, plan: Plan(steps: [step]), index: 0, app: "Terminal",
+                                      place: ReviewPlace(app: "Terminal"))
+        #expect(!card.title.contains("\n"))
+        #expect(card.title.count <= ReviewSummary.genericTitleLimit + 1)
+        #expect(card.title.hasSuffix("…?"))
+        let actionRow = card.rows.first { $0.label == "Action" }
+        #expect(actionRow != nil)
+        #expect((actionRow?.value.count ?? 0) <= ReviewSummary.actionRowLimit)
+        #expect(actionRow?.value.hasSuffix("…") == true)
+    }
 }
 
 @Suite struct AppUICopyAndShortcutTests {

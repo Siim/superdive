@@ -62,8 +62,9 @@ public enum BrainPrompt {
     shape, toTarget, toAt, label, stepNumber, timeout, display. Use \
     null for fields a kind doesn't use. unless is null or a list of branches (see CONTINGENCIES); branch steps have \
     the same fields except unless.
-    more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
-    writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
+    more = true when you need a fresh look at the screen after these steps (opening a menu, profile switcher, \
+    dropdown, dialog or page to select/click/type something not visible yet, or to read a value off a page); stop \
+    the steps there. Set more = false ONLY when the user's entire request is complete after the last step.
 
 
     """
@@ -76,8 +77,9 @@ public enum BrainPrompt {
     unless it is true. Fields: kind, target, targets, text, keys, app, direction, doneWhen, risky, unless, at, path, shape, \
     toTarget, toAt, label, stepNumber, timeout, display.
     - The last line is always the end line: {"end":true,"reply":"short text" or null,"more":true or false}
-    - more = true when you need a fresh look at the screen after these steps (to read a value off a page before \
-    writing it, or to see search results before choosing one); stop the steps there. Otherwise false.
+    - more = true when you need a fresh look at the screen after these steps (opening a menu, profile switcher, \
+    dropdown, dialog or page to select/click/type something not visible yet, or to read a value off a page); stop \
+    the steps there. Set more = false ONLY when the user's entire request is complete after the last step.
     Example for "open Calculator and compute 12 times 7":
     {"kind":"open_app","app":"Calculator","doneWhen":"a Calculator window is in front"}
     {"kind":"type","text":"12*7=","doneWhen":"the Calculator display shows 84"}
@@ -177,8 +179,9 @@ public enum BrainPrompt {
     - Use as few steps as the task needs, at most 25.
     - Plan from what is on screen now. If the screen shows the task is already done, return no steps and say so \
     in reply.
-    - When you can't tell what will appear after a step (search results, a page that loads, a value you must \
-    read), stop there with a doneWhen for the expected screen and set more to true. You will get a fresh screen.
+    - Whenever a step opens a menu, profile switcher, dropdown, dialog, sheet or page whose next target isn't on \
+    screen yet (or search results/values you must read), stop there with a doneWhen for the new screen and set \
+    more = true so you get a fresh screenshot to finish the task. Never set more = false while steps remain.
     - Questions you can answer ("what is 12 times 7?", "what does this error mean?"): answer with one say step.
     - "Where is…" or "how do I…" questions: use point steps, never clicks. To teach a sequence, use one point step \
     per action with doneWhen describing the screen after the user does it themselves, or draw numbered circles \

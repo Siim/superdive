@@ -762,6 +762,8 @@ struct ReviewCard: View {
                 Text(review.title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HUDColor.foreground)
+                    .lineLimit(3)
+                    .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
                 if let preview = model.previewImage {
                     Image(nsImage: preview)
@@ -773,22 +775,27 @@ struct ReviewCard: View {
                             .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
                         .accessibilityLabel("Preview of the background window")
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(review.rows) { row in
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(row.label)
-                                .font(.system(size: 11.5, weight: row.emphasized ? .semibold : .regular))
-                                .foregroundStyle(row.emphasized ? HUDColor.warn : HUDColor.muted)
-                            Text(row.value)
-                                .font(.system(size: 12.5, weight: row.emphasized ? .medium : .regular))
-                                .foregroundStyle(row.emphasized ? HUDColor.warn : HUDColor.foreground)
-                                .lineLimit(4)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(review.rows) { row in
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(row.label)
+                                    .font(.system(size: 11.5, weight: row.emphasized ? .semibold : .regular))
+                                    .foregroundStyle(row.emphasized ? HUDColor.warn : HUDColor.muted)
+                                Text(row.value)
+                                    .font(.system(size: 12.5, weight: row.emphasized ? .medium : .regular))
+                                    .foregroundStyle(row.emphasized ? HUDColor.warn : HUDColor.foreground)
+                                    .lineLimit(6)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            .accessibilityElement(children: .combine)
                         }
-                        .accessibilityElement(children: .combine)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxHeight: 200)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.05)))
@@ -801,6 +808,7 @@ struct ReviewCard: View {
                     Text(notice)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(HUDColor.warn)
+                        .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityLabel(notice)
                 }

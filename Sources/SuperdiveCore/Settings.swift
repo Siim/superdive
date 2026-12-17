@@ -7,6 +7,9 @@ public enum ApprovalMode: Sendable, Equatable, Codable {
     /// Risky steps go ahead after a countdown unless cancelled. Never used for steps first seen in a re-plan,
     /// in sensitive apps, for payments, for new recipients, or for deleting several items.
     case countdown(seconds: Int)
+    /// Fully automated mode: execute actions immediately without showing confirmation dialogs (hard catastrophic
+    /// safety refusals and macOS system password prompts still apply).
+    case automatic
 
     /// The Skydive-style default countdown for first-plan risky steps in non-sensitive apps (G11).
     public static let defaultCountdownSeconds = 5

@@ -80,6 +80,7 @@ struct FeedbackReport: Equatable {
         switch pilot.approval {
         case .explicit: approval = "ask every time"
         case .countdown(let seconds): approval = "countdown \(seconds) s"
+        case .automatic: approval = "never ask (automatic)"
         }
         func onOff(_ value: Bool) -> String { value ? "on" : "off" }
         // Free text fields: a private model id or a pasted key never goes in the link.

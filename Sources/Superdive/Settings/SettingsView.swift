@@ -389,12 +389,34 @@ struct SettingsView: View {
 
     // MARK: Control
 
-    private var approvalIsCountdown: Binding<Bool> {
+    private enum ApprovalChoice: Hashable {
+        case explicit
+        case countdown
+        case automatic
+    }
+
+    private var approvalChoice: Binding<ApprovalChoice> {
         Binding(get: {
-            if case .countdown = settings.pilot.approval { return true }
-            return false
-        }, set: { countdown in
-            settings.pilot.approval = countdown ? .countdown(seconds: ApprovalMode.defaultCountdownSeconds) : .explicit
+            switch settings.pilot.approval {
+            case .explicit: .explicit
+            case .countdown: .countdown
+            case .automatic: .automatic
+            }
+        }, set: { choice in
+            switch choice {
+            case .explicit:
+                settings.pilot.approval = .explicit
+            case .countdown:
+                let seconds: Int
+                if case .countdown(let existing) = settings.pilot.approval {
+                    seconds = existing
+                } else {
+                    seconds = ApprovalMode.defaultCountdownSeconds
+                }
+                settings.pilot.approval = .countdown(seconds: seconds)
+            case .automatic:
+                settings.pilot.approval = .automatic
+            }
         })
     }
 
@@ -405,14 +427,26 @@ struct SettingsView: View {
         }, set: { settings.pilot.approval = .countdown(seconds: $0) })
     }
 
+    private var approvalFooterText: String {
+        switch settings.pilot.approval {
+        case .explicit:
+            "Superdive shows what it's about to do and waits for you. Return never approves."
+        case .countdown:
+            "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, sensitive data, off-scope actions, deleting several files, Terminal, password managers and System Settings always ask."
+        case .automatic:
+            "Superdive acts immediately with no confirmation dialogs (including Terminal, Gmail, sending, deleting, and bringing background apps forward). Catastrophic shell wipes and macOS password prompts are still blocked."
+        }
+    }
+
     private var controlSection: some View {
         Section {
-            Picker("Before sending, deleting, paying or posting", selection: approvalIsCountdown) {
-                Text("Ask me every time").tag(false)
-                Text("Count down, then go ahead").tag(true)
+            Picker("Before sending, deleting, paying or posting", selection: approvalChoice) {
+                Text("Ask me every time").tag(ApprovalChoice.explicit)
+                Text("Count down, then go ahead").tag(ApprovalChoice.countdown)
+                Text("Never ask (fully automatic)").tag(ApprovalChoice.automatic)
             }
             .pickerStyle(.radioGroup)
-            if approvalIsCountdown.wrappedValue {
+            if approvalChoice.wrappedValue == .countdown {
                 Stepper(value: countdownSeconds, in: 3...30) {
                     LabeledContent("Countdown", value: "\(countdownSeconds.wrappedValue) s")
                 }
@@ -432,9 +466,7 @@ struct SettingsView: View {
         } header: {
             Text("Staying in control")
         } footer: {
-            Text(approvalIsCountdown.wrappedValue
-                 ? "Escape, Cancel or touching the mouse stops the countdown. Payments, new recipients, sensitive data, off-scope actions, deleting several files, Terminal, password managers and System Settings always ask."
-                 : "Superdive shows what it's about to do and waits for you. Return never approves.")
+            Text(approvalFooterText)
         }
     }
 

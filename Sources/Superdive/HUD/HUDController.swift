@@ -211,7 +211,11 @@ final class HUDController {
     private func place(animated: Bool) {
         // Mid-drag the panel stays under the pointer; it snaps into place once let go.
         guard !dragging, let visibleFrame = (screen ?? screenWithPointer())?.visibleFrame else { return }
-        let frame = model.panelFrame(size: contentSize, visible: visibleFrame, edge: edge)
+        let clampedSize = CGSize(
+            width: contentSize.width,
+            height: min(contentSize.height, max(200, visibleFrame.height - 96))
+        )
+        let frame = model.panelFrame(size: clampedSize, visible: visibleFrame, edge: edge)
         settingFrame = true
         panel.setFrame(frame, display: true, animate: animated)
         settingFrame = false

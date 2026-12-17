@@ -428,6 +428,7 @@ final class DemoSessionController: SessionController {
         confirmMode = switch approvalMode() {
         case .explicit: .explicit
         case .countdown(let seconds): .countdown(.seconds(seconds))
+        case .automatic: .countdown(.seconds(ApprovalMode.defaultCountdownSeconds))
         }
         answer = nil
         emit(.state(.confirming))
