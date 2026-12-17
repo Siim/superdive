@@ -251,9 +251,9 @@ private struct StubReflexes: Reflexes {
     }
 
     @Test func settingsAndStartupPolicySupportGroqWithoutAffectingDefaults() throws {
-        // Default remains .localMLX
+        // Default is Jev Cloud (fastest & highest-accuracy backend)
         let defaults = LocalVisionSettings()
-        #expect(defaults.backend == .localMLX)
+        #expect(defaults.backend == .jev)
         #expect(defaults.groqModel == LocalVisionSettings.defaultGroqModel)
 
         // Legacy JSON without groqModel decodes cleanly with defaultGroqModel

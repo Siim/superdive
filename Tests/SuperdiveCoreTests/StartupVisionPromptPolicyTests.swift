@@ -5,8 +5,17 @@ import Testing
 @Suite struct StartupVisionPromptPolicyTests {
     // MARK: - shouldShowPrompt
 
-    @Test func shouldShowPromptForDefaultLocalMLXWhenModelsMissing() {
-        let settings = LocalVisionSettings()
+    @Test func shouldShowPromptForLocalMLXWhenModelsMissingAndSuppressesForDefaultJev() {
+        #expect(
+            StartupVisionPromptPolicy.shouldShowPrompt(
+                settings: LocalVisionSettings(),
+                installedModelIDs: [],
+                isDemo: false,
+                hasCLIRun: false,
+                explicitWindow: nil
+            ) == false
+        )
+        let settings = LocalVisionSettings(backend: .localMLX)
         #expect(
             StartupVisionPromptPolicy.shouldShowPrompt(
                 settings: settings,
@@ -19,7 +28,7 @@ import Testing
     }
 
     @Test func shouldShowPromptSuppressesForDemoCLIRunAndExplicitWindow() {
-        let settings = LocalVisionSettings()
+        let settings = LocalVisionSettings(backend: .localMLX)
 
         #expect(
             StartupVisionPromptPolicy.shouldShowPrompt(
@@ -93,7 +102,7 @@ import Testing
     }
 
     @Test func shouldShowPromptSuppressesWhenDismissed() {
-        let settings = LocalVisionSettings(dismissedStartupDownloadPrompt: true)
+        let settings = LocalVisionSettings(backend: .localMLX, dismissedStartupDownloadPrompt: true)
         #expect(
             StartupVisionPromptPolicy.shouldShowPrompt(
                 settings: settings,

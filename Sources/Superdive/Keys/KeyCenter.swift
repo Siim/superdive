@@ -14,7 +14,7 @@ extension KeyKind {
 
     var purpose: String {
         switch self {
-        case .jev: "Optional cloud vision fallback (not needed when using Built-in Local MLX, Ollama, or Groq)."
+        case .jev: "Fastest cloud vision & click grounding (default, ~200 ms). Optional if using Groq, Built-in Local MLX, or Ollama."
         case .elevenLabs: "Turns your voice into text with Scribe. Needed for voice."
         case .groq: "Optional ultra-fast cloud vision & fast planner (qwen3.8-27b on Groq LPUs)."
         }

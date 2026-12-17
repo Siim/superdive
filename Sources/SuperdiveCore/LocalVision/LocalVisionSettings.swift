@@ -198,7 +198,7 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
     ]
     public static let defaultUnknownModelBytes: Int64 = 3_000_000_000
 
-    public var backend: ReflexBackend = .localMLX
+    public var backend: ReflexBackend = .jev
     public var mlxProfile: LocalMLXProfile = .unified
     public var unifiedModelID: String = LocalVisionModelPreset.qwen3VL4B.id
     public var turboReflexModelID: String = LocalVisionModelPreset.gemma4E2B.id
@@ -211,7 +211,7 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
     public var dismissedStartupDownloadPrompt: Bool = false
 
     public init(
-        backend: ReflexBackend = .localMLX,
+        backend: ReflexBackend = .jev,
         mlxProfile: LocalMLXProfile = .unified,
         unifiedModelID: String = LocalVisionModelPreset.qwen3VL4B.id,
         turboReflexModelID: String = LocalVisionModelPreset.gemma4E2B.id,

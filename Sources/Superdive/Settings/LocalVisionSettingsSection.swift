@@ -669,7 +669,7 @@ struct LocalVisionSettingsSection: View {
     // MARK: - Derived State & Formatting
 
     private var availableBackends: [ReflexBackend] {
-        [.localMLX, .ollama, .groq, .jev]
+        [.jev, .groq, .localMLX, .ollama]
     }
 
     private var availableMLXProfiles: [LocalMLXProfile] {

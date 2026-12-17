@@ -86,9 +86,9 @@ import SuperdiveCore
 
     // MARK: - Defaults & Codable
 
-    @Test func defaultsMatchRecommendedUnifiedLocalMLXSetup() {
+    @Test func defaultsMatchRecommendedJevCloudPlusOCRSetup() {
         let settings = LocalVisionSettings()
-        #expect(settings.backend == .localMLX)
+        #expect(settings.backend == .jev)
         #expect(settings.mlxProfile == .unified)
         #expect(settings.unifiedModelID == LocalVisionModelPreset.qwen3VL4B.id)
         #expect(settings.turboReflexModelID == LocalVisionModelPreset.gemma4E2B.id)
@@ -97,13 +97,18 @@ import SuperdiveCore
         #expect(settings.visionOCREnabled == true)
         #expect(settings.ollamaBaseURL == "http://127.0.0.1:11434")
         #expect(settings.ollamaModel == "qwen3-vl:4b")
+        #expect(settings.groqModel == LocalVisionSettings.defaultGroqModel)
         #expect(settings.dismissedStartupDownloadPrompt == false)
 
         #expect(settings.activeReflexModelID == LocalVisionModelPreset.qwen3VL4B.id)
         #expect(settings.activeGroundingModelID == LocalVisionModelPreset.qwen3VL4B.id)
-        #expect(settings.requiredMLXModelIDs == [LocalVisionModelPreset.qwen3VL4B.id])
-        #expect(settings.estimatedDownloadBytes == 2_600_000_000)
+        #expect(settings.requiredMLXModelIDs.isEmpty)
+        #expect(settings.estimatedDownloadBytes == 0)
         #expect(settings.normalizedOllamaURL?.absoluteString == "http://127.0.0.1:11434")
+
+        let localMLX = LocalVisionSettings(backend: .localMLX)
+        #expect(localMLX.requiredMLXModelIDs == [LocalVisionModelPreset.qwen3VL4B.id])
+        #expect(localMLX.estimatedDownloadBytes == 2_600_000_000)
     }
 
     @Test func codableRoundTripPreservesAllFields() throws {
@@ -163,7 +168,7 @@ import SuperdiveCore
         }
         """
         let fromCorrupt = try JSONDecoder().decode(LocalVisionSettings.self, from: Data(corruptJSON.utf8))
-        #expect(fromCorrupt.backend == .localMLX)
+        #expect(fromCorrupt.backend == .jev)
         #expect(fromCorrupt.mlxProfile == .unified)
         #expect(fromCorrupt.unifiedModelID == LocalVisionModelPreset.qwen3VL4B.id)
         #expect(fromCorrupt.turboReflexModelID == LocalVisionModelPreset.gemma4E2B.id)

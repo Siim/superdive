@@ -138,15 +138,15 @@ struct SetupView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text("On-Device Vision (Apple Silicon)").font(.body.weight(.medium))
-                    Text("Recommended")
+                    Text("Vision & Reflexes").font(.body.weight(.medium))
+                    Text(local.backend == .jev ? "Fastest" : "Optional offline")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(.quaternary))
                 }
-                Text("Runs completely locally on your Mac's GPU with zero cloud fees or API keys.")
+                Text("Defaults to Jev Cloud (~200 ms) + on-device Apple Vision OCR. Groq, Local MLX, and Ollama remain available in Settings.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
