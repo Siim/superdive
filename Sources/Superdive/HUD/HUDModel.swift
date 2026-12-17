@@ -494,8 +494,8 @@ final class HUDModel {
         switch phase {
         // At rest: the ring while the open mic listens on through a stop or a plain Done.
         case .idle: return session.notice == nil ? (session.micLive ? .listening : .idle) : nil
-        case .stopped: return session.micLive ? .listening : .idle
-        case .done: return reply == nil ? (session.micLive ? .listening : .idle) : nil
+        case .stopped: return session.notice == nil ? (session.micLive ? .listening : .idle) : nil
+        case .done: return (reply == nil && session.notice == nil) ? (session.micLive ? .listening : .idle) : nil
         case .listening:
             // A notice (a sentence that went unheard) shows the panel, as on a pause.
             guard !isTaskActive, !session.hasTask, session.notice == nil else { return nil }
@@ -634,10 +634,12 @@ final class HUDModel {
         case .teach:
             return teachLabel ?? HUDCopy.yourTurn
         case .done:
+            if let notice = session.notice { return notice }
             return reply != nil ? "Answer" : outcomeText
         case .failed:
             return outcomeText
         case .stopped:
+            if let notice = session.notice { return notice }
             let text = outcomeText
             return text.isEmpty ? "Stopped." : text
         }

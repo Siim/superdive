@@ -33,6 +33,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var autoResumeSeconds = AutoResume.defaultSeconds
     /// How the microphone listens. Open mic by default; wake phrase and push to talk are for calls and noisy rooms.
     var voiceMode: VoiceMode = .openMic
+    /// Open mic only: ask Jev whether each utterance was said to Superdive before acting. Turn off when working solo
+    /// at a quiet desk to respond to every spoken sentence immediately without side-talk filtering.
+    var filterSideTalk = true
     /// Scribe's `language_code`: "" follows the system language, "auto" lets Scribe detect it, else an ISO 639-1 code.
     var voiceLanguage = ""
     /// Optional second language for Scribe v3 Live (`secondary_languages`): "" means none, else an ISO 639-1 code.
@@ -67,7 +70,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         /// Legacy key from builds before `ActionSpeed`: migrated on decode when `actionSpeed` is absent.
         case cursorSpeed
         case listenToComputerAudio, talkShortcut, typeShortcut, showDebugStrip
-        case autoResume, autoResumeSeconds, voiceMode, voiceLanguage, secondaryVoiceLanguage
+        case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
         case customInstructions, showInDock, panelAnchor, textStyle
         case voiceReply, subtitlesEnabled, t3Code, remoteRelay
     }
@@ -93,6 +96,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         autoResumeSeconds = try container.decodeIfPresent(Int.self, forKey: .autoResumeSeconds) ?? defaults.autoResumeSeconds
         // An unknown mode (from a newer build) falls back to the default rather than losing every preference.
         voiceMode = (try? container.decodeIfPresent(VoiceMode.self, forKey: .voiceMode)) ?? defaults.voiceMode
+        filterSideTalk = try container.decodeIfPresent(Bool.self, forKey: .filterSideTalk) ?? defaults.filterSideTalk
         voiceLanguage = try container.decodeIfPresent(String.self, forKey: .voiceLanguage) ?? defaults.voiceLanguage
         secondaryVoiceLanguage = try container.decodeIfPresent(String.self, forKey: .secondaryVoiceLanguage)
             ?? defaults.secondaryVoiceLanguage
@@ -120,6 +124,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(autoResume, forKey: .autoResume)
         try container.encode(autoResumeSeconds, forKey: .autoResumeSeconds)
         try container.encode(voiceMode, forKey: .voiceMode)
+        try container.encode(filterSideTalk, forKey: .filterSideTalk)
         try container.encode(voiceLanguage, forKey: .voiceLanguage)
         try container.encode(secondaryVoiceLanguage, forKey: .secondaryVoiceLanguage)
         try container.encode(customInstructions, forKey: .customInstructions)

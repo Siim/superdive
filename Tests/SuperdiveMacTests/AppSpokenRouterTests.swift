@@ -45,6 +45,7 @@ private final class FakeHost: SpokenRouterHost {
     var taskPaused = false
     var reviewWaiting = false
     var speakersMayEcho = false
+    var filtersSideTalk = true
     var lastRequest: String?
     var micStaysOpen = true
     var wordsShowing = ""
@@ -52,12 +53,16 @@ private final class FakeHost: SpokenRouterHost {
     var runs: [SpokenRun] = []
     var origins: [RequestOrigin] = []
     var calls: [String] = []
+    var gateEvents: [(result: DiagnosticVoiceGateResult, probability: Double?)] = []
 
     init(jev: FakeJev?) {
         if let jev { addressee = { context in await jev.answer(context) } }
     }
 
     func addressContext(_ text: String) -> AddressContext { AddressContext(utterance: text) }
+    func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {
+        gateEvents.append((result, probability))
+    }
 
     func stopTask() { calls.append("stopTask") }
     func pauseTask() { calls.append("pauseTask") }
@@ -635,5 +640,42 @@ private func until(_ condition: () async -> Bool) async {
         #expect(VoiceRouting.shouldStayPausedOnCorrection(sameApp: true, reviewHeld: true),
                 "a held review keeps the correction paused")
         #expect(VoiceRouting.shouldStayPausedOnCorrection(sameApp: true, reviewHeld: false, reviewWaiting: true))
+    }
+
+    @Test func disablingSideTalkFilterRunsDirectlyWithoutJevAndRecordsVoiceGate() async {
+        let localJev = FakeJev(["what is going on here": 0.42])
+        let localHost = FakeHost(jev: localJev)
+        localHost.filtersSideTalk = false
+        let localRouter = SpokenRouter(now: { [clock] in clock.now })
+        localRouter.host = localHost
+
+        // Steady partial plans ahead immediately without calling Jev when filterSideTalk is off.
+        localRouter.steady("what is going on here", mode: .openMic)
+        #expect(localHost.calls.contains("prepare what is going on here"))
+        #expect(await localJev.asked.isEmpty)
+
+        // Committed sentence runs immediately without calling Jev and records `.bypassed`.
+        localRouter.heard("what is going on here", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs == [.newTask("what is going on here")])
+        #expect(await localJev.asked.isEmpty)
+        #expect(localHost.gateEvents.last?.result == .bypassed)
+
+        // Unprotected speakers still block open-mic sentences even with filterSideTalk off.
+        localHost.taskDone()
+        localHost.speakersMayEcho = true
+        localRouter.heard("close this tab", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs.count == 1)
+        #expect(localHost.gateEvents.last?.result == .droppedSpeakers)
+
+        // With filterSideTalk re-enabled, dropped utterances record `.droppedSideTalk` with probability.
+        localHost.speakersMayEcho = false
+        localHost.filtersSideTalk = true
+        localRouter.heard("what is going on here", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs.count == 1)
+        #expect(localHost.gateEvents.last?.result == .droppedSideTalk)
+        #expect(localHost.gateEvents.last?.probability == 0.42)
     }
 }

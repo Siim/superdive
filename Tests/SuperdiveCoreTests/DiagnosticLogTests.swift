@@ -96,6 +96,35 @@ import Testing
         }
     }
 
+    @Test func voiceGateRecordsRoundTripWithOnlyAllowedEnumValues() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logURL = root.appendingPathComponent("superdive.log")
+        let log = DiagnosticLog(url: logURL, flushInterval: .seconds(60))
+
+        var rec = DiagnosticRecord(tsMs: 1_700_000_001_000, runID: 0, elapsedMs: 0, kind: .voiceGate)
+        rec.voiceGateResult = .droppedSideTalk
+        rec.addressProbabilityPermille = 520
+        rec.addressThresholdPermille = 650
+        rec.inCall = false
+        rec.wordCount = 5
+        rec.appClass = .electron
+        log.record(rec)
+        log.flushSync()
+
+        let decoded = try decodeRecords(logURL)
+        #expect(decoded.count == 1)
+        #expect(decoded[0].kind == .voiceGate)
+        #expect(decoded[0].voiceGateResult == .droppedSideTalk)
+        #expect(decoded[0].addressProbabilityPermille == 520)
+        #expect(decoded[0].addressThresholdPermille == 650)
+        #expect(decoded[0].inCall == false)
+        #expect(decoded[0].wordCount == 5)
+        #expect(decoded[0].appClass == .electron)
+
+        try assertOnlyNumbersBoolsAndClosedEnums(logURL)
+    }
+
     // MARK: - Permissions and safety
 
     @Test func createsPrivateDirectoryAnd0600LogAndTightensLoosePermissions() throws {

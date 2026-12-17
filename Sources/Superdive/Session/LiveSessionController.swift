@@ -9,6 +9,7 @@ import protocol SuperdiveCore.ActionGuard
 import enum SuperdiveCore.ActionSpeed
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
+import struct SuperdiveCore.AppInfo
 import protocol SuperdiveCore.HTTPTransport
 import struct SuperdiveCore.JevClient
 import struct SuperdiveCore.JevReflexes
@@ -20,9 +21,12 @@ import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
 import enum SuperdiveCore.ConfirmMode
 import enum SuperdiveCore.Grammar
+import enum SuperdiveCore.DiagnosticAppClass
 import class SuperdiveCore.DiagnosticLog
+import struct SuperdiveCore.DiagnosticRecord
 import enum SuperdiveCore.DiagnosticSessionKind
 import protocol SuperdiveCore.DiagnosticSink
+import enum SuperdiveCore.DiagnosticVoiceGateResult
 import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
 import enum SuperdiveCore.MemoryCommand
@@ -2639,8 +2643,31 @@ extension LiveSessionController: SpokenRouterHost {
     /// while `computerAudioOn` is active, `Ears` already runs `EchoFilter` against the live computer-audio transcript
     /// so speaker bleed is dropped while the user can still speak commands over music, videos, or notifications.
     var speakersMayEcho: Bool { listener.ears.mayHearSpeakers && !listener.computerAudioOn }
+    var filtersSideTalk: Bool { settings.app.filterSideTalk }
     var lastRequest: String? { request }
     var wordsShowing: String { listener.partialTranscript }
+
+    func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {
+        guard let diagnostics else { return }
+        var record = DiagnosticRecord(
+            tsMs: Int64((Date().timeIntervalSince1970 * 1000).rounded()),
+            runID: 0,
+            elapsedMs: 0,
+            kind: .voiceGate
+        )
+        record.voiceGateResult = result
+        if let probability {
+            record.addressProbabilityPermille = Int((min(max(probability, 0), 1) * 1000).rounded())
+        }
+        record.addressThresholdPermille = Int((AddressPolicy.threshold(for: context) * 1000).rounded())
+        record.inCall = context.inCall
+        record.wordCount = VoiceRouting.words(context.utterance).count
+        if let front = frontmostUserApp() {
+            let info = AppInfo(name: front.localizedName ?? "", bundleID: front.bundleIdentifier, pid: front.processIdentifier)
+            record.appClass = DiagnosticAppClass(Services.classifyApp(info, sensitiveApps: settings.pilot.sensitiveApps))
+        }
+        diagnostics.record(record)
+    }
 
     func stopTask() { stop() }
     func pauseTask() { pause() }

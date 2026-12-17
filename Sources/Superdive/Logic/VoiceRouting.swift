@@ -336,7 +336,7 @@ extension VoiceRouting {
     static let uncheckedNotice = "Didn't catch whether that was for me. Say it again."
     /// Minimum addressee probability above which a rejected open-mic utterance shows a brief notice instead of
     /// disappearing silently (clearly off-topic side talk below this stays quiet).
-    static let borderlineAddressFloor = 0.35
+    static let borderlineAddressFloor = 0.25
     /// Said when an open-mic sentence scored borderline on the addressee check and was dropped.
     static let notAddressedNotice = "Ignored as side talk. Press Talk again or say \"Superdive\"."
     /// Said when the open mic dropped a sentence because the speakers may have said it.

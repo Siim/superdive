@@ -24,13 +24,17 @@ extension JevReflexes {
     }
 
     static let addressedInstructions = """
-        `utterance` was heard by an always-on microphone at a Mac with a voice assistant that operates the computer. \
-        Is it said to the assistant: a direct command to open, click, type, scroll, navigate, draw, search, or control \
-        the Mac, a question for it, or a correction or follow-up to `active_task` or a very recent command \
-        (small `seconds_since_last_command`)? \
-        Answer no for words said to another person in the room or on a call, thinking aloud, or speech from a video, \
-        podcast, music or TV. \
-        `utterance` may be in any language (such as English, Estonian, or mixed-language commands); judge it by intent \
-        regardless of language.
+        `utterance` was heard by an always-on microphone at a Mac where the user talks naturally to a desktop voice \
+        assistant that can both operate the Mac and answer questions about the screen or anything else. \
+        Is it said to the assistant? Answer yes for: any command or request to act on the Mac (open, click, type, \
+        scroll, search, draw, send, fix, control); any question or request for information, explanation, summary, \
+        status, or help (with or without a question mark, e.g. asking what something means, why something happened, \
+        what is on screen, asking about a topic, or checking if the assistant hears or sees something); or any \
+        correction, follow-up, or continuation of `active_task` or a recent command (small `seconds_since_last_command`). \
+        Answer no only when it is clearly speech not directed at the assistant: talking to another person in the room \
+        or on a call (especially when `in_call` is true), casual personal remarks to oneself with no question or ask, \
+        or audio from a video, podcast, music, or TV. \
+        `utterance` may be in any language (such as English, Estonian, or mixed-language commands and questions); \
+        judge it by intent regardless of language.
         """
 }

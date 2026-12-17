@@ -147,21 +147,31 @@ public struct AddressContext: Sendable, Equatable {
     }
 }
 
-/// When an utterance counts as said to Superdive: the Jev `addressed` Noul at 0.65, or 0.85 while a call or meeting app
-/// is in front or holds the microphone (the user is far more likely to be talking to someone else). 20/20 right on the
-/// measured set.
+/// When an utterance counts as said to Superdive: the Jev `addressed` Noul at 0.65, or 0.85 while a dedicated call or
+/// meeting app is in front or any call/chat/browser app actively holds the microphone (the user is far more likely to
+/// be talking to someone else). Reading or chatting in Slack/Discord/WhatsApp/Telegram without an active call keeps
+/// the standard 0.65 bar so questions about messages aren't dropped.
 public enum AddressPolicy {
     public static let threshold = 0.65
     public static let callThreshold = 0.85
 
-    /// Call and meeting apps, by bundle ID prefix.
-    public static let callApps = ["us.zoom.xos", "com.microsoft.teams", "com.apple.FaceTime", "com.hnc.Discord",
-                                  "com.cisco.webex", "com.tinyspeck.slackmacgap", "com.skype.skype", "com.ringcentral",
-                                  "com.whatsapp", "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.apple.mobilephone"]
+    /// Dedicated call and meeting apps whose frontmost window implies a live call, by bundle ID prefix.
+    public static let callApps = ["us.zoom.xos", "com.microsoft.teams", "com.apple.FaceTime",
+                                  "com.cisco.webex", "com.skype.skype", "com.ringcentral", "com.apple.mobilephone"]
+
+    /// Messaging apps that can also host voice/video calls: they only raise the threshold while actively holding the
+    /// microphone (`inCall(micHolders:)`), never merely because their chat window is in front.
+    public static let chatCallApps = ["com.hnc.Discord", "com.tinyspeck.slackmacgap",
+                                      "com.whatsapp", "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram"]
 
     public static func isCallApp(_ bundleID: String?) -> Bool {
         guard let bundleID = bundleID?.lowercased() else { return false }
         return callApps.contains { bundleID.hasPrefix($0.lowercased()) }
+    }
+
+    public static func isChatCallApp(_ bundleID: String?) -> Bool {
+        guard let bundleID = bundleID?.lowercased() else { return false }
+        return chatCallApps.contains { bundleID.hasPrefix($0.lowercased()) }
     }
 
     /// Browsers, by the bundle ID prefix of the process that records for them (Chrome's and Edge's helpers, WebKit's GPU
@@ -170,12 +180,12 @@ public enum AddressPolicy {
                                   "org.mozilla", "company.thebrowser", "com.brave.browser", "com.operasoftware",
                                   "com.vivaldi"]
 
-    /// Whether a call is on, from the bundle IDs of the other processes recording from a microphone now: a call app
-    /// (any of Zoom's processes) or a browser.
+    /// Whether a call is on, from the bundle IDs of the other processes recording from a microphone now: a meeting app
+    /// (any of Zoom's processes), a messaging app on a call/huddle, or a browser.
     public static func inCall(micHolders: [String]) -> Bool {
         micHolders.contains { holder in
             let id = holder.lowercased()
-            return isCallApp(id) || id.hasPrefix("us.zoom") || browsers.contains { id.hasPrefix($0) }
+            return isCallApp(id) || isChatCallApp(id) || id.hasPrefix("us.zoom") || browsers.contains { id.hasPrefix($0) }
         }
     }
 

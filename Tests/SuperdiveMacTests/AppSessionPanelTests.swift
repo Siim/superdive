@@ -478,6 +478,29 @@ private func settled() async {
         #expect(hud.showsOrb, "back to the orb once it goes")
     }
 
+    /// A notice after a previous task finished (`.done` or `.stopped`) expands the orb and shows on the strip
+    /// instead of silently vanishing behind "Done." or "Stopped.".
+    @Test func aNoticeAfterDoneOrStoppedShowsThePanelAndStripText() {
+        hud.openSession(minimized: true)
+        session.micStaysOpen = true
+        session.micLive = true
+        apply(.state(.routing), .state(.acting), .outcome(.done(nil)), .state(.done))
+        #expect(hud.phase == .done)
+        #expect(hud.showsOrb)
+        session.notice = VoiceRouting.notAddressedNotice
+        #expect(!hud.showsOrb, "notice after Done expands the orb so the user sees why speech was ignored")
+        #expect(hud.stripText == VoiceRouting.notAddressedNotice)
+        session.notice = nil
+        #expect(hud.showsOrb)
+
+        apply(.state(.routing), .state(.acting), .outcome(.stopped("Stopped.")), .state(.stopped))
+        #expect(hud.phase == .stopped)
+        #expect(hud.showsOrb)
+        session.notice = VoiceRouting.notAddressedNotice
+        #expect(!hud.showsOrb, "notice after Stopped expands the orb too")
+        #expect(hud.stripText == VoiceRouting.notAddressedNotice)
+    }
+
     /// The listening strip shows the notice itself, not "Listening…" with the notice only in its tooltip, until words
     /// come; during a task it asks for the correction.
     @Test func theListeningStripShowsTheNoticeUntilWordsCome() {

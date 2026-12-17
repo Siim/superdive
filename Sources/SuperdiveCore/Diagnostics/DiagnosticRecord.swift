@@ -13,6 +13,17 @@ public enum DiagnosticEventKind: String, Codable, Sendable, Equatable, CaseItera
     case review
     case action
     case runEnd = "run_end"
+    case voiceGate = "voice_gate"
+}
+
+/// Outcome of the open-mic addressee / echo gate before a task starts (privacy-safe enum only).
+public enum DiagnosticVoiceGateResult: String, Codable, Sendable, Equatable, CaseIterable {
+    case accepted
+    case bypassed
+    case droppedSideTalk = "dropped_side_talk"
+    case droppedSpeakers = "dropped_speakers"
+    case droppedUnchecked = "dropped_unchecked"
+    case droppedReview = "dropped_review"
 }
 
 /// How the user started the task session.
@@ -275,6 +286,12 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
     public var stepsExecuted: Int?
     public var replans: Int?
 
+    public var voiceGateResult: DiagnosticVoiceGateResult?
+    public var addressProbabilityPermille: Int?
+    public var addressThresholdPermille: Int?
+    public var inCall: Bool?
+    public var wordCount: Int?
+
     enum CodingKeys: String, CodingKey {
         case v
         case tsMs = "ts_ms"
@@ -347,6 +364,11 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         case reviewWaitMs = "review_wait_ms"
         case stepsExecuted = "steps_executed"
         case replans
+        case voiceGateResult = "voice_gate_result"
+        case addressProbabilityPermille = "address_p_permille"
+        case addressThresholdPermille = "address_thr_permille"
+        case inCall = "in_call"
+        case wordCount = "word_count"
     }
 
     public init(tsMs: Int64, runID: UInt64, elapsedMs: Int, kind: DiagnosticEventKind) {
@@ -377,6 +399,7 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         allowed.formUnion(DiagnosticReviewResult.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticOutcome.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticRoutePath.allCases.map(\.rawValue))
+        allowed.formUnion(DiagnosticVoiceGateResult.allCases.map(\.rawValue))
         return allowed
     }
 }

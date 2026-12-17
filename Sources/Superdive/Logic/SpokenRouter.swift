@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
+import enum SuperdiveCore.DiagnosticVoiceGateResult
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.SpeculationPrefix
@@ -40,11 +41,15 @@ protocol SpokenRouterHost: AnyObject {
     var micStaysOpen: Bool { get }
     /// The words showing now (not the draft carried in front of them).
     var wordsShowing: String { get }
+    /// Whether open-mic mode filters utterances through Jev's side-talk addressee check (`AppPreferences.filterSideTalk`).
+    var filtersSideTalk: Bool { get }
     /// Jev's addressee check: the probability that the words were said to Superdive, nil when Jev couldn't answer. Nil
     /// without a Jev key.
     var addressee: (@Sendable (AddressContext) async -> Double?)? { get }
     /// What Jev is told besides the words: the front app and whether a call is on.
     func addressContext(_ text: String) -> AddressContext
+    /// Records an open-mic voice-gate decision to the privacy-safe numeric/enum diagnostic log (never logs words).
+    func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext)
 
     /// Stop, as the HUD's Stop button (which calls `SpokenRouter.stopPressed`).
     func stopTask()
@@ -63,6 +68,11 @@ protocol SpokenRouterHost: AnyObject {
     func dropUnusedPlanAhead()
     /// Shows `message` on the HUD for a few seconds.
     func showNotice(_ message: String)
+}
+
+extension SpokenRouterHost {
+    var filtersSideTalk: Bool { true }
+    func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {}
 }
 
 /// The voice session's glue between committed sentences and the task, apart from the adapters: which sentence runs,
@@ -134,8 +144,21 @@ final class SpokenRouter {
         case .check(let text):
             // It may have been the speakers: only what the user sends (or says while they don't play) runs.
             if host.speakersMayEcho {
+                host.recordVoiceGate(result: .droppedSpeakers, probability: nil, context: context(for: text))
                 wordsLost()
                 return host.showNotice(VoiceRouting.speakersNotice)
+            }
+            if !host.filtersSideTalk {
+                addressAhead?.answer.cancel()
+                addressAhead = nil
+                let ctx = context(for: text)
+                host.recordVoiceGate(result: .bypassed, probability: nil, context: ctx)
+                if spoken.checking {
+                    runInTurn(text, origin: origin, wasCorrection: ctx.activeTask != nil, heardOnItsOwn: true)
+                } else {
+                    run(text, origin: origin, wasCorrection: ctx.activeTask != nil, heardOnItsOwn: true)
+                }
+                return
             }
             check(text, origin: origin)
         case .ignore:
@@ -170,13 +193,13 @@ final class SpokenRouter {
     }
 
     /// `text` runs once the sentences being checked before it have.
-    private func runInTurn(_ text: String, origin: RequestOrigin) {
+    private func runInTurn(_ text: String, origin: RequestOrigin, wasCorrection: Bool = false, heardOnItsOwn: Bool = false) {
         let previous = chain
         let generation = spoken.checkStarted()
         chain = Task { [weak self] in
             await previous?.value
             guard let self, self.spoken.checkFinished(generation) else { return }
-            self.run(text, origin: origin)
+            self.run(text, origin: origin, wasCorrection: wasCorrection, heardOnItsOwn: heardOnItsOwn)
         }
     }
 
@@ -202,18 +225,24 @@ final class SpokenRouter {
             guard let self, self.spoken.checkFinished(generation) else { return }
             let runs = VoiceRouting.runsChecked(probability: probability, hasJev: addressee != nil, context: context)
             if runs, duringReview {
+                self.host?.recordVoiceGate(result: .droppedReview, probability: probability, context: context)
                 self.host?.dropUnusedPlanAhead()
                 self.host?.showNotice(VoiceRouting.reviewWaitingNotice)
             } else if runs {
+                self.host?.recordVoiceGate(result: .accepted, probability: probability, context: context)
                 self.run(text, origin: origin, wasCorrection: context.activeTask != nil, heardOnItsOwn: true)
             } else {
                 if probability == nil {
+                    self.host?.recordVoiceGate(result: .droppedUnchecked, probability: nil, context: context)
                     self.host?.showNotice(VoiceRouting.uncheckedNotice)
-                } else if let probability, probability >= VoiceRouting.borderlineAddressFloor {
-                    let notice = duringReview && self.host?.reviewWaiting == true
-                        ? VoiceRouting.reviewWaitingNotice
-                        : VoiceRouting.notAddressedNotice
-                    self.host?.showNotice(notice)
+                } else if let probability {
+                    self.host?.recordVoiceGate(result: .droppedSideTalk, probability: probability, context: context)
+                    if probability >= VoiceRouting.borderlineAddressFloor {
+                        let notice = duringReview && self.host?.reviewWaiting == true
+                            ? VoiceRouting.reviewWaitingNotice
+                            : VoiceRouting.notAddressedNotice
+                        self.host?.showNotice(notice)
+                    }
                 }
                 self.host?.dropUnusedPlanAhead()
             }
@@ -244,6 +273,10 @@ final class SpokenRouter {
             // The open mic hears side talk too: the screen is captured and the Brain asked only for words said to
             // Superdive, only while they still show, and never while they may be the speakers' (they won't run).
             guard host?.speakersMayEcho != true else { return }
+            if host?.filtersSideTalk == false {
+                host?.prepareAhead(words)
+                return
+            }
             checkAhead(words)
             guard let answer = addressAhead?.answer else { return }
             let context = context(for: words)

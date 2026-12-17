@@ -493,6 +493,10 @@ struct SettingsView: View {
                 ForEach(VoiceMode.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .help(voiceModeHelp)
+            if settings.app.voiceMode == .openMic {
+                Toggle("Ignore background & side talk", isOn: $settings.app.filterSideTalk)
+                    .help("On: checks whether each open-mic sentence was addressed to Superdive before acting (filters room chatter, calls, and TV). Off: treats every spoken sentence as addressed to Superdive for zero ignored questions when working solo.")
+            }
             Picker("Language", selection: $settings.app.voiceLanguage) {
                 Text("Same as the Mac (\(VoiceRouting.languageCode(setting: "") ?? "auto"))").tag("")
                 Text("Detect automatically").tag(VoiceRouting.autoLanguage)
@@ -527,7 +531,9 @@ struct SettingsView: View {
     private var voiceModeHelp: String {
         switch settings.app.voiceMode {
         case .openMic:
-            "The mic stays open while you work. Only speech leaves the Mac, Superdive ignores what isn't said to it, and the mic closes after a minute of silence or when the screen locks."
+            settings.app.filterSideTalk
+                ? "The mic stays open while you work. Only speech leaves the Mac, Superdive ignores what isn't said to it, and the mic closes after a minute of silence or when the screen locks."
+                : "The mic stays open while you work and responds directly to every spoken sentence without side-talk filtering. The mic closes after a minute of silence or when the screen locks."
         case .wakePhrase:
             "The mic stays open, but only sentences that start with “Superdive” are acted on. Good for calls."
         case .pushToTalk:
