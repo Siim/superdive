@@ -220,16 +220,23 @@ import Testing
         #expect(privacy.contains("follows that account's own data, retention and training settings"))
     }
 
-    /// The open mic asks Jev about each sentence before it runs, also with no task (`VoiceRouting.route`), and sends
-    /// speech with the gate's pre-roll and hang until `openMicIdle` passes with nothing said to Superdive.
+    /// The open mic asks Jev about each sentence before it runs, also with no task (`VoiceRouting.route`), unless
+    /// "Ignore background & side talk" (`AppPreferences.filterSideTalk`, on by default) is off, and sends speech with
+    /// the gate's pre-roll and hang until `openMicIdle` passes with nothing said to Superdive.
     @Test func thePagesSayWhatTheOpenMicSends() throws {
         #expect(VoiceRouting.route("open notes", mode: .openMic, busy: false) == .check("open notes"))
+        #expect(AppPreferences().filterSideTalk)
         let gate = SpeechGateConfig()
         #expect(gate.preRoll == .milliseconds(400) && gate.hang == .seconds(2))
         #expect(VoiceRouting.openMicIdle == .seconds(60))
         let privacy = try read("docs/privacy.md"), safety = try read("docs/safety.md")
-        #expect(privacy.contains("- **Jev**, with the open mic (the default voice mode), also before any task"))
-        #expect(safety.contains("| Jev (TypeSafe), with your Jev key | With the open mic: the text of each sentence heard"))
+        #expect(privacy.contains("- **Jev**, with the open mic (the default voice mode) and **Ignore background & side "
+            + "talk** on (the default), also before any task"))
+        #expect(safety.contains("| Jev (TypeSafe), with your Jev key | With the open mic and **Ignore background & side "
+            + "talk** on (the default): the text of each sentence heard"))
+        for page in [privacy, safety] {
+            #expect(page.contains("nothing is sent for this check"), "the page doesn't say what turning the filter off sends")
+        }
         #expect(privacy.contains("each with the 0.4 seconds before it and up to 2 seconds after it"))
         #expect(safety.contains("each with the 0.4 s before it and up to 2 s after it"))
         for page in [privacy, safety] {

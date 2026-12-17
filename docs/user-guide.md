@@ -9,7 +9,7 @@ For what Superdive will and won't do, see [Safety](safety.md). For what leaves y
 ### What you need
 
 - macOS 26 or later on Apple silicon.
-- A Jev (TypeSafe) API key. Superdive needs it to see the screen and act.
+- A Jev (TypeSafe) API key. With the default vision backend, Superdive needs it to see the screen and act. Without one, pick another backend in **Settings… › Vision & Reflexes** (a Groq key, a downloaded local MLX model, or an Ollama server; see [Vision & Reflexes](#vision--reflexes)).
 - A Brain: Claude Code, Codex or Antigravity, installed and signed in on this Mac. Superdive runs it through its command-line tool, with your own account.
   - Claude Code: install it from claude.com/code, then run `claude` once in Terminal to sign in.
   - Codex: install it from developers.openai.com/codex, then run `codex login` in Terminal.
@@ -35,7 +35,7 @@ Setup has one row for each thing Superdive needs, each with its own live status.
    - **Reopen.** macOS applies a new Screen Recording permission only once Superdive starts again. After Superdive has asked for it, the Screen Recording row says "Just allowed it? macOS applies it once Superdive reopens." Click **Reopen** to quit and open Superdive again.
    - **Not in the list?** The Accessibility (on macOS 27, Device Control and Data Access) and Input Monitoring rows show Superdive's icon. Drag it into the list, or click **Show in Finder**: Superdive is shown in Finder and the list opens, so you can drag it across. Clicking **+** in the list and choosing Superdive works too.
    - If Superdive runs outside its app (for example with `swift run`), macOS asks for these permissions for the app that started it, such as Terminal, and there is no icon to drag or Reopen button. Build the app with `scripts/bundle.sh` to give it its own entry.
-2. **Keys.** Copy your Jev key and click **Paste**, or click **Type…** and enter it. Superdive tests the key at once and says whether it works. Keys are kept in your login Keychain.
+2. **Keys.** Copy your Jev key and click **Paste**, or click **Type…** and enter it. Superdive tests the key at once and says whether it works. Keys are kept in your login Keychain. The **Vision & Reflexes** row shows which backend is in use (Jev Cloud with on-device Apple Vision OCR by default) and, for the local MLX backend, offers **Download…** for the model.
 3. **Shortcuts.** Pick the Talk and Type shortcuts. Click the shortcut, press the new keys, or press Escape to keep the old one. Superdive refuses keys that macOS already uses (such as ⌘Space for Spotlight or ⌃Space for switching input sources), ⌘ shortcuts without ⌃ or ⌥ (apps use those for their menus, such as ⌘V and ⌘W), keys another app holds, and the same keys for both. While the shortcut shows "Press the shortcut…", every key press goes to it, so finish or press Escape before typing elsewhere.
 4. **Voice (optional).** Allow the microphone and add your ElevenLabs key only if you want to talk to Superdive. You can skip this: Superdive asks the first time you press Talk.
 5. **Try it.** Click **Show me the Apple menu**. Superdive circles the Apple menu and clicks nothing.
@@ -66,7 +66,7 @@ Both work from any app, and both are also in the menu-bar menu. Change them in S
 
 Choose how Superdive listens in **Settings… › Listening › Voice**:
 
-- **Open mic**, the default. The microphone stays open while a session is open, and you just talk. During a task, what you say goes to the task as a correction or a next step, and the task doesn't stop. Talk mutes or unmutes the microphone. Only stretches of speech go to ElevenLabs, and Jev checks each sentence to tell whether it was meant for Superdive. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks.
+- **Open mic**, the default. The microphone stays open while a session is open, and you just talk. During a task, what you say goes to the task as a correction or a next step, and the task doesn't stop. Talk mutes or unmutes the microphone. Only stretches of speech go to ElevenLabs, and Jev checks each sentence to tell whether it was meant for Superdive: commands and plain questions ("what's on my screen", "why didn't that work", in English or Estonian, with or without a question mark) count; room chatter, TV and speech during a call don't. A sentence it isn't sure about shows "Ignored as side talk" in the HUD instead of vanishing. Having Slack, Discord, WhatsApp or Telegram in front doesn't make the check stricter; a call does (Zoom, Teams or FaceTime in front, or any app holding the microphone). Working alone? Turn off **Settings… › Listening › Ignore background & side talk**: every sentence then goes straight to Superdive, with no check and nothing sent to Jev. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks.
 - **Push to talk.** Press Talk to start listening and press it again to send at once. Or hold Talk while you speak and let go to send: a press held longer than about 0.4 seconds sends when you release it, and a quick tap starts or sends.
 - **Wake phrase.** Like the open mic, but hands-free Superdive takes only requests that start with its name: "Superdive, open Notes" or "Hey Superdive, open Notes". During a task, "stop" or "wait" on its own needs no name: it stops or pauses the task at once. The phrase is found in the transcript, so other speech goes to ElevenLabs too.
 
@@ -99,9 +99,11 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "turn on voice replies", "turn off voice replies", "be quiet", "lülita häälvastused sisse" | Toggles ElevenLabs v4 spoken replies or silences current speech (English or Estonian) |
 | "list t3 threads", "tell t3 code …", "new t3 thread: …", "open t3 thread …", "stop t3 thread …" | Controls a paired T3 Code server's threads directly (English or Estonian) |
 
-Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button.
+Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button (spoken too when spoken replies are on).
 
-Start a request with "think hard" or "carefully" to have the Brain think longer about it.
+When a step opens a menu, profile switcher, dropdown or dialog ("switch my profile to anna@example.com"), Superdive looks again and picks the target inside it, instead of stopping once the menu is open.
+
+Start a request with "think hard" or "carefully" to have the Brain think longer about it. For everyday tasks, keep the Brain's effort at low or medium with a Fast or Ultrafast tier: high and extra-high effort make each Brain turn take several seconds, and they turn off the Instant Fast Planner.
 
 ### Teach mode
 
@@ -123,6 +125,8 @@ The HUD is a small panel at the top of the screen, in the centre until you drag 
 | Done | The result, or an answer with **Copy**. A plain Done hides after 6 seconds; answers and pointing stay until you dismiss them. |
 | Failed | "Couldn't finish: …" with the reason, and **Try again**. |
 | Stopped | "Stopped. Nothing sent." when nothing risky was done, otherwise "Stopped." It hides after 3 seconds. |
+
+Notices such as "Ignored as side talk" also show, and expand the HUD from its orb, after a task has ended, so an open-mic sentence that wasn't taken never disappears silently.
 
 While Superdive acts, an outline shows the control it is about to use.
 
@@ -146,6 +150,10 @@ Escape or **Cancel** declines, and the task stops there ("Stopped. Nothing sent.
 
 The card appears as soon as the risky step is located on screen, even while the Brain is still writing the rest of the plan; if the rest of the turn changes, drops or fails that step, the card is withdrawn and never acts on that approval. By default, first-plan risky steps use "Count down, then go ahead" (3 to 30 seconds, 5 by default): the card says "Sending in 5s" and goes ahead unless you cancel, or you can click the action button right away. In **Settings… › Staying in control** you can change the duration or switch to "Ask me every time". A countdown is never used in sensitive apps or an editor's terminal, for payments, for sending to a new or unverified recipient, for deleting several items the app says are selected (in Finder, also when it doesn't say), for a risky step the Brain only came up with in a re-plan or changed mid-turn, after a correction, or while you are in control. Those always wait for your answer.
 
+The third choice, **Never ask (fully automatic)**, shows no review cards at all: Superdive sends, deletes, types in Terminal and brings background apps forward without asking. Only the hard refusals remain (see [Safety](safety.md#what-superdive-will-and-wont-do)). Stop and Escape twice still work at any moment.
+
+A review card never grows past the screen: long content, such as a whole script for Terminal, is shortened in the title and scrolls inside the card, and **Cancel** and the action button stay visible below it.
+
 ## Taking over and stopping
 
 - **Move the mouse, click, scroll or press a key** (any key but a single Escape) and Superdive pauses at once: "You're in control." It doesn't resume by itself unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default): then, once you let go, the HUD counts down, and touching the mouse or keyboard cancels it. **Resume** looks at the screen again before it continues, and brings back the app the task was working in first.
@@ -163,7 +171,7 @@ Background mode is optional and off by default (**Settings… › Background mod
 
 - Superdive draws its own pointer mark only over the visible part of the target window, so it disappears cleanly behind any window covering it and leaves your pointer and keyboard alone.
 - The HUD shows "Working in \<App>, behind your windows." while acting, and "Done in \<App>." with a **Show \<App>** button when finished. **Show \<App>** brings the app forward only when you click it.
-- Risky background steps always wait for your explicit answer (never a countdown) and include a preview crop of the target window around the control. Steps that need the app in front (right-click, drag, hover, menus, or document shortcuts such as Save and Undo) ask on a bring-forward card (**Bring forward** or **Not now**).
+- Risky background steps always wait for your explicit answer (never a countdown) and include a preview crop of the target window around the control. Steps that need the app in front (right-click, drag, hover, menus, or document shortcuts such as Save and Undo) ask on a bring-forward card (**Bring forward** or **Not now**). With **Never ask (fully automatic)**, neither asks: risky steps go ahead and the app is brought forward when needed.
 - Only input in that target app pauses Superdive; the HUD's **Stop** button always works, and Superdive never types into the app you're in.
 - Sensitive apps, games, Screen Sharing and any apps you add to **Always in front** always stay in front.
 
@@ -186,6 +194,24 @@ Pair Superdive directly with a running T3 Code server in **Settings… › T3 Co
 
 Your bearer token is stored only in macOS Keychain. Once paired, you can choose a **Default project** and **Default thread**, click **Refresh Threads**, or **Disconnect** at any time. Say or type commands in English or Estonian such as `"list t3 threads"`, `"tell t3 code …"`, `"new t3 thread: …"`, `"open t3 thread …"` or `"stop t3 thread …"` (`"open T3 Code"` still opens the app itself).
 
+## Vision & Reflexes
+
+The Reflexes are the fast checks that find controls and confirm each step. Pick their engine in **Settings… › Vision & Reflexes › Engine**:
+
+| Engine | Needs | Typical time per check | Notes |
+|---|---|---|---|
+| **Jev (Cloud)**, the default | A Jev key | About 170–210 ms | Fastest and most reliable in daily use. Multi-step planning still runs through your Brain. |
+| **Groq (Fast Cloud)**, experimental | A Groq API key | About 0.4–0.9 s | `qwen/qwen3.8-27b` (default) or `qwen/qwen3.6-27b`. Also runs the Instant Fast Planner. |
+| **Built-in Local (MLX)** | A one-time model download (about 2–16 GB) | About 1.2–2.3 s with Qwen3-VL 4B | Screenshots stay on this Mac. **Unified** (one model, Qwen3-VL 4B by default) is the most accurate; **Dual-Model Turbo** is faster but its small Gemma 4 E2B reflex model often misreads the screen. |
+| **Ollama / Local Server** | An Ollama server with a vision model (such as `qwen3-vl:4b`) | Depends on your hardware | Click **Detect Local Models** to refresh. |
+
+Times are from `superdive benchmark` on an M3 Max; yours will differ. With Groq, Local MLX or Ollama selected and no model ready, Superdive falls back to Jev when you have a Jev key.
+
+Two more switches sit in the same section:
+
+- **Fast Apple Vision OCR clicks (Tier 0)**, on by default and used with every engine: visible text labels are found on-device with Apple Vision and Accessibility, so safe clicks on buttons such as "Compose" skip the vision model. Risky targets always go through the full check.
+- **Instant Local Fast Planner (1–3 step commands)**, Groq, Local MLX and Ollama only: short commands are planned by the vision model in well under a second, and anything complex, multi-step, in a sensitive app, or asked with high or extra-high Brain effort goes to the Brain instead.
+
 ## Settings
 
 Open **Settings…** from the menu bar. Changes are saved as you make them.
@@ -195,14 +221,16 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
 | Memory | Opt-in cross-session memory (off by default): remember facts you explicitly ask Superdive to save, inspect or delete individual facts, and **Reset memory** |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity); **Speed tier** (`Standard`, `Fast` or `Ultrafast` for Codex; `Standard` or `Fast` for Claude Code — uses a higher speed/priority tier when available on your account; not used by Antigravity) |
-| Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default). Applies to the next task |
-| Jev | The Jev model (pinned to `jev-1.14.0`); screen frames per second (60 by default) |
-| Staying in control | Count down before risky steps (5 s by default), or ask every time; go on by itself after you let go of the mouse (off by default) |
-| Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |
-| Listening | Voice: open mic (the default), push to talk or wake phrase; primary **Language** (Mac default, specific language, or **Detect automatically**, which enables Scribe v3 Live automatic multilingual code-switching via `multilang_mode`); **Secondary language** (e.g. Estonian + English) to constrain Scribe v3 Live to two languages for faster mid-sentence code-switching; listen to computer audio, so you can say "reply to what she just said" (kept in memory for 5 minutes only). |
-| On-screen text | Text colour, background and size for replies, callouts and floating subtitles (WCAG AA 4.5:1 contrast checked; also adjustable by voice in English or Estonian) |
-| Spoken replies | Optional ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, off by default): enable or disable spoken answers, pick a voice, model and speed; also toggleable by voice or the HUD speaker button |
 | T3 Code | Direct T3 Code server pairing via pairing URL, authorization code or **Scan QR on Screen** (token kept in Keychain), plus default project and thread selection |
+| CarPlay & iPhone Remote | Off by default (no port open). Turn on to pair [Superdive Car](../SuperdiveCar/README.md) with a single-use QR code that expires after 10 minutes; paired device tokens are kept in the Keychain; **Revoke Paired Devices** removes them |
+| Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default). Applies to the next task |
+| Vision & Reflexes | The engine (Jev by default, Groq, Local MLX or Ollama, see [above](#vision--reflexes)) and its model, key or server; Tier 0 Apple Vision OCR (on by default); the Instant Local Fast Planner; screen frames per second (60 by default); local model downloads, warm-up and deletion |
+| Staying in control | Before sending, deleting, paying or posting: **Ask me every time**, **Count down, then go ahead** (5 s by default) or **Never ask (fully automatic)**; Keep focus in Superdive; go on by itself after you let go of the mouse (off by default) |
+| Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |
+| Listening | Voice: open mic (the default), push to talk or wake phrase; **Ignore background & side talk** (open mic only, on by default; turn off when working alone so every sentence is taken); primary **Language** (Mac default, specific language, or **Detect automatically**, which enables Scribe v3 Live automatic multilingual code-switching via `multilang_mode`); **Secondary language** (e.g. Estonian + English) to constrain Scribe v3 Live to two languages for faster mid-sentence code-switching; listen to computer audio, so you can say "reply to what she just said" (kept in memory for 5 minutes only). |
+| Voice replies & Subtitles | Optional ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, off by default): enable or disable spoken answers, pick a voice, model and speed; also toggleable by voice or the HUD speaker button |
+| Sound triggers | Off by default. On-device Apple SoundAnalysis listens on the session mic for sounds such as a snap and runs a standing rule ("when I snap, send the draft"). Triggered commands go through the same review rules as any other request |
+| On-screen text | Text colour, background and size for replies, callouts and floating subtitles (WCAG AA 4.5:1 contrast checked; also adjustable by voice in English or Estonian) |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |
 | Advanced thresholds | How sure Jev must be before acting, the step budget (100), the time limit (600 s), the number of re-plans (5) and Brain turns (20) |
@@ -229,5 +257,11 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "… is a menu shortcut in apps." when picking a shortcut | Add ⌃ or ⌥ to it, so it doesn't take a menu command such as paste from every app. |
 | "Couldn't find …" | Describe the control as it looks on screen, for example "the blue Send button". |
 | "Stopped after 100 steps." or "Took longer than the time limit." | Split the task, or raise the step budget or time limit in Advanced thresholds. Time spent paused or on a review card doesn't count. |
+| "Download the local vision model first, or add a Jev key in Setup." | The engine is Built-in Local (MLX) and its model isn't downloaded. Download it in **Settings… › Vision & Reflexes**, or switch the engine to Jev. |
+| "Add your Groq API key in Settings → Vision & Reflexes first." | Paste a Groq key there, or switch the engine back to Jev. |
+| "Set an Ollama server URL and model in Settings → Vision & Reflexes." | Start Ollama with a vision model pulled, then click **Detect Local Models**. |
+| "Ignored as side talk. Press Talk again or say "Superdive"." | The open mic wasn't sure the sentence was meant for Superdive. Say it again more directly, start with "Superdive", or turn off **Ignore background & side talk** in Settings › Listening when you work alone. |
+| An answer appears in the HUD but you hear nothing | Spoken replies are off by default. Say "turn on voice replies" or turn them on in **Settings… › Voice replies & Subtitles**. |
+| Every step feels slow, or steps fail to see what's on screen | Check **Settings… › Vision & Reflexes**: Jev is the fastest engine, and Local MLX's Dual-Model Turbo profile often misreads the screen (use Unified). Check the Brain's effort too: high and extra-high make every Brain turn take several seconds. |
 
-The `superdive` command-line tool runs the same engine without the HUD, which helps when something only fails in the app: `superdive run "<request>"`, `superdive point "<thing>"`, `superdive listen` and `superdive bench`. It reads the same keys as the app.
+The `superdive` command-line tool runs the same engine without the HUD, which helps when something only fails in the app: `superdive run "<request>"`, `superdive point "<thing>"`, `superdive listen`, `superdive bench` and `superdive benchmark` (vision engines head to head). It reads the same keys as the app. The local diagnostic log at `~/Library/Logs/Superdive/superdive.log` (numbers and enums only) shows time per state, Brain and Reflex times and, for the open mic, a `voice_gate` record for each sentence with its addressee score and the threshold it had to pass.
