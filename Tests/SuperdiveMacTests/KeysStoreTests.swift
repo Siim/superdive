@@ -250,6 +250,18 @@ private struct DevFile: ~Copyable {
         let keys = store(transport: RecordingTransport { _ in (status, body) })
         #expect(await keys.testElevenLabs("k").status == expected)
         #expect(await keys.testJev("k").status == expected)
+        #expect(await keys.testGroq("k").status == expected)
+    }
+
+    @Test func groqKeyTestHitsGroqModelsEndpointWithBearerAuth() async {
+        let transport = RecordingTransport { _ in (200, "{\"data\":[]}") }
+        let keys = store(transport: transport)
+        let check = await keys.test(.groq, key: "gsk-test-token")
+        #expect(check.isValid)
+        #expect(check.message == "Groq key works.")
+        #expect(transport.seen.first?.url?.absoluteString == "https://api.groq.com/openai/v1/models")
+        #expect(transport.seen.first?.value(forHTTPHeaderField: "Authorization") == "Bearer gsk-test-token")
+        #expect(KeyKind.groq.variableNames == ["GROQ_API_KEY"])
     }
 
     @Test func reportsNetworkFailuresAndEmptyKeys() async {

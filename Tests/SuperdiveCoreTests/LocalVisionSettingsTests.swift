@@ -6,9 +6,10 @@ import SuperdiveCore
     // MARK: - Enums & Presets
 
     @Test func backendAndProfileLabelsMatchExpectedCopy() {
-        #expect(ReflexBackend.allCases == [.localMLX, .ollama, .jev])
+        #expect(ReflexBackend.allCases == [.localMLX, .ollama, .groq, .jev])
         #expect(ReflexBackend.localMLX.label == "Built-in Local (MLX)")
         #expect(ReflexBackend.ollama.label == "Ollama / Local Server")
+        #expect(ReflexBackend.groq.label == "Groq (Fast Cloud)")
         #expect(ReflexBackend.jev.label == "Jev (Cloud)")
 
         #expect(LocalMLXProfile.allCases == [.unified, .dualTurbo, .custom])
@@ -18,7 +19,7 @@ import SuperdiveCore
     }
 
     @Test func coordinateSpaceRoundTripsThroughJSON() throws {
-        for space in [LocalCoordinateSpace.normalized1000, .unitFraction, .pixels] {
+        for space in [LocalCoordinateSpace.normalized1000, .longSide1000, .unitFraction, .pixels] {
             let data = try JSONEncoder().encode(space)
             let decoded = try JSONDecoder().decode(LocalCoordinateSpace.self, from: data)
             #expect(decoded == space)

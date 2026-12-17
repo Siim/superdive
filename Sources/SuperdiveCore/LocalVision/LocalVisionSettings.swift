@@ -6,6 +6,8 @@ public enum ReflexBackend: String, Sendable, Equatable, Codable, CaseIterable {
     case localMLX
     /// Local HTTP server compatible with Ollama (or OpenAI-style local VLM endpoint).
     case ollama
+    /// Experimental ultra-fast cloud inference via Groq LPUs (e.g. `qwen/qwen3.8-27b`).
+    case groq
     /// Cloud Jev service backend.
     case jev
 
@@ -13,6 +15,7 @@ public enum ReflexBackend: String, Sendable, Equatable, Codable, CaseIterable {
         switch self {
         case .localMLX: "Built-in Local (MLX)"
         case .ollama: "Ollama / Local Server"
+        case .groq: "Groq (Fast Cloud)"
         case .jev: "Jev (Cloud)"
         }
     }
@@ -40,6 +43,9 @@ public enum LocalMLXProfile: String, Sendable, Equatable, Codable, CaseIterable 
 public enum LocalCoordinateSpace: String, Sendable, Equatable, Codable {
     /// Normalized 0...1000 `[x1, y1, x2, y2]` convention used by Qwen3-VL, Gemma 4, and UI-TARS.
     case normalized1000
+    /// Aspect-preserving 0...1000 on the long axis and `0...(1000 * short / long)` on the short axis
+    /// (empirically emitted by `qwen/qwen3.8-27b` and `qwen/qwen3.6-27b` on Groq).
+    case longSide1000
     /// Normalized 0...1 fractional frame coordinates.
     case unitFraction
     /// Raw pixel coordinates in the input image.
@@ -185,6 +191,11 @@ public struct LocalVisionModelPreset: Identifiable, Sendable, Equatable, Codable
 public struct LocalVisionSettings: Sendable, Equatable, Codable {
     public static let defaultOllamaBaseURL = "http://127.0.0.1:11434"
     public static let defaultOllamaModel = "qwen3-vl:4b"
+    public static let defaultGroqModel = "qwen/qwen3.8-27b"
+    public static let groqVisionModels: [String] = [
+        "qwen/qwen3.8-27b",
+        "qwen/qwen3.6-27b",
+    ]
     public static let defaultUnknownModelBytes: Int64 = 3_000_000_000
 
     public var backend: ReflexBackend = .localMLX
@@ -196,6 +207,7 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
     public var visionOCREnabled: Bool = true
     public var ollamaBaseURL: String = LocalVisionSettings.defaultOllamaBaseURL
     public var ollamaModel: String = LocalVisionSettings.defaultOllamaModel
+    public var groqModel: String = LocalVisionSettings.defaultGroqModel
     public var dismissedStartupDownloadPrompt: Bool = false
 
     public init(
@@ -208,6 +220,7 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
         visionOCREnabled: Bool = true,
         ollamaBaseURL: String = LocalVisionSettings.defaultOllamaBaseURL,
         ollamaModel: String = LocalVisionSettings.defaultOllamaModel,
+        groqModel: String = LocalVisionSettings.defaultGroqModel,
         dismissedStartupDownloadPrompt: Bool = false
     ) {
         self.backend = backend
@@ -219,6 +232,7 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
         self.visionOCREnabled = visionOCREnabled
         self.ollamaBaseURL = ollamaBaseURL
         self.ollamaModel = ollamaModel
+        self.groqModel = groqModel
         self.dismissedStartupDownloadPrompt = dismissedStartupDownloadPrompt
     }
 
@@ -232,6 +246,7 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
         case visionOCREnabled
         case ollamaBaseURL
         case ollamaModel
+        case groqModel
         case dismissedStartupDownloadPrompt
     }
 
@@ -255,6 +270,7 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
         read(.visionOCREnabled, &visionOCREnabled)
         read(.ollamaBaseURL, &ollamaBaseURL)
         read(.ollamaModel, &ollamaModel)
+        read(.groqModel, &groqModel)
         read(.dismissedStartupDownloadPrompt, &dismissedStartupDownloadPrompt)
     }
 
@@ -262,6 +278,9 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
     public var activeReflexModelID: String {
         if backend == .ollama {
             return Self.trimmed(ollamaModel, fallback: Self.defaultOllamaModel)
+        }
+        if backend == .groq {
+            return Self.trimmed(groqModel, fallback: Self.defaultGroqModel)
         }
         switch mlxProfile {
         case .unified:
@@ -275,6 +294,9 @@ public struct LocalVisionSettings: Sendable, Equatable, Codable {
     public var activeGroundingModelID: String {
         if backend == .ollama {
             return Self.trimmed(ollamaModel, fallback: Self.defaultOllamaModel)
+        }
+        if backend == .groq {
+            return Self.trimmed(groqModel, fallback: Self.defaultGroqModel)
         }
         switch mlxProfile {
         case .unified:

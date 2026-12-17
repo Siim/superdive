@@ -10,6 +10,7 @@ struct LocalVisionSettingsSection: View {
         case downloading
         case downloadNeeded
         case ollama
+        case groqCloud
         case jevCloud
 
         var label: String {
@@ -18,6 +19,7 @@ struct LocalVisionSettingsSection: View {
             case .downloading: "Downloading…"
             case .downloadNeeded: "Download Needed"
             case .ollama: "Ollama"
+            case .groqCloud: "Groq Cloud"
             case .jevCloud: "Jev Cloud"
             }
         }
@@ -28,6 +30,7 @@ struct LocalVisionSettingsSection: View {
             case .downloading: "arrow.down.circle.fill"
             case .downloadNeeded: "arrow.down.circle"
             case .ollama: "server.rack"
+            case .groqCloud: "bolt.horizontal.fill"
             case .jevCloud: "cloud.fill"
             }
         }
@@ -38,6 +41,7 @@ struct LocalVisionSettingsSection: View {
             case .downloading: .accentColor
             case .downloadNeeded: .orange
             case .ollama: .blue
+            case .groqCloud: .orange
             case .jevCloud: .indigo
             }
         }
@@ -95,6 +99,7 @@ struct LocalVisionSettingsSection: View {
     @Binding var jevModel: String
     @Binding var framesPerSecond: Int
     let visionState: LocalVisionUIState
+    let keys: KeyCenter?
     let onDownloadModel: @MainActor (String) -> Void
     let onDownloadActiveProfile: @MainActor () -> Void
     let onCancelDownloads: @MainActor () -> Void
@@ -110,6 +115,7 @@ struct LocalVisionSettingsSection: View {
         jevModel: Binding<String>,
         framesPerSecond: Binding<Int>,
         visionState: LocalVisionUIState,
+        keys: KeyCenter? = nil,
         onDownloadModel: @escaping @MainActor (String) -> Void = { _ in },
         onDownloadActiveProfile: @escaping @MainActor () -> Void = {},
         onCancelDownloads: @escaping @MainActor () -> Void = {},
@@ -122,6 +128,7 @@ struct LocalVisionSettingsSection: View {
         _jevModel = jevModel
         _framesPerSecond = framesPerSecond
         self.visionState = visionState
+        self.keys = keys
         self.onDownloadModel = onDownloadModel
         self.onDownloadActiveProfile = onDownloadActiveProfile
         self.onCancelDownloads = onCancelDownloads
@@ -142,6 +149,8 @@ struct LocalVisionSettingsSection: View {
                 localMLXContent
             case .ollama:
                 ollamaContent
+            case .groq:
+                groqContent
             case .jev:
                 jevContent
             }
@@ -618,6 +627,25 @@ struct LocalVisionSettingsSection: View {
         }
     }
 
+    // MARK: - Groq Backend
+
+    @ViewBuilder
+    private var groqContent: some View {
+        SuggestedField(
+            title: "Model",
+            text: $localVision.groqModel,
+            suggestions: LocalVisionSettings.groqVisionModels
+        )
+        .help("Groq vision model used for ultra-fast reflexes, box grounding, and Turn-1 fast planning (e.g. qwen/qwen3.8-27b).")
+
+        if let keys {
+            KeyRow(kind: .groq, entry: keys.entry(.groq), keys: keys)
+                .padding(.vertical, 2)
+        }
+
+        fastPlannerToggle
+    }
+
     // MARK: - Jev Backend
 
     private var jevContent: some View {
@@ -641,7 +669,7 @@ struct LocalVisionSettingsSection: View {
     // MARK: - Derived State & Formatting
 
     private var availableBackends: [ReflexBackend] {
-        [.localMLX, .ollama, .jev]
+        [.localMLX, .ollama, .groq, .jev]
     }
 
     private var availableMLXProfiles: [LocalMLXProfile] {
@@ -725,6 +753,8 @@ struct LocalVisionSettingsSection: View {
             return .downloadNeeded
         case .ollama:
             return .ollama
+        case .groq:
+            return .groqCloud
         case .jev:
             return .jevCloud
         }
@@ -764,6 +794,9 @@ struct LocalVisionSettingsSection: View {
 
         case .ollama:
             return Self.nonEmpty(localVision.ollamaModel)
+
+        case .groq:
+            return Self.nonEmpty(localVision.groqModel)
 
         case .jev:
             return Self.nonEmpty(jevModel)
@@ -806,6 +839,8 @@ struct LocalVisionSettingsSection: View {
             }
         case .ollama:
             return "Uses a local Ollama server for visual grounding and reflexes. Keep a vision-capable model pulled locally (such as qwen3-vl:4b) and click Detect Local Models to refresh."
+        case .groq:
+            return "Experimental ultra-fast cloud vision & Turn-1 fast planner on Groq LPUs (e.g. qwen/qwen3.8-27b). Requires a Groq API key (saved in your Keychain or GROQ_API_KEY). Local MLX, Ollama, and Jev remain available anytime."
         case .jev:
             return "Uses Jev Cloud for visual grounding and screen-change reflexes. Multi-step planning still runs through the Brain CLI you’re signed in to."
         }

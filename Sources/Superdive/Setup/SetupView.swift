@@ -78,7 +78,7 @@ struct SetupView: View {
                 }
                 Divider()
             }
-            ForEach(KeyKind.allCases.filter { !$0.isRequired }, id: \.self) { kind in
+            ForEach(KeyKind.allCases.filter(\.isVoiceKey), id: \.self) { kind in
                 KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
             }
         }
@@ -102,7 +102,8 @@ struct SetupView: View {
         StartupVisionPromptPolicy.isVisionReady(
             settings: settings.service.localVision,
             installedModelIDs: visionState.installedModelIDs,
-            hasJevKey: keys.hasRequiredKeys
+            hasJevKey: keys.hasRequiredKeys,
+            hasGroqKey: keys.entry(.groq).masked != nil
         )
     }
 
@@ -122,6 +123,10 @@ struct SetupView: View {
             }
         case .ollama:
             "Using Ollama server (\(local.ollamaModel))"
+        case .groq:
+            keys.entry(.groq).masked != nil
+                ? "Using Groq Fast Cloud (\(local.groqModel))"
+                : "Groq selected (add key in Settings → Vision & Reflexes)"
         case .jev:
             keys.hasRequiredKeys ? "Using Jev Cloud key" : "Jev Cloud selected (add key below)"
         }
@@ -295,7 +300,7 @@ struct KeyRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(kind.title).font(.body.weight(.medium))
-                Text(kind.isRequired ? "Required" : "For voice")
+                Text(kind.roleBadge)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)

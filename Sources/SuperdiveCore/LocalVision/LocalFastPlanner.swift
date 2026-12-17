@@ -409,6 +409,27 @@ enum LocalFastPlanDecoder {
             }
             updated.at = nil
             return updated
+        case .longSide1000:
+            if at.allSatisfy({ $0.isFinite && (-10...1010).contains($0) }) {
+                if let imageSize, imageSize.width > 0, imageSize.height > 0 {
+                    let w = Double(imageSize.width)
+                    let h = Double(imageSize.height)
+                    let longSide = max(w, h)
+                    let xScale = 1000.0 * (w / longSide)
+                    let yScale = 1000.0 * (h / longSide)
+                    updated.at = at.enumerated().map { idx, val in
+                        val / (idx.isMultiple(of: 2) ? xScale : yScale)
+                    }
+                } else {
+                    updated.at = at.map { $0 / 1000.0 }
+                }
+                return updated
+            }
+            if let imageSize, imageSize.width > 0, imageSize.height > 0 {
+                return try step.inFractions(of: imageSize)
+            }
+            updated.at = nil
+            return updated
         case .pixels:
             if let imageSize, imageSize.width > 0, imageSize.height > 0 {
                 return try step.inFractions(of: imageSize)
@@ -564,7 +585,7 @@ private enum LocalFastPlannerRunner {
         }
         try Task.checkCancellation()
 
-        let coordinateSpace = LocalVisionModelPreset.find(id: modelID)?.coordinateSpace ?? .normalized1000
+        let coordinateSpace = LocalVisionReflexes.resolvedCoordinateSpace(for: settings, modelID: modelID) ?? .normalized1000
         switch LocalFastPlanDecoder.decode(
             output.text,
             imageSize: frame?.pixelSize,

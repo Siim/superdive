@@ -22,9 +22,11 @@ public final class Services: Sendable {
     public let mlxManager: MLXModelManager
     public let mlxVisionEngine: MLXVisionEngine
     public let ollamaVisionEngine: OllamaVisionEngine
+    public let groqVisionEngine: GroqVisionEngine
     public let reflexes: any Reflexes
     public let service: ServiceSettings
     private let hasJevKeyValue: Bool
+    private let hasGroqKeyValue: Bool
     /// Session-scoped self-test cache for opt-in BG6 simulated native background clicks (runs lazily on first attempt).
     private let backgroundClickSelfTest: SimulatedBackgroundClickSelfTest
 
@@ -36,8 +38,10 @@ public final class Services: Sendable {
 
     private static let appClassCache = Mutex<[AppClassKey: AppClass]>([:])
 
-    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, actionSpeed: ActionSpeed = .balanced,
+    public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, groqKey: String? = nil,
+                actionSpeed: ActionSpeed = .balanced,
                 jevTransport: any HTTPTransport = URLSessionTransport(),
+                groqTransport: any HTTPTransport = GroqURLSessionTransport(),
                 mlxManager: MLXModelManager = Services.sharedMLXManager,
                 onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.service = service
@@ -45,6 +49,9 @@ public final class Services: Sendable {
         let trimmedJevKey = jevKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasKey = trimmedJevKey?.isEmpty == false
         self.hasJevKeyValue = hasKey
+        let trimmedGroqKey = groqKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasGroqKey = trimmedGroqKey?.isEmpty == false
+        self.hasGroqKeyValue = hasGroqKey
         eyes = ScreenCaptureEyes(settings: service)
         accessibility = .shared
         apps = .shared
@@ -62,10 +69,13 @@ public final class Services: Sendable {
             baseURLProvider: { localVision.normalizedOllamaURL ?? OllamaVisionEngine.defaultBaseURL },
             transport: OllamaURLSessionTransport()
         )
+        let groqEngine = GroqVisionEngine(apiKey: trimmedGroqKey, transport: groqTransport)
         self.mlxVisionEngine = mlxEngine
         self.ollamaVisionEngine = ollamaEngine
+        self.groqVisionEngine = groqEngine
         let mlxReflexes = LocalVisionReflexes(engine: mlxEngine, settings: localVision)
         let ollamaReflexes = LocalVisionReflexes(engine: ollamaEngine, settings: localVision)
+        let groqReflexes = LocalVisionReflexes(engine: groqEngine, settings: localVision)
         self.reflexes = ResilientReflexes(
             settingsProvider: { localVision },
             localMLX: mlxReflexes,
@@ -74,6 +84,8 @@ public final class Services: Sendable {
                 return !required.isEmpty && required.allSatisfy { mlxManager.isModelDownloaded($0) }
             },
             ollama: ollamaReflexes,
+            groq: groqReflexes,
+            hasGroqKey: { hasGroqKey },
             jev: jevRef,
             hasJevKey: { hasKey }
         )
@@ -81,12 +93,15 @@ public final class Services: Sendable {
                                                                    runner: FixtureSelfTestRunner())
     }
 
-    public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, cursor: CursorSpeed,
+    public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, groqKey: String? = nil,
+                            cursor: CursorSpeed,
                             jevTransport: any HTTPTransport = URLSessionTransport(),
+                            groqTransport: any HTTPTransport = GroqURLSessionTransport(),
                             mlxManager: MLXModelManager = Services.sharedMLXManager,
                             onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
-        self.init(service: service, jevKey: jevKey, actionSpeed: ActionSpeed(cursorSpeed: cursor),
-                  jevTransport: jevTransport, mlxManager: mlxManager, onSyntheticPointer: onSyntheticPointer)
+        self.init(service: service, jevKey: jevKey, groqKey: groqKey, actionSpeed: ActionSpeed(cursorSpeed: cursor),
+                  jevTransport: jevTransport, groqTransport: groqTransport, mlxManager: mlxManager,
+                  onSyntheticPointer: onSyntheticPointer)
     }
 
     /// Cached `AppClassifier.appClass` lookup so diagnostic logging doesn't re-read app Info.plists on every event.
@@ -129,6 +144,14 @@ public final class Services: Sendable {
             }
         case .ollama:
             visionReady = await ollamaVisionEngine.isModelReady(service.localVision.ollamaModel)
+        case .groq:
+            if hasGroqKeyValue {
+                visionReady = await groqVisionEngine.prewarm()
+            } else if hasJevKeyValue {
+                visionReady = await jev.prewarm()
+            } else {
+                visionReady = false
+            }
         case .jev:
             visionReady = await jev.prewarm()
         }
@@ -156,6 +179,14 @@ public final class Services: Sendable {
             return HybridLocalFastBrain(
                 fallback: brain,
                 engine: ollamaVisionEngine,
+                settingsProvider: { localVision },
+                sensitiveAppsProvider: sensitiveApps
+            )
+        case .groq:
+            guard hasGroqKeyValue else { return brain }
+            return HybridLocalFastBrain(
+                fallback: brain,
+                engine: groqVisionEngine,
                 settingsProvider: { localVision },
                 sensitiveAppsProvider: sensitiveApps
             )

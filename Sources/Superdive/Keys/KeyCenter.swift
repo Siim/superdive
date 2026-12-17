@@ -8,17 +8,28 @@ extension KeyKind {
         switch self {
         case .jev: "Jev (TypeSafe)"
         case .elevenLabs: "ElevenLabs"
+        case .groq: "Groq"
         }
     }
 
     var purpose: String {
         switch self {
-        case .jev: "Optional cloud vision fallback (not needed when using Built-in Local MLX or Ollama)."
+        case .jev: "Optional cloud vision fallback (not needed when using Built-in Local MLX, Ollama, or Groq)."
         case .elevenLabs: "Turns your voice into text with Scribe. Needed for voice."
+        case .groq: "Optional ultra-fast cloud vision & fast planner (qwen3.8-27b on Groq LPUs)."
         }
     }
 
     var isRequired: Bool { self == .jev }
+    var isVoiceKey: Bool { self == .elevenLabs }
+
+    var roleBadge: String {
+        switch self {
+        case .jev: "Required"
+        case .elevenLabs: "For voice"
+        case .groq: "Optional"
+        }
+    }
 }
 
 /// State of the two API keys for Setup: masked value, Paste / Test / Replace, and the last message.

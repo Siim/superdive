@@ -40,7 +40,7 @@ enum ListenCommand {
             actionSpeed = .balanced
         }
         let keys = KeyStore()
-        let services = Services(service: service, jevKey: keys.key(.jev), actionSpeed: actionSpeed)
+        let services = Services(service: service, jevKey: keys.key(.jev), groqKey: keys.key(.groq), actionSpeed: actionSpeed)
         let lines = TerminalLines()
         let monitor = TakeoverMonitor()
         let diagnostics = DiagnosticLog.shared

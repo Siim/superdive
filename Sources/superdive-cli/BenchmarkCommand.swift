@@ -42,6 +42,8 @@ struct BenchmarkOptions: Equatable, Sendable {
     var runOllama: Bool = false
     var ollamaURL: String = LocalVisionSettings.defaultOllamaBaseURL
     var ollamaModel: String? = nil
+    var runGroq: Bool = false
+    var groqModel: String? = nil
     var runJev: Bool = false
     var iterationsOverride: Int? = nil
     var vlmSamples: Int = 3
@@ -114,6 +116,14 @@ struct BenchmarkOptions: Equatable, Sendable {
                 guard !value.isEmpty else { throw BenchmarkCLIError.missingValue(flag) }
                 options.ollamaModel = value
                 options.runOllama = true
+            case "--groq":
+                options.runGroq = true
+            case "--groq-model":
+                let value = try takeValue(for: flag, inline: inlineValue)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { throw BenchmarkCLIError.missingValue(flag) }
+                options.groqModel = value
+                options.runGroq = true
             case "--jev":
                 options.runJev = true
             case "--iterations":
@@ -151,9 +161,9 @@ struct BenchmarkOptions: Equatable, Sendable {
 enum BenchmarkCommand {
     static let usage = """
       benchmark [--all] [--mlx] [--download-mlx] [--mlx-model <id>] [--ollama] [--ollama-url <url>]
-          [--ollama-model <name>] [--jev] [--iterations N] [--samples N] [--skip-core]
+          [--ollama-model <name>] [--groq] [--groq-model <id>] [--jev] [--iterations N] [--samples N] [--skip-core]
                                          Benchmark CPU/Core hot paths, VideoToolbox JPEG, Apple Vision OCR (ANE),
-                                         plus optional local MLX VLMs, Ollama VLMs, and live Jev cloud on the same UI frame
+                                         plus optional local MLX VLMs, Ollama VLMs, Groq Cloud VLMs, and live Jev cloud on the same UI frame
     """
 
     static func run(args: [String]) async throws {
@@ -234,6 +244,19 @@ enum BenchmarkCommand {
             allSamples.append(contentsOf: ollamaSamples)
             vlmReports.append(contentsOf: reports)
             notes.append(contentsOf: ollamaNotes)
+            rssTracker.sample()
+        }
+
+        if options.runGroq {
+            print("Running Groq Cloud VLM benchmarks…")
+            let (groqSamples, reports, groqNotes) = await runGroqBenchmarks(
+                fixture: fixture,
+                options: options,
+                rssTracker: rssTracker
+            )
+            allSamples.append(contentsOf: groqSamples)
+            vlmReports.append(contentsOf: reports)
+            notes.append(contentsOf: groqNotes)
             rssTracker.sample()
         }
 
@@ -1070,6 +1093,65 @@ private extension BenchmarkCommand {
     }
 }
 
+// MARK: - Groq Cloud VLM Benchmarks
+
+private extension BenchmarkCommand {
+    static func runGroqBenchmarks(
+        fixture: BenchmarkUIFixture,
+        options: BenchmarkOptions,
+        rssTracker: PeakRSSTracker
+    ) async -> (samples: [BenchmarkSample], reports: [VLMModelBenchmarkReport], notes: [String]) {
+        guard let groqKey = DevKeys.groq else {
+            return ([], [], [
+                "Groq Cloud: no API key found in Keychain, `GROQ_API_KEY`, or `~/.config/superdive/dev.env` — skipped.",
+            ])
+        }
+
+        let chosenModel = options.groqModel ?? LocalVisionSettings.defaultGroqModel
+        let shortName = String(chosenModel.split(separator: "/").last ?? Substring(chosenModel))
+        let transport = GroqURLSessionTransport(timeoutIntervalForRequest: 30, timeoutIntervalForResource: 60)
+        let groqEngine = GroqVisionEngine(apiKey: groqKey, transport: transport, timeout: 30)
+
+        let prewarmStart = ContinuousClock.now
+        let prewarmed = await groqEngine.prewarm()
+        let prewarmMs = prewarmStart.duration(to: .now).milliseconds
+        guard prewarmed else {
+            return ([], [], [
+                "Groq Cloud: prewarm failed against `\(groqEngine.baseURL.absoluteString)` (\(EvalStats.format(prewarmMs, decimals: 0)) ms) — skipped.",
+            ])
+        }
+
+        print("  Benchmarking Groq model `\(chosenModel)` (prewarm \(EvalStats.format(prewarmMs, decimals: 0)) ms)…")
+        let settings = LocalVisionSettings(
+            backend: .groq,
+            fastPlannerEnabled: true,
+            visionOCREnabled: true,
+            groqModel: chosenModel
+        )
+
+        let (samples, workloads, notes) = await runLocalVisionWorkloadSuite(
+            backendLabel: "Groq Cloud",
+            shortModelName: shortName,
+            modelID: chosenModel,
+            engine: groqEngine,
+            settings: settings,
+            fixture: fixture,
+            samplesCount: options.vlmSamples,
+            rssTracker: rssTracker
+        )
+
+        let report = VLMModelBenchmarkReport(
+            backend: "Groq Cloud",
+            modelID: chosenModel,
+            coldLoadMs: prewarmMs,
+            loadRSSDeltaMB: nil,
+            diskSizeText: nil,
+            workloads: workloads
+        )
+        return (samples, [report], notes)
+    }
+}
+
 // MARK: - Shared Local VLM Workload Suite (MLX & Ollama)
 
 private extension BenchmarkCommand {
@@ -1528,7 +1610,7 @@ private extension BenchmarkCommand {
                 headerParts.append("disk \(disk)")
             }
             if let loadMs = report.coldLoadMs {
-                let label = report.backend == "Jev Cloud" ? "prewarm" : "GPU load"
+                let label = (report.backend == "Jev Cloud" || report.backend == "Groq Cloud") ? "prewarm" : "GPU load"
                 headerParts.append("\(label) \(EvalStats.format(loadMs, decimals: 0)) ms")
             }
             if let deltaMB = report.loadRSSDeltaMB {

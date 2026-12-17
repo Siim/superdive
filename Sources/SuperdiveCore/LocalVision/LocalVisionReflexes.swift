@@ -148,6 +148,17 @@ public enum LocalBoxParser: Sendable {
             rawTop = y1 / h
             rawRight = x2 / w
             rawBottom = y2 / h
+        } else if coordinateSpace == .longSide1000 {
+            guard frameSize.width > 0, frameSize.height > 0 else { return nil }
+            let w = Double(frameSize.width)
+            let h = Double(frameSize.height)
+            let longSide = max(w, h)
+            let xScale = 1000.0 * (w / longSide)
+            let yScale = 1000.0 * (h / longSide)
+            rawLeft = x1 / xScale
+            rawTop = y1 / yScale
+            rawRight = x2 / xScale
+            rawBottom = y2 / yScale
         } else {
             rawLeft = x1 / 1000.0
             rawTop = y1 / 1000.0
@@ -369,7 +380,7 @@ public struct LocalVisionReflexes: Reflexes {
             output: output,
             ask: ask,
             observation: observation,
-            coordinateSpace: LocalVisionModelPreset.find(id: modelID)?.coordinateSpace,
+            coordinateSpace: Self.resolvedCoordinateSpace(for: settings, modelID: modelID),
             doneWhen: doneWhen,
             target: target,
             nextTarget: nextTarget,
@@ -378,6 +389,19 @@ public struct LocalVisionReflexes: Reflexes {
             askTargets: hasBatchTargets ? askTargets : [],
             risk: risk
         )
+    }
+
+    static func resolvedCoordinateSpace(for settings: LocalVisionSettings, modelID: String) -> LocalCoordinateSpace? {
+        if let presetSpace = LocalVisionModelPreset.find(id: modelID)?.coordinateSpace {
+            return presetSpace
+        }
+        if settings.backend == .groq {
+            let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower.hasPrefix("qwen/") || lower.contains("qwen3.8") || lower.contains("qwen3.6") {
+                return .longSide1000
+            }
+        }
+        return nil
     }
 
     private static func buildVerdictPrompts(
@@ -1144,18 +1168,22 @@ extension LocalVisionReflexes: ConditionReflexes {
 
 // MARK: - ResilientReflexes
 
-/// Routes `Reflexes` calls dynamically across Local MLX, Ollama, and Jev based on live `LocalVisionSettings`.
+/// Routes `Reflexes` calls dynamically across Local MLX, Ollama, Groq, and Jev based on live `LocalVisionSettings`.
 ///
 /// When `.localMLX` is selected but weights are not downloaded yet, cleanly falls back to `jev`
 /// if a Jev API key is configured; otherwise throws an actionable `SuperdiveError.refused`.
 public struct ResilientReflexes: Reflexes {
     public static let localMLXNotDownloadedMessage =
         "Local vision model isn't downloaded yet. Open Settings → Vision & Reflexes to download it (or switch to Jev / Ollama)."
+    public static let groqMissingKeyMessage =
+        "Groq API key isn't set yet. Add it in Settings → Vision & Reflexes (or switch to Built-in Local MLX / Ollama / Jev)."
 
     public let settingsProvider: @Sendable () -> LocalVisionSettings
     public let localMLX: (any Reflexes)?
     public let localMLXReady: @Sendable () async -> Bool
     public let ollama: (any Reflexes)?
+    public let groq: (any Reflexes)?
+    public let hasGroqKey: @Sendable () -> Bool
     public let jev: any Reflexes
     public let hasJevKey: @Sendable () -> Bool
 
@@ -1164,6 +1192,8 @@ public struct ResilientReflexes: Reflexes {
         localMLX: (any Reflexes)? = nil,
         localMLXReady: @escaping @Sendable () async -> Bool = { false },
         ollama: (any Reflexes)? = nil,
+        groq: (any Reflexes)? = nil,
+        hasGroqKey: @escaping @Sendable () -> Bool = { false },
         jev: any Reflexes,
         hasJevKey: @escaping @Sendable () -> Bool = { false }
     ) {
@@ -1171,6 +1201,8 @@ public struct ResilientReflexes: Reflexes {
         self.localMLX = localMLX
         self.localMLXReady = localMLXReady
         self.ollama = ollama
+        self.groq = groq
+        self.hasGroqKey = hasGroqKey
         self.jev = jev
         self.hasJevKey = hasJevKey
     }
@@ -1212,6 +1244,15 @@ public struct ResilientReflexes: Reflexes {
             throw SuperdiveError.refused(
                 "Ollama vision backend isn't configured. Open Settings → Vision & Reflexes to configure Ollama (or switch to Local MLX / Jev)."
             )
+
+        case .groq:
+            if let groq, hasGroqKey() {
+                return groq
+            }
+            if hasJevKey() {
+                return jev
+            }
+            throw SuperdiveError.refused(Self.groqMissingKeyMessage)
 
         case .jev:
             return jev

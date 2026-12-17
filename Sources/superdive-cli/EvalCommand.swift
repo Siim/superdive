@@ -216,7 +216,7 @@ enum EvalCommand {
         }
 
         let jevKey = DevKeys.jev
-        let services = Services(service: service, jevKey: jevKey, cursor: options.cursor)
+        let services = Services(service: service, jevKey: jevKey, groqKey: DevKeys.groq, cursor: options.cursor)
         let brain = BrainChoice.make(options.noBrain ? nil : service)
 
         // When reaction bench runs live, include our own ClickPad window in capture so Jev can see the target pad.

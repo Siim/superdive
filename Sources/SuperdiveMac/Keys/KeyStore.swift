@@ -1,10 +1,11 @@
 import Foundation
 import SuperdiveCore
 
-/// The two API keys Superdive uses.
+/// The API keys Superdive can use.
 public enum KeyKind: String, Sendable, CaseIterable {
     case jev
     case elevenLabs = "elevenlabs"
+    case groq
 
     /// The Keychain account name.
     public var account: String { rawValue }
@@ -13,6 +14,7 @@ public enum KeyKind: String, Sendable, CaseIterable {
         switch self {
         case .jev: "Jev"
         case .elevenLabs: "ElevenLabs"
+        case .groq: "Groq"
         }
     }
 
@@ -21,6 +23,7 @@ public enum KeyKind: String, Sendable, CaseIterable {
         switch self {
         case .jev: ["JEV_API_KEY", "TYPESAFE_API_KEY"]
         case .elevenLabs: ["ELEVENLABS_API_KEY"]
+        case .groq: ["GROQ_API_KEY"]
         }
     }
 }
@@ -122,6 +125,7 @@ public struct KeyStore: Sendable {
         switch kind {
         case .jev: await testJev(key)
         case .elevenLabs: await testElevenLabs(key)
+        case .groq: await testGroq(key)
         }
     }
 
@@ -139,6 +143,15 @@ public struct KeyStore: Sendable {
         var request = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/models")!, timeoutInterval: 15)
         request.setValue(key, forHTTPHeaderField: "xi-api-key")
         return await check(request, kind: .elevenLabs)
+    }
+
+    /// GET https://api.groq.com/openai/v1/models with a Bearer token.
+    public func testGroq(_ key: String) async -> KeyCheck {
+        guard let key = Self.clean(key) else { return KeyCheck(.empty, kind: .groq) }
+        var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/models")!, timeoutInterval: 15)
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("Superdive/1.0", forHTTPHeaderField: "User-Agent")
+        return await check(request, kind: .groq)
     }
 
     private func check(_ request: URLRequest, kind: KeyKind) async -> KeyCheck {
@@ -214,7 +227,11 @@ public struct KeyCheck: Sendable, Equatable {
     public init(_ status: Status, kind: KeyKind) {
         self.status = status
         let name = kind.displayName
-        let host = kind == .jev ? "api.typesafe.ai" : "api.elevenlabs.io"
+        let host: String = switch kind {
+        case .jev: "api.typesafe.ai"
+        case .elevenLabs: "api.elevenlabs.io"
+        case .groq: "api.groq.com"
+        }
         message = switch status {
         case .valid: "\(name) key works."
         case .empty: "Paste a \(name) key first."

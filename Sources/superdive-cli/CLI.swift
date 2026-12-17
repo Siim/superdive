@@ -45,7 +45,7 @@ struct CLI {
         \(EvalCommand.usage)
         \(BenchmarkCommand.usage)
 
-        Keys: JEV_API_KEY and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
+        Keys: JEV_API_KEY, GROQ_API_KEY, and ELEVENLABS_API_KEY, or ~/.config/superdive/dev.env
         """)
         exit(status)
     }
@@ -107,6 +107,7 @@ struct Options {
 /// Keys from the Keychain, the environment or the private dev file (KeyStore's order). Never printed.
 enum DevKeys {
     static var jev: String? { KeyStore().key(.jev) }
+    static var groq: String? { KeyStore().key(.groq) }
 }
 
 func ms(_ duration: Duration) -> Double {
@@ -137,7 +138,7 @@ enum PointCommand {
             service.speedPreset = .custom
             service.lookPixels = look
         }
-        let services = Services(service: service, jevKey: DevKeys.jev)
+        let services = Services(service: service, jevKey: DevKeys.jev, groqKey: DevKeys.groq)
         try await services.eyes.start()
         await services.warmUp()
         var totals: [Double] = []
@@ -355,7 +356,7 @@ enum RunCommand {
         } else {
             actionSpeed = .balanced
         }
-        let services = Services(service: service, jevKey: DevKeys.jev, actionSpeed: actionSpeed)
+        let services = Services(service: service, jevKey: DevKeys.jev, groqKey: DevKeys.groq, actionSpeed: actionSpeed)
         let brain = BrainChoice.make(options.flags["brain"] == "none" ? nil : service)
 
         let lines = TerminalLines()
@@ -511,7 +512,7 @@ enum EventText {
 enum BenchCommand {
     static func run(_ options: Options) async throws {
         let samples = max(2, options.int("samples", default: 10))
-        let services = Services(jevKey: DevKeys.jev)
+        let services = Services(jevKey: DevKeys.jev, groqKey: DevKeys.groq)
         try await services.eyes.start()
         await services.warmUp()
         try await Task.sleep(for: .seconds(3))

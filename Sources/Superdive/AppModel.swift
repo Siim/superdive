@@ -217,7 +217,8 @@ final class AppModel {
             let visionReady = StartupVisionPromptPolicy.isVisionReady(
                 settings: settings.service.localVision,
                 installedModelIDs: localVisionState.installedModelIDs,
-                hasJevKey: keys.hasRequiredKeys
+                hasJevKey: keys.hasRequiredKeys,
+                hasGroqKey: keys.entry(.groq).masked != nil
             )
             if !permissions.requiredGranted {
                 showSetup()
@@ -1010,6 +1011,7 @@ final class AppModel {
     func showSettings() {
         if settingsWindow == nil {
             let view = SettingsView(settings: settings,
+                                    keys: keys,
                                     shortcutProblem: { [weak self] in self?.shortcutProblem($0, for: $1) },
                                     recordingShortcut: { [weak self] in self?.recordingShortcut($0) },
                                     computerAudioProblem: { [weak self] in

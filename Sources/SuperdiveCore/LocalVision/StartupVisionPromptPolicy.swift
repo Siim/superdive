@@ -34,7 +34,8 @@ public enum StartupVisionPromptPolicy: Sendable {
     public static func isVisionReady(
         settings: LocalVisionSettings,
         installedModelIDs: Set<String>,
-        hasJevKey: Bool
+        hasJevKey: Bool,
+        hasGroqKey: Bool = false
     ) -> Bool {
         switch settings.backend {
         case .localMLX:
@@ -44,6 +45,9 @@ public enum StartupVisionPromptPolicy: Sendable {
         case .ollama:
             let hasModel = !settings.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             return hasModel && settings.normalizedOllamaURL != nil
+        case .groq:
+            let hasModel = !settings.groqModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return (hasGroqKey && hasModel) || hasJevKey
         case .jev:
             return hasJevKey
         }

@@ -858,19 +858,27 @@ final class LiveSessionController: SessionController {
         }
     }
 
-    private func isVisionReady(jevKey: String?) -> Bool {
+    private func isVisionReady(jevKey: String?, groqKey: String? = nil) -> Bool {
         let local = settings.service.localVision
         let installed = mlxManager.downloadedModelIDs(checking: local.requiredMLXModelIDs)
         let hasKey = jevKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        return StartupVisionPromptPolicy.isVisionReady(settings: local, installedModelIDs: installed, hasJevKey: hasKey)
+        let effectiveGroqKey = groqKey ?? keys.key(.groq)
+        let hasGroq = effectiveGroqKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        return StartupVisionPromptPolicy.isVisionReady(
+            settings: local,
+            installedModelIDs: installed,
+            hasJevKey: hasKey,
+            hasGroqKey: hasGroq
+        )
     }
 
     func prewarm() {
         let now = ContinuousClock.now
         if runner == nil {
             let jevKey = keys.key(.jev)
-            guard isVisionReady(jevKey: jevKey) else { return }
-            let engine = currentEngine(jevKey: jevKey)
+            let groqKey = keys.key(.groq)
+            guard isVisionReady(jevKey: jevKey, groqKey: groqKey) else { return }
+            let engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
             if !engine.warmed {
                 warm(engine)
                 return
@@ -1198,7 +1206,7 @@ final class LiveSessionController: SessionController {
         recentLifecycle.checkIdentity()
         await pendingForget?.value
         if localOnly {
-            let engine = currentEngine(jevKey: keys.key(.jev))
+            let engine = currentEngine(jevKey: keys.key(.jev), groqKey: keys.key(.groq))
             await settings.pilotSetup.apply(to: engine.pilot)
             return engine
         }
@@ -1207,13 +1215,16 @@ final class LiveSessionController: SessionController {
             return nil
         }
         let jevKey = keys.key(.jev)
-        guard isVisionReady(jevKey: jevKey) else {
+        let groqKey = keys.key(.groq)
+        guard isVisionReady(jevKey: jevKey, groqKey: groqKey) else {
             switch settings.service.localVision.backend {
             case .localMLX:
                 fail("Download the local vision model first, or add a Jev key in Setup.", setup: false, fresh: !continuing)
                 onNeedsVisionDownload()
             case .ollama:
                 fail("Set an Ollama server URL and model in Settings → Vision & Reflexes.", setup: false, fresh: !continuing)
+            case .groq:
+                fail("Add your Groq API key in Settings → Vision & Reflexes first.", setup: false, fresh: !continuing)
             case .jev:
                 fail("Add your Jev key in Setup first.", setup: true, fresh: !continuing)
             }
@@ -1221,12 +1232,12 @@ final class LiveSessionController: SessionController {
         }
         // Reuse the engine only when its config still matches; if Settings or keys changed (even while paused),
         // rebuild so a corrected run never stays stuck on a stale harness, model, or key.
-        let desired = desiredEngineConfig(jevKey: jevKey)
+        let desired = desiredEngineConfig(jevKey: jevKey, groqKey: groqKey)
         let engine: Engine
         if continuing, let existing = self.engine, existing.config == desired {
             engine = existing
         } else {
-            engine = currentEngine(jevKey: jevKey)
+            engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
         }
         let setup = PilotSetup(settings: engine.config.service.effectivePilotSettings(from: settings.pilot),
                                instructions: settings.app.brainInstructions)
@@ -1824,9 +1835,10 @@ final class LiveSessionController: SessionController {
     /// still can be planned ahead. The screen isn't captured yet: only once there is something to plan (`prepareAhead`).
     private func readyToPlanAhead() {
         let jevKey = keys.key(.jev)
-        guard runner == nil, isVisionReady(jevKey: jevKey) else { return }
+        let groqKey = keys.key(.groq)
+        guard runner == nil, isVisionReady(jevKey: jevKey, groqKey: groqKey) else { return }
         recentLifecycle.checkIdentity()
-        let engine = currentEngine(jevKey: jevKey)
+        let engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
         if !engine.warmed { warm(engine) }
         let pilot = engine.pilot, setup = settings.pilotSetup
         Task { await setup.apply(to: pilot) }
@@ -1839,7 +1851,8 @@ final class LiveSessionController: SessionController {
     func prepareAhead(_ partial: String) {
         // Without a ready vision backend or on a locked Mac the request can't run, so nothing is planned ahead.
         // Eligible partials are 3+ words or a 2-word app-opening prefix ("open Numbers").
-        guard runner == nil, !ScreenLock.isLocked(), let engine, isVisionReady(jevKey: engine.config.jevKey),
+        guard runner == nil, !ScreenLock.isLocked(), let engine,
+              isVisionReady(jevKey: engine.config.jevKey, groqKey: engine.config.groqKey),
               Grammar.parseStandingRule(partial) == nil,
               Grammar.memoryCommand(partial) == nil,
               VoiceReplyCommand.parse(partial) == nil,
@@ -1914,6 +1927,7 @@ final class LiveSessionController: SessionController {
             var service: ServiceSettings
             var actionSpeed: ActionSpeed
             var jevKey: String?
+            var groqKey: String?
             var brainOff: Bool
         }
 
@@ -1937,7 +1951,8 @@ final class LiveSessionController: SessionController {
              afterAction: @escaping @Sendable (Action) async -> Void) {
             self.id = id
             self.config = config
-            services = Services(service: config.service, jevKey: config.jevKey, actionSpeed: config.actionSpeed,
+            services = Services(service: config.service, jevKey: config.jevKey, groqKey: config.groqKey,
+                                actionSpeed: config.actionSpeed,
                                 jevTransport: jevTransport, mlxManager: mlxManager,
                                 onSyntheticPointer: onSyntheticPointer)
             services.hands.isHUDFocused = isHUDFocused
@@ -1964,7 +1979,7 @@ final class LiveSessionController: SessionController {
         }
     }
 
-    private func desiredEngineConfig(jevKey: String?) -> Engine.Config {
+    private func desiredEngineConfig(jevKey: String?, groqKey: String?) -> Engine.Config {
         var service = settings.service
         var brainOff = false
         switch brainOption {
@@ -1974,11 +1989,12 @@ final class LiveSessionController: SessionController {
             service.brainModel = BrainFactory.defaultModel(for: kind)
         case nil: break
         }
-        return Engine.Config(service: service, actionSpeed: settings.app.actionSpeed, jevKey: jevKey, brainOff: brainOff)
+        return Engine.Config(service: service, actionSpeed: settings.app.actionSpeed, jevKey: jevKey, groqKey: groqKey,
+                             brainOff: brainOff)
     }
 
-    private func currentEngine(jevKey: String?) -> Engine {
-        let config = desiredEngineConfig(jevKey: jevKey)
+    private func currentEngine(jevKey: String?, groqKey: String?) -> Engine {
+        let config = desiredEngineConfig(jevKey: jevKey, groqKey: groqKey)
         if let engine, engine.config == config { return engine }
         engine?.retire()
         let hudFocusBox = self.hudFocusBox

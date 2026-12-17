@@ -6,6 +6,7 @@ import SwiftUI
 /// Settings, saved as you change them (UserDefaults, Codable).
 struct SettingsView: View {
     @Bindable var settings: SettingsStore
+    var keys: KeyCenter? = nil
     let shortcutProblem: (Shortcut, HotKeyCenter.Slot) -> String?
     let recordingShortcut: (Bool) -> Void
     /// Why computer audio went off although it was turned on.
@@ -375,6 +376,7 @@ struct SettingsView: View {
             jevModel: $settings.service.jevModel,
             framesPerSecond: $settings.service.framesPerSecond,
             visionState: localVisionState,
+            keys: keys,
             onDownloadModel: onDownloadVisionModel,
             onDownloadActiveProfile: onDownloadActiveVisionProfile,
             onCancelDownloads: onCancelVisionDownloads,
