@@ -417,6 +417,9 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     public var keepFocus: KeepFocusMode = .automatic
     /// Tier 0 Apple Vision OCR fast-path grounding for unambiguous labeled non-risky clicks (~25 ms, zero VLM/Jev call).
     public var visionOCREnabled: Bool = true
+    /// Reuse the steps that finished a Brain-planned task when the same request comes again from the same app
+    /// (`Recipe`), skipping the Brain. Kept privately on this Mac. On by default.
+    public var reuseSteps: Bool = true
 
     /// Alias for `backgroundModeEnabled`.
     public var backgroundMode: Bool {
@@ -501,6 +504,7 @@ extension PilotSettings {
             keepFocus = found
         }
         try read(.visionOCREnabled, &visionOCREnabled)
+        try read(.reuseSteps, &reuseSteps)
         if let legacy = try? decoder.container(keyedBy: LegacyCodingKeys.self) {
             if !saved.contains(.backgroundModeEnabled),
                let value = try legacy.decodeIfPresent(Bool.self, forKey: .backgroundMode) {

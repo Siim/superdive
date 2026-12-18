@@ -21,13 +21,15 @@ public struct PilotPorts: Sendable {
     public var memory: (any MemoryStoring)?
     /// Tier 0 on-device screen text recognizer (Apple Vision OCR). Nil skips OCR grounding.
     public var ocr: (any ScreenOCR)?
+    /// Steps that finished Brain-planned tasks, run again for the same request (`Recipe`). Nil keeps none.
+    public var recipes: (any RecipeStoring)?
 
     public init(eyes: any Eyes, accessibility: any Accessibility, reflexes: any Reflexes, brain: any Brain,
                 hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog,
                 overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
                 diagnostics: (any DiagnosticSink)? = nil,
                 classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil, stage: (any Stage)? = nil,
-                ocr: (any ScreenOCR)? = nil) {
+                ocr: (any ScreenOCR)? = nil, recipes: (any RecipeStoring)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
         self.reflexes = reflexes
@@ -41,6 +43,7 @@ public struct PilotPorts: Sendable {
         self.stage = stage
         self.memory = memory
         self.ocr = ocr
+        self.recipes = recipes
     }
 }
 
@@ -138,6 +141,24 @@ public actor Pilot {
     /// Deduplicated sensitive findings in text this task has typed (reset on every run): a later send step in the same
     /// task also forces an explicit review highlighting them.
     private var typedSensitive: [SensitiveDataScanner.Finding] = []
+    /// The request this run may keep or reuse a recipe for (`Recipe`), and whether it reused one.
+    private struct RecipeRun {
+        var key: String
+        var app: String
+        var request: String
+        var replayed = false
+    }
+    private var recipeRun: RecipeRun?
+    /// Every step this run finished, in order, for its recipe.
+    private var recipeSteps: [Step] = []
+    /// The Brain turn of the last step that acted: a later turn only answered (`settleRecipe`).
+    private var recipeLastActionTurn = 0
+    /// Which path planned this run's first steps (`DiagnosticRoutePath`), kept with or without a diagnostic log.
+    private var planPath: DiagnosticRoutePath = .none
+    /// The last recipe a run reused, and when that run ended (`recipeToReplay`).
+    private var lastRecipeReplay: (key: String, app: String, endedAt: ContinuousClock.Instant)?
+    /// Asked again this soon after a replay, the replay didn't do what the user wanted.
+    static let recipeRetryWindow: Duration = .seconds(120)
     /// Provenance of the current task (`RequestOrigin`), downgraded if a live steer arrives from the open mic.
     private var taskOrigin: RequestOrigin = .openMic
     /// Scope inferred from the user's original request before the Brain sees untrusted screen or audio content.
@@ -1035,6 +1056,7 @@ public actor Pilot {
                 emit(.stepFinished(index: index))
             }
             recordHistory("Done: \(record.step.summary)")
+            noteRecipeStep(record.step)
             if record.step.kind != .say { workedSteps.append(record.step.summary) }
             if record.step.kind == .openApp, let app = record.step.app {
                 speculativelyOpened.append(app)
@@ -1409,6 +1431,10 @@ public actor Pilot {
         touchedSensitive = false
         ranMemoryCommand = false
         typedSensitive = []
+        recipeRun = nil
+        recipeSteps = []
+        recipeLastActionTurn = 0
+        planPath = .none
         requestScope = ScopeGuard.scope(for: asked)
         initialApp = nil
         carriedRecap = false
@@ -1516,6 +1542,7 @@ public actor Pilot {
             diagnosticsRun = nil
             await run.sink.flush()
         }
+        await settleRecipe(outcome: outcome)
         if !ranMemoryCommand && !answeredQuickly && !fatalBrainError {
             remember(TaskCorrection.asked(original: asked, corrections: appliedSteers), outcome: outcome,
                      task: task, origin: taskOrigin)
@@ -1529,6 +1556,73 @@ public actor Pilot {
         return outcome
     }
 
+    // MARK: Recipes
+
+    private func notePath(_ path: DiagnosticRoutePath) {
+        planPath = path
+        diagnosticsRun?.fastPath = path
+    }
+
+    /// The recipe for this run's request and app as a plan, when one may run: in front, and not right after the same
+    /// request (asked again, the last run may not have done what the user wanted). One that no longer reads as a plan
+    /// goes.
+    private func recipeToReplay() async -> Plan? {
+        guard let run = recipeRun, venue == .foreground, !isRepeatedRequest else { return nil }
+        if let last = lastRecipeReplay, last.key == run.key, last.app == run.app,
+           last.endedAt.duration(to: now()) < Self.recipeRetryWindow {
+            // The same request again right after its replay: the Brain plans it, and what it does becomes the recipe.
+            lastRecipeReplay = nil
+            await ports.recipes?.remove(key: run.key, app: run.app)
+            return nil
+        }
+        guard let recipe = await ports.recipes?.recipe(key: run.key, app: run.app) else { return nil }
+        guard let plan = try? Plan(steps: recipe.steps).validated(maxSteps: Recipe.maxSteps), !plan.steps.isEmpty else {
+            await ports.recipes?.remove(key: run.key, app: run.app)
+            return nil
+        }
+        return plan
+    }
+
+    private func noteRecipeStep(_ step: Step) {
+        guard recipeRun != nil else { return }
+        recipeSteps.append(step)
+        if ![.say, .point, .draw, .clearDrawings, .wait, .restyle].contains(step.kind) { recipeLastActionTurn = turns }
+    }
+
+    /// Keeps, refreshes or drops this run's recipe. Kept: a Brain-planned task that finished in front with nothing
+    /// sensitive, no correction or decline, every step replayable (`Recipe.replayable`), and no answer to give (a
+    /// question, or a last Brain turn that only answered: a replay can't read the screen to answer again). A replay
+    /// that finished on its own counts a use; one the Brain had to finish keeps what finished it; one that failed or
+    /// was stopped goes.
+    private func settleRecipe(outcome: Outcome) async {
+        guard let run = recipeRun, let store = ports.recipes else { return }
+        recipeRun = nil
+        if run.replayed { lastRecipeReplay = (run.key, run.app, now()) }
+        if run.replayed, case .done = outcome, turns == 0 {
+            await store.noteUse(key: run.key, app: run.app)
+            return
+        }
+        guard run.replayed || planPath == .brain, let recipe = keepableRecipe(run, outcome: outcome) else {
+            if run.replayed { await store.remove(key: run.key, app: run.app) }
+            return
+        }
+        await store.save(recipe)
+    }
+
+    private func keepableRecipe(_ run: RecipeRun, outcome: Outcome) -> Recipe? {
+        guard case .done(let reply) = outcome, venue == .foreground, !touchedSensitive, typedSensitive.isEmpty,
+              !userDeclined, !fatalBrainError, appliedSteers.isEmpty, !answeredQuickly, !ranMemoryCommand,
+              !(reply != nil && recipeLastActionTurn < turns), !Recipe.asksForAnAnswer(run.request) else { return nil }
+        let steps = recipeSteps.map { Recipe.replayable($0, request: run.request) }
+        guard !steps.isEmpty, steps.count <= Recipe.maxSteps, steps.allSatisfy({ $0 != nil }) else { return nil }
+        return Recipe(key: run.key, app: run.app, steps: steps.compactMap { $0 })
+    }
+
+    /// Forgets every recipe ("forget everything", or reuse turned off).
+    public func forgetRecipes() async {
+        await ports.recipes?.removeAll()
+    }
+
     private func plan(_ request: String, isCorrection: Bool, isContinuation: Bool, preset: Plan?) async -> Outcome {
         do {
             emit(.state(.routing))
@@ -1540,6 +1634,11 @@ public actor Pilot {
             if settings.backgroundMode, let stage = ports.stage {
                 await chooseInitialVenue(for: request, apps: apps, stage: stage)
             }
+            if settings.reuseSteps, ports.recipes != nil, !deep, !isCorrection, !isContinuation, preset == nil,
+               let app = Recipe.appKey(for: speculation?.app ?? initialApp) {
+                let key = Recipe.key(for: task)
+                if !key.isEmpty { recipeRun = RecipeRun(key: key, app: app, request: task) }
+            }
             let first: TurnFeed
             let userDirected: Bool
             var startIndex = 0
@@ -1547,16 +1646,17 @@ public actor Pilot {
                 // Steps the app already knows (a T3 Code thread to show): no Router or Brain to plan them. One that
                 // can't be done goes to the Brain like a Grammar step's.
                 await discardSpeculation()
-                diagnosticsRun?.fastPath = .preset
+                notePath(.preset)
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(preset, emit: emitter)
                 userDirected = true
             } else if !isContinuation, let command = Grammar.parse(request, apps: apps) {
+                recipeRun = nil
                 if await adoptSingleStepSpeculation(for: request, step: command.step) {
                     return .done(nil)
                 }
                 await discardSpeculation()
-                diagnosticsRun?.fastPath = .grammar
+                notePath(.grammar)
                 if let memoryCommand = command.memoryCommand {
                     ranMemoryCommand = true
                     return await handleMemory(memoryCommand)
@@ -1564,6 +1664,15 @@ public actor Pilot {
                 emit(.note("Fast path"))
                 first = TurnFeed.finished(Plan(steps: [command.step]), emit: emitter)
                 userDirected = true
+            } else if let recipe = await recipeToReplay() {
+                // The steps that finished this request from this app before: no Router or Brain to plan them. Each
+                // finds its target on the screen as it is now, and the first that doesn't fit re-plans with the Brain.
+                await discardSpeculation()
+                notePath(.recipe)
+                recipeRun?.replayed = true
+                emit(.note("Reusing the steps that worked last time"))
+                first = TurnFeed.finished(recipe, emit: emitter)
+                userDirected = false
             } else if !deep, !isCorrection, !Grammar.isCompound(normalized),
                       let answer = try await quickFollowUp(request) {
                 await discardSpeculation()
@@ -1573,7 +1682,7 @@ public actor Pilot {
                 return .done(answer)
             } else if isContinuation || Grammar.isCompound(normalized) || venue != .foreground {
                 // Compound requests ("open Mail and …"), continuations, and already-background tasks skip the Router.
-                diagnosticsRun?.fastPath = .brain
+                notePath(.brain)
                 taskEffort = deep ? settings.deepEffort : nil
                 if !isContinuation, venue == .foreground {
                     switch await adoptSpeculation(for: request) {
@@ -1614,10 +1723,10 @@ public actor Pilot {
                             return .done(nil)
                         }
                         await discardSpeculation()
-                        diagnosticsRun?.fastPath = .router
+                        notePath(.router)
                         first = TurnFeed.finished(routedPlan, emit: emitter)
                     } else {
-                        diagnosticsRun?.fastPath = .brain
+                        notePath(.brain)
                         taskRouteContext = route?.context
                         taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
                         if let route, await maybePromoteToBackground(request: request, route: route) {
@@ -1657,10 +1766,10 @@ public actor Pilot {
                     try Task.checkCancellation()
                     if let route { recordRoute(route, elapsed: elapsed) }
                     if let route, let routedPlan = singleStepPlan(from: route) {
-                        diagnosticsRun?.fastPath = .router
+                        notePath(.router)
                         first = TurnFeed.finished(routedPlan, emit: emitter)
                     } else {
-                        diagnosticsRun?.fastPath = .brain
+                        notePath(.brain)
                         taskRouteContext = route?.context
                         taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
                         if let route { _ = await maybePromoteToBackground(request: request, route: route) }
@@ -2106,13 +2215,13 @@ public actor Pilot {
                     await spec.session.close()
                 }
             }
-            diagnosticsRun?.fastPath = .router
+            notePath(.router)
             taskRouteContext = route.context
             taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
             return TurnFeed.finished(routedPlan, emit: emitter)
         }
 
-        diagnosticsRun?.fastPath = .brain
+        notePath(.brain)
         taskRouteContext = route?.context
         taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
 
@@ -2686,6 +2795,7 @@ public actor Pilot {
                 switch stepResult {
                 case .done:
                     lastExecutedStep = step
+                    noteRecipeStep(step)
                     lastStepOpenedNewDialog = !hadDialogBeforeStep && lastVerifyScreen == .dialog
                     emit(.stepFinished(index: index))
                     let rejectedRestyle = restyleReply?.rejected == true
@@ -2717,6 +2827,7 @@ public actor Pilot {
                     continue
                 case .skipped:
                     prefetchedLocate = nil
+                    noteRecipeStep(step)
                     emit(.note("Already true, skipped: \(step.doneWhen ?? shown.summary)"))
                     emit(.stepFinished(index: index))
                     recordHistory("Already true, skipped: \(shown.summary)")

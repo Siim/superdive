@@ -101,6 +101,8 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 
 Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button (spoken too when spoken replies are on).
 
+Superdive keeps the steps that finished a task the Brain planned. Ask for the same thing again from the same app ("Please select everything and then bold it." counts as the same request as "select everything and then bold it") and it runs those steps straight away, with "Reusing the steps that worked last time" in the HUD instead of waiting for the Brain. Each step still finds its target on the screen as it is then, risky steps still ask for your OK, and the first step that doesn't fit hands the rest to the Brain, whose steps become the new recipe. Ask again within two minutes of a replay and the Brain plans it afresh, as it does when you stop or decline a replay, which also forgets those steps. Nothing is kept for questions, tasks in sensitive apps, tasks you corrected, stopped or declined, or tasks that typed text the Brain wrote (only text in your own words is replayed). Turn it off, or **Forget saved steps**, in Settings › Repeated tasks; "forget everything" clears them too.
+
 When a step opens a menu, profile switcher, dropdown or dialog ("switch my profile to anna@example.com"), Superdive looks again and picks the target inside it, instead of stopping once the menu is open.
 
 Start a request with "think hard" or "carefully" to have the Brain think longer about it. For everyday tasks, keep the Brain's effort at low or medium with a Fast or Ultrafast tier: high and extra-high effort make each Brain turn take several seconds, and they turn off the Instant Fast Planner.
@@ -231,6 +233,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 |---|---|
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
 | Memory | Opt-in cross-session memory (off by default): remember facts you explicitly ask Superdive to save, inspect or delete individual facts, and **Reset memory** |
+| Repeated tasks | **Reuse steps for repeated tasks** (on by default) and **Forget saved steps** |
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity); **Speed tier** (`Standard`, `Fast` or `Ultrafast` for Codex; `Standard` or `Fast` for Claude Code — uses a higher speed/priority tier when available on your account; not used by Antigravity) |
 | T3 Code | Direct T3 Code server pairing via pairing URL, authorization code or **Scan QR on Screen** (token kept in Keychain), plus default project and thread selection |
 | CarPlay & iPhone Remote | Off by default (no port open). Turn on to pair [Superdive Car](../SuperdiveCar/README.md) with a single-use QR code that expires after 10 minutes; paired device tokens are kept in the Keychain; **Revoke Paired Devices** removes them |

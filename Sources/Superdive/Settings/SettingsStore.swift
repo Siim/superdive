@@ -299,6 +299,7 @@ final class SettingsStore {
         pilot.allowPrivateBackgroundClicks = self.pilot.allowPrivateBackgroundClicks
         pilot.alwaysInFrontApps = self.pilot.alwaysInFrontApps
         pilot.memoryEnabled = self.pilot.memoryEnabled
+        pilot.reuseSteps = self.pilot.reuseSteps
         pilot.keepFocus = self.pilot.keepFocus
         self.pilot = pilot
     }

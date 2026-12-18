@@ -501,6 +501,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         custom.memoryEnabled = true
         custom.keepFocus = .off
         custom.visionOCREnabled = false
+        custom.reuseSteps = false
         // Every setting differs from its default, so a key the decoder forgets shows up as a mismatch.
         for (changed, original) in zip(Mirror(reflecting: custom).children, Mirror(reflecting: PilotSettings()).children) {
             #expect(String(describing: changed.value) != String(describing: original.value),
@@ -518,6 +519,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         older.removeValue(forKey: "maxTurns")
         older.removeValue(forKey: "runningReminder")
         older.removeValue(forKey: "keepFocus")
+        older.removeValue(forKey: "reuseSteps")
         older.removeValue(forKey: "visionOCREnabled")
         let decoded = try JSONDecoder().decode(PilotSettings.self, from: JSONSerialization.data(withJSONObject: older))
         var expected = custom
@@ -530,6 +532,7 @@ private func performed(_ rig: PilotRig, _ action: Action) async -> Bool {
         expected.runningReminder = .seconds(300)
         expected.keepFocus = .automatic
         expected.visionOCREnabled = true
+        expected.reuseSteps = true
         #expect(decoded == expected)
         #expect(try JSONDecoder().decode(PilotSettings.self, from: Data("{}".utf8)) == PilotSettings())
 

@@ -192,6 +192,8 @@ public enum DiagnosticRoutePath: String, Codable, Sendable, Equatable, CaseItera
     case brain
     /// Steps the app handed the Pilot ready-made (`Pilot.run(preset:)`), such as showing a T3 Code thread.
     case preset
+    /// Steps that finished the same request before (`Recipe`), reused without the Brain.
+    case recipe
     case none
 }
 

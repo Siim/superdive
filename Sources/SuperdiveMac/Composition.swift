@@ -209,11 +209,12 @@ public final class Services: Sendable {
     public func pilot(brain: any Brain, guardian: any ActionGuard, settings: PilotSettings = PilotSettings(),
                       overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
                       eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
-                      diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil) -> Pilot {
+                      diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil,
+                      recipes: (any RecipeStoring)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
-                                ocr: service.localVision.visionOCREnabled ? ocr : nil),
+                                ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes),
               settings: service.effectivePilotSettings(from: settings))
     }
 

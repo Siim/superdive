@@ -36,6 +36,7 @@ import protocol SuperdiveCore.Overhearing
 import enum SuperdiveCore.Outcome
 import class SuperdiveCore.Pilot
 import struct SuperdiveCore.Plan
+import class SuperdiveCore.RecipeStore
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import enum SuperdiveCore.PilotState
@@ -1124,7 +1125,11 @@ final class LiveSessionController: SessionController {
             }
             let outcome = await MemoryCommand.execute(memoryCommand, in: settings.memoryStore,
                                                       enabled: settings.pilot.memoryEnabled)
-            if memoryCommand == .reset { await engine?.pilot.forgetRecentTasks() }
+            if memoryCommand == .reset {
+                await engine?.pilot.forgetRecentTasks()
+                // "Forget everything" covers the steps kept for repeated tasks too.
+                await RecipeStore.shared.removeAll()
+            }
             await settings.reloadMemory()
             guard id == runnerID else { return }
             continuation.yield(.state(.routing))
@@ -1992,7 +1997,8 @@ final class LiveSessionController: SessionController {
                 : services.wrapFastPlanner(around: rawBrain, sensitiveApps: { readPilotSettings().sensitiveApps })
             let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
-                                   memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage)
+                                   memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage,
+                                   recipes: RecipeStore.shared)
         }
 
         /// Only ever between tasks. Stopping the Pilot drops a plan it made ahead. Its events aren't cut off: the

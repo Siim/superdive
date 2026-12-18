@@ -110,6 +110,7 @@ struct FeedbackReport: Equatable {
             "custom instructions: " + (app.brainInstructions.map { "set (\($0.count) characters)" } ?? "none"),
             "memory: \(onOff(pilot.memoryEnabled))"
                 + (memoryCount.map { $0 == 1 ? " (1 fact)" : " (\($0) facts)" } ?? ""),
+            "reuse steps: \(onOff(pilot.reuseSteps))",
             "sensitive apps: \(pilot.sensitiveApps.count)\(pilot.sensitiveApps == defaults.sensitiveApps ? " (default)" : "")",
             "background mode: \(onOff(pilot.backgroundModeEnabled)), private clicks \(onOff(pilot.allowPrivateBackgroundClicks)), always in front \(pilot.alwaysInFrontApps.count)",
             "limits: \(pilot.maxSteps) steps, \(pilot.timeLimit.components.seconds) s, \(pilot.maxReplans) re-plans, "

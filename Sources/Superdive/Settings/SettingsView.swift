@@ -33,6 +33,7 @@ struct SettingsView: View {
     @State private var newRuleCommand = ""
     @State private var newRuleApp = ""
     @State private var confirmingMemoryReset = false
+    @State private var savedStepsCount: Int?
     @State private var forgotRecent = false
     @State private var forgotTask: Task<Void, Never>?
     @State private var t3Paired = T3CodeTokenStore().hasToken
@@ -41,6 +42,7 @@ struct SettingsView: View {
         Form {
             instructionsSection
             memorySection
+            repeatedTasksSection
             brainSection
             t3CodeSection
             remoteRelaySection
@@ -155,6 +157,34 @@ struct SettingsView: View {
         } footer: {
             Text("Saved privately on this Mac only (~/Library/Application Support/Superdive/memory.json). Superdive only saves facts you explicitly ask it to remember, never passwords or screen text.")
         }
+    }
+
+    // MARK: Repeated tasks
+
+    private var repeatedTasksSection: some View {
+        Section {
+            Toggle("Reuse steps for repeated tasks", isOn: $settings.pilot.reuseSteps)
+                .help("When a task the Brain planned finishes cleanly, Superdive keeps its steps. Asked the same thing again from the same app, it runs them without waiting for the Brain, and hands over to the Brain at the first step that doesn't fit.")
+            HStack {
+                Text(savedStepsCount.map { $0 == 1 ? "1 task kept" : "\($0) tasks kept" } ?? " ")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Button("Forget saved steps", role: .destructive) {
+                    Task {
+                        await RecipeStore.shared.removeAll()
+                        savedStepsCount = 0
+                    }
+                }
+                .disabled(savedStepsCount == 0)
+            }
+        } header: {
+            Text("Repeated tasks")
+        } footer: {
+            Text("Saved privately on this Mac only (~/Library/Application Support/Superdive/recipes.json). Never kept: tasks in sensitive apps, tasks you corrected, stopped or declined, questions, and anything typed that wasn't in your own words.")
+        }
+        .task { savedStepsCount = await RecipeStore.shared.count() }
     }
 
     // MARK: Brain
