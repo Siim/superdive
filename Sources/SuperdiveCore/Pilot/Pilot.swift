@@ -153,6 +153,9 @@ public actor Pilot {
     private var recipeSteps: [Step] = []
     /// The Brain turn of the last step that acted: a later turn only answered (`settleRecipe`).
     private var recipeLastActionTurn = 0
+    /// No step failed into a re-plan and the user didn't take over: a re-plan may redo steps already done, and a
+    /// recipe would then do them twice. Asking the Brain to locate a target, or waiting out a load, doesn't count.
+    private var recipeCleanRun = true
     /// Which path planned this run's first steps (`DiagnosticRoutePath`), kept with or without a diagnostic log.
     private var planPath: DiagnosticRoutePath = .none
     /// The last recipe a run reused, and when that run ended (`recipeToReplay`).
@@ -1434,6 +1437,7 @@ public actor Pilot {
         recipeRun = nil
         recipeSteps = []
         recipeLastActionTurn = 0
+        recipeCleanRun = true
         planPath = .none
         requestScope = ScopeGuard.scope(for: asked)
         initialApp = nil
@@ -1589,9 +1593,11 @@ public actor Pilot {
         if ![.say, .point, .draw, .clearDrawings, .wait, .restyle].contains(step.kind) { recipeLastActionTurn = turns }
     }
 
-    /// Keeps, refreshes or drops this run's recipe. Kept: a Brain-planned task that finished in front with nothing
-    /// sensitive, no correction or decline, every step replayable (`Recipe.replayable`), and no answer to give (a
-    /// question, or a last Brain turn that only answered: a replay can't read the screen to answer again). A replay
+    /// Keeps, refreshes or drops this run's recipe. Kept: a Brain-planned task that finished in front in one clean pass
+    /// (`recipeCleanRun`) with nothing sensitive, nothing risky (a send, delete or purchase is never replayed: with
+    /// automatic approval it wouldn't be asked about), no correction or decline, every step replayable
+    /// (`Recipe.replayable`), and no answer to give (a question, or a last Brain turn that only answered: a replay can't
+    /// read the screen to answer again). A replay
     /// that finished on its own counts a use; one the Brain had to finish keeps what finished it; one that failed or
     /// was stopped goes.
     private func settleRecipe(outcome: Outcome) async {
@@ -1610,7 +1616,8 @@ public actor Pilot {
     }
 
     private func keepableRecipe(_ run: RecipeRun, outcome: Outcome) -> Recipe? {
-        guard case .done(let reply) = outcome, venue == .foreground, !touchedSensitive, typedSensitive.isEmpty,
+        guard case .done(let reply) = outcome, venue == .foreground, recipeCleanRun, !firedRisky,
+              !recipeSteps.contains(where: { $0.risky }), !touchedSensitive, typedSensitive.isEmpty,
               !userDeclined, !fatalBrainError, appliedSteers.isEmpty, !answeredQuickly, !ranMemoryCommand,
               !(reply != nil && recipeLastActionTurn < turns), !Recipe.asksForAnAnswer(run.request) else { return nil }
         let steps = recipeSteps.map { Recipe.replayable($0, request: run.request) }
@@ -2906,6 +2913,7 @@ public actor Pilot {
             if replanByUser {
                 // The user took over part-way through an action: the plan didn't fail, so this re-plan is free.
                 replanByUser = false
+                recipeCleanRun = false
             } else if locateAsk {
                 // The Brain is asked to locate a target on a sharp look: no re-plan used up (`maxLocateAsks` caps them,
                 // and the turn still counts against `maxTurns`).
@@ -2918,6 +2926,7 @@ public actor Pilot {
             } else {
                 guard replans < settings.maxReplans else { return .failed("Couldn't finish: \(replan.reason)") }
                 replans += 1
+                recipeCleanRun = false
             }
             runReplans += 1
             currentStepIndex = nil

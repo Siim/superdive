@@ -104,7 +104,8 @@ public struct Recipe: Codable, Sendable, Equatable {
         default:
             return nil
         }
-        guard step.sensitiveFindings.isEmpty else { return nil }
+        // Sends, deletes and purchases are never replayed: with automatic approval nobody would be asked.
+        guard !step.risky, step.sensitiveFindings.isEmpty else { return nil }
         var kept = withoutPlaces(step)
         // A branch for a blocker (a dialog in the way) keeps only steps a recipe could keep, or goes.
         kept.unless = step.unless.compactMap { contingency in

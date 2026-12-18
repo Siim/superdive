@@ -192,6 +192,30 @@ private struct RecipeRig {
         #expect(await rig.recipe(boldRequest) == nil)
     }
 
+    /// With automatic approval a replayed send or delete wouldn't be asked about, so a task that fired one is never kept.
+    @Test func aTaskThatSentOrDeletedSomethingIsNotKept() async {
+        let rig = RecipeRig(plans: [Plan(steps: [keyStep("cmd+a"), Step(kind: .key, keys: "cmd+return", risky: true)])])
+        #expect(await rig.pilot.run(boldRequest) == .done(nil))
+        #expect(rig.hands.actions.get().contains(pressed("cmd+return")))
+        #expect(await rig.recipes.count() == 0)
+        #expect(Recipe.replayable(Step(kind: .click, target: "Send", risky: true), request: "send it") == nil)
+    }
+
+    /// A re-plan after a step failed may redo steps already done; the recipe would do them twice.
+    @Test func aTaskThatHadToReplanIsNotKept() async {
+        let reflexes = ScriptedReflexes { ask, obs, _ in
+            if ask.doneWhen == "the text is bold" { return .screen(obs, .ready, done: 0.02) }
+            return ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
+        }
+        let rig = RecipeRig(plans: [
+            Plan(steps: [keyStep("cmd+a"), keyStep("cmd+b", doneWhen: "the text is bold")]),
+            Plan(steps: [keyStep("cmd+a"), keyStep("cmd+i")]),
+        ], reflexes: reflexes)
+        _ = await rig.pilot.run(boldRequest)
+        #expect(rig.brainTurns == 2)
+        #expect(await rig.recipes.count() == 0)
+    }
+
     @Test func withReuseOffNothingIsKeptOrReused() async {
         let rig = RecipeRig(plans: [boldPlan, boldPlan]) { $0.reuseSteps = false }
         _ = await rig.pilot.run(boldRequest)
