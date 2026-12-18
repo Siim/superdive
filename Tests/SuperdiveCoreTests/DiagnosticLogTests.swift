@@ -625,4 +625,42 @@ import Testing
         #expect(ends[1].jevCalls == 0)
         #expect(ends[1].outcome == .done)
     }
+
+    /// Steps the app hands over ready-made (a T3 Code thread to show) run without the Router or Brain, logged as such.
+    @Test func presetStepsRunWithoutTheBrainAndLogTheirPath() async throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logURL = root.appendingPathComponent("superdive.log")
+        let log = DiagnosticLog(url: logURL, flushInterval: .milliseconds(250))
+
+        let notes = AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 100)
+        let eyes = FakeEyes()
+        eyes.app.set(notes)
+        let ax = FakeAccessibility()
+        ax.front.set(notes)
+        let brain = ScriptedBrain([])
+        let hands = RecordingHands()
+        let pilot = Pilot(ports: PilotPorts(
+            eyes: eyes,
+            accessibility: ax,
+            reflexes: readyReflexes(),
+            brain: brain,
+            hands: hands,
+            guardian: FakeGuard(),
+            apps: FakeApps(names: ["Notes", "T3 Code (Nightly)"]),
+            diagnostics: log
+        ))
+        // Words the Grammar can't read and that would otherwise go to the Brain.
+        let outcome = await pilot.run("Open the T3 Code thread \"Build fixes\" and look around", sessionKind: .appVoice,
+                                      preset: Plan(steps: [Step(kind: .openApp, app: "Notes")]))
+        #expect(outcome == .done(nil))
+        #expect(brain.requests.get().isEmpty)
+        #expect(hands.actions.get() == [.openApp("Notes")])
+
+        try assertOnlyNumbersBoolsAndClosedEnums(logURL)
+        let ends = try decodeRecords(logURL).filter { $0.kind == .runEnd }
+        #expect(ends.count == 1)
+        #expect(ends.first?.fastPath == .preset)
+        #expect(ends.first?.brainTurns == 0)
+    }
 }

@@ -506,6 +506,9 @@ public struct T3CodeThread: Identifiable, Sendable, Equatable, Codable {
     public var status: String
     public var updatedAt: String?
     public var latestTurnSummary: String?
+    /// Started by an agent rather than the user: a subagent, a delegated task or an MCP launch. Never picked for a
+    /// command that names no thread.
+    public var agentSpawned: Bool
 
     public init(
         id: String,
@@ -513,7 +516,8 @@ public struct T3CodeThread: Identifiable, Sendable, Equatable, Codable {
         title: String,
         status: String = "idle",
         updatedAt: String? = nil,
-        latestTurnSummary: String? = nil
+        latestTurnSummary: String? = nil,
+        agentSpawned: Bool = false
     ) {
         self.id = id
         self.projectId = projectId
@@ -521,6 +525,7 @@ public struct T3CodeThread: Identifiable, Sendable, Equatable, Codable {
         self.status = status
         self.updatedAt = updatedAt
         self.latestTurnSummary = latestTurnSummary
+        self.agentSpawned = agentSpawned
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -537,10 +542,12 @@ public struct T3CodeThread: Identifiable, Sendable, Equatable, Codable {
         case lastActivityAt
         case latestTurnSummary
         case latest_turn_summary
+        case agentSpawned
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        agentSpawned = (try? container.decodeIfPresent(Bool.self, forKey: .agentSpawned)) ?? false
         id = try container.decode(String.self, forKey: .id)
         projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
             ?? container.decodeIfPresent(String.self, forKey: .project_id)
@@ -574,6 +581,7 @@ public struct T3CodeThread: Identifiable, Sendable, Equatable, Codable {
         try container.encode(status, forKey: .status)
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
         try container.encodeIfPresent(latestTurnSummary, forKey: .latestTurnSummary)
+        if agentSpawned { try container.encode(agentSpawned, forKey: .agentSpawned) }
     }
 }
 
@@ -607,8 +615,13 @@ public struct T3CodeSnapshot: Sendable, Equatable, Codable {
             )
             guard score > 0 else { continue }
             if let current = best {
+                // Equal scores: the user's own thread over one an agent started, then the most recently updated.
+                let mineInstead = current.thread.agentSpawned && !thread.agentSpawned
+                let sameKind = current.thread.agentSpawned == thread.agentSpawned
                 if score > current.score
-                    || (score == current.score && (thread.updatedAt ?? "") > (current.thread.updatedAt ?? "")) {
+                    || (score == current.score && mineInstead)
+                    || (score == current.score && sameKind
+                        && (thread.updatedAt ?? "") > (current.thread.updatedAt ?? "")) {
                     best = (thread, score)
                 }
             } else {
@@ -772,13 +785,22 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
     case createThread(project: String?, prompt: String)
     case interruptThread(target: String?)
     case openThread(target: String)
+    /// "What did T3 say?": the thread's state and its latest reply, read back (`nil`: the default or latest thread).
+    case threadStatus(target: String?)
+
+    /// Whether the command only talks to the T3 Code server, so it can run while a task uses the screen. Opening a
+    /// thread brings T3 Code to the front and clicks it, so it can't.
+    public var leavesScreenAlone: Bool {
+        if case .openThread = self { return false }
+        return true
+    }
 
     /// Parses an English or Estonian voice/typed utterance for T3 Code thread control.
     ///
     /// Returns `nil` for unrelated commands and for app-launch phrases like `"open T3 Code"`,
     /// which continue to route through `Grammar.openApp`.
     public static func parse(_ utterance: String) -> T3CodeVoiceCommand? {
-        let cleaned = stripLeadingFillersPreservingCase(utterance)
+        let cleaned = normalizeSpokenT3(stripLeadingFillersPreservingCase(utterance))
         guard !cleaned.isEmpty else { return nil }
 
         let canonicalLower = canonicalizeT3(cleaned.lowercased())
@@ -787,6 +809,11 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
         // 1. Listing threads / checking what is running.
         if isListThreads(canonicalLower) {
             return .listThreads
+        }
+
+        // 1b. Asking how a thread is doing or what it said.
+        if let status = parseThreadStatus(cleaned) {
+            return status
         }
 
         // 2. Creating a new thread.
@@ -809,6 +836,78 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
             return sent
         }
 
+        return nil
+    }
+
+    // MARK: - Spoken Spellings
+
+    private static let spokenT3Patterns: [NSRegularExpression] = [
+        // "T three", "T-three", "T. three"
+        #"(?<![\p{L}\p{N}])t[\s.\-]*three(?![\p{L}\p{N}])"#,
+        // "T. 3"
+        #"(?<![\p{L}\p{N}])t\.\s*3(?![\p{L}\p{N}])"#,
+        // "tea three code", "tee 3 thread": only before "code", "thread" or "lõim", so "ask tea three questions" stays.
+        #"(?<![\p{L}\p{N}])(?:tea|tee)[\s\-]+(?:three|3)(?=[\s\-]+(?:code|thread|lõim))"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    /// Writes the spellings speech-to-text gives "T3" ("T three", "T. 3", "tea three code") as `T3`, as
+    /// `Grammar` already reads them for opening the app, so these commands reach the paired server too.
+    static func normalizeSpokenT3(_ text: String) -> String {
+        var result = text
+        for pattern in spokenT3Patterns {
+            let range = NSRange(result.startIndex..., in: result)
+            result = pattern.stringByReplacingMatches(in: result, range: range, withTemplate: "T3")
+        }
+        return result
+    }
+
+    // MARK: - Thread Status
+
+    private static let statusT3 = #"t[\s-]?3(?:[\s-]?code)?"#
+    private static let statusThread = #"(?:thread|lõim)"#
+    private static let statusVerb = #"(?:say|reply|answer|do|write)"#
+    private static let statusDone = #"(?:done|finished|ready|still running|still working)"#
+
+    /// Asked about the default or most recent thread ("what did T3 say", "is T3 done", "mida T3 ütles").
+    private static let untargetedStatusPatterns: [NSRegularExpression] = [
+        #"^what did (?:the )?\#(statusT3)(?: \#(statusThread))? \#(statusVerb)$"#,
+        #"^(?:is|has) (?:the )?\#(statusT3)(?: \#(statusThread))? \#(statusDone)$"#,
+        #"^what is (?:the )?\#(statusT3)(?: \#(statusThread))? (?:doing|status)$"#,
+        #"^(?:what is )?(?:the )?status of (?:the )?\#(statusT3)(?: \#(statusThread))?$"#,
+        #"^(?:the )?\#(statusT3)(?: \#(statusThread))? status$"#,
+        #"^read (?:me |out )?(?:the )?(?:last |latest )?\#(statusT3)(?: \#(statusThread))? (?:reply|message|answer)$"#,
+        #"^read (?:me |out )?(?:the )?(?:last |latest )?(?:reply|message|answer) (?:from|of|in) (?:the )?\#(statusT3)(?: \#(statusThread))?$"#,
+        #"^(?:mida|mis) \#(statusT3)(?:'?i)?(?: \#(statusThread)(?:i|is)?)? (?:ütles|vastas|tegi|teeb)$"#,
+        #"^kas \#(statusT3)(?: \#(statusThread))? on valmis$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    /// Asked about a named thread ("what did T3 thread skyclone say", "is the skyclone T3 thread done").
+    private static let targetedStatusPatterns: [NSRegularExpression] = [
+        #"^what did (?:the )?\#(statusT3) \#(statusThread) (?<target>.+?) \#(statusVerb)$"#,
+        #"^what did (?:the )?(?<target>.+?) \#(statusT3) \#(statusThread) \#(statusVerb)$"#,
+        #"^(?:is|has) (?:the )?\#(statusT3) \#(statusThread) (?<target>.+?) \#(statusDone)$"#,
+        #"^(?:is|has) (?:the )?(?<target>.+?) \#(statusT3) \#(statusThread) \#(statusDone)$"#,
+        #"^(?:what is )?(?:the )?status of (?:the )?\#(statusT3) \#(statusThread) (?<target>.+)$"#,
+        #"^read (?:me |out )?(?:the )?(?:last |latest )?(?:reply|message|answer) (?:from|of|in) (?:the )?\#(statusT3) \#(statusThread) (?<target>.+)$"#,
+        #"^(?:mida|mis) \#(statusT3) \#(statusThread)(?:i|is)? (?<target>.+?) (?:ütles|vastas|tegi|teeb)$"#,
+        #"^kas \#(statusT3) \#(statusThread) (?<target>.+?) on valmis$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static func parseThreadStatus(_ cleaned: String) -> T3CodeVoiceCommand? {
+        let text = stripTrailingPunctuationAndFillersPreservingCase(cleaned)
+            .replacingOccurrences(of: "what's", with: "what is", options: .caseInsensitive)
+            .replacingOccurrences(of: "whats", with: "what is", options: .caseInsensitive)
+        let whole = NSRange(text.startIndex..., in: text)
+        // Untargeted first: "what did the T3 thread say" must not read "the" as a thread's name.
+        if untargetedStatusPatterns.contains(where: { $0.firstMatch(in: text, range: whole) != nil }) {
+            return .threadStatus(target: nil)
+        }
+        for pattern in targetedStatusPatterns {
+            guard let match = pattern.firstMatch(in: text, range: whole),
+                  let range = Range(match.range(withName: "target"), in: text) else { continue }
+            let target = cleanTargetName(String(text[range]))
+            if !target.isEmpty { return .threadStatus(target: target) }
+        }
         return nil
     }
 
@@ -1414,5 +1513,105 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
             return text
         }
         return String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Thread Replies
+
+/// A thread's latest assistant message, as `T3CodeClient.latestReply` reads it.
+public struct T3CodeThreadReply: Sendable, Equatable {
+    public var text: String
+    /// Still being written: the thread's turn hasn't ended.
+    public var streaming: Bool
+    public var createdAt: String?
+
+    public init(text: String, streaming: Bool = false, createdAt: String? = nil) {
+        self.text = text
+        self.streaming = streaming
+        self.createdAt = createdAt
+    }
+}
+
+/// Turns a thread's Markdown reply into a few plain sentences to read aloud.
+public enum T3CodeReplyText {
+    /// Whether a thread's `status` means it is still working (not idle, finished, stopped or failed).
+    public static func isActive(status: String) -> Bool {
+        let lower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return !["idle", "done", "completed", "stopped", "interrupted", "error", "failed", "cancelled", "canceled",
+                 "rolled_back"].contains(lower)
+    }
+
+    /// What "what did T3 say" answers: the thread's state, then the start of its latest reply in plain words.
+    public static func status(of thread: T3CodeThread, reply: T3CodeThreadReply?) -> String {
+        let status = thread.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let words = reply.map { spoken($0.text) } ?? ""
+        if isActive(status: status) || reply?.streaming == true {
+            return words.isEmpty ? "\(thread.title) is still working." : "\(thread.title) is still working. So far: \(words)"
+        }
+        if ["failed", "error"].contains(status) {
+            return words.isEmpty ? "\(thread.title) failed." : "\(thread.title) failed. \(words)"
+        }
+        return words.isEmpty ? "\(thread.title) has no reply yet." : "\(thread.title): \(words)"
+    }
+
+    /// Plain text from `markdown`, cut after the sentence that reaches `maxCharacters` (and at `maxCharacters * 2`
+    /// at most, with "…"): code blocks, headings, emphasis, links and list markers go.
+    public static func spoken(_ markdown: String, maxCharacters: Int = 280) -> String {
+        var lines: [String] = []
+        var inCode = false
+        for rawLine in markdown.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") || line.hasPrefix("~~~") {
+                inCode.toggle()
+                continue
+            }
+            guard !inCode, !line.isEmpty else { continue }
+            // Tables and rules don't read aloud.
+            if line.hasPrefix("|") || line.allSatisfy({ "-*_=".contains($0) }) { continue }
+            var text = line
+            while let first = text.first, "#>".contains(first) { text.removeFirst() }
+            text = text.trimmingCharacters(in: .whitespaces)
+            for marker in ["- ", "* ", "+ "] where text.hasPrefix(marker) {
+                text = String(text.dropFirst(marker.count))
+            }
+            text = stripMarkdownInline(text)
+            guard !text.isEmpty else { continue }
+            if let last = text.last, !".!?:;".contains(last) { text += "." }
+            lines.append(text)
+        }
+        let flat = lines.joined(separator: " ")
+        guard flat.count > maxCharacters else { return flat }
+
+        var result = ""
+        flat.enumerateSubstrings(in: flat.startIndex..., options: .bySentences) { sentence, _, _, stop in
+            guard let sentence else { return }
+            result += sentence
+            if result.count >= maxCharacters { stop = true }
+        }
+        result = result.trimmingCharacters(in: .whitespaces)
+        if result.count > maxCharacters * 2 || result.isEmpty {
+            result = String(flat.prefix(maxCharacters)).trimmingCharacters(in: .whitespaces) + "…"
+        }
+        return result
+    }
+
+    private static let inlinePatterns: [(NSRegularExpression, String)] = [
+        (#"!?\[([^\]]*)\]\([^)]*\)"#, "$1"),    // [text](url) and images
+        (#"`([^`]*)`"#, "$1"),                   // `code`
+        (#"(\*\*|__)(.+?)\1"#, "$2"),            // **bold**
+        (#"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])"#, "$1"),  // *italic*
+        (#"\s{2,}"#, " "),
+    ].compactMap { pattern, template in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+    }
+
+    private static func stripMarkdownInline(_ text: String) -> String {
+        var result = text
+        for (pattern, template) in inlinePatterns {
+            result = pattern.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result),
+                                                      withTemplate: template)
+        }
+        return result.trimmingCharacters(in: .whitespaces)
     }
 }

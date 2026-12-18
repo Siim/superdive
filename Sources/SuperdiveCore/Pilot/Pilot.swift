@@ -604,7 +604,7 @@ public actor Pilot {
     @discardableResult
     public func run(_ request: String, asked: String? = nil, task: Int? = nil,
                     origin: RequestOrigin = .openMic, isContinuation: Bool = false,
-                    sessionKind: DiagnosticSessionKind = .other) async -> Outcome {
+                    sessionKind: DiagnosticSessionKind = .other, preset: Plan? = nil) async -> Outcome {
         // Any speculation still being prepared is now out of date; a stored one is adopted or dropped by the task.
         speculationGeneration += 1
         // The newest request wins: one that came in while this one waited for the running task to end supersedes it.
@@ -628,7 +628,7 @@ public actor Pilot {
         let userTask = task
         let task = Task {
             await self.drive(request, asked: asked ?? request, task: userTask, origin: origin,
-                             isContinuation: isContinuation, sessionKind: sessionKind)
+                             isContinuation: isContinuation, sessionKind: sessionKind, preset: preset)
         }
         current = task
         let outcome = await task.value
@@ -1389,7 +1389,7 @@ public actor Pilot {
     // MARK: - Task
 
     private func drive(_ request: String, asked: String, task: Int?, origin: RequestOrigin, isContinuation: Bool,
-                       sessionKind: DiagnosticSessionKind) async -> Outcome {
+                       sessionKind: DiagnosticSessionKind, preset: Plan?) async -> Outcome {
         startedAt = clockNow()
         excluded = .zero
         inReview = false
@@ -1504,7 +1504,7 @@ public actor Pilot {
         if paused {
             diagnosticsRun?.transition(to: .paused, appClass: classify(taskApp))
         }
-        let outcome = await plan(request, isCorrection: isCorrection, isContinuation: isContinuation)
+        let outcome = await plan(request, isCorrection: isCorrection, isContinuation: isContinuation, preset: preset)
         taskRunning = false
         cancelReminder()
         await finishConversation(outcome: outcome)
@@ -1529,7 +1529,7 @@ public actor Pilot {
         return outcome
     }
 
-    private func plan(_ request: String, isCorrection: Bool, isContinuation: Bool) async -> Outcome {
+    private func plan(_ request: String, isCorrection: Bool, isContinuation: Bool, preset: Plan?) async -> Outcome {
         do {
             emit(.state(.routing))
             let apps = await ports.apps.appNames()
@@ -1543,7 +1543,15 @@ public actor Pilot {
             let first: TurnFeed
             let userDirected: Bool
             var startIndex = 0
-            if !isContinuation, let command = Grammar.parse(request, apps: apps) {
+            if !isContinuation, let preset, !preset.steps.isEmpty {
+                // Steps the app already knows (a T3 Code thread to show): no Router or Brain to plan them. One that
+                // can't be done goes to the Brain like a Grammar step's.
+                await discardSpeculation()
+                diagnosticsRun?.fastPath = .preset
+                emit(.note("Fast path"))
+                first = TurnFeed.finished(preset, emit: emitter)
+                userDirected = true
+            } else if !isContinuation, let command = Grammar.parse(request, apps: apps) {
                 if await adoptSingleStepSpeculation(for: request, step: command.step) {
                     return .done(nil)
                 }

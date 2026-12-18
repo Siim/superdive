@@ -455,14 +455,14 @@ public actor T3CodeClient {
         let baseURL = try Self.validatedBaseURL(serverURL)
         let token = try Self.validatedBearerToken(bearerToken)
 
-        // 1. T3 Code V2 HTTP shell snapshot.
-        let shellURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/orchestration/shell")
-        var shellRequest = makeRequest(url: shellURL, method: "GET", bearerToken: token)
-        shellRequest.setValue(
-            T3CodeOAuthConstants.orchestrationProtocolVersion,
-            forHTTPHeaderField: T3CodeOAuthConstants.orchestrationProtocolHeader
-        )
-        let (shellData, shellResponse) = try await performHTTP(shellRequest, secretsToRedact: [token])
+        // 1. T3 Code V2 HTTP shell snapshot, without idle subagent threads, as T3 Code's own sidebar asks for it. On a
+        //    busy server the full shell is tens of megabytes and takes seconds; this is a few hundred kilobytes.
+        //    A server that refuses the query is asked again without it.
+        var (shellData, shellResponse) = try await fetchShell(baseURL: baseURL, bearerToken: token,
+                                                              queryItems: Self.slimShellQuery)
+        if shellResponse.statusCode == 400 {
+            (shellData, shellResponse) = try await fetchShell(baseURL: baseURL, bearerToken: token, queryItems: nil)
+        }
 
         if (200..<300).contains(shellResponse.statusCode) {
             if let model = Self.extractDefaultModelSelection(from: shellData) {
@@ -892,6 +892,94 @@ public actor T3CodeClient {
         return try Self.decodeSnapshot(from: data)
     }
 
+    /// The shell query T3 Code's sidebar uses: idle subagent threads left out.
+    static let slimShellQuery = [URLQueryItem(name: "omitIdleSubagents", value: "1")]
+
+    private func fetchShell(baseURL: URL, bearerToken: String,
+                            queryItems: [URLQueryItem]?) async throws -> (Data, HTTPURLResponse) {
+        let shellURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/orchestration/shell",
+                                            queryItems: queryItems)
+        var request = makeRequest(url: shellURL, method: "GET", bearerToken: bearerToken)
+        request.setValue(
+            T3CodeOAuthConstants.orchestrationProtocolVersion,
+            forHTTPHeaderField: T3CodeOAuthConstants.orchestrationProtocolHeader
+        )
+        return try await performHTTP(request, secretsToRedact: [bearerToken])
+    }
+
+    // MARK: - Thread Replies
+
+    /// The bounded thread view: finished work and folded replies deferred, so a long thread stays small.
+    static let boundedThreadQuery = [
+        URLQueryItem(name: "deferWork", value: "1"),
+        URLQueryItem(name: "deferTurns", value: "1"),
+    ]
+
+    /// The latest assistant message in `threadID`, or nil when it has none. Needs a T3 Code V2 server
+    /// (`GET /api/orchestration/threads/:threadId/bounded`).
+    public func latestReply(threadID: String, serverURL: URL, bearerToken: String) async throws -> T3CodeThreadReply? {
+        let baseURL = try Self.validatedBaseURL(serverURL)
+        let token = try Self.validatedBearerToken(bearerToken)
+        let cleanThreadID = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanThreadID.isEmpty,
+              let escaped = cleanThreadID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) else {
+            throw SuperdiveError.refused("Select a T3 Code thread first.")
+        }
+        let url = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/orchestration/threads/\(escaped)/bounded",
+                                       queryItems: Self.boundedThreadQuery)
+        var request = makeRequest(url: url, method: "GET", bearerToken: token)
+        request.setValue(
+            T3CodeOAuthConstants.orchestrationProtocolVersion,
+            forHTTPHeaderField: T3CodeOAuthConstants.orchestrationProtocolHeader
+        )
+        let (data, response) = try await performHTTP(request, secretsToRedact: [token])
+        if response.statusCode == 401 || response.statusCode == 403 {
+            throw SuperdiveError.refused("T3 Code session expired or unauthorized. Pair again in Settings.")
+        }
+        if response.statusCode == 404 {
+            throw SuperdiveError.refused("This T3 Code server can't read thread replies. Update T3 Code to read them aloud.")
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            let detail = Self.httpErrorDetail(from: data, secretsToRedact: [token])
+            let suffix = detail.map { ": \($0)" } ?? ""
+            throw SuperdiveError.refused("Reading the T3 Code thread failed with HTTP \(response.statusCode)\(suffix).")
+        }
+        return try Self.decodeLatestReply(from: data)
+    }
+
+    private struct BoundedThreadPayload: Decodable {
+        struct Projection: Decodable {
+            var messages: [Message]?
+        }
+        struct Message: Decodable {
+            var role: String?
+            var text: String?
+            var streaming: Bool?
+            var createdAt: String?
+        }
+        var projection: Projection?
+    }
+
+    static func decodeLatestReply(from data: Data) throws -> T3CodeThreadReply? {
+        let payload: BoundedThreadPayload
+        do {
+            payload = try JSONDecoder().decode(BoundedThreadPayload.self, from: data)
+        } catch {
+            throw SuperdiveError.invalidOutput("T3 Code sent a thread this version of Superdive can't read.")
+        }
+        let replies = (payload.projection?.messages ?? []).enumerated().filter { _, message in
+            message.role == "assistant"
+                && !(message.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        // Newest by time; equal or missing times keep the server's order.
+        let latest = replies.max { lhs, rhs in
+            let l = lhs.element.createdAt ?? "", r = rhs.element.createdAt ?? ""
+            return l != r ? l < r : lhs.offset < rhs.offset
+        }?.element
+        guard let latest, let text = latest.text else { return nil }
+        return T3CodeThreadReply(text: text, streaming: latest.streaming ?? false, createdAt: latest.createdAt)
+    }
+
     // MARK: - HTTP Helpers
 
     private func makeRequest(url: URL, method: String, bearerToken: String) -> URLRequest {
@@ -1312,13 +1400,19 @@ public actor T3CodeClient {
                 ?? nonEmptyString(latestTurnDict?["prompt"])
                 ?? nonEmptyString(latestTurnMessage?["text"])
 
+            // Subagents, delegated tasks and MCP launches: `createdBy: "agent"`, or a parent they are a subagent of.
+            let lineage = dict["lineage"] as? [String: Any]
+            let agentSpawned = nonEmptyString(dict["createdBy"]) == "agent"
+                || nonEmptyString(lineage?["relationshipToParent"]) == "subagent"
+
             return T3CodeThread(
                 id: id,
                 projectId: projectId,
                 title: title,
                 status: status,
                 updatedAt: updatedAt,
-                latestTurnSummary: latestTurnSummary
+                latestTurnSummary: latestTurnSummary,
+                agentSpawned: agentSpawned
             )
         }
     }

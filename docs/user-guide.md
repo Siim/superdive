@@ -97,7 +97,7 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "remember my work email is …", "forget my work email", "clear memory" | Saves, removes or resets facts in local memory (opt-in in Settings › Memory) |
 | "make the text bigger", "make the text yellow on black", "subtiitrid suuremaks", "taasta subtiitrid" | Adjusts floating subtitle and reply text size or colours (English or Estonian) |
 | "turn on voice replies", "turn off voice replies", "be quiet", "lülita häälvastused sisse" | Toggles ElevenLabs v4 spoken replies or silences current speech (English or Estonian) |
-| "list t3 threads", "tell t3 code …", "new t3 thread: …", "open t3 thread …", "stop t3 thread …" | Controls a paired T3 Code server's threads directly (English or Estonian) |
+| "list t3 threads", "tell t3 code …", "new t3 thread: …", "open t3 thread …", "stop t3 thread …", "what did t3 say?" | Controls a paired T3 Code server's threads directly (English or Estonian) |
 
 Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button (spoken too when spoken replies are on).
 
@@ -192,7 +192,18 @@ Pair Superdive directly with a running T3 Code server in **Settings… › T3 Co
 - **Pair by URL or code:** paste a pairing link (`t3code://pair?…` or `http(s)://…/pair#token=…`) or bare authorization code into **Pairing link or code** (with **Server URL**, defaulting to `http://127.0.0.1:3773`) and click **Pair**.
 - **Pair by QR code:** click **Scan QR on Screen** to scan and pair with a T3 Code pairing QR code visible on screen.
 
-Your bearer token is stored only in macOS Keychain. Once paired, you can choose a **Default project** and **Default thread**, click **Refresh Threads**, or **Disconnect** at any time. Say or type commands in English or Estonian such as `"list t3 threads"`, `"tell t3 code …"`, `"new t3 thread: …"`, `"open t3 thread …"` or `"stop t3 thread …"` (`"open T3 Code"` still opens the app itself).
+Your bearer token is stored only in macOS Keychain. Once paired, you can choose a **Default project** and **Default thread**, click **Refresh Threads**, or **Disconnect** at any time. Say or type commands in English or Estonian (`"open T3 Code"` still opens the app itself):
+
+| Say or type | What happens |
+| --- | --- |
+| "list t3 threads", "what's running in t3" | Reads out your threads and what they're doing |
+| "tell t3 code to run the tests", "tell t3 thread skyclone to …" | Sends the message to the default thread, or the one named |
+| "new t3 thread: add dark mode", "new t3 thread in skyclone: …" | Starts a thread in the default project, or the one named |
+| "what did t3 say?", "is t3 thread skyclone done?", "mida t3 ütles?" | Says whether the thread is still working and reads the start of its latest reply |
+| "stop t3 thread", "stop t3 thread skyclone" | Interrupts the running thread, or the one named |
+| "open t3 thread skyclone" | Brings T3 Code to the front and clicks the thread in its sidebar |
+
+Every command but "open t3 thread" talks to the server only, so it works while a task is running without disturbing it: the answer shows as a notice and is spoken. "T three" and "tea three code", as speech-to-text sometimes writes T3, work too. A command that names no thread goes to your **Default thread**, and without one to your most recently active thread. Threads an agent started (subagents and delegated tasks) are never picked unless you name them, so set a **Default thread** if you work in one thread most of the time.
 
 ## Vision & Reflexes
 

@@ -289,6 +289,21 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         #expect(snapshot.matchProject(named: "marketing")?.id == "p2")
         #expect(snapshot.matchProject(named: "unknown") == nil)
     }
+
+    /// A subagent in the same project updates more often than the user's thread; a name both fit equally picks the
+    /// user's. One the name fits better still wins.
+    @Test func equalMatchesPickTheUsersThreadOverOneAnAgentStarted() {
+        let snapshot = T3CodeSnapshot(
+            projects: [T3CodeProject(id: "p1", name: "Superdive", workspaceRoot: "/Users/dev/skyclone")],
+            threads: [
+                T3CodeThread(id: "mine", projectId: "p1", title: "Voice fixes", updatedAt: "2026-12-18T01:00:00Z"),
+                T3CodeThread(id: "agent", projectId: "p1", title: "Explore logs", updatedAt: "2026-12-18T05:00:00Z",
+                             agentSpawned: true),
+            ]
+        )
+        #expect(snapshot.matchThread(named: "skyclone")?.id == "mine")
+        #expect(snapshot.matchThread(named: "explore logs")?.id == "agent")
+    }
 }
 
 // MARK: - Voice Command Grammar Tests (English & Estonian)
@@ -332,9 +347,46 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         ("switch to t3 thread skyclone", .openThread(target: "skyclone")),
         ("ava t3 thread skyclone", .openThread(target: "skyclone")),
         ("open t3 code thread Skyclone", .openThread(target: "Skyclone")),
+        // Thread status / latest reply (English + Estonian)
+        ("what did t3 say", .threadStatus(target: nil)),
+        ("What did T3 Code say?", .threadStatus(target: nil)),
+        ("what did the t3 thread say", .threadStatus(target: nil)),
+        ("is t3 done", .threadStatus(target: nil)),
+        ("what's t3 doing", .threadStatus(target: nil)),
+        ("t3 status", .threadStatus(target: nil)),
+        ("read the last t3 reply", .threadStatus(target: nil)),
+        ("mida t3 ütles", .threadStatus(target: nil)),
+        ("kas t3 on valmis", .threadStatus(target: nil)),
+        ("what did t3 thread skyclone say", .threadStatus(target: "skyclone")),
+        ("what did the skyclone t3 thread say", .threadStatus(target: "skyclone")),
+        ("is t3 thread skyclone done", .threadStatus(target: "skyclone")),
+        ("status of t3 thread voice fixes", .threadStatus(target: "voice fixes")),
+        ("mida t3 thread skyclone ütles", .threadStatus(target: "skyclone")),
     ])
     func parsesEnglishAndEstonianT3CodeVoiceCommands(utterance: String, expected: T3CodeVoiceCommand) {
         #expect(T3CodeVoiceCommand.parse(utterance) == expected)
+    }
+
+    /// Speech-to-text often writes "T3" out ("T three", "tea three code"): the commands still reach the server.
+    @Test(arguments: [
+        ("tell T three code to run the tests", T3CodeVoiceCommand.sendToThread(target: nil, message: "run the tests")),
+        ("tell tea three code to run the tests", .sendToThread(target: nil, message: "run the tests")),
+        ("tell tee three thread skyclone to run tests", .sendToThread(target: "skyclone", message: "run tests")),
+        ("list T three threads", .listThreads),
+        ("what did T. 3 say", .threadStatus(target: nil)),
+        ("stop the T-three thread", .interruptThread(target: nil)),
+        ("open T three thread skyclone", .openThread(target: "skyclone")),
+    ])
+    func readsSpokenSpellingsOfT3(utterance: String, expected: T3CodeVoiceCommand) {
+        #expect(T3CodeVoiceCommand.parse(utterance) == expected)
+    }
+
+    @Test func onlyOpeningAThreadNeedsTheScreen() {
+        #expect(!T3CodeVoiceCommand.openThread(target: "x").leavesScreenAlone)
+        #expect(T3CodeVoiceCommand.listThreads.leavesScreenAlone)
+        #expect(T3CodeVoiceCommand.sendToThread(target: nil, message: "x").leavesScreenAlone)
+        #expect(T3CodeVoiceCommand.threadStatus(target: nil).leavesScreenAlone)
+        #expect(T3CodeVoiceCommand.interruptThread(target: nil).leavesScreenAlone)
     }
 
     @Test(arguments: [
@@ -350,6 +402,11 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         "tell Alex to run tests",
         "new thread in Slack",
         "what's running in Xcode",
+        "open T three code",
+        "open tea three code",
+        "ask tea three questions",
+        "what did Alex say",
+        "is the build done",
     ])
     func doesNotSwallowAppOpenOrUnrelatedCommands(utterance: String) {
         #expect(T3CodeVoiceCommand.parse(utterance) == nil)
@@ -484,6 +541,7 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
     @Test func v2ShellSnapshotFetchesProjectsThreadsAndLatestVisibleMessage() async throws {
         let http = MockT3HTTPTransport { request in
             #expect(request.url?.path == "/api/orchestration/shell")
+            #expect(request.url?.query == "omitIdleSubagents=1")
             #expect(request.httpMethod == "GET")
             #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer v2_bearer")
             #expect(request.value(forHTTPHeaderField: "x-t3-orchestration-protocol") == "2")
@@ -803,5 +861,123 @@ private func parseJSONDict(_ string: String) throws -> [String: Any] {
         let secondPayload = try parseJSONDict(dispatchRequests[1].body)
         #expect(secondPayload["type"] as? String == "thread.turn.interrupt")
         #expect(secondPayload["threadId"] as? String == "t1")
+    }
+
+    @Test func shellSnapshotMarksThreadsAnAgentStarted() async throws {
+        let http = MockT3HTTPTransport { _ in
+            (200, """
+            {"projects":[],"threads":[
+              {"id":"user-1","title":"Voice fixes","createdBy":"user","creationSource":"web","lineage":{}},
+              {"id":"import:codex:1","title":"Imported","createdBy":"system","creationSource":"server"},
+              {"id":"thread:subagent:1","title":"Explore","createdBy":"agent","lineage":{"relationshipToParent":"subagent"}},
+              {"id":"thread:delegated-task:1","title":"Review","createdBy":"agent","creationSource":"mcp"},
+              {"id":"odd","title":"Child","lineage":{"relationshipToParent":"subagent"}}
+            ]}
+            """)
+        }
+        let client = T3CodeClient(http: http, webSocket: MockT3WebSocketTransport { _, _, _ in [] })
+        let snapshot = try await client.snapshot(serverURL: baseURL, bearerToken: "v2_bearer")
+        #expect(snapshot.threads.map(\.agentSpawned) == [false, false, true, true, true])
+    }
+
+    @Test func shellSnapshotAsksAgainWithoutTheSlimQueryWhenTheServerRefusesIt() async throws {
+        let http = MockT3HTTPTransport { request in
+            #expect(request.url?.path == "/api/orchestration/shell")
+            if request.url?.query != nil {
+                return (400, #"{"error":"unknown query"}"#)
+            }
+            return (200, #"{"projects":[],"threads":[{"id":"thr-1","title":"Build","status":"idle"}]}"#)
+        }
+        let ws = MockT3WebSocketTransport { _, _, _ in
+            Issue.record("WebSocket must not be opened when the shell answers")
+            return []
+        }
+        let client = T3CodeClient(http: http, webSocket: ws)
+        let snapshot = try await client.snapshot(serverURL: baseURL, bearerToken: "v2_bearer")
+        #expect(snapshot.threads.map(\.id) == ["thr-1"])
+        #expect(http.requests.map(\.url.query) == ["omitIdleSubagents=1", nil])
+    }
+
+    @Test func latestReplyReadsTheNewestAssistantMessageFromTheBoundedThread() async throws {
+        let http = MockT3HTTPTransport { request in
+            #expect(request.url?.path == "/api/orchestration/threads/thr-1/bounded")
+            #expect(request.url?.query == "deferWork=1&deferTurns=1")
+            #expect(request.value(forHTTPHeaderField: "x-t3-orchestration-protocol") == "2")
+            return (200, """
+            {
+              "snapshotSequence": 7,
+              "projection": {
+                "thread": { "id": "thr-1", "title": "Build" },
+                "messages": [
+                  { "role": "user", "text": "fix the build", "createdAt": "2026-12-18T01:00:00Z" },
+                  { "role": "assistant", "text": "Looking.", "createdAt": "2026-12-18T01:00:05Z", "streaming": false },
+                  { "role": "assistant", "text": "", "createdAt": "2026-12-18T01:00:09Z" },
+                  { "role": "assistant", "text": "Fixed it: the test target was missing.", "createdAt": "2026-12-18T01:00:08Z", "streaming": false },
+                  { "role": "user", "text": "thanks", "createdAt": "2026-12-18T01:00:10Z" }
+                ]
+              }
+            }
+            """)
+        }
+        let ws = MockT3WebSocketTransport { _, _, _ in [] }
+        let client = T3CodeClient(http: http, webSocket: ws)
+        let reply = try await client.latestReply(threadID: "thr-1", serverURL: baseURL, bearerToken: "v2_bearer")
+        #expect(reply == T3CodeThreadReply(text: "Fixed it: the test target was missing.", streaming: false,
+                                           createdAt: "2026-12-18T01:00:08Z"))
+    }
+
+    @Test func latestReplyIsNilForAThreadWithNoAnswerAndExplainsAnOldServer() async throws {
+        let empty = MockT3HTTPTransport { _ in (200, #"{"projection":{"messages":[{"role":"user","text":"hi"}]}}"#) }
+        let ws = MockT3WebSocketTransport { _, _, _ in [] }
+        #expect(try await T3CodeClient(http: empty, webSocket: ws)
+            .latestReply(threadID: "thr-1", serverURL: baseURL, bearerToken: "v2_bearer") == nil)
+
+        let old = MockT3HTTPTransport { _ in (404, "") }
+        await #expect(throws: SuperdiveError.self) {
+            _ = try await T3CodeClient(http: old, webSocket: ws)
+                .latestReply(threadID: "thr-1", serverURL: self.baseURL, bearerToken: "v2_bearer")
+        }
+    }
+}
+
+@Suite struct T3CodeReplyTextTests {
+    @Test func statusSaysWhetherTheThreadIsStillWorkingThenItsReply() {
+        let running = T3CodeThread(id: "t", title: "Build", status: "running")
+        let done = T3CodeThread(id: "t", title: "Build", status: "completed")
+        let failed = T3CodeThread(id: "t", title: "Build", status: "failed")
+        let reply = T3CodeThreadReply(text: "**Fixed** the build.")
+        #expect(T3CodeReplyText.status(of: running, reply: nil) == "Build is still working.")
+        #expect(T3CodeReplyText.status(of: running, reply: reply) == "Build is still working. So far: Fixed the build.")
+        #expect(T3CodeReplyText.status(of: done, reply: reply) == "Build: Fixed the build.")
+        #expect(T3CodeReplyText.status(of: done, reply: nil) == "Build has no reply yet.")
+        #expect(T3CodeReplyText.status(of: failed, reply: reply) == "Build failed. Fixed the build.")
+        let stillWriting = T3CodeThreadReply(text: "Looking.", streaming: true)
+        #expect(T3CodeReplyText.status(of: done, reply: stillWriting) == "Build is still working. So far: Looking.")
+    }
+
+    @Test func markdownReadsAsPlainSentences() {
+        let markdown = """
+        ## Done
+
+        I fixed **two** bugs in `Pilot.swift`:
+        - the [pause](https://example.com) state
+        - the *stall* timer
+
+        ```swift
+        let x = 1
+        ```
+        | a | b |
+        """
+        #expect(T3CodeReplyText.spoken(markdown)
+            == "Done. I fixed two bugs in Pilot.swift: the pause state. the stall timer.")
+    }
+
+    @Test func longRepliesStopAfterTheSentenceThatReachesTheLimit() {
+        let text = "First sentence is here. Second one follows it. Third one is never read."
+        #expect(T3CodeReplyText.spoken(text, maxCharacters: 30) == "First sentence is here. Second one follows it.")
+        let unbroken = String(repeating: "word ", count: 100)
+        let cut = T3CodeReplyText.spoken(unbroken, maxCharacters: 20)
+        #expect(cut.hasSuffix("…"))
+        #expect(cut.count <= 21)
     }
 }

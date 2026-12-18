@@ -35,6 +35,7 @@ import struct SuperdiveCore.OnScreenTextStyle
 import protocol SuperdiveCore.Overhearing
 import enum SuperdiveCore.Outcome
 import class SuperdiveCore.Pilot
+import struct SuperdiveCore.Plan
 import enum SuperdiveCore.PilotEvent
 import struct SuperdiveCore.PilotSettings
 import enum SuperdiveCore.PilotState
@@ -51,6 +52,7 @@ import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.Step
 import class SuperdiveCore.T3CodeClient
 import struct SuperdiveCore.T3CodeProject
+import enum SuperdiveCore.T3CodeReplyText
 import struct SuperdiveCore.T3CodeSettings
 import struct SuperdiveCore.T3CodeSnapshot
 import struct SuperdiveCore.T3CodeThread
@@ -498,9 +500,12 @@ final class LiveSessionController: SessionController {
             handleVoiceReplyCommand(voiceCommand, utterance: text)
             return
         }
-        if (runner == nil || stopping), let t3Command = T3CodeVoiceCommand.parse(text) {
-            handleT3CodeCommand(t3Command, requested: text)
-            return
+        if let t3Command = T3CodeVoiceCommand.parse(text) {
+            if runner == nil || stopping {
+                handleT3CodeCommand(t3Command, requested: text, origin: origin)
+                return
+            }
+            if runT3CodeAlongside(t3Command) { return }
         }
         if runner == nil, let ruleCommand = Grammar.parseStandingRule(text) {
             handleStandingRule(ruleCommand, requested: text)
@@ -1042,9 +1047,10 @@ final class LiveSessionController: SessionController {
     // MARK: Running
 
     /// `done`: steps an earlier task already did, for a task that carries it on.
+    /// `preset`: steps the app already knows for it (showing a T3 Code thread), run without the Router or Brain.
     private func startTask(_ original: String, corrections: [String], origin: RequestOrigin,
                            replacing previous: Task<Void, Never>?, done: [String] = [],
-                           sessionKind: DiagnosticSessionKind = .appTyped) {
+                           sessionKind: DiagnosticSessionKind = .appTyped, preset: Plan? = nil) {
         request = original
         self.corrections = corrections
         taskOrigin = origin
@@ -1054,7 +1060,7 @@ final class LiveSessionController: SessionController {
         begin(Correction.request(original: original, corrections: corrections, done: done),
               asked: Correction.asked(original: original, corrections: corrections), origin: origin,
               replacing: previous, correcting: false, pointOnly: corrections.isEmpty && original == FirstTask.request,
-              sessionKind: sessionKind)
+              sessionKind: sessionKind, preset: preset)
     }
 
     /// Continues the finished task with an open-mic `.continueLast` follow-up: sends only the follow-up text (never
@@ -1074,7 +1080,7 @@ final class LiveSessionController: SessionController {
     /// `asked`: the user's own words for it, as the next tasks hear of it (`Correction.asked`).
     private func begin(_ text: String, asked: String, origin: RequestOrigin, replacing previous: Task<Void, Never>?,
                        correcting: Bool, pointOnly: Bool, staysPaused: Bool = false, isContinuation: Bool = false,
-                       sessionKind: DiagnosticSessionKind) {
+                       sessionKind: DiagnosticSessionKind, preset: Plan? = nil) {
         stopSpeaking()
         // At once, not when the new runner first gets to run: a previous runner about to start its run sees it and
         // doesn't, so a correction never finds a run it didn't know to replace.
@@ -1090,7 +1096,7 @@ final class LiveSessionController: SessionController {
         runner = Task {
             await drive(text, asked: asked, origin: origin, replacing: previous, correcting: correcting,
                         pointOnly: pointOnly, staysPaused: staysPaused, isContinuation: isContinuation, id: id,
-                        sessionKind: sessionKind)
+                        sessionKind: sessionKind, preset: preset)
         }
         // Escape twice stops it while it plans and capture starts, before `prepare` turns takeover on.
         syncStopWatch()
@@ -1098,7 +1104,7 @@ final class LiveSessionController: SessionController {
 
     private func drive(_ text: String, asked: String, origin: RequestOrigin, replacing previous: Task<Void, Never>?,
                        correcting: Bool, pointOnly: Bool, staysPaused: Bool, isContinuation: Bool, id: Int,
-                       sessionKind: DiagnosticSessionKind) async {
+                       sessionKind: DiagnosticSessionKind, preset: Plan?) async {
         if let previous { await halt(previous) }
         await dropPlanAhead?.value
         await pendingForget?.value
@@ -1148,7 +1154,7 @@ final class LiveSessionController: SessionController {
             // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
             let task = tasksStarted
             async let outcome = pilot.run(text, asked: asked, task: task, origin: origin,
-                                          isContinuation: isContinuation, sessionKind: sessionKind)
+                                          isContinuation: isContinuation, sessionKind: sessionKind, preset: preset)
             await pauseIfTakenOver(pilot)
             ended = await outcome
         }
@@ -2374,7 +2380,13 @@ final class LiveSessionController: SessionController {
 
     // MARK: Direct T3 Code Voice Control
 
-    private func handleT3CodeCommand(_ command: T3CodeVoiceCommand, requested: String) {
+    /// What a T3 Code server command comes to: a reply to show and say, or a thread to show in T3 Code itself.
+    private enum T3CodeResult {
+        case reply(String)
+        case show(T3CodeThread)
+    }
+
+    private func handleT3CodeCommand(_ command: T3CodeVoiceCommand, requested: String, origin: RequestOrigin) {
         dropUnusedPlanAhead()
         stopSpeaking()
         clearListeningSubtitle()
@@ -2392,12 +2404,89 @@ final class LiveSessionController: SessionController {
             guard let self else { return }
             if let previous { await self.halt(previous) }
             guard id == self.runnerID else { return }
-            await self.executeT3CodeCommand(command, id: id)
+            await self.executeT3CodeCommand(command, id: id, origin: origin)
         }
         syncStopWatch()
     }
 
-    private func executeT3CodeCommand(_ command: T3CodeVoiceCommand, id: Int) async {
+    /// The paired server's URL and the Keychain token, or nil when T3 Code isn't paired.
+    private func t3CodeConnection() -> (serverURL: URL, token: String, settings: T3CodeSettings)? {
+        let t3Settings = settings.app.t3Code
+        let trimmedURL = t3Settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedURL: URL? = t3Settings.normalizedServerURL ?? {
+            guard let candidate = URL(string: trimmedURL),
+                  let scheme = candidate.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = candidate.host, !host.isEmpty else {
+                return nil
+            }
+            return candidate
+        }()
+        guard let token = t3CodeTokens.load(), let serverURL = resolvedURL else { return nil }
+        return (serverURL, token, t3Settings)
+    }
+
+    private static let t3CodeNotPaired = "T3 Code isn't connected yet. Pair it in Settings → T3 Code."
+
+    /// Runs a T3 Code server command while a task uses the screen, leaving the task alone: its reply shows as a notice
+    /// and is said. False for one that needs the screen (`leavesScreenAlone`), which goes to the task as before.
+    private func runT3CodeAlongside(_ command: T3CodeVoiceCommand) -> Bool {
+        guard command.leavesScreenAlone else { return false }
+        dropUnusedPlanAhead()
+        clearListeningSubtitle()
+        guard let connection = t3CodeConnection() else {
+            show(Self.t3CodeNotPaired)
+            return true
+        }
+        show("Asking T3 Code…")
+        Task { [weak self] in
+            guard let self else { return }
+            let message: String
+            do {
+                switch try await self.runT3CodeRPC(command, serverURL: connection.serverURL,
+                                                   bearerToken: connection.token, settings: connection.settings) {
+                case .reply(let reply): message = reply
+                case .show(let thread): message = "Opened \(thread.title)."
+                }
+            } catch is CancellationError {
+                return
+            } catch let error as SuperdiveError {
+                message = error.description
+            } catch {
+                message = "T3 Code request failed: \(error.localizedDescription)"
+            }
+            self.show(message)
+            self.presentReply(message)
+        }
+        return true
+    }
+
+    /// Shows `thread` in T3 Code: brings the app forward and clicks the thread in its sidebar, as a task with those two
+    /// steps ready-made (no Router or Brain). A thread the click can't find goes to the Brain, which knows its title.
+    private func showT3CodeThread(_ thread: T3CodeThread, origin: RequestOrigin) {
+        let plan = Plan(steps: [
+            Step(kind: .openApp, app: Self.t3CodeAppName()),
+            Step(kind: .click, target: thread.title),
+        ])
+        startTask("Open the T3 Code thread \"\(thread.title)\"", corrections: [], origin: origin, replacing: nil,
+                  sessionKind: origin == .typed ? .appTyped : .appVoice, preset: plan)
+    }
+
+    /// The installed T3 Code's name ("T3 Code (Nightly)"), running or not.
+    private static func t3CodeAppName() -> String {
+        let bundlePrefix = "com.t3tools.t3code"
+        if let running = NSWorkspace.shared.runningApplications.first(where: {
+            ($0.bundleIdentifier ?? "").hasPrefix(bundlePrefix)
+        }), let url = running.bundleURL {
+            return url.deletingPathExtension().lastPathComponent
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundlePrefix) {
+            return url.deletingPathExtension().lastPathComponent
+        }
+        return "T3 Code"
+    }
+
+    private func executeT3CodeCommand(_ command: T3CodeVoiceCommand, id: Int, origin: RequestOrigin) async {
         await dropPlanAhead?.value
         await pendingForget?.value
         guard id == runnerID else { return }
@@ -2412,31 +2501,19 @@ final class LiveSessionController: SessionController {
             return
         }
 
-        let t3Settings = settings.app.t3Code
-        let trimmedURL = t3Settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedURL: URL? = t3Settings.normalizedServerURL ?? {
-            guard let candidate = URL(string: trimmedURL),
-                  let scheme = candidate.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = candidate.host, !host.isEmpty else {
-                return nil
-            }
-            return candidate
-        }()
-
-        guard let token = t3CodeTokens.load(), let serverURL = resolvedURL else {
-            deliverT3CodeReply("T3 Code isn't connected yet. Pair it in Settings → T3 Code.", id: id)
+        guard let connection = t3CodeConnection() else {
+            deliverT3CodeReply(Self.t3CodeNotPaired, id: id)
             return
         }
 
         continuation.yield(.state(.routing))
 
         do {
-            let reply = try await runT3CodeRPC(
+            let result = try await runT3CodeRPC(
                 command,
-                serverURL: serverURL,
-                bearerToken: token,
-                settings: t3Settings
+                serverURL: connection.serverURL,
+                bearerToken: connection.token,
+                settings: connection.settings
             )
             guard id == runnerID else { return }
             if Task.isCancelled {
@@ -2444,7 +2521,13 @@ final class LiveSessionController: SessionController {
                 finishT3CodeRunner(id: id)
                 return
             }
-            deliverT3CodeReply(reply, id: id, alreadyRouted: true)
+            switch result {
+            case .reply(let reply):
+                deliverT3CodeReply(reply, id: id, alreadyRouted: true)
+            case .show(let thread):
+                finishT3CodeRunner(id: id)
+                showT3CodeThread(thread, origin: origin)
+            }
         } catch is CancellationError {
             guard id == runnerID else { return }
             report(.stopped("Stopped."), fresh: false)
@@ -2490,11 +2573,11 @@ final class LiveSessionController: SessionController {
         serverURL: URL,
         bearerToken: String,
         settings: T3CodeSettings
-    ) async throws -> String {
+    ) async throws -> T3CodeResult {
         let snapshot = try await t3CodeClient.snapshot(serverURL: serverURL, bearerToken: bearerToken)
         switch command {
         case .listThreads:
-            return Self.formatT3CodeThreadList(snapshot)
+            return .reply(Self.formatT3CodeThreadList(snapshot))
 
         case .sendToThread(let target, let message):
             guard let thread = Self.resolveT3CodeThread(
@@ -2504,9 +2587,9 @@ final class LiveSessionController: SessionController {
                 preferActive: false
             ) else {
                 if let target, !target.isEmpty {
-                    return "Couldn't find a T3 Code thread matching \"\(target)\"."
+                    return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
                 }
-                return "No T3 Code threads found. Say \"new T3 thread\" to start one."
+                return .reply("No T3 Code threads found. Say \"new T3 thread\" to start one.")
             }
             try await t3CodeClient.sendMessage(
                 message,
@@ -2514,7 +2597,7 @@ final class LiveSessionController: SessionController {
                 serverURL: serverURL,
                 bearerToken: bearerToken
             )
-            return "Sent to \(thread.title)."
+            return .reply("Sent to \(thread.title).")
 
         case .createThread(let projectName, let prompt):
             guard let project = Self.resolveT3CodeProject(
@@ -2523,9 +2606,9 @@ final class LiveSessionController: SessionController {
                 settings: settings
             ) else {
                 if let projectName, !projectName.isEmpty {
-                    return "Couldn't find a T3 Code project matching \"\(projectName)\"."
+                    return .reply("Couldn't find a T3 Code project matching \"\(projectName)\".")
                 }
-                return "No T3 Code projects found. Open a project in T3 Code first."
+                return .reply("No T3 Code projects found. Open a project in T3 Code first.")
             }
             _ = try await t3CodeClient.createThread(
                 prompt: prompt,
@@ -2534,7 +2617,7 @@ final class LiveSessionController: SessionController {
                 serverURL: serverURL,
                 bearerToken: bearerToken
             )
-            return "Started a new T3 Code thread in \(project.name)."
+            return .reply("Started a new T3 Code thread in \(project.name).")
 
         case .interruptThread(let target):
             guard let thread = Self.resolveT3CodeThread(
@@ -2544,34 +2627,52 @@ final class LiveSessionController: SessionController {
                 preferActive: true
             ) else {
                 if let target, !target.isEmpty {
-                    return "Couldn't find a T3 Code thread matching \"\(target)\"."
+                    return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
                 }
-                return "No T3 Code threads found."
+                return .reply("No T3 Code threads found.")
             }
             try await t3CodeClient.interruptThread(
                 threadID: thread.id,
                 serverURL: serverURL,
                 bearerToken: bearerToken
             )
-            return "Interrupted \(thread.title)."
+            return .reply("Interrupted \(thread.title).")
 
         case .openThread(let target):
             guard let thread = snapshot.matchThread(named: target) else {
-                return "Couldn't find a T3 Code thread matching \"\(target)\"."
+                return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
             }
-            try await t3CodeClient.visitThread(
+            // Marks it read on the server, as opening it in T3 Code does; the window is switched by `showT3CodeThread`.
+            try? await t3CodeClient.visitThread(
                 threadID: thread.id,
                 serverURL: serverURL,
                 bearerToken: bearerToken
             )
-            return "Opened T3 Code thread \(thread.title)."
+            return .show(thread)
+
+        case .threadStatus(let target):
+            guard let thread = Self.resolveT3CodeThread(
+                named: target,
+                in: snapshot,
+                settings: settings,
+                preferActive: false
+            ) else {
+                if let target, !target.isEmpty {
+                    return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
+                }
+                return .reply("No T3 Code threads found.")
+            }
+            let reply = try await t3CodeClient.latestReply(
+                threadID: thread.id,
+                serverURL: serverURL,
+                bearerToken: bearerToken
+            )
+            return .reply(T3CodeReplyText.status(of: thread, reply: reply))
         }
     }
 
     private static func isActiveT3ThreadStatus(_ status: String) -> Bool {
-        let lower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return false }
-        return !["idle", "done", "completed", "stopped", "error", "failed", "cancelled", "canceled"].contains(lower)
+        T3CodeReplyText.isActive(status: status)
     }
 
     private static func sortedT3Threads(_ threads: [T3CodeThread]) -> [T3CodeThread] {
@@ -2592,20 +2693,18 @@ final class LiveSessionController: SessionController {
         if let target = target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
             return snapshot.matchThread(named: target)
         }
-        let ordered = sortedT3Threads(snapshot.threads)
-        if preferActive {
-            if let defaultID = settings.defaultThreadID,
-               let match = ordered.first(where: { $0.id == defaultID && isActiveT3ThreadStatus($0.status) }) {
-                return match
-            }
-            if let active = ordered.first(where: { isActiveT3ThreadStatus($0.status) }) {
-                return active
-            }
+        // The default thread the user picked in Settings (for Stop, only while it runs).
+        let chosen = settings.defaultThreadID.flatMap { id in snapshot.threads.first { $0.id == id } }
+        if let chosen, !preferActive || isActiveT3ThreadStatus(chosen.status) {
+            return chosen
         }
-        if let defaultID = settings.defaultThreadID,
-           let match = ordered.first(where: { $0.id == defaultID }) {
-            return match
+        // Named by no one: only the user's own threads. A subagent or delegated task updates far more often than the
+        // user's threads do, and "tell T3 code …" must never land in one.
+        let ordered = sortedT3Threads(snapshot.threads.filter { !$0.agentSpawned })
+        if preferActive, let active = ordered.first(where: { isActiveT3ThreadStatus($0.status) }) {
+            return active
         }
+        if let chosen { return chosen }
         if let defaultProjectID = settings.defaultProjectID,
            let inProject = ordered.first(where: { $0.projectId == defaultProjectID }) {
             return inProject
@@ -2629,8 +2728,12 @@ final class LiveSessionController: SessionController {
     }
 
     private static func formatT3CodeThreadList(_ snapshot: T3CodeSnapshot) -> String {
-        let ordered = sortedT3Threads(snapshot.threads)
-        guard !ordered.isEmpty else { return "No active T3 Code threads." }
+        let ordered = sortedT3Threads(snapshot.threads.filter { !$0.agentSpawned })
+        let agentsRunning = snapshot.threads.filter { $0.agentSpawned && isActiveT3ThreadStatus($0.status) }.count
+        let agentsNote = agentsRunning == 0 ? "" : agentsRunning == 1
+            ? " 1 agent thread is running too."
+            : " \(agentsRunning) agent threads are running too."
+        guard !ordered.isEmpty else { return "No active T3 Code threads." + agentsNote }
         let limit = 5
         let shown = ordered.prefix(limit).map { thread -> String in
             let status = thread.status.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2641,9 +2744,9 @@ final class LiveSessionController: SessionController {
         }
         let header = ordered.count == 1 ? "1 T3 Code thread:" : "\(ordered.count) T3 Code threads:"
         if ordered.count > limit {
-            return "\(header) \(shown.joined(separator: ", ")), and \(ordered.count - limit) more."
+            return "\(header) \(shown.joined(separator: ", ")), and \(ordered.count - limit) more." + agentsNote
         }
-        return "\(header) \(shown.joined(separator: ", "))."
+        return "\(header) \(shown.joined(separator: ", "))." + agentsNote
     }
 }
 
@@ -2710,6 +2813,8 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
+                break
             } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
                 if !watch.paused, !pausePending, review == nil, countdownReview == nil {
                     steer(trimmed, origin: origin)
@@ -2721,6 +2826,8 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
+            } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
+                break
             } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
                 let staysPaused = VoiceRouting.shouldStayPausedOnCorrection(
                     sameApp: isFrontAppStillTaskApp,
@@ -2734,7 +2841,7 @@ extension LiveSessionController: SpokenRouterHost {
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
             } else if (runner == nil || stopping), let t3Command = T3CodeVoiceCommand.parse(trimmed) {
-                handleT3CodeCommand(t3Command, requested: trimmed)
+                handleT3CodeCommand(t3Command, requested: trimmed, origin: origin)
             } else {
                 let followUp = Correction.continuation(words)
                 guard !followUp.isEmpty else { break }
