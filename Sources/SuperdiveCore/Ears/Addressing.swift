@@ -150,10 +150,15 @@ public struct AddressContext: Sendable, Equatable {
 /// When an utterance counts as said to Superdive: the Jev `addressed` Noul at 0.65, or 0.85 while a dedicated call or
 /// meeting app is in front or any call/chat/browser app actively holds the microphone (the user is far more likely to
 /// be talking to someone else). Reading or chatting in Slack/Discord/WhatsApp/Telegram without an active call keeps
-/// the standard 0.65 bar so questions about messages aren't dropped.
+/// the standard 0.65 bar so questions about messages aren't dropped. While a task is under way and no call is on, the
+/// bar is 0.45: corrections and "keep going" said then scored 0.49–0.52 live and were dropped as side talk, so the user
+/// had to say them again (2026-12-18), while side talk said mid-task scores 0.06–0.14 on the live fixtures
+/// (`OpenMicLiveTests`). Only while the task runs: just after one, side talk scored 0.45 there, so the standard bar
+/// stays.
 public enum AddressPolicy {
     public static let threshold = 0.65
     public static let callThreshold = 0.85
+    public static let taskUnderWayThreshold = 0.45
 
     /// Dedicated call and meeting apps whose frontmost window implies a live call, by bundle ID prefix.
     public static let callApps = ["us.zoom.xos", "com.microsoft.teams", "com.apple.FaceTime",
@@ -190,7 +195,8 @@ public enum AddressPolicy {
     }
 
     public static func threshold(for context: AddressContext) -> Double {
-        isCallApp(context.frontmostBundleID) || context.inCall ? callThreshold : threshold
+        if isCallApp(context.frontmostBundleID) || context.inCall { return callThreshold }
+        return context.activeTask != nil ? taskUnderWayThreshold : threshold
     }
 
     public static func isAddressed(_ probability: Double, context: AddressContext) -> Bool {

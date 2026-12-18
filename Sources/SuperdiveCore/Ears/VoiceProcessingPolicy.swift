@@ -49,6 +49,15 @@ public struct VoiceProcessingPolicy: Sendable, Equatable {
         return now - lastPlaying < offDelay
     }
 
+    /// Whether what the open mic hears now may be the speakers, with nothing cancelling them: another app's sound (whose
+    /// words Superdive can't know) on an open-air route without voice processing. Superdive's own spoken reply never
+    /// counts: its words are known, and the self-echo check (`VoiceBargeInPolicy.isSelfEcho`) drops a sentence that
+    /// repeats them. Counting it blocked the open mic for `EchoFilter.window` after every reply began, so the user's
+    /// next command, said right after a reply, was dropped as "the speakers" (live, 2026-12-18).
+    public static func speakersUnprotected(route: OutputRoute, otherAppPlaying: Bool, voiceProcessing: Bool) -> Bool {
+        route.isOpenAir && otherAppPlaying && !voiceProcessing
+    }
+
     /// Voice processing couldn't start on `route` (the plain engine runs instead).
     public mutating func failed(on route: OutputRoute, at now: ContinuousClock.Instant) {
         failure = (route, now)

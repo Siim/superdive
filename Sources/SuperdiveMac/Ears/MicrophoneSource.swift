@@ -84,7 +84,7 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
         let playing = otherPlaying || selfSpeaking
         voiceProcessing = wantsVoiceProcessing(route: route, playing: playing)
         do {
-            try build(into: pipeline, route: route, playing: playing)
+            try build(into: pipeline, route: route, otherPlaying: otherPlaying)
         } catch {
             pipeline.finish()
             throw error as? SuperdiveError ?? SuperdiveError.permission("Microphone")
@@ -107,9 +107,9 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
     // MARK: Engine
 
     /// A fresh engine tapping into `pipeline`, with voice processing as `voiceProcessing` says. Falls back to the plain
-    /// engine when voice processing can't start. Speakers already playing with nothing cancelling them are noted at once,
-    /// not only at the next route check.
-    private func build(into pipeline: AudioPipeline, route: OutputRoute, playing: Bool) throws {
+    /// engine when voice processing can't start. Another app already playing on the speakers with nothing cancelling it
+    /// is noted at once, not only at the next route check.
+    private func build(into pipeline: AudioPipeline, route: OutputRoute, otherPlaying: Bool) throws {
         do {
             try startEngine(into: pipeline, voiceProcessing: voiceProcessing)
         } catch where voiceProcessing {
@@ -118,7 +118,7 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
             voiceProcessing = false
             try startEngine(into: pipeline, voiceProcessing: false)
         }
-        noteUnprotected(route: route, playing: playing)
+        noteUnprotected(route: route, otherPlaying: otherPlaying)
     }
 
     private func startEngine(into pipeline: AudioPipeline, voiceProcessing: Bool) throws {
@@ -174,7 +174,7 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
         let playing = otherPlaying || selfSpeaking
         voiceProcessing = wantsVoiceProcessing(route: route, playing: playing)
         do {
-            try build(into: pipeline, route: route, playing: playing)
+            try build(into: pipeline, route: route, otherPlaying: otherPlaying)
             return true
         } catch {
             return false
@@ -213,14 +213,19 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
         guard pipeline != nil else { return }
         let (route, otherPlaying) = Self.readRouteState()
         let playing = otherPlaying || selfSpeaking
-        noteUnprotected(route: route, playing: playing)
+        noteUnprotected(route: route, otherPlaying: otherPlaying)
         guard wantsVoiceProcessing(route: route, playing: playing) != voiceProcessing else { return }
         await configurationChanged()
     }
 
     /// Notes the speakers playing another app's sound with nothing cancelling it on the mic (`speakersUnprotected`).
-    private func noteUnprotected(route: OutputRoute, playing: Bool) {
-        if route.isOpenAir, playing, !voiceProcessing { unprotectedAt.withLock { $0 = .now } }
+    /// Superdive's own reply turns voice processing on, but never blocks the open mic
+    /// (`VoiceProcessingPolicy.speakersUnprotected`).
+    private func noteUnprotected(route: OutputRoute, otherPlaying: Bool) {
+        if VoiceProcessingPolicy.speakersUnprotected(route: route, otherAppPlaying: otherPlaying,
+                                                     voiceProcessing: voiceProcessing) {
+            unprotectedAt.withLock { $0 = .now }
+        }
     }
 
     private static func tap(_ engine: AVAudioEngine, into pipeline: AudioPipeline) throws {

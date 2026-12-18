@@ -552,6 +552,33 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(AddressPolicy.threshold(for: alone) == 0.65)
     }
 
+    @Test func followUpsWhileATaskRunsClearALowerBar() {
+        // Live 2026-12-18: follow-ups said during a task scored 0.52 and 0.49 and were dropped as side talk.
+        let midTask = AddressContext(utterance: "click the second one", frontmostApp: "Safari",
+                                     frontmostBundleID: "com.apple.Safari", activeTask: "find flights to Rome",
+                                     secondsSinceLastCommand: 7)
+        // Just after a task, side talk scored 0.45 live ("Did you feed the cat this morning?"): the standard bar stays.
+        let justAfter = AddressContext(utterance: "did you feed the cat this morning", frontmostApp: "Notes",
+                                       frontmostBundleID: "com.apple.Notes", secondsSinceLastCommand: 12)
+        let fresh = AddressContext(utterance: "open Safari", frontmostApp: "Notes", frontmostBundleID: "com.apple.Notes")
+        #expect(AddressPolicy.threshold(for: midTask) == AddressPolicy.taskUnderWayThreshold)
+        #expect(AddressPolicy.threshold(for: justAfter) == AddressPolicy.threshold)
+        #expect(AddressPolicy.threshold(for: fresh) == AddressPolicy.threshold)
+        #expect(AddressPolicy.isAddressed(0.49, context: midTask))
+        #expect(AddressPolicy.isAddressed(0.52, context: midTask))
+        #expect(!AddressPolicy.isAddressed(0.45, context: justAfter))
+        #expect(!AddressPolicy.isAddressed(0.30, context: midTask), "clear side talk mid-task still drops")
+
+        // A call keeps the strict bar even mid-task.
+        let midCall = AddressContext(utterance: "click the second one", frontmostApp: "Safari",
+                                     frontmostBundleID: "com.apple.Safari", activeTask: "find flights to Rome",
+                                     inCall: true)
+        let zoomMidTask = AddressContext(utterance: "can you share the deck", frontmostApp: "zoom.us",
+                                         frontmostBundleID: "us.zoom.xos", activeTask: "open the deck")
+        #expect(AddressPolicy.threshold(for: midCall) == AddressPolicy.callThreshold)
+        #expect(AddressPolicy.threshold(for: zoomMidTask) == AddressPolicy.callThreshold)
+    }
+
     @Test func voiceModes() {
         #expect(VoiceMode.openMic.staysOpen)
         #expect(VoiceMode.wakePhrase.staysOpen)

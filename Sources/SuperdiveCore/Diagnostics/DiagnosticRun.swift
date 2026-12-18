@@ -181,6 +181,22 @@ struct DiagnosticRun: Sendable {
         sink.record(record)
     }
 
+    /// Holds shorter than this aren't worth a line: the record is for the waits that make a stall.
+    static let holdFloor: Duration = .milliseconds(500)
+
+    /// A wait no other record covers (`DiagnosticHoldKind`), when it lasted at least `holdFloor` or hit its cap.
+    mutating func recordHold(_ kind: DiagnosticHoldKind, duration: Duration, timedOut: Bool = false,
+                             stepIndex: Int? = nil, at now: ContinuousClock.Instant = .now) {
+        guard !finished, timedOut || duration >= Self.holdFloor else { return }
+        var record = makeRecord(.hold, at: now)
+        record.holdKind = kind
+        record.durationMs = Self.ms(duration)
+        record.timedOut = timedOut
+        record.stepIndex = stepIndex
+        record.appClass = lastAppClass
+        sink.record(record)
+    }
+
     mutating func recordReview(stepKind: StepKind, stepIndex: Int? = nil, mode: ConfirmMode, wait: Duration,
                                result: DiagnosticReviewResult, sensitive: Bool, appClass: DiagnosticAppClass,
                                at now: ContinuousClock.Instant = .now) {

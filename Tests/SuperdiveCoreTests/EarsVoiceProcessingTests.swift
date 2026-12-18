@@ -33,6 +33,25 @@ import Testing
         #expect(!back, "and the pause is forgotten")
     }
 
+    @Test func onlyAnotherAppsSoundBlocksTheOpenMicNeverSuperdivesOwnReply() {
+        // Live 2026-12-18: every spoken reply marked the speakers unprotected for 8 s, and the user's next command,
+        // said right after it, was dropped as "the speakers". Own speech isn't another app's: the self-echo check has
+        // its words.
+        #expect(VoiceProcessingPolicy.speakersUnprotected(route: .builtInSpeakers, otherAppPlaying: true,
+                                                          voiceProcessing: false))
+        #expect(VoiceProcessingPolicy.speakersUnprotected(route: .externalSpeakers, otherAppPlaying: true,
+                                                          voiceProcessing: false))
+        #expect(!VoiceProcessingPolicy.speakersUnprotected(route: .builtInSpeakers, otherAppPlaying: false,
+                                                           voiceProcessing: false),
+                "only Superdive speaking (or nothing playing): the open mic keeps listening")
+        #expect(!VoiceProcessingPolicy.speakersUnprotected(route: .builtInSpeakers, otherAppPlaying: true,
+                                                           voiceProcessing: true), "echo cancellation is on")
+        for route in [OutputRoute.headphones, .bluetooth, .external, .unknown] {
+            #expect(!VoiceProcessingPolicy.speakersUnprotected(route: route, otherAppPlaying: true,
+                                                               voiceProcessing: false), "\(route)")
+        }
+    }
+
     @Test func aRouteWhereItFailedIsNotTriedAgainUntilSomethingChanges() {
         var policy = VoiceProcessingPolicy()
         let first = policy.wants(route: .builtInSpeakers, otherAudioPlaying: true, at: at(0))

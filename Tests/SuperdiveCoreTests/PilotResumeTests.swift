@@ -51,6 +51,35 @@ import Testing
         rig.brain.requests.get().compactMap(\.replanReason)
     }
 
+    @Test func aTakeoverThatLandsWhileJevAnswersStaysPausedUntilResume() async {
+        // Live 2026-12-18: the takeover landed while Jev looked for the target, its answer said "loading", and the
+        // locate loop reported the paused run as waiting, so 211 s of pause read as waiting in the log.
+        let pilotBox = Locked<Pilot?>(nil)
+        let tookOver = Locked(false)
+        let reflexes = ScriptedReflexes { ask, obs, _ in
+            guard ask.target != nil else { return .done(obs) }
+            if !tookOver.mutate({ was -> Bool in defer { was = true }; return was }), let pilot = pilotBox.get() {
+                await pilot.pause()
+                Task {
+                    try? await Task.sleep(for: .milliseconds(80))
+                    await pilot.resume()
+                }
+                return Verdict(frameSequence: obs.frame.sequence, screen: .loading, screenProbabilities: [.loading: 0.9])
+            }
+            return .found(obs, x: 0.5, y: 0.5)
+        }
+        let rig = PilotRig(reflexes: reflexes, plans: [Plan(steps: [Step(kind: .click, target: "the Save button")])])
+        pilotBox.set(rig.pilot)
+        let outcome = await rig.run("select the draft and then save it")
+        #expect(outcome == .done(nil))
+        let states = rig.events.get().compactMap { if case .state(let state) = $0 { state } else { nil } }
+        let pausedAt = states.firstIndex(of: .paused)
+        #expect(pausedAt != nil)
+        if let pausedAt {
+            #expect(states.dropFirst(pausedAt + 1).first == .acting, "the next state is Resume's, not the loop's waiting")
+        }
+    }
+
     @Test(arguments: ["press cmd+n", "scroll down", "open Safari", "type hello there"])
     func aStepWithoutATargetLooksAgainAfterAPauseBeforeItActs(request: String) async {
         let rig = PilotRig(reflexes: readyReflexes())

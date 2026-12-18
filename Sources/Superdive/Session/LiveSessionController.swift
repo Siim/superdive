@@ -200,6 +200,11 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var stopping = false
     /// The task's corrections, newest last. Kept after the task ends, so Try again reruns it as it last ran.
     @ObservationIgnored private var corrections: [String] = []
+    /// When the current run last showed something new (`VoiceRouting.showsProgress`): asking again after
+    /// `VoiceRouting.stalledAfter` without any nudges it.
+    @ObservationIgnored private var lastProgressAt: ContinuousClock.Instant?
+    /// When the task was last nudged; cleared as a new task starts.
+    @ObservationIgnored private var nudgedAt: ContinuousClock.Instant?
     /// Provenance of the current/last task (`RequestOrigin`), downgraded to `.openMic` if any correction came from the
     /// open mic. Kept after the task ends for Try again and continuations.
     @ObservationIgnored private var taskOrigin: RequestOrigin = .typed
@@ -356,6 +361,8 @@ final class LiveSessionController: SessionController {
             guard let self else { return }
             if mode.staysOpen, !explicit,
                VoiceBargeInPolicy.isSelfEcho(sentence, spokenReply: self.activeOrRecentSpokenReply) {
+                // Superdive's own reply heard back: the check asked ahead and any plan made ahead for it go too.
+                self.voice.wordsLost()
                 return
             }
             self.voice.heard(sentence, explicit: explicit, mode: mode)
@@ -376,6 +383,12 @@ final class LiveSessionController: SessionController {
         }
         listener.onSteady = { [weak self] partial in
             guard let self else { return }
+            // The open mic never plans ahead for Superdive's own reply heard back (its own speech no longer blocks the
+            // open mic as "the speakers": `VoiceProcessingPolicy.speakersUnprotected`).
+            if self.listener.staysOpen,
+               VoiceBargeInPolicy.isSelfEcho(partial, spokenReply: self.activeOrRecentSpokenReply) {
+                return
+            }
             self.voice.steady(partial, mode: self.listener.mode)
         }
         listener.onSpeculationContradicted = { [weak self] in self?.voice.speculationContradicted() }
@@ -494,7 +507,7 @@ final class LiveSessionController: SessionController {
             return
         }
         if runner != nil, !stopping, request != nil {
-            if handleRepeatIfCurrent(text) { return }
+            if handleRepeatIfCurrent(text, origin: origin) { return }
             if !watch.paused, !pausePending, review == nil, countdownReview == nil {
                 steer(text, origin: origin)
             } else {
@@ -541,11 +554,12 @@ final class LiveSessionController: SessionController {
 
     /// Applies `text` as a live steering correction at the next step boundary without pausing the task or restarting
     /// the runner. Falls back to `correct(text, origin: origin, staysPaused: false)` if `Pilot.steer` returns false
-    /// (e.g. task still in `prepare()`, paused, or waiting on a review card).
-    private func steer(_ text: String, origin: RequestOrigin) {
-        if handleRepeatIfCurrent(text) { return }
+    /// (e.g. task still in `prepare()`, paused, or waiting on a review card). `checksRepeat` false: a nudge, whose text
+    /// is never the user's repeat.
+    private func steer(_ text: String, origin: RequestOrigin, checksRepeat: Bool = true) {
+        if checksRepeat, handleRepeatIfCurrent(text, origin: origin) { return }
         guard let engine, runner != nil, !stopping, request != nil else {
-            return correct(text, origin: origin, staysPaused: false)
+            return correct(text, origin: origin, staysPaused: false, checksRepeat: checksRepeat)
         }
         let currentRunner = runner
         let pilot = engine.pilot
@@ -563,15 +577,15 @@ final class LiveSessionController: SessionController {
             if self.corrections.count > index, self.corrections[index] == text {
                 self.corrections.remove(at: index)
             }
-            self.correct(text, origin: origin, staysPaused: false)
+            self.correct(text, origin: origin, staysPaused: false, checksRepeat: checksRepeat)
         }
     }
 
     /// Restarts the running task with `text` as its newest correction. `staysPaused`: the user has paused the task (took
     /// over, or said "wait") and the open mic heard the correction: the corrected run starts paused, so it acts only
     /// after Resume, which brings back the app the task acts in first, never the one the user went to.
-    private func correct(_ text: String, origin: RequestOrigin, staysPaused: Bool) {
-        if handleRepeatIfCurrent(text) { return }
+    private func correct(_ text: String, origin: RequestOrigin, staysPaused: Bool, checksRepeat: Bool = true) {
+        if checksRepeat, handleRepeatIfCurrent(text, origin: origin) { return }
         guard let original = request else { return }
         let previous = runner
         let hadReview = review != nil || countdownReview != nil
@@ -1070,6 +1084,9 @@ final class LiveSessionController: SessionController {
         hasTask = true
         stopping = false
         lastStopAt = nil
+        // A new run hasn't gone quiet yet; a new task (not a correction of this one) hasn't been nudged.
+        lastProgressAt = .now
+        if previous == nil { nudgedAt = nil }
         runner = Task {
             await drive(text, asked: asked, origin: origin, replacing: previous, correcting: correcting,
                         pointOnly: pointOnly, staysPaused: staysPaused, isContinuation: isContinuation, id: id,
@@ -1688,6 +1705,7 @@ final class LiveSessionController: SessionController {
             }
             return
         }
+        if relayed, VoiceRouting.showsProgress(event) { lastProgressAt = .now }
         var passes = watch.passes(event) && relayed
         switch event {
         case .venue(.background(let target)):
@@ -2692,7 +2710,7 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
-            } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed) {
+            } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
                 if !watch.paused, !pausePending, review == nil, countdownReview == nil {
                     steer(trimmed, origin: origin)
                 } else {
@@ -2703,7 +2721,7 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
-            } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed) {
+            } else if !trimmed.isEmpty, !handleRepeatIfCurrent(trimmed, origin: origin) {
                 let staysPaused = VoiceRouting.shouldStayPausedOnCorrection(
                     sameApp: isFrontAppStillTaskApp,
                     reviewHeld: reviewHeld,
@@ -2734,22 +2752,62 @@ extension LiveSessionController: SpokenRouterHost {
     }
 
     /// If `trimmed` repeats the active task's request or latest correction: resume when paused without a waiting or
-    /// held review, or keep the active run alive with a brief notice instead of restarting or stacking duplicates.
-    private func handleRepeatIfCurrent(_ trimmed: String) -> Bool {
+    /// held review, nudge a task that has gone quiet, or keep a task making progress running with a brief notice
+    /// instead of restarting or stacking duplicates.
+    private func handleRepeatIfCurrent(_ trimmed: String, origin: RequestOrigin) -> Bool {
         guard taskRunning,
               VoiceRouting.isRepeat(trimmed, request: request, lastCorrection: corrections.last) else {
             return false
         }
+        actOnAskingAgain(origin: origin)
+        return true
+    }
+
+    /// The user asked again while the task runs (repeated it, or said "continue"): `VoiceRouting.activeRepeat`.
+    private func actOnAskingAgain(origin: RequestOrigin) {
         switch VoiceRouting.activeRepeat(paused: watch.paused || pausePending,
                                          reviewWaiting: reviewWaiting,
-                                         reviewHeld: reviewHeld) {
+                                         reviewHeld: reviewHeld,
+                                         quietFor: taskQuietFor) {
         case .resume:
             resume()
         case .stillWorking:
             show(VoiceRouting.stillWorkingNotice, for: Self.confirmationDuration)
+        case .nudge:
+            nudge(origin: origin)
         case .holdForReview:
             show(reviewWaiting ? VoiceRouting.reviewWaitingNotice : HUDCopy.pausedReviewWaiting)
         }
-        return true
+    }
+
+    /// How long the running task has shown nothing new (`VoiceRouting.showsProgress`); nil with no task.
+    private var taskQuietFor: Duration? {
+        guard taskRunning else { return nil }
+        return lastProgressAt.map { $0.duration(to: .now) }
+    }
+
+    /// Asking again got a quiet task going: steer it to re-plan from where it is, which ends a wait on a silent Brain
+    /// turn at once and any other wait at the next step; or, when an earlier nudge brought nothing new for
+    /// `VoiceRouting.nudgeEscalatesAfter`, replace the run, so a wait that never ends can't keep it stuck.
+    private func nudge(origin: RequestOrigin) {
+        let now = ContinuousClock.now
+        let progressSinceNudge = nudgedAt.map { nudged in lastProgressAt.map { $0 > nudged } ?? false } ?? false
+        switch VoiceRouting.nudge(sinceNudge: nudgedAt.map { $0.duration(to: now) },
+                                  progressSinceNudge: progressSinceNudge) {
+        case .wait:
+            break
+        case .steer:
+            nudgedAt = now
+            steer(VoiceRouting.nudgeCorrection, origin: origin, checksRepeat: false)
+        case .restart:
+            nudgedAt = now
+            correct(VoiceRouting.nudgeCorrection, origin: origin, staysPaused: false, checksRepeat: false)
+        }
+        show(VoiceRouting.nudgedNotice, for: Self.confirmationDuration)
+    }
+
+    func nudgeTask(origin: RequestOrigin) {
+        guard taskRunning else { return }
+        actOnAskingAgain(origin: origin)
     }
 }

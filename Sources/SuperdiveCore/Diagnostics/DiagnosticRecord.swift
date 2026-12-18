@@ -14,6 +14,22 @@ public enum DiagnosticEventKind: String, Codable, Sendable, Equatable, CaseItera
     case action
     case runEnd = "run_end"
     case voiceGate = "voice_gate"
+    /// A wait the Pilot sat in that no other record covers (`DiagnosticHoldKind`), with how long it lasted.
+    case hold
+}
+
+/// A wait the Pilot sat in that no other record covers, so a silent stall in the log names its cause.
+public enum DiagnosticHoldKind: String, Codable, Sendable, Equatable, CaseIterable {
+    /// The zero-VLM label and text lookup (Accessibility + Apple Vision OCR) before a click's Jev call.
+    case tier0Lookup = "tier0_lookup"
+    /// Ending a speculative Brain turn's stream when the request it planned for was taken up.
+    case speculationCancel = "speculation_cancel"
+    /// A speculative `open_app` still under way when the request it planned for was taken up.
+    case speculationAction = "speculation_action"
+    /// A `type` or `key` step held while Superdive's own text field had the keyboard focus.
+    case keyboardFocus = "keyboard_focus"
+    /// A streaming Brain turn that sent nothing for its stall window, given up and re-planned.
+    case brainSilence = "brain_silence"
 }
 
 /// Outcome of the open-mic addressee / echo gate before a task starts (privacy-safe enum only).
@@ -292,6 +308,10 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
     public var inCall: Bool?
     public var wordCount: Int?
 
+    public var holdKind: DiagnosticHoldKind?
+    /// The hold hit its cap and the Pilot went on without it.
+    public var timedOut: Bool?
+
     enum CodingKeys: String, CodingKey {
         case v
         case tsMs = "ts_ms"
@@ -369,6 +389,8 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         case addressThresholdPermille = "address_thr_permille"
         case inCall = "in_call"
         case wordCount = "word_count"
+        case holdKind = "hold_kind"
+        case timedOut = "timed_out"
     }
 
     public init(tsMs: Int64, runID: UInt64, elapsedMs: Int, kind: DiagnosticEventKind) {
@@ -400,6 +422,7 @@ public struct DiagnosticRecord: Codable, Sendable, Equatable {
         allowed.formUnion(DiagnosticOutcome.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticRoutePath.allCases.map(\.rawValue))
         allowed.formUnion(DiagnosticVoiceGateResult.allCases.map(\.rawValue))
+        allowed.formUnion(DiagnosticHoldKind.allCases.map(\.rawValue))
         return allowed
     }
 }

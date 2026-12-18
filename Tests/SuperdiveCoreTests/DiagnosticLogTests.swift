@@ -125,6 +125,30 @@ import Testing
         try assertOnlyNumbersBoolsAndClosedEnums(logURL)
     }
 
+    @Test func holdRecordsRoundTripWithOnlyAllowedEnumValues() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logURL = root.appendingPathComponent("superdive.log")
+        let log = DiagnosticLog(url: logURL, flushInterval: .seconds(60))
+
+        var run = DiagnosticRun(sink: log, sessionKind: .appVoice, brainKind: .codex)
+        run.recordHold(.tier0Lookup, duration: .milliseconds(20))
+        run.recordHold(.tier0Lookup, duration: .milliseconds(1500), timedOut: true, stepIndex: 0)
+        run.recordHold(.speculationCancel, duration: .seconds(37))
+        log.flushSync()
+
+        let holds = try decodeRecords(logURL).filter { $0.kind == .hold }
+        #expect(holds.count == 2, "a quick hold isn't worth a line")
+        #expect(holds[0].holdKind == .tier0Lookup)
+        #expect(holds[0].timedOut == true)
+        #expect(holds[0].durationMs == 1500)
+        #expect(holds[0].stepIndex == 0)
+        #expect(holds[1].holdKind == .speculationCancel)
+        #expect(holds[1].durationMs == 37_000)
+        #expect(holds[1].timedOut == false)
+        try assertOnlyNumbersBoolsAndClosedEnums(logURL)
+    }
+
     // MARK: - Permissions and safety
 
     @Test func createsPrivateDirectoryAnd0600LogAndTightensLoosePermissions() throws {

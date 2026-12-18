@@ -55,6 +55,9 @@ protocol SpokenRouterHost: AnyObject {
     func stopTask()
     func pauseTask()
     func resumeTask()
+    /// "Continue" while the task runs unpaused: nudge it when it has gone quiet, or say it is still working
+    /// (`VoiceRouting.ActiveRepeat`).
+    func nudgeTask(origin: RequestOrigin)
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin)
     /// Something was said to Superdive: the open mic's idle minute starts again.
     func heardAddressed()
@@ -134,6 +137,11 @@ final class SpokenRouter {
             host.heardAddressed()
             lastCommand = now()
             host.resumeTask()
+        case .nudgeTask:
+            host.dropUnusedPlanAhead()
+            host.heardAddressed()
+            lastCommand = now()
+            host.nudgeTask(origin: origin)
         case .cancelChecks:
             host.dropUnusedPlanAhead()
             cancelChecks()

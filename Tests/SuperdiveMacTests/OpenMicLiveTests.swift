@@ -60,6 +60,24 @@ struct OpenMicLiveTests {
                 addressed: false),
         Fixture(utterance: "Okay so the next slide is about revenue", app: "Keynote", bundleID: "com.apple.iWork.Keynote",
                 addressed: false),
+        // While a task runs the bar is `AddressPolicy.taskUnderWayThreshold`, so side talk said then must still score
+        // under it and short follow-ups must clear it; just after a command (no task) the standard bar stays.
+        Fixture(utterance: "Honey, can you grab the mail on your way in?", app: "Safari", bundleID: "com.apple.Safari",
+                task: "find flights to Rome next week", since: 5, addressed: false),
+        Fixture(utterance: "Yeah, I'll call you back in five minutes", app: "Mail", bundleID: "com.apple.mail",
+                task: "reply to Anna's email", since: 8, addressed: false),
+        Fixture(utterance: "Did you feed the cat this morning?", app: "Notes", bundleID: "com.apple.Notes", since: 12,
+                addressed: false),
+        Fixture(utterance: "Thanks for watching, and don't forget to subscribe", app: "Safari",
+                bundleID: "com.apple.Safari", task: "play the next video", since: 10, addressed: false),
+        Fixture(utterance: "No, the second one", app: "Safari", bundleID: "com.apple.Safari",
+                task: "find flights to Rome next week", since: 7, addressed: true),
+        Fixture(utterance: "Keep going", app: "Mail", bundleID: "com.apple.mail", task: "reply to Anna's email",
+                since: 15, addressed: true),
+        Fixture(utterance: "Now open the first result", app: "Safari", bundleID: "com.apple.Safari", since: 9,
+                addressed: true),
+        Fixture(utterance: "Why did it stop?", app: "Safari", bundleID: "com.apple.Safari",
+                task: "find flights to Rome next week", since: 20, addressed: true),
     ]
 
     @Test func addressedSpeechOnTheFixtureSet() async throws {

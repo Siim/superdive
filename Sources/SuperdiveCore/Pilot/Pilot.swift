@@ -1002,8 +1002,10 @@ public actor Pilot {
         candidate.stopped = true
         candidate.leadingTask?.cancel()
         clearTrackedLeadingTask(id: candidate.id)
+        let cancelling = now()
         await candidate.feed?.cancelAndWait()
         await candidate.session?.close()
+        diagnosticsRun?.recordHold(.speculationCancel, duration: cancelling.duration(to: now()))
     }
 
     /// Drops any buffered speculative turn without closing a carried warm Brain session.
@@ -1105,10 +1107,14 @@ public actor Pilot {
         // immediately so unexecuted steps planned for the shorter partial never run.
         candidate.stopped = true
         if case .prefix = relation {
+            let cancelling = now()
             await candidate.feed?.cancelAndWait()
+            diagnosticsRun?.recordHold(.speculationCancel, duration: cancelling.duration(to: now()))
         }
         if candidate.actionInFlight, let task = candidate.leadingTask {
+            let acting = now()
             await awaitLeadingTask(task)
+            diagnosticsRun?.recordHold(.speculationAction, duration: acting.duration(to: now()))
         } else {
             candidate.leadingTask?.cancel()
         }
@@ -5151,10 +5157,9 @@ public actor Pilot {
                 let targetIsSafeForTier0 = !step.risky
                     && !RiskWords.isRisky(target)
                     && !SafetyRules.isPaymentControl(label: nil, target: target)
-                if settings.visionOCREnabled, let ocr = ports.ocr, !needsDoneCheck, targetIsSafeForTier0, lookAttempt == 1 {
-                    async let fastLabelled: [UIElement] = accessibility.labelled(target, near: nearHint)
-                    async let fastOCR: [ScreenTextLine] = ocr.recognizeText(in: observation.frame)
-                    let (axFound, ocrLines) = await (fastLabelled, fastOCR)
+                if settings.visionOCREnabled, let ocr = ports.ocr, !needsDoneCheck, targetIsSafeForTier0, lookAttempt == 1,
+                   let tier0 = await tier0Lookup(target, near: nearHint, frame: observation.frame, ocr: ocr) {
+                    let (axFound, ocrLines) = (tier0.labelled, tier0.lines)
                     if !pendingSteers.isEmpty { return .result(.steered) }
                     precomputedLabelled = axFound
                     if case .one(let item) = Grounding.choose(byLabel: Grounding.actionable(axFound, display: df),
@@ -7161,6 +7166,8 @@ public actor Pilot {
                 if silence.since + window <= .now {
                     if let item = try await read(.now) { return item }
                     turn.abandon("The Brain went quiet for \(Self.spoken(window)).")
+                    diagnosticsRun?.recordHold(.brainSilence, duration: window, timedOut: true,
+                                               stepIndex: currentStepIndex)
                 }
                 deadline = min(deadline, silence.since + window)
             }
@@ -7226,10 +7233,13 @@ public actor Pilot {
             waitingForHUDFocus = true
             freezeTime()
         }
+        let heldSince = now()
         defer {
             if !wasWaiting {
                 waitingForHUDFocus = false
                 unfreezeTime()
+                diagnosticsRun?.recordHold(.keyboardFocus, duration: heldSince.duration(to: now()),
+                                           stepIndex: currentStepIndex)
             }
         }
         while shouldHoldKeyboardFocus && pendingSteers.isEmpty {
@@ -7239,6 +7249,25 @@ public actor Pilot {
         try Task.checkCancellation()
         if !pendingSteers.isEmpty { throw Steered() }
         return true
+    }
+
+    /// Cap on Tier 0's label and text lookup before a click: it takes 20–40 ms when it helps, and Jev answers the same
+    /// question when it runs past, so a lookup stuck on a busy app or the Neural Engine never holds the step.
+    static let tier0Cap: Duration = .milliseconds(1500)
+
+    /// Tier 0's Accessibility label lookup and Apple Vision OCR, side by side, within `tier0Cap`; nil past it.
+    private func tier0Lookup(_ target: String, near: CGPoint?, frame: Frame,
+                             ocr: any ScreenOCR) async -> (labelled: [UIElement], lines: [ScreenTextLine])? {
+        let accessibility = self.accessibility
+        let start = now()
+        let found = await Bounded.value(within: Self.tier0Cap) {
+            async let labelled = accessibility.labelled(target, near: near)
+            async let lines = ocr.recognizeText(in: frame)
+            return await (labelled, lines)
+        }
+        diagnosticsRun?.recordHold(.tier0Lookup, duration: start.duration(to: now()), timedOut: found == nil,
+                                   stepIndex: currentStepIndex)
+        return found.map { (labelled: $0.0, lines: $0.1) }
     }
 
     private func releaseFocusWaiters() {
@@ -7265,10 +7294,17 @@ public actor Pilot {
 
     private func emit(_ event: PilotEvent) {
         if case .state(let state) = event {
+            // Paused stays paused until `resume`: work still in flight when the user took over (a look answered after
+            // it, the Brain's stream) never reports the run as routing, planning, acting or waiting again. Live
+            // 2026-12-18, a locate loop's "waiting" right after a takeover made 211 s of pause read as waiting.
+            if paused, Self.activeStates.contains(state) { return }
             diagnosticsRun?.transition(to: state, appClass: classify(taskApp))
         }
         sink.yield(event)
     }
+
+    /// The states of a run going about its work, which a pause holds back (`emit`).
+    static let activeStates: Set<PilotState> = [.routing, .planning, .acting, .waiting]
 
     /// Reports one decision, with the run's Jev usage so far.
     private func report(_ kind: Timing.Kind, observe: Duration = .zero, reflex: Duration = .zero,

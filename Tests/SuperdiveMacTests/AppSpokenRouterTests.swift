@@ -67,6 +67,7 @@ private final class FakeHost: SpokenRouterHost {
     func stopTask() { calls.append("stopTask") }
     func pauseTask() { calls.append("pauseTask") }
     func resumeTask() { calls.append("resumeTask") }
+    func nudgeTask(origin: RequestOrigin) { calls.append("nudgeTask") }
     func heardAddressed() { calls.append("addressed") }
     func discardSpeech() { calls.append("discardSpeech") }
     func closeMic() { calls.append("closeMic") }
@@ -572,8 +573,8 @@ private func until(_ condition: () async -> Bool) async {
         #expect(VoiceRouting.heard("continue", mode: .pushToTalk, taskRunning: true, checking: false,
                                    taskPaused: true, reviewWaiting: false) == .resumeTask)
         #expect(VoiceRouting.heard("keep going", mode: .openMic, taskRunning: true, checking: false,
-                                   taskPaused: false, reviewWaiting: false) == .ignore,
-                "active unpaused task ignores resume")
+                                   taskPaused: false, reviewWaiting: false) == .nudgeTask,
+                "an active unpaused task is nudged (or says it is still working), never ignored without a word")
         #expect(VoiceRouting.heard("go ahead", mode: .openMic, taskRunning: true, checking: false,
                                    taskPaused: true, reviewWaiting: true) == .ignore,
                 "never approves or resumes past a visible review card")
@@ -593,10 +594,13 @@ private func until(_ condition: () async -> Bool) async {
         await localRouter.settled()
         let askedAfterStart = await localJev.asked.count
 
-        // While actively running, "keep going" does nothing and never asks Jev.
+        // While actively running, "keep going" nudges the task (the host decides: re-plan when quiet, else "still
+        // working"), never resumes, never runs as a request, and never asks Jev.
         localRouter.heard("keep going", explicit: false, mode: .openMic)
         await localRouter.settled()
         #expect(!localHost.calls.contains("resumeTask"))
+        #expect(localHost.calls.contains("nudgeTask"))
+        #expect(localHost.runs == [.newTask("Open Notes.")])
         #expect(await localJev.asked.count == askedAfterStart)
 
         // While paused with no waiting review, "go ahead" calls resumeTask() directly without asking Jev.
@@ -632,6 +636,33 @@ private func until(_ condition: () async -> Bool) async {
         #expect(VoiceRouting.activeRepeat(paused: true, reviewWaiting: true, reviewHeld: false) == .holdForReview)
         #expect(VoiceRouting.activeRepeat(paused: true, reviewWaiting: false, reviewHeld: true) == .holdForReview)
         #expect(VoiceRouting.activeRepeat(paused: false, reviewWaiting: true, reviewHeld: false) == .holdForReview)
+
+        // Asking again while the task has gone quiet nudges it; while it shows progress, it says it is still working.
+        #expect(VoiceRouting.activeRepeat(paused: false, reviewWaiting: false, reviewHeld: false,
+                                          quietFor: .seconds(3)) == .stillWorking)
+        #expect(VoiceRouting.activeRepeat(paused: false, reviewWaiting: false, reviewHeld: false,
+                                          quietFor: VoiceRouting.stalledAfter) == .nudge)
+        #expect(VoiceRouting.activeRepeat(paused: false, reviewWaiting: false, reviewHeld: false,
+                                          quietFor: .seconds(40)) == .nudge, "the 40 s silent stall of 2026-12-18")
+        #expect(VoiceRouting.activeRepeat(paused: true, reviewWaiting: false, reviewHeld: false,
+                                          quietFor: .seconds(40)) == .resume, "paused still resumes")
+        #expect(VoiceRouting.activeRepeat(paused: false, reviewWaiting: true, reviewHeld: false,
+                                          quietFor: .seconds(40)) == .holdForReview, "never nudges past a review")
+
+        // The first nudge steers; a second one soon after only says so; one after `nudgeEscalatesAfter` with nothing
+        // new since restarts the run; anything new since the last nudge makes the next one steer again.
+        #expect(VoiceRouting.nudge(sinceNudge: nil, progressSinceNudge: false) == .steer)
+        #expect(VoiceRouting.nudge(sinceNudge: .seconds(2), progressSinceNudge: false) == .wait)
+        #expect(VoiceRouting.nudge(sinceNudge: VoiceRouting.nudgeEscalatesAfter, progressSinceNudge: false) == .restart)
+        #expect(VoiceRouting.nudge(sinceNudge: .seconds(30), progressSinceNudge: true) == .steer)
+        #expect(!VoiceRouting.isRepeat(VoiceRouting.nudgeCorrection, request: "Open Safari.", lastCorrection: nil))
+
+        // What counts as the task getting somewhere: states, steps, timings. Notes and reminders can come while stuck.
+        #expect(VoiceRouting.showsProgress(.state(.planning)))
+        #expect(VoiceRouting.showsProgress(.stepFinished(index: 0)))
+        #expect(VoiceRouting.showsProgress(.outcome(.done(nil))))
+        #expect(!VoiceRouting.showsProgress(.note("Still loading")))
+        #expect(!VoiceRouting.showsProgress(.reminder("Still running")))
 
         #expect(!VoiceRouting.shouldStayPausedOnCorrection(sameApp: true, reviewHeld: false),
                 "accidental pause in the same app runs a genuine new correction immediately")

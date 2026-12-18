@@ -2,6 +2,7 @@ import Foundation
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import enum SuperdiveCore.Outcome
+import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.SpokenControl
@@ -88,6 +89,10 @@ enum VoiceRouting {
         case pauseTask
         /// "Resume" / "continue" / "go ahead" while a task is paused and no review card is showing.
         case resumeTask
+        /// "Continue" / "keep going" / "go ahead" while a task runs unpaused with no review card showing: the user wants
+        /// it to get on with it. A task that has shown nothing new for `stalledAfter` is nudged to re-plan; one making
+        /// progress says it is still working (`ActiveRepeat`). Before, this was ignored without a word.
+        case nudgeTask
         /// "Stop" or "wait" with no task, while sentences are still being checked: those don't run. The mic stays
         /// open, as it does for any other sentence.
         case cancelChecks
@@ -102,7 +107,8 @@ enum VoiceRouting {
         switch route(sentence, mode: mode, busy: taskRunning || checking, explicit: explicit) {
         case .control(.stop): taskRunning ? .stopTask : .cancelChecks
         case .control(.pause): taskRunning ? .pauseTask : .cancelChecks
-        case .control(.resume): taskRunning && taskPaused && !reviewWaiting ? .resumeTask : .ignore
+        case .control(.resume):
+            if !taskRunning || reviewWaiting { .ignore } else if taskPaused { .resumeTask } else { .nudgeTask }
         case .run(let text): .run(text)
         case .check(let text): .check(text)
         case .ignore: .ignore
@@ -150,19 +156,71 @@ enum VoiceRouting {
         return false
     }
 
-    /// What repeating the active task's request or latest correction does while that task is running.
+    /// Said when asking again (the request, or "continue") nudges a task that had gone quiet to re-plan.
+    static let nudgedNotice = "Picking it back up…"
+    /// The correction a nudge steers the task with: the user's words carry nothing new, and repeating the request as
+    /// a correction would read as "do it all again".
+    static let nudgeCorrection = "Keep going with the task from where it is now. I asked again because nothing seemed to happen."
+
+    /// How long a running task may show nothing new (`showsProgress`) before asking again counts as a nudge: longer than
+    /// a Brain turn usually takes (2–6 s live), shorter than the silences users repeated themselves through (17–40 s
+    /// live, 2026-12-18).
+    static let stalledAfter: Duration = .seconds(10)
+
+    /// A second nudge this long after the first, with still nothing new, restarts the run (`correct`): the first one
+    /// only takes effect at the Pilot's next step boundary or Brain wait, which a wait elsewhere can keep from coming.
+    static let nudgeEscalatesAfter: Duration = .seconds(5)
+
+    /// What repeating the active task's request or latest correction (or saying "continue") does while that task is
+    /// running.
     enum ActiveRepeat: Equatable {
         /// Paused with no waiting or held review: resume the task instead of stacking another paused correction.
         case resume
-        /// Actively running: keep the current run alive and show a brief notice instead of restarting.
+        /// Actively running and making progress: keep the current run alive and show a brief notice.
         case stillWorking
+        /// Running, but nothing new for `stalledAfter`: re-plan from where it is (`nudgeCorrection`).
+        case nudge
         /// A review card is waiting or held: do not restart or resume past it.
         case holdForReview
     }
 
-    static func activeRepeat(paused: Bool, reviewWaiting: Bool, reviewHeld: Bool) -> ActiveRepeat {
+    /// `quietFor`: how long the running task has shown nothing new (`showsProgress`), nil when unknown.
+    static func activeRepeat(paused: Bool, reviewWaiting: Bool, reviewHeld: Bool,
+                             quietFor: Duration? = nil) -> ActiveRepeat {
         if reviewWaiting || reviewHeld { return .holdForReview }
-        return paused ? .resume : .stillWorking
+        if paused { return .resume }
+        if let quietFor, quietFor >= stalledAfter { return .nudge }
+        return .stillWorking
+    }
+
+    /// Whether `event` shows the running task getting somewhere, for `stalledAfter`: a state change, a plan or step, a
+    /// decision's timing, a target, a review, a reply or the outcome. Notes, usage, previews, reminders and rate limits
+    /// can come while it is stuck.
+    static func showsProgress(_ event: PilotEvent) -> Bool {
+        switch event {
+        case .state, .route, .plan, .step, .stepFinished, .target, .annotation, .drawing, .clearDrawings, .reply,
+             .confirm, .confirmWithdrawn, .timing, .brainUsage, .outcome, .venue, .agentCursor:
+            return true
+        case .usage, .rateLimit, .note, .reminder, .preview, .textStyle:
+            return false
+        }
+    }
+
+    /// How a nudge acts.
+    enum Nudge: Equatable {
+        /// Steer the running task with `nudgeCorrection`: its Brain wait ends at once, any other wait at the next step.
+        case steer
+        /// An earlier nudge is still on its way (under `nudgeEscalatesAfter` ago, nothing new yet): only say so.
+        case wait
+        /// An earlier nudge brought nothing new for `nudgeEscalatesAfter`: replace the run (`correct`).
+        case restart
+    }
+
+    /// `sinceNudge`: the time since the last nudge of this task, nil when there was none. `progressSinceNudge`: the task
+    /// has shown something new since.
+    static func nudge(sinceNudge: Duration?, progressSinceNudge: Bool) -> Nudge {
+        guard let sinceNudge, !progressSinceNudge else { return .steer }
+        return sinceNudge >= nudgeEscalatesAfter ? .restart : .wait
     }
 
     /// Whether a new open-mic correction while paused should start paused: true when the user switched away from the
