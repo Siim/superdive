@@ -17,6 +17,8 @@ let package = Package(
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", from: "3.33.0", traits: []),
         .package(url: "https://github.com/huggingface/swift-huggingface", from: "1.0.0"),
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
+        // On-device streaming speech recognition (Zipformer transducer models — Kroko, TalTech ET/EN, Vosk).
+        .package(url: "https://github.com/k2-fsa/sherpa-onnx", exact: "1.13.7"),
     ],
     targets: [
         // Domain, Pilot engine, Jev client, Brain harnesses, Scribe codec. No AppKit or external deps.
@@ -31,6 +33,7 @@ let package = Package(
                 .product(name: "MLXHuggingFace", package: "mlx-swift-lm", condition: .when(platforms: [.macOS])),
                 .product(name: "HuggingFace", package: "swift-huggingface", condition: .when(platforms: [.macOS])),
                 .product(name: "Tokenizers", package: "swift-transformers", condition: .when(platforms: [.macOS])),
+                .product(name: "sherpa-onnx", package: "sherpa-onnx", condition: .when(platforms: [.macOS])),
             ],
             swiftSettings: strict
         ),

@@ -13,6 +13,7 @@ import class SuperdiveCore.MemoryStore
 import struct SuperdiveCore.OnScreenTextStyle
 import struct SuperdiveCore.RemoteRelaySettings
 import struct SuperdiveCore.SoundTriggerSettings
+import enum SuperdiveCore.SpeechEngine
 import enum SuperdiveCore.SpeedPreset
 import struct SuperdiveCore.T3CodeSettings
 import enum SuperdiveCore.VoiceMode
@@ -28,6 +29,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var listenToComputerAudio = false
     var talkShortcut: Shortcut = .talk
     var typeShortcut: Shortcut = .type
+    var dictateShortcut: Shortcut = .dictate
     var showDebugStrip = false
     /// Go on by itself once the user lets go after taking over (`AutoResume`). Off: never resumes on its own.
     var autoResume = false
@@ -42,6 +44,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var voiceLanguage = ""
     /// Optional second language for Scribe v3 Live (`secondary_languages`): "" means none, else an ISO 639-1 code.
     var secondaryVoiceLanguage = ""
+    /// Speech-to-text backend: ElevenLabs Scribe cloud or an on-device streaming model.
+    var speechEngine: SpeechEngine = .elevenLabs
+    /// Preferred on-device speech model identifier: "" auto-matches primary/secondary voice language.
+    var localSpeechModelID: String = ""
     /// Standing preferences sent to the Brain with every new request ("Use Apple Mail for email"). At most
     /// `customInstructionsLimit` characters.
     var customInstructions = "" {
@@ -73,8 +79,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case actionSpeed, agentPointer
         /// Legacy key from builds before `ActionSpeed`: migrated on decode when `actionSpeed` is absent.
         case cursorSpeed
-        case listenToComputerAudio, talkShortcut, typeShortcut, showDebugStrip
+        case listenToComputerAudio, talkShortcut, typeShortcut, dictateShortcut, showDebugStrip
         case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
+        case speechEngine, localSpeechModelID
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
         case voiceReply, subtitlesEnabled, t3Code, remoteRelay
     }
@@ -97,6 +104,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
             ?? defaults.listenToComputerAudio
         talkShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .talkShortcut) ?? defaults.talkShortcut
         typeShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .typeShortcut) ?? defaults.typeShortcut
+        dictateShortcut = (try? container.decodeIfPresent(Shortcut.self, forKey: .dictateShortcut)) ?? defaults.dictateShortcut
         showDebugStrip = try container.decodeIfPresent(Bool.self, forKey: .showDebugStrip) ?? defaults.showDebugStrip
         autoResume = try container.decodeIfPresent(Bool.self, forKey: .autoResume) ?? defaults.autoResume
         autoResumeSeconds = try container.decodeIfPresent(Int.self, forKey: .autoResumeSeconds) ?? defaults.autoResumeSeconds
@@ -106,6 +114,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
         voiceLanguage = try container.decodeIfPresent(String.self, forKey: .voiceLanguage) ?? defaults.voiceLanguage
         secondaryVoiceLanguage = try container.decodeIfPresent(String.self, forKey: .secondaryVoiceLanguage)
             ?? defaults.secondaryVoiceLanguage
+        // An unknown engine (from a newer build) falls back to the default rather than losing every preference.
+        speechEngine = (try? container.decodeIfPresent(SpeechEngine.self, forKey: .speechEngine)) ?? defaults.speechEngine
+        localSpeechModelID = (try? container.decodeIfPresent(String.self, forKey: .localSpeechModelID))
+            ?? defaults.localSpeechModelID
         customInstructions = Self.clampInstructions(
             try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions)
         showInDock = try container.decodeIfPresent(Bool.self, forKey: .showInDock) ?? defaults.showInDock
@@ -128,6 +140,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(listenToComputerAudio, forKey: .listenToComputerAudio)
         try container.encode(talkShortcut, forKey: .talkShortcut)
         try container.encode(typeShortcut, forKey: .typeShortcut)
+        try container.encode(dictateShortcut, forKey: .dictateShortcut)
         try container.encode(showDebugStrip, forKey: .showDebugStrip)
         try container.encode(autoResume, forKey: .autoResume)
         try container.encode(autoResumeSeconds, forKey: .autoResumeSeconds)
@@ -135,6 +148,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(filterSideTalk, forKey: .filterSideTalk)
         try container.encode(voiceLanguage, forKey: .voiceLanguage)
         try container.encode(secondaryVoiceLanguage, forKey: .secondaryVoiceLanguage)
+        try container.encode(speechEngine, forKey: .speechEngine)
+        try container.encode(localSpeechModelID, forKey: .localSpeechModelID)
         try container.encode(customInstructions, forKey: .customInstructions)
         try container.encode(showInDock, forKey: .showInDock)
         try container.encode(panelAnchor, forKey: .panelAnchor)
@@ -144,6 +159,14 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)
         try container.encode(t3Code, forKey: .t3Code)
         try container.encode(remoteRelay, forKey: .remoteRelay)
+    }
+
+    /// Resolves the speech-to-text engine to use right now: honors an explicit `.local` choice, and automatically
+    /// falls back to an installed on-device model when no ElevenLabs key is configured.
+    func effectiveSpeechEngine(hasElevenLabsKey: Bool, hasInstalledLocalModel: Bool) -> SpeechEngine {
+        if speechEngine == .local { return .local }
+        if !hasElevenLabsKey, hasInstalledLocalModel { return .local }
+        return .elevenLabs
     }
 
     /// The custom instructions as the Brain gets them: trimmed, nil when there are none.

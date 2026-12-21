@@ -18,7 +18,7 @@ A blazing-fast, native macOS Liquid Glass approximation of OpenAI's Skydive — 
   <a href="docs/privacy.md">Privacy</a>
 </p>
 
-<sub>Apple Silicon · macOS 26+ · Signed with Developer ID &amp; Notarized by Apple</sub>
+<sub>Apple Silicon · macOS 26+ · Signed with Developer ID &amp; Notarized by Apple · Built by <a href="https://superscribe.io">Superscribe</a></sub>
 
 <br>
 
@@ -64,7 +64,7 @@ Ask a question or give a command and hear low-latency streaming ElevenLabs voice
 
 | Part | What it does |
 |---|---|
-| **Ears**: ElevenLabs Scribe v3 Live | Streams your voice (primary + secondary language or automatic multilingual code-switching, plus optional computer audio) over a pre-connected WebSocket with adaptive tiered turn commits |
+| **Ears**: On-Device (`sherpa-onnx`) or ElevenLabs Scribe v3 Live | Stream speech **100% offline with zero ElevenLabs API key** using Superscribe Lite's local streaming Zipformer models (Kroko English 71 MB, TalTech Estonian &amp; English 156 MB, plus 9 more languages — auto-reuses models already installed by Superscribe Lite), or use ElevenLabs Scribe v3 Live over a pre-connected WebSocket. Press or hold `⌥D` (**Dictate**) anytime to stream speech straight into any active text field without triggering agent commands |
 | **Reflexes**: Jev Cloud by default | Fast typed decisions over a live view of the screen: target location, visibility, step verification, screen readiness, and risk. Settings › Vision & Reflexes can also swap Jev for Groq (experimental cloud), a local MLX model on Apple silicon, or an Ollama server ([which to pick](docs/user-guide.md#vision--reflexes)) |
 | **Tier 0 Grounding**: Apple Vision + Accessibility | Visible text labels ("Compose", "Save") and Accessibility controls (including Electron/Chromium trees and tooltips) are matched on-device first so safe clicks skip the vision model completely |
 | **Brain**: Claude Code, Codex or Antigravity | Your own frontier model plans multi-step tasks and writes every piece of text (with Fast and Ultrafast speed tiers on Codex, warm session carry-over, and Fast mode on Claude Code). The Reflexes pick the box; the Brain writes what goes in it |

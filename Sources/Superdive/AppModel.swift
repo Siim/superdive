@@ -76,6 +76,7 @@ final class AppModel {
     let overlay = OverlayModel()
     let remoteRelayState = RemoteRelayViewState()
     let localVisionState = LocalVisionUIState()
+    @ObservationIgnored let localSpeechState = LocalSpeechUIState()
 
     @ObservationIgnored let mlxManager = Services.sharedMLXManager
     @ObservationIgnored private(set) var hudController: HUDController?
@@ -165,11 +166,11 @@ final class AppModel {
             }
         }
         registerShortcuts()
-        var registered = [settings.app.talkShortcut, settings.app.typeShortcut]
+        var registered = [settings.app.talkShortcut, settings.app.typeShortcut, settings.app.dictateShortcut]
         observeChanges { [weak self] in
             guard let self else { return }
             // Any preference change lands here (every keystroke in Custom instructions): re-register only on a new one.
-            let shortcuts = [self.settings.app.talkShortcut, self.settings.app.typeShortcut]
+            let shortcuts = [self.settings.app.talkShortcut, self.settings.app.typeShortcut, self.settings.app.dictateShortcut]
             guard shortcuts != registered else { return }
             registered = shortcuts
             self.registerShortcuts()
@@ -777,16 +778,43 @@ final class AppModel {
         }
     }
 
+    /// Dictate from the menu: toggles single-utterance dictation directly into the focused text field.
+    func dictate() {
+        ShortcutRecording.end()
+        hud.dictate()
+    }
+
+    /// Dictate shortcut pressed: starts or finishes dictation, and arms hold-to-dictate.
+    func dictatePressed() {
+        ShortcutRecording.end()
+        hud.dictatePressed(at: .now)
+    }
+
+    /// Dictate shortcut released: finishes dictation after a hold.
+    func dictateReleased() {
+        ShortcutRecording.end()
+        hud.dictateReleased(at: .now)
+    }
+
     private func registerShortcuts() {
         let center = HotKeyCenter.shared
         center.register(.talk, shortcut: settings.app.talkShortcut, action: { [weak self] in self?.hud.talkPressed() },
                         onRelease: { [weak self] in self?.hud.talkReleased() })
         center.register(.type, shortcut: settings.app.typeShortcut) { [weak self] in self?.type() }
+        center.register(.dictate, shortcut: settings.app.dictateShortcut,
+                        action: { [weak self] in self?.dictatePressed() },
+                        onRelease: { [weak self] in self?.dictateReleased() })
     }
 
     /// Why `shortcut` can't be used for `slot`, or nil when it can.
     func shortcutProblem(_ shortcut: Shortcut, for slot: HotKeyCenter.Slot) -> String? {
-        ShortcutCheck.problem(shortcut, talk: slot == .talk, in: settings.app) {
+        let checkSlot: ShortcutCheck.Slot = switch slot {
+        case .talk: .talk
+        case .type: .type
+        case .dictate: .dictate
+        case .switchMode: .talk
+        }
+        return ShortcutCheck.problem(shortcut, slot: checkSlot, in: settings.app) {
             HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot)
         }
     }
@@ -806,7 +834,11 @@ final class AppModel {
         if recording {
             HotKeyCenter.shared.suspend()
         } else {
-            HotKeyCenter.shared.resume(with: [.talk: settings.app.talkShortcut, .type: settings.app.typeShortcut])
+            HotKeyCenter.shared.resume(with: [
+                .talk: settings.app.talkShortcut,
+                .type: settings.app.typeShortcut,
+                .dictate: settings.app.dictateShortcut,
+            ])
             registerSwitchShortcut(VoiceKeys.wantsGlobalSwitch(micLive: session.micLive,
                                                                taskRunning: session.hasTask || hud.isTaskActive))
         }
@@ -1001,6 +1033,7 @@ final class AppModel {
             let view = SetupView(permissions: permissions, keys: keys, settings: settings,
                                  visionState: localVisionState,
                                  openVisionSetup: { [weak self] in self?.showVisionModelPrompt() },
+                                 speechState: localSpeechState,
                                  shortcutProblem: { [weak self] in self?.shortcutProblem($0, for: $1) },
                                  recordingShortcut: { [weak self] in self?.recordingShortcut($0) },
                                  taskRunning: { [weak self] in self?.session.hasTask ?? false }) { [weak self] in
@@ -1044,7 +1077,8 @@ final class AppModel {
                                     onDeleteVisionModel: { [weak self] id in self?.deleteLocalVisionModel(id) },
                                     onWarmUpVision: { [weak self] in self?.warmUpLocalVisionModels() },
                                     onDetectOllama: { [weak self] in self?.detectOllamaModels() },
-                                    onOpenVisionDownloadAssistant: { [weak self] in self?.showVisionModelPrompt() })
+                                    onOpenVisionDownloadAssistant: { [weak self] in self?.showVisionModelPrompt() },
+                                    speechState: localSpeechState)
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.

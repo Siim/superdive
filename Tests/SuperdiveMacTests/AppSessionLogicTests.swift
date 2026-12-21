@@ -1167,3 +1167,173 @@ private final class AtomicScanCounter: Sendable {
         #expect(scanCount.value >= 2)
     }
 }
+
+// MARK: - Local Speech & Direct Dictation Tests
+
+@MainActor
+private final class DictateTestSession: SessionController {
+    let events: AsyncStream<PilotEvent> = AsyncStream { _ in }
+    var request: String?
+    var confirmMode: ConfirmMode = .explicit
+    var micLevel: Double = 0
+    var partialTranscript = ""
+    var micLive = false
+    var isDictating = false
+    var screenObserved = false
+    var computerAudioOn = false
+    var notice: String?
+    var calls: [String] = []
+
+    func submit(_ request: String) { calls.append("submit \(request)") }
+    func startListening() { calls.append("startListening"); micLive = true }
+    func stopListening() { calls.append("stopListening"); micLive = false }
+    func startDictation() { calls.append("startDictation"); isDictating = true }
+    func stopDictation() { calls.append("stopDictation"); isDictating = false }
+    func pause() { calls.append("pause") }
+    func stop() { calls.append("stop"); isDictating = false; micLive = false }
+    func resume() { calls.append("resume") }
+    func answerConfirm(_ approved: Bool) { calls.append("answer \(approved)") }
+}
+
+@MainActor
+@Suite struct LocalSpeechAndDictateLogicTests {
+    @Test func appPreferencesLocalSpeechAndDictateCodableRoundTripAndDefaults() throws {
+        let defaults = AppPreferences()
+        #expect(defaults.dictateShortcut == .dictate)
+        #expect(defaults.dictateShortcut.display == "⌥D")
+        #expect(defaults.speechEngine == .elevenLabs)
+        #expect(defaults.localSpeechModelID.isEmpty)
+
+        // Older UserDefaults JSON without dictateShortcut, speechEngine, or localSpeechModelID decodes cleanly.
+        let legacyJSON = Data(#"{"voiceMode":"push-to-talk","voiceLanguage":"et","secondaryVoiceLanguage":"en"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
+        #expect(decodedLegacy.dictateShortcut == .dictate)
+        #expect(decodedLegacy.speechEngine == .elevenLabs)
+        #expect(decodedLegacy.localSpeechModelID == "")
+        #expect(decodedLegacy.voiceMode == .pushToTalk)
+        #expect(decodedLegacy.voiceLanguage == "et")
+        #expect(decodedLegacy.secondaryVoiceLanguage == "en")
+
+        // Unknown future speechEngine value falls back to default without dropping other preferences.
+        let futureJSON = Data(#"{"speechEngine":"future_neural_engine","voiceLanguage":"de"}"#.utf8)
+        let decodedFuture = try JSONDecoder().decode(AppPreferences.self, from: futureJSON)
+        #expect(decodedFuture.speechEngine == .elevenLabs)
+        #expect(decodedFuture.voiceLanguage == "de")
+
+        // Customized values round-trip faithfully.
+        var custom = AppPreferences()
+        let customDictate = Shortcut(
+            keyCode: 40,
+            modifiers: Shortcut.Modifier.control | Shortcut.Modifier.option,
+            key: "K"
+        )
+        custom.dictateShortcut = customDictate
+        custom.speechEngine = .local
+        custom.localSpeechModelID = "taltech-et-en"
+
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+        #expect(roundTripped == custom)
+        #expect(roundTripped.dictateShortcut == customDictate)
+        #expect(roundTripped.speechEngine == .local)
+        #expect(roundTripped.localSpeechModelID == "taltech-et-en")
+    }
+
+    @Test func shortcutCheckCatchesCollisionsBetweenDictateTalkAndType() {
+        let preferences = AppPreferences()
+        let emptySystem = SystemShortcuts()
+        #expect(preferences.talkShortcut.display == "⌥Space")
+        #expect(preferences.typeShortcut.display == "⌥⇧Space")
+        #expect(preferences.dictateShortcut.display == "⌥D")
+
+        // Each slot accepts its own shortcut.
+        #expect(ShortcutCheck.problem(.talk, slot: .talk, in: preferences, system: emptySystem) { true } == nil)
+        #expect(ShortcutCheck.problem(.type, slot: .type, in: preferences, system: emptySystem) { true } == nil)
+        #expect(ShortcutCheck.problem(.dictate, slot: .dictate, in: preferences, system: emptySystem) { true } == nil)
+
+        // Dictate collides with Talk (⌥Space) and Type (⌥⇧Space).
+        #expect(ShortcutCheck.problem(.talk, slot: .dictate, in: preferences, system: emptySystem) { true }
+                == "⌥Space is already the Talk shortcut.")
+        #expect(ShortcutCheck.problem(.type, slot: .dictate, in: preferences, system: emptySystem) { true }
+                == "⌥⇧Space is already the Type shortcut.")
+
+        // Talk and Type both collide with Dictate (⌥D).
+        #expect(ShortcutCheck.problem(.dictate, slot: .talk, in: preferences, system: emptySystem) { true }
+                == "⌥D is already the Dictate shortcut.")
+        #expect(ShortcutCheck.problem(.dictate, slot: .type, in: preferences, system: emptySystem) { true }
+                == "⌥D is already the Dictate shortcut.")
+
+        // An unused shortcut with ⌃/⌥ is allowed for Dictate; Escape is still refused.
+        let freeK = Shortcut(keyCode: 40, modifiers: Shortcut.Modifier.control | Shortcut.Modifier.option, key: "K")
+        #expect(ShortcutCheck.problem(freeK, slot: .dictate, in: preferences, system: emptySystem) { true } == nil)
+        let escape = Shortcut(keyCode: 53, modifiers: Shortcut.Modifier.option, key: "Esc")
+        #expect(ShortcutCheck.problem(escape, slot: .dictate, in: preferences, system: emptySystem) { true }
+                == "Escape is for stopping a task. Pick another key.")
+    }
+
+    @Test func effectiveSpeechEnginePrefersLocalWhenSelectedOrWhenElevenLabsKeyIsAbsent() {
+        var preferences = AppPreferences()
+
+        // Explicit offline mode always resolves to `.local`.
+        preferences.speechEngine = .local
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: true, hasInstalledLocalModel: true) == .local)
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: true, hasInstalledLocalModel: false) == .local)
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: false, hasInstalledLocalModel: true) == .local)
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: false, hasInstalledLocalModel: false) == .local)
+
+        // Cloud mode uses ElevenLabs when a key is configured, and automatically falls back to `.local` when absent
+        // and an on-device model is installed.
+        preferences.speechEngine = .elevenLabs
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: true, hasInstalledLocalModel: false) == .elevenLabs)
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: true, hasInstalledLocalModel: true) == .elevenLabs)
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: false, hasInstalledLocalModel: true) == .local)
+        #expect(preferences.effectiveSpeechEngine(hasElevenLabsKey: false, hasInstalledLocalModel: false) == .elevenLabs)
+    }
+
+    @Test func dictatePressedAndReleasedSupportHoldToDictateAndTapToToggle() throws {
+        let suite = "superdive.tests.dictate.hud.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = SettingsStore(defaults: defaults)
+        let session = DictateTestSession()
+        let hud = HUDModel(session: session, settings: settings)
+        hud.endTyping = { _ in }
+
+        // 1. Hold-to-dictate: holding longer than TalkHold.threshold finishes dictation on release.
+        let t0 = ContinuousClock.now
+        hud.dictatePressed(at: t0)
+        #expect(session.calls == ["startDictation"])
+        #expect(hud.isDictating)
+        #expect(hud.phase == .listening)
+        #expect(hud.stripText == "Dictating…")
+
+        hud.dictateReleased(at: t0 + .milliseconds(850))
+        #expect(session.calls == ["startDictation", "stopDictation"])
+        #expect(!hud.isDictating)
+
+        // 2. Tap-to-toggle: quick release keeps dictation live until Dictate is pressed a second time.
+        session.calls.removeAll()
+        let t1 = t0 + .seconds(5)
+        hud.dictatePressed(at: t1)
+        hud.dictateReleased(at: t1 + .milliseconds(120))
+        #expect(session.calls == ["startDictation"], "a quick tap leaves dictation live")
+        #expect(hud.isDictating)
+
+        hud.dictatePressed(at: t1 + .seconds(2))
+        #expect(session.calls == ["startDictation", "stopDictation"], "the second press finishes dictation")
+        #expect(!hud.isDictating)
+
+        hud.dictateReleased(at: t1 + .seconds(3))
+        #expect(session.calls == ["startDictation", "stopDictation"], "releasing the second press does nothing more")
+
+        // 3. Stopping while held disarms the hold so a subsequent release never calls stopDictation again.
+        session.calls.removeAll()
+        let t2 = t1 + .seconds(10)
+        hud.dictatePressed(at: t2)
+        hud.stop()
+        #expect(!hud.isDictating)
+        hud.dictateReleased(at: t2 + .seconds(2))
+        #expect(session.calls == ["startDictation", "stop"])
+    }
+}

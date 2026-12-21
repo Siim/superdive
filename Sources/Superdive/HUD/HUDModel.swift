@@ -342,6 +342,8 @@ final class HUDModel {
     @ObservationIgnored private var lastRequest: String?
     /// Hold to talk (`talkPressed`, `talkReleased`).
     @ObservationIgnored private var talkHold = TalkHold()
+    /// Hold to dictate (`dictatePressed`, `dictateReleased`).
+    @ObservationIgnored private var dictateHold = TalkHold()
     /// The session's `tasksStarted` when this HUD last saw a new task's first state. While the session is ahead of it,
     /// a request is on its way to the Pilot and the HUD shows Planning.
     private var tasksSeen = 0
@@ -419,7 +421,11 @@ final class HUDModel {
     /// A request went to the session (spoken or typed) and its task's first state hasn't arrived yet.
     var isStartingTask: Bool { (submitting || session.tasksStarted != tasksSeen) && !isTaskActive }
 
+    /// Direct dictation into the active text field is live.
+    var isDictating: Bool { session.isDictating }
+
     var phase: HUDPhase {
+        if session.isDictating { return .listening }
         if session.micLive, !session.micStaysOpen { return .listening }
         if isComposing, !isTaskActive { return .composing }
         // From the mic closing (or the text field) to the task's first state: Planning, not a blink of nothing.
@@ -471,7 +477,7 @@ final class HUDModel {
         case .planning, .acting, .waiting, .paused, .teach:
             return planExpanded || isComposing ? .plan : nil
         case .listening:
-            return isTaskActive && planExpanded ? .plan : nil
+            return !session.isDictating && isTaskActive && planExpanded ? .plan : nil
         case .hidden, .idle, .composing, .stopped:
             return nil
         }
@@ -530,7 +536,7 @@ final class HUDModel {
     }
 
     private var canCloseSession: Bool {
-        !isTaskActive && !isStartingTask && !session.micLive && !session.hasTask && !isComposing
+        !isTaskActive && !isStartingTask && !session.micLive && !session.isDictating && !session.hasTask && !isComposing
     }
 
     /// A new request is being given (listening, or the text field, with no task): the panel follows the pointer to its
@@ -559,6 +565,8 @@ final class HUDModel {
         if hasBanner { return HUDMetrics.taskWidth }
         switch phase {
         case .composing, .hidden, .idle: return HUDMetrics.stripWidth
+        case .listening where isDictating:
+            return HUDMetrics.stripWidth
         case .listening where !isTaskActive && taskPhase != .done && taskPhase != .failed && taskPhase != .stopped:
             return HUDMetrics.stripWidth
         default: return HUDMetrics.taskWidth
@@ -617,6 +625,9 @@ final class HUDModel {
             return session.notice ?? HUDCopy.controlComputer
         case .listening:
             let words = session.partialTranscript
+            if session.isDictating {
+                return words.isEmpty ? (session.notice ?? "Dictating…") : words
+            }
             if isTaskActive { return words.isEmpty ? HUDCopy.correctionPrompt : words }
             // The open mic's notice (no network for a moment) shows until words come.
             return words.isEmpty ? (session.notice ?? HUDCopy.listening) : words
@@ -648,10 +659,17 @@ final class HUDModel {
         }
     }
 
-    /// What the listening strip shows: its lead (the correction prompt during a task, otherwise "Listening…", or the open
-    /// mic's notice until words come, as on `stripText`) and the words being said. `isNotice`: the lead is a notice.
+    /// What the listening strip shows: its lead ("Dictating…" during direct dictation, the correction prompt during a
+    /// task, otherwise "Listening…", or a notice until words come, as on `stripText`) and the words being said.
+    /// `isNotice`: the lead is a notice.
     var listeningLine: (lead: String, words: String, isNotice: Bool) {
         let words = session.partialTranscript
+        if session.isDictating {
+            if words.isEmpty, let notice = session.notice {
+                return (notice, words, true)
+            }
+            return ("Dictating…", words, false)
+        }
         if isTaskActive { return (HUDCopy.correctionPrompt, words, false) }
         if words.isEmpty, let notice = session.notice {
             return (notice, words, true)
@@ -992,6 +1010,7 @@ final class HUDModel {
         if hasHeldReview { hasHeldReview = false }
         clearReview()
         cancelSubmitting()
+        dictateHold = TalkHold()
         if isComposing { cancelComposing() }
         session.stop()
     }
@@ -1188,6 +1207,45 @@ final class HUDModel {
         stopListeningAndSend()
     }
 
+    /// Direct dictation toggle: stops any spoken reply, then finishes active dictation or starts dictating into the
+    /// active text field.
+    func dictate() {
+        session.stopSpeaking()
+        if session.isDictating {
+            dictateHold = TalkHold()
+            session.stopDictation()
+        } else {
+            startDictatingFromHUD()
+        }
+    }
+
+    /// The Dictate shortcut went down at `now`: finishes active dictation and resets the hold, or starts dictation
+    /// and arms hold-to-dictate.
+    func dictatePressed(at now: ContinuousClock.Instant = .now) {
+        session.stopSpeaking()
+        if session.isDictating {
+            dictateHold.pressed(at: now, holds: false)
+            session.stopDictation()
+        } else {
+            startDictatingFromHUD()
+            dictateHold.pressed(at: now, holds: true)
+        }
+    }
+
+    /// The Dictate shortcut came up at `now`: after a hold, finishes dictation; a quick tap leaves dictation live until
+    /// Dictate is pressed again.
+    func dictateReleased(at now: ContinuousClock.Instant = .now) {
+        guard dictateHold.released(at: now), session.isDictating else { return }
+        session.stopDictation()
+    }
+
+    private func startDictatingFromHUD() {
+        if isComposing { cancelComposing() }
+        if !isTaskActive, !dismissed { dismiss() }
+        if !sessionOpen { sessionOpen = true }
+        session.startDictation()
+    }
+
     /// The Talk shortcut and the mic buttons. Pressed again, it commits what is still in flight, never drops it, and
     /// never minimizes or restores the panel (that is the hover X and a click on the orb). Listening that starts from
     /// the orb stays in the orb until words come.
@@ -1326,7 +1384,7 @@ final class HUDModel {
         if !sessionOpen { sessionOpen = true }
         restore()
         guard sender == Self.dockBundleID else { return true }
-        guard !session.micLive, !isTaskActive, !isStartingTask, !session.hasTask, !isComposing else { return true }
+        guard !session.micLive, !session.isDictating, !isTaskActive, !isStartingTask, !session.hasTask, !isComposing else { return true }
         toggleListening()
         return true
     }
@@ -1345,9 +1403,14 @@ final class HUDModel {
         session.startListening()
     }
 
-    /// The meter: stop listening, and send what was being said.
+    /// The meter: stop listening, and send what was being said (or finish direct dictation).
     func stopListeningAndSend() {
-        session.stopListening()
+        if session.isDictating {
+            dictateHold = TalkHold()
+            session.stopDictation()
+        } else {
+            session.stopListening()
+        }
     }
 
     /// Command-D: from the text field to voice, or from voice to the text field. The draft and what was said but not
@@ -1464,7 +1527,7 @@ final class HUDModel {
         if hadDraft { draft = "" }
         let outcome = composeEscape.press(hasDraft: hadDraft, at: now)
         if outcome == .stop {
-            if isTaskActive || session.hasTask || session.micLive || session.checkingSentences {
+            if isTaskActive || session.hasTask || session.micLive || session.isDictating || session.checkingSentences {
                 stop()
             } else {
                 cancelComposing()
@@ -1533,6 +1596,7 @@ final class HUDModel {
 
     /// The session stopped (e.g. Escape twice from the event tap): close an open compose field or pending submission.
     private func sessionStopped() {
+        dictateHold = TalkHold()
         cancelSubmitting()
         if isComposing { cancelComposing() }
     }
@@ -1574,7 +1638,7 @@ final class HUDModel {
         lastAnnounced = phase
         switch phase {
         case .hidden, .idle, .composing, .needsYou: break
-        case .listening: Announcer.announce(isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening)
+        case .listening: Announcer.announce(isDictating ? "Dictating…" : (isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening))
         case .acting: Announcer.announce("Acting. \(stripText(for: phase))")
         case .teach: Announcer.announce(HUDCopy.teach(stripText(for: phase)))
         case .paused: Announcer.announce("Paused. \(hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)")

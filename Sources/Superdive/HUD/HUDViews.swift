@@ -290,14 +290,15 @@ struct HUDStrip: View {
         case .idle:
             FacetGlyph(seam: 0.9).fill(HUDColor.foreground).frame(width: 10, height: 13).accessibilityHidden(true)
         case .listening:
-            // The waveform is a button: stop listening and send what was being said.
+            // The waveform is a button: stop listening and send what was being said (or finish direct dictation).
             Button { model.stopListeningAndSend() } label: {
-                MicMeter(level: model.session.micLevel, streaming: model.session.micStreaming || !model.openMic)
+                MicMeter(level: model.session.micLevel,
+                         streaming: model.isDictating || model.session.micStreaming || !model.openMic)
             }
             .buttonStyle(.plain)
-            .help("Stop listening and send")
-            .accessibilityLabel("Stop listening and send")
-            .accessibilityValue(model.session.micStreaming ? "Hearing you" : "Listening")
+            .help(model.isDictating ? "Finish dictation" : "Stop listening and send")
+            .accessibilityLabel(model.isDictating ? "Finish dictation" : "Stop listening and send")
+            .accessibilityValue(model.isDictating ? "Dictating" : (model.session.micStreaming ? "Hearing you" : "Listening"))
         case .planning: StatusDot(color: HUDColor.accent, breathing: true)
         case .acting: StatusDot(color: HUDColor.accent)
         case .waiting: StatusDot(color: HUDColor.idle, breathing: true)
@@ -378,8 +379,10 @@ struct HUDStrip: View {
 
     private var showsVoiceReplyButton: Bool {
         switch model.phase {
-        case .idle, .listening, .planning, .acting, .waiting, .paused, .done, .stopped:
+        case .idle, .planning, .acting, .waiting, .paused, .done, .stopped:
             true
+        case .listening:
+            !model.isDictating
         case .hidden, .composing, .needsYou, .teach, .failed:
             false
         }
@@ -532,19 +535,57 @@ struct StripLine: View {
                     }
                 }
             case .listening:
-                // "Listening…" plus the live transcript, its end kept in view; a notice stands out until words come.
+                // "Listening…" (or luminous sky "Dictating…" in pure dictation mode) plus the live transcript, its
+                // end kept in view; a notice stands out until words come.
                 let line = model.listeningLine
                 let transcript = line.words
-                HStack(spacing: 6) {
-                    Text(line.lead)
-                        .foregroundStyle(line.isNotice ? HUDColor.warn : HUDColor.muted)
-                        .lineLimit(1).truncationMode(.tail)
-                        .fixedSize(horizontal: !transcript.isEmpty, vertical: false)
-                    if !transcript.isEmpty {
-                        Text(transcript)
-                            .foregroundStyle(HUDColor.foreground)
-                            .lineLimit(1)
-                            .truncationMode(.head)
+                if model.isDictating {
+                    HStack(spacing: 6) {
+                        if transcript.isEmpty {
+                            if line.isNotice {
+                                Text(line.lead)
+                                    .foregroundStyle(HUDColor.warn)
+                                    .lineLimit(1).truncationMode(.tail)
+                            } else {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "text.cursor")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(HUDColor.luminousSky)
+                                        .accessibilityHidden(true)
+                                    Text(line.lead)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(HUDColor.luminousSky)
+                                        .lineLimit(1).truncationMode(.tail)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule(style: .continuous).fill(HUDColor.luminousSky.opacity(0.14)))
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(HUDColor.luminousSky.opacity(0.32), lineWidth: 0.75)
+                                )
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                        } else {
+                            StatusDot(color: HUDColor.luminousSky, breathing: true)
+                            Text(transcript)
+                                .foregroundStyle(HUDColor.foreground)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Text(line.lead)
+                            .foregroundStyle(line.isNotice ? HUDColor.warn : HUDColor.muted)
+                            .lineLimit(1).truncationMode(.tail)
+                            .fixedSize(horizontal: !transcript.isEmpty, vertical: false)
+                        if !transcript.isEmpty {
+                            Text(transcript)
+                                .foregroundStyle(HUDColor.foreground)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                        }
                     }
                 }
             case .needsYou:

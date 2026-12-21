@@ -61,8 +61,12 @@ struct SystemShortcuts: Equatable, Sendable {
     }
 }
 
-/// Why a shortcut can't be used for Talk or Type, for the recorders in Setup and Settings.
+/// Why a shortcut can't be used for Talk, Type or Dictate, for the recorders in Setup and Settings.
 enum ShortcutCheck {
+    enum Slot: Equatable, Sendable {
+        case talk, type, dictate
+    }
+
     static let systemSettingsPlace = "System Settings › Keyboard › Keyboard Shortcuts"
 
     /// ⌘ (or ⌘⇧) without ⌃ or ⌥: where apps keep their menu commands (⌘V, ⌘C, ⌘W, ⌘Q, ⌘⇧Z…). macOS doesn't list
@@ -72,17 +76,19 @@ enum ShortcutCheck {
             && shortcut.modifiers & (Shortcut.Modifier.control | Shortcut.Modifier.option) == 0
     }
 
-    /// Nil when `shortcut` can be used. `other` is the other slot's shortcut and `otherName` its name ("Type"),
+    /// Nil when `shortcut` can be used. `others` are the other slots' shortcuts and names (e.g. `("Type")`),
     /// `system` what macOS has on (this Mac's list unless given), and `isFree` whether another app holds it (tried
     /// last, as it registers it briefly).
-    static func problem(_ shortcut: Shortcut, other: Shortcut, otherName: String,
+    static func problem(_ shortcut: Shortcut, others: [(Shortcut, String)],
                         system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
         // The takeover filter knows Escape by its key alone: with any modifiers it would still arm or make the stop.
         if shortcut.keyCode == UInt32(kVK_Escape) { return "Escape is for stopping a task. Pick another key." }
-        // The same keys, whatever the label (a keyboard layout names a key differently): both registrations are off
+        // The same keys, whatever the label (a keyboard layout names a key differently): all registrations are off
         // while recording, so trying to register it can't tell.
-        if shortcut.keyCode == other.keyCode, shortcut.modifiers == other.modifiers {
-            return "\(shortcut.display) is already the \(otherName) shortcut."
+        for (other, otherName) in others {
+            if shortcut.keyCode == other.keyCode, shortcut.modifiers == other.modifiers {
+                return "\(shortcut.display) is already the \(otherName) shortcut."
+            }
         }
         if system.holds(shortcut) {
             return "\(shortcut.display) is a macOS shortcut. Pick another, or turn it off in \(systemSettingsPlace)."
@@ -91,11 +97,32 @@ enum ShortcutCheck {
         return isFree() ? nil : "\(shortcut.display) is taken by another app."
     }
 
-    /// The check Setup and Settings run for the Talk shortcut (`talk`) or the Type one: the other slot's keys are
+    /// Nil when `shortcut` can be used. `other` is the other slot's shortcut and `otherName` its name ("Type"),
+    /// `system` what macOS has on (this Mac's list unless given), and `isFree` whether another app holds it (tried
+    /// last, as it registers it briefly).
+    static func problem(_ shortcut: Shortcut, other: Shortcut, otherName: String,
+                        system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
+        problem(shortcut, others: [(other, otherName)], system: system, isFree: isFree)
+    }
+
+    /// The check Setup and Settings run for `slot`: the other slots' keys are `preferences`' own.
+    static func problem(_ shortcut: Shortcut, slot: Slot, in preferences: AppPreferences,
+                        system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
+        let others: [(Shortcut, String)] = switch slot {
+        case .talk:
+            [(preferences.typeShortcut, "Type"), (preferences.dictateShortcut, "Dictate")]
+        case .type:
+            [(preferences.talkShortcut, "Talk"), (preferences.dictateShortcut, "Dictate")]
+        case .dictate:
+            [(preferences.talkShortcut, "Talk"), (preferences.typeShortcut, "Type")]
+        }
+        return problem(shortcut, others: others, system: system, isFree: isFree)
+    }
+
+    /// The check Setup and Settings run for the Talk shortcut (`talk`) or the Type one: the other slots' keys are
     /// `preferences`' own.
     static func problem(_ shortcut: Shortcut, talk: Bool, in preferences: AppPreferences,
                         system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
-        problem(shortcut, other: talk ? preferences.typeShortcut : preferences.talkShortcut,
-                otherName: talk ? "Type" : "Talk", system: system, isFree: isFree)
+        problem(shortcut, slot: talk ? .talk : .type, in: preferences, system: system, isFree: isFree)
     }
 }

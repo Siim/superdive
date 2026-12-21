@@ -93,8 +93,10 @@ struct AppSource {
     @Test func bothShortcutPickersUseTheSharedCheck() throws {
         let model = try AppSource("Sources/Superdive/AppModel.swift")
         let check = try #require(model.body(of: "func shortcutProblem("))
-        #expect(check.contains("ShortcutCheck.problem(shortcut, talk: slot == .talk, in: settings.app)"))
+        #expect(check.contains("ShortcutCheck.problem(shortcut, slot:"))
         #expect(check.contains("HotKeyCenter.shared.isAvailable(shortcut, ignoring: slot)"))
+        let dictate = try #require(model.body(of: "func dictate()"), "no func dictate()")
+        #expect(AppSource.calls("ShortcutRecording.end()", before: ["hud.", "session."], in: dictate))
         for function in ["func showSetup()", "func showSettings()"] {
             #expect(try #require(model.body(of: function)).contains("self?.shortcutProblem($0, for: $1)"), "\(function)")
         }
@@ -110,6 +112,7 @@ struct AppSource {
             .components(separatedBy: "case .voice:").first)
         #expect(shortcuts.contains("shortcut: $settings.app.talkShortcut, problem: { shortcutProblem($0, .talk) }"))
         #expect(shortcuts.contains("shortcut: $settings.app.typeShortcut, problem: { shortcutProblem($0, .type) }"))
+        #expect(shortcuts.contains("shortcut: $settings.app.dictateShortcut, problem: { shortcutProblem($0, .dictate) }"))
         #expect(try #require(setup.body(of: "struct ShortcutSetupRow: View")).contains("ShortcutRecorder("))
     }
 

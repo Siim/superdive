@@ -13,6 +13,8 @@ struct SetupView: View {
     var visionState = LocalVisionUIState()
     /// Opens the startup Vision Model download assistant window.
     var openVisionSetup: () -> Void = {}
+    /// Live state of on-device speech recognition models (Superscribe Lite / sherpa-onnx).
+    var speechState = LocalSpeechUIState()
     /// Why a shortcut can't be used for a slot (the same check as Settings), or nil.
     let shortcutProblem: (Shortcut, HotKeyCenter.Slot) -> String?
     let recordingShortcut: (Bool) -> Void
@@ -38,7 +40,7 @@ struct SetupView: View {
         }
         .frame(width: 480)
         .frame(maxHeight: .infinity)
-        .onAppear { permissions.refresh(); permissions.startPolling(); keys.reload() }
+        .onAppear { permissions.refresh(); permissions.startPolling(); keys.reload(); speechState.refresh() }
         .onDisappear { permissions.stopPolling() }
     }
 
@@ -70,6 +72,10 @@ struct SetupView: View {
             ShortcutSetupRow(title: "Type", detail: SetupCopy.typeDetail, symbol: "keyboard",
                              shortcut: $settings.app.typeShortcut, problem: { shortcutProblem($0, .type) },
                              onRecording: recordingShortcut)
+            Divider()
+            ShortcutSetupRow(title: "Dictate", detail: SetupCopy.dictateDetail, symbol: "text.cursor",
+                             shortcut: $settings.app.dictateShortcut, problem: { shortcutProblem($0, .dictate) },
+                             onRecording: recordingShortcut)
         case .voice:
             // U7: the microphone and ElevenLabs wait until voice is used; Superdive asks for them then.
             ForEach(Permission.setupRows.filter { !$0.isRequired }, id: \.self) { permission in
@@ -78,6 +84,8 @@ struct SetupView: View {
                 }
                 Divider()
             }
+            SetupLocalSpeechRow(settings: settings, speechState: speechState)
+            Divider()
             ForEach(KeyKind.allCases.filter(\.isVoiceKey), id: \.self) { kind in
                 KeyRow(kind: kind, entry: keys.entry(kind), keys: keys)
             }

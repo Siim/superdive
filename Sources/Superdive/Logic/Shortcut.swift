@@ -18,11 +18,14 @@ struct Shortcut: Codable, Equatable, Hashable, Sendable {
     }
 
     static let spaceKeyCode: UInt32 = 49
+    static let dictateKeyCode: UInt32 = 2
 
     /// ⌥Space: start or stop listening, or stop a running task.
     static let talk = Shortcut(keyCode: spaceKeyCode, modifiers: Modifier.option, key: "Space")
     /// ⌥⇧Space: open the HUD's text field.
     static let type = Shortcut(keyCode: spaceKeyCode, modifiers: Modifier.option | Modifier.shift, key: "Space")
+    /// ⌥D: hold to dictate, or tap to start and finish dictation straight into the active text field.
+    static let dictate = Shortcut(keyCode: dictateKeyCode, modifiers: Modifier.option, key: "D")
 
     /// "⌥⇧Space", modifiers in the macOS order ⌃⌥⇧⌘.
     var display: String {

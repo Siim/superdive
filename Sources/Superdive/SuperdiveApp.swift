@@ -74,6 +74,8 @@ struct MenuContent: View {
             .keyboardShortcut(app.settings.app.talkShortcut.keyboardShortcut)
         Button(AppMenuItem.type.title) { app.type() }
             .keyboardShortcut(app.settings.app.typeShortcut.keyboardShortcut)
+        Button("Dictate") { app.dictate() }
+            .keyboardShortcut(app.settings.app.dictateShortcut.keyboardShortcut)
         if app.session.isSensing {
             Divider()
             if app.session.micLive {

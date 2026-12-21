@@ -28,6 +28,8 @@ struct SettingsView: View {
     var onWarmUpVision: @MainActor () -> Void = {}
     var onDetectOllama: @MainActor () -> Void = {}
     var onOpenVisionDownloadAssistant: @MainActor () -> Void = {}
+    /// Live observable state for on-device speech recognition models (Superscribe Lite / sherpa-onnx).
+    var speechState = LocalSpeechUIState()
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
@@ -70,6 +72,7 @@ struct SettingsView: View {
         .frame(maxHeight: .infinity)
         .onAppear {
             t3Paired = T3CodeTokenStore().hasToken
+            speechState.refresh()
             Task { await settings.reloadMemory() }
         }
     }
@@ -539,6 +542,7 @@ struct SettingsView: View {
 
     private var listeningSection: some View {
         Section {
+            LocalSpeechControls(settings: settings, speechState: speechState)
             Picker("Voice", selection: $settings.app.voiceMode) {
                 ForEach(VoiceMode.allCases, id: \.self) { Text($0.label).tag($0) }
             }
@@ -970,6 +974,10 @@ struct SettingsView: View {
             LabeledContent("Type") {
                 ShortcutRecorder(title: "Type", shortcut: $settings.app.typeShortcut,
                                  problem: { shortcutProblem($0, .type) }, onRecording: recordingShortcut)
+            }
+            LabeledContent("Dictate") {
+                ShortcutRecorder(title: "Dictate", shortcut: $settings.app.dictateShortcut,
+                                 problem: { shortcutProblem($0, .dictate) }, onRecording: recordingShortcut)
             }
             Text(SetupCopy.shortcutRoles)
                 .font(.caption)

@@ -11,8 +11,8 @@ enum SetupCopy {
     static let keys = "Keys you paste are kept in your Keychain, never in files. The superdive command-line tool reads "
         + "the same keys."
 
-    static let voice = "Only to talk to Superdive or let it hear your computer's audio. You can skip this: Superdive "
-        + "asks the first time you use voice."
+    static let voice = "Talk, dictate, or let Superdive hear your computer's audio. Use a free on-device streaming "
+        + "model (no API key needed) or ElevenLabs cloud — you can skip this and set it up later."
 
     /// G23: under the app icon in a permission row, when Superdive may be missing from that list.
     static let dragHint = "Not in the list? Drag this icon into it, or click + there and choose Superdive."
@@ -21,11 +21,12 @@ enum SetupCopy {
     static let outsideApp = "Superdive is running outside Superdive.app, so macOS asks for this for the app that "
         + "started it, such as Terminal. Build the app with scripts/bundle.sh to give Superdive its own entry."
 
-    /// What the two shortcuts do, also Settings' Shortcuts footnote. Decided (#22, #23): the open mic is the default,
+    /// What the shortcuts do, also Settings' Shortcuts footnote. Decided (#22, #23): the open mic is the default,
     /// where Talk mutes or unmutes it; with push to talk (Settings › Voice) a second press, or letting go after holding
     /// it, sends. Talk never stops a task in any mode, and stopping is Escape twice or Stop.
     static let shortcutRoles = "Talk opens the mic, and mutes or unmutes it. With push to talk, Talk starts listening, "
         + "and a second press, or letting go after holding it, sends what you said at once. Type opens the text field. "
+        + "Dictate types your speech straight into the active text field — hold while speaking, or tap to start and finish. "
         + "To stop a task, press Escape twice or Stop."
 
     static let shortcuts = shortcutRoles + " Pick keys that no other app or macOS shortcut uses, with ⌃ or ⌥ in "
@@ -34,6 +35,7 @@ enum SetupCopy {
     static let talkDetail = "Talk to Superdive. It mutes or unmutes the open mic; with push to talk, press it again "
         + "to send at once."
     static let typeDetail = "Type a request or a correction instead."
+    static let dictateDetail = "Dictate straight into the active text field — hold while speaking, or tap to start and finish."
 
     /// U8: who gets what, before first use.
     static let privacy = "While a task runs, screen frames go to Jev (TypeSafe) to find controls and check each step; "

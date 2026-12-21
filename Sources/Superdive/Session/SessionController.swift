@@ -25,6 +25,8 @@ protocol SessionController: AnyObject {
     var micStaysOpen: Bool { get }
     /// Speech is being streamed to ElevenLabs now (the open mic sends nothing while nobody speaks).
     var micStreaming: Bool { get }
+    /// Direct dictation into the active text field is live (`startDictation` / `stopDictation`).
+    var isDictating: Bool { get }
     var screenObserved: Bool { get }
     var computerAudioOn: Bool { get }
     /// Total transmitted Scribe audio seconds (microphone + computer audio) in this session.
@@ -54,6 +56,10 @@ protocol SessionController: AnyObject {
     /// Closes the mic once the words still in flight are committed, and submits that sentence. Partial text is never
     /// submitted.
     func stopListening()
+    /// Opens the mic for direct dictation into the active text field (never runs an agent task).
+    func startDictation()
+    /// Finishes direct dictation once words in flight are committed.
+    func stopDictation()
     /// The open mic's mute: closes the microphone (dropping words in flight) or opens it again. A running task carries on.
     func setMicMuted(_ muted: Bool)
     /// Voice to typing: closes the mic and hands over what was said but not committed (with any draft carried into
@@ -126,10 +132,14 @@ extension SessionController {
     var foregroundRequest: ForegroundRequest? { nil }
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
+    var isDictating: Bool { false }
     var scribeSeconds: Double { 0 }
     var isSpeakingReply: Bool { false }
 
     func submit(_ request: String, origin: RequestOrigin) { submit(request) }
+
+    func startDictation() {}
+    func stopDictation() {}
 
     func setMicMuted(_ muted: Bool) {
         if muted { stop() } else { startListening() }

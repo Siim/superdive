@@ -12,6 +12,8 @@ final class HotKeyCenter {
         case type = 2
         /// Command-D, registered only while the mic is live (G16).
         case switchMode = 3
+        /// Direct dictation into the active text field.
+        case dictate = 4
     }
 
     private var refs: [Slot: EventHotKeyRef] = [:]

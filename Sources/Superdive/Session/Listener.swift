@@ -10,6 +10,7 @@ import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.ScribeErrorKind
 import struct SuperdiveCore.SoundTriggerEngine
 import struct SuperdiveCore.SoundTriggerMatch
+import enum SuperdiveCore.SpeechEngine
 import enum SuperdiveCore.TranscriptEvent
 import enum SuperdiveCore.VoiceMode
 
@@ -39,13 +40,15 @@ final class Listener {
 
     /// The open mic is speaking to ElevenLabs now (nothing is sent while nobody speaks).
     private(set) var streaming = false
+    /// True while a dictation session (`startDictation`) is active.
+    private(set) var dictating = false
     /// Total transmitted Scribe audio seconds (microphone + computer audio) in this session.
     private(set) var scribeSeconds: Double = 0
 
     var micLive: Bool { state.micLive }
     var partialTranscript: String { state.partial }
-    /// The live session is the open mic.
-    var staysOpen: Bool { state.micLive && state.staysOpen }
+    /// The live session is the open mic (never true during dedicated Dictate mode).
+    var staysOpen: Bool { state.micLive && state.staysOpen && !dictating }
     /// The voice mode the next Talk opens, or the live session's.
     var mode: VoiceMode { state.micLive ? sessionMode : settings.app.voiceMode }
 
@@ -54,6 +57,9 @@ final class Listener {
     /// committed it (`ListenState.Heard`). `mode`: the voice mode of the session that heard it, which a sentence committed
     /// as that session closes still goes by (Settings may say otherwise by now).
     @ObservationIgnored var onSentence: (_ sentence: String, _ explicit: Bool, _ mode: VoiceMode) -> Void = { _, _, _ in }
+    /// A committed dictation segment to insert directly into the focused text field (never routed as an agent command).
+    /// `isFinal` is `true` when this commit also ends the dictation session (user released/toggled Dictate).
+    @ObservationIgnored var onDictation: (_ text: String, _ isFinal: Bool) -> Void = { _, _ in }
     /// The open mic's words showing went without a commit (echo, a lost socket): nothing will run for them.
     @ObservationIgnored var onWordsLost: () -> Void = {}
     /// The first words of this Talk arrived (the first partial with text).
@@ -89,6 +95,7 @@ final class Listener {
     @ObservationIgnored private let keys: KeyStore
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let apps: any AppCatalog
+    @ObservationIgnored private let localModels: LocalSpeechModelManager
     @ObservationIgnored private var timer = SpeculationTimer()
     @ObservationIgnored private var steadyCheck: Task<Void, Never>?
     @ObservationIgnored private var steadyDeadline: ContinuousClock.Instant?
@@ -109,11 +116,13 @@ final class Listener {
     @ObservationIgnored private var soundEngine = SoundTriggerEngine()
     @ObservationIgnored private var soundTriggerSync: Task<Void, Never>?
 
-    init(ears: Ears, keys: KeyStore, settings: SettingsStore, apps: any AppCatalog = InstalledApps.shared) {
+    init(ears: Ears, keys: KeyStore, settings: SettingsStore, apps: any AppCatalog = InstalledApps.shared,
+         localModels: LocalSpeechModelManager = .shared) {
         self.ears = ears
         self.keys = keys
         self.settings = settings
         self.apps = apps
+        self.localModels = localModels
         soundEngine = SoundTriggerEngine(settings: settings.soundTriggers)
         // One reader for the app's lifetime: Ears keeps only the newest level.
         Task { [weak self, ears] in
@@ -129,7 +138,7 @@ final class Listener {
                 let transitionedToStreaming = previous == .armed && activity == .streaming
                 previous = activity
                 self.streaming = activity == .streaming
-                if transitionedToStreaming {
+                if transitionedToStreaming, !self.dictating {
                     self.onSpeechStart?()
                 }
             }
@@ -180,13 +189,40 @@ final class Listener {
 
     // MARK: Microphone
 
-    /// Talk: opens the mic. Returns the problem when voice can't start yet (no ElevenLabs key). Nothing happens while
-    /// the mic is already live.
+    private func speechAvailabilityProblem() -> VoiceProblem? {
+        let hasKey = keys.key(.elevenLabs) != nil
+        let hasLocal = localModels.hasAnyInstalledModel()
+        let engine = settings.app.effectiveSpeechEngine(hasElevenLabsKey: hasKey, hasInstalledLocalModel: hasLocal)
+        if engine == .local {
+            let primary = VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
+            let secondary = VoiceRouting.secondaryLanguages(
+                primarySetting: settings.app.voiceLanguage,
+                secondarySetting: settings.app.secondaryVoiceLanguage
+            ).first
+            guard localModels.installedModel(
+                forLanguage: primary,
+                secondary: secondary,
+                preferredModelID: settings.app.localSpeechModelID
+            ) != nil else {
+                return VoiceProblem(
+                    message: "No on-device speech model installed yet. Download one in Setup or Settings → Listening.",
+                    needsSetup: true
+                )
+            }
+            return nil
+        }
+        guard hasKey else { return .missingKey }
+        return nil
+    }
+
+    /// Talk: opens the mic. Returns the problem when voice can't start yet (no ElevenLabs key or no installed local
+    /// model). Nothing happens while the mic is already live.
     func start() -> VoiceProblem? {
         guard !state.micLive else { return nil }
-        guard keys.key(.elevenLabs) != nil else { return .missingKey }
+        if let problem = speechAvailabilityProblem() { return problem }
         sessionMode = settings.app.voiceMode
         guard let id = state.open(staysOpen: sessionMode.staysOpen) else { return nil }
+        dictating = false
         timer.reset()
         heardWords = false
         micLevel = 0
@@ -199,6 +235,31 @@ final class Listener {
         let mode = sessionMode
         Task { await listen(id, mode: mode) }
         return nil
+    }
+
+    /// How long toggle dictation stays open with complete silence before auto-finishing.
+    static let dictationIdleTimeout: Duration = .seconds(20)
+
+    /// Dictate: opens a continuous dictation mic session whose committed phrases stream directly to `onDictation`
+    /// without triggering agent speculation or commands, even across thinking pauses. Releasing or pressing Dictate
+    /// again flushes the final phrase and closes cleanly.
+    func startDictation() -> VoiceProblem? {
+        if let problem = speechAvailabilityProblem() { return problem }
+        if state.micLive { _ = stop() }
+        sessionMode = .pushToTalk
+        guard let id = state.open(staysOpen: true) else { return nil }
+        dictating = true
+        timer.reset()
+        heardWords = false
+        micLevel = 0
+        Task { await listen(id, mode: .pushToTalk, isDictation: true) }
+        return nil
+    }
+
+    /// Dictate again, or release a held Dictate shortcut: flushes pending audio and commits final text to `onDictation`.
+    func finishDictation() {
+        guard dictating else { return }
+        finish()
     }
 
     // MARK: Sound triggers
@@ -217,7 +278,7 @@ final class Listener {
     }
 
     private func handleSoundEvent(_ event: MicSoundEvent) {
-        guard micLive else { return }
+        guard micLive, !dictating else { return }
         let config = settings.soundTriggers
         soundEngine.update(rules: config.standingRules, isEnabled: config.soundTriggersEnabled)
         guard soundEngine.isActive, !isBusy() else { return }
@@ -258,6 +319,7 @@ final class Listener {
 
     /// Stop: closes the mic and drops what was said. Returns whether it was live.
     func stop() -> Bool {
+        dictating = false
         let id = state.session
         guard state.drop() else { return false }
         cancelSteadyCheck()
@@ -276,7 +338,7 @@ final class Listener {
         }
     }
 
-    private func listen(_ id: Int, mode: VoiceMode) async {
+    private func listen(_ id: Int, mode: VoiceMode, isDictation: Bool = false) async {
         let stream: AsyncStream<TranscriptEvent>
         do {
             // Turn prediction with a 1.5 s silence threshold, in the user's language (G7).
@@ -286,7 +348,7 @@ final class Listener {
                 secondarySetting: settings.app.secondaryVoiceLanguage
             )
             await ears.setListenConfig(config)
-            let keyterms = ScribeCodec.speechKeyterms(apps: await apps.appNames())
+            let keyterms = isDictation ? [] : ScribeCodec.speechKeyterms(apps: await apps.appNames())
             // Stopped or replaced meanwhile: a late `listen` would replace the newer session in Ears.
             guard state.session == id, state.micLive else { return }
             stream = try await ears.listen(keyterms: keyterms, preconnect: true)
@@ -303,6 +365,23 @@ final class Listener {
             let heard = state.take(event, from: id)
             if case .sentence(let sentence, let explicit) = heard {
                 cancelSteadyCheck()
+                if isDictation {
+                    let isFinal = !(state.session == id && state.micLive)
+                    if isFinal {
+                        dictating = false
+                        cancelSilenceCheck()
+                        micLevel = 0
+                    } else {
+                        timer.reset()
+                        heardWords = false
+                        lastWords = .now
+                    }
+                    onDictation(sentence, isFinal)
+                    if isFinal, state.session == id {
+                        await ears.stopListening(flush: false)
+                    }
+                    continue
+                }
                 if state.session == id, state.micLive {
                     // The open mic stays open: the next sentence is a new request, or a correction while a task runs.
                     timer.reset()
@@ -322,21 +401,25 @@ final class Listener {
                 cancelSteadyCheck()
                 timer.reset()
                 heardWords = false
-                onWordsLost()
+                if !isDictation {
+                    onWordsLost()
+                }
             }
             if case .error(let kind, let detail) = event, state.session == id, state.staysOpen,
                kind != .insufficientAudioActivity, !kind.needsUser {
                 onProblem(VoiceProblem(kind, detail: detail))
             } else if case .partial = event, state.session == id, state.phase == .live {
                 if !state.partial.isEmpty { lastWords = .now }
-                if !heardWords, !state.partial.isEmpty {
-                    heardWords = true
-                    onFirstWords()
+                if !isDictation {
+                    if !heardWords, !state.partial.isEmpty {
+                        heardWords = true
+                        onFirstWords()
+                    }
+                    if timer.heard(state.partial, at: .now) {
+                        onSpeculationContradicted()
+                    }
+                    scheduleSteadyCheck()
                 }
-                if timer.heard(state.partial, at: .now) {
-                    onSpeculationContradicted()
-                }
-                scheduleSteadyCheck()
             }
         }
         // Ears ended it for a reason Scribe didn't report (the key was removed meanwhile): that is how it ended.
@@ -346,6 +429,7 @@ final class Listener {
 
     private func end(_ ending: ListenState.Ending?) {
         guard let ending else { return }
+        dictating = false
         cancelSteadyCheck()
         cancelSilenceCheck()
         micLevel = 0
@@ -373,6 +457,14 @@ final class Listener {
     private func silenceDeadline(_ id: Int) -> ContinuousClock.Instant? {
         guard state.session == id, state.micLive else { return nil }
         if state.staysOpen {
+            if dictating {
+                let deadline = lastWords + Self.dictationIdleTimeout
+                guard ContinuousClock.now >= deadline else { return min(deadline, .now + .seconds(2)) }
+                guard state.idle(id) else { return nil }
+                cancelSteadyCheck()
+                closeMic(id, flush: true)
+                return nil
+            }
             // The open mic: a minute without anything said to Superdive, not counting the time a task acts. A task paused
             // or waiting on a review card doesn't hold it open: that could be for good.
             if keepsOpen() { lastAddressed = .now }
@@ -442,7 +534,7 @@ final class Listener {
             computerAudioOn = false
             return
         }
-        guard keys.key(.elevenLabs) != nil else { return computerAudioStopped(.missingKey) }
+        if let problem = speechAvailabilityProblem() { return computerAudioStopped(problem) }
         var config = await ears.overhearConfig
         config.model = settings.service.scribeModel
         await ears.setOverhearConfig(config)

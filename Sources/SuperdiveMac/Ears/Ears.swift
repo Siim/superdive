@@ -146,17 +146,51 @@ public actor Ears: Overhearing {
     }
 
     /// Real microphone (gated, with echo cancellation on the built-in speakers), ScreenCaptureKit system audio and
-    /// Scribe, with the ElevenLabs key from `keys`. `microphone` replaces the mic, e.g. with `FileAudioSource` for checks
-    /// without speakers. The mic channel is the open mic's: turn prediction with a 1.5 s silence threshold.
-    public static func live(keys: KeyStore = KeyStore(), settings: ServiceSettings = ServiceSettings(),
-                            languageCode: String? = nil,
-                            microphone: any AudioCaptureSource = MicrophoneSource()) -> Ears {
+    /// either ElevenLabs Scribe or on-device streaming ASR (`LocalStreamingSpeechSession`). `microphone` replaces the
+    /// mic, e.g. with `FileAudioSource` for checks without speakers. The mic channel is the open mic's: turn prediction
+    /// with a 1.5 s silence threshold.
+    public static func live(
+        keys: KeyStore = KeyStore(),
+        settings: ServiceSettings = ServiceSettings(),
+        languageCode: String? = nil,
+        microphone: any AudioCaptureSource = MicrophoneSource(),
+        speechEngine: @escaping @Sendable () -> SpeechEngine = { .elevenLabs },
+        localModelID: @escaping @Sendable () -> String = { "" },
+        secondaryLanguage: @escaping @Sendable () -> String? = { nil },
+        localModels: LocalSpeechModelManager = .shared
+    ) -> Ears {
         // Talk: a thinking pause ("open Notes … and make a note") must not end the request. Turn prediction commits a
         // finished one, and 1.5 s of silence the rest (0.5 s split it; measured in open-mic-neon.md). Talk again sends at once.
         Ears(microphone: microphone, computer: SystemAudioSource(),
              listenConfig: .openMic(model: settings.scribeModel, languageCode: languageCode),
              overhearConfig: ScribeConfig(model: settings.scribeModel, vadSilenceThresholdSecs: 0.8)) { config in
-            ScribeSession(config: config, apiKey: try keys.require(.elevenLabs))
+            let engine = speechEngine()
+            let resolvedSecondary = secondaryLanguage() ?? config.secondaryLanguages.first
+            let rawPreferredID = localModelID().trimmingCharacters(in: .whitespacesAndNewlines)
+            let preferredID = rawPreferredID.isEmpty ? nil : rawPreferredID
+
+            if engine == .local {
+                guard let installed = localModels.installedModel(
+                    forLanguage: config.languageCode,
+                    secondary: resolvedSecondary,
+                    preferredModelID: preferredID
+                ) else {
+                    throw SuperdiveError.scribe("No on-device speech model installed. Download one in Settings → Listening.")
+                }
+                return LocalStreamingSpeechSession(model: installed)
+            }
+
+            if let apiKey = keys.key(.elevenLabs) {
+                return ScribeSession(config: config, apiKey: apiKey)
+            }
+            if let installed = localModels.installedModel(
+                forLanguage: config.languageCode,
+                secondary: resolvedSecondary,
+                preferredModelID: preferredID
+            ) {
+                return LocalStreamingSpeechSession(model: installed)
+            }
+            return ScribeSession(config: config, apiKey: try keys.require(.elevenLabs))
         }
     }
 
@@ -534,7 +568,7 @@ public actor Ears: Overhearing {
             usageSink.yield(scribeUsage)
         }
         guard listening?.id == id else { return }
-        if sentBytes > 0 {
+        if sentBytes > 0 || (session is LocalStreamingSpeechSession && !chunk.isEmpty) {
             if listening?.sessionToken == token {
                 listening?.sentSinceCommit = true
                 listening?.lastSentIndex = index

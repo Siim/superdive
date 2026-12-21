@@ -540,7 +540,12 @@ struct G6LiveTypingAndGrammarTests {
             computer: deniedMic,
             makeSession: { _ in throw SuperdiveError.missingKey("ElevenLabs") }
         )
-        let listener = Listener(ears: deniedEars, keys: keys, settings: checkSettings)
+        let listener = Listener(
+            ears: deniedEars,
+            keys: keys,
+            settings: checkSettings,
+            localModels: LocalSpeechModelManager(root: checkTempDir)
+        )
         #expect(listener.start() == .missingKey)
         #expect(deniedMic.startCalls == 0)
         #expect(VoiceProblem(SuperdiveError.permission("Microphone")).needsSetup)
