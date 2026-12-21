@@ -76,7 +76,7 @@ Simple commands (*"open Safari"*, *"click Compose"*, *"scroll down"*, *"copy"*, 
 
 ## Staying in control
 
-- Move your mouse or press a key (one Escape alone only arms the stop): Superdive pauses at once and goes on only when you press Resume (or, if you turn it on in Settings, once you let go for a few seconds).
+- Move your mouse while it acts, or press a key (one Escape alone only arms the stop): Superdive pauses at once and goes on only when you press Resume (or, if you turn it on in Settings, once you let go for a few seconds).
 - Press Stop or Escape twice (within 1.0 seconds) to stop, at any moment. Talk never stops a task: with the open mic, the default voice mode, it mutes or unmutes; with push to talk it starts listening (during a task it pauses the task for a spoken correction) and, pressed again, sends what you said.
 - Sending, deleting, paying and posting show a review card as soon as the step is located. By default, first-plan cards count down for 5 seconds and go ahead unless you cancel; payments, new recipients, multi-item deletes, re-plans and sensitive apps always wait for your explicit OK ([Safety](docs/safety.md#review-rules)). In terminals, password managers and System Settings every click, key press and typed text waits for your explicit OK.
 - Settings › Staying in control has three choices: **Ask me every time**, **Count down, then go ahead** (the default) and **Never ask (fully automatic)**. Fully automatic skips every review card and bring-forward prompt, sensitive apps included; the hard refusals (shell commands that wipe folders, disk erase, admin commands, macOS's own password prompts) still apply. Use it only when you are watching.

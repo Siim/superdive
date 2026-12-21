@@ -53,6 +53,8 @@ public final class TakeoverMonitor: Sendable {
         var passiveInputAt: ContinuousClock.Instant?
         /// See `userInputAt`.
         var userInputAt: ContinuousClock.Instant?
+        /// See `userActedAt`.
+        var userActedAt: ContinuousClock.Instant?
         var brake: ActionBrake?
     }
 
@@ -155,6 +157,11 @@ public final class TakeoverMonitor: Sendable {
     /// When the user last gave any input, takeover or not, over the HUD included (`TakeoverFilter.lastUserInput`).
     public var userInputAt: ContinuousClock.Instant? {
         state.withLock { $0.userInputAt }
+    }
+
+    /// When the user last clicked, scrolled, dragged or pressed a key (`TakeoverFilter.lastUserAct`).
+    public var userActedAt: ContinuousClock.Instant? {
+        state.withLock { $0.userActedAt }
     }
 
     /// Engaged by every takeover, on the tap's thread before `onTakeover` runs: user input wins mid-action.
@@ -272,6 +279,7 @@ public final class TakeoverMonitor: Sendable {
             state.windowCache = WindowListCache()
             state.passiveInputAt = nil
             state.userInputAt = nil
+            state.userActedAt = nil
         }
         if running.withLock({ $0 != nil }) { return }
 
@@ -425,9 +433,11 @@ public final class TakeoverMonitor: Sendable {
                               now: ContinuousClock.Instant) -> (TakeoverFilter.Decision, Callback?) {
         let passiveBefore = state.filter.lastPassiveInput
         let inputBefore = state.filter.lastUserInput
+        let actBefore = state.filter.lastUserAct
         let decision = state.filter.handle(input, now: now)
         if state.filter.lastPassiveInput != passiveBefore { state.passiveInputAt = now }
         if state.filter.lastUserInput != inputBefore { state.userInputAt = now }
+        if state.filter.lastUserAct != actBefore { state.userActedAt = now }
         switch decision {
         case .ignore: return (decision, nil)
         case .takeover:

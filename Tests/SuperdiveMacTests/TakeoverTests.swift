@@ -228,6 +228,20 @@ import Testing
         #expect(filter.lastPassiveInput == 4.0)
     }
 
+    @Test func onlyClicksScrollsDragsAndKeysCountAsActing() {
+        var filter = TakeoverFilter()
+        filter.reset(anchor: .zero)
+        _ = filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 90, y: 90), time: 1))
+        _ = filter.handle(.init(kind: .flagsChanged, time: 2, flags: .maskAlternate))
+        #expect(filter.lastUserInput == 2 && filter.lastUserAct == nil)
+        for (time, kind) in [(3.0, TakeoverFilter.Kind.mouseDown), (4, .scroll), (5, .mouseDragged), (6, .keyDown(keyCode: 0, isRepeat: false))] {
+            _ = filter.handle(.init(kind: kind, location: CGPoint(x: 90, y: 90), time: time))
+            #expect(filter.lastUserAct == time && filter.lastUserInput == time)
+        }
+        _ = filter.handle(.init(kind: .mouseDown, time: 7, isSynthetic: true))
+        #expect(filter.lastUserAct == 6, "Superdive's own click isn't the user's")
+    }
+
     @Test func betweenALessonsStepsOnlyThePointerIsFree() {
         var filter = TakeoverFilter()
         filter.reset(anchor: .zero)

@@ -108,6 +108,8 @@ final class SpokenRouter {
     @ObservationIgnored private var lastCommand: ContinuousClock.Instant?
     /// The last sentence dropped with a notice that says how to run it after all.
     @ObservationIgnored private var ignored: (words: String, at: ContinuousClock.Instant)?
+    /// The recent tasks were cleared: Jev isn't told the last request either.
+    @ObservationIgnored private var forgotten = false
     private let now: () -> ContinuousClock.Instant
 
     init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
@@ -198,6 +200,7 @@ final class SpokenRouter {
             return host.showNotice(VoiceRouting.reviewWaitingNotice)
         }
         ignored = nil
+        forgotten = false
         let words = spoken.request(saying: text)
         host.heardAddressed()
         lastCommand = now()
@@ -309,6 +312,7 @@ final class SpokenRouter {
     private func context(for text: String) -> AddressContext {
         var context = host?.addressContext(text) ?? AddressContext(utterance: text)
         context.activeTask = host?.taskRunning == true ? host?.lastRequest : nil
+        context.lastRequest = context.activeTask ?? (forgotten ? nil : host?.lastRequest)
         context.secondsSinceLastCommand = lastCommand.map { Int($0.duration(to: now()).components.seconds) }
         return context
     }
@@ -456,6 +460,7 @@ final class SpokenRouter {
     /// carrying the last task on.
     func forgetRecentTasks() {
         spoken.forgetLastTask()
+        forgotten = true
     }
 
     /// Returns once the sentences being checked have run or been dropped.

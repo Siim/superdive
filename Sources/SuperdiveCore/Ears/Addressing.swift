@@ -137,6 +137,8 @@ public struct AddressContext: Sendable, Equatable {
     public var frontmostBundleID: String?
     /// The request of the task under way, when one is.
     public var activeTask: String?
+    /// The request of the task under way or, once it has ended, the last one: what "the other one" is about.
+    public var lastRequest: String?
     /// Since the last utterance that was taken as said to Superdive, nil before the first.
     public var secondsSinceLastCommand: Int?
     /// A call or meeting is on, though maybe not in front: a call app or a browser holds the microphone
@@ -144,26 +146,32 @@ public struct AddressContext: Sendable, Equatable {
     public var inCall: Bool
 
     public init(utterance: String, frontmostApp: String? = nil, frontmostBundleID: String? = nil,
-                activeTask: String? = nil, secondsSinceLastCommand: Int? = nil, inCall: Bool = false) {
+                activeTask: String? = nil, lastRequest: String? = nil, secondsSinceLastCommand: Int? = nil,
+                inCall: Bool = false) {
         self.utterance = utterance
         self.frontmostApp = frontmostApp
         self.frontmostBundleID = frontmostBundleID
         self.activeTask = activeTask
+        self.lastRequest = lastRequest ?? activeTask
         self.secondsSinceLastCommand = secondsSinceLastCommand
         self.inCall = inCall
     }
 }
 
-/// When an utterance counts as said to Superdive: the Jev `addressed` Noul at 0.65, or 0.85 while a dedicated call or
+/// When an utterance counts as said to Superdive: the Jev `addressed` Noul at 0.50, or 0.85 while a dedicated call or
 /// meeting app is in front or any call/chat/browser app actively holds the microphone (the user is far more likely to
 /// be talking to someone else). Reading or chatting in Slack/Discord/WhatsApp/Telegram without an active call keeps
-/// the standard 0.65 bar so questions about messages aren't dropped. While a task is under way and no call is on, the
+/// the standard bar so questions about messages aren't dropped. While a task is under way and no call is on, the
 /// bar is 0.45: corrections and "keep going" said then scored 0.49–0.52 live and were dropped as side talk, so the user
 /// had to say them again (2026-12-18), while side talk said mid-task scores 0.06–0.14 on the live fixtures
 /// (`OpenMicLiveTests`). Only while the task runs: just after one, side talk scored 0.45 there, so the standard bar
 /// stays.
+///
+/// The standard bar was 0.65 until 2026-12-22, when a live session had 37 of 65 sentences dropped, most of them commands
+/// at 0.40–0.64. Jev now also knows the last request, and is told that fragments and follow-ups count: commands and side
+/// talk come out further apart, with 0.50 between them (`OpenMicLiveTests`).
 public enum AddressPolicy {
-    public static let threshold = 0.65
+    public static let threshold = 0.50
     public static let callThreshold = 0.85
     public static let taskUnderWayThreshold = 0.45
 

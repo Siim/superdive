@@ -560,9 +560,9 @@ enum Noise: String, CaseIterable, Sendable {
         let slack = AddressContext(utterance: "what did he say", frontmostApp: "Slack", frontmostBundleID: "com.tinyspeck.slackmacgap")
         let telegram = AddressContext(utterance: "summarize this chat", frontmostApp: "Telegram", frontmostBundleID: "ru.keepcoder.Telegram")
         #expect(AddressPolicy.threshold(for: zoom) == 0.85)
-        #expect(AddressPolicy.threshold(for: notes) == 0.65)
-        #expect(AddressPolicy.threshold(for: slack) == 0.65, "reading chat without an active call keeps the standard bar")
-        #expect(AddressPolicy.threshold(for: telegram) == 0.65)
+        #expect(AddressPolicy.threshold(for: notes) == 0.50)
+        #expect(AddressPolicy.threshold(for: slack) == 0.50, "reading chat without an active call keeps the standard bar")
+        #expect(AddressPolicy.threshold(for: telegram) == 0.50)
         #expect(AddressPolicy.isAddressed(0.7, context: notes))
         #expect(AddressPolicy.isAddressed(0.7, context: slack))
         #expect(!AddressPolicy.isAddressed(0.7, context: zoom))
@@ -593,7 +593,7 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(!AddressPolicy.inCall(micHolders: []))
         #expect(!AddressPolicy.inCall(micHolders: ["com.apple.VoiceMemos"]), "a recorder isn't a call")
         let alone = AddressContext(utterance: "open Safari", frontmostApp: "Keynote", frontmostBundleID: "com.apple.iWork.Keynote")
-        #expect(AddressPolicy.threshold(for: alone) == 0.65)
+        #expect(AddressPolicy.threshold(for: alone) == 0.50)
     }
 
     @Test func followUpsWhileATaskRunsClearALowerBar() {
@@ -640,10 +640,14 @@ enum Noise: String, CaseIterable, Sendable {
         let request = try #require(transport.requests.first)
         #expect(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images") == nil, "no image")
         let json = try #require(requestJSON(request))
-        #expect(json.hasPrefix(#"{"model":"jev-1.14.0","state":{"utterance":"actually make it about snow","frontmost_app":"Notes","active_task":"write a poem about rain","seconds_since_last_command":4,"in_call":false},"questions":{"addressed":{"type":"noul","instructions":"`utterance` was heard"#))
+        #expect(json.hasPrefix(#"{"model":"jev-1.14.0","state":{"utterance":"actually make it about snow","frontmost_app":"Notes","active_task":"write a poem about rain","last_request":"write a poem about rain","seconds_since_last_command":4,"in_call":false},"questions":{"addressed":{"type":"noul","instructions":"The user talks to"#))
         let idle = JevReflexes.addressedRequest(AddressContext(utterance: "open Notes")).0
         #expect(idle["active_task"] == .string("none"))
         #expect(idle["seconds_since_last_command"] == nil)
+        #expect(idle["last_request"] == nil)
+        let after = JevReflexes.addressedRequest(AddressContext(utterance: "the other one", lastRequest: "click the menu")).0
+        #expect(after["active_task"] == .string("none") && after["last_request"] == .string("click the menu"),
+                "once a task has ended, Jev still knows what a follow-up is about")
         let call = JevReflexes.addressedRequest(AddressContext(utterance: "open Notes", inCall: true)).0
         #expect(call["in_call"] == .bool(true), "Jev is told a call is on")
     }

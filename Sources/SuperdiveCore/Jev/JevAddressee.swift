@@ -16,6 +16,7 @@ extension JevReflexes {
         var fields = [JevField("utterance", .string(context.utterance)),
                       JevField("frontmost_app", .string(context.frontmostApp ?? "unknown"))]
         fields.append(JevField("active_task", context.activeTask.map(JevValue.string) ?? .string("none")))
+        if let request = context.lastRequest { fields.append(JevField("last_request", .string(request))) }
         if let seconds = context.secondsSinceLastCommand {
             fields.append(JevField("seconds_since_last_command", .number(Double(seconds))))
         }
@@ -24,12 +25,15 @@ extension JevReflexes {
     }
 
     static let addressedInstructions = """
-        `utterance` was heard on an always-on mic at a Mac with a desktop voice assistant that operates the Mac \
-        and answers questions. Is it directed at the assistant? \
-        Yes: commands or requests to act on the Mac (open, click, type, scroll, search, draw, send, fix); \
-        questions or requests for info, explanation, summary, status, or help (with or without a question mark, \
-        about the screen or any topic); or follow-ups/corrections to `active_task` or a recent command (small `seconds_since_last_command`). \
-        No: speech to another person or on a call (especially if `in_call` is true), self-talk with no ask, or media/video/podcast audio. \
-        `utterance` may be in any language (e.g. English, Estonian, or mixed); judge it by intent regardless of language.
+        The user talks to a voice assistant that operates their Mac, over a microphone that also hears the room. \
+        Is `utterance` meant for the assistant? \
+        Yes when it tells the assistant what to do on the Mac, asks it something, answers it, corrects it or complains \
+        about what it did, or continues, refines or repeats `last_request`. \
+        Short commands and fragments count ("scroll down", "the other one", "a bit more", "in a new tab", "now the \
+        blue one"), and so do rambling ones with fillers. Speech recognition may cut sentences short or mishear a word. \
+        No when it only makes sense said to another person (family, a colleague, someone on the phone), is a remark to \
+        oneself that asks for nothing, or comes from a video, a podcast or a call. \
+        Something to do in the room and not on the Mac is said to a person. \
+        `utterance` may be in any language, often Estonian ("ava Safari", "keri alla" and "ei, see teine" are commands).
         """
 }

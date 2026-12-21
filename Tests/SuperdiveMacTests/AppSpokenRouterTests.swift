@@ -10,6 +10,7 @@ import SuperdiveCore
 private actor FakeJev {
     private let scores: [String: Double]
     private(set) var asked: [String] = []
+    private(set) var contexts: [AddressContext] = []
     private var holding = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -26,6 +27,7 @@ private actor FakeJev {
     /// The score for the utterance; nil (Jev couldn't answer) for one the table doesn't have.
     func answer(_ context: AddressContext) async -> Double? {
         asked.append(context.utterance)
+        contexts.append(context)
         if holding { await withCheckedContinuation { waiters.append($0) } }
         return scores[context.utterance]
     }
@@ -409,8 +411,8 @@ private func until(_ condition: () async -> Bool) async {
         #expect(host.runs.last == .newTask("open Notes"))
         #expect(await jev.asked.count == askedBefore)
 
-        // Borderline addressee rejection (>= 0.35, < 0.65) surfaces a helpful notice instead of silently vanishing.
-        let borderlineJev = FakeJev(["scroll down a bit": 0.52, "passing background chat": 0.14])
+        // Borderline addressee rejection (>= 0.25, < 0.50) surfaces a helpful notice instead of silently vanishing.
+        let borderlineJev = FakeJev(["scroll down a bit": 0.42, "passing background chat": 0.14])
         let otherHost = FakeHost(jev: borderlineJev)
         let otherRouter = SpokenRouter(now: { [clock] in clock.now })
         otherRouter.host = otherHost
@@ -427,7 +429,7 @@ private func until(_ condition: () async -> Bool) async {
     }
 
     @Test func theNameAloneRunsTheSentenceJustIgnored() async {
-        let jev = FakeJev(["scroll down a bit": 0.52, "passing background chat": 0.14, "Superdive.": 0.2])
+        let jev = FakeJev(["scroll down a bit": 0.42, "passing background chat": 0.14, "Superdive.": 0.2])
         let host = FakeHost(jev: jev)
         let router = SpokenRouter(now: { [clock] in clock.now })
         router.host = host
@@ -458,6 +460,18 @@ private func until(_ condition: () async -> Bool) async {
         host.speakersMayEcho = true
         await say("Superdive.")
         #expect(host.runs.count == 1)
+    }
+
+    @Test func jevKnowsTheLastRequestAlsoOnceItsTaskHasEnded() async {
+        await say("Open Notes.")
+        await say("What time is dinner?")
+        host.taskDone()
+        await say("What time is dinner?")
+        router.forgetRecentTasks()
+        await say("What time is dinner?")
+        let contexts = await jev.contexts
+        #expect(contexts.map(\.activeTask) == [nil, "Open Notes.", nil, nil])
+        #expect(contexts.map(\.lastRequest) == [nil, "Open Notes.", "Open Notes.", nil], "until recent tasks are cleared")
     }
 
     @Test func onlyTheNameItselfCountsAsTheNameAlone() {

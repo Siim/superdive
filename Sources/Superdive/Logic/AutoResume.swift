@@ -6,11 +6,13 @@ import Foundation
 ///
 /// On, a takeover starts a wait, and while the user keeps going (input less than `letGo` apart) it starts over, with
 /// nothing shown. Once they let go, the paused HUD counts down to `delay` after their last input (`secondsLeft`), and
-/// the task goes on then (`isDue`): Resume looks at the screen again before acting. Any input while the countdown shows
-/// cancels it, and the task stays the user's until they press Resume (`declined`). Nothing waits while the user corrects
-/// the task, answers a review they left, talks, or the Mac is locked (`mayWait`); secure input, which hides typing from
-/// the takeover, holds the wait (`hold`), and so does a mouse button or modifier still held down (`isHeld`). Once due it
-/// goes on only with the task's app already in front (`goesOn`).
+/// the task goes on then (`isDue`): Resume looks at the screen again before acting. A click, scroll or key while the
+/// countdown shows cancels it, and the task stays the user's until they press Resume (`declined`); only moving the pointer
+/// starts the wait over. Nothing waits while the user corrects the task, answers a review they left, talks with push to
+/// talk, asked for the pause themselves, or the Mac is locked (`mayWait`). The open mic being live isn't talking: it always
+/// is, so with it nothing ever went on. Words being said hold the wait (`hold`), and so do secure input, which hides
+/// typing from the takeover, and a mouse button or modifier still held down (`isHeld`). Once due it goes on only with the
+/// task's app already in front (`goesOn`).
 struct AutoResume: Equatable {
     var delay: Duration
     /// When the user last gave input while it waited. Nil when nothing waits.
@@ -30,16 +32,17 @@ struct AutoResume: Equatable {
     var isWaiting: Bool { lastInput != nil }
 
     /// Whether the task may wait to go on by itself at all.
+    /// `talking`: a mic is live for one request (push to talk, Dictate). `asked`: the user asked for the pause ("wait").
     static func mayWait(enabled: Bool, taskRunning: Bool, stopping: Bool, correcting: Bool, reviewHeld: Bool,
-                        micLive: Bool, locked: Bool) -> Bool {
-        enabled && taskRunning && !stopping && !correcting && !reviewHeld && !micLive && !locked
+                        talking: Bool, asked: Bool, locked: Bool) -> Bool {
+        enabled && taskRunning && !stopping && !correcting && !reviewHeld && !talking && !asked && !locked
     }
 
     /// The user took over, or gave input while it waited: before the countdown shows, the wait starts over from `now`;
-    /// while it shows, the countdown is cancelled for good (`declined`).
-    mutating func input(at now: ContinuousClock.Instant) {
+    /// while it shows, the countdown is cancelled for good (`declined`), unless they `onlyMoved` the pointer.
+    mutating func input(at now: ContinuousClock.Instant, onlyMoved: Bool = false) {
         guard !declined else { return }
-        if isCountingDown(at: now) {
+        if isCountingDown(at: now), !onlyMoved {
             declined = true
             lastInput = nil
             return

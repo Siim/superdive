@@ -137,7 +137,8 @@ public struct TakeoverFilter: Sendable {
     /// have been a takeover is remembered (`lastPassiveInput`), so an action the Pilot decided on before it can be held
     /// back.
     public var passive = false
-    /// Between the steps of a lesson, while the Pilot looks for the next thing to show: the user moving the pointer on
+    /// While Superdive thinks before it acts, or between the steps of a lesson, while the Pilot looks for the next thing
+    /// to show: the user moving the pointer on
     /// from the step they just did is theirs, but a click, scroll or key is a takeover, since the Pilot may scroll to
     /// look. Ignored while `passive`.
     public var pointerFree = false
@@ -173,6 +174,8 @@ public struct TakeoverFilter: Sendable {
     /// it was a takeover: a key, a modifier, a click, a scroll, a drag, or a move beyond `jitter`. Superdive's own events
     /// don't count. Auto-resume waits for it to stop, and input during its countdown cancels it.
     public private(set) var lastUserInput: Double?
+    /// The same for input that does something: a click, a scroll, a drag or a key, not moving the pointer or a modifier.
+    public private(set) var lastUserAct: Double?
     /// Where the pointer was at the last user input or Superdive move: the reference for `lastUserInput`'s jitter.
     private var inputAnchor: CGPoint?
     private var lastInputSubJitter: (location: CGPoint, time: Double)?
@@ -240,14 +243,14 @@ public struct TakeoverFilter: Sendable {
         case .mouseMoved:
             return handleMouseMoved(input, now: now)
         case .mouseDown, .scroll:
-            if !input.isSynthetic { lastUserInput = input.time }
+            if !input.isSynthetic { noteAct(at: input.time) }
             return handleNonMoveMouse(input, isDrag: false)
         case .mouseDragged:
-            if !input.isSynthetic { lastUserInput = input.time }
+            if !input.isSynthetic { noteAct(at: input.time) }
             return handleNonMoveMouse(input, isDrag: true)
         case let .keyDown(keyCode, isRepeat):
             guard !input.isSynthetic else { return .ignore }
-            lastUserInput = input.time
+            noteAct(at: input.time)
             return handleKeyDown(keyCode: keyCode, isRepeat: isRepeat, input: input)
         case .flagsChanged:
             guard !input.isSynthetic else { return .ignore }
@@ -256,6 +259,12 @@ public struct TakeoverFilter: Sendable {
         case .appActivated(let pid):
             return handleAppActivated(pid: pid, input: input)
         }
+    }
+
+    @inline(__always)
+    private mutating func noteAct(at time: Double) {
+        lastUserInput = time
+        lastUserAct = time
     }
 
     @inline(__always)

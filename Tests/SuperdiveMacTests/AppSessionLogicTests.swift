@@ -190,6 +190,26 @@ private func until(_ condition: () -> Bool) async {
         #expect(pass([.state(.routing)], &watch) == [true])
     }
 
+    @Test func thePointerIsTheUsersWhileThePilotThinks() {
+        var watch = TaskWatch()
+        #expect(watch.thinking, "from the start, before the run says anything")
+        _ = pass([.state(.routing), .state(.planning), .step(index: 0, send), .state(.acting)], &watch)
+        #expect(watch.thinking, "still only looking for the target")
+        watch.acts()
+        #expect(!watch.thinking)
+        _ = pass([.state(.waiting), .state(.acting)], &watch)
+        #expect(!watch.thinking, "its next steps follow at once")
+        _ = pass([.state(.planning)], &watch)
+        #expect(watch.thinking, "planning again")
+        _ = pass([.state(.paused), .state(.planning)], &watch)
+        #expect(!watch.thinking, "paused: the user is in control")
+        watch.resumed()
+        _ = pass([.state(.acting)], &watch)
+        #expect(watch.thinking, "resumed: it looks at the screen again before it acts")
+        watch.acts()
+        #expect(!watch.thinking)
+    }
+
     let file = Step(kind: .point, target: "File", text: "Click File", doneWhen: "the File menu is open")
 
     @Test func aLessonIsTheUsersAcrossItsSteps() {

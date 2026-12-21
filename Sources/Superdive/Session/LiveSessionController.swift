@@ -338,6 +338,9 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var pendingSteerTask: Task<Void, Never>?
     /// The task paused because the Mac locked: it goes on only when the user presses Resume, never by itself.
     @ObservationIgnored private var pausedByLock = false
+    /// The user said "wait": only they end the pause. Not for one the HUD makes to take a correction, which may be
+    /// cancelled.
+    @ObservationIgnored private var pausedOnRequest = false
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
     /// the last Stop and the last task's end.
     @ObservationIgnored private let voice = SpokenRouter()
@@ -798,6 +801,7 @@ final class LiveSessionController: SessionController {
         resetAutoResume()
         correcting = false
         pausedByLock = false
+        pausedOnRequest = false
         clearNotice()
         updateMonitor()
         // The HUD moves on to the corrected run now (its card, Paused and Resume go), as the replaced run's last
@@ -971,6 +975,7 @@ final class LiveSessionController: SessionController {
         pausePending = false
         resetAutoResume()
         pausedByLock = false
+        pausedOnRequest = false
         correcting = false
         clearNotice()
         // Clicked on the HUD, the pointer's trip back isn't a takeover. Not after a countdown: nothing was clicked, and
@@ -1657,6 +1662,7 @@ final class LiveSessionController: SessionController {
         resetAutoResume()
         correcting = false
         pausedByLock = false
+        pausedOnRequest = false
         hudFocusGeneration += 1
         hudFocusHeld = false
         pendingSteerTask = nil
@@ -1867,7 +1873,7 @@ final class LiveSessionController: SessionController {
         let seconds = min(max(settings.app.autoResumeSeconds, AutoResume.secondsRange.lowerBound),
                           AutoResume.secondsRange.upperBound)
         autoResume.delay = .seconds(seconds)
-        autoResume.input(at: .now)
+        noteInputForAutoResume(at: .now)
         guard autoResume.isWaiting else { return endCountdown() }
         guard autoResumeTimer == nil else { return }
         autoResumeTimer = Task { [weak self] in await self?.countDownToResume() }
@@ -1875,7 +1881,19 @@ final class LiveSessionController: SessionController {
 
     private func mayAutoResume() -> Bool {
         AutoResume.mayWait(enabled: settings.app.autoResume, taskRunning: runner != nil, stopping: stopping,
-                           correcting: correcting, reviewHeld: reviewHeld, micLive: listener.micLive, locked: pausedByLock)
+                           correcting: correcting, reviewHeld: reviewHeld, talking: listener.micLive && !listener.staysOpen,
+                           asked: pausedOnRequest, locked: pausedByLock)
+    }
+
+    private func noteInputForAutoResume(at now: ContinuousClock.Instant) {
+        let last = autoResume.lastInput
+        let acted = monitor.userActedAt.map { act in last.map { act > $0 } ?? true } ?? false
+        autoResume.input(at: now, onlyMoved: !acted)
+    }
+
+    /// The user is saying something the open mic hears (not the speakers), or it is being checked: it may be for the task.
+    private var openMicHearsUser: Bool {
+        listener.staysOpen && !speakersMayEcho && (!listener.partialTranscript.isEmpty || voice.checking)
     }
 
     /// Shows the countdown on the paused HUD once the user has let go, and resumes when it is over. Input the takeover
@@ -1883,12 +1901,14 @@ final class LiveSessionController: SessionController {
     private func countDownToResume() async {
         while !Task.isCancelled {
             if let input = monitor.userInputAt, let last = autoResume.lastInput, input > last {
-                autoResume.input(at: input)
+                noteInputForAutoResume(at: input)
             }
             let now = ContinuousClock.now
             // Keys typed under secure input (a password field, Secure Keyboard Entry) never reach the takeover tap: the
             // user may be typing, so the wait holds until it ends. So does a button or modifier held still (a drag).
-            if AXAccessibility.shared.isSecureInputActive() || Self.userHoldsInput() { autoResume.hold(at: now) }
+            if AXAccessibility.shared.isSecureInputActive() || Self.userHoldsInput() || openMicHearsUser {
+                autoResume.hold(at: now)
+            }
             guard autoResume.isWaiting, mayAutoResume() else { return endCountdown() }
             if autoResume.isDue(at: now) {
                 // Locked since (the notification may come late): it waits for the user.
@@ -1970,7 +1990,7 @@ final class LiveSessionController: SessionController {
     private func updateMonitor() {
         monitor.scope = TakeoverScope(venue: watch.venue)
         monitor.passive = watch.teaching
-        monitor.pointerFree = watch.pointerFree
+        monitor.pointerFree = watch.pointerFree || watch.thinking
         monitor.reviewing = reviewing != nil
         monitor.hudFocused = hudFocusHeld
         var ignored: [TakeoverFilter.ShortcutMatch] = []
@@ -2007,6 +2027,11 @@ final class LiveSessionController: SessionController {
     /// after syncing `Pilot.setHUDFocused(true)` so keystrokes never cross into the HUD. Otherwise the HUD moves out of
     /// the way and the action goes ahead.
     private func beforeAction(_ action: Action) async -> Bool {
+        if watch.thinking {
+            await handAtRest()
+            watch.acts()
+            updateMonitor()
+        }
         // Locked since the last look (the notification may come late): the brake stops the action before its first
         // event, and the task pauses.
         if ScreenLock.isLocked() { screenLocked() }
@@ -2021,6 +2046,17 @@ final class LiveSessionController: SessionController {
         }
         if watch.venue == .foreground { await clearHUD(for: action) }
         return true
+    }
+
+    /// The first action after thinking waits for the user's hand to leave the mouse, a moment at most: acting under it
+    /// would be a takeover at once. Still moving after that, it is one.
+    private func handAtRest() async {
+        guard watch.venue == .foreground else { return }
+        let start = ContinuousClock.now
+        while !watch.paused, !pausePending, let input = monitor.userInputAt,
+              input.duration(to: .now) < .milliseconds(250), start.duration(to: .now) < .seconds(2) {
+            try? await Task.sleep(for: .milliseconds(30))
+        }
     }
 
     /// Right after each of the Pilot's actions finishes: if a non-keyboard step (`open_app`, `click`) ran while the
@@ -3406,7 +3442,12 @@ extension LiveSessionController: SpokenRouterHost {
     }
 
     func stopTask() { stop() }
-    func pauseTask() { pause() }
+    func pauseTask() {
+        guard runner != nil, !stopping else { return }
+        pausedOnRequest = true
+        cancelAutoResume()
+        pause()
+    }
     func resumeTask() {
         guard (watch.paused || pausePending), !reviewWaiting else { return }
         resume()

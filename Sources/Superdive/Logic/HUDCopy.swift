@@ -39,7 +39,7 @@ enum HUDCopy {
 
     /// The paused strip while auto-resume waits for the user to let go.
     static func resuming(in seconds: Int) -> String {
-        "Going on in \(max(seconds, 1)) s. Move the mouse to stay in control."
+        "Going on in \(max(seconds, 1)) s. Click or press a key to stay in control."
     }
 
     /// The paused strip when auto-resume ran out with another app in front: it doesn't bring the task's app forward.

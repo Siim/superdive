@@ -233,8 +233,8 @@ import Testing
             #expect(prompt.contains("for cmd+return or cmd+shift+d in a mail app, for return or cmd+return in a chat or social app (it sends)"))
             #expect(prompt.contains("Opening Compose, filling To/Subject/Body, or pressing plain Return in a mail To/Subject/Body field does not send: keep risky = false."))
         }
-        #expect(JevReflexes.addressedInstructions.hasPrefix("`utterance` was heard"))
+        #expect(JevReflexes.addressedInstructions.contains("continues, refines or repeats `last_request`"))
         #expect(JevReflexes.addressedInstructions.contains("Estonian"))
-        #expect(JevReflexes.addressedInstructions.contains("judge it by intent regardless of language"))
+        #expect(JevReflexes.addressedInstructions.contains("`utterance` may be in any language"))
     }
 }

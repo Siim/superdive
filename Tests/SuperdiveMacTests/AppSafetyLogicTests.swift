@@ -118,7 +118,18 @@ import Testing
         #expect(wait.isDue(at: at(5.0)), "3 s after the user let go")
     }
 
-    @Test func anyInputWhileItCountsDownCancelsItUntilResume() {
+    @Test func movingThePointerWhileItCountsDownOnlyStartsTheWaitOver() {
+        // With 1 s to wait, a pause of half a second in moving the mouse kept the task paused for good.
+        var wait = AutoResume(delay: .seconds(1))
+        wait.input(at: at(0), onlyMoved: true)
+        for time in [0.7, 1.4, 2.1] { wait.input(at: at(time), onlyMoved: true) }
+        #expect(!wait.declined && !wait.isDue(at: at(3.0)))
+        #expect(wait.isDue(at: at(3.1)), "1 s after the last move")
+        wait.input(at: at(2.8))
+        #expect(wait.declined, "a click, scroll or key keeps control")
+    }
+
+    @Test func actingWhileItCountsDownCancelsItUntilResume() {
         var wait = AutoResume(delay: .seconds(3))
         wait.input(at: at(0))
         #expect(wait.secondsLeft(at: at(1.5)) == 2)
@@ -149,9 +160,9 @@ import Testing
 
     @Test func itNeverWaitsWhileTheUserIsBusyOrTheMacIsLocked() {
         func may(enabled: Bool = true, running: Bool = true, stopping: Bool = false, correcting: Bool = false,
-                 reviewHeld: Bool = false, micLive: Bool = false, locked: Bool = false) -> Bool {
+                 reviewHeld: Bool = false, talking: Bool = false, asked: Bool = false, locked: Bool = false) -> Bool {
             AutoResume.mayWait(enabled: enabled, taskRunning: running, stopping: stopping, correcting: correcting,
-                               reviewHeld: reviewHeld, micLive: micLive, locked: locked)
+                               reviewHeld: reviewHeld, talking: talking, asked: asked, locked: locked)
         }
         #expect(may())
         #expect(!may(enabled: false), "off by default")
@@ -159,7 +170,8 @@ import Testing
         #expect(!may(stopping: true))
         #expect(!may(correcting: true), "typing a correction")
         #expect(!may(reviewHeld: true), "a review card left for later")
-        #expect(!may(micLive: true), "talking")
+        #expect(!may(talking: true), "push to talk, or dictating")
+        #expect(!may(asked: true), "the user said wait: only they end it")
         #expect(!may(locked: true), "paused for a lock: only Resume goes on")
     }
 
@@ -178,8 +190,8 @@ import Testing
     }
 
     @Test func thePausedStripCountsDown() {
-        #expect(HUDCopy.resuming(in: 3) == "Going on in 3 s. Move the mouse to stay in control.")
-        #expect(HUDCopy.resuming(in: 0) == "Going on in 1 s. Move the mouse to stay in control.")
+        #expect(HUDCopy.resuming(in: 3) == "Going on in 3 s. Click or press a key to stay in control.")
+        #expect(HUDCopy.resuming(in: 0) == "Going on in 1 s. Click or press a key to stay in control.")
         #expect(HUDCopy.notResumingElsewhere(app: "Messages")
             == "Not going on by itself while Messages isn't in front. Click it, or press Resume.")
     }

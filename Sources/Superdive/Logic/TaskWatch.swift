@@ -23,6 +23,9 @@ import enum SuperdiveCore.Venue
 ///   A click, scroll or key the user's turn let through still counts against the Pilot's next action
 ///   (`TakeoverMonitor.passiveInputAt`): one decided on a look at the screen taken before that input is held back, and
 ///   the Pilot looks again first. Pointer moves don't count.
+/// - Thinking: from the start of a run, and again whenever it plans or was resumed, until its next action. The pointer isn't Superdive's
+///   then, so moving it doesn't pause the task (a click, scroll or key does). People move the mouse while they wait: that
+///   paused tasks before they had done anything.
 /// - A review the gate had already declined when its `.confirm` came through (the task was being stopped) shows no
 ///   card: `dropReview` holds back its `.state(.confirming)` too.
 struct TaskWatch {
@@ -37,6 +40,7 @@ struct TaskWatch {
     /// The user's turn has passed on to the lesson's next point step, whose target the Pilot is looking for.
     private var afterUsersTurn = false
     private var dropsConfirming = false
+    private(set) var thinking = true
 
     /// Takeover ignores the user's input: see the type's doc.
     var teaching: Bool { usersTurn && inLesson }
@@ -89,12 +93,17 @@ struct TaskWatch {
         switch event {
         case .state(.paused):
             paused = true
+            thinking = false
         case .state(.done), .state(.failed), .state(.stopped):
             paused = false
+            thinking = false
         case .state(.confirming) where dropsConfirming:
             dropsConfirming = false
             return false
-        case .state(.routing), .state(.planning), .state(.acting), .state(.waiting):
+        case .state(.routing), .state(.planning):
+            if !paused { thinking = true }
+            return !paused
+        case .state(.acting), .state(.waiting):
             return !paused
         default:
             break
@@ -102,15 +111,22 @@ struct TaskWatch {
         return true
     }
 
+    /// Superdive is about to act: from here on the pointer is its own.
+    mutating func acts() {
+        thinking = false
+    }
+
     /// The user pressed Resume: the Pilot's states show again.
     mutating func resumed() {
         paused = false
+        thinking = true
     }
 
     /// The session keeps the task paused without a `.state(.paused)` from the Pilot (it was paused already): the user
     /// took over again before Resume could go on, or left a review card shown again after Resume.
     mutating func hold() {
         paused = true
+        thinking = false
     }
 
     /// The `.confirm` just seen was declined before it could be shown: its `.state(.confirming)` is held back too.
