@@ -85,6 +85,37 @@ public protocol Accessibility: Sendable {
     /// The value of the focused window's recipient field (To, Recipients), nil when none or unreadable.
     /// Used to tell whether a send goes to a new recipient (explicit OK, no countdown).
     func recipientFieldValue() async -> String?
+    /// Where dictated text would land: whether that is a password field, and what stands before the caret. Nil when
+    /// nothing is known about the focus.
+    func dictationTarget() async -> DictationTarget?
+}
+
+/// The focused element, as far as dictation needs to know it (`Accessibility.dictationTarget`).
+public struct DictationTarget: Sendable, Equatable {
+    public enum Caret: Sendable, Equatable {
+        case unknown
+        /// At the start of the text (also an empty field).
+        case start
+        case after(Character)
+    }
+
+    /// The focused element, or one around it, is a password field.
+    public var isSecure: Bool
+    public var caret: Caret
+
+    public init(isSecure: Bool, caret: Caret) {
+        self.isSecure = isSecure
+        self.caret = caret
+    }
+
+    /// What stands before `location` (UTF-16, as Accessibility counts) in `text`.
+    public static func caret(in text: String, at location: Int) -> Caret {
+        guard location > 0 else { return .start }
+        let units = text as NSString
+        guard location <= units.length else { return .unknown }
+        let before = units.substring(with: units.rangeOfComposedCharacterSequence(at: location - 1))
+        return before.last.map(Caret.after) ?? .unknown
+    }
 }
 
 extension Accessibility {
@@ -97,6 +128,7 @@ extension Accessibility {
     public func selectedText() async -> String? { nil }
     public func selectedItemCount() async -> Int? { nil }
     public func recipientFieldValue() async -> String? { nil }
+    public func dictationTarget() async -> DictationTarget? { nil }
 }
 
 /// Jev: fast typed decisions.

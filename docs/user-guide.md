@@ -59,14 +59,15 @@ Screen capture, control and Input Monitoring are required before Superdive acts;
 |---|---|---|
 | Talk | ⌥Space | With the open mic (the default voice mode) or the wake phrase, mutes or unmutes the microphone; muting drops what you were still saying. With push to talk, starts listening, and a second press sends what you said at once. Talk never stops a running task. |
 | Type | ⌥⇧Space | Opens a text field in the HUD. During a task, it opens the correction field and pauses the task. While a review card waits, answer the card first: Type doesn't open the field then. Type never stops anything. |
+| Dictate | ⌥D | Types what you say into the text field you are in, with no command run and no screenshot taken. Hold it while you speak and let go, or tap to start and tap again to finish. |
 
-Both work from any app, and both are also in the menu-bar menu. Change them in Setup or in **Settings… › Shortcuts**. To stop a task, press Escape twice or **Stop** (see [Taking over and stopping](#taking-over-and-stopping)).
+All three work from any app, and are also in the menu-bar menu. Change them in Setup or in **Settings… › Shortcuts**. To stop a task, press Escape twice or **Stop** (see [Taking over and stopping](#taking-over-and-stopping)).
 
 ### Voice modes
 
 Choose how Superdive listens in **Settings… › Listening › Voice**:
 
-- **Open mic**, the default. The microphone stays open while a session is open, and you just talk. During a task, what you say goes to the task as a correction or a next step, and the task doesn't stop. Talk mutes or unmutes the microphone. Only stretches of speech go to ElevenLabs, and Jev checks each sentence to tell whether it was meant for Superdive: commands and plain questions ("what's on my screen", "why didn't that work", in English or Estonian, with or without a question mark) count; room chatter, TV and speech during a call don't. A sentence it isn't sure about shows "Ignored as side talk" in the HUD instead of vanishing. While a task is running, the check is more lenient, since what you say then is nearly always a correction or a "keep going". Superdive's own spoken reply never blocks you: you can give the next command right after it, even on the laptop speakers. Having Slack, Discord, WhatsApp or Telegram in front doesn't make the check stricter; a call does (Zoom, Teams or FaceTime in front, or any app holding the microphone). Working alone? Turn off **Settings… › Listening › Ignore background & side talk**: every sentence then goes straight to Superdive, with no check and nothing sent to Jev. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks.
+- **Open mic**, the default. The microphone stays open while a session is open, and you just talk. During a task, what you say goes to the task as a correction or a next step, and the task doesn't stop. Talk mutes or unmutes the microphone. Only stretches of speech go to ElevenLabs, and Jev checks each sentence to tell whether it was meant for Superdive: commands and plain questions ("what's on my screen", "why didn't that work", in English or Estonian, with or without a question mark) count; room chatter, TV and speech during a call don't. A sentence it isn't sure about shows "Ignored as side talk" in the HUD instead of vanishing: say just "Superdive" within 12 seconds and that sentence runs, with no need to repeat it. While a task is running, the check is more lenient, since what you say then is nearly always a correction or a "keep going". Superdive's own spoken reply never blocks you: you can give the next command right after it, even on the laptop speakers. Having Slack, Discord, WhatsApp or Telegram in front doesn't make the check stricter; a call does (Zoom, Teams or FaceTime in front, or any app holding the microphone). Working alone? Turn off **Settings… › Listening › Ignore background & side talk**: every sentence then goes straight to Superdive, with no check and nothing sent to Jev. The microphone closes after 60 seconds with nothing said to Superdive (time a task is acting doesn't count), and when the screen locks.
 - **Push to talk.** Press Talk to start listening and press it again to send at once. Or hold Talk while you speak and let go to send: a press held longer than about 0.4 seconds sends when you release it, and a quick tap starts or sends.
 - **Wake phrase.** Like the open mic, but hands-free Superdive takes only requests that start with its name: "Superdive, open Notes" or "Hey Superdive, open Notes". During a task, "stop" or "wait" on its own needs no name: it stops or pauses the task at once. The phrase is found in the transcript, so other speech goes to ElevenLabs too.
 
@@ -77,6 +78,14 @@ With push to talk, press Talk and speak. Your words appear in the HUD as you say
 To save time, Superdive starts planning while you are still talking, once your words have held still for a moment. If you then stop without a request, that plan is dropped.
 
 In **Settings… › Listening**, you can pick a **Secondary language** (for example Estonian + English) to constrain Scribe v3 Live to those two languages for faster, cleaner mid-sentence code-switching, or choose **Detect automatically** to enable automatic multilingual code-switching (`multilang_mode`) across languages.
+
+### Dictating
+
+Dictate (⌥D) puts your words into the focused text field sentence by sentence, also across pauses to think, and stops by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards. Your clipboard is left as it was. If no text field takes the words, they stay on the clipboard and the HUD says so: press ⌘V where you want them. Superdive never dictates into password fields.
+
+### Speech on your Mac
+
+In **Settings… › Listening** (or Setup), choose **On-Device** to turn speech into text on your Mac instead of with ElevenLabs. It needs no ElevenLabs key, and your audio never leaves the Mac. Pick a model to download, such as Kroko English (71 MB) or TalTech Estonian & English (156 MB); models Superscribe Lite has already downloaded are used as they are.
 
 ### Typing
 
@@ -277,7 +286,7 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "Add your Groq API key in Settings → Vision & Reflexes first." | Paste a Groq key there, or switch the engine back to Jev. |
 | "Set an Ollama server URL and model in Settings → Vision & Reflexes." | Start Ollama with a vision model pulled, then click **Detect Local Models**. |
 | "Picking it back up…" | You said "keep going" or repeated the request while the task had shown nothing new for 10 seconds, so it is planning again from where it is. |
-| "Ignored as side talk. Press Talk again or say "Superdive"." | The open mic wasn't sure the sentence was meant for Superdive. Say it again more directly, start with "Superdive", or turn off **Ignore background & side talk** in Settings › Listening when you work alone. |
+| "Ignored as side talk. Say "Superdive" to run it." | The open mic wasn't sure the sentence was meant for Superdive. Say just "Superdive" within 12 seconds to run it as you said it, start your next request with "Superdive", or turn off **Ignore background & side talk** in Settings › Listening when you work alone. |
 | An answer appears in the HUD but you hear nothing | Spoken replies are off by default. Say "turn on voice replies" or turn them on in **Settings… › Voice replies & Subtitles**. |
 | Every step feels slow, or steps fail to see what's on screen | Check **Settings… › Vision & Reflexes**: Jev is the fastest engine, and Local MLX's Dual-Model Turbo profile often misreads the screen (use Unified). Check the Brain's effort too: high and extra-high make every Brain turn take several seconds. |
 

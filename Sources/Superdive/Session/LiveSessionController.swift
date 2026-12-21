@@ -328,6 +328,8 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var dictationInsertedCount = 0
     @ObservationIgnored private var dictationLastAppName: String?
     @ObservationIgnored private var dictationBlockedSecure = false
+    /// Sentences no app took (no text field had the focus), which are on the clipboard instead.
+    @ObservationIgnored private var dictationNotTaken = ""
     @ObservationIgnored private var dictationInsertTask: Task<Void, Never>?
     /// Bumped on every `setHUDFocused` transition so a stale release task cannot undo a subsequent open.
     @ObservationIgnored private var hudFocusGeneration = 0
@@ -860,6 +862,7 @@ final class LiveSessionController: SessionController {
         dictationInsertedCount = 0
         dictationLastAppName = nil
         dictationBlockedSecure = false
+        dictationNotTaken = ""
         if let problem = listener.startDictation() {
             resumeOpenMicAfterDictation = false
             dictationRunActive = false
@@ -2670,23 +2673,22 @@ final class LiveSessionController: SessionController {
 
     private func handleDictatedText(_ rawText: String, isFinal: Bool) {
         clearListeningSubtitle()
-        let accessibility = engine?.services.accessibility ?? AXAccessibility.shared
         let previous = dictationInsertTask
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self else { return }
-            let prependSpace = self.dictationInsertedCount > 0
-            let outcome = await DictationInserter.insert(
-                rawText,
-                accessibility: accessibility,
-                prependSpaceWhenUnknown: prependSpace
-            )
+            // The user's own focus, whatever app a task works in.
+            let outcome = await DictationInserter.insert(rawText, continues: self.dictationInsertedCount > 0)
             switch outcome {
             case .inserted(_, let appName):
                 self.dictationInsertedCount += 1
                 if let trimmed = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
                     self.dictationLastAppName = trimmed
                 }
+            case .notTaken(let text):
+                self.dictationNotTaken = VoiceRouting.join(self.dictationNotTaken, text)
+                DictationInserter.copy(self.dictationNotTaken)
+                if !isFinal { self.show(VoiceRouting.dictationCopiedNotice) }
             case .blockedSecureInput:
                 self.dictationBlockedSecure = true
                 if !isFinal {
@@ -2716,6 +2718,8 @@ final class LiveSessionController: SessionController {
             self.dictationInsertedCount = 0
             self.dictationLastAppName = nil
             self.dictationBlockedSecure = false
+            let notTaken = !self.dictationNotTaken.isEmpty
+            self.dictationNotTaken = ""
             if !self.hasTask, self.runner == nil, self.hud?.isTaskActive == false {
                 self.hud?.dismiss()
             }
@@ -2723,7 +2727,9 @@ final class LiveSessionController: SessionController {
                 self.voiceFailed(problem)
                 return
             }
-            if blockedSecure && inserted == 0 {
+            if notTaken {
+                self.show(VoiceRouting.dictationCopiedNotice)
+            } else if blockedSecure && inserted == 0 {
                 self.show("Didn't dictate into password field", for: Self.confirmationDuration)
             } else if inserted > 0 {
                 if let appName {

@@ -471,9 +471,9 @@ private func settled() async {
         session.micStaysOpen = true
         session.micLive = true
         #expect(hud.showsOrb)
-        session.notice = "Didn't catch whether that was for me. Say it again."
+        session.notice = VoiceRouting.uncheckedNotice
         #expect(!hud.showsOrb)
-        #expect(hud.stripText == "Didn't catch whether that was for me. Say it again.")
+        #expect(hud.stripText == VoiceRouting.uncheckedNotice)
         session.notice = nil
         #expect(hud.showsOrb, "back to the orb once it goes")
     }
@@ -508,9 +508,9 @@ private func settled() async {
         session.micStaysOpen = true
         session.micLive = true
         #expect(hud.listeningLine.lead == HUDCopy.listening)
-        session.notice = "Didn't catch whether that was for me. Say it again."
+        session.notice = VoiceRouting.uncheckedNotice
         #expect(hud.phase == .listening)
-        #expect(hud.listeningLine.lead == "Didn't catch whether that was for me. Say it again.")
+        #expect(hud.listeningLine.lead == VoiceRouting.uncheckedNotice)
         #expect(hud.listeningLine.isNotice)
         session.partialTranscript = "open notes"
         #expect(hud.listeningLine.lead == HUDCopy.listening)

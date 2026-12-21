@@ -104,6 +104,13 @@ public enum SpokenControl: Sendable, Equatable {
 public enum WakePhrase {
     public static let names = ["superdive", "super dive", "superdrive", "super drive"]
 
+    /// Whether `utterance` is the name and nothing else ("Superdive.", "Hey Superdive").
+    public static func isNameAlone(_ utterance: String) -> Bool {
+        var words = EchoFilter.normalized(utterance)
+        if words.count > 1, let first = words.first, ["hey", "ok", "okay", "hi"].contains(first) { words.removeFirst() }
+        return names.contains(words.joined(separator: " "))
+    }
+
     /// The request after the wake phrase, or nil when `utterance` doesn't start with it (or has nothing after it).
     public static func request(in utterance: String) -> String? {
         var rest = Substring(utterance.trimmingCharacters(in: .whitespacesAndNewlines))

@@ -426,6 +426,45 @@ private func until(_ condition: () async -> Bool) async {
                 "borderline rejection explains why it didn't run")
     }
 
+    @Test func theNameAloneRunsTheSentenceJustIgnored() async {
+        let jev = FakeJev(["scroll down a bit": 0.52, "passing background chat": 0.14, "Superdive.": 0.2])
+        let host = FakeHost(jev: jev)
+        let router = SpokenRouter(now: { [clock] in clock.now })
+        router.host = host
+        func say(_ sentence: String) async {
+            router.heard(sentence, explicit: false, mode: .openMic)
+            await router.settled()
+        }
+        await say("scroll down a bit")
+        #expect(host.runs.isEmpty)
+        await say("Hey Super dive.")
+        #expect(host.runs == [.newTask("scroll down a bit")])
+        #expect(await jev.asked == ["scroll down a bit"], "the name alone needs no check")
+        host.taskDone()
+
+        // Once only, not for a sentence that went by without a notice, nor long after, nor after Stop.
+        await say("Superdive.")
+        await say("passing background chat")
+        await say("Superdive.")
+        await say("scroll down a bit")
+        clock.advance(VoiceRouting.ignoredSentenceWindow + .seconds(1))
+        await say("Superdive.")
+        await say("scroll down a bit")
+        router.stopPressed()
+        clock.advance(.seconds(2))
+        await say("Superdive.")
+        // The speakers may have said the name.
+        await say("scroll down a bit")
+        host.speakersMayEcho = true
+        await say("Superdive.")
+        #expect(host.runs.count == 1)
+    }
+
+    @Test func onlyTheNameItselfCountsAsTheNameAlone() {
+        for name in ["Superdive", "superdive!", "Hey Superdive.", "Okay, super dive"] { #expect(WakePhrase.isNameAlone(name)) }
+        for other in ["Superdive, open Notes", "Superdiver", "hey", "", "I like Superdive"] { #expect(!WakePhrase.isNameAlone(other)) }
+    }
+
     @Test func failedOrUnstartedTaskDoesNotContinueIntoFollowUp() async {
         #expect(!VoiceRouting.canContinue(after: .failed("No such app."), stopping: false))
         #expect(!VoiceRouting.canContinue(after: .stopped("Stopped."), stopping: false))

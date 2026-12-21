@@ -7,6 +7,7 @@ import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.SpeculationPrefix
 import enum SuperdiveCore.VoiceMode
+import enum SuperdiveCore.WakePhrase
 
 /// What a spoken request does to the task (`SpokenRouterHost.runSpoken`).
 enum SpokenRun: Equatable {
@@ -105,6 +106,8 @@ final class SpokenRouter {
     /// An addressee check started on a steady partial, for the sentence it may become.
     @ObservationIgnored private var addressAhead: (words: String, answer: Task<Double?, Never>)?
     @ObservationIgnored private var lastCommand: ContinuousClock.Instant?
+    /// The last sentence dropped with a notice that says how to run it after all.
+    @ObservationIgnored private var ignored: (words: String, at: ContinuousClock.Instant)?
     private let now: () -> ContinuousClock.Instant
 
     init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
@@ -124,6 +127,11 @@ final class SpokenRouter {
         // Committed right after Stop: said before it (Ears dropped what was still in flight; this was on its way).
         if spoken.saidBeforeStop(committedAt: now()) { return host.dropUnusedPlanAhead() }
         let origin = VoiceRouting.origin(for: mode)
+        if mode == .openMic, WakePhrase.isNameAlone(sentence), let words = takeIgnored(), !host.speakersMayEcho {
+            host.dropUnusedPlanAhead()
+            if spoken.checking { runInTurn(words, origin: origin, heardOnItsOwn: true) } else { run(words, origin: origin, heardOnItsOwn: true) }
+            return
+        }
         switch VoiceRouting.heard(sentence, mode: mode, taskRunning: host.taskRunning, checking: spoken.checking,
                                   explicit: explicit, taskPaused: host.taskPaused, reviewWaiting: host.reviewWaiting) {
         case .stopTask:
@@ -189,6 +197,7 @@ final class SpokenRouter {
             host.dropUnusedPlanAhead()
             return host.showNotice(VoiceRouting.reviewWaitingNotice)
         }
+        ignored = nil
         let words = spoken.request(saying: text)
         host.heardAddressed()
         lastCommand = now()
@@ -198,6 +207,13 @@ final class SpokenRouter {
         case .correctPaused: host.runSpoken(.correctPaused(words), origin: origin)
         case .newTask, .holdForReview: host.runSpoken(.newTask(words), origin: origin)
         }
+    }
+
+    /// The sentence the user was just told was ignored, once, while they can still mean it.
+    private func takeIgnored() -> String? {
+        defer { ignored = nil }
+        guard let ignored, ignored.at.duration(to: now()) <= VoiceRouting.ignoredSentenceWindow else { return nil }
+        return ignored.words
     }
 
     /// `text` runs once the sentences being checked before it have.
@@ -272,10 +288,12 @@ final class SpokenRouter {
             } else {
                 if probability == nil {
                     self.host?.recordVoiceGate(result: .droppedUnchecked, probability: nil, context: context)
+                    if !duringReview { self.ignored = (text, self.now()) }
                     self.host?.showNotice(VoiceRouting.uncheckedNotice)
                 } else if let probability {
                     self.host?.recordVoiceGate(result: .droppedSideTalk, probability: probability, context: context)
                     if probability >= VoiceRouting.borderlineAddressFloor {
+                        if !duringReview { self.ignored = (text, self.now()) }
                         let notice = duringReview && self.host?.reviewWaiting == true
                             ? VoiceRouting.reviewWaitingNotice
                             : VoiceRouting.notAddressedNotice
@@ -386,6 +404,7 @@ final class SpokenRouter {
 
     /// Sentences still being checked don't run, and the check asked ahead goes.
     func cancelChecks() {
+        ignored = nil
         spoken.cancelChecks()
         chain?.cancel()
         chain = nil

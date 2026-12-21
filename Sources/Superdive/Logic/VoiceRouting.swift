@@ -394,12 +394,16 @@ extension VoiceRouting {
     }
 
     /// Said when the addressee check couldn't be answered and the sentence was dropped.
-    static let uncheckedNotice = "Didn't catch whether that was for me. Say it again."
+    static let uncheckedNotice = "Didn't catch whether that was for me. Say \"Superdive\" to run it."
     /// Minimum addressee probability above which a rejected open-mic utterance shows a brief notice instead of
     /// disappearing silently (clearly off-topic side talk below this stays quiet).
     static let borderlineAddressFloor = 0.25
     /// Said when an open-mic sentence scored borderline on the addressee check and was dropped.
-    static let notAddressedNotice = "Ignored as side talk. Press Talk again or say \"Superdive\"."
+    static let notAddressedNotice = "Ignored as side talk. Say \"Superdive\" to run it."
+    /// How long after one of those notices "Superdive" on its own runs the sentence it was about.
+    static let ignoredSentenceWindow: Duration = .seconds(12)
+    /// Said when dictated words reached no text field.
+    static let dictationCopiedNotice = "No text field took that. It's copied: press ⌘V to paste."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
         "The speakers are playing, so that may not have been you. Press Stop listening and send, or use headphones."

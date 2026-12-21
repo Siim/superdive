@@ -2,15 +2,17 @@ import AppKit
 import CoreGraphics
 import Foundation
 import SuperdiveCore
+import Synchronization
 
-/// Inserts dictated text directly into the currently focused macOS text field via clipboard-preserving `⌘V`.
+/// Inserts dictated text into the focused text field of the app in front with a `⌘V` that leaves the clipboard as it was.
 ///
-/// Refuses to insert when secure event input is active or the focused Accessibility element is a
-/// password/secure field, and tags its synthetic `⌘V` `CGEvent`s with `SuperdiveEventTag` so
-/// `TakeoverMonitor` does not treat dictation pastes as user interruption.
+/// Never inserts into a password field or while secure event input is on. The synthetic `⌘V` carries `SuperdiveEventTag`,
+/// so `TakeoverMonitor` doesn't take it for the user.
 public enum DictationInserter: Sendable {
     public enum Outcome: Sendable, Equatable {
         case inserted(characterCount: Int, appName: String?)
+        /// No app read the text (no text field had the focus): it is on the clipboard, so it isn't lost.
+        case notTaken(text: String)
         case blockedSecureInput
         case empty
     }
@@ -19,103 +21,112 @@ public enum DictationInserter: Sendable {
     private static let attachedLeadingPunctuation: Set<Character> = [".", ",", "!", "?", ";", ":", ")", "]", "}"]
     private static let vKeyCode: CGKeyCode = 9 // kVK_ANSI_V
 
-    /// Inserts `rawText` into the currently focused field while preserving the user's prior pasteboard contents.
-    ///
-    /// Pass `prependSpaceWhenUnknown: true` for continuation segments within the same multi-sentence dictation
-    /// session so Electron apps whose `AXValue` cannot be read still get a space between consecutive sentences.
+    /// Inserts `rawText` where the caret is. `continues`: it follows a sentence inserted in the same dictation.
     public static func insert(
         _ rawText: String,
         accessibility: any Accessibility = AXAccessibility.shared,
-        prependSpaceWhenUnknown: Bool = false
+        continues: Bool = false
     ) async -> Outcome {
-        await insert(
-            rawText,
-            accessibility: accessibility,
-            prependSpaceWhenUnknown: prependSpaceWhenUnknown
-        ) { text in
-            await pasteTextPreservingClipboard(text)
+        await insert(rawText, accessibility: accessibility, continues: continues) { text in
+            await paste(text, on: .general, press: postCommandV)
         }
     }
 
-    /// Testable core accepting a custom paste closure so unit tests can verify security checks,
-    /// frontmost app resolution, and smart spacing without touching the live system pasteboard or HID tap.
+    /// The same with the paste given, so tests touch neither the real clipboard nor the keyboard. `paste` returns
+    /// whether an app took the text.
     static func insert(
         _ rawText: String,
         accessibility: any Accessibility,
-        prependSpaceWhenUnknown: Bool = false,
-        paste: @Sendable (String) async -> Void
+        continues: Bool = false,
+        paste: @Sendable (String) async -> Bool
     ) async -> Outcome {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
 
-        if accessibility.isSecureInputActive() {
-            return .blockedSecureInput
-        }
-        if (await accessibility.focusedElement())?.isSecure == true {
-            return .blockedSecureInput
-        }
+        let target = await accessibility.dictationTarget()
+        // Asked last, right before the paste: secure event input also covers fields Accessibility can't read.
+        guard target?.isSecure != true, !accessibility.isSecureInputActive() else { return .blockedSecureInput }
 
         let appName = (await accessibility.frontmostApp())?.name
-        let existingValue = await accessibility.focusedValue()
-        let textToInsert = textWithSmartLeadingSpace(
-            trimmed,
-            existingFieldValue: existingValue,
-            prependSpaceWhenUnknown: prependSpaceWhenUnknown
-        )
-        guard !textToInsert.isEmpty else { return .empty }
-
-        await paste(textToInsert)
-        return .inserted(characterCount: textToInsert.count, appName: appName)
+        let text = spaced(trimmed, after: target?.caret ?? .unknown, continues: continues)
+        guard await paste(text) else { return .notTaken(text: trimmed) }
+        return .inserted(characterCount: text.count, appName: appName)
     }
 
-    /// Prepends a single space when inserting after non-empty field text whose last character is
-    /// not already whitespace, a newline, or an opening bracket/quote (`(`, `[`, `{`, `"`, `'`, `“`).
-    /// When `existingFieldValue` is `nil` (for example in Electron composers whose AX value is unreadable)
-    /// and `prependSpaceWhenUnknown` is `true`, prepends a space unless the text begins with closing punctuation.
-    public static func textWithSmartLeadingSpace(
-        _ text: String,
-        existingFieldValue: String?,
-        prependSpaceWhenUnknown: Bool = false
-    ) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if let first = trimmed.first, attachedLeadingPunctuation.contains(first) {
-            return trimmed
+    /// `text` with a space in front when it would otherwise stick to the word or sentence before the caret.
+    static func spaced(_ text: String, after caret: DictationTarget.Caret, continues: Bool) -> String {
+        if let first = text.first, attachedLeadingPunctuation.contains(first) { return text }
+        switch caret {
+        case .after(let character):
+            return character.isWhitespace || openingCharacters.contains(character) ? text : " " + text
+        case .start, .unknown:
+            // Some web editors always report the caret at the start: after a sentence of this dictation, it isn't.
+            return continues ? " " + text : text
         }
-        guard let existing = existingFieldValue else {
-            return prependSpaceWhenUnknown ? " " + trimmed : trimmed
-        }
-        guard let last = existing.last else {
-            return trimmed
-        }
-        if last.isWhitespace || last.isNewline || openingCharacters.contains(last) {
-            return trimmed
-        }
-        return " " + trimmed
     }
 
     // MARK: - Pasteboard & Synthetic ⌘V
+
+    /// Hands the text over only when an app asks for it, which tells that one took it, and when.
+    private final class PromisedText: NSObject, NSPasteboardItemDataProvider, Sendable {
+        private let text: String
+        private let read = Mutex(false)
+
+        init(_ text: String) { self.text = text }
+
+        var wasRead: Bool { read.withLock { $0 } }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                        provideDataForType type: NSPasteboard.PasteboardType) {
+            item.setString(text, forType: type)
+            read.withLock { $0 = true }
+        }
+    }
+
+    /// Clipboard managers leave out items with these types (nspasteboard.org): dictation passes through the clipboard,
+    /// the user didn't copy it.
+    private static let passingThrough = ["org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType"]
+        .map { NSPasteboard.PasteboardType($0) }
 
     private struct SavedPasteboardItem {
         let representations: [(NSPasteboard.PasteboardType, Data)]
     }
 
+    /// Puts `text` on `pasteboard`, presses `⌘V` and gives the clipboard back once an app has read it. A fixed wait
+    /// pasted the user's old clipboard into apps slower than it. Returns false, with the text left on the clipboard,
+    /// when none has read it within `limit`.
     @MainActor
-    private static func pasteTextPreservingClipboard(_ text: String) async {
-        let pasteboard = NSPasteboard.general
+    static func paste(_ text: String, on pasteboard: NSPasteboard, limit: Duration = .seconds(1),
+                      press: () -> Void) async -> Bool {
         let saved = snapshotPasteboard(pasteboard)
+        let promise = PromisedText(text)
+        let item = NSPasteboardItem()
+        item.setDataProvider(promise, forTypes: [.string])
+        for type in passingThrough { item.setData(Data(), forType: type) }
+        // Not to the user's other devices (Universal Clipboard).
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        pasteboard.writeObjects([item])
+        let written = pasteboard.changeCount
 
+        let start = ContinuousClock.now
+        press()
+        while !promise.wasRead, pasteboard.changeCount == written, start.duration(to: .now) < limit {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let taken = promise.wasRead
+        // Some apps read it more than once.
+        if taken { try? await Task.sleep(for: max(.milliseconds(60), .milliseconds(140) - start.duration(to: .now))) }
+        // Something else was copied meanwhile: that stays.
+        guard pasteboard.changeCount == written else { return taken }
+        if taken { restorePasteboard(saved, to: pasteboard) } else { copy(text, to: pasteboard) }
+        return taken
+    }
+
+    /// Puts `text` on the clipboard for the user to paste.
+    @MainActor
+    public static func copy(_ text: String, to pasteboard: NSPasteboard = .general) {
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-        let writtenChangeCount = pasteboard.changeCount
-
-        postCommandV()
-
-        try? await Task.sleep(for: .milliseconds(140))
-
-        if pasteboard.changeCount == writtenChangeCount {
-            restorePasteboard(saved, to: pasteboard)
-        }
     }
 
     @MainActor

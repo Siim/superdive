@@ -569,7 +569,8 @@ import Testing
         ax.find([compose])
         let reflexes = ScriptedReflexes()
         let hands = RecordingHands()
-        let slowOCR = DelayedOCR(delay: .seconds(2), lines: [])
+        // Far longer than a loaded CI runner takes for the rest of the run (2.3 s seen).
+        let slowOCR = DelayedOCR(delay: .seconds(20), lines: [])
         let brain = ScriptedBrain([Plan(steps: [Step(kind: .click, target: "the Compose button")])])
         var settings = PilotSettings()
         settings.settleTimeout = .milliseconds(5)
@@ -586,7 +587,7 @@ import Testing
         #expect(outcome == .done(nil))
         #expect(reflexes.asks.get().isEmpty, "unambiguous AX match skips Jev completely")
         #expect(hands.actions.get() == [.click(at: compose.frame.center, button: .left, count: 1)])
-        #expect(elapsed < .milliseconds(1000), "AX-first race must not wait 2 s for slow Vision OCR (took \(elapsed))")
+        #expect(elapsed < .seconds(10), "AX-first race must not wait for slow Vision OCR (took \(elapsed))")
     }
 
     @Test func tier0LookupUsesNearHintToDisambiguateDuplicateWindowButtons() async {

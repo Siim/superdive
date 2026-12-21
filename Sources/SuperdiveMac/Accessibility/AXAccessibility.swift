@@ -153,6 +153,19 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
     }
 
+    /// `focusedElement` leaves password fields out, so it can't tell one from no focus at all: this can.
+    public func dictationTarget() async -> DictationTarget? {
+        await onQueue {
+            guard let focused = self.focusedAXElement(), !AX.isOwnProcess(focused) else { return nil }
+            guard Self.isSecure(focused) != true else { return DictationTarget(isSecure: true, caret: .unknown) }
+            guard let text = AX.string(AX.attribute(focused, AX.value)),
+                  let selection = AX.range(AX.attribute(focused, AX.selectedTextRange)) else {
+                return DictationTarget(isSecure: false, caret: .unknown)
+            }
+            return DictationTarget(isSecure: false, caret: DictationTarget.caret(in: text, at: selection.location))
+        }
+    }
+
     /// How many items the focused list, outline, table or icon view has selected (Finder's files), nil when unknown. The
     /// focus may be a row or cell inside the view, so its parent is asked too.
     public func selectedItemCount() async -> Int? {
@@ -736,23 +749,28 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// ancestors are secure fields.
     static func readSelectedText(from element: AXUIElement, maxLength: Int = BrainPrompt.maxSelectedTextCharacters,
                                  secureInputActive: () -> Bool = { IsSecureEventInputEnabled() }) -> String? {
-        guard !secureInputActive(), !AX.isOwnProcess(element) else { return nil }
+        // Fail closed if the focused element's own role cannot be read.
+        guard !secureInputActive(), isSecure(element) == false, !secureInputActive() else { return nil }
+        return AXRules.selectedText(AX.string(AX.attribute(element, AX.selectedText)), maxLength: maxLength)
+    }
+
+    /// Whether `element` or an element around it is a password field; nil when its role can't be read, or when it is
+    /// Superdive's own.
+    private static func isSecure(_ element: AXUIElement) -> Bool? {
         var current: AXUIElement? = element
         for depth in 0..<8 {
             guard let node = current else { break }
             guard !AX.isOwnProcess(node) else { return nil }
             let values = AX.values(node, [AX.role, AX.subrole, AX.parent])
             guard let role = AX.string(values[0]) else {
-                // Fail closed if the focused element's own role cannot be read.
                 if depth == 0 { return nil }
                 break
             }
-            if AXRules.isSecure(role: role, subrole: AX.string(values[1])) { return nil }
+            if AXRules.isSecure(role: role, subrole: AX.string(values[1])) { return true }
             if AXRules.boundaryRoles.contains(role) || role == "AXWebArea" { break }
             current = AX.element(values[2])
         }
-        guard !secureInputActive() else { return nil }
-        return AXRules.selectedText(AX.string(AX.attribute(element, AX.selectedText)), maxLength: maxLength)
+        return false
     }
 
     /// The element under `point` for the Brain's context: the enclosing actionable control when there is one, else the

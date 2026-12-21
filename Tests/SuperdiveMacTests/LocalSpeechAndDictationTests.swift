@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 import Foundation
 import SuperdiveCore
 import Synchronization
@@ -216,105 +216,103 @@ struct LocalSpeechAndDictationTests {
 
     // MARK: - DictationInserter
 
-    @Test func textWithSmartLeadingSpaceHandlesAllBoundaryCharacters() {
-        #expect(DictationInserter.textWithSmartLeadingSpace("", existingFieldValue: "Hello") == "")
-        #expect(DictationInserter.textWithSmartLeadingSpace("   \n\t ", existingFieldValue: "Hello") == "")
-
-        // Nil (unreadable Electron field) and empty fields insert trimmed text with no leading space.
-        #expect(DictationInserter.textWithSmartLeadingSpace("  hello world  ", existingFieldValue: nil) == "hello world")
-        #expect(DictationInserter.textWithSmartLeadingSpace("hello", existingFieldValue: "") == "hello")
-
-        // Existing text ending in a word or punctuation gets a single leading space.
-        #expect(DictationInserter.textWithSmartLeadingSpace("world", existingFieldValue: "Hello") == " world")
-        #expect(DictationInserter.textWithSmartLeadingSpace("next sentence", existingFieldValue: "Done.") == " next sentence")
-
-        // Existing text ending in whitespace or newline gets no extra space.
-        #expect(DictationInserter.textWithSmartLeadingSpace("world", existingFieldValue: "Hello ") == "world")
-        #expect(DictationInserter.textWithSmartLeadingSpace("world", existingFieldValue: "Hello\t") == "world")
-        #expect(DictationInserter.textWithSmartLeadingSpace("world", existingFieldValue: "Hello\n") == "world")
-
-        // Opening brackets and quotes get no leading space.
-        for opener in ["(", "[", "{", "\"", "'", "\u{201C}"] {
-            #expect(
-                DictationInserter.textWithSmartLeadingSpace("hello", existingFieldValue: "prefix \(opener)") == "hello",
-                "Expected no leading space after \(opener)"
-            )
+    @Test func dictatedTextIsSpacedByWhatStandsBeforeTheCaret() {
+        #expect(DictationInserter.spaced("world", after: .after("o"), continues: false) == " world")
+        #expect(DictationInserter.spaced("next", after: .after("."), continues: false) == " next")
+        for before: Character in [" ", "\t", "\n", "(", "[", "{", "\"", "'", "\u{201C}"] {
+            #expect(DictationInserter.spaced("world", after: .after(before), continues: true) == "world")
         }
+        #expect(DictationInserter.spaced("hello", after: .start, continues: false) == "hello")
+        #expect(DictationInserter.spaced("hello", after: .unknown, continues: false) == "hello")
+        // Web editors that always report the caret at the start, and unreadable ones, still get sentences apart.
+        #expect(DictationInserter.spaced("hello", after: .start, continues: true) == " hello")
+        #expect(DictationInserter.spaced("hello", after: .unknown, continues: true) == " hello")
+        #expect(DictationInserter.spaced("!", after: .after("o"), continues: true) == "!")
     }
 
-    @Test func dictationInserterRefusesEmptyAndSecureInputs() async {
-        // Empty / whitespace-only returns .empty without touching accessibility.
-        let normalAX = StubAccessibility(
-            app: AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 42),
-            focused: UIElement(id: 1, role: "AXTextArea", frame: .zero, isSecure: false),
-            value: "Existing"
-        )
-        #expect(await DictationInserter.insert("   \n ", accessibility: normalAX) == .empty)
-
-        // Secure event input active blocks immediately.
-        let secureInputAX = StubAccessibility(
-            app: AppInfo(name: "1Password"),
-            focused: UIElement(id: 1, role: "AXTextField", frame: .zero, isSecure: false),
-            value: nil,
-            secureInput: true
-        )
-        #expect(await DictationInserter.insert("my password", accessibility: secureInputAX) == .blockedSecureInput)
-
-        // Focused secure text field blocks immediately even if global secure input flag is false.
-        let secureFieldAX = StubAccessibility(
-            app: AppInfo(name: "Safari"),
-            focused: UIElement(id: 2, role: "AXSecureTextField", frame: .zero, isSecure: true),
-            value: nil,
-            secureInput: false
-        )
-        #expect(await DictationInserter.insert("my password", accessibility: secureFieldAX) == .blockedSecureInput)
+    @Test func theCaretIsReadFromItsPlaceInTheTextNotTheEnd() {
+        #expect(DictationTarget.caret(in: "Hello world", at: 6) == .after(" "))
+        #expect(DictationTarget.caret(in: "Hello world", at: 5) == .after("o"))
+        // A placeholder reported as the value: the caret is still at the start.
+        #expect(DictationTarget.caret(in: "Ask anything", at: 0) == .start)
+        #expect(DictationTarget.caret(in: "Tere 👋🏽", at: ("Tere 👋🏽" as NSString).length) == .after("👋🏽"))
+        #expect(DictationTarget.caret(in: "Hi", at: 9) == .unknown)
     }
 
-    @Test func dictationInserterAppliesSmartSpacingAndReportsAppName() async {
+    // MARK: Paste, on a clipboard of the test's own
+
+    @MainActor private func clipboard(holding text: String) -> NSPasteboard {
+        let pasteboard = NSPasteboard.withUniqueName()
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return pasteboard
+    }
+
+    /// An app that takes 400 ms to handle ⌘V got the user's old clipboard while the paste waited a fixed 140 ms.
+    @Test @MainActor func aSlowAppStillGetsTheDictationAndTheClipboardComesBack() async {
+        let pasteboard = clipboard(holding: "copied earlier")
+        defer { pasteboard.releaseGlobally() }
+        var app: Task<String?, Never>?
+        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: .seconds(10)) {
+            app = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(400))
+                return pasteboard.string(forType: .string)
+            }
+        }
+        #expect(taken)
+        #expect(await app?.value == "dictated")
+        #expect(pasteboard.string(forType: .string) == "copied earlier")
+    }
+
+    @Test @MainActor func dictationNoAppTakesStaysOnTheClipboard() async {
+        let pasteboard = clipboard(holding: "copied earlier")
+        defer { pasteboard.releaseGlobally() }
+        let taken = await DictationInserter.paste("dictated", on: pasteboard, limit: .milliseconds(100)) {}
+        #expect(!taken)
+        #expect(pasteboard.string(forType: .string) == "dictated")
+    }
+
+    @Test @MainActor func somethingCopiedDuringThePasteIsKept() async {
+        let pasteboard = clipboard(holding: "copied earlier")
+        defer { pasteboard.releaseGlobally() }
+        _ = await DictationInserter.paste("dictated", on: pasteboard, limit: .seconds(1)) {
+            pasteboard.clearContents()
+            pasteboard.setString("copied just now", forType: .string)
+        }
+        #expect(pasteboard.string(forType: .string) == "copied just now")
+    }
+
+    @Test func dictationNeverGoesIntoAPasswordField() async {
         let pasted = Mutex<[String]>([])
-        let notesAX = StubAccessibility(
-            app: AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 100),
-            focused: UIElement(id: 1, role: "AXTextArea", frame: .zero, isSecure: false),
-            value: "Hello"
-        )
+        let paste: @Sendable (String) async -> Bool = { text in pasted.withLock { $0.append(text) }; return true }
+        let notes = StubAccessibility(app: AppInfo(name: "Notes"), target: DictationTarget(isSecure: false, caret: .start))
+        #expect(await DictationInserter.insert("   \n ", accessibility: notes, paste: paste) == .empty)
 
-        let outcome = await DictationInserter.insert("  world  ", accessibility: notesAX) { text in
-            pasted.withLock { $0.append(text) }
-        }
+        // Secure event input (what password fields turn on), also when Accessibility says nothing about the focus.
+        let secureInput = StubAccessibility(app: AppInfo(name: "1Password"), target: nil, secureInput: true)
+        #expect(await DictationInserter.insert("my password", accessibility: secureInput, paste: paste) == .blockedSecureInput)
+        // A password field in an app that doesn't turn it on.
+        let secureField = StubAccessibility(app: AppInfo(name: "Safari"), target: DictationTarget(isSecure: true, caret: .unknown))
+        #expect(await DictationInserter.insert("my password", accessibility: secureField, paste: paste) == .blockedSecureInput)
+        #expect(pasted.withLock { $0 }.isEmpty)
+    }
 
-        #expect(outcome == .inserted(characterCount: 6, appName: "Notes"))
-        #expect(pasted.withLock { $0 } == [" world"])
+    @Test func dictationReportsWhereItWentOrThatNothingTookIt() async {
+        let pasted = Mutex<[String]>([])
+        let paste: @Sendable (String) async -> Bool = { text in pasted.withLock { $0.append(text) }; return true }
+        let notes = StubAccessibility(app: AppInfo(name: "Notes"), target: DictationTarget(isSecure: false, caret: .after("o")))
+        #expect(await DictationInserter.insert("  world  ", accessibility: notes, paste: paste)
+                == .inserted(characterCount: 6, appName: "Notes"))
+        // An editor Accessibility can't read: only a sentence that follows another gets a space.
+        let slack = StubAccessibility(app: AppInfo(name: "Slack"), target: nil)
+        #expect(await DictationInserter.insert("ship it", accessibility: slack, paste: paste)
+                == .inserted(characterCount: 7, appName: "Slack"))
+        #expect(await DictationInserter.insert("right away.", accessibility: slack, continues: true, paste: paste)
+                == .inserted(characterCount: 12, appName: "Slack"))
+        #expect(pasted.withLock { $0 } == [" world", "ship it", " right away."])
 
-        // Unreadable Electron focusedValue == nil inserts trimmed text without extra leading space on first segment,
-        // and prepends a single space on continuation segments within the same dictation run (except before punctuation).
-        let electronAX = StubAccessibility(
-            app: AppInfo(name: "Slack"),
-            focused: UIElement(id: 2, role: "AXTextArea", frame: .zero, isSecure: false),
-            value: nil
-        )
-        let secondOutcome = await DictationInserter.insert("  ship it  ", accessibility: electronAX) { text in
-            pasted.withLock { $0.append(text) }
-        }
-        #expect(secondOutcome == .inserted(characterCount: 7, appName: "Slack"))
-
-        let continuationOutcome = await DictationInserter.insert(
-            "right away.",
-            accessibility: electronAX,
-            prependSpaceWhenUnknown: true
-        ) { text in
-            pasted.withLock { $0.append(text) }
-        }
-        #expect(continuationOutcome == .inserted(characterCount: 12, appName: "Slack"))
-
-        let punctuationOutcome = await DictationInserter.insert(
-            "!",
-            accessibility: electronAX,
-            prependSpaceWhenUnknown: true
-        ) { text in
-            pasted.withLock { $0.append(text) }
-        }
-        #expect(punctuationOutcome == .inserted(characterCount: 1, appName: "Slack"))
-        #expect(pasted.withLock { $0 } == [" world", "ship it", " right away.", "!"])
+        #expect(await DictationInserter.insert(" lost? ", accessibility: slack, continues: true) { _ in false }
+                == .notTaken(text: "lost?"))
     }
 
     @Test func realInstalledSherpaOnnxModelConnectsDecodesAndCommitsWithoutHanging() async throws {
@@ -359,15 +357,15 @@ private struct EmptySecretStore: SecretStore {
 
 private struct StubAccessibility: Accessibility {
     var app: AppInfo?
-    var focused: UIElement?
-    var value: String?
+    var target: DictationTarget?
     var secureInput = false
 
     func frontmostApp() async -> AppInfo? { app }
     func actionableElement(at point: CGPoint) async -> UIElement? { nil }
     func lookalikes(of element: UIElement) async -> [UIElement] { [] }
-    func focusedElement() async -> UIElement? { focused }
-    func focusedValue() async -> String? { value }
+    func focusedElement() async -> UIElement? { nil }
+    func focusedValue() async -> String? { nil }
+    func dictationTarget() async -> DictationTarget? { target }
     func summary(limit: Int) async -> [UIElement] { [] }
     func isSecureInputActive() -> Bool { secureInput }
 }
