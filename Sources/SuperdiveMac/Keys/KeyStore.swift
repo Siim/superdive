@@ -1,5 +1,6 @@
 import Foundation
 import SuperdiveCore
+import Synchronization
 
 /// The API keys Superdive can use.
 public enum KeyKind: String, Sendable, CaseIterable {
@@ -56,11 +57,27 @@ public struct KeyStore: Sendable {
     public static var legacyDevFile: URL { home.appending(path: ".config/skyclone/dev.env") }
     private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
 
+    private static let cacheTTL: Duration = .seconds(5)
+    /// Bumped whenever any `KeyStore` backed by `KeychainSecretStore` writes or deletes a key so separate `KeyStore()`
+    /// instances (e.g. `KeyCenter` and `LiveSessionController`) immediately drop stale cached entries.
+    private static let keychainEpoch = Mutex<UInt64>(0)
+
+    private final class CacheBox: Sendable {
+        struct Entry {
+            var value: ResolvedKey?
+            var cachedAt: ContinuousClock.Instant
+            var epoch: UInt64
+        }
+        let storage = Mutex<[KeyKind: Entry]>([:])
+    }
+
     // Internal, not private, so tests can check what the defaults read.
     let secrets: any SecretStore
     private let environment: [String: String]
     let devFiles: [URL]
     private let transport: any KeyTestTransport
+    private let cache: CacheBox
+    private let usesKeychain: Bool
 
     public init(secrets: any SecretStore = KeychainSecretStore(readFallbacks: [KeyStore.legacyService]),
                 environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -70,11 +87,33 @@ public struct KeyStore: Sendable {
         self.environment = environment
         self.devFiles = devFiles
         self.transport = transport
+        self.cache = CacheBox()
+        self.usesKeychain = secrets is KeychainSecretStore
     }
 
     // MARK: Lookup
 
     public func resolve(_ kind: KeyKind) -> ResolvedKey? {
+        let now = ContinuousClock.now
+        let currentEpoch = usesKeychain ? Self.keychainEpoch.withLock { $0 } : 0
+        if let hit = cache.storage.withLock({ entries -> ResolvedKey?? in
+            guard let entry = entries[kind],
+                  entry.cachedAt.duration(to: now) < Self.cacheTTL,
+                  !usesKeychain || entry.epoch == currentEpoch else {
+                return nil
+            }
+            return .some(entry.value)
+        }) {
+            return hit
+        }
+        let resolved = resolveUncached(kind)
+        cache.storage.withLock { entries in
+            entries[kind] = CacheBox.Entry(value: resolved, cachedAt: now, epoch: currentEpoch)
+        }
+        return resolved
+    }
+
+    private func resolveUncached(_ kind: KeyKind) -> ResolvedKey? {
         if let saved = Self.clean((try? secrets.read(account: kind.account)) ?? nil) {
             return ResolvedKey(value: saved, source: .keychain)
         }
@@ -95,6 +134,20 @@ public struct KeyStore: Sendable {
         return nil
     }
 
+    /// Drops cached key resolutions immediately (called after writes, deletes, or Setup key changes).
+    public func invalidateCache(for kind: KeyKind? = nil) {
+        cache.storage.withLock { entries in
+            if let kind {
+                entries.removeValue(forKey: kind)
+            } else {
+                entries.removeAll()
+            }
+        }
+        if usesKeychain {
+            Self.keychainEpoch.withLock { $0 &+= 1 }
+        }
+    }
+
     public func key(_ kind: KeyKind) -> String? {
         resolve(kind)?.value
     }
@@ -112,11 +165,13 @@ public struct KeyStore: Sendable {
             return
         }
         try secrets.write(key, account: kind.account)
+        invalidateCache(for: kind)
     }
 
     /// Deletes the saved key, also from the older Keychain service. Environment and dev-file keys are untouched.
     public func delete(_ kind: KeyKind) throws {
         try secrets.delete(account: kind.account)
+        invalidateCache(for: kind)
     }
 
     // MARK: Testing a key

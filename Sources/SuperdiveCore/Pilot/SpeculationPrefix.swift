@@ -26,11 +26,76 @@ public enum SpeculationPrefix: Sendable {
         case contradiction
     }
 
-    /// App-opening verbs that can start a valid 2-word side-effect-free prefix (e.g. "open Numbers", "launch Safari").
-    private static let shortOpenVerbs: Set<Substring> = ["open", "launch", "start"]
+    /// App-opening verbs that can start a valid 2-word side-effect-free prefix (e.g. "open Numbers", "ava Mail").
+    private static let shortOpenVerbs: Set<Substring> = [
+        "open", "launch", "start",
+        "ava", "avada", "käivita", "käivitada",
+    ]
+
+    /// Safe click/point verbs that can start a valid 2-word pre-location prefix (e.g. "click Compose", "kliki Seaded").
+    private static let shortClickVerbs: Set<Substring> = [
+        "click", "tap", "kliki", "klõpsa", "puuduta",
+    ]
 
     /// Incomplete second words that shouldn't trigger 2-word app-opening speculation ("open the", "open a", "open my").
-    private static let incompleteOpenTargets: Set<Substring> = ["the", "a", "an", "my", "this", "that", "it", "up"]
+    private static let incompleteOpenTargets: Set<Substring> = [
+        "the", "a", "an", "my", "this", "that", "it", "up", "on", "at", "to",
+        "see", "seda", "selle", "sellele", "rakendus", "äpp",
+    ]
+
+    /// Incomplete or deictic words that shouldn't trigger 2-word click/point speculation ("click on", "click the", "tap it").
+    private static let incompleteClickTargets: Set<Substring> = [
+        "the", "a", "an", "on", "at", "to", "my", "this", "that", "it",
+        "here", "there", "see", "seda", "selle", "sellele", "sinna", "siia", "seal",
+        "nupp", "nuppu", "nupule", "nupu",
+    ]
+
+    /// Explicit retraction words right after a compound joiner ("open Safari and actually...", "ava Mail ja tühista").
+    /// Deliberately excludes `"wait"` so `"open Numbers and wait for it to load"` remains valid.
+    private static let postJoinerLeadingRetractions: Set<Substring> = [
+        "no", "nope", "nah", "actually", "instead", "cancel", "stop",
+        "sorry", "oops", "scratch", "forget", "nevermind", "nvm", "don't", "dont",
+        "ei", "oota", "tegelikult", "hoopis", "tühista", "unusta", "peata",
+    ]
+
+    private static let trailingCompoundJoinerSuffixes: [String] = [
+        " and then", " and", " then", " after that", " afterwards",
+        " ja siis", " ja", " ning siis", " ning",
+    ]
+
+    private static let leadingJoinerPrefixes: [String] = [
+        "and then ", "and ", "then ", "after that ", "afterwards ",
+        "ja siis ", "ja ", "ning siis ", "ning ",
+    ]
+
+    private static let openWrapperPrefixes: [String] = ["the app ", "the ", "rakendus ", "äpp "]
+    private static let openWrapperSuffixes: [String] = [" application", " app", " rakendus", " äpp"]
+
+    private static let clickClausePrefixes: [(prefix: String, estonian: Bool)] = [
+        ("double click on ", false),
+        ("double click ", false),
+        ("double-click on ", false),
+        ("double-click ", false),
+        ("double tap ", false),
+        ("right click on ", false),
+        ("right click ", false),
+        ("right-click on ", false),
+        ("right-click ", false),
+        ("click on ", false),
+        ("click ", false),
+        ("tap on ", false),
+        ("tap ", false),
+        ("point at ", false),
+        ("point to ", false),
+        ("kliki ", true),
+        ("klõpsa ", true),
+        ("puuduta ", true),
+        ("osuta ", true),
+    ]
+
+    private static let estonianClickPrefixes: [String] = ["nupule ", "nuppu "]
+    private static let estonianClickSuffixes: [String] = [" nupule", " nuppu", " nupu"]
+    private static let bareEstonianControlNouns: Set<Substring> = ["nupp", "nuppu", "nupule", "nupu"]
 
     /// Leading words right after the prefix that retract, cancel, or switch away from what was said so far
     /// (e.g. "open Numbers, actually open Notes", "open Numbers wait no", "open Numbers cancel").
@@ -177,9 +242,9 @@ public enum SpeculationPrefix: Sendable {
         return Array(steps.prefix(while: isSideEffectFree))
     }
 
-    /// Whether `partial` is substantial enough to plan ahead: at least 3 words (as before), or a 2-word app-opening
-    /// prefix such as "open Numbers" or "launch Safari" whose leading `open_app` can run side-effect-free while the
-    /// user finishes speaking.
+    /// Whether `partial` is substantial enough to plan ahead: at least 3 words (as before), a 2-word app-opening
+    /// prefix such as "open Numbers" / "ava Mail", or a 2-word safe click/point prefix such as "click Compose" /
+    /// "tap Settings" / "kliki Seaded".
     public static func isEligiblePartial(_ partial: String) -> Bool {
         var wordCount = 0
         var inWord = false
@@ -192,15 +257,192 @@ public enum SpeculationPrefix: Sendable {
                 if wordCount >= minimumWords { return true }
             }
         }
-        // Only 2-word inputs can yield a 2-token `open <App>` prefix (`Grammar.normalize` never inserts whitespace).
+        // Only 2-word inputs can yield a 2-token open/click prefix (`Grammar.normalize` never inserts whitespace).
         guard wordCount == 2 else { return false }
         let normalized = Grammar.normalize(partial)
         guard !normalized.isEmpty else { return false }
         let words = tokenSlices(of: normalized)
-        guard words.count == 2, shortOpenVerbs.contains(words[0]) else {
-            return false
+        guard words.count == 2 else { return false }
+        let verb = words[0], target = words[1]
+        if shortOpenVerbs.contains(verb) {
+            return !incompleteOpenTargets.contains(target) && !Grammar.isDeictic(String(target))
         }
-        return !incompleteOpenTargets.contains(words[1])
+        if shortClickVerbs.contains(verb) {
+            return !incompleteClickTargets.contains(target)
+                && !Grammar.isDeictic(String(target))
+                && !RiskWords.isRisky(String(target))
+        }
+        return false
+    }
+
+    /// Returns a word-locked leading actionable clause whenever `partial` starts with an open-app clause
+    /// (`<open/launch/start/switch to/ava/käivita> <X> <and/then/ja/ning/...>`) OR a safe click/point clause
+    /// (`<click/tap/kliki> <X> <and/then/ja/...>`) followed by a compound joiner and no retraction words, so
+    /// `SpeculationTimer` can fire immediately mid-sentence without waiting for a pause.
+    public static func lockedActionablePrefix(in partial: String) -> String? {
+        let originalSub = Grammar.trimWhitespaceAndNewlines(partial)
+        guard !originalSub.isEmpty, Grammar.typedText(String(originalSub)) == nil else { return nil }
+        let normalized = Grammar.normalize(partial)
+        guard !normalized.isEmpty else { return nil }
+
+        guard let split = firstJoinerSplit(in: normalized[...]) else { return nil }
+        let head = split.head
+        guard !head.isEmpty else { return nil }
+        let headString = String(head)
+
+        // Never lock a prefix when the remainder retracts or contradicts it.
+        guard relation(prefix: headString, committed: normalized) != .contradiction else { return nil }
+        if !split.afterJoiner.isEmpty, contradictsAfterJoiner(split.afterJoiner) {
+            return nil
+        }
+
+        // 1. Word-locked open-app clause ("open Safari and ...", "switch to Mail then ...", "ava Mail ja ...").
+        if Grammar.commonShortcut(headString) == nil,
+           let rawTarget = Grammar.stripOpenAppPrefixSlice(head) {
+            let cleaned = stripOpenWrappers(rawTarget)
+            let targetWords = tokenSlices(of: String(cleaned))
+            if !targetWords.isEmpty,
+               targetWords.count <= 4,
+               !(targetWords.count == 1 && incompleteOpenTargets.contains(targetWords[0])),
+               !Grammar.isDeictic(String(cleaned)) {
+                return restoreCaseForward(head, from: originalSub)
+            }
+        }
+
+        // 2. Word-locked safe click/point clause ("click Compose and ...", "tap Settings then ...", "kliki Seaded ja ...").
+        if extractSafeClickTarget(from: head, original: originalSub) != nil {
+            return restoreCaseForward(head, from: originalSub)
+        }
+
+        return nil
+    }
+
+    /// Extracts a clean, non-risky UI target name from `"click <Target>"`, `"click on <Target>"`, `"tap <Target>"`,
+    /// `"point at <Target>"`, `"kliki <Target>"`, or their compound prefixes (`"click Compose and write..."` ->
+    /// `"Compose"`), so `Pilot.prepare` can pre-locate the control via Tier-0 AX/OCR and glide the arrow mid-sentence.
+    public static func leadingClickTarget(in partial: String) -> String? {
+        let originalSub = Grammar.trimWhitespaceAndNewlines(partial)
+        guard !originalSub.isEmpty, Grammar.typedText(String(originalSub)) == nil else { return nil }
+        let normalized = Grammar.normalize(partial)
+        guard !normalized.isEmpty else { return nil }
+
+        let clause: Substring
+        if let split = firstJoinerSplit(in: normalized[...]) {
+            guard !split.head.isEmpty else { return nil }
+            let headString = String(split.head)
+            guard relation(prefix: headString, committed: normalized) != .contradiction else { return nil }
+            if !split.afterJoiner.isEmpty, contradictsAfterJoiner(split.afterJoiner) {
+                return nil
+            }
+            clause = split.head
+        } else {
+            clause = normalized[...]
+        }
+
+        return extractSafeClickTarget(from: clause, original: originalSub)
+    }
+
+    private static func firstJoinerSplit(in text: Substring) -> (head: Substring, afterJoiner: Substring)? {
+        if let cutIdx = Grammar.firstCompoundJoinerIndex(in: text) {
+            let head = Grammar.trimHorizontalWhitespace(text[..<cutIdx])
+            var tail = text[cutIdx...]
+            if tail.hasPrefix(", ") || tail.hasPrefix("; ") {
+                tail = Grammar.trimHorizontalWhitespace(tail.dropFirst(2))
+            } else {
+                tail = Grammar.trimHorizontalWhitespace(tail)
+                for prefix in leadingJoinerPrefixes where tail.hasPrefix(prefix) {
+                    tail = Grammar.trimHorizontalWhitespace(tail.dropFirst(prefix.count))
+                    break
+                }
+            }
+            return (head, tail)
+        }
+
+        for suffix in trailingCompoundJoinerSuffixes where text.hasSuffix(suffix) {
+            let head = Grammar.trimHorizontalWhitespace(text.dropLast(suffix.count))
+            return (head, "")
+        }
+        return nil
+    }
+
+    private static func contradictsAfterJoiner(_ afterJoiner: Substring) -> Bool {
+        let tokens = tokenSlices(of: String(afterJoiner))
+        guard let first = tokens.first else { return false }
+        if postJoinerLeadingRetractions.contains(first) { return true }
+        if tokens.last == "instead" || tokens.last == "hoopis" { return true }
+        for token in tokens {
+            if token == "tegelikult" || token == "tühista" || token == "nevermind" || token == "nvm" {
+                return true
+            }
+        }
+        // Check multi-word retraction phrases without rejecting benign `"and wait for it to load"`.
+        let count = tokens.count
+        guard count >= 2 else { return false }
+        for i in 0..<(count - 1) {
+            if tokens[i] == "wait", tokens[i + 1] == "no" { return true }
+        }
+        return containsRetractionPhrase(tokens[...])
+    }
+
+    private static func stripOpenWrappers(_ raw: Substring) -> Substring {
+        var value = Grammar.trimHorizontalWhitespace(raw)
+        for prefix in openWrapperPrefixes where value.hasPrefix(prefix) {
+            value = value.dropFirst(prefix.count)
+            break
+        }
+        for suffix in openWrapperSuffixes where value.hasSuffix(suffix) {
+            value = value.dropLast(suffix.count)
+            break
+        }
+        return Grammar.trimHorizontalWhitespace(value)
+    }
+
+    private static func extractSafeClickTarget(from clause: Substring, original: Substring) -> String? {
+        for entry in clickClausePrefixes where clause.hasPrefix(entry.prefix) {
+            var rest = Grammar.trimHorizontalWhitespace(clause.dropFirst(entry.prefix.count))
+            if entry.estonian {
+                if rest.hasSuffix(" peale") {
+                    rest = Grammar.trimHorizontalWhitespace(rest.dropLast(6))
+                }
+                for prefix in estonianClickPrefixes where rest.hasPrefix(prefix) {
+                    rest = Grammar.trimHorizontalWhitespace(rest.dropFirst(prefix.count))
+                    break
+                }
+                for suffix in estonianClickSuffixes where rest.hasSuffix(suffix) {
+                    rest = Grammar.trimHorizontalWhitespace(rest.dropLast(suffix.count))
+                    break
+                }
+                if bareEstonianControlNouns.contains(rest) { return nil }
+            } else {
+                if rest.hasPrefix("on ") {
+                    rest = Grammar.trimHorizontalWhitespace(rest.dropFirst(3))
+                }
+                for article in ["the ", "a ", "an "] where rest.hasPrefix(article) {
+                    rest = Grammar.trimHorizontalWhitespace(rest.dropFirst(article.count))
+                    break
+                }
+            }
+
+            guard !rest.isEmpty, rest.index(after: rest.startIndex) < rest.endIndex else { return nil }
+            let targetTokens = tokenSlices(of: String(rest))
+            guard !targetTokens.isEmpty, targetTokens.count <= 5 else { return nil }
+            if targetTokens.count == 1, incompleteClickTargets.contains(targetTokens[0]) {
+                return nil
+            }
+            let targetLower = String(rest)
+            guard !Grammar.isDeictic(targetLower), !RiskWords.isRisky(targetLower) else {
+                return nil
+            }
+            return restoreCaseForward(rest, from: original)
+        }
+        return nil
+    }
+
+    private static func restoreCaseForward(_ lowered: Substring, from original: Substring) -> String {
+        if let range = original.range(of: lowered, options: .caseInsensitive) {
+            return String(original[range])
+        }
+        return String(lowered)
     }
 
     /// Single-pass retraction/contradiction detector over trailing tokens using O(1) first-word dispatch.
@@ -208,7 +450,10 @@ public enum SpeculationPrefix: Sendable {
         guard let first = remainder.first else { return false }
         if leadingRetractions.contains(first) { return true }
         if remainder.last == "instead" { return true }
+        return containsRetractionPhrase(remainder)
+    }
 
+    private static func containsRetractionPhrase(_ remainder: ArraySlice<Substring>) -> Bool {
         let count = remainder.count
         guard count >= 2 else { return false }
         let base = remainder.startIndex

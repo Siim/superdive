@@ -18,7 +18,7 @@ public enum EyesLimits {
     /// Default fraction of 64×40 cells that must change to count as a settle-resetting change (0.5%).
     public static let defaultSettleChangeFraction: Double = 0.005
     /// Default number of frames retained in the change history ring buffer.
-    public static let defaultHistoryCapacity: Int = 48
+    public static let defaultHistoryCapacity: Int = 96
 }
 
 /// Integer pixel dimensions guaranteed to be even and positive.
@@ -285,6 +285,23 @@ public enum EyesGeometry {
 
     // MARK: - Crop Planning
 
+    private static let cropSizeBuckets: [Int] = [280, 384, 512, 768, 1024]
+
+    /// Quantizes a crop target dimension to the nearest clean bucket (`280, 384, 512, 768, 1024`)
+    /// so `HardwareJPEGEncoder`'s 6-slot `VTCompressionSession` LRU stays warm across varied crop sizes.
+    public static func quantizeCropSide(_ value: Int) -> Int {
+        var best = cropSizeBuckets[0]
+        var bestDistance = abs(value - best)
+        for bucket in cropSizeBuckets.dropFirst() {
+            let distance = abs(value - bucket)
+            if distance <= bestDistance {
+                best = bucket
+                bestDistance = distance
+            }
+        }
+        return best
+    }
+
     /// Plans an even-aligned crop from the in-RAM buffer covering `region` (global CG points).
     ///
     /// - Expands around the region's centre when either side would be below `280` pixels.
@@ -324,14 +341,36 @@ public enum EyesGeometry {
         let minCutW = min(EyesLimits.minImageSide, bufW)
         let minCutH = min(EyesLimits.minImageSide, bufH)
 
-        let cutW = min(bufW, max(minCutW, ceilToEven(baseWidth)))
-        let cutH = min(bufH, max(minCutH, ceilToEven(baseHeight)))
+        let cutW: Int
+        let cutH: Int
+        let cutX: Int
+        let cutY: Int
 
-        let maxX = bufW - cutW
-        let maxY = bufH - cutH
-
-        let cutX = roundToEven(Double(targetCenter.x) - Double(cutW) / 2.0, min: 0, max: maxX)
-        let cutY = roundToEven(Double(targetCenter.y) - Double(cutH) / 2.0, min: 0, max: maxY)
+        if !intersection.isNull && (intersection.width > 0 || intersection.height > 0) {
+            let needMinX = max(0, floorToEven(Double(intersection.minX)))
+            let needMaxX = min(bufW, ceilToEven(Double(intersection.maxX)))
+            let needMinY = max(0, floorToEven(Double(intersection.minY)))
+            let needMaxY = min(bufH, ceilToEven(Double(intersection.maxY)))
+            cutW = min(bufW, max(minCutW, needMaxX - needMinX))
+            cutH = min(bufH, max(minCutH, needMaxY - needMinY))
+            let maxX = bufW - cutW
+            let maxY = bufH - cutH
+            let centeredX = roundToEven(Double(targetCenter.x) - Double(cutW) / 2.0, min: 0, max: maxX)
+            let centeredY = roundToEven(Double(targetCenter.y) - Double(cutH) / 2.0, min: 0, max: maxY)
+            let loX = max(0, needMaxX - cutW)
+            let hiX = min(maxX, needMinX)
+            let loY = max(0, needMaxY - cutH)
+            let hiY = min(maxY, needMinY)
+            cutX = loX <= hiX ? min(max(centeredX, loX), hiX) : centeredX
+            cutY = loY <= hiY ? min(max(centeredY, loY), hiY) : centeredY
+        } else {
+            cutW = min(bufW, max(minCutW, ceilToEven(baseWidth)))
+            cutH = min(bufH, max(minCutH, ceilToEven(baseHeight)))
+            let maxX = bufW - cutW
+            let maxY = bufH - cutH
+            cutX = roundToEven(Double(targetCenter.x) - Double(cutW) / 2.0, min: 0, max: maxX)
+            cutY = roundToEven(Double(targetCenter.y) - Double(cutH) / 2.0, min: 0, max: maxY)
+        }
 
         let sourceRect = CGRect(x: cutX, y: cutY, width: cutW, height: cutH)
         let covered = pixelsToRect(sourceRect, displayFrame: displayFrame, pixelSize: evenBufferSize)
@@ -339,8 +378,11 @@ public enum EyesGeometry {
         let encoded: PixelSize
         if cutW >= EyesLimits.minImageSide && cutW <= EyesLimits.maxImageSide
             && cutH >= EyesLimits.minImageSide && cutH <= EyesLimits.maxImageSide {
-            // Fast 1:1 path: no rescaling needed.
-            encoded = PixelSize(width: cutW, height: cutH)
+            // Quantize target dimensions to clean buckets so VideoToolbox's 6-slot session LRU stays warm.
+            encoded = PixelSize(
+                width: quantizeCropSide(cutW),
+                height: quantizeCropSide(cutH)
+            )
         } else {
             let targetLong = min(max(max(cutW, cutH), EyesLimits.minImageSide), EyesLimits.maxImageSide)
             encoded = boundedEvenSize(

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Synchronization
 import Testing
 @testable import SuperdiveCore
 
@@ -131,6 +132,13 @@ import Testing
             return verdict
         }, plans: [plan])
         rig.ax.elements.set([newNote])
+        rig.hands.onPerform.set { [front = rig.ax.front, seen = rig.eyes.app] action in
+            if case .openApp(let name) = action {
+                let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
+                front.set(notes)
+                seen.set(notes)
+            }
+        }
 
         let outcome = await rig.run("open Notes and click New Note")
         #expect(outcome == .done(nil))
@@ -156,7 +164,7 @@ import Testing
             $0.verifyTimeout = .milliseconds(25)
         }
 
-        _ = await rig.run("open Notes and click New Note")
+        _ = await rig.run("work in Notes and click New Note")
         // Only openApp ran; step 1's click NEVER fired.
         #expect(rig.hands.actions.get() == [.openApp("Notes")])
     }
@@ -175,6 +183,13 @@ import Testing
             }
             return .found(obs, x: 0.5, y: 0.5)
         }, plans: [plan])
+        lowVis.hands.onPerform.set { [front = lowVis.ax.front, seen = lowVis.eyes.app] action in
+            if case .openApp(let name) = action {
+                let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
+                front.set(notes)
+                seen.set(notes)
+            }
+        }
         #expect(await lowVis.run("open Notes and click New Note") == .done(nil))
         #expect(lowVis.reflexes.asks.get().count == 2)
         #expect(lowVis.hands.actions.get() == [
@@ -191,6 +206,13 @@ import Testing
             }
             return .found(obs, x: 0.75, y: 0.75)
         }, plans: [plan])
+        shifted.hands.onPerform.set { [front = shifted.ax.front, seen = shifted.eyes.app] action in
+            if case .openApp(let name) = action {
+                let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
+                front.set(notes)
+                seen.set(notes)
+            }
+        }
         shifted.eyes.changedAnswers.set([true, false])
         #expect(await shifted.run("open Notes and click New Note") == .done(nil))
         #expect(shifted.reflexes.asks.get().count == 2)
@@ -209,6 +231,13 @@ import Testing
         let skippedLookahead = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in
             ask.target != nil ? .found(obs, x: 0.5, y: 0.5) : .done(obs)
         }, plans: [riskyPlan])
+        skippedLookahead.hands.onPerform.set { [front = skippedLookahead.ax.front, seen = skippedLookahead.eyes.app] action in
+            if case .openApp(let name) = action {
+                let mail = AppInfo(name: name, bundleID: "com.apple.mail", pid: 10)
+                front.set(mail)
+                seen.set(mail)
+            }
+        }
         skippedLookahead.guardian.answer.set(false)
         #expect(await skippedLookahead.run("open Mail and archive it") == .stopped("Stopped. Nothing sent."))
         let firstAsk = try #require(skippedLookahead.reflexes.asks.get().first)
@@ -226,6 +255,13 @@ import Testing
             }
             return verdict
         }, plans: [hiddenRiskPlan])
+        guarded.hands.onPerform.set { [front = guarded.ax.front, seen = guarded.eyes.app] action in
+            if case .openApp(let name) = action {
+                let notes = AppInfo(name: name, bundleID: "com.apple.Notes", pid: 9)
+                front.set(notes)
+                seen.set(notes)
+            }
+        }
         guarded.ax.elements.set([button(1, "Delete", CGRect(x: 470, y: 480, width: 60, height: 40))])
         guarded.guardian.answer.set(false)
 
@@ -473,5 +509,239 @@ import Testing
         #expect(stopRig.hands.actions.get() == [
             .click(at: CGPoint(x: 120, y: 520), button: .left, count: 1),
         ])
+    }
+
+    // MARK: - Wave 2B: Tier-0 AX-first race, near disambiguation, static-frame dedup, payment gate & literal type verify
+
+    private final class DelayedOCR: ScreenOCR, Sendable {
+        let delay: Duration
+        let lines: [ScreenTextLine]
+        let calls = Mutex(0)
+
+        init(delay: Duration, lines: [ScreenTextLine] = []) {
+            self.delay = delay
+            self.lines = lines
+        }
+
+        func recognizeText(in frame: Frame) async -> [ScreenTextLine] {
+            calls.withLock { $0 += 1 }
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            return lines
+        }
+    }
+
+    private final class SummaryCountingAccessibility: Accessibility, Sendable {
+        let base: FakeAccessibility
+        let summaryLimits = Mutex<[Int]>([])
+
+        init(_ base: FakeAccessibility) {
+            self.base = base
+        }
+
+        func frontmostApp() async -> AppInfo? { await base.frontmostApp() }
+        func actionableElement(at point: CGPoint) async -> UIElement? { await base.actionableElement(at: point) }
+        func lookalikes(of element: UIElement) async -> [UIElement] { await base.lookalikes(of: element) }
+        func focusedElement() async -> UIElement? { await base.focusedElement() }
+        func focusedValue() async -> String? { await base.focusedValue() }
+        func summary(limit: Int) async -> [UIElement] {
+            summaryLimits.withLock { $0.append(limit) }
+            return await base.summary(limit: limit)
+        }
+        func isSecureInputActive() -> Bool { base.isSecureInputActive() }
+        func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { await base.labelled(target, near: near) }
+        func windowOwner(at point: CGPoint) async -> String? { await base.windowOwner(at: point) }
+        func focusedWindowTitle() async -> String? { await base.focusedWindowTitle() }
+        func focusedWindowFrame() async -> CGRect? { await base.focusedWindowFrame() }
+        func pointerLocation() async -> CGPoint? { await base.pointerLocation() }
+        func elementUnderPointer(at point: CGPoint) async -> UIElement? { await base.elementUnderPointer(at: point) }
+        func selectedText() async -> String? { await base.selectedText() }
+        func selectedItemCount() async -> Int? { await base.selectedItemCount() }
+        func recipientFieldValue() async -> String? { await base.recipientFieldValue() }
+    }
+
+    @Test func tier0LookupRacesAXFirstWithoutWaitingForSlowOCR() async {
+        #expect(Pilot.tier0Cap == .milliseconds(250))
+        let compose = button(1, "Compose", CGRect(x: 120, y: 140, width: 80, height: 32))
+        let eyes = FakeEyes()
+        let ax = FakeAccessibility()
+        ax.find([compose])
+        let reflexes = ScriptedReflexes()
+        let hands = RecordingHands()
+        let slowOCR = DelayedOCR(delay: .seconds(2), lines: [])
+        let brain = ScriptedBrain([Plan(steps: [Step(kind: .click, target: "the Compose button")])])
+        var settings = PilotSettings()
+        settings.settleTimeout = .milliseconds(5)
+        let pilot = Pilot(
+            ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain,
+                              hands: hands, guardian: FakeGuard(), apps: FakeApps(), ocr: slowOCR),
+            settings: settings
+        )
+
+        let started = ContinuousClock.now
+        let outcome = await pilot.run("start a new email draft")
+        let elapsed = started.duration(to: .now)
+
+        #expect(outcome == .done(nil))
+        #expect(reflexes.asks.get().isEmpty, "unambiguous AX match skips Jev completely")
+        #expect(hands.actions.get() == [.click(at: compose.frame.center, button: .left, count: 1)])
+        #expect(elapsed < .milliseconds(1000), "AX-first race must not wait 2 s for slow Vision OCR (took \(elapsed))")
+    }
+
+    @Test func tier0LookupUsesNearHintToDisambiguateDuplicateWindowButtons() async {
+        let topOpen = button(1, "Open", CGRect(x: 100, y: 100, width: 60, height: 30))
+        let bottomOpen = button(2, "Open", CGRect(x: 800, y: 500, width: 60, height: 30))
+        let eyes = FakeEyes()
+        let ax = FakeAccessibility()
+        ax.find([topOpen, bottomOpen])
+        let reflexes = ScriptedReflexes()
+        let hands = RecordingHands()
+        let emptyOCR = DelayedOCR(delay: .zero, lines: [])
+        // Brain `at` is near `bottomOpen` (880, 550) without directly intersecting its frame (800..860, 500..530),
+        // exercising `Grounding.chooseWindowFallback(byLabel:target:near:)` disambiguation in Tier 0.
+        let brain = ScriptedBrain([Plan(steps: [
+            Step(kind: .click, target: "the Open button", at: [0.88, 0.55]),
+        ])])
+        var settings = PilotSettings()
+        settings.settleTimeout = .milliseconds(5)
+        let pilot = Pilot(
+            ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes, brain: brain,
+                              hands: hands, guardian: FakeGuard(), apps: FakeApps(), ocr: emptyOCR),
+            settings: settings
+        )
+
+        let outcome = await pilot.run("open the bottom document")
+        #expect(outcome == .done(nil))
+        #expect(reflexes.asks.get().isEmpty, "near-disambiguated Tier-0 AX match skips Jev")
+        #expect(hands.actions.get() == [.click(at: bottomOpen.frame.center, button: .left, count: 1)])
+    }
+
+    @Test func verifyDoneDeduplicatesStaticFramesUntilScreenChanges() async {
+        let plan = Plan(steps: [
+            Step(kind: .key, keys: "cmd+n", doneWhen: "a new note appears"),
+        ])
+        let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, call in
+            // Poll 1 (seq 1): not done yet; Poll 2 (seq 2 after screen changes): done!
+            call == 1 ? .done(obs, 0.1) : .done(obs, 0.95)
+        }, plans: [plan]) {
+            $0.verifyTimeout = .milliseconds(900)
+        }
+        // Enable active change sequences (> 0), matching real FrameStore/LumaChangeGrid behavior.
+        rig.eyes.markScreenChanged()
+        let verifyObserves = Locked(0)
+        rig.eyes.onObserve.set { [eyes = rig.eyes, verifyObserves] in
+            // Observe 1 = Turn 1 screenshot, 2 = verify poll 1 (seq 1), 3 = static check (seq 1, deduped!),
+            // 4 = bump to seq 2 so verify poll 2 runs and passes.
+            let count = verifyObserves.mutate { n -> Int in n += 1; return n }
+            if count == 4 {
+                eyes.markScreenChanged()
+            }
+        }
+
+        let outcome = await rig.run("create a new note in the app")
+        #expect(outcome == .done(nil))
+        #expect(verifyObserves.get() >= 4)
+        #expect(rig.reflexes.asks.get().count == 2,
+                "static frame at seq 1 must not trigger a duplicate Jev verify RPC")
+    }
+
+    @Test func safetyRulesCanHostPaymentPageSkipsSummaryWalkInLocalUtilities() async {
+        // Pure local non-commerce utilities skip payment-page AX summary walks.
+        for app in [
+            AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 1),
+            AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 2),
+            AppInfo(name: "Calculator", bundleID: "com.apple.calculator", pid: 3),
+            AppInfo(name: "TextEdit", bundleID: "com.apple.TextEdit", pid: 4),
+            AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5),
+            AppInfo(name: "Xcode", bundleID: "com.apple.dt.Xcode", pid: 6),
+            AppInfo(name: "Preview", bundleID: "com.apple.Preview", pid: 7),
+        ] {
+            #expect(!SafetyRules.canHostPaymentPage(app: app), "\(app.name) must not host payment pages")
+        }
+        // Browsers, commerce stores, System Settings, and unknown/Electron apps stay fail-closed (`true`).
+        for app in [
+            AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 10),
+            AppInfo(name: "Google Chrome", bundleID: "com.google.Chrome", pid: 11),
+            AppInfo(name: "App Store", bundleID: "com.apple.AppStore", pid: 12),
+            AppInfo(name: "System Settings", bundleID: "com.apple.systempreferences", pid: 13),
+            AppInfo(name: "ShopDesktop", bundleID: "com.example.shopdesktop", pid: 14),
+        ] {
+            #expect(SafetyRules.canHostPaymentPage(app: app), "\(app.name) must remain eligible for payment checks")
+        }
+
+        // Integration: pressing Return in Notes skips `accessibility.summary(limit: 120)` completely.
+        do {
+            let baseAx = FakeAccessibility()
+            let notes = AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 20)
+            baseAx.front.set(notes)
+            let countingAx = SummaryCountingAccessibility(baseAx)
+            let eyes = FakeEyes()
+            eyes.app.set(notes)
+            var settings = PilotSettings()
+            settings.settleTimeout = .milliseconds(5)
+            let pilot = Pilot(
+                ports: PilotPorts(eyes: eyes, accessibility: countingAx, reflexes: ScriptedReflexes(),
+                                  brain: ScriptedBrain([]), hands: RecordingHands(), guardian: FakeGuard(), apps: FakeApps()),
+                settings: settings
+            )
+            #expect(await pilot.run("press return") == .done(nil))
+            #expect(countingAx.summaryLimits.withLock { $0 }.isEmpty,
+                    "Notes must skip accessibility.summary(120) payment scan on Return")
+        }
+
+        // Integration: pressing Return in Safari STILL walks `accessibility.summary(limit: 120)` and catches checkout!
+        do {
+            let baseAx = FakeAccessibility()
+            let safari = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 21)
+            baseAx.front.set(safari)
+            baseAx.elements.set([
+                button(1, "Pay Now", CGRect(x: 400, y: 500, width: 120, height: 36)),
+                UIElement(id: 2, role: "AXStaticText", label: "Card Number", frame: CGRect(x: 300, y: 300, width: 200, height: 24)),
+            ])
+            let countingAx = SummaryCountingAccessibility(baseAx)
+            let eyes = FakeEyes()
+            eyes.app.set(safari)
+            let guardian = FakeGuard()
+            guardian.answer.set(false)
+            var settings = PilotSettings()
+            settings.settleTimeout = .milliseconds(5)
+            let pilot = Pilot(
+                ports: PilotPorts(eyes: eyes, accessibility: countingAx, reflexes: ScriptedReflexes(),
+                                  brain: ScriptedBrain([]), hands: RecordingHands(), guardian: guardian, apps: FakeApps()),
+                settings: settings
+            )
+            let outcome = await pilot.run("press return")
+            #expect(outcome == .stopped("Stopped. Nothing sent."))
+            #expect(countingAx.summaryLimits.withLock { $0 }.contains(120),
+                    "Safari must still run accessibility.summary(120) payment scan on Return")
+            #expect(guardian.modes.get() == [.explicit])
+        }
+    }
+
+    @Test func typeStepVerifiesLiteralTypedTextLocallyViaFocusedValue() async {
+        // Literal typed-text `doneWhen` verified locally via `focusedValue()` -> 0 Jev verify calls!
+        let literalRig = PilotRig(reflexes: readyReflexes(), plans: [
+            Plan(steps: [
+                Step(kind: .type, text: "Late today", doneWhen: "Subject shows Late today"),
+            ]),
+        ])
+        literalRig.hands.onPerform.set { [value = literalRig.ax.value] action in
+            if case .type(let text, _) = action { value.set(text) }
+        }
+        #expect(await literalRig.run("write the subject line now") == .done(nil))
+        #expect(literalRig.reflexes.asks.get().isEmpty, "literal focusedValue match skips Jev verify RPC")
+
+        // Computed result (`12*7=` -> `84`) MUST still call Jev verify even when `focusedValue()` holds `12*7=`.
+        let calcRig = PilotRig(reflexes: readyReflexes(), plans: [
+            Plan(steps: [
+                Step(kind: .type, text: "12*7=", doneWhen: "the Calculator display shows 84"),
+            ]),
+        ])
+        calcRig.hands.onPerform.set { [value = calcRig.ax.value] action in
+            if case .type(let text, _) = action { value.set(text) }
+        }
+        #expect(await calcRig.run("compute twelve times seven") == .done(nil))
+        #expect(calcRig.reflexes.asks.get().contains { $0.doneWhen == "the Calculator display shows 84" })
     }
 }

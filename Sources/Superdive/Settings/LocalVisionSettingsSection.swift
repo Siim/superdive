@@ -108,6 +108,7 @@ struct LocalVisionSettingsSection: View {
     let onDetectOllama: @MainActor () -> Void
     let onOpenDownloadAssistant: @MainActor () -> Void
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var showCustomModelIDs = false
 
     init(
@@ -186,11 +187,15 @@ struct LocalVisionSettingsSection: View {
         return Label(badge.label, systemImage: badge.symbol)
             .font(.caption.weight(.medium))
             .foregroundStyle(badge.color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .glassEffect(.regular.tint(badge.color.opacity(0.16)), in: .capsule)
+            .overlay(
                 Capsule(style: .continuous)
-                    .fill(badge.color.opacity(0.14))
+                    .strokeBorder(
+                        badge.color.opacity(contrast == .increased ? 0.55 : 0.22),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
             )
             .accessibilityLabel("Vision and reflexes status: \(badge.label)")
     }
@@ -409,11 +414,15 @@ struct LocalVisionSettingsSection: View {
         Label(badge.label, systemImage: badge.symbol)
             .font(.caption2.weight(.medium))
             .foregroundStyle(badge.color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2.5)
+            .glassEffect(.regular.tint(badge.color.opacity(0.14)), in: .capsule)
+            .overlay(
                 Capsule(style: .continuous)
-                    .fill(badge.color.opacity(0.12))
+                    .strokeBorder(
+                        badge.color.opacity(contrast == .increased ? 0.50 : 0.20),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
             )
             .accessibilityLabel("\(modelName) status: \(badge.label)")
     }
@@ -430,6 +439,7 @@ struct LocalVisionSettingsSection: View {
             Button("Cancel") {
                 onCancelDownloads()
             }
+            .buttonStyle(.glass)
             .controlSize(.small)
             .accessibilityLabel("Cancel \(displayName)")
         } else if isInstalled {
@@ -445,6 +455,7 @@ struct LocalVisionSettingsSection: View {
             Button("Download") {
                 onDownloadModel(modelID)
             }
+            .buttonStyle(.glassProminent)
             .controlSize(.small)
             .accessibilityLabel("Download \(displayName)")
         }
@@ -486,37 +497,43 @@ struct LocalVisionSettingsSection: View {
     }
 
     private var mlxActionBar: some View {
-        HStack(spacing: 8) {
-            if visionState.isDownloadingAny {
-                Button("Cancel Downloads", role: .destructive) {
-                    onCancelDownloads()
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if visionState.isDownloadingAny {
+                    Button("Cancel Downloads", role: .destructive) {
+                        onCancelDownloads()
+                    }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel("Cancel active model downloads")
+                } else if !areActiveModelsReady {
+                    Button {
+                        onDownloadActiveProfile()
+                    } label: {
+                        Label("Download Needed", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(requiredModelIDs.isEmpty)
+                    .accessibilityLabel("Download needed local vision models")
+                } else {
+                    Button {
+                        onWarmUp()
+                    } label: {
+                        Label("Warm Up GPU", systemImage: "bolt.fill")
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(requiredModelIDs.isEmpty || isAnyActiveModelLoadingGPU)
+                    .help("Preload the active local vision models onto the Apple Silicon GPU so your next command starts immediately.")
+                    .accessibilityLabel("Warm up local vision models on GPU")
                 }
-                .accessibilityLabel("Cancel active model downloads")
-            } else if !areActiveModelsReady {
-                Button {
-                    onDownloadActiveProfile()
-                } label: {
-                    Label("Download Needed", systemImage: "arrow.down.circle")
-                }
-                .disabled(requiredModelIDs.isEmpty)
-                .accessibilityLabel("Download needed local vision models")
-            } else {
-                Button {
-                    onWarmUp()
-                } label: {
-                    Label("Warm Up GPU", systemImage: "bolt.fill")
-                }
-                .disabled(requiredModelIDs.isEmpty || isAnyActiveModelLoadingGPU)
-                .help("Preload the active local vision models onto the Apple Silicon GPU so your next command starts immediately.")
-                .accessibilityLabel("Warm up local vision models on GPU")
-            }
 
-            Spacer()
+                Spacer()
 
-            Button("Setup Assistant…") {
-                onOpenDownloadAssistant()
+                Button("Setup Assistant…") {
+                    onOpenDownloadAssistant()
+                }
+                .buttonStyle(.glass)
+                .accessibilityLabel("Open local vision setup assistant")
             }
-            .accessibilityLabel("Open local vision setup assistant")
         }
     }
 
@@ -544,6 +561,7 @@ struct LocalVisionSettingsSection: View {
             } label: {
                 Label("Detect Local Models", systemImage: "magnifyingglass")
             }
+            .buttonStyle(.glass)
             .disabled(visionState.isDetectingOllama)
             .accessibilityLabel("Detect local Ollama models")
 

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Synchronization
 
 /// Everything the Pilot talks to.
 public struct PilotPorts: Sendable {
@@ -23,13 +24,17 @@ public struct PilotPorts: Sendable {
     public var ocr: (any ScreenOCR)?
     /// Steps that finished Brain-planned tasks, run again for the same request (`Recipe`). Nil keeps none.
     public var recipes: (any RecipeStoring)?
+    /// Optional guard checked before mid-sentence speculative pointer pre-glide (`Action.move(to:)`).
+    /// When nil, speculative pointer pre-glide is allowed (e.g. unit tests); when non-nil, it must return `true`.
+    public var canMovePointerSpeculatively: (@Sendable () -> Bool)?
 
     public init(eyes: any Eyes, accessibility: any Accessibility, reflexes: any Reflexes, brain: any Brain,
                 hands: any Hands, guardian: any ActionGuard, apps: any AppCatalog,
                 overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
                 diagnostics: (any DiagnosticSink)? = nil,
                 classifyApp: (@Sendable (AppInfo, [String]) -> AppClass)? = nil, stage: (any Stage)? = nil,
-                ocr: (any ScreenOCR)? = nil, recipes: (any RecipeStoring)? = nil) {
+                ocr: (any ScreenOCR)? = nil, recipes: (any RecipeStoring)? = nil,
+                canMovePointerSpeculatively: (@Sendable () -> Bool)? = nil) {
         self.eyes = eyes
         self.accessibility = accessibility
         self.reflexes = reflexes
@@ -44,6 +49,7 @@ public struct PilotPorts: Sendable {
         self.memory = memory
         self.ocr = ocr
         self.recipes = recipes
+        self.canMovePointerSpeculatively = canMovePointerSpeculatively
     }
 }
 
@@ -78,7 +84,12 @@ public actor Pilot {
     public private(set) var settings: PilotSettings
     private func now() -> ContinuousClock.Instant { clockNow() }
 
-    private var current: Task<Outcome, Never>?
+    private struct DriveResult: Sendable {
+        var outcome: Outcome
+        var diagnosticsToFlush: (any DiagnosticSink)?
+    }
+
+    private var current: Task<DriveResult, Never>?
     /// Bumped by every `run`: of several waiting for the running task to end, only the newest starts its own.
     private var runTicket = 0
     private var paused = false
@@ -410,6 +421,32 @@ public actor Pilot {
     /// App names opened speculatively before commit for the current task (reset in `drive`).
     /// Prevents duplicating an identical leading `open_app` if the continuation turn still emits one.
     private var speculativelyOpened: [String] = []
+    /// Safe Tier-0 target pre-located mid-sentence in `prepare(_:)`, consumed for an instant 0 ms hit in `locate(...)`.
+    private var speculativePreLocate: SpeculativePreLocate?
+    /// Most recent point glided to speculatively via `Action.move(to:)` during `prepare(_:)`, for 8 pt dedup.
+    private var lastSpeculativePointerPoint: CGPoint?
+    /// Background session-teardown tasks launched off the hot path (`discardSpeculation`, losing `raceRouterAndBrain`).
+    /// Drained briefly after `.outcome`/`.state` are emitted so UI never waits on subprocess exit while tests stay deterministic.
+    private var pendingCloses: [Task<Void, Never>] = []
+
+    private struct SpeculativePreLocate: Sendable {
+        var target: String
+        var point: CGPoint
+        var frame: CGRect
+        var element: UIElement?
+        var pointOwner: String?
+        var pointLabel: String?
+        var confidence: Double
+        var sourceNote: String
+        var observation: Observation
+        var frontBundleID: String?
+        var frontPID: Int32?
+        var capturedAt: ContinuousClock.Instant
+        var changeSequence: UInt64?
+    }
+
+    /// Cap on mid-sentence Tier-0 target pre-locate inside `prepare(_:)`.
+    static let speculativeTier0Cap: Duration = .milliseconds(200)
 
     /// One side-effect-free leading step (`open_app`) executed speculatively before commit.
     private struct SpeculatedStep {
@@ -445,6 +482,14 @@ public actor Pilot {
         /// The speculative Brain session and buffered turn (nil for Grammar-only `open_app` speculation).
         let session: (any BrainSession)?
         let feed: TurnFeed?
+        /// True when `session` was adopted from `warmPool` rather than cold-opened.
+        let sessionIsCarried: Bool
+        /// Prior turns already sent on `session` when it was adopted from `warmPool`.
+        let warmPriorTurns: Int
+        /// Key under which `session` can be returned to `warmPool` if discarded cleanly.
+        let warmKey: WarmBrainSessionKey?
+        /// `Pilot.warmGeneration` when `session` was adopted/opened.
+        let warmGeneration: Int
         /// True when the speculated Brain request carried a recent-task recap: adopting it forces explicit OK on risky
         /// steps (`carriedRecap`).
         let hadRecap: Bool
@@ -464,7 +509,8 @@ public actor Pilot {
         init(id: Int, originalText: String, text: String, pid: Int32?, app: AppInfo?, window: String?, focus: Focus,
              look: TurnLook?, startedAt: ContinuousClock.Instant, effort: String? = nil, memoryEnabled: Bool = false,
              memoryRevision: UInt64 = 0, session: (any BrainSession)?, feed: TurnFeed?,
-             hadRecap: Bool = false, carriedOver: [SpeculatedStep] = []) {
+             sessionIsCarried: Bool = false, warmPriorTurns: Int = 0, warmKey: WarmBrainSessionKey? = nil,
+             warmGeneration: Int = 0, hadRecap: Bool = false, carriedOver: [SpeculatedStep] = []) {
             self.id = id
             self.originalText = originalText
             self.text = text
@@ -479,6 +525,10 @@ public actor Pilot {
             self.memoryRevision = memoryRevision
             self.session = session
             self.feed = feed
+            self.sessionIsCarried = sessionIsCarried
+            self.warmPriorTurns = warmPriorTurns
+            self.warmKey = warmKey
+            self.warmGeneration = warmGeneration
             self.hadRecap = hadRecap
             self.carriedOver = carriedOver
         }
@@ -655,10 +705,12 @@ public actor Pilot {
                              isContinuation: isContinuation, sessionKind: sessionKind, preset: preset)
         }
         current = task
-        let outcome = await task.value
+        let result = await task.value
+        let outcome = result.outcome
         // A newer `run` stopped this task and owns the Pilot from here on.
         guard current == task else {
             emit(.outcome(outcome))
+            if let sink = result.diagnosticsToFlush { await sink.flush() }
             return outcome
         }
         current = nil
@@ -671,6 +723,10 @@ public actor Pilot {
         case .failed: emit(.state(.failed))
         case .stopped: emit(.state(.stopped))
         }
+        if let sink = result.diagnosticsToFlush {
+            await sink.flush()
+        }
+        await drainPendingCloses(within: .milliseconds(15))
         return outcome
     }
 
@@ -681,6 +737,8 @@ public actor Pilot {
         current?.cancel()
         endPause()
         releaseFocusWaiters()
+        speculativePreLocate = nil
+        lastSpeculativePointerPoint = nil
         if let droppedSession = takeSpeculation()?.session {
             Task { await droppedSession.close() }
         }
@@ -692,6 +750,8 @@ public actor Pilot {
     /// Takeover: freeze before the next action. Never resumes on its own. The Brain turn keeps streaming meanwhile.
     /// With no task running, takeover cancels any speculative work immediately.
     public func pause() {
+        speculativePreLocate = nil
+        lastSpeculativePointerPoint = nil
         guard current != nil else {
             if let droppedSession = takeSpeculation()?.session {
                 Task { await droppedSession.close() }
@@ -751,14 +811,14 @@ public actor Pilot {
 
         var carriedOver: [SpeculatedStep] = []
         var extendingInFlight: Speculation?
-        var sessionToClose: (any BrainSession)?
+        var sessionToRelease: Speculation?
         if let existing = speculation {
             switch SpeculationPrefix.relation(prefix: existing.text, committed: trimmed) {
             case .exact:
                 return
             case .prefix:
                 // Extending an earlier prefix: stop reading more Brain steps from the shorter partial, keep any
-                // side-effect-free leading step(s) already completed or in flight, and close the older session.
+                // side-effect-free leading step(s) already completed or in flight, and release the older session.
                 speculation = nil
                 speculationGeneration += 1
                 existing.stopped = true
@@ -770,9 +830,13 @@ public actor Pilot {
                     clearTrackedLeadingTask(id: existing.id)
                     carriedOver = existing.allExecuted
                 }
-                sessionToClose = existing.session
+                if existing.session != nil { sessionToRelease = existing }
             case .contradiction:
-                sessionToClose = takeSpeculation()?.session
+                speculativePreLocate = nil
+                lastSpeculativePointerPoint = nil
+                if let taken = takeSpeculation(), taken.session != nil {
+                    sessionToRelease = taken
+                }
             }
         } else {
             speculationGeneration += 1
@@ -780,9 +844,9 @@ public actor Pilot {
 
         // Claim the generation BEFORE the first suspension so a stop, run, or newer partial during cleanup supersedes us.
         let generation = speculationGeneration
-        func superseded() -> Bool { generation != speculationGeneration || current != nil }
-        if let oldSession = sessionToClose {
-            await oldSession.close()
+        func superseded() -> Bool { generation != speculationGeneration || current != nil || taskRunning || paused }
+        if let oldSpec = sessionToRelease {
+            await releaseSpeculativeSession(oldSpec, preserveWarm: true)
         }
         guard !superseded() else { return }
 
@@ -800,6 +864,15 @@ public actor Pilot {
         guard !superseded(),
               Grammar.parseStandingRule(trimmed) == nil,
               Grammar.memoryCommand(trimmed) == nil else { return }
+
+        // Mid-sentence safe target pre-locate + glowing pointer pre-glide (`Action.move(to:)`).
+        // Never clicks, types, or presses anything; skips risky targets, sensitive apps, prompts, and secure input.
+        if let clickTarget = SpeculationPrefix.leadingClickTarget(in: trimmed),
+           !RiskWords.isRisky(clickTarget),
+           !SafetyRules.isPaymentControl(label: nil, target: clickTarget) {
+            await preLocateAndGlide(target: clickTarget, generation: generation)
+            guard !superseded() else { return }
+        }
 
         // Grammar-recognized prefix: only side-effect-free commands (`open_app`) act ahead, without opening a Brain.
         if let command = Grammar.parse(trimmed, apps: apps) {
@@ -841,30 +914,176 @@ public actor Pilot {
             return
         }
 
+        // Mid-sentence compound `open_app` prefix (`Grammar.leadingOpenAppPrefix` / `SpeculationPrefix.lockedActionablePrefix`):
+        // launch/focus the app immediately BEFORE spinning up a speculative Brain session.
+        let compoundOpenApp = Grammar.leadingOpenAppPrefix(trimmed, apps: apps)
+        let lockedPrefix = SpeculationPrefix.lockedActionablePrefix(in: trimmed)
+        let lockedOpenApp: String? = if compoundOpenApp == nil, let lockedPrefix,
+                                        case .openApp(let app) = Grammar.parse(lockedPrefix, apps: apps) {
+            app
+        } else {
+            nil
+        }
+        if let leadingApp = compoundOpenApp ?? lockedOpenApp {
+            let step = Step(kind: .openApp, app: leadingApp)
+            let alreadyOpened = carriedOver.contains {
+                $0.step.kind == .openApp && Self.sameApp($0.step.app ?? "", leadingApp)
+            }
+            if !alreadyOpened {
+                // Speculative execution requires active screen capture.
+                guard let observation = try? await ports.eyes.observe(after: nil, detail: .glance) else { return }
+                guard !superseded() else { return }
+                let front: AppInfo? = if let seen = observation.app { seen } else { await ports.accessibility.frontmostApp() }
+                let alreadyFront = front.map { Self.sameApp($0.name, leadingApp) } ?? false
+                if !alreadyFront, canExecuteSpeculatively(step, front: front) {
+                    speculationID += 1
+                    let prefixEntryID = speculationID
+                    let tempEntry = Speculation(
+                        id: prefixEntryID, originalText: trimmed, text: text,
+                        pid: front?.pid, app: front, window: nil, focus: Focus(element: nil, window: nil),
+                        look: nil, startedAt: began, session: nil, feed: nil,
+                        carriedOver: carriedOver
+                    )
+                    activeSpeculations[prefixEntryID] = tempEntry
+                    let task = Task { [weak self] in
+                        guard let self else { return }
+                        await self.runSpeculativeStep(step, entryID: prefixEntryID, verifyCapture: false)
+                        await self.finishLeadingTask(id: prefixEntryID)
+                    }
+                    tempEntry.leadingTask = task
+                    speculativeLeadingTask = (prefixEntryID, task)
+                    await awaitLeadingTask(task)
+                    guard !superseded() else { return }
+                    carriedOver = tempEntry.allExecuted
+                }
+            }
+            // Trailing joiner only ("open Safari and"): wait for the rest of the sentence instead of cold-starting Brain.
+            if compoundOpenApp == nil {
+                if !carriedOver.isEmpty {
+                    let last = carriedOver.last!
+                    speculationID += 1
+                    speculation = Speculation(
+                        id: speculationID, originalText: trimmed, text: text,
+                        pid: last.appAfter?.pid, app: last.appAfter, window: last.windowAfter,
+                        focus: last.focusAfter ?? Focus(element: nil, window: last.windowAfter),
+                        look: nil, startedAt: began, session: nil, feed: nil,
+                        carriedOver: carriedOver
+                    )
+                }
+                return
+            }
+        } else if lockedPrefix != nil,
+                  Grammar.firstCompoundJoinerIndex(in: Grammar.normalize(trimmed)[...]) == nil {
+            // Trailing joiner after a locked click clause ("click Compose and"): pre-located & glided; wait for remainder.
+            return
+        }
+
         // Brain-planned partial: requires at least `minimumWords` (3) words.
         guard trimmed.split(whereSeparator: \.isWhitespace).count >= SpeculationPrefix.minimumWords else { return }
         let front = await ports.accessibility.frontmostApp()
         let window = await ports.accessibility.focusedWindowTitle()
+        guard !superseded() else { return }
+
+        // Early RecipeStore check (exact app key + wildcard "*"): skip cold-starting a Brain when a recipe will replay.
+        let (task, deep) = Self.deepRequest(trimmed)
+        if settings.reuseSteps, let recipeStore = ports.recipes, !deep {
+            let recipeKey = Recipe.key(for: task)
+            let appKey = Recipe.appKey(for: front) ?? Recipe.anyApp
+            if !recipeKey.isEmpty, await recipeStore.recipe(key: recipeKey, app: appKey) != nil {
+                return
+            }
+            guard !superseded() else { return }
+        }
+
+        var effort = deep ? settings.deepEffort : nil
         let after = carriedOver.last?.finishedAt
-        let specDetail = Self.cappedDetail(ports.brain.preferredImageDetail(isFirstSessionTurn: true, sharpLook: false),
-                                           maxDetail: settings.locateDetail)
-        guard let (observation, place) = try? await brainObservation(after: after, detail: specDetail) else { return }
+
+        // Adopt a compatible warm Brain session in `prepare` (when front app is non-sensitive) instead of always cold-opening.
+        let frontSensitive = isSensitive(front, owners: [])
+        var adoptedWarm: (any BrainSession)?
+        var warmPriorTurns = 0
+        var adoptedWarmKey: WarmBrainSessionKey?
+        let specWarmGeneration = warmGeneration
+        if !frontSensitive,
+           let parked = await warmPool.matchingSession(brain: ports.brain.sessionFingerprint,
+                                                       instructions: instructions) {
+            let candidateEffort = deep ? effort : (parked.taskEffort ?? effort)
+            let key = warmSessionKey(effort: candidateEffort, perTurnEffort: parked.supportsPerTurnEffort)
+            if let warm = await warmPool.take(matching: key) {
+                let priorTurns = await warm.turnsSentCount
+                if specWarmGeneration == warmGeneration, !superseded(), priorTurns < Self.maxWarmCarryOverTurns {
+                    adoptedWarm = warm
+                    warmPriorTurns = priorTurns
+                    adoptedWarmKey = key
+                    effort = candidateEffort
+                } else {
+                    await warm.close()
+                }
+            }
+        }
+        guard !superseded() else {
+            if let warm = adoptedWarm {
+                await returnOrCloseWarm(warm, key: adoptedWarmKey, generation: specWarmGeneration)
+            }
+            return
+        }
+
+        let isWarmCarry = adoptedWarm != nil
+        let specDetail = Self.cappedDetail(
+            ports.brain.preferredImageDetail(isFirstSessionTurn: !isWarmCarry, sharpLook: false),
+            maxDetail: settings.locateDetail
+        )
+        guard let (observation, place) = try? await brainObservation(after: after, detail: specDetail) else {
+            if let warm = adoptedWarm {
+                await returnOrCloseWarm(warm, key: adoptedWarmKey, generation: specWarmGeneration)
+            }
+            return
+        }
         let accessibility = ports.accessibility
         async let windowFrame = accessibility.focusedWindowFrame()
         let heard = await ports.overhearing?.recentTranscript()
-        guard !superseded() else { return }
-        let (task, deep) = Self.deepRequest(trimmed)
-        let effort = deep ? settings.deepEffort : nil
-        let opened = await ports.brain.open(effort: effort)
         guard !superseded() else {
-            await opened.close()
+            _ = await windowFrame
+            if let warm = adoptedWarm {
+                await returnOrCloseWarm(warm, key: adoptedWarmKey, generation: specWarmGeneration)
+            }
+            return
+        }
+
+        // Never carry a warm session into a sensitive app discovered on the observation.
+        if let warm = adoptedWarm, isSensitive(observation.app, owners: [place.owner, place.app]) {
+            adoptedWarm = nil
+            warmPriorTurns = 0
+            adoptedWarmKey = nil
+            await warm.close()
+        }
+
+        let finalWarmCarry = adoptedWarm != nil
+        let opened: any BrainSession
+        if let warm = adoptedWarm {
+            opened = warm
+        } else {
+            opened = await ports.brain.open(effort: effort)
+        }
+        guard !superseded() else {
+            _ = await windowFrame
+            if finalWarmCarry {
+                await returnOrCloseWarm(opened, key: adoptedWarmKey, generation: specWarmGeneration)
+            } else {
+                await opened.close()
+            }
             return
         }
         let memoryEnabled = settings.memoryEnabled
         let memoryRevision = await ports.memory?.revision() ?? 0
         let memory = await relevantMemory(for: task)
         guard !superseded() else {
-            await opened.close()
+            _ = await windowFrame
+            if finalWarmCarry {
+                await returnOrCloseWarm(opened, key: adoptedWarmKey, generation: specWarmGeneration)
+            } else {
+                await opened.close()
+            }
             return
         }
         let recent = recentTasks()
@@ -873,14 +1092,20 @@ public actor Pilot {
         let request = BrainRequest(task: task, observation: observation, history: prefixHistory, heard: heard,
                                    effort: effort, instructions: instructions,
                                    recent: recent, memory: memory,
+                                   isFollowUpTask: finalWarmCarry,
                                    installedApps: specInstalledApps)
         let buffered = TurnFeed.streaming(opened.turn(request), live: false, maxSteps: settings.maxSteps,
-                                          patient: Self.isRaisedEffort(request.effort), emit: emitter)
+                                          patient: Self.isRaisedEffort(request.effort),
+                                          carriedSession: finalWarmCarry, emit: emitter)
         let look = TurnLook(frame: observation.frame, window: await windowFrame)
         // A stop, a run or a newer partial may have come while the window frame was read.
         guard !superseded() else {
             await buffered.cancelAndWait()
-            await opened.close()
+            if finalWarmCarry, buffered.failure == nil {
+                await returnOrCloseWarm(opened, key: adoptedWarmKey, generation: specWarmGeneration)
+            } else {
+                await opened.close()
+            }
             return
         }
         speculationID += 1
@@ -889,6 +1114,8 @@ public actor Pilot {
             pid: front?.pid, app: observation.app, window: window, focus: place,
             look: look, startedAt: began, effort: effort, memoryEnabled: memoryEnabled,
             memoryRevision: memoryRevision, session: opened, feed: buffered,
+            sessionIsCarried: finalWarmCarry, warmPriorTurns: warmPriorTurns,
+            warmKey: adoptedWarmKey, warmGeneration: specWarmGeneration,
             hadRecap: !recent.isEmpty, carriedOver: carriedOver
         )
         speculation = entry
@@ -901,6 +1128,161 @@ public actor Pilot {
         }
         entry.leadingTask = leading
         speculativeLeadingTask = (entryID, leading)
+    }
+
+    private func returnOrCloseWarm(_ warm: any BrainSession, key: WarmBrainSessionKey?, generation: Int) async {
+        if let key, generation == warmGeneration, !Task.isCancelled, await warm.isOpen {
+            await warmPool.store(warm, key: key)
+        } else {
+            await warm.close()
+        }
+    }
+
+    /// Pre-locates a safe click target mid-sentence via fast Tier-0 lookup (AX + optional OCR, bounded to 200 ms),
+    /// stores it in `speculativePreLocate` for an instant 0 ms hit in `locate(...)`, and glides the pointer via
+    /// `Action.move(to:)` when `canMovePointerSpeculatively` allows it. Never clicks, types, or touches sensitive UI.
+    private func preLocateAndGlide(target: String, generation: Int) async {
+        func superseded() -> Bool { generation != speculationGeneration || current != nil || taskRunning || paused }
+        guard !superseded(), !Task.isCancelled else { return }
+        guard !RiskWords.isRisky(target), !SafetyRules.isPaymentControl(label: nil, target: target) else { return }
+        guard !ports.accessibility.isSecureInputActive() else { return }
+
+        // Avoid redundant lookup if we already pre-located this target moments ago in the same app.
+        if let existing = speculativePreLocate,
+           Self.speculativeTargetMatches(target, cached: existing.target),
+           existing.capturedAt.duration(to: now()) < .seconds(2),
+           let front = await ports.accessibility.frontmostApp(),
+           front.bundleID == existing.frontBundleID,
+           !(await ports.eyes.changed(existing.frame.insetBy(dx: -8, dy: -8), since: existing.observation.frame.sequence)) {
+            await glideSpeculativePointerIfAllowed(to: existing.point, in: existing.observation.frame.displayFrame,
+                                                   generation: generation)
+            return
+        }
+
+        guard let observation = try? await ports.eyes.observe(after: nil, detail: .glance) else { return }
+        guard !superseded(), !Task.isCancelled else { return }
+        let front: AppInfo? = if let seen = observation.app { seen } else { await ports.accessibility.frontmostApp() }
+        guard !superseded(), !Task.isCancelled else { return }
+        guard !isSensitive(front, owners: []),
+              !SafetyRules.isSystemPrompt([front?.bundleID]),
+              !ports.accessibility.isSecureInputActive() else { return }
+
+        let df = observation.frame.displayFrame
+        let place = LabelMatch(target)
+        let menuBar = place.mentionsMenuBar
+        guard let tier0 = await tier0Lookup(target, near: nil, frame: observation.frame,
+                                            ocr: settings.visionOCREnabled ? ports.ocr : nil,
+                                            cap: Self.speculativeTier0Cap) else { return }
+        guard !superseded(), !Task.isCancelled else { return }
+
+        var resolved: SpeculativePreLocate?
+
+        // 1. AX label match first.
+        let actionableAX = Grounding.actionable(tier0.labelled, display: df)
+        let axChoice = menuBar
+            ? Grounding.choose(byLabel: actionableAX, target: target)
+            : Grounding.chooseWindowFallback(byLabel: actionableAX, target: target, near: nil)
+        if case .one(let item) = axChoice,
+           let control = await landing(on: item, target: target) {
+            let controlLabel = control.label ?? item.label
+            let winOwner = await ports.accessibility.windowOwner(at: item.frame.center)
+            let owners = [control.ownerBundleID, winOwner]
+            let contradicts = controlLabel.map { place.contradicts($0) && place.score(label: $0) == 0 } ?? false
+            let safe = !control.isSecure
+                && !contradicts
+                && !RiskWords.isRisky(controlLabel)
+                && !SafetyRules.isPaymentControl(label: controlLabel, target: target)
+                && !isSensitive(front, owners: owners)
+                && !SafetyRules.isSystemPrompt([front?.bundleID] + owners)
+                && df.contains(item.frame.center)
+            if safe {
+                resolved = SpeculativePreLocate(
+                    target: target,
+                    point: item.frame.center,
+                    frame: control.frame,
+                    element: control,
+                    pointOwner: nil,
+                    pointLabel: nil,
+                    confidence: 1.0,
+                    sourceNote: "Found \(item.label ?? target) by its label",
+                    observation: observation,
+                    frontBundleID: front?.bundleID,
+                    frontPID: front?.pid,
+                    capturedAt: now(),
+                    changeSequence: observation.frame.lastChangeSequence
+                )
+            }
+        }
+
+        // 2. Fallback to Vision OCR if AX had no unique safe match.
+        if resolved == nil, !tier0.lines.isEmpty,
+           case .matched(let line) = OCRMatch.match(target: target, in: tier0.lines, near: nil),
+           df.contains(line.frame.center),
+           !RiskWords.isRisky(line.text),
+           !SafetyRules.isPaymentControl(label: line.text, target: target),
+           !(place.contradicts(line.text) && place.score(label: line.text) == 0) {
+            let hit = await ports.accessibility.actionableElement(at: line.frame.center)
+            let winOwner = await ports.accessibility.windowOwner(at: line.frame.center)
+            let owners = [hit?.ownerBundleID, winOwner]
+            let hitContradicts = hit?.label.map { place.contradicts($0) && place.score(label: $0) == 0 } ?? false
+            let hitRisky = hit?.label.map { RiskWords.isRisky($0) || SafetyRules.isPaymentControl(label: $0, target: target) } ?? false
+            let safe = !(hit?.isSecure == true)
+                && !hitContradicts && !hitRisky
+                && !isSensitive(front, owners: owners)
+                && !SafetyRules.isSystemPrompt([front?.bundleID] + owners)
+            if safe {
+                let box = line.frame
+                let matchedControl: UIElement?
+                if let hit,
+                   hit.frame.width <= max(box.width * 3, 240),
+                   hit.frame.height <= max(box.height * 3, 80),
+                   let hitLabel = hit.label,
+                   place.score(label: hitLabel) > 0 {
+                    matchedControl = hit
+                } else {
+                    matchedControl = nil
+                }
+                resolved = SpeculativePreLocate(
+                    target: target,
+                    point: box.center,
+                    frame: matchedControl?.frame ?? box,
+                    element: matchedControl,
+                    pointOwner: matchedControl == nil ? (hit?.ownerBundleID ?? winOwner) : nil,
+                    pointLabel: matchedControl == nil ? line.text : nil,
+                    confidence: Double(line.confidence),
+                    sourceNote: "Found \(line.text) via Vision OCR",
+                    observation: observation,
+                    frontBundleID: front?.bundleID,
+                    frontPID: front?.pid,
+                    capturedAt: now(),
+                    changeSequence: observation.frame.lastChangeSequence
+                )
+            }
+        }
+
+        guard let resolved, !superseded(), !Task.isCancelled else { return }
+        speculativePreLocate = resolved
+        await glideSpeculativePointerIfAllowed(to: resolved.point, in: df, generation: generation)
+    }
+
+    private func glideSpeculativePointerIfAllowed(to point: CGPoint, in displayFrame: CGRect, generation: Int) async {
+        guard generation == speculationGeneration, current == nil, !taskRunning, !paused, !Task.isCancelled else { return }
+        guard displayFrame.contains(point) else { return }
+        guard ports.canMovePointerSpeculatively?() ?? true else { return }
+        if let last = lastSpeculativePointerPoint, hypot(last.x - point.x, last.y - point.y) <= 8 {
+            return
+        }
+        try? await ports.hands.perform(.move(to: point))
+        if generation == speculationGeneration, current == nil, !taskRunning, !paused {
+            lastSpeculativePointerPoint = point
+        }
+    }
+
+    private static func speculativeTargetMatches(_ requested: String, cached: String) -> Bool {
+        if squash(requested) == squash(cached) { return true }
+        let left = LabelMatch(requested).content
+        let right = LabelMatch(cached).content
+        return !left.isEmpty && left == right
     }
 
     /// Whether a speculation is buffered (for tests and the HUD).
@@ -1022,21 +1404,67 @@ public actor Pilot {
         return taken
     }
 
-    private func cancelSpeculation(_ candidate: Speculation) async {
+    private func releaseSpeculativeSession(_ candidate: Speculation, preserveWarm: Bool, detached: Bool = false) async {
+        let feed = candidate.feed
+        let session = candidate.session
+        let canPreserveWarm = preserveWarm
+            && candidate.sessionIsCarried
+            && candidate.warmKey != nil
+            && candidate.warmGeneration == warmGeneration
+            && feed?.failure == nil
+        if canPreserveWarm, let session, let key = candidate.warmKey {
+            await feed?.cancelAndWait()
+            if feed?.failure == nil, candidate.warmGeneration == warmGeneration, !Task.isCancelled, await session.isOpen {
+                await warmPool.store(session, key: key)
+            } else {
+                await session.close()
+            }
+            return
+        }
+        if detached {
+            feed?.cancel()
+            if feed != nil || session != nil {
+                trackDetachedClose(Task {
+                    await feed?.cancelAndWait()
+                    await session?.close()
+                })
+            }
+        } else {
+            await feed?.cancelAndWait()
+            await session?.close()
+        }
+    }
+
+    private func trackDetachedClose(_ task: Task<Void, Never>) {
+        pendingCloses.append(task)
+    }
+
+    private func drainPendingCloses(within limit: Duration) async {
+        guard !pendingCloses.isEmpty else { return }
+        let tasks = pendingCloses
+        pendingCloses.removeAll()
+        _ = await Bounded.finished(within: limit) {
+            for task in tasks { await task.value }
+        }
+    }
+
+    private func cancelSpeculation(_ candidate: Speculation, detached: Bool = true) async {
         candidate.stopped = true
         candidate.leadingTask?.cancel()
         clearTrackedLeadingTask(id: candidate.id)
         let cancelling = now()
-        await candidate.feed?.cancelAndWait()
-        await candidate.session?.close()
+        await releaseSpeculativeSession(candidate, preserveWarm: true, detached: detached)
         diagnosticsRun?.recordHold(.speculationCancel, duration: cancelling.duration(to: now()))
     }
 
     /// Drops any buffered speculative turn without closing a carried warm Brain session.
     public func discardSpeculation() async {
+        await discardSpeculation(preserveWarm: true, detached: true)
+    }
+
+    private func discardSpeculation(preserveWarm: Bool, detached: Bool) async {
         if let dropped = takeSpeculation() {
-            await dropped.feed?.cancelAndWait()
-            await dropped.session?.close()
+            await releaseSpeculativeSession(dropped, preserveWarm: preserveWarm, detached: detached)
         }
     }
 
@@ -1085,14 +1513,13 @@ public actor Pilot {
         let generation = speculationGeneration
 
         candidate.stopped = true
-        await candidate.feed?.cancelAndWait()
         if candidate.actionInFlight, let task = candidate.leadingTask {
             await awaitLeadingTask(task)
         } else {
             candidate.leadingTask?.cancel()
         }
         clearTrackedLeadingTask(id: candidate.id)
-        await candidate.session?.close()
+        await releaseSpeculativeSession(candidate, preserveWarm: true, detached: true)
 
         guard generation == speculationGeneration, !Task.isCancelled else { return false }
         let completed = candidate.allExecuted
@@ -1200,17 +1627,16 @@ public actor Pilot {
                 }
                 return nil
             }
-            // Speculation ran on its own fresh session: discard any unused warm session from a prior task.
-            await warmPool.clear()
+            // Keep any unconflicted warm spare alive instead of clearing `warmPool` unconditionally.
             session = candidateSession
             watchTelemetry(of: candidateSession)
-            sessionIsCarried = false
-            sessionGeneration = warmGeneration
+            sessionIsCarried = candidate.sessionIsCarried
+            sessionGeneration = candidate.sessionIsCarried ? candidate.warmGeneration : warmGeneration
             turns = 1
-            sessionTurnsStarted = 1
-            sessionTurnMap = [1: 1]
+            sessionTurnsStarted = candidate.warmPriorTurns + 1
+            sessionTurnMap = [sessionTurnsStarted: 1]
             activeTurn = ActiveTurn(
-                globalTurn: 1, sessionTurn: 1, reason: .initial, speculated: true,
+                globalTurn: 1, sessionTurn: sessionTurnsStarted, reason: .initial, speculated: true,
                 sessionKind: candidateSession.diagnosticSessionKind,
                 warmSpare: await candidateSession.diagnosticWarmSpare,
                 feed: candidateFeed, recorded: false
@@ -1224,6 +1650,7 @@ public actor Pilot {
                 emit(.plan(Plan(steps: candidate.carriedOver.map(\.step))))
                 applyCompletedSpeculativeSteps(candidate.carriedOver, emitSteps: true)
             }
+            if candidate.sessionIsCarried { emit(.note("Continuing warm Brain session")) }
             emit(.state(.planning))
             emit(.note("Planned while you spoke"))
             candidateFeed.adopt()
@@ -1241,14 +1668,13 @@ public actor Pilot {
         case .prefix:
             if let candidateSession = candidate.session {
                 if feedHealthy, await candidateSession.isOpen {
-                    await warmPool.clear()
                     session = candidateSession
                     watchTelemetry(of: candidateSession)
-                    sessionIsCarried = false
-                    sessionGeneration = warmGeneration
+                    sessionIsCarried = candidate.sessionIsCarried
+                    sessionGeneration = candidate.sessionIsCarried ? candidate.warmGeneration : warmGeneration
                     turns = 1
-                    sessionTurnsStarted = 1
-                    sessionTurnMap = [1: 1]
+                    sessionTurnsStarted = candidate.warmPriorTurns + 1
+                    sessionTurnMap = [sessionTurnsStarted: 1]
                     if candidate.hadRecap { carriedRecap = true }
                 } else {
                     await candidateSession.close()
@@ -1307,7 +1733,9 @@ public actor Pilot {
         recent.removeAll()
         priorRecent = nil
         approvedRecipients.removeAll()
-        await discardSpeculation()
+        speculativePreLocate = nil
+        lastSpeculativePointerPoint = nil
+        await discardSpeculation(preserveWarm: false, detached: false)
         await clearWarmSession()
     }
 
@@ -1414,7 +1842,7 @@ public actor Pilot {
     // MARK: - Task
 
     private func drive(_ request: String, asked: String, task: Int?, origin: RequestOrigin, isContinuation: Bool,
-                       sessionKind: DiagnosticSessionKind, preset: Plan?) async -> Outcome {
+                       sessionKind: DiagnosticSessionKind, preset: Plan?) async -> DriveResult {
         startedAt = clockNow()
         excluded = .zero
         inReview = false
@@ -1515,6 +1943,7 @@ public actor Pilot {
         locateAsks = 0
         askedToLocate = []
         speculativelyOpened = []
+        lastSpeculativePointerPoint = nil
         // Grammar and Router plans have no look; a Brain turn sets one.
         turnLook = nil
         scheduleReminder()
@@ -1538,13 +1967,14 @@ public actor Pilot {
         taskRunning = false
         cancelReminder()
         await finishConversation(outcome: outcome)
+        var diagnosticsToFlush: (any DiagnosticSink)?
         if var run = diagnosticsRun {
             var excludedTotal = excluded
             if let excludedSince { excludedTotal += excludedSince.duration(to: clockNow()) }
             run.finish(outcome: outcome, stepsExecuted: executed, replans: runReplans,
                        excluded: excludedTotal, appClass: classify(taskApp))
             diagnosticsRun = nil
-            await run.sink.flush()
+            diagnosticsToFlush = run.sink
         }
         await settleRecipe(outcome: outcome)
         if !ranMemoryCommand && !answeredQuickly && !fatalBrainError {
@@ -1557,7 +1987,7 @@ public actor Pilot {
         }
         venue = .foreground
         venuePorts = nil
-        return outcome
+        return DriveResult(outcome: outcome, diagnosticsToFlush: diagnosticsToFlush)
     }
 
     // MARK: Recipes
@@ -1572,23 +2002,29 @@ public actor Pilot {
     /// goes.
     private func recipeToReplay() async -> Plan? {
         guard let run = recipeRun, venue == .foreground, !isRepeatedRequest else { return nil }
-        if let last = lastRecipeReplay, last.key == run.key, last.app == run.app,
+        if let last = lastRecipeReplay, last.key == run.key,
+           (last.app == run.app || last.app == Recipe.anyApp),
            last.endedAt.duration(to: now()) < Self.recipeRetryWindow {
             // The same request again right after its replay: the Brain plans it, and what it does becomes the recipe.
             lastRecipeReplay = nil
-            await ports.recipes?.remove(key: run.key, app: run.app)
+            await ports.recipes?.remove(key: run.key, app: last.app)
             return nil
         }
         guard let recipe = await ports.recipes?.recipe(key: run.key, app: run.app) else { return nil }
         guard let plan = try? Plan(steps: recipe.steps).validated(maxSteps: Recipe.maxSteps), !plan.steps.isEmpty else {
-            await ports.recipes?.remove(key: run.key, app: run.app)
+            await ports.recipes?.remove(key: run.key, app: recipe.app)
             return nil
         }
+        recipeRun?.app = recipe.app
         return plan
     }
 
     private func noteRecipeStep(_ step: Step) {
         guard recipeRun != nil else { return }
+        if step.kind == .openApp, let last = recipeSteps.last, last.kind == .openApp,
+           Self.sameApp(last.app ?? "", step.app ?? "") {
+            return
+        }
         recipeSteps.append(step)
         if ![.say, .point, .draw, .clearDrawings, .wait, .restyle].contains(step.kind) { recipeLastActionTurn = turns }
     }
@@ -1622,7 +2058,9 @@ public actor Pilot {
               !(reply != nil && recipeLastActionTurn < turns), !Recipe.asksForAnAnswer(run.request) else { return nil }
         let steps = recipeSteps.map { Recipe.replayable($0, request: run.request) }
         guard !steps.isEmpty, steps.count <= Recipe.maxSteps, steps.allSatisfy({ $0 != nil }) else { return nil }
-        return Recipe(key: run.key, app: run.app, steps: steps.compactMap { $0 })
+        let keptSteps = steps.compactMap { $0 }
+        let appKey = keptSteps.first?.kind == .openApp ? Recipe.anyApp : run.app
+        return Recipe(key: run.key, app: appKey, steps: keptSteps)
     }
 
     /// Forgets every recipe ("forget everything", or reuse turned off).
@@ -1703,6 +2141,11 @@ public actor Pilot {
                     case .completed:
                         return .done(nil)
                     case nil:
+                        // Foreground compound open_app fast-path: launch/focus the named app BEFORE capturing Turn 1
+                        // so the Brain sees the target app already frontmost, saving a full Brain round-trip.
+                        if !isCorrection, let leadingApp = Grammar.leadingOpenAppPrefix(task, apps: apps) {
+                            await preOpenLeadingAppInForeground(leadingApp)
+                        }
                         first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
                                                     effort: taskEffort, turnReason: .initial,
                                                     allowWarmCarryOver: true)
@@ -1714,53 +2157,89 @@ public actor Pilot {
                 }
                 userDirected = false
             } else {
-                // Non-Grammar, non-compound, foreground task: check speech speculation first, then race or route.
+                // Drop contradicted or expired speech speculation BEFORE deciding whether to race Router and Brain.
                 if let candidate = speculation {
+                    let relation = SpeculationPrefix.relation(prefix: candidate.text, committed: request)
+                    let freshEnough = candidate.startedAt.duration(to: now()) < Self.speculationMaxAge
+                    if relation == .contradiction || !freshEnough {
+                        await discardSpeculation()
+                    }
+                }
+                // Non-Grammar, non-compound, foreground task: check live speech speculation first, then race or route.
+                if let candidate = speculation {
+                    let relation = SpeculationPrefix.relation(prefix: candidate.text, committed: request)
                     let candidateEffort = candidate.effort
                     let candidateHasExecuted = !candidate.allExecuted.isEmpty
-                    let (route, elapsed) = await callRouter(request, apps: apps)
-                    if Task.isCancelled {
-                        await discardSpeculation()
-                        throw CancellationError()
-                    }
-                    if let route { recordRoute(route, elapsed: elapsed) }
-                    if let route, let routedPlan = singleStepPlan(from: route) {
-                        if routedPlan.steps.count == 1, let step = routedPlan.steps.first,
-                           await adoptSingleStepSpeculation(for: request, step: step) {
-                            return .done(nil)
-                        }
-                        await discardSpeculation()
-                        notePath(.router)
-                        first = TurnFeed.finished(routedPlan, emit: emitter)
-                    } else {
+                    let streamedSteps = candidate.feed?.bufferedStepCount ?? 0
+                    let candidateReady = (candidate.feed?.failure == nil)
+                        && (streamedSteps >= 2
+                            || candidateHasExecuted
+                            || (candidateEffort != nil && streamedSteps >= 1))
+                    // When speech speculation already matches the exact request and has multi-step / ready work
+                    // buffered (no single-step or effort ambiguity), adopt immediately without waiting 160–400 ms on Router.
+                    if relation == .exact, candidateReady, !settings.backgroundMode {
                         notePath(.brain)
-                        taskRouteContext = route?.context
-                        taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
-                        if let route, await maybePromoteToBackground(request: request, route: route) {
-                            first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                        taskEffort = candidateEffort ?? (deep ? settings.deepEffort : nil)
+                        switch await adoptSpeculation(for: request) {
+                        case .turn(let adopted, let index):
+                            first = adopted
+                            startIndex = index
+                        case .continuePrefix(let reason):
+                            first = try await startTurn(task: task, reason: reason, detail: settings.locateDetail,
                                                         effort: taskEffort, turnReason: .initial,
-                                                        allowWarmCarryOver: false)
-                        } else if !candidateHasExecuted,
-                                  Self.needsEffortUpgrade(speculativeEffort: candidateEffort, resolvedEffort: taskEffort) {
-                            await discardSpeculation()
+                                                        allowWarmCarryOver: true)
+                        case .completed:
+                            return .done(nil)
+                        case nil:
                             first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
                                                         effort: taskEffort, turnReason: .initial,
                                                         allowWarmCarryOver: true)
-                        } else {
-                            switch await adoptSpeculation(for: request) {
-                            case .turn(let adopted, let index):
-                                first = adopted
-                                startIndex = index
-                            case .continuePrefix(let reason):
-                                first = try await startTurn(task: task, reason: reason, detail: settings.locateDetail,
-                                                            effort: taskEffort, turnReason: .initial,
-                                                            allowWarmCarryOver: true)
-                            case .completed:
+                        }
+                    } else {
+                        let (route, elapsed) = await callRouter(request, apps: apps)
+                        if Task.isCancelled {
+                            await discardSpeculation()
+                            throw CancellationError()
+                        }
+                        if let route { recordRoute(route, elapsed: elapsed) }
+                        if let route, let routedPlan = singleStepPlan(from: route) {
+                            if routedPlan.steps.count == 1, let step = routedPlan.steps.first,
+                               await adoptSingleStepSpeculation(for: request, step: step) {
                                 return .done(nil)
-                            case nil:
+                            }
+                            await discardSpeculation()
+                            notePath(.router)
+                            first = TurnFeed.finished(routedPlan, emit: emitter)
+                        } else {
+                            notePath(.brain)
+                            taskRouteContext = route?.context
+                            taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
+                            if let route, await maybePromoteToBackground(request: request, route: route) {
+                                first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                                                            effort: taskEffort, turnReason: .initial,
+                                                            allowWarmCarryOver: false)
+                            } else if !candidateHasExecuted,
+                                      Self.needsEffortUpgrade(speculativeEffort: candidateEffort, resolvedEffort: taskEffort) {
+                                await discardSpeculation()
                                 first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
                                                             effort: taskEffort, turnReason: .initial,
                                                             allowWarmCarryOver: true)
+                            } else {
+                                switch await adoptSpeculation(for: request) {
+                                case .turn(let adopted, let index):
+                                    first = adopted
+                                    startIndex = index
+                                case .continuePrefix(let reason):
+                                    first = try await startTurn(task: task, reason: reason, detail: settings.locateDetail,
+                                                                effort: taskEffort, turnReason: .initial,
+                                                                allowWarmCarryOver: true)
+                                case .completed:
+                                    return .done(nil)
+                                case nil:
+                                    first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
+                                                                effort: taskEffort, turnReason: .initial,
+                                                                allowWarmCarryOver: true)
+                                }
                             }
                         }
                     }
@@ -1809,10 +2288,56 @@ public actor Pilot {
         }
     }
 
+    /// Launches/focuses a safe leading app (`Grammar.leadingOpenAppPrefix`) before Turn 1 screenshot capture on
+    /// foreground compound requests, so the Brain sees the target app already frontmost and skips a full round-trip.
+    private func preOpenLeadingAppInForeground(_ app: String) async {
+        guard venue == .foreground, !paused, !Task.isCancelled else { return }
+        guard !SafetyRules.isSystemPromptName(app) else { return }
+        guard ScopeGuard.sensitiveCanonical(forAppName: app, sensitiveApps: allSensitiveApps) == nil else { return }
+        guard !accessibility.isSecureInputActive() else { return }
+        let front = await accessibility.frontmostApp()
+        guard !Task.isCancelled, !paused else { return }
+        if let front, Self.sameApp(front.name, app) { return }
+        guard !isSensitive(front, owners: []), !SafetyRules.isSystemPrompt([front?.bundleID]) else { return }
+        let step = Step(kind: .openApp, app: app)
+        let started = now()
+        do {
+            try await hands.perform(.openApp(app))
+        } catch {
+            return
+        }
+        let finishedAt = now()
+        lastAction = finishedAt
+        lastActDuration = started.duration(to: finishedAt)
+        noteScreenChanged()
+        speculativePreLocate = nil
+        lastSpeculativePointerPoint = nil
+        try? await settle(after: finishedAt, timeout: settings.settleTimeout, reason: .afterAction)
+        guard !Task.isCancelled else { return }
+        let nowFront = await accessibility.frontmostApp()
+        guard let nowFront, Self.sameApp(nowFront.name, app) else { return }
+        await notePlace()
+        taskApp = nowFront
+        speculativelyOpened.append(app)
+        recordHistory("Done: \(step.summary)")
+        noteRecipeStep(step)
+        workedSteps.append(step.summary)
+        executed += 1
+        report(.openApp, act: lastActDuration)
+        diagnosticsRun?.recordAction(stepKind: .openApp, stepIndex: nil, act: lastActDuration,
+                                     risky: false, appClass: classify(nowFront))
+    }
+
     /// Asks Jev once (text-only, no actions, no Guard, no steps) whether `request` is a read-only follow-up to the
-    /// most recent task within `followUpWindow`. Returns the answer text when confident, or nil to fall back.
+    /// most recent task within `followUpWindow`. Unambiguous sent-status questions resolve in <1 ms locally with 0 RPCs,
+    /// and ordinary imperative commands skip the network follow-up check completely via `FollowUpAnswerer.mightBeFollowUp`.
     private func quickFollowUp(_ request: String) async throws -> String? {
         guard let record = latestFollowUpRecord() else { return nil }
+        if FollowUpAnswerer.fastSentStatusQuery(request), let answer = record.sentStatusAnswer() {
+            report(.followUp)
+            return answer
+        }
+        guard FollowUpAnswerer.mightBeFollowUp(request) else { return nil }
         let asked = ContinuousClock.now
         let classification: FollowUpClassification?
         do {
@@ -1873,7 +2398,7 @@ public actor Pilot {
             await warmPool.clear()
             return
         }
-        await currentSession.drainTelemetry(within: .milliseconds(250))
+        await currentSession.drainTelemetry(within: .milliseconds(30))
         await syncSessionBrainUsage()
         session = nil
         sessionIsCarried = false
@@ -1897,7 +2422,7 @@ public actor Pilot {
         if let open = session {
             session = nil
             if draining, !Task.isCancelled {
-                await open.drainTelemetry(within: .milliseconds(250))
+                await open.drainTelemetry(within: .milliseconds(30))
             }
             await open.close()
         }
@@ -2219,7 +2744,8 @@ public actor Pilot {
                         watchTelemetry(of: spec.session)
                     }
                 } else {
-                    await spec.session.close()
+                    let closing = spec.session
+                    trackDetachedClose(Task { await closing.close() })
                 }
             }
             notePath(.router)
@@ -2234,10 +2760,12 @@ public actor Pilot {
 
         if let route, await maybePromoteToBackground(request: request, route: route) {
             brainTask.cancel()
-            if let spec = await brainTask.value {
-                await spec.feed.cancelAndWait()
-                await spec.session.close()
-            }
+            trackDetachedClose(Task {
+                if let spec = await brainTask.value {
+                    await spec.feed.cancelAndWait()
+                    await spec.session.close()
+                }
+            })
             return try await startTurn(task: task, reason: nil, detail: settings.locateDetail, effort: taskEffort,
                                        turnReason: .initial, allowWarmCarryOver: false)
         }
@@ -2429,6 +2957,28 @@ public actor Pilot {
         return (observation, reading.focus)
     }
 
+    private static func captureBrainObservationResult(
+        eyes: any Eyes, accessibility: any Accessibility, after: ContinuousClock.Instant?,
+        detail: FrameDetail, display: Int?, backgroundApp: AppInfo?,
+        sensitiveApps: [String], propagateWindowClosed: Bool
+    ) async -> Result<(observation: Observation, place: Focus)?, any Error> {
+        do {
+            return .success(try await captureAndEnrichBrainObservation(
+                eyes: eyes, accessibility: accessibility, after: after,
+                detail: detail, display: display, backgroundApp: backgroundApp,
+                sensitiveApps: sensitiveApps, propagateWindowClosed: propagateWindowClosed
+            ))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func fetchRelevantMemory(store: (any MemoryStoring)?, task: String) async -> [String] {
+        guard let store else { return [] }
+        return await store.relevant(for: task, maxEntries: BrainPrompt.maxMemoryEntries,
+                                    maxCharacters: BrainPrompt.maxMemoryCharacters).map(\.fact)
+    }
+
     /// Starts the next Brain turn on the task's session (adopting a compatible carried warm session when
     /// `allowWarmCarryOver` is true, otherwise opening one for the first turn, after a dead turn closed the last, or
     /// when the last broke between turns) and starts reading it. The turn gets the whole history: the session sends
@@ -2449,43 +2999,13 @@ public actor Pilot {
             // once and cost a re-plan, so this turn runs on a fresh session, which gets the whole history.
             await closeSession()
         }
-        let willReuseWarm: Bool
-        if session == nil, allowWarmCarryOver, !touchedSensitive {
-            willReuseWarm = await warmPool.matches(warmSessionKey(effort: effort))
-        } else {
-            willReuseWarm = false
-        }
-        let isFirstSessionTurn = (session == nil && !willReuseWarm)
-        let wantsSharpLook = turnReason == .locateAsk || (isReplan && detail == .look)
-        let preferredDetail = ports.brain.preferredImageDetail(isFirstSessionTurn: isFirstSessionTurn,
-                                                               sharpLook: wantsSharpLook)
-        let observationDetail = Self.cappedDetail(preferredDetail, maxDetail: detail)
-        let mark = markNow
-        let looked = try await brainObservation(after: lastAction, detail: observationDetail,
-                                                propagateWindowClosed: venue != .foreground, display: display)
-        let observation = looked?.observation
-        if let observation { noteObserved(observation) }
-        // The turn's steps are decided on this look. Its window frame is read alongside, off the request's path.
-        turnLook = nil
-        let accessibility = self.accessibility
-        async let windowFrame = accessibility.focusedWindowFrame()
-        if let looked { plannedOn(looked.observation, place: looked.place, mark: mark) }
-        let heard = await ports.overhearing?.recentTranscript()
-        try Task.checkCancellation()
-        if let open = session, await !open.isOpen {
-            await closeSession()
-        }
-        let conversation: any BrainSession
-        var followUpTask = false
-        if let session {
-            conversation = session
-        } else {
-            var adopted: (any BrainSession)?
+        var preAdopted: (any BrainSession)?
+        if session == nil {
             if allowWarmCarryOver, !touchedSensitive {
                 let takeGeneration = warmGeneration
                 if let warm = await warmPool.take(matching: warmSessionKey(effort: effort)) {
                     if takeGeneration == warmGeneration {
-                        adopted = warm
+                        preAdopted = warm
                     } else {
                         await warm.close()
                     }
@@ -2493,32 +3013,107 @@ public actor Pilot {
             } else {
                 await warmPool.clear()
             }
-            if let adopted {
-                conversation = adopted
-                session = adopted
-                watchTelemetry(of: adopted)
-                sessionTurnsStarted = await adopted.turnsSentCount
-                sessionTurnMap = [:]
-                sessionIsCarried = true
-                sessionGeneration = warmGeneration
-                followUpTask = true
-                try Task.checkCancellation()
-                emit(.note("Continuing warm Brain session"))
-            } else {
-                conversation = await ports.brain.open(effort: effort)
-                session = conversation
-                watchTelemetry(of: conversation)
-                sessionTurnsStarted = 0
-                sessionTurnMap = [:]
-                sessionIsCarried = false
-                sessionGeneration = warmGeneration
-                try Task.checkCancellation()
+        }
+        let isFirstSessionTurn = (session == nil && preAdopted == nil)
+        let wantsSharpLook = turnReason == .locateAsk || (isReplan && detail == .look)
+        let preferredDetail = ports.brain.preferredImageDetail(isFirstSessionTurn: isFirstSessionTurn,
+                                                               sharpLook: wantsSharpLook)
+        let observationDetail = Self.cappedDetail(preferredDetail, maxDetail: detail)
+        let mark = markNow
+        turnLook = nil
+
+        // Overlap Turn 1 screenshot + AX capture with session open, window frame, audio transcript, and memory lookup.
+        let eyes = self.eyes
+        let accessibility = self.accessibility
+        let after = self.lastAction
+        let backgroundApp: AppInfo? = if case .background(let target) = venue { target.app } else { nil }
+        let sensitiveSnapshot = self.allSensitiveApps
+        let propagateClosed = venue != .foreground
+        let needFreshSession = (session == nil && preAdopted == nil && venue == .foreground)
+        let brainPort = ports.brain
+        let overhearingPort = ports.overhearing
+        let memoryPort = settings.memoryEnabled ? ports.memory : nil
+
+        async let lookedTask = Self.captureBrainObservationResult(
+            eyes: eyes, accessibility: accessibility, after: after,
+            detail: observationDetail, display: display,
+            backgroundApp: backgroundApp, sensitiveApps: sensitiveSnapshot,
+            propagateWindowClosed: propagateClosed
+        )
+        async let windowFrameTask = accessibility.focusedWindowFrame()
+        async let heardTask = overhearingPort?.recentTranscript()
+        async let memoryTask = Self.fetchRelevantMemory(store: memoryPort, task: task)
+        async let openedSessionTask: (any BrainSession)? = needFreshSession ? brainPort.open(effort: effort) : nil
+
+        let lookedResult = await lookedTask
+        let windowFrame = await windowFrameTask
+        let heard = await heardTask
+        let memory = await memoryTask
+        let openedSession = await openedSessionTask
+
+        let looked: (observation: Observation, place: Focus)?
+        switch lookedResult {
+        case .success(let value):
+            looked = value
+        case .failure(let error):
+            if let openedSession { await openedSession.close() }
+            if let preAdopted { await preAdopted.close() }
+            throw error
+        }
+
+        if Task.isCancelled {
+            if let openedSession { await openedSession.close() }
+            if let preAdopted { await preAdopted.close() }
+            throw CancellationError()
+        }
+
+        let observation = looked?.observation
+        if let observation { noteObserved(observation) }
+        if let looked { plannedOn(looked.observation, place: looked.place, mark: mark) }
+        if let open = session, await !open.isOpen {
+            await closeSession()
+        }
+
+        // Never reuse a carried warm session if the fresh observation landed in a sensitive app.
+        if let adopted = preAdopted, touchedSensitive {
+            await adopted.close()
+            preAdopted = nil
+        }
+
+        let conversation: any BrainSession
+        var followUpTask = false
+        if let session {
+            if let openedSession { await openedSession.close() }
+            if let preAdopted { await preAdopted.close() }
+            conversation = session
+        } else if let adopted = preAdopted {
+            if let openedSession { await openedSession.close() }
+            conversation = adopted
+            session = adopted
+            watchTelemetry(of: adopted)
+            sessionTurnsStarted = await adopted.turnsSentCount
+            sessionTurnMap = [:]
+            sessionIsCarried = true
+            sessionGeneration = warmGeneration
+            followUpTask = true
+            try Task.checkCancellation()
+            emit(.note("Continuing warm Brain session"))
+        } else {
+            let fresh: any BrainSession = if let openedSession { openedSession } else {
+                await ports.brain.open(effort: effort)
             }
+            conversation = fresh
+            session = fresh
+            watchTelemetry(of: fresh)
+            sessionTurnsStarted = 0
+            sessionTurnMap = [:]
+            sessionIsCarried = false
+            sessionGeneration = warmGeneration
+            try Task.checkCancellation()
         }
         turns += 1
         sessionTurnsStarted += 1
         sessionTurnMap[sessionTurnsStarted] = turns
-        let memory = await relevantMemory(for: task)
         let unchanged: Duration?
         if isReplan, observation != nil {
             let duration = max(.zero, spentTime - screenChangedAt)
@@ -2546,7 +3141,7 @@ public actor Pilot {
             warmSpare: await conversation.diagnosticWarmSpare,
             feed: next, recorded: false
         )
-        if let observation { turnLook = TurnLook(frame: observation.frame, window: await windowFrame) }
+        if let observation { turnLook = TurnLook(frame: observation.frame, window: windowFrame) }
         return next
     }
 
@@ -3416,7 +4011,18 @@ public actor Pilot {
                let match = speculativelyOpened.firstIndex(where: { Self.sameApp($0, app) }),
                let front, Self.sameApp(front.name, app) {
                 speculativelyOpened.remove(at: match)
-                if step.doneWhen != nil { return try await verifyDone(step, refire: nil) }
+                if let doneWhen = step.doneWhen {
+                    if Self.isTrivialAppInFrontCondition(doneWhen, app: app) {
+                        let hasLookahead = nextStepIndex.flatMap { feed?.peek(at: $0) }
+                            .flatMap { Self.eligibleLookahead(for: $0, display: step.display) } != nil
+                        let skipLocalForLookahead = hasLookahead && !(settings.visionOCREnabled && ports.ocr != nil)
+                        if !skipLocalForLookahead, await accessibility.focusedWindowFrame() != nil {
+                            await notePlace()
+                            return .done
+                        }
+                    }
+                    return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
+                }
                 return .skipped
             }
             let targetSensitive = ScopeGuard.sensitiveCanonical(forAppName: app, sensitiveApps: allSensitiveApps) != nil
@@ -3432,22 +4038,26 @@ public actor Pilot {
             if step.risky || drift != nil { firedRisky = true }
             if let doneWhen = step.doneWhen {
                 // Fast local verification for trivial "app window is in front" checks: skips 1-4 slow Jev vision polls
-                // when NSWorkspace + AX already confirm the target app is frontmost with an active window and no
-                // lookahead locate is bundled for the next step.
+                // when NSWorkspace + AX already confirm the target app is frontmost with an active window. Only defer to
+                // Jev for lookahead bundling when Vision OCR Tier-0 is unavailable (when Tier-0 is on, the next step
+                // locates locally in ~25 ms anyway).
+                var settledAlready = false
                 if Self.isTrivialAppInFrontCondition(doneWhen, app: app) {
                     let hasLookahead = nextStepIndex.flatMap { feed?.peek(at: $0) }
                         .flatMap { Self.eligibleLookahead(for: $0, display: step.display) } != nil
-                    if !hasLookahead {
+                    let skipLocalForLookahead = hasLookahead && !(settings.visionOCREnabled && ports.ocr != nil)
+                    if !skipLocalForLookahead {
                         try await settleAfterAction()
+                        settledAlready = true
                         if let nowFront = await accessibility.frontmostApp(),
                            Self.sameApp(nowFront.name, app),
                            await accessibility.focusedWindowFrame() != nil {
-                            await notePlace()
                             return .done
                         }
                     }
                 }
-                return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil)
+                return try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil,
+                                            alreadySettled: settledAlready)
             }
             // The task goes on in the app it opened (`settleAfterAction` notes it).
             try await settleAfterAction()
@@ -4119,7 +4729,7 @@ public actor Pilot {
                 let from = loadingFrom ?? observation.frame.sequence
                 loadingFrom = from
                 let elapsed = answeredSpent - since
-                let isStill = elapsed >= settings.stillLoadingGrace
+                let isStill = elapsed >= effectiveStillLoadingGrace
                     ? !(await eyes.changed(nil, since: from)) : false
                 guard isStill else {
                     report(.click, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
@@ -4545,6 +5155,7 @@ public actor Pilot {
         let canvasCacheKey = Self.squash(target)
         while true {
             let located: Located
+            var fromCanvasCache = false
             // A drawing adds up: a done condition that already holds never skips a drag (as for typing).
             // Only ask Jev for drag risk in file/mail-moving apps so drawing strokes on a canvas don't false-trigger.
             let askDragRisk = step.risky || DragRisk.movesItems(app: taskApp, owners: [])
@@ -4555,11 +5166,10 @@ public actor Pilot {
                !(await frontmostChanged(from: cached.observation.app)) {
                 let start = now()
                 if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
-                let freshObs = try await observe(after: lastAction, detail: .glance, display: step.display)
-                noteObserved(freshObs)
-                let observed = now()
+                let settled = now()
+                fromCanvasCache = true
                 located = Located(
-                    observation: freshObs,
+                    observation: cached.observation,
                     verdict: cached.verdict,
                     box: cached.box,
                     point: cached.point,
@@ -4568,7 +5178,7 @@ public actor Pilot {
                     pointLabel: cached.pointLabel,
                     pickedLabel: cached.pickedLabel,
                     pauseMark: pauseCount,
-                    observeTime: start.duration(to: observed),
+                    observeTime: start.duration(to: settled),
                     reflexTime: .zero,
                     groundTime: .zero
                 )
@@ -4664,10 +5274,16 @@ public actor Pilot {
             }
 
             // FIRE only while the pixels under the path (never the whole canvas: drawing changes it), the app in front
-            // and both ends (their controls, windows and apps) are as they were found.
-            let regionChanged = await eyes.changed(bounds.insetBy(dx: -8, dy: -8),
+            // and both ends (their controls, windows and apps) are as they were found. On same-turn canvas cache hits
+            // without a Guard round-trip, window stability and frontmost app are already checked without an extra glance.
+            let regionChanged: Bool
+            if fromCanvasCache && given == nil {
+                regionChanged = false
+            } else {
+                regionChanged = await eyes.changed(bounds.insetBy(dx: -8, dy: -8),
                                                    since: located.observation.frame.sequence)
-            if regionChanged { noteScreenChanged() }
+                if regionChanged { noteScreenChanged() }
+            }
             let appChanged = await frontmostChanged(from: app)
             var elsewhere = false
             if let given {
@@ -5024,7 +5640,28 @@ public actor Pilot {
             }
             return .done
         }
-        if case .replan = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil) {
+        // Fast local verification for literal typed-text checks (e.g. `doneWhen: "Subject shows Late today"`):
+        // when the focused AX field already exposes the exact typed string (and no newline/submit/computed result or
+        // un-OCR'd lookahead needs Jev), skip the Jev verify round-trip.
+        var settledAlready = false
+        if !breaksLine, Self.isLiteralTypedTextCondition(doneWhen, typedText: text) {
+            let hasLookahead = nextStepIndex.flatMap { feed?.peek(at: $0) }
+                .flatMap { Self.eligibleLookahead(for: $0, display: step.display) } != nil
+            let skipLocalForLookahead = hasLookahead && !(settings.visionOCREnabled && ports.ocr != nil)
+            if !skipLocalForLookahead {
+                try await settleAfterAction()
+                settledAlready = true
+                let expected = Self.squash(text)
+                if !expected.isEmpty,
+                   let value = await accessibility.focusedValue(),
+                   Self.squash(value).contains(expected) {
+                    if let firedSendIndex { sentSteps[firedSendIndex].status = .verified }
+                    return .done
+                }
+            }
+        }
+        if case .replan = try await verifyDone(step, nextStepIndex: nextStepIndex, refire: nil,
+                                               alreadySettled: settledAlready) {
             // The condition first: the reason is cut at 500 characters, and the typed text is in the history line.
             return .replan("Typed into \(step.target ?? "the field"), but \"\(doneWhen)\" didn't show (outcome unknown).")
         }
@@ -5253,6 +5890,7 @@ public actor Pilot {
             let labelled: [UIElement]
             let didParallelLookup: Bool
             let wasPrefetched: Bool
+            let nearHint: CGPoint?
             if let prefetched = await consumePrefetchedLocate(for: step, target: target) {
                 mark = prefetched.pauseMark
                 observation = prefetched.observation
@@ -5262,9 +5900,15 @@ public actor Pilot {
                 reflexTime = .zero
                 answered = now()
                 labelled = prefetched.labelled
-                didParallelLookup = false
+                didParallelLookup = true
                 wasPrefetched = true
+                nearHint = step.at.flatMap { Grounding.rect(fractions: $0, in: observation.frame)?.center }
             } else {
+                if lookAttempt == 1,
+                   let preLocated = await consumeSpeculativePreLocate(for: step, target: target,
+                                                                      askDone: askDone, askRisk: askRisk) {
+                    return .found(preLocated)
+                }
                 mark = pauseCount
                 let start = now()
                 if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .locate) }
@@ -5273,108 +5917,150 @@ public actor Pilot {
                 noteObserved(observation)
                 let observed = now()
                 let df = observation.frame.displayFrame
-                let nearHint: CGPoint? = {
-                    guard let at = step.at, at.count == 2 else { return nil }
-                    return CGPoint(x: df.minX + at[0] * df.width, y: df.minY + at[1] * df.height)
-                }()
+                nearHint = step.at.flatMap { Grounding.rect(fractions: $0, in: observation.frame)?.center }
                 // Tier 0 zero-VLM grounding: when Apple Vision OCR is enabled on a first-attempt non-risky target
-                // without a pre-check `doneWhen`, run AX label lookup and Vision OCR concurrently (~20–40 ms) and skip
-                // the visual VLM/Jev call entirely whenever an unambiguous, non-risky match is found.
+                // without a pre-check `doneWhen`, race AX label lookup (first) and Vision OCR concurrently (<=250 ms)
+                // and skip the visual VLM/Jev call whenever an unambiguous, non-risky match is found.
                 var precomputedLabelled: [UIElement]? = nil
                 let needsDoneCheck = askDone && step.doneWhen != nil && (lastAction != nil || pauseCount > 0)
                 let targetIsSafeForTier0 = !step.risky
                     && !RiskWords.isRisky(target)
                     && !SafetyRules.isPaymentControl(label: nil, target: target)
-                if settings.visionOCREnabled, let ocr = ports.ocr, !needsDoneCheck, targetIsSafeForTier0, lookAttempt == 1,
-                   let tier0 = await tier0Lookup(target, near: nearHint, frame: observation.frame, ocr: ocr) {
-                    let (axFound, ocrLines) = (tier0.labelled, tier0.lines)
-                    if !pendingSteers.isEmpty { return .result(.steered) }
-                    precomputedLabelled = axFound
-                    if case .one(let item) = Grounding.choose(byLabel: Grounding.actionable(axFound, display: df),
-                                                              target: target),
-                       let control = await landing(on: item, target: target),
-                       let controlLabel = control.label ?? item.label,
-                       !RiskWords.isRisky(controlLabel),
-                       !SafetyRules.isPaymentControl(label: controlLabel, target: target) {
-                        if let label = control.label, place.contradicts(label), place.score(label: label) == 0 {
-                            return .result(locateReplan("Found \(label), not \(target)."))
-                        }
-                        let groundDone = now()
-                        let box = control.frame
-                        let jevBox: JevBox? = (df.width > 0 && df.height > 0) ? JevBox(
-                            top: max(0, min(1, Double((box.minY - df.minY) / df.height))),
-                            bottom: max(0, min(1, Double((box.maxY - df.minY) / df.height))),
-                            left: max(0, min(1, Double((box.minX - df.minX) / df.width))),
-                            right: max(0, min(1, Double((box.maxX - df.minX) / df.width)))
-                        ) : nil
-                        let fastVerdict = Verdict(frameSequence: observation.frame.sequence, target: jevBox,
-                                                  targetConfidence: 1.0, targetVisible: 1.0, screen: .ready,
-                                                  screenConfidence: 1.0, screenProbabilities: [.ready: 1.0],
-                                                  risk: askRisk ? 0.0 : nil,
-                                                  targetCount: .one, latency: observed.duration(to: groundDone))
-                        checked(mark: mark)
-                        saw(observation.app, mark: mark)
-                        judged(fastVerdict, mark: mark)
-                        emit(.note("Found \(item.label ?? target) by its label"))
-                        return .found(Located(observation: observation, verdict: fastVerdict, box: box,
-                                              point: item.frame.center, element: control, pointOwner: nil,
-                                              pointLabel: nil, pickedLabel: nil, pauseMark: mark,
-                                              observeTime: start.duration(to: observed), reflexTime: .zero,
-                                              groundTime: observed.duration(to: groundDone)))
-                    }
-                    if case .matched(let line) = OCRMatch.match(target: target, in: ocrLines, near: nearHint),
-                       df.contains(line.frame.center),
-                       !RiskWords.isRisky(line.text),
-                       !SafetyRules.isPaymentControl(label: line.text, target: target),
-                       !(place.contradicts(line.text) && place.score(label: line.text) == 0) {
-                        let hit = await accessibility.actionableElement(at: line.frame.center)
-                        let hitContradicts = hit?.label.map { place.contradicts($0) && place.score(label: $0) == 0 } ?? false
-                        let hitRisky = hit?.label.map { RiskWords.isRisky($0) || SafetyRules.isPaymentControl(label: $0, target: target) } ?? false
-                        if !hitContradicts && !hitRisky {
-                            let box = line.frame
-                            let matchedControl: UIElement?
-                            if let hit,
-                               hit.frame.width <= max(box.width * 3, 240),
-                               hit.frame.height <= max(box.height * 3, 80),
-                               let hitLabel = hit.label,
-                               place.score(label: hitLabel) > 0 {
-                                matchedControl = hit
-                            } else {
-                                matchedControl = nil
-                            }
-                            let owner: String?
-                            if matchedControl == nil {
-                                if let hitOwner = hit?.ownerBundleID {
-                                    owner = hitOwner
-                                } else {
-                                    owner = await accessibility.windowOwner(at: box.center)
-                                }
-                            } else {
-                                owner = nil
-                            }
+                if settings.visionOCREnabled, let ocr = ports.ocr, !needsDoneCheck, targetIsSafeForTier0, lookAttempt == 1 {
+                    // Fast-path `brainSpot` before OCR/Jev: when the Brain already pointed at the target on an
+                    // unchanged screen and AX at that spot confirms a safe matching control, accept in <5 ms.
+                    if let at = step.at, let spot = await brainSpot(at, on: observation),
+                       let spotHit = await accessibility.actionableElement(at: spot.center),
+                       Grounding.accepts(spotHit, for: spot, display: df),
+                       let spotLabel = spotHit.label, !spotLabel.isEmpty,
+                       place.allowsSpot(label: spotLabel),
+                       !(place.contradicts(spotLabel) && place.score(label: spotLabel) == 0),
+                       !RiskWords.isRisky(spotLabel),
+                       !SafetyRules.isPaymentControl(label: spotLabel, target: target) {
+                        let landed = await landing(on: spotHit, target: target)
+                        let control = landed ?? spotHit
+                        let controlLabel = control.label ?? spotLabel
+                        if !(place.contradicts(controlLabel) && place.score(label: controlLabel) == 0),
+                           !RiskWords.isRisky(controlLabel),
+                           !SafetyRules.isPaymentControl(label: controlLabel, target: target) {
                             let groundDone = now()
+                            let box = spot.union(control.frame)
                             let jevBox: JevBox? = (df.width > 0 && df.height > 0) ? JevBox(
                                 top: max(0, min(1, Double((box.minY - df.minY) / df.height))),
                                 bottom: max(0, min(1, Double((box.maxY - df.minY) / df.height))),
                                 left: max(0, min(1, Double((box.minX - df.minX) / df.width))),
                                 right: max(0, min(1, Double((box.maxX - df.minX) / df.width)))
                             ) : nil
-                            let conf = Double(line.confidence)
                             let fastVerdict = Verdict(frameSequence: observation.frame.sequence, target: jevBox,
-                                                      targetConfidence: conf, targetVisible: conf, screen: .ready,
+                                                      targetConfidence: 1.0, targetVisible: 1.0, screen: .ready,
                                                       screenConfidence: 1.0, screenProbabilities: [.ready: 1.0],
                                                       risk: askRisk ? 0.0 : nil,
                                                       targetCount: .one, latency: observed.duration(to: groundDone))
                             checked(mark: mark)
                             saw(observation.app, mark: mark)
                             judged(fastVerdict, mark: mark)
-                            emit(.note("Found \(line.text) via Vision OCR"))
+                            emit(.note("Found \(controlLabel) where the Brain pointed"))
                             return .found(Located(observation: observation, verdict: fastVerdict, box: box,
-                                                  point: box.center, element: matchedControl, pointOwner: owner,
-                                                  pointLabel: matchedControl == nil ? line.text : nil,
+                                                  point: landed != nil ? control.frame.center : spot.center,
+                                                  element: control, pointOwner: nil, pointLabel: nil,
                                                   pickedLabel: nil, pauseMark: mark,
                                                   observeTime: start.duration(to: observed), reflexTime: .zero,
                                                   groundTime: observed.duration(to: groundDone)))
+                        }
+                    }
+                    if let tier0 = await tier0Lookup(target, near: nearHint, frame: observation.frame, ocr: ocr) {
+                        let (axFound, ocrLines) = (tier0.labelled, tier0.lines)
+                        if !pendingSteers.isEmpty { return .result(.steered) }
+                        precomputedLabelled = axFound
+                        let actionableAX = Grounding.actionable(axFound, display: df)
+                        let axChoice = menuBar
+                            ? Grounding.choose(byLabel: actionableAX, target: target)
+                            : Grounding.chooseWindowFallback(byLabel: actionableAX, target: target, near: nearHint)
+                        if case .one(let item) = axChoice,
+                           let control = await landing(on: item, target: target),
+                           let controlLabel = control.label ?? item.label,
+                           !RiskWords.isRisky(controlLabel),
+                           !SafetyRules.isPaymentControl(label: controlLabel, target: target) {
+                            if let label = control.label, place.contradicts(label), place.score(label: label) == 0 {
+                                return .result(locateReplan("Found \(label), not \(target)."))
+                            }
+                            let groundDone = now()
+                            let box = control.frame
+                            let jevBox: JevBox? = (df.width > 0 && df.height > 0) ? JevBox(
+                                top: max(0, min(1, Double((box.minY - df.minY) / df.height))),
+                                bottom: max(0, min(1, Double((box.maxY - df.minY) / df.height))),
+                                left: max(0, min(1, Double((box.minX - df.minX) / df.width))),
+                                right: max(0, min(1, Double((box.maxX - df.minX) / df.width)))
+                            ) : nil
+                            let fastVerdict = Verdict(frameSequence: observation.frame.sequence, target: jevBox,
+                                                      targetConfidence: 1.0, targetVisible: 1.0, screen: .ready,
+                                                      screenConfidence: 1.0, screenProbabilities: [.ready: 1.0],
+                                                      risk: askRisk ? 0.0 : nil,
+                                                      targetCount: .one, latency: observed.duration(to: groundDone))
+                            checked(mark: mark)
+                            saw(observation.app, mark: mark)
+                            judged(fastVerdict, mark: mark)
+                            emit(.note("Found \(item.label ?? target) by its label"))
+                            return .found(Located(observation: observation, verdict: fastVerdict, box: box,
+                                                  point: item.frame.center, element: control, pointOwner: nil,
+                                                  pointLabel: nil, pickedLabel: nil, pauseMark: mark,
+                                                  observeTime: start.duration(to: observed), reflexTime: .zero,
+                                                  groundTime: observed.duration(to: groundDone)))
+                        }
+                        if case .matched(let line) = OCRMatch.match(target: target, in: ocrLines, near: nearHint),
+                           df.contains(line.frame.center),
+                           !RiskWords.isRisky(line.text),
+                           !SafetyRules.isPaymentControl(label: line.text, target: target),
+                           !(place.contradicts(line.text) && place.score(label: line.text) == 0) {
+                            let hit = await accessibility.actionableElement(at: line.frame.center)
+                            let hitContradicts = hit?.label.map { place.contradicts($0) && place.score(label: $0) == 0 } ?? false
+                            let hitRisky = hit?.label.map { RiskWords.isRisky($0) || SafetyRules.isPaymentControl(label: $0, target: target) } ?? false
+                            if !hitContradicts && !hitRisky {
+                                let box = line.frame
+                                let matchedControl: UIElement?
+                                if let hit,
+                                   hit.frame.width <= max(box.width * 3, 240),
+                                   hit.frame.height <= max(box.height * 3, 80),
+                                   let hitLabel = hit.label,
+                                   place.score(label: hitLabel) > 0 {
+                                    matchedControl = hit
+                                } else {
+                                    matchedControl = nil
+                                }
+                                let owner: String?
+                                if matchedControl == nil {
+                                    if let hitOwner = hit?.ownerBundleID {
+                                        owner = hitOwner
+                                    } else {
+                                        owner = await accessibility.windowOwner(at: box.center)
+                                    }
+                                } else {
+                                    owner = nil
+                                }
+                                let groundDone = now()
+                                let jevBox: JevBox? = (df.width > 0 && df.height > 0) ? JevBox(
+                                    top: max(0, min(1, Double((box.minY - df.minY) / df.height))),
+                                    bottom: max(0, min(1, Double((box.maxY - df.minY) / df.height))),
+                                    left: max(0, min(1, Double((box.minX - df.minX) / df.width))),
+                                    right: max(0, min(1, Double((box.maxX - df.minX) / df.width)))
+                                ) : nil
+                                let conf = Double(line.confidence)
+                                let fastVerdict = Verdict(frameSequence: observation.frame.sequence, target: jevBox,
+                                                          targetConfidence: conf, targetVisible: conf, screen: .ready,
+                                                          screenConfidence: 1.0, screenProbabilities: [.ready: 1.0],
+                                                          risk: askRisk ? 0.0 : nil,
+                                                          targetCount: .one, latency: observed.duration(to: groundDone))
+                                checked(mark: mark)
+                                saw(observation.app, mark: mark)
+                                judged(fastVerdict, mark: mark)
+                                emit(.note("Found \(line.text) via Vision OCR"))
+                                return .found(Located(observation: observation, verdict: fastVerdict, box: box,
+                                                      point: box.center, element: matchedControl, pointOwner: owner,
+                                                      pointLabel: matchedControl == nil ? line.text : nil,
+                                                      pickedLabel: nil, pauseMark: mark,
+                                                      observeTime: start.duration(to: observed), reflexTime: .zero,
+                                                      groundTime: observed.duration(to: groundDone)))
+                            }
                         }
                     }
                 }
@@ -5487,7 +6173,7 @@ public actor Pilot {
                 // Jev calls a blank or half-drawn page loading, and an empty canvas is one. Pixels that haven't moved
                 // since it first said so (a spinner or a page still drawing moves them) make a screen that is ready.
                 let isStill: Bool
-                if answeredSpent - since >= settings.stillLoadingGrace {
+                if answeredSpent - since >= effectiveStillLoadingGrace {
                     let moved = await eyes.changed(nil, since: from)
                     if moved { noteScreenChanged() }
                     isStill = !moved
@@ -5589,7 +6275,7 @@ public actor Pilot {
                     let raw = didParallelLookup ? labelled : await accessibility.labelled(target, near: nil)
                     if !raw.isEmpty {
                         let candidates = Grounding.actionable(raw, display: display)
-                        if case .one(let item) = Grounding.chooseWindowFallback(byLabel: candidates, target: target),
+                        if case .one(let item) = Grounding.chooseWindowFallback(byLabel: candidates, target: target, near: nearHint),
                            let pick = await foundByLabel(item) {
                             return pick
                         }
@@ -5663,9 +6349,9 @@ public actor Pilot {
                     continue
                 }
             }
-            if element == nil, menuBar, !ambiguous,
+            if element == nil, (menuBar || (didParallelLookup && !labelled.isEmpty)), !ambiguous,
                let found = await nearestByLabel(labelled, box: boxRect, in: observation.frame, target: target) {
-                // Nothing under the box: the menu-bar item already found by label beats a second, sharper Jev look.
+                // Nothing under the box: the control already found by label beats a second, sharper Jev look.
                 emit(.note("Found \(found.item.label ?? target) by its label"))
                 element = found.control
                 point = found.item.frame.center
@@ -5693,8 +6379,15 @@ public actor Pilot {
             // description: "Show Format Bar" is likely "the Format Bar button", labelled at more length. Menu-bar
             // targets reuse the lookup made while Jev answered; others make one now.
             if !byLabel, let hit = element, let hitLabel = hit.label, !hitLabel.isEmpty, !Grounding.label(hitLabel, fits: target) {
-                let nearby = await accessibility.summary(limit: 250)
-                if let corrected = Grounding.labelCorrection(for: hit, target: target, box: boxRect, nearby: nearby) {
+                let labelledInBox = didParallelLookup ? labelled.filter { $0.frame.intersects(boxRect) } : []
+                var corrected = labelledInBox.isEmpty
+                    ? nil
+                    : Grounding.labelCorrection(for: hit, target: target, box: boxRect, nearby: labelledInBox)
+                if corrected == nil, !(menuBar || Grounding.isMenuBarItem(hit, display: display)) {
+                    let nearby = await accessibility.summary(limit: 250)
+                    corrected = Grounding.labelCorrection(for: hit, target: target, box: boxRect, nearby: nearby)
+                }
+                if let corrected {
                     // Taken only when a click at its centre lands on it (`landing`), as anything found by label: a
                     // smaller control there (Don't Save over Save) would be clicked instead. Nor is the hit clicked: a
                     // neighbour fits the description, so the box is off.
@@ -5777,6 +6470,94 @@ public actor Pilot {
     }
 
     static let stillScreenNote = "The screen is still, so it isn't loading"
+
+    /// Lowered grace period before treating a still screen as ready instead of waiting on a false "loading" verdict.
+    static let defaultStillLoadingGrace: Duration = .milliseconds(750)
+
+    /// Honors explicit caller overrides while tightening the legacy 1500 ms default to `defaultStillLoadingGrace` (750 ms).
+    private var effectiveStillLoadingGrace: Duration {
+        settings.stillLoadingGrace == .milliseconds(1500) ? Self.defaultStillLoadingGrace : settings.stillLoadingGrace
+    }
+
+    /// Consumes a mid-sentence Tier-0 pre-located target from `prepare(_:)` if target, frontmost app, screen pixels,
+    /// and safety all still match; otherwise discards it cleanly so `locate` proceeds normally.
+    private func consumeSpeculativePreLocate(for step: Step, target: String, askDone: Bool,
+                                             askRisk: Bool) async -> Located? {
+        guard let candidate = speculativePreLocate else { return nil }
+        speculativePreLocate = nil
+        lastSpeculativePointerPoint = nil
+        let needsDoneCheck = askDone && step.doneWhen != nil && (lastAction != nil || pauseCount > 0)
+        guard !needsDoneCheck,
+              lastAction == nil,
+              !paused,
+              !step.risky,
+              !RiskWords.isRisky(target),
+              !SafetyRules.isPaymentControl(label: nil, target: target),
+              candidate.capturedAt.duration(to: now()) < .seconds(5),
+              Self.speculativeTargetMatches(target, cached: candidate.target) else {
+            return nil
+        }
+        if let prevSeq = candidate.changeSequence, prevSeq > 0,
+           let curSeq = lastChangeSequence, curSeq > 0,
+           prevSeq != curSeq {
+            return nil
+        }
+        let front = await accessibility.frontmostApp()
+        guard front?.bundleID == candidate.frontBundleID,
+              front?.pid == candidate.frontPID else {
+            return nil
+        }
+        let region = candidate.frame.insetBy(dx: -8, dy: -8)
+        if await eyes.changed(region, since: candidate.observation.frame.sequence) {
+            noteScreenChanged()
+            return nil
+        }
+        let df = candidate.observation.frame.displayFrame
+        let place = LabelMatch(target)
+        let finalElement: UIElement?
+        let finalFrame: CGRect
+        let finalPoint: CGPoint
+        if let elem = candidate.element {
+            guard let landed = await landing(on: elem, target: target) else { return nil }
+            let label = landed.label ?? elem.label
+            if let label, place.contradicts(label), place.score(label: label) == 0 { return nil }
+            if RiskWords.isRisky(label) || SafetyRules.isPaymentControl(label: label, target: target) { return nil }
+            finalElement = landed
+            finalFrame = landed.frame
+            finalPoint = elem.frame.center
+        } else {
+            let hit = await accessibility.actionableElement(at: candidate.point)
+            if let label = hit?.label,
+               (place.contradicts(label) && place.score(label: label) == 0)
+                || RiskWords.isRisky(label)
+                || SafetyRules.isPaymentControl(label: label, target: target) {
+                return nil
+            }
+            finalElement = nil
+            finalFrame = candidate.frame
+            finalPoint = candidate.point
+        }
+        let jevBox: JevBox? = (df.width > 0 && df.height > 0) ? JevBox(
+            top: max(0, min(1, Double((finalFrame.minY - df.minY) / df.height))),
+            bottom: max(0, min(1, Double((finalFrame.maxY - df.minY) / df.height))),
+            left: max(0, min(1, Double((finalFrame.minX - df.minX) / df.width))),
+            right: max(0, min(1, Double((finalFrame.maxX - df.minX) / df.width)))
+        ) : nil
+        let fastVerdict = Verdict(frameSequence: candidate.observation.frame.sequence, target: jevBox,
+                                  targetConfidence: candidate.confidence, targetVisible: candidate.confidence,
+                                  screen: .ready, screenConfidence: 1.0, screenProbabilities: [.ready: 1.0],
+                                  risk: askRisk ? 0.0 : nil, targetCount: .one, latency: .zero)
+        let mark = pauseCount
+        noteObserved(candidate.observation)
+        checked(mark: mark)
+        saw(front ?? candidate.observation.app, mark: mark)
+        judged(fastVerdict, mark: mark)
+        emit(.note(candidate.sourceNote))
+        return Located(observation: candidate.observation, verdict: fastVerdict, box: finalFrame,
+                       point: finalPoint, element: finalElement, pointOwner: candidate.pointOwner,
+                       pointLabel: candidate.pointLabel, pickedLabel: nil, pauseMark: mark,
+                       observeTime: .zero, reflexTime: .zero, groundTime: .zero)
+    }
 
     /// A step's `at` in global points, mapped through the look its turn was planned on, while it still stands for
     /// `observation`: the same display, and nothing changed around it since that look (an earlier step of the turn may
@@ -5973,15 +6754,26 @@ public actor Pilot {
         return candidate
     }
 
-    private func verifyDone(_ step: Step, nextStepIndex: Int? = nil, refire: Refire?) async throws -> StepResult {
+    private func verifyDone(_ step: Step, nextStepIndex: Int? = nil, refire: Refire?,
+                            alreadySettled: Bool = false) async throws -> StepResult {
         guard let doneWhen = step.doneWhen else {
-            try await settleAfterAction()
+            // Skip trailing settle on terminal Brain steps with no `doneWhen` and no continuation (`more == false`).
+            let isTerminal = nextStepIndex.map { feed?.peek(at: $0) == nil && feed?.endedWithNoMore == true } ?? false
+            if !isTerminal && !alreadySettled {
+                try await settleAfterAction()
+            }
             return .done
         }
         // Where the action left the task (its app and the focus), before any pause while it is checked.
-        try await settleAfterAction()
+        if !alreadySettled {
+            try await settleAfterAction()
+        }
+        let preObserveChangeSeq = lastChangeSequence
         let verifyStarted = spentTime
         var postClickSequence: UInt64?
+        var lastCheckedChangeSeq: UInt64?
+        var lastCheckedDone: Double = 0
+        var lastCheckedLoading = false
         var needsSettle = false
         var refired = false
         var poll = 0
@@ -5991,9 +6783,11 @@ public actor Pilot {
         while true {
             let beforeWait = pauseCount
             try await waitIfPaused()
-            if pauseCount != beforeWait { needsSettle = true }
+            if pauseCount != beforeWait {
+                needsSettle = true
+                lastCheckedChangeSeq = nil
+            }
             try checkTime()
-            poll += 1
             let mark = pauseCount
             let epoch = lastAction
             let start = now()
@@ -6012,9 +6806,62 @@ public actor Pilot {
             }
             noteObserved(observation)
             saw(observation.app, mark: mark)
+            // Static-frame dedup: when `lastChangeSequence` is active (> 0) and unchanged since the last Jev verify
+            // RPC, avoid burning a duplicate 300 ms verdict call on identical pixels.
+            if let seq = observation.frame.lastChangeSequence, seq > 0, seq == lastCheckedChangeSeq {
+                let current = spentTime
+                let shouldEarlyRefire = refire != nil && !refired && poll >= 1 && !lastCheckedLoading
+                    && lastCheckedDone < settings.notDoneThreshold
+                    && current - verifyStarted >= .milliseconds(500)
+                if shouldEarlyRefire || current >= deadline {
+                    if let refire, !refired, refire.located.pauseMark == pauseCount {
+                        let sinceSequence = postClickSequence ?? refire.located.observation.frame.sequence
+                        let moved = await eyes.changed(refire.located.box, since: sinceSequence)
+                        if moved {
+                            noteScreenChanged()
+                            refired = true
+                        } else if let freshHit = await stands(refire),
+                                  let refireAction = Self.resolvedRefireAction(refire, freshHit: freshHit) {
+                            refired = true
+                            do {
+                                try await fire(refireAction, pauseMark: refire.located.pauseMark)
+                                report(Self.timingKind(step), act: lastActDuration)
+                                diagnosticsRun?.recordAction(stepKind: step.kind, stepIndex: currentStepIndex,
+                                                             act: lastActDuration, risky: false, refire: true,
+                                                             appClass: classify(refire.located.observation.app ?? taskApp))
+                            } catch is Interrupted {
+                                // Paused just before the re-fire: it doesn't happen.
+                            }
+                            postClickSequence = nil
+                            lastCheckedChangeSeq = nil
+                            deadline = spentTime + settings.verifyTimeout
+                            continue
+                        } else if shouldEarlyRefire {
+                            refired = true
+                        }
+                    }
+                    if current >= deadline {
+                        doneCheckFailed = true
+                        failedCondition = doneWhen
+                        if lastCheckedLoading { loadingReplan = true }
+                        failedDisplay = step.display
+                        return .replan("Did \"\(step.summary)\", but \"\(doneWhen)\" didn't happen (outcome unknown).")
+                    }
+                }
+                let remaining = deadline - current
+                let pause = min(lastCheckedLoading ? .milliseconds(150) : .milliseconds(220), remaining)
+                let beforeSleep = now()
+                if pause > .zero { try await Task.sleep(for: pause) }
+                // Under a virtual/frozen test clock, real sleep does not advance `spentTime`: clear the static-frame
+                // gate so the next iteration calls `reflexes.verdict` normally instead of spinning indefinitely.
+                if now() == beforeSleep {
+                    lastCheckedChangeSeq = nil
+                }
+                continue
+            }
+            poll += 1
             let observed = now()
-            let lookaheadMenuBar = lookahead.map { LabelMatch($0.target).mentionsMenuBar } ?? false
-            async let nextLabelled: [UIElement] = lookaheadMenuBar ? accessibility.labelled(lookahead!.target, near: nil) : []
+            async let nextLabelled: [UIElement] = lookahead != nil ? accessibility.labelled(lookahead!.target, near: nil) : []
             let ask = ReflexAsk(
                 doneWhen: doneWhen,
                 screen: true,
@@ -6029,6 +6876,9 @@ public actor Pilot {
             usage = usage + verdict.usage
             judged(verdict, mark: mark)
             lastVerifyScreen = verdict.screen
+            lastCheckedChangeSeq = observation.frame.lastChangeSequence
+            lastCheckedDone = verdict.done ?? 0
+            lastCheckedLoading = blocker(verdict) == .loading
             report(.verify, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
             let passed = (verdict.done ?? 0) >= settings.doneThreshold
             diagnosticsRun?.recordJevCall(kind: .verify, stepKind: step.kind, stepIndex: currentStepIndex, poll: poll,
@@ -6037,8 +6887,14 @@ public actor Pilot {
                                           usage: verdict.usage, passed: passed, screen: verdict.screen,
                                           appClass: classify(observation.app ?? taskApp))
             if passed {
-                // The screen as the step left it, for the next one: the focus may have moved with what it opened.
-                await notePlace()
+                // Skip duplicate `notePlace()` when poll 1 saw the exact same pixel change sequence already noted by
+                // `settleAfterAction()`.
+                let unchangedSinceSettle = poll == 1
+                    && (observation.frame.lastChangeSequence ?? 0) > 0
+                    && observation.frame.lastChangeSequence == preObserveChangeSeq
+                if !unchangedSinceSettle {
+                    await notePlace()
+                }
                 let labelled = await nextLabelled
                 storePrefetchedLocate(lookahead: lookahead, observation: observation, verdict: verdict,
                                       mark: mark, epoch: epoch, labelled: labelled)
@@ -6078,6 +6934,7 @@ public actor Pilot {
                             // Paused just before the re-fire: it doesn't happen.
                         }
                         postClickSequence = nil
+                        lastCheckedChangeSeq = nil
                         deadline = spentTime + settings.verifyTimeout
                         continue
                     } else if shouldEarlyRefire {
@@ -6114,11 +6971,13 @@ public actor Pilot {
         let deadline = spentTime + timeout
         let accessibility = self.accessibility
         var poll = 0
+        var lastCheckedChangeSeq: UInt64?
         while spentTime < deadline {
             if !pendingSteers.isEmpty { return .steered }
+            let beforeWait = pauseCount
             try await waitIfPaused()
+            if pauseCount != beforeWait { lastCheckedChangeSeq = nil }
             try checkTime()
-            poll += 1
             let mark = pauseCount
             let epoch = lastAction
             let start = now()
@@ -6129,9 +6988,28 @@ public actor Pilot {
                                                 display: display)
             noteObserved(observation)
             saw(observation.app, mark: mark)
+            if let seq = observation.frame.lastChangeSequence, seq > 0, seq == lastCheckedChangeSeq {
+                let screenMoved = await eyes.changed(nil, since: observation.frame.sequence)
+                if screenMoved {
+                    noteScreenChanged()
+                    lastCheckedChangeSeq = nil
+                    continue
+                }
+                let remaining = deadline - spentTime
+                let beforeSleep = now()
+                if remaining > .zero {
+                    let desired: Duration = poll <= 2 ? .milliseconds(150) : .milliseconds(300)
+                    let pause = min(desired, min(timeout / 2, remaining))
+                    if pause > .zero { try await Task.sleep(for: pause) }
+                }
+                if now() == beforeSleep {
+                    lastCheckedChangeSeq = nil
+                }
+                continue
+            }
+            poll += 1
             let observed = now()
-            let lookaheadMenuBar = lookahead.map { LabelMatch($0.target).mentionsMenuBar } ?? false
-            async let nextLabelled: [UIElement] = lookaheadMenuBar ? accessibility.labelled(lookahead!.target, near: nil) : []
+            async let nextLabelled: [UIElement] = lookahead != nil ? accessibility.labelled(lookahead!.target, near: nil) : []
             let ask = ReflexAsk(
                 doneWhen: condition,
                 screen: lookahead != nil,
@@ -6144,6 +7022,7 @@ public actor Pilot {
             let verdict = try await ports.reflexes.verdict(ask, in: observation)
             let answered = now()
             usage = usage + verdict.usage
+            lastCheckedChangeSeq = observation.frame.lastChangeSequence
             report(.wait, observe: start.duration(to: observed), reflex: observed.duration(to: answered))
             let passed = (verdict.done ?? 0) >= settings.doneThreshold
             diagnosticsRun?.recordJevCall(kind: .wait, stepKind: stepInFlight?.kind, stepIndex: currentStepIndex,
@@ -6168,6 +7047,7 @@ public actor Pilot {
             let screenMoved = await eyes.changed(nil, since: observation.frame.sequence)
             if screenMoved {
                 noteScreenChanged()
+                lastCheckedChangeSeq = nil
             } else {
                 let remaining = deadline - spentTime
                 if remaining > .zero {
@@ -6365,9 +7245,11 @@ public actor Pilot {
     }
 
     /// Visible elements of the front window for payment-page detection. Skipped in mail/messaging apps (where an
-    /// explicit payment button is already caught by `SafetyRules.isPaymentControl`) to avoid extra AX walks on sends.
+    /// explicit payment button is already caught by `SafetyRules.isPaymentControl`) and in pure local non-commerce
+    /// utilities (`!SafetyRules.canHostPaymentPage(app:)`) to avoid 80 ms AX tree walks on everyday keys.
     private func paymentElements(for app: AppInfo?) async -> [UIElement] {
         guard !SendApps.matches(app?.name) else { return [] }
+        if let app, !SafetyRules.canHostPaymentPage(app: app) { return [] }
         return await accessibility.summary(limit: 120)
     }
 
@@ -6610,7 +7492,10 @@ public actor Pilot {
             inTheWay = nil
             focus = nil
             unsettled = true
-            if case .scroll = action {} else { focusDoubt = nil }
+            switch action {
+            case .scroll, .move: break
+            default: focusDoubt = nil
+            }
             selectedAll = false
             throw unknown
         } catch is ActionHeld {
@@ -6656,19 +7541,24 @@ public actor Pilot {
         lastActDuration = started.duration(to: finished)
         noteScreenChanged()
         prefetchedLocate = nil
+        speculativePreLocate = nil
+        lastSpeculativePointerPoint = nil
         // The screen is the action's doing from here: what the Pilot knew of it goes until it is read again
         // (`settleAfterAction`, `judged`).
         inTheWay = nil
         focus = nil
         unsettled = true
-        // A scroll leaves the focus where it was; any other action puts it where the plan wants it.
-        if case .scroll = action {} else { focusDoubt = nil }
+        // A scroll or pointer move leaves the focus where it was; any other action puts it where the plan wants it.
+        switch action {
+        case .scroll, .move: break
+        default: focusDoubt = nil
+        }
         // Once any post-commit action fires, a later `open_app` in the task runs normally.
         speculativelyOpened.removeAll()
-        // Select-all makes the next delete delete everything selected; anything else but a scroll ends that.
+        // Select-all makes the next delete delete everything selected; anything else but a scroll/move ends that.
         switch action {
         case .keys(let chord): selectedAll = SafetyRules.isSelectAll(chord)
-        case .scroll: break
+        case .scroll, .move: break
         default: selectedAll = false
         }
     }
@@ -6694,6 +7584,8 @@ public actor Pilot {
             return (element.frame.center, .press)
         case .click(let point, _, _):
             return (point, .press)
+        case .move(let point):
+            return (point, .move)
         case .type(_, let into):
             if let hint, hint.width > 0, hint.height > 0 { return (leadingEdge(of: hint), .type) }
             if let into { return (into, .type) }
@@ -6908,11 +7800,11 @@ public actor Pilot {
     }
 
     private static func readPlace(accessibility: any Accessibility) async -> (focus: Focus, element: UIElement?, app: AppInfo?) {
-        let element = await accessibility.focusedElement()
-        let window = await accessibility.focusedWindowTitle()
-        let front = await accessibility.frontmostApp()
-        return (Focus(element: element, window: window, pid: front?.pid, app: front?.ownerBundleID ?? front?.bundleID),
-                element, front)
+        let focused = await accessibility.focusedElement()
+        let title = await accessibility.focusedWindowTitle()
+        let app = await accessibility.frontmostApp()
+        return (Focus(element: focused, window: title, pid: app?.pid, app: app?.ownerBundleID ?? app?.bundleID),
+                focused, app)
     }
 
     /// Where keys, or typing at the focus, go: where the step was decided (`focus`: at the Brain's look, or once the
@@ -7379,23 +8271,167 @@ public actor Pilot {
         return true
     }
 
-    /// Cap on Tier 0's label and text lookup before a click: it takes 20–40 ms when it helps, and Jev answers the same
-    /// question when it runs past, so a lookup stuck on a busy app or the Neural Engine never holds the step.
-    static let tier0Cap: Duration = .milliseconds(1500)
+    /// Cap on Tier 0's label and text lookup before a click: AX resolves in ~5–25 ms and Vision OCR in ~30–120 ms,
+    /// and Jev answers the same question when it runs past, so a lookup stuck on a busy app or the Neural Engine never
+    /// holds the step past 250 ms.
+    static let tier0Cap: Duration = .milliseconds(250)
 
-    /// Tier 0's Accessibility label lookup and Apple Vision OCR, side by side, within `tier0Cap`; nil past it.
-    private func tier0Lookup(_ target: String, near: CGPoint?, frame: Frame,
-                             ocr: any ScreenOCR) async -> (labelled: [UIElement], lines: [ScreenTextLine])? {
-        let accessibility = self.accessibility
-        let start = now()
-        let found = await Bounded.value(within: Self.tier0Cap) {
-            async let labelled = accessibility.labelled(target, near: near)
-            async let lines = ocr.recognizeText(in: frame)
-            return await (labelled, lines)
+    /// Lock-protected race coordinator for `tier0Lookup`: allows an unambiguous safe AX match to resolve immediately
+    /// without waiting for Vision OCR or a blocked OS call, while preserving partial AX or OCR results on timeout.
+    private final class Tier0Race: Sendable {
+        struct Outcome: Sendable {
+            var labelled: [UIElement]
+            var lines: [ScreenTextLine]
+            var timedOut: Bool
         }
-        diagnosticsRun?.recordHold(.tier0Lookup, duration: start.duration(to: now()), timedOut: found == nil,
+        private struct State {
+            var ax: [UIElement]?
+            var ocr: [ScreenTextLine]?
+            var finished = false
+            var continuation: CheckedContinuation<Outcome?, Never>?
+            var tasks: [Task<Void, Never>] = []
+        }
+        private let state = Mutex(State())
+        private let expectOCR: Bool
+
+        init(expectOCR: Bool) {
+            self.expectOCR = expectOCR
+        }
+
+        func start(_ continuation: CheckedContinuation<Outcome?, Never>, spawn: () -> [Task<Void, Never>]) {
+            state.withLock { s in
+                s.continuation = continuation
+            }
+            let tasks = spawn()
+            let alreadyFinished = state.withLock { s -> Bool in
+                if s.finished { return true }
+                s.tasks = tasks
+                return false
+            }
+            if alreadyFinished {
+                for task in tasks { task.cancel() }
+            }
+        }
+
+        func finishAX(_ items: [UIElement], unambiguousHit: Bool) {
+            let work: (CheckedContinuation<Outcome?, Never>?, Outcome?, [Task<Void, Never>])? = state.withLock { s in
+                guard !s.finished else { return nil }
+                s.ax = items
+                if unambiguousHit || !expectOCR || s.ocr != nil {
+                    s.finished = true
+                    let cont = s.continuation
+                    let tasks = s.tasks
+                    s.continuation = nil
+                    s.tasks = []
+                    let outcome = Outcome(labelled: items, lines: unambiguousHit ? [] : (s.ocr ?? []), timedOut: false)
+                    return (cont, outcome, tasks)
+                }
+                return nil
+            }
+            if let (cont, outcome, tasks) = work {
+                for task in tasks { task.cancel() }
+                cont?.resume(returning: outcome)
+            }
+        }
+
+        func finishOCR(_ lines: [ScreenTextLine]) {
+            let work: (CheckedContinuation<Outcome?, Never>?, Outcome?, [Task<Void, Never>])? = state.withLock { s in
+                guard !s.finished else { return nil }
+                s.ocr = lines
+                if let ax = s.ax {
+                    s.finished = true
+                    let cont = s.continuation
+                    let tasks = s.tasks
+                    s.continuation = nil
+                    s.tasks = []
+                    return (cont, Outcome(labelled: ax, lines: lines, timedOut: false), tasks)
+                }
+                return nil
+            }
+            if let (cont, outcome, tasks) = work {
+                for task in tasks { task.cancel() }
+                cont?.resume(returning: outcome)
+            }
+        }
+
+        func timeout() {
+            let work: (CheckedContinuation<Outcome?, Never>?, Outcome?, [Task<Void, Never>])? = state.withLock { s in
+                guard !s.finished else { return nil }
+                s.finished = true
+                let cont = s.continuation
+                let tasks = s.tasks
+                s.continuation = nil
+                s.tasks = []
+                let outcome: Outcome? = (s.ax != nil || s.ocr != nil)
+                    ? Outcome(labelled: s.ax ?? [], lines: s.ocr ?? [], timedOut: true)
+                    : nil
+                return (cont, outcome, tasks)
+            }
+            if let (cont, outcome, tasks) = work {
+                for task in tasks { task.cancel() }
+                cont?.resume(returning: outcome)
+            }
+        }
+    }
+
+    /// Tier 0's Accessibility label lookup and optional Apple Vision OCR, raced concurrently within `cap`:
+    /// - As soon as AX finds an unambiguous, clickable, non-risky match (`choose` for menu bar or
+    ///   `chooseWindowFallback(near:)` for window controls), cancels Vision OCR immediately and returns at AX latency.
+    /// - Otherwise waits for OCR within the remaining `cap` budget, preserving whichever side finished before timeout.
+    private func tier0Lookup(_ target: String, near: CGPoint?, frame: Frame,
+                             ocr: (any ScreenOCR)?,
+                             cap: Duration = Pilot.tier0Cap) async -> (labelled: [UIElement], lines: [ScreenTextLine])? {
+        let start = now()
+        let outcome = await Self.raceTier0(target: target, near: near, frame: frame,
+                                           accessibility: accessibility, ocr: ocr, cap: cap)
+        diagnosticsRun?.recordHold(.tier0Lookup, duration: start.duration(to: now()),
+                                   timedOut: outcome == nil || outcome?.timedOut == true,
                                    stepIndex: currentStepIndex)
-        return found.map { (labelled: $0.0, lines: $0.1) }
+        return outcome.map { (labelled: $0.labelled, lines: $0.lines) }
+    }
+
+    private static func raceTier0(target: String, near: CGPoint?, frame: Frame,
+                                  accessibility: any Accessibility, ocr: (any ScreenOCR)?,
+                                  cap: Duration) async -> Tier0Race.Outcome? {
+        let display = frame.displayFrame
+        let menuBar = LabelMatch(target).mentionsMenuBar
+        let race = Tier0Race(expectOCR: ocr != nil)
+
+        return await withCheckedContinuation { continuation in
+            race.start(continuation) {
+                var spawned: [Task<Void, Never>] = []
+                spawned.append(Task {
+                    let items = await accessibility.labelled(target, near: near)
+                    let actionable = Grounding.actionable(items, display: display)
+                    let choice = menuBar
+                        ? Grounding.choose(byLabel: actionable, target: target)
+                        : Grounding.chooseWindowFallback(byLabel: actionable, target: target, near: near)
+                    var unambiguousHit = false
+                    if case .one(let item) = choice,
+                       let hit = await accessibility.actionableElement(at: item.frame.center),
+                       Grounding.lands(hit, on: item, target: target) {
+                        let label = (hit.label?.isEmpty == false ? hit.label : item.label)
+                        if let label, !label.isEmpty,
+                           !RiskWords.isRisky(label),
+                           !SafetyRules.isPaymentControl(label: label, target: target) {
+                            unambiguousHit = true
+                        }
+                    }
+                    race.finishAX(items, unambiguousHit: unambiguousHit)
+                })
+                if let ocr {
+                    spawned.append(Task {
+                        let lines = await ocr.recognizeText(in: frame)
+                        race.finishOCR(lines)
+                    })
+                }
+                spawned.append(Task {
+                    try? await Task.sleep(for: cap)
+                    race.timeout()
+                })
+                return spawned
+            }
+        }
     }
 
     private func releaseFocusWaiters() {
@@ -7545,6 +8581,23 @@ public actor Pilot {
             "window is open", "window is visible", "window is active", "window is in front",
         ]
         return appInFrontPhrases.contains(where: { lower.contains($0) })
+    }
+
+    /// Whether `doneWhen` only checks that the literal `typedText` now appears in the field (not a computed result,
+    /// navigation, dialog, or sent outcome), so `typeStep` can verify locally via `accessibility.focusedValue()`.
+    static func isLiteralTypedTextCondition(_ doneWhen: String, typedText: String) -> Bool {
+        let cleanText = squash(typedText)
+        let cleanDone = squash(doneWhen)
+        guard cleanText.count >= 2, !cleanDone.isEmpty else { return false }
+        guard !typedText.contains("=") else { return false }
+        guard !RiskWords.describesSendResult(doneWhen) else { return false }
+        let nonLiteralMarkers = [
+            "loaded", "loading", "opened", "closed", "closes", "submitted", "result", "results",
+            "dialog", "sheet", "alert", "navigated", "page ", "search result", "autocomplete",
+            "dropdown", "suggestion", "list ", "matches", "computed", "equals",
+        ]
+        if nonLiteralMarkers.contains(where: { cleanDone.contains($0) }) { return false }
+        return cleanDone.contains(cleanText)
     }
 
     /// Caps a Brain's preferred screenshot detail by the caller's configured `maxDetail` (`.glance` never upgrades to `.look`).

@@ -89,6 +89,7 @@ public actor CodexSession: BrainSession {
     private var sentHistoryCount = 0
     private var sentHeard: String?
     private var sentRouteContext: RouteContext?
+    private var sentInstalledApps: [String] = []
     private var turnNumbers = 0
     /// Codex's ids of the turns that were sent an interrupt.
     private var interruptedTurns: Set<String> = []
@@ -173,6 +174,7 @@ public actor CodexSession: BrainSession {
         let historyCount: Int
         let heard: String?
         let routeContext: RouteContext?
+        let installedApps: [String]?
         /// The pixel size of the screenshot it attaches, nil when none: `at` and `path` are in its pixels.
         let imageSize: CGSize?
     }
@@ -327,6 +329,7 @@ public actor CodexSession: BrainSession {
         sentTask = nil
         sentHeard = nil
         sentRouteContext = nil
+        sentInstalledApps.removeAll(keepingCapacity: false)
         wake()
         telemetrySink.finish()
         reader?.cancel()
@@ -493,12 +496,16 @@ public actor CodexSession: BrainSession {
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
         let routeChanged = request.routeContext != nil && request.routeContext != sentRouteContext
         let taskChanged = request.isFollowUpTask || (sentTask != nil && sentTask != request.task)
+        let includeInstalledApps = request.isFollowUpTask
+            && !request.installedApps.isEmpty
+            && request.installedApps != sentInstalledApps
         let image = request.observation.map { BrainImage.fitted($0.frame, maxSide: imageMaxSide) }
         let prompt = first
             ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
                                    taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size,
-                                   routeContext: routeChanged ? request.routeContext : nil)
+                                   routeContext: routeChanged ? request.routeContext : nil,
+                                   includeInstalledApps: includeInstalledApps)
         let turnEffort: String
         if first || turnsSent == 0 || request.isFollowUpTask {
             turnEffort = request.effort.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? defaultEffort
@@ -510,7 +517,9 @@ public actor CodexSession: BrainSession {
                                              effort: turnEffort, serviceTier: speedTier.codexServiceTier)
         let meta = Outgoing(effort: turnEffort, task: request.task, historyCount: history.count,
                             heard: heardChanged ? heard : nil,
-                            routeContext: (first || routeChanged) ? request.routeContext : nil, imageSize: image?.size)
+                            routeContext: (first || routeChanged) ? request.routeContext : nil,
+                            installedApps: (first || includeInstalledApps) ? request.installedApps : nil,
+                            imageSize: image?.size)
         return (params, meta)
     }
 
@@ -519,6 +528,7 @@ public actor CodexSession: BrainSession {
         sentHistoryCount = outgoing.historyCount
         if let heard = outgoing.heard { sentHeard = heard }
         if let routeContext = outgoing.routeContext { sentRouteContext = routeContext }
+        if let installedApps = outgoing.installedApps { sentInstalledApps = installedApps }
     }
 
     private func noteEffort(_ requested: String?, applied: String) {
@@ -715,6 +725,7 @@ public actor CodexSession: BrainSession {
         sentTask = nil
         sentHeard = nil
         sentRouteContext = nil
+        sentInstalledApps.removeAll(keepingCapacity: false)
         wake()
         telemetrySink.finish()
     }

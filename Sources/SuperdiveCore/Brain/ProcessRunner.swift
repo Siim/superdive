@@ -98,6 +98,10 @@ public protocol ProcessRunner: Sendable {
 
 /// posix_spawn in its own process group, so a timeout or a cancel ends the CLI and everything it started.
 public final class FoundationProcessRunner: ProcessRunner {
+    /// Process-wide shared runner so login-shell PATH resolution runs once and shared CLI servers (`CodexAppServer`,
+    /// `AntigravityACPServer`) stay shared across `Engine` and `Brain` rebuilds.
+    public static let shared = FoundationProcessRunner()
+
     private let inherited: [String: String]
     #if os(macOS)
     private let resolved = Mutex<Task<[String: String], Never>?>(nil)
@@ -367,7 +371,8 @@ final class PosixProcess: RunningProcess {
     private func pump() {
         var stdoutOpen = true
         var stderrOpen = true
-        var pending = Data()
+        var pending: [UInt8] = []
+        var readCursor = 0
         var stdoutCount = 0
         var reapedAt: ContinuousClock.Instant?
         var status: Int32 = 0
@@ -399,7 +404,6 @@ final class PosixProcess: RunningProcess {
             for index in 0..<2 where polls[index].fd >= 0 && polls[index].revents != 0 {
                 let count = read(polls[index].fd, &buffer, buffer.count)
                 if count > 0 {
-                    let chunk = Data(buffer[0..<count])
                     if index == 0 {
                         stdoutCount += count
                         if stdoutCount > maxOutputBytes {
@@ -408,22 +412,42 @@ final class PosixProcess: RunningProcess {
                             stdoutOpen = false
                             continue
                         }
-                        if keepsRawStdout { state.withLock { $0.rawStdout.append(chunk) } } else {
-                            pending.append(chunk)
-                            while let newline = pending.firstIndex(of: 10) {
-                                continuation.yield(String(decoding: pending[pending.startIndex..<newline], as: UTF8.self))
-                                pending.removeSubrange(pending.startIndex...newline)
+                        if keepsRawStdout {
+                            state.withLock { $0.rawStdout.append(contentsOf: buffer[0..<count]) }
+                        } else {
+                            var scan = pending.count
+                            pending.append(contentsOf: buffer[0..<count])
+                            let total = pending.count
+                            while scan < total {
+                                if pending[scan] == 10 {
+                                    continuation.yield(String(decoding: pending[readCursor..<scan], as: UTF8.self))
+                                    readCursor = scan + 1
+                                }
+                                scan += 1
+                            }
+                            if readCursor == total {
+                                readCursor = 0
+                                if pending.capacity > 64 * 1024 {
+                                    pending.removeAll(keepingCapacity: false)
+                                } else {
+                                    pending.removeAll(keepingCapacity: true)
+                                }
+                            } else if readCursor >= 16 * 1024 && readCursor * 2 >= total {
+                                pending.removeSubrange(0..<readCursor)
+                                readCursor = 0
                             }
                         }
                     } else {
                         state.withLock { state in
                             state.stderrCount += count
                             if let tail = stderrTailBytes {
-                                state.stderr.append(chunk)
+                                state.stderr.append(contentsOf: buffer[0..<count])
                                 if state.stderr.count > tail { state.stderr = Data(state.stderr.suffix(tail)) }
                             } else {
                                 let room = max(0, maxOutputBytes - state.stderr.count)
-                                state.stderr.append(chunk.prefix(room))
+                                if room > 0 {
+                                    state.stderr.append(contentsOf: buffer[0..<min(count, room)])
+                                }
                             }
                         }
                     }
@@ -432,7 +456,9 @@ final class PosixProcess: RunningProcess {
                 }
             }
         }
-        if !pending.isEmpty { continuation.yield(String(decoding: pending, as: UTF8.self)) }
+        if readCursor < pending.count {
+            continuation.yield(String(decoding: pending[readCursor..<pending.count], as: UTF8.self))
+        }
         continuation.finish()
         close(stdoutFD)
         close(stderrFD)

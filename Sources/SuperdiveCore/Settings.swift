@@ -154,7 +154,7 @@ public struct SpeedProfile: Sendable, Equatable {
 public enum ActionSpeed: String, Sendable, Equatable, Codable, CaseIterable {
     /// Slow, easy-to-follow cursor glide, click holds, and typing cadence.
     case deliberate
-    /// Crisp, visible glide (~100 ms) with natural click and typing pacing. The default.
+    /// Crisp, visible glide (~20–45 ms) with natural click and typing pacing. The default.
     case balanced
     /// Instant pointer jumps and minimal delays for maximum throughput.
     case fast
@@ -200,6 +200,20 @@ public struct ActionPacing: Sendable, Equatable {
     public var keyTapDuration: Duration
     /// Pause between chord modifier presses and before/after tapped keys in a sequence.
     public var interKeyDelay: Duration
+    /// Number of wheel ticks in a standard scroll gesture.
+    public var scrollSteps: Int
+    /// Pixels per wheel tick in a standard scroll gesture.
+    public var scrollStepDelta: Int32
+    /// Interval between consecutive scroll ticks (no sleep after the final tick).
+    public var scrollStepInterval: Duration
+    /// How long a drag holds the button down before moving.
+    public var dragHold: Duration
+    /// How long a drag holds still at its final point before releasing.
+    public var dragDwell: Duration
+    /// Target point spacing between consecutive drag samples.
+    public var dragSpacing: CGFloat
+    /// Maximum number of drag samples along a path.
+    public var dragMaxSamples: Int
     /// When true (macOS Reduce Motion), pointer glides collapse to `.zero` while click and key pacing stays intact.
     public var reduceMotion: Bool
 
@@ -207,12 +221,19 @@ public struct ActionPacing: Sendable, Equatable {
         glideBase: Duration,
         glideMax: Duration,
         glidePointsPerMillisecond: Double,
-        postMoveDwell: Duration = .milliseconds(18),
+        postMoveDwell: Duration = .milliseconds(6),
         clickHold: Duration,
         multiClickGap: Duration,
         typingInterval: Duration,
         keyTapDuration: Duration,
         interKeyDelay: Duration,
+        scrollSteps: Int = 4,
+        scrollStepDelta: Int32 = 72,
+        scrollStepInterval: Duration = .milliseconds(5),
+        dragHold: Duration = .milliseconds(30),
+        dragDwell: Duration = .milliseconds(30),
+        dragSpacing: CGFloat = 18,
+        dragMaxSamples: Int = 36,
         reduceMotion: Bool = false
     ) {
         self.glideBase = glideBase
@@ -224,46 +245,74 @@ public struct ActionPacing: Sendable, Equatable {
         self.typingInterval = typingInterval
         self.keyTapDuration = keyTapDuration
         self.interKeyDelay = interKeyDelay
+        self.scrollSteps = scrollSteps
+        self.scrollStepDelta = scrollStepDelta
+        self.scrollStepInterval = scrollStepInterval
+        self.dragHold = dragHold
+        self.dragDwell = dragDwell
+        self.dragSpacing = dragSpacing
+        self.dragMaxSamples = dragMaxSamples
         self.reduceMotion = reduceMotion
     }
 
-    /// Deliberate pacing: ~400–600 ms cursor glide, 25 ms post-move dwell, 40 ms click hold, 30 ms typing interval, 30 ms key tap.
+    /// Deliberate pacing: ~140–280 ms cursor glide, 12 ms post-move dwell, 25 ms click hold, 14 ms typing interval, 16 ms key tap.
     public static let deliberate = ActionPacing(
-        glideBase: .milliseconds(400),
-        glideMax: .milliseconds(600),
-        glidePointsPerMillisecond: 10,
-        postMoveDwell: .milliseconds(25),
-        clickHold: .milliseconds(40),
-        multiClickGap: .milliseconds(60),
-        typingInterval: .milliseconds(30),
-        keyTapDuration: .milliseconds(30),
-        interKeyDelay: .milliseconds(25)
-    )
-
-    /// Balanced pacing (default): ~25–65 ms cursor glide, 18 ms post-move dwell, 18 ms click hold, 4 ms typing interval, 10 ms key tap.
-    public static let balanced = ActionPacing(
-        glideBase: .milliseconds(25),
-        glideMax: .milliseconds(65),
-        glidePointsPerMillisecond: 25,
-        postMoveDwell: .milliseconds(18),
-        clickHold: .milliseconds(18),
+        glideBase: .milliseconds(140),
+        glideMax: .milliseconds(280),
+        glidePointsPerMillisecond: 12,
+        postMoveDwell: .milliseconds(12),
+        clickHold: .milliseconds(25),
         multiClickGap: .milliseconds(35),
-        typingInterval: .milliseconds(4),
-        keyTapDuration: .milliseconds(10),
-        interKeyDelay: .milliseconds(4)
+        typingInterval: .milliseconds(14),
+        keyTapDuration: .milliseconds(16),
+        interKeyDelay: .milliseconds(12),
+        scrollSteps: 6,
+        scrollStepDelta: 48,
+        scrollStepInterval: .milliseconds(6),
+        dragHold: .milliseconds(40),
+        dragDwell: .milliseconds(50),
+        dragSpacing: 10,
+        dragMaxSamples: 60
     )
 
-    /// Fast pacing: instant pointer moves (0 ms), 12 ms post-move dwell, 15 ms click hold, 2 ms typing interval, 6 ms key tap.
+    /// Balanced pacing (default): ~20–45 ms cursor glide, 6 ms post-move dwell, 12 ms click hold, 2 ms typing interval, 6 ms key tap.
+    public static let balanced = ActionPacing(
+        glideBase: .milliseconds(20),
+        glideMax: .milliseconds(45),
+        glidePointsPerMillisecond: 35,
+        postMoveDwell: .milliseconds(6),
+        clickHold: .milliseconds(12),
+        multiClickGap: .milliseconds(20),
+        typingInterval: .milliseconds(2),
+        keyTapDuration: .milliseconds(6),
+        interKeyDelay: .milliseconds(2),
+        scrollSteps: 4,
+        scrollStepDelta: 72,
+        scrollStepInterval: .milliseconds(5),
+        dragHold: .milliseconds(30),
+        dragDwell: .milliseconds(30),
+        dragSpacing: 18,
+        dragMaxSamples: 36
+    )
+
+    /// Fast pacing: instant pointer moves (0 ms), 5 ms post-move dwell, 12 ms click hold, 1 ms typing interval, 4 ms key tap.
     public static let fast = ActionPacing(
         glideBase: .zero,
         glideMax: .zero,
         glidePointsPerMillisecond: 0,
-        postMoveDwell: .milliseconds(12),
-        clickHold: .milliseconds(15),
-        multiClickGap: .milliseconds(25),
-        typingInterval: .milliseconds(2),
-        keyTapDuration: .milliseconds(6),
-        interKeyDelay: .milliseconds(2)
+        postMoveDwell: .milliseconds(5),
+        clickHold: .milliseconds(12),
+        multiClickGap: .milliseconds(14),
+        typingInterval: .milliseconds(1),
+        keyTapDuration: .milliseconds(4),
+        interKeyDelay: .milliseconds(1),
+        scrollSteps: 3,
+        scrollStepDelta: 96,
+        scrollStepInterval: .milliseconds(3),
+        dragHold: .milliseconds(20),
+        dragDwell: .milliseconds(20),
+        dragSpacing: 32,
+        dragMaxSamples: 20
     )
 
     public static func forSpeed(_ speed: ActionSpeed, reduceMotion: Bool = false) -> ActionPacing {

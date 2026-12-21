@@ -222,6 +222,26 @@ import Testing
         #expect(second?.rule.id == mailRule.id)
     }
 
+    @Test func repeatableNavigationCommandsUseSnappierCooldownWhileRiskyRulesKeepThreeSeconds() {
+        #expect(SoundTriggerEngine.defaultCooldown == .seconds(3))
+        #expect(SoundTriggerEngine.effectiveCooldown(for: "scroll down") == SoundTriggerEngine.repeatableNavigationCooldown)
+        #expect(SoundTriggerEngine.effectiveCooldown(for: "next tab") == SoundTriggerEngine.repeatableNavigationCooldown)
+        #expect(SoundTriggerEngine.effectiveCooldown(for: "keri alla") == SoundTriggerEngine.repeatableNavigationCooldown)
+        #expect(SoundTriggerEngine.effectiveCooldown(for: "send the draft") == .seconds(3))
+        #expect(SoundTriggerEngine.effectiveCooldown(for: "pause music") == .seconds(3))
+
+        let scrollRule = StandingRule(sound: .fingerSnap, command: "scroll down")
+        var engine = SoundTriggerEngine(rules: [scrollRule], isEnabled: true)
+        #expect(engine.evaluate(sound: .fingerSnap, confidence: 0.94, timestamp: .seconds(1),
+                                isSpeechActive: false, frontmostApp: "Safari")?.command == "scroll down")
+        // Overlapping analysis hops (< 900 ms) stay suppressed.
+        #expect(engine.evaluate(sound: .fingerSnap, confidence: 0.96, timestamp: .milliseconds(1_375),
+                                isSpeechActive: false, frontmostApp: "Safari") == nil)
+        // Deliberate second snap 1.0 s later fires smoothly.
+        #expect(engine.evaluate(sound: .fingerSnap, confidence: 0.94, timestamp: .seconds(2),
+                                isSpeechActive: false, frontmostApp: "Safari")?.command == "scroll down")
+    }
+
     @Test func tenMinutesOfNormalTypingAndTalkingProducesZeroFalseTriggers() {
         let rule = StandingRule(sound: .fingerSnap, command: "send the draft", appFilter: "Mail")
         let tapRule = StandingRule(sound: .doubleTap, command: "pause music")

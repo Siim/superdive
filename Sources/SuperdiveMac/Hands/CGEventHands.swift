@@ -30,6 +30,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private let reduceMotion: @Sendable () -> Bool
     private let pauseOverride: (@Sendable (Duration) async throws -> Void)?
     private let secureFocus: (@Sendable () async -> Bool)?
+    private let secureInputActive: (@Sendable () -> Bool)?
     private let unaimedScroll: (@Sendable () async -> CGPoint?)?
     private let scrollPaneAt: (@Sendable (CGPoint) async -> ScrollPane?)?
     private let focusedElement: (@Sendable () async -> UIElement?)?
@@ -37,28 +38,30 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private let sleep: @Sendable (Duration) async throws -> Void
     private let hudFocusedCheck = Mutex<(@Sendable () -> Bool)?>(nil)
     private let syntheticPointerCallback = Mutex<(@Sendable (CGPoint) -> Void)?>(nil)
+    private let pointerEventCallback = Mutex<(@Sendable (SyntheticPointerEvent) -> Void)?>(nil)
     private let clickWindowServer: (any WindowServerReads)?
     private let ownPID: Int32
     private let activatePID: (@Sendable (Int32) async throws -> Void)?
+    private let activationNotificationCenter: NotificationCenter
     private let lastPost = Mutex<ContinuousClock.Instant?>(nil)
 
     /// How often `type(_:into:)` polls Accessibility for focus to settle after clicking a field, and its cap.
-    static let focusPollInterval: Duration = .milliseconds(5)
-    static let focusPollTimeout: Duration = .milliseconds(60)
+    static let focusPollInterval: Duration = .milliseconds(3)
+    static let focusPollTimeout: Duration = .milliseconds(40)
     /// Shorter focus-settle cap when clicking inside an already-focused editable field (repositioning the caret).
-    static let sameEditableFieldFocusPollTimeout: Duration = .milliseconds(15)
+    static let sameEditableFieldFocusPollTimeout: Duration = .milliseconds(5)
     /// Accessibility roles representing editable text inputs (mirrors `Pilot.editableRoles`).
     static let editableRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXTokenField", "AXSecureTextField",
     ]
     /// How often `scroll(.top/.bottom)` polls the scroll pane after `Home`/`End`, and its cap.
-    static let scrollEndPollInterval: Duration = .milliseconds(20)
-    static let scrollEndPollTimeout: Duration = .milliseconds(120)
+    static let scrollEndPollInterval: Duration = .milliseconds(10)
+    static let scrollEndPollTimeout: Duration = .milliseconds(60)
     /// Poll interval and Accessibility nudge delay when waiting for an activated app to come to the front.
-    static let frontmostPollInterval: Duration = .milliseconds(15)
-    static let frontmostNudgeDelay: Duration = .milliseconds(80)
+    static let frontmostPollInterval: Duration = .milliseconds(5)
+    static let frontmostNudgeDelay: Duration = .milliseconds(50)
     /// Maximum wait for a non-frontmost normal-layer window's app to become frontmost before clicking it.
-    static let clickActivationTimeout: Duration = .milliseconds(400)
+    static let clickActivationTimeout: Duration = .milliseconds(300)
 
     /// Returns true while the HUD text field holds keyboard focus (`KeepFocusMode.automatic`), so `scroll(.top/.bottom)`
     /// uses wheel gestures instead of posting `Home`/`End`/`cmd+arrow` key events into the HUD.
@@ -72,6 +75,13 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     public var onSyntheticPointer: (@Sendable (CGPoint) -> Void)? {
         get { syntheticPointerCallback.withLock { $0 } }
         set { syntheticPointerCallback.withLock { $0 = newValue } }
+    }
+
+    /// Called right after each synthetic pointer event is posted, with what it did: the drawn pointer follows the
+    /// presses (the app's `AgentPointerController`). Called on the action's thread; hop to your own actor in it.
+    public var onPointerEvent: (@Sendable (SyntheticPointerEvent) -> Void)? {
+        get { pointerEventCallback.withLock { $0 } }
+        set { pointerEventCallback.withLock { $0 = newValue } }
     }
 
     /// How quickly and visibly pointer movement, clicks, typing, and key presses are paced.
@@ -95,9 +105,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     public var clickHold: Duration { pacing.clickHold }
 
     /// How long a drag holds the button down before it moves, and still at its last point before it lets go: apps
-    /// read a quick press-and-move as a click. Tuned live.
-    public let dragHold: Duration = .milliseconds(50)
-    public let dragDwell: Duration = .milliseconds(80)
+    /// read a quick press-and-move as a click. Driven by the active `actionSpeed`.
+    public var dragHold: Duration { pacing.dragHold }
+    public var dragDwell: Duration { pacing.dragDwell }
 
     /// When the last event was posted. How long input went on after each takeover is `ActionBrake.overruns`.
     public var lastPosted: ContinuousClock.Instant? { lastPost.withLock { $0 } }
@@ -131,7 +141,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
          poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
          reduceMotion: @escaping @Sendable () -> Bool = { false },
          pause: (@Sendable (Duration) async throws -> Void)? = nil,
-         secureFocus: (@Sendable () async -> Bool)?, unaimedScroll: (@Sendable () async -> CGPoint?)? = nil,
+         secureFocus: (@Sendable () async -> Bool)?,
+         secureInputActive: (@Sendable () -> Bool)? = nil,
+         unaimedScroll: (@Sendable () async -> CGPoint?)? = nil,
          scrollPane: (@Sendable (CGPoint) async -> ScrollPane?)? = nil,
          focusedElement: (@Sendable () async -> UIElement?)? = nil,
          now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
@@ -139,7 +151,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
          onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil,
          clickWindowServer: (any WindowServerReads)? = nil,
          ownPID: Int32 = ProcessInfo.processInfo.processIdentifier,
-         activatePID: (@Sendable (Int32) async throws -> Void)? = nil) {
+         activatePID: (@Sendable (Int32) async throws -> Void)? = nil,
+         activationNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         self.accessibility = accessibility
         self.apps = apps
         self.brake = brake
@@ -148,6 +161,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         self.reduceMotion = reduceMotion
         self.pauseOverride = pause
         self.secureFocus = secureFocus
+        self.secureInputActive = secureInputActive
         self.unaimedScroll = unaimedScroll
         scrollPaneAt = scrollPane
         self.focusedElement = focusedElement
@@ -156,6 +170,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         self.clickWindowServer = clickWindowServer
         self.ownPID = ownPID
         self.activatePID = activatePID
+        self.activationNotificationCenter = activationNotificationCenter
         syntheticPointerCallback.withLock { $0 = onSyntheticPointer }
         actionSpeedSetting = Mutex(actionSpeed)
         let source = CGEventSource(stateID: .privateState)
@@ -197,6 +212,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 try await openApp(name)
             case let .drag(points):
                 try await drag(points, stroke: stroke)
+            case let .move(point):
+                try validate(point)
+                try await move(to: point, stroke: stroke)
             }
         } catch is CancellationError where stroke.landed {
             // Stopped part-way: what landed is said, as for a takeover.
@@ -352,16 +370,17 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     }
 
     /// Presses at `points[0]`, moves through the rest with the button held and lets go at the last. The glide to the
-    /// first point goes at the user's speed; cut off there, nothing is pressed. The stroke itself is paced on its own
-    /// (`CursorPath.stroke`, 120 Hz), never by the speed setting: an instant one would be a single jump. Once the
-    /// button is down it always comes up, where the stroke got to, whatever cuts it off: a takeover (part of it landed,
-    /// `ActionInterrupted(partial: true)`), Stop or an error. Holding still before it moves and at its end, it lets go
-    /// at once for either (`holdStill`).
+    /// first point goes at the user's speed; cut off there, nothing is pressed. Drag hold, dwell, spacing, and sample
+    /// cap follow `ActionPacing` (`CursorPath.stroke` at 120 Hz) so short strokes still post multiple dragged events
+    /// while faster speeds finish promptly. Once the button is down it always comes up, where the stroke got to,
+    /// whatever cuts it off: a takeover (part of it landed, `ActionInterrupted(partial: true)`), Stop or an error.
+    /// Holding still before it moves and at its end, it lets go at once for either (`holdStill`).
     private func drag(_ points: [CGPoint], stroke: Stroke) async throws {
         guard let first = points.first, points.count >= 2 else {
             throw SuperdiveError.invalidOutput("a drag needs at least two points")
         }
         for point in points { try validate(point) }
+        let pacing = self.pacing
         let here = pointer()
         if hypot(here.x - first.x, here.y - first.y) > 0.5 {
             try await move(to: first, stroke: stroke)
@@ -371,20 +390,24 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         stroke.landed = true
         var last = first
         do {
-            await holdStill(for: dragHold)
+            await holdStill(for: pacing.dragHold)
             try checkpoint(stroke)
             let interval = Duration.seconds(1 / CursorPath.rate)
             let clock = ContinuousClock()
             var deadline = clock.now
-            for sample in CursorPath.stroke(through: points) {
-                deadline += interval
-                // Not throwing: Stop is caught at the checkpoint, which lets the button up.
-                try? await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+            for sample in CursorPath.stroke(through: points, spacing: pacing.dragSpacing, maxSamples: pacing.dragMaxSamples) {
+                if let pauseOverride {
+                    try? await pauseOverride(interval)
+                } else {
+                    deadline += interval
+                    // Not throwing: Stop is caught at the checkpoint, which lets the button up.
+                    try? await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+                }
                 try checkpoint(stroke)
                 try post(mouse: .leftMouseDragged, at: sample, button: .left, from: last)
                 last = sample
             }
-            await holdStill(for: dragDwell)
+            await holdStill(for: pacing.dragDwell)
             // Taken over (the user's hand may have moved it on) or stopped while it held still at the end: it was cut
             // off, and a Stop says part of it landed (`perform`).
             try checkpoint(stroke)
@@ -398,6 +421,11 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// Waits `duration` with the button down, cut short as soon as a takeover engages the brake or Stop cancels the
     /// task (polled every 5 ms): the button then goes up well within the takeover's 50 ms.
     private func holdStill(for duration: Duration) async {
+        guard duration > .zero else { return }
+        if let pauseOverride {
+            try? await pauseOverride(duration)
+            return
+        }
         let clock = ContinuousClock()
         let deadline = clock.now + duration
         while clock.now < deadline, brake?.isEngaged != true, !Task.isCancelled {
@@ -424,6 +452,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             notify(point)
         }
         post(event)
+        if let observe = pointerEventCallback.withLock({ $0 }), let kind = SyntheticPointerEvent(type: type, at: point) {
+            observe(kind)
+        }
     }
 
     private func post(_ event: CGEvent) {
@@ -484,9 +515,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         }
     }
 
-    private func currentFocus() async -> FocusToken? {
-        let element = if let focusedElement { await focusedElement() } else { await accessibility.focusedElement() }
-        return element.map(FocusToken.init)
+    private func currentFocusedElement() async -> UIElement? {
+        if let focusedElement { return await focusedElement() }
+        return await accessibility.focusedElement()
     }
 
     private func isSecureFocus() async -> Bool {
@@ -494,53 +525,76 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         return await accessibility.focusIsSecure()
     }
 
-    /// Polls Accessibility after clicking a field to focus it, returning as soon as focus lands on a different element
-    /// (or a password field, which `type` then refuses) and capping cleanly at `focusPollTimeout` if focus never
-    /// changes — or at `sameEditableFieldFocusPollTimeout` (15 ms) when clicking inside an already-focused editable
-    /// field. Transient `nil` readings while focus moves from one field to another keep polling rather than typing
-    /// before the target field accepts keys.
-    private func waitForFocusChange(from before: FocusToken?, clicked point: CGPoint, stroke: Stroke) async throws {
+    private func isSecureInputActive() -> Bool {
+        if let secureInputActive { return secureInputActive() }
+        return accessibility.isSecureInputActive()
+    }
+
+    /// Polls Accessibility after clicking a field to focus it, returning the observed focused element as soon as focus
+    /// lands on a different element (or a password field, which `type` then refuses) and capping cleanly at
+    /// `focusPollTimeout` if focus never changes — or at `sameEditableFieldFocusPollTimeout` (5 ms) when clicking inside
+    /// an already-focused editable field. Transient `nil` readings while focus moves from one field to another keep
+    /// polling rather than typing before the target field accepts keys.
+    @discardableResult
+    private func waitForFocusChange(from before: FocusToken?, clicked point: CGPoint, stroke: Stroke) async throws -> UIElement? {
         let alreadyFocusedEditable = before.map {
             Self.editableRoles.contains($0.role) && $0.frame.contains(point)
         } ?? false
         let timeout = alreadyFocusedEditable ? Self.sameEditableFieldFocusPollTimeout : Self.focusPollTimeout
         let deadline = now() + timeout
+        var lastObserved: UIElement?
         while true {
             try checkpoint(stroke)
-            if let after = await currentFocus() {
-                if after != before { return }
+            if let after = await currentFocusedElement() {
+                lastObserved = after
+                if FocusToken(after) != before { return after }
             } else if await isSecureFocus() {
-                return
+                return nil
             }
             let remaining = now().duration(to: deadline)
-            guard remaining > .zero else { return }
+            guard remaining > .zero else { return lastObserved }
             try await sleep(min(Self.focusPollInterval, remaining))
         }
     }
 
     private func type(_ text: String, into point: CGPoint?, stroke: Stroke) async throws {
         let pacing = self.pacing
+        let afterFocus: UIElement?
         if let point {
             try checkpoint(stroke)
-            let beforeFocus = await currentFocus()
+            let beforeFocus = await currentFocusedElement().map(FocusToken.init)
             try await click(at: point, stroke: stroke)
-            try await waitForFocusChange(from: beforeFocus, clicked: point, stroke: stroke)
+            afterFocus = try await waitForFocusChange(from: beforeFocus, clicked: point, stroke: stroke)
+        } else {
+            afterFocus = nil
         }
-        if await isSecureFocus() {
+        if afterFocus?.isSecure == true {
+            throw SuperdiveError.refused("Superdive doesn't type into password fields.")
+        }
+        let confirmedNonSecure = afterFocus != nil && !(afterFocus?.isSecure ?? true) && !isSecureInputActive()
+        if !confirmedNonSecure, await isSecureFocus() {
             throw SuperdiveError.refused("Superdive doesn't type into password fields.")
         }
         // Some apps (Calculator, games, terminals) read one character per key event, so short text goes one
-        // grapheme per event. Long text goes in 20-unit chunks for speed: the brake is checked before every posted
-        // event, so a takeover lets at most the one chunk in flight through.
-        let pieces = text.count <= 48 ? text.flatMap { TextChunker.pieces(String($0)) } : TextChunker.pieces(text)
+        // grapheme per event. Longer text (> 12 chars) goes in 20-unit chunks for speed: the brake is checked before
+        // every posted event, so a takeover lets at most the one chunk in flight through.
+        let pieces = text.count <= 12 ? text.flatMap { TextChunker.pieces(String($0)) } : TextChunker.pieces(text)
+        let clock = ContinuousClock()
+        var deadline = clock.now
         for (index, piece) in pieces.enumerated() {
             try checkpoint(stroke)
             switch piece {
             case .returnKey:
                 try await tap(key: KeyCodes.returnKey, flags: [], pacing: pacing, stroke: stroke)
                 if index + 1 < pieces.count {
+                    let delay = max(pacing.typingInterval, pacing.interKeyDelay)
                     try checkpoint(stroke)
-                    try await sleep(for: max(pacing.typingInterval, pacing.interKeyDelay))
+                    if let pauseOverride {
+                        if delay > .zero { try await pauseOverride(delay) }
+                    } else if delay > .zero {
+                        deadline = clock.now + delay
+                        try await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+                    }
                 }
             case .text(var units):
                 guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
@@ -555,7 +609,17 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 stroke.landed = true
                 if index + 1 < pieces.count {
                     try checkpoint(stroke)
-                    try await sleep(for: pacing.typingInterval)
+                    if let pauseOverride {
+                        if pacing.typingInterval > .zero { try await pauseOverride(pacing.typingInterval) }
+                    } else if pacing.typingInterval > .zero {
+                        deadline += pacing.typingInterval
+                        let current = clock.now
+                        if deadline > current {
+                            try await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+                        } else {
+                            deadline = current
+                        }
+                    }
                 }
             }
         }
@@ -620,17 +684,15 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     // MARK: Scroll
 
-    /// Pixels per scroll step; 8 steps make about 8 lines.
-    static let scrollStep: Int32 = 36
-    static let scrollSteps = 8
-
     public func scroll(_ direction: ScrollDirection, at point: CGPoint? = nil) async throws {
         try await scroll(direction, at: point, stroke: Stroke())
     }
 
-    /// Gestures at most for a scroll to the top or bottom by the wheel (`wheelToEnd`), and the pixels per tick in them.
-    static let wheelToEndGestures = 30
-    static let wheelToEndStep: Int32 = 144
+    /// Gestures at most for a scroll to the top or bottom by the wheel (`wheelToEnd`), and the ticks/pixels/interval in them.
+    static let wheelToEndGestures = 12
+    static let wheelToEndSteps = 4
+    static let wheelToEndStep: Int32 = 480
+    static let wheelToEndInterval: Duration = .milliseconds(3)
 
     /// Scrolls at `point`, or with no point under the pointer while it is over a window of the app in front, otherwise in
     /// that app's frontmost window (`AXAccessibility.unaimedScrollPoint`): never over another app's window. The pointer
@@ -650,7 +712,9 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         }
         switch direction {
         case .up, .down:
-            try await wheel(direction == .up ? Self.scrollStep : -Self.scrollStep, at: location, stroke: stroke)
+            let pacing = self.pacing
+            let delta = direction == .up ? pacing.scrollStepDelta : -pacing.scrollStepDelta
+            try await wheel(delta, steps: pacing.scrollSteps, interval: pacing.scrollStepInterval, at: location, stroke: stroke)
         case .top, .bottom:
             let toTop = direction == .top
             let pane = await scrollPane(at: location)
@@ -696,12 +760,13 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         return await accessibility.scrollPane(at: point)
     }
 
-    /// One wheel gesture at `location`: `scrollSteps` ticks of `delta` pixels. A gesture that began ends, also when it
-    /// is cut off: an app left mid-gesture may keep scrolling.
-    private func wheel(_ delta: Int32, at location: CGPoint, stroke: Stroke) async throws {
+    /// One wheel gesture at `location`: `steps` ticks of `delta` pixels spaced by `interval` (no sleep after the final
+    /// tick). A gesture that began ends, also when it is cut off: an app left mid-gesture may keep scrolling.
+    private func wheel(_ delta: Int32, steps: Int, interval: Duration, at location: CGPoint, stroke: Stroke) async throws {
+        let tickCount = max(1, steps)
         var began = false
         do {
-            for step in 0..<Self.scrollSteps {
+            for step in 0..<tickCount {
                 try checkpoint(stroke)
                 guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1,
                                           wheel1: delta, wheel2: 0, wheel3: 0)
@@ -712,7 +777,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
                 post(event)
                 began = true
                 stroke.landed = true
-                try await Task.sleep(for: .milliseconds(8))
+                if step + 1 < tickCount {
+                    try checkpoint(stroke)
+                    try await sleep(for: interval)
+                }
             }
         } catch {
             if began { endScroll(at: location) }
@@ -728,7 +796,11 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         var position = start
         for _ in 0..<Self.wheelToEndGestures {
             if let position, toTop ? position <= 0.01 : position >= 0.99 { return }
-            try await wheel(toTop ? Self.wheelToEndStep : -Self.wheelToEndStep, at: location, stroke: stroke)
+            try await wheel(toTop ? Self.wheelToEndStep : -Self.wheelToEndStep,
+                            steps: Self.wheelToEndSteps,
+                            interval: Self.wheelToEndInterval,
+                            at: location,
+                            stroke: stroke)
             guard position != nil else { return }
             position = await scrollPane(at: location)?.position
             guard position != nil else { return }
@@ -822,9 +894,118 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         )
     }
 
-    /// Waits for the app just opened to come to the front, nudging it once. Taken over meanwhile, it stops waiting and
-    /// never nudges: the user's app stays in front. Opening again only brings the app forward, so nothing landed that a
-    /// second try would repeat (`ActionInterrupted.partial` is false).
+    /// Race-free single-waiter signal for waking `waitUntilFrontmost` immediately on
+    /// `NSWorkspace.didActivateApplicationNotification`.
+    private final class ActivationWake: Sendable {
+        private struct State {
+            var activated = false
+            var generation: UInt64 = 0
+            var finishedGeneration: UInt64 = 0
+            var waiter: CheckedContinuation<Void, Never>?
+        }
+
+        private let state = Mutex(State())
+
+        var isActivated: Bool { state.withLock { $0.activated } }
+
+        func signal() {
+            let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+                state.activated = true
+                let current = state.waiter
+                state.waiter = nil
+                return current
+            }
+            waiter?.resume()
+        }
+
+        func wait(for duration: Duration) async throws {
+            guard duration > .zero else { return }
+            let gen = state.withLock { state -> UInt64? in
+                guard !state.activated else { return nil }
+                state.generation &+= 1
+                return state.generation
+            }
+            guard let gen else { return }
+            let sleeper = Task {
+                do {
+                    try await Task.sleep(for: duration)
+                } catch {
+                    return
+                }
+                self.finish(generation: gen)
+            }
+            defer { sleeper.cancel() }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let shouldResumeNow = self.state.withLock { state -> Bool in
+                        if state.activated || state.finishedGeneration == gen || Task.isCancelled {
+                            return true
+                        }
+                        state.waiter = continuation
+                        return false
+                    }
+                    if shouldResumeNow {
+                        continuation.resume()
+                    }
+                }
+            } onCancel: {
+                self.finish(generation: gen)
+            }
+            try Task.checkCancellation()
+        }
+
+        private func finish(generation gen: UInt64) {
+            let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+                guard state.generation == gen else { return nil }
+                state.finishedGeneration = gen
+                let current = state.waiter
+                state.waiter = nil
+                return current
+            }
+            waiter?.resume()
+        }
+    }
+
+    /// Holds one `NSWorkspace.didActivateApplicationNotification` observer token across awaits cleanly under Swift 6.
+    private final class ActivationObserver: @unchecked Sendable {
+        // @unchecked: observer token is protected by `lock`; NotificationCenter is thread-safe.
+        private let center: NotificationCenter
+        private let lock = NSLock()
+        private var token: (any NSObjectProtocol)?
+
+        init(center: NotificationCenter, pid: pid_t, onActivate: @escaping @Sendable () -> Void) {
+            self.center = center
+            token = center.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: nil
+            ) { note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.processIdentifier == pid else { return }
+                onActivate()
+            }
+        }
+
+        func invalidate() {
+            let existing: (any NSObjectProtocol)? = lock.withLock {
+                let current = token
+                token = nil
+                return current
+            }
+            if let existing {
+                center.removeObserver(existing)
+            }
+        }
+
+        deinit {
+            invalidate()
+        }
+    }
+
+    /// Waits for the app just opened to come to the front, waking immediately on
+    /// `NSWorkspace.didActivateApplicationNotification` and nudging once after `frontmostNudgeDelay`. Taken over
+    /// meanwhile, it stops waiting and never nudges: the user's app stays in front. Opening again only brings the app
+    /// forward, so nothing landed that a second try would repeat (`ActionInterrupted.partial` is false).
     func waitUntilFrontmost(pid: pid_t, timeout: Duration) async throws {
         try await waitUntilFrontmost(pid: pid, timeout: timeout, stroke: Stroke())
     }
@@ -834,7 +1015,15 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         let started = clock.now
         let deadline = started + timeout
         var nudged = false
+
+        let wake = ActivationWake()
+        let observer = ActivationObserver(center: activationNotificationCenter, pid: pid) {
+            wake.signal()
+        }
+        defer { observer.invalidate() }
+
         while clock.now < deadline {
+            if wake.isActivated { return }
             if await accessibility.frontmostApp()?.pid == pid { return }
             try checkpoint(stroke)
             // A background process may not be allowed to activate apps; after a moment, ask through Accessibility.
@@ -845,7 +1034,33 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             }
             let remaining = clock.now.duration(to: deadline)
             guard remaining > .zero else { break }
-            try await Task.sleep(for: min(Self.frontmostPollInterval, remaining))
+            try await wake.wait(for: min(Self.frontmostPollInterval, remaining))
+        }
+    }
+}
+
+/// What one synthetic pointer event posted by `CGEventHands` did, in global points (y down).
+public enum SyntheticPointerEvent: Sendable, Equatable {
+    case move(CGPoint)
+    /// A button went down (any button).
+    case down(CGPoint)
+    /// A button came up (any button).
+    case up(CGPoint)
+    case drag(CGPoint)
+
+    public var point: CGPoint {
+        switch self {
+        case let .move(point), let .down(point), let .up(point), let .drag(point): point
+        }
+    }
+
+    init?(type: CGEventType, at point: CGPoint) {
+        switch type {
+        case .mouseMoved: self = .move(point)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: self = .down(point)
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp: self = .up(point)
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: self = .drag(point)
+        default: return nil
         }
     }
 }

@@ -29,6 +29,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
         var bufferSize: PixelSize
         var displayFrame: CGRect
         var lastChangeSequence: UInt64
+        /// True when this capture matched the immediately preceding capture in both window geometry and luma grid.
+        var wasIdenticalToPrevious: Bool
     }
 
     private struct EncodedFrameKey: Hashable, Sendable {
@@ -44,6 +46,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
     }
 
     private static let maxEncodedCacheEntries = 2
+    private static let identicalSettleInterval: Duration = .milliseconds(35)
+    private static let minimizedCacheTTL: Duration = .milliseconds(250)
 
     private struct State {
         var running = false
@@ -58,6 +62,9 @@ public final class WindowEyes: CapturingEyes, Sendable {
         var previousGrid: LumaGrid?
         var history: ChangeHistory
         var settle: SettleStateMachine
+        /// Active `settle(after:timeout:)` burst count; while > 0, `lastNotMinimizedAt` may skip repeated AX IPC.
+        var activeSettles = 0
+        var lastNotMinimizedAt: ContinuousClock.Instant?
         /// The newest sequence issued before the last stop: frames up to it may show what has changed since.
         var stoppedAfter: UInt64 = 0
         var flight: (id: Int, task: Task<Stored, any Error>)?
@@ -97,7 +104,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
 
     init(target: TargetWindow, settings: ServiceSettings = ServiceSettings(), source: any WindowShotSource,
          minimized: @escaping @Sendable () async -> Bool?, settle: SettleConfig = SettleConfig(),
-         reuseWithin: Duration = .milliseconds(50), shotSpacing: Duration = .milliseconds(20),
+         reuseWithin: Duration = .milliseconds(100), shotSpacing: Duration = .milliseconds(20),
          maxLongSide: Int = 2 * EyesLimits.maxImageSide, historyCapacity: Int = 8,
          skipAXMinimizedWhenOnScreen: Bool = false) {
         self.target = target
@@ -141,7 +148,27 @@ public final class WindowEyes: CapturingEyes, Sendable {
     /// capture in a process costs 100-174 ms (measured). Throws without Screen Recording permission or when the window
     /// is gone; a minimized window starts anyway, and its looks throw.
     public func start() async throws {
-        try await source.prepare(target.windowID, appName: target.app.name)
+        // Overlap VideoToolbox session warmup with `source.prepare` + initial `shot` so `start()`
+        // returns immediately after `shot` finishes and `latest.finishedAt` stays fresh within `reuseWithin`.
+        let predictedSize: PixelSize? = source.windowGeometry(of: target.windowID).flatMap { geom in
+            guard geom.frame.width >= 1, geom.frame.height >= 1 else { return nil }
+            let scale = ScreenshotWindowSource.liveBackingScale(of: geom.frame) ?? 2.0
+            return EyesGeometry.windowCaptureSize(pointSize: geom.frame.size, scale: scale, maxLongSide: maxLongSide)
+        }
+        let warmUpTask: Task<Void, Never>? = predictedSize.map { size in
+            Task.detached(priority: .userInitiated) { [encoder, settings] in
+                guard !Task.isCancelled else { return }
+                Self.warmUpEncoders(encoder: encoder, captureSize: size, settings: settings)
+            }
+        }
+
+        do {
+            try await source.prepare(target.windowID, appName: target.app.name)
+        } catch {
+            warmUpTask?.cancel()
+            throw error
+        }
+
         let started: Bool = {
             let result = state.withLock { state -> (Bool, Stored?, Task<Stored, any Error>?) in
                 guard !state.running else { return (false, nil, nil) }
@@ -154,6 +181,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
                 state.lastDisplayFrame = nil
                 state.flight = nil
                 state.previousGrid = nil
+                state.lastNotMinimizedAt = nil
                 state.history.reset()
                 state.settle.reset()
                 return (true, oldLatest, oldFlight)
@@ -161,17 +189,26 @@ public final class WindowEyes: CapturingEyes, Sendable {
             result.2?.cancel()
             return result.0
         }()
-        guard started else { return }
-        encodedCache.withLock { $0.removeAll(keepingCapacity: false) }
-        if let firstSize = (try? await shot(after: nil))?.bufferSize.cgSize {
-            let glance = EyesGeometry.encodeSize(sourcePixelSize: firstSize, detail: .glance, settings: settings)
-            let look = EyesGeometry.encodeSize(sourcePixelSize: firstSize, detail: .look, settings: settings)
-            try? encoder.warmUp(width: glance.width, height: glance.height)
-            if look != glance {
-                try? encoder.warmUp(width: look.width, height: look.height)
-            }
-            try? encoder.warmUp(width: EyesLimits.minImageSide, height: EyesLimits.minImageSide)
+        guard started else {
+            warmUpTask?.cancel()
+            return
         }
+        encodedCache.withLock { $0.removeAll(keepingCapacity: false) }
+        if let firstSize = (try? await shot(after: nil))?.bufferSize, firstSize != predictedSize {
+            Task.detached(priority: .userInitiated) { [encoder, settings] in
+                Self.warmUpEncoders(encoder: encoder, captureSize: firstSize, settings: settings)
+            }
+        }
+    }
+
+    private static func warmUpEncoders(encoder: HardwareJPEGEncoder, captureSize: PixelSize, settings: ServiceSettings) {
+        let look = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .look, settings: settings)
+        let glance = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .glance, settings: settings)
+        try? encoder.warmUp(width: look.width, height: look.height)
+        if glance != look {
+            try? encoder.warmUp(width: glance.width, height: glance.height)
+        }
+        try? encoder.warmUp(width: EyesLimits.minImageSide, height: EyesLimits.minImageSide)
     }
 
     public func stop() async {
@@ -190,6 +227,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
                 state.lastDisplayFrame = nil
                 state.flight = nil
                 state.previousGrid = nil
+                state.lastNotMinimizedAt = nil
                 state.history.reset()
                 state.settle.reset()
                 return (oldLatest, oldFlight)
@@ -218,7 +256,24 @@ public final class WindowEyes: CapturingEyes, Sendable {
     /// next look reports that); only for cancellation.
     public func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {
         guard isRunning else { return }
+        state.withLock { state in
+            if state.activeSettles == 0 {
+                state.lastNotMinimizedAt = nil
+            }
+            state.activeSettles += 1
+        }
+        defer {
+            state.withLock { state in
+                state.activeSettles = max(0, state.activeSettles - 1)
+                if state.activeSettles == 0 {
+                    state.lastNotMinimizedAt = nil
+                }
+            }
+        }
+
         let deadline = ContinuousClock.now + max(timeout, .zero)
+        var identicalRunStart: ContinuousClock.Instant?
+        var identicalCount = 0
         while true {
             try Task.checkCancellation()
             let now = ContinuousClock.now
@@ -240,12 +295,28 @@ public final class WindowEyes: CapturingEyes, Sendable {
                     if ContinuousClock.now >= deadline { return }
                 }
             }
+            let captured: Stored
             do {
-                _ = try await shot(after: max(after, newest ?? after))
+                captured = try await shot(after: max(after, newest ?? after))
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 return
+            }
+
+            // Treat 2 consecutive identical post-`after` shots >= 35 ms after the last change as explicit idle confirmation.
+            if let runStart = identicalRunStart, captured.wasIdenticalToPrevious {
+                identicalCount += 1
+                if identicalCount >= 2, runStart.duration(to: captured.capturedAt) >= Self.identicalSettleInterval {
+                    state.withLock { state in
+                        if state.running {
+                            state.settle.onIdle(at: captured.capturedAt)
+                        }
+                    }
+                }
+            } else {
+                identicalRunStart = captured.capturedAt
+                identicalCount = 0
             }
         }
     }
@@ -318,21 +389,30 @@ public final class WindowEyes: CapturingEyes, Sendable {
             height: targetSize.height,
             qualityBits: encoder.defaultQuality.bitPattern
         )
-        return try encodedCache.withLock { entries in
-            if let idx = entries.firstIndex(where: { $0.key == key }) {
-                let hit = entries.remove(at: idx)
-                entries.append(hit)
-                return hit.data
-            }
-            let (jpeg, _) = try encoder.encode(stored.pixelBuffer, targetWidth: targetSize.width,
-                                               targetHeight: targetSize.height)
-            entries.removeAll { $0.key.sequence < key.sequence }
-            if entries.count >= Self.maxEncodedCacheEntries {
-                entries.removeFirst()
-            }
-            entries.append(EncodedFrameEntry(key: key, data: jpeg))
-            return jpeg
+        if let cached = encodedCache.withLock({ entries -> Data? in
+            guard let idx = entries.firstIndex(where: { $0.key == key }) else { return nil }
+            let hit = entries.remove(at: idx)
+            entries.append(hit)
+            return hit.data
+        }) {
+            return cached
         }
+        let (jpeg, _) = try encoder.encode(stored.pixelBuffer, targetWidth: targetSize.width,
+                                           targetHeight: targetSize.height)
+        if isRunning {
+            encodedCache.withLock { entries in
+                if let idx = entries.firstIndex(where: { $0.key == key }) {
+                    entries.remove(at: idx)
+                } else {
+                    entries.removeAll { $0.key.sequence < key.sequence }
+                    if entries.count >= Self.maxEncodedCacheEntries {
+                        entries.removeFirst()
+                    }
+                }
+                entries.append(EncodedFrameEntry(key: key, data: jpeg))
+            }
+        }
+        return jpeg
     }
 
     /// The pixels a look newer than `after` works from, before encoding, and the window frame they map onto, exactly as
@@ -389,6 +469,10 @@ public final class WindowEyes: CapturingEyes, Sendable {
         let moved: Bool
         let shot: WindowShot
         var shotTook = Duration.zero
+        let canSkipMinimized = state.withLock { state in
+            state.activeSettles > 0
+                && (state.lastNotMinimizedAt.map { $0.duration(to: began) <= Self.minimizedCacheTTL } ?? false)
+        }
         do {
             if skipAXMinimizedWhenOnScreen {
                 guard let geometry = source.windowGeometry(of: target.windowID),
@@ -396,13 +480,15 @@ public final class WindowEyes: CapturingEyes, Sendable {
                     throw closedError
                 }
                 // A window the window server shows on screen is never minimized, so skip slow AX IPC.
-                if !geometry.isOnScreen {
+                if !geometry.isOnScreen, !canSkipMinimized {
                     try await checkNotMinimized(knownOnScreen: false)
                 }
                 frame = geometry.frame
             } else {
                 let geometry = source.windowGeometry(of: target.windowID)
-                try await checkNotMinimized(knownOnScreen: geometry?.isOnScreen)
+                if !canSkipMinimized {
+                    try await checkNotMinimized(knownOnScreen: geometry?.isOnScreen)
+                }
                 guard let geometry, geometry.frame.width >= 1, geometry.frame.height >= 1 else {
                     throw closedError
                 }
@@ -436,6 +522,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
                     state.latest = nil
                     state.lastCapturedAt = nil
                     state.lastDisplayFrame = nil
+                    state.lastNotMinimizedAt = nil
                     return (state.running, old)
                 }
                 return result.0
@@ -454,9 +541,10 @@ public final class WindowEyes: CapturingEyes, Sendable {
         // Sample the 64 × 40 luma grid and compute its cell diff outside `state`'s lock.
         let grid = Self.lumaGrid(of: shot.pixelBuffer)
         let mask = (!moved ? prevGrid.map { grid.diff(from: $0) } : nil) ?? CellChangeMask()
+        let wasIdentical = !moved && prevGrid != nil && mask.isEmpty
 
-        // What the image shows is from somewhere between asking and getting it: it counts as newer than `began` (for
-        // looks that must postdate an action), and a change in it as still going on at `finished` (for settling).
+        // Stamp both `capturedAt` and `settle.onFrame` at `began` (when the snapshot was requested, not after
+        // screenshot readback + luma sampling finished) so settle timing isn't artificially inflated by ~40 ms.
         let finished = ContinuousClock.now
         let took = began.duration(to: finished)
         return try {
@@ -467,9 +555,9 @@ public final class WindowEyes: CapturingEyes, Sendable {
                 // A moved or resized window records as a display switch: every cell counts as changed.
                 state.history.record(FrameChangeRecord(sequence: sequence, displayFrame: frame, changedCells: mask, grid: grid))
                 if moved {
-                    state.settle.onDisplaySwitch(at: finished)
+                    state.settle.onDisplaySwitch(at: began)
                 } else {
-                    state.settle.onFrame(at: finished, changedFraction: mask.changedFraction, hasDirtyRects: true)
+                    state.settle.onFrame(at: began, changedFraction: mask.changedFraction, hasDirtyRects: true)
                 }
                 state.previousGrid = grid
                 state.lastCapturedAt = began
@@ -478,7 +566,8 @@ public final class WindowEyes: CapturingEyes, Sendable {
                 state.shotTimes.record(Self.milliseconds(shotTook))
                 let stored = Stored(sequence: sequence, capturedAt: began, finishedAt: finished,
                                     pixelBuffer: shot.pixelBuffer, bufferSize: shot.bufferSize, displayFrame: frame,
-                                    lastChangeSequence: state.history.lastAnyChangeSequence)
+                                    lastChangeSequence: state.history.lastAnyChangeSequence,
+                                    wasIdenticalToPrevious: wasIdentical)
                 let replaced = state.latest
                 state.latest = stored
                 return (stored, replaced)
@@ -496,8 +585,14 @@ public final class WindowEyes: CapturingEyes, Sendable {
         if state == nil { state = await minimized() }
         switch state {
         case true?:
+            self.state.withLock { $0.lastNotMinimizedAt = nil }
             throw minimizedError
         case false?:
+            self.state.withLock {
+                if $0.activeSettles > 0 {
+                    $0.lastNotMinimizedAt = .now
+                }
+            }
             return
         case nil:
             guard let onScreen = knownOnScreen else { throw closedError }

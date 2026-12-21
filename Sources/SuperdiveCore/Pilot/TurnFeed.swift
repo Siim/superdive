@@ -387,6 +387,22 @@ final class TurnFeed: Sendable {
 
     var hasEnded: Bool { state.withLock { $0.trailer != nil } }
 
+    /// True once the Brain stream closed cleanly with `.end(..., more: false)` and no failure or cancellation.
+    var endedWithNoMore: Bool {
+        state.withLock { state in
+            guard state.failure == nil, !state.cancelled, let trailer = state.trailer else { return false }
+            return !trailer.more
+        }
+    }
+
+    /// Number of valid steps currently buffered in this turn (0 if failed or cancelled).
+    var bufferedStepCount: Int {
+        state.withLock { state in
+            guard state.failure == nil, !state.cancelled else { return 0 }
+            return state.entries.count
+        }
+    }
+
     /// Snapshot of timing and counts for diagnostic logging.
     struct Stats: Sendable, Equatable {
         var firstStep: Duration?

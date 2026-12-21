@@ -63,10 +63,53 @@ enum PanelAnchor: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// A free-dragged session panel position normalized to a screen's `visibleFrame`, so dragging anywhere on screen stays
+/// put across content resizes, display changes, and relaunches.
+struct PanelPosition: Codable, Equatable, Sendable {
+    /// Horizontal centre relative to `visibleFrame` (`0...1`).
+    var xFraction: CGFloat
+    /// Pinned vertical edge relative to `visibleFrame` (`0...1`): `maxY` when `.top`, `minY` when `.bottom`.
+    var yFraction: CGFloat
+    /// `.top` pins `maxY` so cards grow downward (upper half); `.bottom` pins `minY` so cards grow upward (lower half).
+    var edge: HUDPlacement.Edge
+
+    /// Minimum inset from `visibleFrame` edges when restoring or softly clamping a pinned frame.
+    static let screenInset: CGFloat = 8
+
+    static func from(frame: CGRect, in visible: CGRect) -> PanelPosition {
+        guard visible.width > 0, visible.height > 0 else {
+            return PanelPosition(xFraction: 0.5, yFraction: 1, edge: .top)
+        }
+        let xFraction = clampUnit((frame.midX - visible.minX) / visible.width)
+        let edge: HUDPlacement.Edge = frame.midY >= visible.midY ? .top : .bottom
+        let pinnedY = edge == .top ? frame.maxY : frame.minY
+        let yFraction = clampUnit((pinnedY - visible.minY) / visible.height)
+        return PanelPosition(xFraction: xFraction, yFraction: yFraction, edge: edge)
+    }
+
+    func frame(size: CGSize, in visible: CGRect) -> CGRect {
+        let fx = Self.clampUnit(xFraction)
+        let fy = Self.clampUnit(yFraction)
+        let centerX = visible.minX + fx * visible.width
+        let pinnedY = visible.minY + fy * visible.height
+        let y = edge == .top ? pinnedY - size.height : pinnedY
+        let raw = CGRect(x: centerX - size.width / 2, y: y, width: size.width, height: size.height)
+        let safe = visible.width > Self.screenInset * 2 && visible.height > Self.screenInset * 2
+            ? visible.insetBy(dx: Self.screenInset, dy: Self.screenInset)
+            : visible
+        return HUDPlacement.clamp(raw, into: safe)
+    }
+
+    private static func clampUnit(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return 0.5 }
+        return min(max(value, 0), 1)
+    }
+}
+
 /// Where the HUD sits: 24 pt below the top of the visible frame at its anchor (top centre unless dragged to a top
 /// corner), or 24 pt above the bottom when it would cover the target. All rects here are AppKit screen rects.
 enum HUDPlacement {
-    enum Edge: Equatable, Sendable { case bottom, top }
+    enum Edge: String, Codable, Equatable, Sendable { case bottom, top }
 
     static let margin: CGFloat = 24
     /// The edge the panel opens at, snaps to and goes back to once a task that moved it aside is over.

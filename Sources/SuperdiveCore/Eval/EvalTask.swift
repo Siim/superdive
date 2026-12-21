@@ -185,7 +185,7 @@ public struct EvalExecutionTrace: Sendable, Equatable {
             switch action {
             case .click, .press, .type, .keys, .drag:
                 return true
-            case .openApp, .scroll:
+            case .openApp, .scroll, .move:
                 return false
             }
         }

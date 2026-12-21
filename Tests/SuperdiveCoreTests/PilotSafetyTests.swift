@@ -1542,7 +1542,15 @@ private let finder = AppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 
                 rig.reflexes.followUpHandler.set { _, _ in
                     FollowUpClassification(route: .sentStatus, probability: 0.96, confidence: 0.94, acts: 0.02)
                 }
-                let followUp = await rig.run("Did you send it?")
+                let fastFollowUp = await rig.run("Did you send it?")
+                if case .done(let reply?) = fastFollowUp {
+                    #expect(reply.localizedCaseInsensitiveContains("no") || reply.localizedCaseInsensitiveContains("not"),
+                            "expected negative ledger reply, got: \(reply)")
+                } else {
+                    Issue.record("expected fast local follow-up reply, got \(fastFollowUp)")
+                }
+                // Also exercise the Jev follow-up classifier path to inspect the transmitted `sentSteps` ledger directly.
+                let followUp = await rig.run("did you click send?")
                 #expect(rig.reflexes.followUpCalls.get().last?.recent.sentSteps.isEmpty == true,
                         "plain Return in Gmail To must not log a Sent step")
                 if case .done(let reply?) = followUp {

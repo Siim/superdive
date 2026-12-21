@@ -1,12 +1,15 @@
 import Foundation
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
+import enum SuperdiveCore.Grammar
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.RequestOrigin
 import struct SuperdiveCore.ScribeConfig
 import enum SuperdiveCore.SpokenControl
+import enum SuperdiveCore.T3CodeVoiceCommand
 import enum SuperdiveCore.VoiceMode
+import enum SuperdiveCore.VoiceReplyCommand
 import enum SuperdiveCore.WakePhrase
 
 /// The voice session's decisions, as pure functions: what Talk does, what a committed utterance becomes, when the open
@@ -420,34 +423,79 @@ extension VoiceRouting {
         "not", "don't", "dont", "never", "nevermind", "else", "more", "again", "too", "either", "still", "yet",
         "it", "it's", "that", "that's", "this", "them", "those", "these", "there", "here",
         "same", "other", "another", "next", "previous", "second", "first", "last",
+        // Estonian
+        "ja", "ning", "tegelikult", "hoopis", "seda", "see", "sellele", "selle", "sinna", "seal", "siia", "neid",
     ]
 
+    private static let incompleteSingleTargetTokens: Set<String> = [
+        "the", "a", "an", "on", "at", "to", "my", "rakendus", "äpp", "nupp", "nuppu", "nupule",
+    ]
+
+    /// True when `sentence` is a complete, app-independent fast command (universal EN/ET shortcut, scroll direction,
+    /// explicit key chord, clear-drawings, voice-reply toggle, or quick non-freeform T3 status/list/interrupt command)
+    /// that can safely warm Jev's addressee check on a short 1–2 word steady partial.
+    static func isCompleteFastCommand(_ sentence: String) -> Bool {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if Grammar.isFastCommand(trimmed) { return true }
+        if VoiceReplyCommand.parse(trimmed) != nil { return true }
+        if let t3 = T3CodeVoiceCommand.parse(trimmed) {
+            switch t3 {
+            case .listThreads, .interruptThread, .threadStatus:
+                return true
+            case .sendToThread, .createThread, .openThread:
+                return false
+            }
+        }
+        return false
+    }
+
     /// Whether `sentence` is an independent single-action command (such as `"Open T3 Code"`, `"Click the Send button"`,
-    /// `"Scroll down"`, or `"Press command S"`) with no joining word, correction cue, or deictic reference to a prior
-    /// task — so if the previous task finished while Jev checked it, it runs as a fresh `.newTask` (taking the Grammar
-    /// fast path) instead of `.continueLast`.
+    /// `"Scroll down"`, `"Press command S"`, `"Ava Mail"`, or `"Kopeeri"`) with no joining word, correction cue, or
+    /// deictic reference to a prior task — so if the previous task finished while Jev checked it, it runs as a fresh
+    /// `.newTask` (taking the Grammar fast path) instead of `.continueLast`.
     static func isStandaloneCommand(_ sentence: String) -> Bool {
         guard !startsWithJoiningWord(sentence) else { return false }
+        if isCompleteFastCommand(sentence) { return true }
         let tokens = stripCommandFillers(words(sentence))
         guard !tokens.isEmpty else { return false }
         if tokens.contains(where: standaloneBlockers.contains) { return false }
-        if ["open", "launch", "start"].contains(tokens[0]), tokens.count >= 2 { return true }
+        if ["open", "launch", "start", "focus", "ava", "avada", "käivita", "käivitada"].contains(tokens[0]),
+           tokens.count >= 2,
+           !(tokens.count == 2 && incompleteSingleTargetTokens.contains(tokens[1])) {
+            return true
+        }
         if tokens.count >= 3,
            (tokens[0] == "switch" && tokens[1] == "to")
                || (tokens[0] == "bring" && tokens[1] == "up")
-               || (tokens[0] == "go" && tokens[1] == "to") {
+               || (tokens[0] == "go" && tokens[1] == "to")
+               || (tokens[0] == "back" && tokens[1] == "to")
+               || (tokens[0] == "return" && tokens[1] == "to")
+               || (tokens[0] == "lülitu" && tokens[1] == "rakendusele")
+               || (tokens[0] == "mine" && tokens[1] == "rakendusse")
+               || (tokens[0] == "too" && tokens[1] == "ette") {
             return true
         }
-        if ["click", "tap", "press", "hit", "push", "select"].contains(tokens[0]), tokens.count >= 2 { return true }
+        if ["click", "tap", "press", "hit", "push", "select", "pick", "choose",
+            "kliki", "klõpsa", "puuduta", "vajuta", "vali",
+            "topeltkliki", "topeltklõpsa", "paremkliki", "paremklõpsa"].contains(tokens[0]),
+           tokens.count >= 2,
+           !(tokens.count == 2 && incompleteSingleTargetTokens.contains(tokens[1])) {
+            return true
+        }
         if tokens.count >= 3, ["double", "right", "control"].contains(tokens[0]), ["click", "tap"].contains(tokens[1]) {
             return true
         }
-        if tokens[0] == "scroll", tokens.count >= 2,
-           ["up", "down", "left", "right", "top", "bottom"].contains(tokens[1])
-               || (tokens.count >= 3 && tokens[1] == "to" && ["top", "bottom"].contains(tokens[2])) {
+        if ["scroll", "keri", "skrolli"].contains(tokens[0]), tokens.count >= 2 {
+            if tokens[0] == "scroll" {
+                return ["up", "down", "left", "right", "top", "bottom"].contains(tokens[1])
+                    || (tokens.count >= 3 && tokens[1] == "to" && ["top", "bottom"].contains(tokens[2]))
+            }
             return true
         }
-        if tokens.count == 1, ["copy", "paste", "undo", "redo", "save", "cut", "quit", "escape"].contains(tokens[0]) {
+        if tokens.count == 1,
+           ["copy", "paste", "undo", "redo", "save", "cut", "quit", "escape",
+            "kopeeri", "kleebi", "lõika", "salvesta", "värskenda", "otsi"].contains(tokens[0]) {
             return true
         }
         return false
@@ -461,10 +509,13 @@ extension VoiceRouting {
             if slice.prefix(2).elementsEqual(["hey", "superdive"])
                 || slice.prefix(2).elementsEqual(["can", "you"])
                 || slice.prefix(2).elementsEqual(["could", "you"])
-                || slice.prefix(2).elementsEqual(["would", "you"]) {
+                || slice.prefix(2).elementsEqual(["would", "you"])
+                || slice.prefix(2).elementsEqual(["kas", "saad"])
+                || slice.prefix(2).elementsEqual(["kas", "saaksid"]) {
                 slice = slice.dropFirst(2)
                 changed = true
-            } else if let first = slice.first, ["superdive", "please", "ok", "okay", "now"].contains(first) {
+            } else if let first = slice.first,
+                      ["superdive", "please", "ok", "okay", "now", "palun", "okei", "kuule", "nüüd"].contains(first) {
                 slice = slice.dropFirst()
                 changed = true
             }

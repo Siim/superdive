@@ -139,8 +139,9 @@ enum PointCommand {
             service.lookPixels = look
         }
         let services = Services(service: service, jevKey: DevKeys.jev, groqKey: DevKeys.groq)
+        async let warmed = services.warmUp()
         try await services.eyes.start()
-        await services.warmUp()
+        _ = await warmed
         var totals: [Double] = []
         var found = false
         for run in 1...runs {
@@ -408,8 +409,9 @@ enum RunCommand {
         }
         interrupt.resume()
 
+        async let warmed = services.warmUp()
         try await services.eyes.start()
-        await services.warmUp()
+        _ = await warmed
         if options.flags["takeover"] == "off" {
             print("note: takeover is off for this run")
         } else {
@@ -513,8 +515,9 @@ enum BenchCommand {
     static func run(_ options: Options) async throws {
         let samples = max(2, options.int("samples", default: 10))
         let services = Services(jevKey: DevKeys.jev, groqKey: DevKeys.groq)
+        async let warmed = services.warmUp()
         try await services.eyes.start()
-        await services.warmUp()
+        _ = await warmed
         try await Task.sleep(for: .seconds(3))
         let capture = services.eyes.stats()
         print("capture  \(f(capture.fps, 1)) fps over 3 s, \(capture.framesDropped) dropped")

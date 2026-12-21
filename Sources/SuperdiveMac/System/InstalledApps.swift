@@ -51,13 +51,26 @@ public final class InstalledApps: AppCatalog, Sendable {
     private struct CacheState: Sendable {
         var snapshot: Cache?
         var generation: UInt64 = 0
+        var revalidating = false
     }
 
+    internal typealias CatalogScanner = @Sendable (_ limit: Int) -> (names: [String], urls: [String: URL])
+
+    private static let refreshQueue = DispatchQueue(label: "com.superdive.installed-apps.refresh", qos: .utility)
+
     private let cache = Mutex<CacheState>(CacheState())
+    private let scanner: CatalogScanner
 
     public init(limit: Int = 254, ttl: Duration = .seconds(60)) {
         self.limit = limit
         self.ttl = ttl
+        self.scanner = Self.defaultScan
+    }
+
+    internal init(limit: Int = 254, ttl: Duration = .seconds(60), scanner: @escaping CatalogScanner) {
+        self.limit = limit
+        self.ttl = ttl
+        self.scanner = scanner
     }
 
     public func appNames() async -> [String] {
@@ -107,7 +120,7 @@ public final class InstalledApps: AppCatalog, Sendable {
             return nil
         }
         // Cache miss on an older snapshot: rescan once and refresh cache so newly installed apps are discovered immediately.
-        return refresh().urls[key]
+        return refreshCache().urls[key]
     }
 
     /// Drops the cache so the next call rescans.
@@ -115,23 +128,61 @@ public final class InstalledApps: AppCatalog, Sendable {
         cache.withLock {
             $0.snapshot = nil
             $0.generation &+= 1
+            $0.revalidating = false
         }
+    }
+
+    /// Synchronously rescans installed and running apps, updates the cache, and returns the fresh app names.
+    @discardableResult
+    public func refresh() -> [String] {
+        refreshCache(at: ContinuousClock.now, expectedGeneration: nil).names
     }
 
     private func currentSnapshot() -> (cache: Cache, freshlyScanned: Bool) {
         let now = ContinuousClock.now
-        let (cached, generation) = cache.withLock { ($0.snapshot, $0.generation) }
-        if let cached, now - cached.at < ttl {
+        let decision = cache.withLock { state -> (cached: Cache?, generation: UInt64, triggerBackgroundRefresh: Bool) in
+            guard let cached = state.snapshot else {
+                return (nil, state.generation, false)
+            }
+            if now - cached.at < ttl {
+                return (cached, state.generation, false)
+            }
+            if !state.revalidating {
+                state.revalidating = true
+                return (cached, state.generation, true)
+            }
+            return (cached, state.generation, false)
+        }
+        if let cached = decision.cached {
+            if decision.triggerBackgroundRefresh {
+                let expectedGeneration = decision.generation
+                Self.refreshQueue.async { [self] in
+                    _ = self.refreshCache(at: ContinuousClock.now, expectedGeneration: expectedGeneration)
+                }
+            }
             return (cached, false)
         }
-        return (refresh(at: now, expectedGeneration: generation), true)
+        return (refreshCache(at: now, expectedGeneration: decision.generation), true)
     }
 
-    private func refresh(
+    private func refreshCache(
         at now: ContinuousClock.Instant = ContinuousClock.now,
         expectedGeneration: UInt64? = nil
     ) -> Cache {
         let generation = expectedGeneration ?? cache.withLock { $0.generation }
+        let scanned = scanner(limit)
+        let searchIndex = AppSearchIndex(names: scanned.names)
+        let fresh = Cache(names: scanned.names, urls: scanned.urls, searchIndex: searchIndex, at: now)
+        cache.withLock { state in
+            if state.generation == generation {
+                state.snapshot = fresh
+                state.revalidating = false
+            }
+        }
+        return fresh
+    }
+
+    private static func defaultScan(limit: Int) -> (names: [String], urls: [String: URL]) {
         let userScan = Self.scanFoldersDetailed(Self.userSearchFolders, excluding: Self.systemSearchFolders)
         let systemScan = Self.scanFoldersDetailed(Self.systemSearchFolders)
 
@@ -155,15 +206,7 @@ public final class InstalledApps: AppCatalog, Sendable {
         for (key, url) in systemScan.urls where allURLs[key] == nil {
             allURLs[key] = url
         }
-
-        let searchIndex = AppSearchIndex(names: names)
-        let fresh = Cache(names: names, urls: allURLs, searchIndex: searchIndex, at: now)
-        cache.withLock { state in
-            if state.generation == generation {
-                state.snapshot = fresh
-            }
-        }
-        return fresh
+        return (names, allURLs)
     }
 
     /// Running names first (in the given order), then installed names alphabetically; deduped, capped.

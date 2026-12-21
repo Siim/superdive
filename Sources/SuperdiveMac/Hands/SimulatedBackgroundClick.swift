@@ -96,7 +96,7 @@ public struct LivePrivateClickPoster: PrivateClickPoster {
         to target: TargetWindow,
         at point: CGPoint,
         windowOrigin: CGPoint,
-        hold: Duration = .milliseconds(40),
+        hold: Duration = SimulatedBackgroundClick.defaultClickHold,
         mayPost: @escaping @Sendable () async -> Bool
     ) async -> Bool {
         guard let setWindowLocation else { return false }
@@ -179,7 +179,7 @@ public struct FixtureSelfTestRunner: SelfTestRunner {
     public init(
         fixturePath: String? = nil,
         executable: URL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath(),
-        clickHold: Duration = .milliseconds(40),
+        clickHold: Duration = SimulatedBackgroundClick.defaultClickHold,
         responseTimeout: Duration = .seconds(1),
         settleDuration: Duration = .milliseconds(100)
     ) {
@@ -467,20 +467,21 @@ public struct WindowEyesChangeObserver: ChangeObserver {
     }
 
     public func captureBaseline(for target: TargetWindow, region: CGRect?) async -> ClickBaseline? {
-        let sequence = await captureFrameSequence()
-        let ax = await captureAXFingerprint()
-        guard sequence != nil || ax != nil else { return nil }
-        return ClickBaseline(frameSequence: sequence, axFingerprint: ax, capturedAt: .now)
+        async let sequence = captureFrameSequence()
+        async let ax = captureAXFingerprint()
+        let (capturedSequence, capturedAX) = await (sequence, ax)
+        guard capturedSequence != nil || capturedAX != nil else { return nil }
+        return ClickBaseline(frameSequence: capturedSequence, axFingerprint: capturedAX, capturedAt: .now)
     }
 
     public func hasObservedChange(for target: TargetWindow, region: CGRect?, since baseline: ClickBaseline) async -> Bool {
+        if let beforeAX = baseline.axFingerprint, let afterAX = await captureAXFingerprint(), afterAX != beforeAX {
+            return true
+        }
         if let sequence = baseline.frameSequence {
             if await hasVisualChange(in: region, since: sequence) {
                 return true
             }
-        }
-        if let beforeAX = baseline.axFingerprint, let afterAX = await captureAXFingerprint(), afterAX != beforeAX {
-            return true
         }
         return false
     }
@@ -577,11 +578,11 @@ public struct SimulatedBackgroundClickRequest: Sendable, Equatable {
 /// - `SimulatedBackgroundClickSelfTest` runtime symbol + fixture gate (cached per session; failures latch disabled).
 /// - Swallowed-click verification within 100 ms after mouse-up (no observable change -> throws `NeedsForeground`).
 public final class SimulatedBackgroundClick: Sendable {
-    public static let defaultClickHold: Duration = .milliseconds(40)
+    public static let defaultClickHold: Duration = .milliseconds(20)
     public static let defaultVerificationWindow: Duration = .milliseconds(100)
-    public static let defaultVerificationPollInterval: Duration = .milliseconds(20)
+    public static let defaultVerificationPollInterval: Duration = .milliseconds(10)
     public static let defaultModifierWaitTimeout: Duration = .milliseconds(500)
-    public static let defaultModifierPollInterval: Duration = .milliseconds(15)
+    public static let defaultModifierPollInterval: Duration = .milliseconds(5)
 
     /// Modifier flags that affect how inactive AppKit windows interpret posted events (Safety rule 8).
     private static let heldModifierMask: CGEventFlags = [

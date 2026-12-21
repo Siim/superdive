@@ -58,6 +58,9 @@ final class Listener {
     @ObservationIgnored var onWordsLost: () -> Void = {}
     /// The first words of this Talk arrived (the first partial with text).
     @ObservationIgnored var onFirstWords: () -> Void = {}
+    /// Local VAD detected speech onset (`.armed -> .streaming`) or Push-to-Talk started, 400–700 ms before the user
+    /// finishes speaking, so the session can prewarm the Brain spare, Jev TLS, and ElevenLabs TTS early.
+    @ObservationIgnored var onSpeechStart: (() -> Void)?
     /// A partial that held still for 250 ms while no task ran: worth planning ahead.
     @ObservationIgnored var onSteady: (String) -> Void = { _ in }
     /// Live speech contradicted the partial previously handed to `onSteady`: drop any plan made ahead immediately.
@@ -120,9 +123,15 @@ final class Listener {
             }
         }
         Task { [weak self, ears] in
+            var previous: MicActivity = .off
             for await activity in ears.activity {
                 guard let self else { return }
+                let transitionedToStreaming = previous == .armed && activity == .streaming
+                previous = activity
                 self.streaming = activity == .streaming
+                if transitionedToStreaming {
+                    self.onSpeechStart?()
+                }
             }
         }
         Task { [weak self, ears] in
@@ -183,6 +192,10 @@ final class Listener {
         micLevel = 0
         lastAddressed = .now
         syncSoundTriggers()
+        OutputRouteReader.warmMicHolders()
+        if !sessionMode.staysOpen {
+            onSpeechStart?()
+        }
         let mode = sessionMode
         Task { await listen(id, mode: mode) }
         return nil
@@ -276,7 +289,7 @@ final class Listener {
             let keyterms = ScribeCodec.speechKeyterms(apps: await apps.appNames())
             // Stopped or replaced meanwhile: a late `listen` would replace the newer session in Ears.
             guard state.session == id, state.micLive else { return }
-            stream = try await ears.listen(keyterms: keyterms)
+            stream = try await ears.listen(keyterms: keyterms, preconnect: true)
         } catch {
             return end(state.ended(id, error: error))
         }

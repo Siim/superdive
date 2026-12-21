@@ -1,6 +1,8 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import SuperdiveCore
+import SwiftUI
 import Testing
 
 @Suite struct AppSubtitleTests {
@@ -281,5 +283,98 @@ import Testing
         let maxed = OnScreenTextStyle(fontSize: OnScreenTextStyle.maxFontSize)
         #expect(maxed.subtitleFontSize == OnScreenTextStyle.maxSubtitleFontSize)
         #expect(maxed.subtitleFontSize == 44)
+    }
+
+    // MARK: - SubtitleBannerView Liquid Glass, Custom Style & Increase Contrast Rendering
+
+    @MainActor
+    @Test func subtitleBannerRendersDefaultLiquidGlassCustomStyleAndIncreaseContrast() throws {
+        let display = CGRect(x: 0, y: 0, width: 600, height: 280)
+        let subtitle = OverlayModel.Subtitle(
+            id: 1,
+            text: "Opening Safari and loading your document.",
+            kind: .reply,
+            speaking: false,
+            shown: true
+        )
+
+        let defaultRep = try render(SubtitleBannerView(
+            subtitle: subtitle,
+            textStyle: OnScreenTextStyle(),
+            display: display,
+            reduceMotionOverride: true,
+            increasedContrastOverride: false
+        ))
+        let contrastRep = try render(SubtitleBannerView(
+            subtitle: subtitle,
+            textStyle: OnScreenTextStyle(),
+            display: display,
+            reduceMotionOverride: true,
+            increasedContrastOverride: true
+        ))
+        let customStyle = OnScreenTextStyle(textColor: .yellow, backgroundColor: .black, fontSize: 22)
+        let customRep = try render(SubtitleBannerView(
+            subtitle: subtitle,
+            textStyle: customStyle,
+            display: display,
+            reduceMotionOverride: true,
+            increasedContrastOverride: false
+        ))
+
+        let topBand = CGRect(x: 0, y: 0, width: 600, height: 80)
+        let pillBand = CGRect(x: 40, y: 110, width: 520, height: 110)
+
+        // Pill stays anchored above bottomMargin and never paints the top area.
+        #expect(opaquePixels(in: defaultRep, rect: topBand) == 0)
+        #expect(opaquePixels(in: defaultRep, rect: pillBand) > 500)
+        #expect(opaquePixels(in: contrastRep, rect: pillBand) > 500)
+        #expect(opaquePixels(in: customRep, rect: pillBand) > 500)
+
+        // Default Liquid Glass pill is translucent (~80% fill), while Increase Contrast and custom solid styles fill opaquely.
+        let defaultSolid = opaquePixels(in: defaultRep, rect: pillBand, threshold: 245)
+        let contrastSolid = opaquePixels(in: contrastRep, rect: pillBand, threshold: 245)
+        let customSolid = opaquePixels(in: customRep, rect: pillBand, threshold: 245)
+        #expect(contrastSolid > defaultSolid, "Increase Contrast should use an opaque pill fill (\(contrastSolid) vs \(defaultSolid))")
+        #expect(customSolid > defaultSolid, "Custom WCAG AA background should use an opaque solid fill (\(customSolid) vs \(defaultSolid))")
+    }
+
+    @MainActor
+    private func render<V: View>(_ view: V) throws -> NSBitmapImageRep {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        var cgImage: CGImage?
+        renderer.render { size, draw in
+            let width = max(1, Int(size.width.rounded(.up)))
+            let height = max(1, Int(size.height.rounded(.up)))
+            guard let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return }
+            context.clear(CGRect(origin: .zero, size: CGSize(width: width, height: height)))
+            draw(context)
+            cgImage = context.makeImage()
+        }
+        return NSBitmapImageRep(cgImage: try #require(cgImage, "ImageRenderer produced no image"))
+    }
+
+    private func opaquePixels(in rep: NSBitmapImageRep, rect: CGRect, threshold: UInt8 = 0) -> Int {
+        let minX = max(0, Int(rect.minX.rounded(.down)))
+        let maxX = min(rep.pixelsWide, Int(rect.maxX.rounded(.up)))
+        let minY = max(0, Int(rect.minY.rounded(.down)))
+        let maxY = min(rep.pixelsHigh, Int(rect.maxY.rounded(.up)))
+        guard minX < maxX, minY < maxY else { return 0 }
+        var count = 0
+        for y in minY..<maxY {
+            for x in minX..<maxX {
+                let alpha = UInt8(((rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) * 255).rounded())
+                if alpha > threshold { count += 1 }
+            }
+        }
+        return count
     }
 }

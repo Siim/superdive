@@ -105,28 +105,33 @@ enum AntigravityACPProtocol {
         ])
     }
 
-    /// Multimodal ACP `session/prompt` request with text and optional inline JPEG/PNG screenshot block.
+    /// Multimodal ACP `session/prompt` request with text and optional inline JPEG/PNG screenshot block, assembled
+    /// directly into a single pre-sized buffer without an intermediate base64 `String` or JSON-escaping scan.
     static func promptRequest(id: Int, sessionID: String, text: String,
                               image: (data: Data, mimeType: String)? = nil) -> Data {
-        var blocks: [[String: Any]] = [
-            ["type": "text", "text": text],
-        ]
-        if let image, !image.data.isEmpty {
-            blocks.append([
-                "type": "image",
-                "data": image.data.base64EncodedString(),
-                "mimeType": image.mimeType,
-            ])
+        let base64: Data? = if let image, !image.data.isEmpty {
+            image.data.base64EncodedData()
+        } else {
+            nil
         }
-        return encodeLine([
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/prompt",
-            "params": [
-                "sessionId": sessionID,
-                "prompt": blocks,
-            ] as [String: Any],
-        ])
+        var data = Data()
+        data.reserveCapacity(160 + sessionID.utf8.count + text.utf8.count + (base64?.count ?? 0) + (image?.mimeType.utf8.count ?? 0))
+        data.append(contentsOf: #"{"jsonrpc":"2.0","id":"#.utf8)
+        data.append(contentsOf: String(id).utf8)
+        data.append(contentsOf: #","method":"session/prompt","params":{"sessionId":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: sessionID, to: &data)
+        data.append(contentsOf: #"","prompt":[{"type":"text","text":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: text, to: &data)
+        data.append(contentsOf: #""}"#.utf8)
+        if let image, let base64 {
+            data.append(contentsOf: #",{"type":"image","data":""#.utf8)
+            data.append(base64)
+            data.append(contentsOf: #"","mimeType":""#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: image.mimeType, to: &data)
+            data.append(contentsOf: #""}"#.utf8)
+        }
+        data.append(contentsOf: "]}}\n".utf8)
+        return data
     }
 
     static func cancelNotification(sessionID: String) -> Data {
@@ -151,8 +156,21 @@ enum AntigravityACPProtocol {
         ])
     }
 
+    static func parseMessage(_ line: String) -> AntigravityACPMessage {
+        BrainStreamIO.withUTF8Bytes(line) { bytes in
+            parseMessageUTF8(bytes)
+        }
+    }
+
     static func parseMessage(_ data: Data) -> AntigravityACPMessage {
-        guard let object = HarnessJSON.objectAllowingLoneSurrogates(String(decoding: data, as: UTF8.self)) else {
+        data.withUnsafeBytes { raw in
+            parseMessageUTF8(raw.bindMemory(to: UInt8.self))
+        }
+    }
+
+    private static func parseMessageUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> AntigravityACPMessage {
+        guard !bytes.isEmpty,
+              let object = BrainStreamIO.jsonObjectAllowingLoneSurrogates(from: bytes) else {
             return .ignored
         }
 
@@ -407,7 +425,7 @@ public actor AntigravityACPServer {
         if let process { letGo(process, end: .shutdown) }
     }
 
-    func startSession(model: String, effort: String) async throws -> (id: String, events: AsyncStream<AntigravityACPEvent>) {
+    func startSession(model: String, effort: String) async throws -> (id: String, events: AsyncStream<AntigravityACPEvent>, supportsImages: Bool) {
         try await ready()
         guard let cwd = workspace?.cwd.path else { throw AntigravityACPError.unavailable }
         let generation = self.generation
@@ -435,7 +453,7 @@ public actor AntigravityACPServer {
         try Task.checkCancellation()
         let (events, sink) = AsyncStream.makeStream(of: AntigravityACPEvent.self)
         sessions[sessionID] = sink
-        return (sessionID, events)
+        return (sessionID, events, supportsImages)
     }
 
     private func applyModel(sessionID: String, model: String) async throws {
@@ -503,7 +521,7 @@ public actor AntigravityACPServer {
         if let stale = process { letGo(stale, end: .died(stderr: recentStderr(stale))) }
         let environment = await runner.environment()
         if Task.isCancelled { throw AntigravityACPError.unavailable }
-        let workspace = try HarnessWorkspace.make()
+        let workspace = try HarnessWorkspace.makeStable(named: "antigravity-acp")
         let process: any RunningProcess
         do {
             process = try await runner.start(ProcessRequest(
@@ -628,7 +646,7 @@ public actor AntigravityACPServer {
 
     private func receive(_ line: String, generation: Int) {
         guard generation == self.generation else { return }
-        switch AntigravityACPProtocol.parseMessage(Data(line.utf8)) {
+        switch AntigravityACPProtocol.parseMessage(line) {
         case .response(let id, let result):
             if let process { stderrMark = process.stderrCount }
             settle(id, .success(result))
@@ -748,12 +766,15 @@ public actor AntigravityACPSession: BrainSession {
     private let server: AntigravityACPServer
     private let events: AsyncStream<AntigravityACPEvent>
     private let telemetrySink: AsyncStream<BrainTelemetry>.Continuation
+    private let supportsImages: Bool
     private let timeout: Duration
     /// How long an interrupted turn may take to report completion before this session closes.
     nonisolated let interruptTimeout: Duration
     private let settleTimeout: Duration
     private let maxSteps: Int
     private let imageMaxSide: Int
+    /// Default effort for turns on this session; updatable before Turn 1 when a warm spare is adopted for another effort.
+    private var defaultEffort: String
     private var reader: Task<Void, Never>?
     /// The turn currently running on this ACP session: `session/prompt` sent and `promptCompleted`/`promptFailed` not
     /// yet seen. Stays active after consumer end/failure/drop/supersede to absorb trailing events.
@@ -766,6 +787,7 @@ public actor AntigravityACPSession: BrainSession {
     private var sentHistoryCount = 0
     private var sentHeard: String?
     private var sentRouteContext: RouteContext?
+    private var sentInstalledApps: [String] = []
     private var recordedTurnUsages: [Int: BrainUsage] = [:]
     /// `begin` and `drainTelemetry` waiting for the current turn's `promptCompleted`/`promptFailed`.
     private var waiters: [Int: CheckedContinuation<Void, Never>] = [:]
@@ -832,15 +854,17 @@ public actor AntigravityACPSession: BrainSession {
     }
 
     init(server: AntigravityACPServer, sessionID: String, events: AsyncStream<AntigravityACPEvent>,
-         model: String, effort: String, timeout: Duration,
+         model: String, effort: String, supportsImages: Bool = true, timeout: Duration,
          interruptTimeout: Duration? = nil, settleTimeout: Duration = .seconds(2),
-         maxSteps: Int, imageMaxSide: Int = 1024) {
+         maxSteps: Int, imageMaxSide: Int = BrainImage.replanMaxSide) {
         self.server = server
         self.events = events
         self.sessionID = sessionID
         self.model = model
         self.effort = effort
+        self.defaultEffort = effort
         self.currentEffort = effort
+        self.supportsImages = supportsImages
         self.timeout = timeout
         self.interruptTimeout = interruptTimeout ?? min(timeout, .seconds(15))
         self.settleTimeout = settleTimeout
@@ -893,6 +917,12 @@ public actor AntigravityACPSession: BrainSession {
     public var turnsSentCount: Int { turnsSent }
 
     func markUsedWarmSpare() { usedWarmSpare = true }
+
+    /// Updates the session's default effort before Turn 1 when a warm spare is adopted for another effort.
+    func setDefaultEffort(_ value: String) {
+        guard turnsSent == 0 else { return }
+        defaultEffort = value
+    }
 
     /// Whether a turn is still running on this session, including a dropped or ended one awaiting completion.
     var isTurnRunning: Bool { current != nil }
@@ -951,6 +981,10 @@ public actor AntigravityACPSession: BrainSession {
                 shouldCancel = true
             }
         }
+        sentTask = nil
+        sentHeard = nil
+        sentRouteContext = nil
+        sentInstalledApps.removeAll(keepingCapacity: false)
         wake()
         reader?.cancel()
         reader = nil
@@ -965,58 +999,23 @@ public actor AntigravityACPSession: BrainSession {
 
     // MARK: - Turn lifecycle
 
-    private func begin(_ pending: PendingTurn) async {
-        // Dropped before it started: nothing to send, and its `.abandon` finds nothing to cancel.
-        if pending.handle.dropped { return }
-        let continuation = pending.continuation
-        if let refusal = refusal() {
-            continuation.finish(throwing: refusal)
-            return
-        }
-        startReading()
+    private struct PreparedTurn {
+        let promptText: String
+        let image: (data: Data, mimeType: String, size: CGSize)?
+        let task: String
+        let historyCount: Int
+        let heard: String?
+        let routeContext: RouteContext?
+        let installedApps: [String]?
+    }
 
-        if let older = current {
-            finish(older, throwing: CancellationError())
-            await settle(older)
-            if let refusal = refusal() {
-                continuation.finish(throwing: refusal)
-                return
-            }
-            if pending.handle.dropped { return }
-        }
-
-        let request = pending.request
-        let targetEffort = request.effort.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
-        if !targetEffort.isEmpty, targetEffort != currentEffort {
-            do {
-                if try await server.setConfigOption(sessionID: sessionID, configID: "thought_level", value: targetEffort) {
-                    currentEffort = targetEffort
-                }
-            } catch {
-                if pending.handle.dropped { return }
-                continuation.finish(throwing: Self.classifyACPError(error, model: model))
-                return
-            }
-            if let refusal = refusal() {
-                continuation.finish(throwing: refusal)
-                return
-            }
-            if pending.handle.dropped { return }
-        }
-
-        let supportsImages = await server.supportsImages
-        if let refusal = refusal() {
-            continuation.finish(throwing: refusal)
-            return
-        }
-        if pending.handle.dropped { return }
-
+    private func prepareTurn(for request: BrainRequest) -> PreparedTurn {
         let isFirst = sentTask == nil
         let fitted: (data: Data, mimeType: String, size: CGSize)? = if supportsImages,
                                                                        let frame = request.observation?.frame,
                                                                        !frame.image.isEmpty {
             {
-                let maxSide = (isFirst || request.sharpLook) ? imageMaxSide : BrainImage.replanMaxSide
+                let maxSide = request.sharpLook ? 1024 : imageMaxSide
                 let image = BrainImage.fitted(frame, maxSide: maxSide)
                 return (image.data, image.format.mimeType, image.size)
             }()
@@ -1028,6 +1027,9 @@ public actor AntigravityACPSession: BrainSession {
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
         let routeChanged = request.routeContext != nil && request.routeContext != sentRouteContext
         let taskChanged = request.isFollowUpTask || (sentTask != nil && sentTask != request.task)
+        let includeInstalledApps = request.isFollowUpTask
+            && !request.installedApps.isEmpty
+            && request.installedApps != sentInstalledApps
 
         let promptText: String
         if isFirst {
@@ -1048,24 +1050,84 @@ public actor AntigravityACPSession: BrainSession {
                 taskChanged: taskChanged,
                 screenshotAttached: fitted != nil,
                 imageSize: fitted?.size,
-                routeContext: routeChanged ? request.routeContext : nil
+                routeContext: routeChanged ? request.routeContext : nil,
+                includeInstalledApps: includeInstalledApps
             )
         }
 
-        sentTask = request.task
-        sentHistoryCount = request.history.count
-        if isFirst {
-            if let heard, !heard.isEmpty { sentHeard = heard }
-            if let route = request.routeContext { sentRouteContext = route }
-        } else {
-            if heardChanged, let heard { sentHeard = heard }
-            if routeChanged, let route = request.routeContext { sentRouteContext = route }
+        return PreparedTurn(
+            promptText: promptText,
+            image: fitted,
+            task: request.task,
+            historyCount: request.history.count,
+            heard: isFirst ? (heard?.isEmpty == false ? heard : nil) : (heardChanged ? heard : nil),
+            routeContext: (isFirst || routeChanged) ? request.routeContext : nil,
+            installedApps: (isFirst || includeInstalledApps) ? request.installedApps : nil
+        )
+    }
+
+    private func begin(_ pending: PendingTurn) async {
+        // Dropped before it started: nothing to send, and its `.abandon` finds nothing to cancel.
+        if pending.handle.dropped { return }
+        let continuation = pending.continuation
+        if let refusal = refusal() {
+            continuation.finish(throwing: refusal)
+            return
         }
+        startReading()
+
+        let prepared: PreparedTurn
+        if let older = current {
+            finish(older, throwing: CancellationError())
+            if !older.ended {
+                await interrupt(older)
+            }
+            if let refusal = refusal() {
+                continuation.finish(throwing: refusal)
+                return
+            }
+            if pending.handle.dropped { return }
+            // Overlap screenshot fitting and prompt assembly while waiting for the older turn to settle.
+            prepared = prepareTurn(for: pending.request)
+            await settle(older)
+            if let refusal = refusal() {
+                continuation.finish(throwing: refusal)
+                return
+            }
+            if pending.handle.dropped { return }
+        } else {
+            prepared = prepareTurn(for: pending.request)
+        }
+
+        let request = pending.request
+        let targetEffort = request.effort.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? defaultEffort
+        if !targetEffort.isEmpty, targetEffort != currentEffort {
+            do {
+                if try await server.setConfigOption(sessionID: sessionID, configID: "thought_level", value: targetEffort) {
+                    currentEffort = targetEffort
+                }
+            } catch {
+                if pending.handle.dropped { return }
+                continuation.finish(throwing: Self.classifyACPError(error, model: model))
+                return
+            }
+            if let refusal = refusal() {
+                continuation.finish(throwing: refusal)
+                return
+            }
+            if pending.handle.dropped { return }
+        }
+
+        sentTask = prepared.task
+        sentHistoryCount = prepared.historyCount
+        if let heard = prepared.heard { sentHeard = heard }
+        if let route = prepared.routeContext { sentRouteContext = route }
+        if let installedApps = prepared.installedApps { sentInstalledApps = installedApps }
 
         turnNumbers += 1
         turnsSent += 1
         let turnNumber = turnNumbers
-        let turn = Turn(number: turnNumber, handle: pending.handle, continuation: continuation, imageSize: fitted?.size)
+        let turn = Turn(number: turnNumber, handle: pending.handle, continuation: continuation, imageSize: prepared.image?.size)
         current = turn
         let turnTimeout = timeout
         turn.timer = Task { [weak self] in
@@ -1075,8 +1137,8 @@ public actor AntigravityACPSession: BrainSession {
 
         await server.sendPrompt(
             sessionID: sessionID,
-            text: promptText,
-            image: fitted.map { ($0.data, $0.mimeType) }
+            text: prepared.promptText,
+            image: prepared.image.map { ($0.data, $0.mimeType) }
         )
     }
 
@@ -1220,6 +1282,10 @@ public actor AntigravityACPSession: BrainSession {
                 finish(turn, throwing: refusal() ?? CancellationError())
             }
             current = nil
+            sentTask = nil
+            sentHeard = nil
+            sentRouteContext = nil
+            sentInstalledApps.removeAll(keepingCapacity: false)
             wake()
             telemetrySink.finish()
         }
@@ -1232,6 +1298,10 @@ public actor AntigravityACPSession: BrainSession {
             finish(turn, throwing: refusal() ?? SuperdiveError.brain("Antigravity ACP stream ended."))
         }
         current = nil
+        sentTask = nil
+        sentHeard = nil
+        sentRouteContext = nil
+        sentInstalledApps.removeAll(keepingCapacity: false)
         wake()
         telemetrySink.finish()
     }

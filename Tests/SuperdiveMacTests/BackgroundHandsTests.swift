@@ -881,6 +881,71 @@ private struct Harness: @unchecked Sendable {
         #expect(h.calculator.tree.calls.isEmpty)
         #expect(h.poster.events.isEmpty)
     }
+
+    @Test func actionMoveIsSafeNoOpWithZeroAXCallsAndZeroPostedEvents() async throws {
+        let h = Harness()
+        h.calculator.tree.resetCalls()
+        try await h.hands.perform(.move(to: CGPoint(x: 200, y: 700)))
+        #expect(h.calculator.tree.calls.isEmpty)
+        #expect(h.poster.events.isEmpty)
+    }
+
+    @Test func defaultConfigMatchesTightenedBackgroundTimings() {
+        let config = BackgroundHands.Config()
+        #expect(config.keyGap == .milliseconds(3))
+        #expect(config.keyHold == .milliseconds(1))
+        #expect(config.focusPollInterval == .milliseconds(5))
+        #expect(config.postActionFocusWindow == .milliseconds(12))
+        #expect(config.keyVerifyTimeout == .milliseconds(50))
+    }
+
+    @Test func focusSkipsPostActionFocusWindowWhenAlreadyFocused() async throws {
+        let h = Harness(config: Harness.fastConfig(postActionFocusWindow: .milliseconds(250)))
+        let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
+                                          frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "already")
+        h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
+        let uiField = try #require(await h.scoped.element(identifier: "already"))
+        h.calculator.tree.resetCalls()
+
+        let started = ContinuousClock.now
+        try await h.hands.focus(uiField)
+        let elapsed = started.duration(to: .now)
+        #expect(elapsed < .milliseconds(180), "already-focused field skips postActionFocusWindow sleep (\(elapsed))")
+        #expect(h.calculator.tree.writtenAttributes.isEmpty)
+    }
+
+    @Test func postKeysThrottlesAXUserPIDsWhileStillCheckingAtomicFrontmostPerCharacter() async throws {
+        let tracker = FrontmostPIDTracker(center: NotificationCenter(), initialPID: 77)
+        let axUserPIDReads = Mutex(0)
+        let h = Harness(
+            frontmostTracker: tracker,
+            userPIDs: {
+                axUserPIDReads.withLock { $0 += 1 }
+                return [77]
+            }
+        )
+        let field = h.calculator.tree.add("AXTextField", parent: h.calculator.window,
+                                          frame: CGRect(x: 170, y: 470, width: 150, height: 24), identifier: "f")
+        h.calculator.tree.set(h.calculator.tree.app, AX.focusedUIElement, field)
+
+        // 16-char burst: pre-loop check (1) + char 8 (2) = 2 AX userPIDs reads (well below 16+).
+        try await h.hands.postKeys(text: "abcdefghijklmnop")
+        #expect(h.poster.keyDowns.count == 16)
+        let reads = axUserPIDReads.withLock { $0 }
+        #expect(reads >= 1 && reads <= 4, "throttled AX userPIDs reads across 16 chars, saw \(reads)")
+
+        // Atomic tracker flip on char 2 still stops immediately before char 3!
+        h.poster.reset()
+        h.poster.onPost.withLock {
+            $0 = { count, _ in
+                if count == 4 { tracker.record(FakeCalculator.pid) }
+            }
+        }
+        await #expect(throws: ActionInterrupted(partial: true)) {
+            try await h.hands.postKeys(text: "hello")
+        }
+        #expect(h.poster.keyDowns.map(\.text) == ["h", "e"])
+    }
 }
 
 // MARK: - Safety rules 1–11 tests

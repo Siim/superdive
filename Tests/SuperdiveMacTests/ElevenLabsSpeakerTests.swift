@@ -13,6 +13,8 @@ private struct RecordedTTSRequest: Sendable {
     let modelID: String?
     let languageCode: String?
     let text: String?
+    let previousText: String?
+    let nextText: String?
     let accept: String?
     let apiKey: String?
 
@@ -31,10 +33,14 @@ private struct RecordedTTSRequest: Sendable {
             self.modelID = object["model_id"] as? String
             self.languageCode = object["language_code"] as? String
             self.text = object["text"] as? String
+            self.previousText = object["previous_text"] as? String
+            self.nextText = object["next_text"] as? String
         } else {
             self.modelID = nil
             self.languageCode = nil
             self.text = nil
+            self.previousText = nil
+            self.nextText = nil
         }
     }
 }
@@ -125,6 +131,94 @@ private actor FakeSpeechAudioSink: SpeechAudioSink {
         let waiter = holdWaiter
         holdWaiter = nil
         waiter?.resume()
+    }
+}
+
+private final class FakePCMPlayerSession: PCMPlayerSession, @unchecked Sendable {
+    private struct State {
+        var prebuffer: LiveSpeechAudioSink.PrebufferState
+        var playCalls = 0
+        var startPlaybackIfNeededCalls = 0
+        var stopCalls = 0
+        var queuedCallbacks: [@Sendable () -> Void] = []
+        var failStartPlayback = false
+    }
+
+    private let format: AVAudioFormat
+    private let state: Mutex<State>
+
+    init(
+        sampleRate: Double,
+        thresholdFrames: AVAudioFrameCount = LiveSpeechAudioSink.prebufferFrames,
+        failStartPlayback: Bool = false
+    ) {
+        self.format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        )!
+        self.state = Mutex(State(
+            prebuffer: LiveSpeechAudioSink.PrebufferState(thresholdFrames: thresholdFrames),
+            failStartPlayback: failStartPlayback
+        ))
+    }
+
+    var playbackStarted: Bool { state.withLock { $0.prebuffer.playbackStarted } }
+    var queuedFrames: AVAudioFrameCount { state.withLock { $0.prebuffer.queuedFrames } }
+    var playCalls: Int { state.withLock { $0.playCalls } }
+    var startPlaybackIfNeededCalls: Int { state.withLock { $0.startPlaybackIfNeededCalls } }
+    var stopCalls: Int { state.withLock { $0.stopCalls } }
+    var pendingCallbackCount: Int { state.withLock { $0.queuedCallbacks.count } }
+
+    func borrowBuffer(frameCount: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(frameCount, 2400))
+        buffer?.frameLength = frameCount
+        return buffer
+    }
+
+    func recycleBuffer(_ buffer: AVAudioPCMBuffer) {}
+
+    func enqueue(_ buffer: AVAudioPCMBuffer, onPlayed: @escaping @Sendable () -> Void) throws {
+        let callbacksToRun: [@Sendable () -> Void] = state.withLock { s in
+            guard !s.prebuffer.stopped else { return [onPlayed] }
+            s.queuedCallbacks.append(onPlayed)
+            if s.prebuffer.recordQueued(frames: buffer.frameLength) {
+                s.playCalls += 1
+                let pending = s.queuedCallbacks
+                s.queuedCallbacks.removeAll()
+                return pending
+            }
+            return []
+        }
+        for cb in callbacksToRun { cb() }
+    }
+
+    @discardableResult
+    func startPlaybackIfNeeded() -> Bool {
+        let (started, callbacksToRun): (Bool, [@Sendable () -> Void]) = state.withLock { s in
+            s.startPlaybackIfNeededCalls += 1
+            guard !s.prebuffer.stopped else { return (false, []) }
+            let shouldPlay = s.prebuffer.flushForPlaybackStart() || s.prebuffer.playbackStarted
+            guard shouldPlay, !s.failStartPlayback else { return (false, []) }
+            s.playCalls += 1
+            let pending = s.queuedCallbacks
+            s.queuedCallbacks.removeAll()
+            return (true, pending)
+        }
+        for cb in callbacksToRun { cb() }
+        return started
+    }
+
+    func stop() {
+        let callbacksToRun: [@Sendable () -> Void] = state.withLock { s in
+            s.stopCalls += 1
+            s.prebuffer.markStopped()
+            let pending = s.queuedCallbacks
+            s.queuedCallbacks.removeAll()
+            return pending
+        }
+        for cb in callbacksToRun { cb() }
     }
 }
 
@@ -515,5 +609,173 @@ private actor TestSignal {
         await idleSpeaker.speak("Valid text", settings: VoiceReplySettings(), languageCode: "en", apiKey: "   ")
         #expect(await idleTransport.requests.isEmpty)
         #expect(await idleSpeaker.isSpeaking == false)
+    }
+
+    @Test func prebufferFlushesShortReplyAtEOFWithoutHanging() async throws {
+        let transport = URLSessionTTSStreamTransport()
+        #expect(transport.firstChunkBytes == 2400)
+        #expect(transport.chunkBytes == 4800)
+        #expect(LiveSpeechAudioSink.prebufferFrames == 4320)
+
+        let session = FakePCMPlayerSession(sampleRate: 24_000)
+        let sink = LiveSpeechAudioSink { _ in session }
+
+        try await sink.startPCMStream(sampleRate: 24_000)
+        // One short 50 ms chunk (2400 bytes = 1200 frames < 4320 frame pre-buffer cushion).
+        try await sink.enqueuePCM(Data(repeating: 0x01, count: 2400))
+
+        #expect(session.queuedFrames == 1200)
+        #expect(session.playbackStarted == false)
+        #expect(session.playCalls == 0)
+        #expect(session.pendingCallbackCount == 1)
+
+        // EOF must invoke startPlaybackIfNeeded() BEFORE waiting, flushing the short reply so it never hangs.
+        await sink.finishPCMStream()
+        #expect(session.startPlaybackIfNeededCalls == 1)
+        #expect(session.playbackStarted == true)
+        #expect(session.playCalls == 1)
+        #expect(session.pendingCallbackCount == 0)
+        #expect(session.stopCalls >= 1)
+    }
+
+    @Test func prebufferStartsOnceThresholdReachedAndFailsClosedIfEngineCannotStart() async throws {
+        // 1. Multi-chunk stream starts automatically once >= 4320 frames (180 ms @ 24 kHz) are buffered.
+        let session = FakePCMPlayerSession(sampleRate: 24_000)
+        let sink = LiveSpeechAudioSink { _ in session }
+        try await sink.startPCMStream(sampleRate: 24_000)
+
+        try await sink.enqueuePCM(Data(repeating: 0x02, count: 2400)) // 1200 frames (50 ms)
+        #expect(session.playbackStarted == false)
+        try await sink.enqueuePCM(Data(repeating: 0x02, count: 4800)) // 3600 frames (150 ms)
+        #expect(session.playbackStarted == false)
+        try await sink.enqueuePCM(Data(repeating: 0x02, count: 4800)) // 6000 frames (250 ms >= 180 ms)
+        #expect(session.playbackStarted == true)
+        #expect(session.playCalls == 1)
+        #expect(session.pendingCallbackCount == 0)
+        await sink.finishPCMStream()
+
+        // 2. Configuration-change recovery predicate tracks playbackStarted && !stopped.
+        var prebuffer = LiveSpeechAudioSink.PrebufferState(thresholdFrames: 4320)
+        #expect(!prebuffer.shouldRecoverOnConfigurationChange)
+        let startedAfterFirstChunk = prebuffer.recordQueued(frames: 1200)
+        #expect(!startedAfterFirstChunk)
+        #expect(!prebuffer.shouldRecoverOnConfigurationChange)
+        let flushedFirst = prebuffer.flushForPlaybackStart()
+        #expect(flushedFirst)
+        #expect(prebuffer.shouldRecoverOnConfigurationChange)
+        let flushedSecond = prebuffer.flushForPlaybackStart()
+        #expect(!flushedSecond)
+        prebuffer.markStopped()
+        #expect(!prebuffer.shouldRecoverOnConfigurationChange)
+
+        // 3. If startPlaybackIfNeeded() fails at EOF (e.g. device disappeared), finishPCMStream() stops cleanly.
+        let failingSession = FakePCMPlayerSession(sampleRate: 24_000, failStartPlayback: true)
+        let failingSink = LiveSpeechAudioSink { _ in failingSession }
+        try await failingSink.startPCMStream(sampleRate: 24_000)
+        try await failingSink.enqueuePCM(Data(repeating: 0x03, count: 2400))
+        await failingSink.finishPCMStream()
+        #expect(failingSession.startPlaybackIfNeededCalls == 1)
+        #expect(failingSession.stopCalls >= 1)
+    }
+
+    @Test func microphoneSourceDoesNotEnableVoiceProcessingForSelfSpeakingAndDedupesPendingRebuild() async {
+        let mic = MicrophoneSource()
+        await mic.setSelfSpeaking(true)
+        #expect(await mic.isVoiceProcessing == false)
+        #expect(await mic.hasPendingVoiceProcessingRebuild == false)
+
+        // Superdive's own TTS on built-in speakers must NOT trigger hardware VPIO or mark speakers unprotected.
+        let wantsRebuildForSelf = await mic.evaluateRouteCheck(route: .builtInSpeakers, otherPlaying: false)
+        #expect(!wantsRebuildForSelf)
+        #expect(await mic.isVoiceProcessing == false)
+        #expect(await mic.hasPendingVoiceProcessingRebuild == false)
+        #expect(!mic.speakersUnprotected(within: .seconds(5)))
+
+        // Another app playing on built-in speakers DOES schedule one VPIO rebuild, and repeated route polls
+        // for the same pending target must NOT re-trigger configurationChanged() and reset the 250 ms debounce.
+        let wantsRebuildForOther = await mic.evaluateRouteCheck(route: .builtInSpeakers, otherPlaying: true)
+        #expect(wantsRebuildForOther)
+        #expect(await mic.hasPendingVoiceProcessingRebuild == true)
+        #expect(mic.speakersUnprotected(within: .seconds(5)))
+
+        let duplicatePoll = await mic.evaluateRouteCheck(route: .builtInSpeakers, otherPlaying: true)
+        #expect(!duplicatePoll)
+
+        // Stopping clears pendingVoiceProcessing so a future session can schedule rebuilds normally.
+        await mic.stop()
+        #expect(await mic.hasPendingVoiceProcessingRebuild == false)
+        let afterStop = await mic.evaluateRouteCheck(route: .builtInSpeakers, otherPlaying: true)
+        #expect(afterStop)
+        await mic.stop()
+    }
+
+    @Test func multiSentenceReplyStreamsPipelinedIntoSinglePCMSessionWithContextAndEstonianNumbers() async {
+        let sentence1ChunkGate = AsyncGate()
+        let secondRequestStarted = AsyncGate()
+
+        let transport = FakeTTSTransport { req, index in
+            if index == 0 {
+                let (stream, cont) = AsyncThrowingStream<Data, any Error>.makeStream()
+                Task {
+                    cont.yield(Data([1, 2, 3, 4]))
+                    // Wait until sentence 2's prefetch request has ALREADY started before finishing sentence 1!
+                    await secondRequestStarted.wait()
+                    cont.yield(Data([5, 6]))
+                    cont.finish()
+                    await sentence1ChunkGate.open()
+                }
+                return TTSResponseStream(statusCode: 200, chunks: stream)
+            } else {
+                await secondRequestStarted.open()
+                return FakeTTSTransport.response(statusCode: 200, chunks: [Data([7, 8, 9, 10])])
+            }
+        }
+        let sink = FakeSpeechAudioSink()
+        let speaker = ElevenLabsSpeaker(transport: transport, sink: sink)
+
+        await speaker.speak(
+            "Koosolek on kell 3:00 PM. Kokku on 18% valmis.",
+            settings: VoiceReplySettings(),
+            languageCode: "et",
+            apiKey: "k"
+        )
+
+        let requests = await transport.requests
+        #expect(requests.count == 2)
+        #expect(requests[0].text == "Koosolek on kell viisteist.")
+        #expect(requests[0].previousText == nil)
+        #expect(requests[0].nextText == "Kokku on kaheksateist protsenti valmis.")
+        #expect(requests[0].languageCode == "et")
+
+        #expect(requests[1].text == "Kokku on kaheksateist protsenti valmis.")
+        #expect(requests[1].previousText == "Koosolek on kell viisteist.")
+        #expect(requests[1].nextText == nil)
+        #expect(requests[1].languageCode == "et")
+
+        // Single continuous gapless PCM playback session across all sentences.
+        let starts = await sink.pcmSampleRates
+        let finishes = await sink.pcmFinishedCount
+        let enqueued = await sink.pcmChunks
+        #expect(starts == [24_000])
+        #expect(finishes == 1)
+        #expect(enqueued.reduce(Data(), +) == Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]))
+    }
+}
+
+private actor AsyncGate {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func open() {
+        guard !opened else { return }
+        opened = true
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending { w.resume() }
+    }
+
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
     }
 }

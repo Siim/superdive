@@ -90,7 +90,7 @@ extension AXAccessibility {
             if let app = self.focusedAppElement(), let bar = AX.element(AX.attribute(app, AX.cfMenuBar)) {
                 _ = AX.children(bar, limit: 1)
             }
-            _ = self.readExtras(of: self.extrasOwnerList())
+            _ = self.readExtras(of: self.extrasOwnerList(), deadline: ContinuousClock.now + .milliseconds(400))
             self.extrasOwners.withLock { $0.hasReadExtras = true }
         }
     }
@@ -206,6 +206,10 @@ extension AXAccessibility {
     private func searchMenuBar(match: LabelMatch, screens: CGRect, deadline: ContinuousClock.Instant,
                                allowColdWait: Bool, prefetchWindow: Bool, resolveApp: () -> AXUIElement?,
                                into found: inout [LabelledHit]) -> AXUIElement? {
+        // Compute the extras deadline up front so worker loops enforce the same wall-clock budget.
+        let warm = extrasOwners.withLock { $0.hasReadExtras }
+        let extrasDeadline = (warm || !allowColdWait) ? deadline : max(deadline, ContinuousClock.now + Self.coldExtrasWait)
+
         // Extras are read in parallel, off this queue, while this queue reads the menu bar.
         let owners = extrasOwnerList()
         let extras: PendingExtras?
@@ -213,7 +217,7 @@ extension AXAccessibility {
             let pending = PendingExtras()
             extras = pending
             DispatchQueue.global(qos: .userInteractive).async {
-                pending.finish(self.readExtras(of: owners))
+                pending.finish(self.readExtras(of: owners, deadline: extrasDeadline))
                 self.extrasOwners.withLock { $0.hasReadExtras = true }
             }
         } else {
@@ -221,12 +225,13 @@ extension AXAccessibility {
         }
 
         // 1. The frontmost app's menu bar: only its top-level items, never the (closed, zero-size) menus below them.
-        // Read whole even past the deadline: it's a few dozen short messages, and the Apple menu is here.
+        // Bounded by `deadline` and 2-timeout circuit breaking so a hung app can't stall menu-bar lookup.
         var prefetchedWindow: AXUIElement?
-        if let app = resolveApp() {
+        if ContinuousClock.now < deadline, let app = resolveApp(), !isCircuitOpen(for: app) {
             let bar: AXUIElement?
             if prefetchWindow {
-                if let raw = AX.copyRawValues(app, AX.cfMenuBarAndWindowAttributes) {
+                let read = AX.copyRawValuesChecked(app, AX.cfMenuBarAndWindowAttributes)
+                if let raw = read.values {
                     bar = AX.rawElement(raw, at: 0)
                     prefetchedWindow = AX.rawElement(raw, at: 1) ?? AX.rawElement(raw, at: 2)
                 } else {
@@ -235,12 +240,25 @@ extension AXAccessibility {
             } else {
                 bar = AX.element(AX.attribute(app, AX.cfMenuBar))
             }
-            if let bar {
+            if let bar, ContinuousClock.now < deadline {
                 autoreleasepool {
+                    var consecutiveTimeouts = 0
                     AX.forEachChild(bar, limit: 64) { item in
-                        guard let raw = AX.copyRawValues(item, AX.cfLabelledAttributes) else { return }
+                        guard ContinuousClock.now < deadline else { return false }
+                        let read = AX.copyRawValuesChecked(item, AX.cfLabelledAttributes)
+                        if read.timedOut {
+                            consecutiveTimeouts += 1
+                            if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                                tripCircuit(for: app)
+                                return false
+                            }
+                            return true
+                        }
+                        consecutiveTimeouts = 0
+                        guard let raw = read.values else { return true }
                         consider(item, rawValues: raw, appName: nil, inWebArea: false, match: match,
                                  screens: screens, into: &found)
+                        return true
                     }
                 }
             }
@@ -249,8 +267,6 @@ extension AXAccessibility {
         // 2. Menu-bar extras, waited for until the deadline; a late read is dropped. The first read in a process opens
         // the connections to the hosts (about 50 ms more), so it gets longer rather than coming back empty.
         if let extras {
-            let warm = extrasOwners.withLock { $0.hasReadExtras }
-            let extrasDeadline = (warm || !allowColdWait) ? deadline : max(deadline, ContinuousClock.now + Self.coldExtrasWait)
             autoreleasepool {
                 for hit in extras.wait(until: extrasDeadline) {
                     consider(hit.element, values: hit.values, appName: hit.appName, inWebArea: false, match: match,
@@ -261,10 +277,17 @@ extension AXAccessibility {
         return prefetchedWindow
     }
 
+    /// Control roles that may wrap their visible label inside a child `AXStaticText` when `directLabel == nil`.
+    private static let peekableControlRoles: Set<String> = ["AXButton", "AXLink", "AXMenuItem"]
+
     private func searchFocusedWindow(window: AXUIElement, match: LabelMatch, screens: CGRect,
                                      deadline: ContinuousClock.Instant, into found: inout [LabelledHit]) {
+        guard ContinuousClock.now < deadline, !isCircuitOpen(for: window) else { return }
+
         // Fetch the window's attributes once (avoiding a duplicate root IPC) and compute the visible clip.
-        guard let rootRaw = AX.copyRawValues(window, AX.cfElementAttributes) else { return }
+        let rootRead = AX.copyRawValuesChecked(window, AX.cfElementAttributes)
+        if rootRead.timedOut { return }
+        guard let rootRaw = rootRead.values else { return }
         let rootRole = AX.rawString(rootRaw, at: 0) ?? "AXUnknown"
         if Self.skippedRoles.contains(rootRole) { return }
 
@@ -291,31 +314,49 @@ extension AXAccessibility {
         }
         let rootChildInWeb = rootRole == "AXWebArea"
 
-        let initialCapacity = min(Self.labelledWindowMaxNodes, 256)
+        let initialCapacity = min(Self.labelledWindowMaxNodes * Self.frontierCapMultiplier, 256)
         var frontier: [(element: AXUIElement, depth: Int, inWebArea: Bool, clip: CGRect)] = []
         frontier.reserveCapacity(initialCapacity)
         var seen = Set<AXUIElement>(minimumCapacity: initialCapacity)
         seen.insert(window)
 
-        let rootRoom = min(Self.labelledWindowMaxNodes - 1, Self.defaultMaxChildrenPerNode)
-        AX.forEachChild(window, limit: rootRoom) { child in
+        let rootLimit = Self.bfsChildLimit(frontierCount: 0, maxNodes: Self.labelledWindowMaxNodes,
+                                           maxChildrenPerNode: Self.defaultMaxChildrenPerNode)
+        var consecutiveTimeouts = 0
+        let rootChildren = AX.forEachChild(of: window, role: rootRole, limit: rootLimit) { child in
+            guard ContinuousClock.now < deadline else { return false }
             frontier.append((child, 1, rootChildInWeb, rootChildClip))
+            return true
+        }
+        if rootChildren.timedOut {
+            consecutiveTimeouts += 1
         }
 
         var head = 0
         var visited = 1
-        while head < frontier.count, visited < Self.labelledWindowMaxNodes, ContinuousClock.now < deadline {
+        var stopped = false
+        while !stopped, head < frontier.count, visited < Self.labelledWindowMaxNodes, ContinuousClock.now < deadline {
             autoreleasepool {
                 var batchSteps = 0
-                while batchSteps < 64, head < frontier.count, visited < Self.labelledWindowMaxNodes,
+                while !stopped, batchSteps < 64, head < frontier.count, visited < Self.labelledWindowMaxNodes,
                       ContinuousClock.now < deadline {
                     batchSteps += 1
                     let item = frontier[head]
                     head += 1
                     guard seen.insert(item.element).inserted else { continue }
-                    visited += 1
 
-                    guard let raw = AX.copyRawValues(item.element, AX.cfElementAttributes) else { continue }
+                    let read = AX.copyRawValuesChecked(item.element, AX.cfElementAttributes)
+                    if read.timedOut {
+                        consecutiveTimeouts += 1
+                        if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                            tripCircuit(for: window)
+                            stopped = true
+                            return
+                        }
+                        continue
+                    }
+                    consecutiveTimeouts = 0
+                    guard let raw = read.values else { continue }
                     let role = AX.rawString(raw, at: 0) ?? "AXUnknown"
                     if Self.skippedRoles.contains(role) { continue }
 
@@ -325,7 +366,8 @@ extension AXAccessibility {
                     if let size, size.width > 0, size.height > 0 {
                         if let origin = AX.rawPoint(raw, at: 5) {
                             let rect = CGRect(origin: origin, size: size)
-                            // Early-prune subtrees completely outside the visible window / scroll-area clip.
+                            // Early-prune subtrees completely outside the visible window / scroll-area clip
+                            // without charging them against `visited`.
                             guard rect.intersects(item.clip) else { continue }
                             frame = rect
                         } else {
@@ -337,6 +379,7 @@ extension AXAccessibility {
                         frame = nil
                     }
 
+                    visited += 1
                     if let frame {
                         let isSecure = scoreNode(item.element, raw: raw, role: role, frame: frame,
                                                  inWebArea: item.inWebArea, match: match, deadline: deadline,
@@ -352,15 +395,56 @@ extension AXAccessibility {
                         if childClip.isNull || childClip.isEmpty { continue }
                     }
                     let childInWeb = item.inWebArea || role == "AXWebArea"
-                    let room = Self.labelledWindowMaxNodes - visited - (frontier.count - head)
-                    guard room > 0, ContinuousClock.now < deadline else { continue }
+                    let childLimit = Self.bfsChildLimit(frontierCount: frontier.count,
+                                                        maxNodes: Self.labelledWindowMaxNodes,
+                                                        maxChildrenPerNode: Self.defaultMaxChildrenPerNode)
+                    guard childLimit > 0, ContinuousClock.now < deadline else { continue }
                     let nextDepth = item.depth + 1
-                    AX.forEachChild(item.element, limit: min(room, Self.defaultMaxChildrenPerNode)) { child in
+                    let childResult = AX.forEachChild(of: item.element, role: role, limit: childLimit) { child in
+                        guard ContinuousClock.now < deadline else { return false }
                         frontier.append((child, nextDepth, childInWeb, childClip))
+                        return true
+                    }
+                    if childResult.timedOut {
+                        consecutiveTimeouts += 1
+                        if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                            tripCircuit(for: window)
+                            stopped = true
+                            return
+                        }
+                    } else if childResult.yielded > 0 {
+                        consecutiveTimeouts = 0
                     }
                 }
             }
         }
+    }
+
+    /// Peeks 1 level into an unlabelled `AXButton`/`AXLink`/`AXMenuItem`'s first ≤4 children to read `AXStaticText`
+    /// (common in SwiftUI/Electron where the inner text span carries the visible label).
+    private func peekStaticTextLabel(of element: AXUIElement, deadline: ContinuousClock.Instant) -> String? {
+        var foundText: String?
+        AX.forEachChild(element, limit: 4) { child in
+            guard ContinuousClock.now < deadline else { return false }
+            let read = AX.copyRawValuesChecked(child, AX.cfPeekTextAttributes)
+            if read.timedOut { return false }
+            guard let raw = read.values else { return true }
+            let childRole = AX.rawString(raw, at: 0)
+            guard childRole == "AXStaticText" else { return true }
+            let childSubrole = AX.rawString(raw, at: 1)
+            guard !AXRules.isSecure(role: childRole, subrole: childSubrole) else { return true }
+            let text = AXRules.label(
+                title: AX.rawString(raw, at: 2),
+                description: AX.rawString(raw, at: 3),
+                placeholder: AX.rawString(raw, at: 4)
+            )
+            if let text {
+                foundText = text
+                return false
+            }
+            return true
+        }
+        return foundText
     }
 
     /// Scores one visible, positively-sized focused-window node directly from its raw `CFArray`.
@@ -375,13 +459,16 @@ extension AXAccessibility {
         let title = AX.rawString(raw, at: 2)
         let description = AX.rawString(raw, at: 3)
         let placeholder = AX.rawString(raw, at: 4)
-        let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder)
+        let help = AX.rawString(raw, at: 8)
+        let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder, help: help)
         let label: String?
         if let directLabel {
             label = directLabel
         } else if role == "AXStaticText", ContinuousClock.now < deadline {
             label = AXRules.label(title: AX.string(AX.attribute(element, AX.cfValue)),
                                   description: nil, placeholder: nil)
+        } else if Self.peekableControlRoles.contains(role), ContinuousClock.now < deadline {
+            label = peekStaticTextLabel(of: element, deadline: deadline)
         } else {
             label = nil
         }
@@ -390,7 +477,7 @@ extension AXAccessibility {
         guard score > 0 else { return false }
         let enabled = AX.rawBool(raw, at: 7) ?? true
         let info = AXNodeInfo(role: role, subrole: subrole, title: title, description: description,
-                              placeholder: placeholder, frame: frame, enabled: enabled)
+                              placeholder: placeholder, help: help, frame: frame, enabled: enabled)
         found.append(LabelledHit(element: element, info: info, label: label, score: score, inWebArea: inWebArea))
         return false
     }
@@ -422,14 +509,15 @@ extension AXAccessibility {
         let title = AX.rawString(raw, at: 2)
         let description = AX.rawString(raw, at: 3)
         let placeholder = AX.rawString(raw, at: 4)
+        let help = AX.rawString(raw, at: 8)
         let identifier = AX.rawString(raw, at: AX.elementAttributes.count)
-        let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder)
+        let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder, help: help)
         guard let label = directLabel ?? LabelMatch.identifierName(identifier) ?? appName else { return }
         let score = match.score(label: label, identifier: identifier)
         guard score > 0 else { return }
         let enabled = AX.rawBool(raw, at: 7) ?? true
         let info = AXNodeInfo(role: role, subrole: subrole, title: title, description: description,
-                              placeholder: placeholder, frame: frame, enabled: enabled)
+                              placeholder: placeholder, help: help, frame: frame, enabled: enabled)
         found.append(LabelledHit(element: element, info: info, label: label, score: score, inWebArea: inWebArea))
     }
 
@@ -448,14 +536,15 @@ extension AXAccessibility {
         let title = AX.string(values[2])
         let description = AX.string(values[3])
         let placeholder = AX.string(values[4])
+        let help = AX.string(values[8])
         let identifier = AX.string(values[AX.elementAttributes.count])
-        let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder)
+        let directLabel = AXRules.label(title: title, description: description, placeholder: placeholder, help: help)
         guard let label = directLabel ?? LabelMatch.identifierName(identifier) ?? appName else { return }
         let score = match.score(label: label, identifier: identifier)
         guard score > 0 else { return }
         let enabled = AX.bool(values[7]) ?? true
         let info = AXNodeInfo(role: role, subrole: subrole, title: title, description: description,
-                              placeholder: placeholder, frame: frame, enabled: enabled)
+                              placeholder: placeholder, help: help, frame: frame, enabled: enabled)
         found.append(LabelledHit(element: element, info: info, label: label, score: score, inWebArea: inWebArea))
     }
 
@@ -522,31 +611,65 @@ extension AXAccessibility {
     }
 
     /// Items of each owner's AXExtrasMenuBar, read in parallel. Hosting groups (MenuBarAgent wraps each item in an
-    /// AXGroup) are opened one level.
-    fileprivate func readExtras(of owners: [RunningOwner]) -> [ExtrasItem] {
+    /// AXGroup) are opened one level. Enforces `extrasTimeout` on every element (`app`, `bar`, `child`, `inner`) and
+    /// stops cleanly at `deadline` or after 2 consecutive timeouts.
+    fileprivate func readExtras(of owners: [RunningOwner], deadline: ContinuousClock.Instant? = nil) -> [ExtrasItem] {
         guard !owners.isEmpty else { return [] }
         let results = Mutex<[[ExtrasItem]]>(Array(repeating: [], count: owners.count))
         DispatchQueue.concurrentPerform(iterations: owners.count) { index in
             autoreleasepool {
+                if let deadline, ContinuousClock.now >= deadline { return }
                 let owner = owners[index]
+                if self.isCircuitOpen(for: owner.pid) { return }
                 let app = AXUIElementCreateApplication(owner.pid)
                 AXUIElementSetMessagingTimeout(app, Self.extrasTimeout)
-                guard let bar = AX.element(AX.attribute(app, AX.cfExtrasMenuBar)) else { return }
+                let barRead = AX.attributeChecked(app, AX.cfExtrasMenuBar)
+                if barRead.timedOut { return }
+                guard let bar = AX.element(barRead.value) else { return }
+                AXUIElementSetMessagingTimeout(bar, Self.extrasTimeout)
+                if let deadline, ContinuousClock.now >= deadline { return }
                 let appName = owner.isSystemHost ? nil : owner.name
                 var items: [ExtrasItem] = []
                 items.reserveCapacity(16)
+                var consecutiveTimeouts = 0
                 AX.forEachChild(bar, limit: 64) { child in
-                    guard let raw = AX.copyRawValues(child, AX.cfLabelledAttributes) else { return }
+                    if let deadline, ContinuousClock.now >= deadline { return false }
+                    AXUIElementSetMessagingTimeout(child, Self.extrasTimeout)
+                    let read = AX.copyRawValuesChecked(child, AX.cfLabelledAttributes)
+                    if read.timedOut {
+                        consecutiveTimeouts += 1
+                        if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                            self.tripCircuit(for: owner.pid)
+                            return false
+                        }
+                        return true
+                    }
+                    consecutiveTimeouts = 0
+                    guard let raw = read.values else { return true }
                     if AX.rawString(raw, at: 0) == "AXGroup" {
                         AX.forEachChild(child, limit: 8) { inner in
-                            guard let innerRaw = AX.copyRawValues(inner, AX.cfLabelledAttributes),
-                                  Self.isCandidateExtra(innerRaw) else { return }
+                            if let deadline, ContinuousClock.now >= deadline { return false }
+                            AXUIElementSetMessagingTimeout(inner, Self.extrasTimeout)
+                            let innerRead = AX.copyRawValuesChecked(inner, AX.cfLabelledAttributes)
+                            if innerRead.timedOut {
+                                consecutiveTimeouts += 1
+                                if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                                    self.tripCircuit(for: owner.pid)
+                                    return false
+                                }
+                                return true
+                            }
+                            consecutiveTimeouts = 0
+                            guard let innerRaw = innerRead.values,
+                                  Self.isCandidateExtra(innerRaw) else { return true }
                             items.append(ExtrasItem(
                                 element: inner,
                                 values: AX.unpackValues(innerRaw, count: AX.cfLabelledAttributes.count),
                                 appName: appName
                             ))
+                            return true
                         }
+                        if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold { return false }
                     } else if Self.isCandidateExtra(raw) {
                         items.append(ExtrasItem(
                             element: child,
@@ -554,6 +677,7 @@ extension AXAccessibility {
                             appName: appName
                         ))
                     }
+                    return true
                 }
                 if !items.isEmpty {
                     results.withLock { $0[index] = items }

@@ -197,7 +197,11 @@ public final class TaskEyes: Eyes, Sendable {
     }
 
     public func observe(after: ContinuousClock.Instant?, detail: FrameDetail, display: Int?) async throws -> Observation {
-        try await look({ try await capture.observe(after: after, detail: detail, display: display) }, frame: \.frame)
+        var observation = try await look({ try await capture.observe(after: after, detail: detail, display: display) }, frame: \.frame)
+        if let stale = state.withLock({ $0.staleThrough }), let seq = observation.frame.lastChangeSequence {
+            observation.frame.lastChangeSequence = max(seq, stale + 1)
+        }
+        return observation
     }
 
     public func switchDisplay(to display: Int?) async throws {
@@ -235,8 +239,8 @@ public final class TaskEyes: Eyes, Sendable {
     }
 
     /// How long after a change on screen the capture may still hand out the frame from before it: about a frame at
-    /// 24 fps, plus the time to draw the change and deliver its frame.
-    public static let frameLatency: Duration = .milliseconds(100)
+    /// 60 fps, plus the time to draw the change and deliver its frame.
+    public static let frameLatency: Duration = .milliseconds(50)
 
     /// Runs `body` while capture runs. When a pause cut it short, waits for `resume` and runs it again. A frame it hands
     /// out is noted (`changed`, `lastLook`); one that came back although a pause or end began meanwhile is stale at once.

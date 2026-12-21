@@ -56,8 +56,9 @@ struct CommandField: NSViewRepresentable {
 
     private func apply(_ field: GrowingTextField) {
         field.onCommandD = onToggleVoice
+        let placeholderOpacity: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.85 : 0.52
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
-            .foregroundColor: NSColor.white.withAlphaComponent(0.5),
+            .foregroundColor: NSColor.white.withAlphaComponent(placeholderOpacity),
             .font: NSFont.systemFont(ofSize: 13),
         ])
         field.setAccessibilityLabel(accessibilityLabel)

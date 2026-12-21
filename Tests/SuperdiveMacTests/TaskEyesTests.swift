@@ -447,4 +447,78 @@ private func until(_ condition: () -> Bool) async {
         #expect(changedAfterResume.frame.lastChangeSequence == 13)
         eyes.end()
     }
+
+    @Test func targetedObserveLiftsLastChangeSequenceAcrossPauseAndUses60FpsFrameLatency() async throws {
+        #expect(TaskEyes.frameLatency == .milliseconds(50))
+
+        let fake = FakeCapture()
+        fake.set { $0.sequence = 10; $0.lastChangeSequence = 4 }
+        let eyes = TaskEyes(fake)
+        try await eyes.begin()
+        let before = try await eyes.observe(after: nil, detail: .look, display: 1)
+        #expect(before.frame.lastChangeSequence == 4)
+
+        eyes.pause()
+        eyes.resume()
+        fake.set { $0.sequence = 11; $0.lastChangeSequence = 0 }
+        let afterResume = try await eyes.observe(after: nil, detail: .look, display: nil)
+        #expect(afterResume.frame.lastChangeSequence == 11)
+
+        fake.set { $0.sequence = 12; $0.lastChangeSequence = 12 }
+        let changedAfterResume = try await eyes.observe(after: nil, detail: .glance, display: 0)
+        #expect(changedAfterResume.frame.lastChangeSequence == 12)
+        eyes.end()
+    }
+
+    @Test func fastObserveBoxAllowsSingleDisplayKeepCurrentNilAndZeroTargets() {
+        let box = FastObserveBox()
+        let primary = DisplayDescriptor(
+            id: 1,
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            isMain: true,
+            scaleFactor: 2.0,
+            name: "Built-in Retina Display"
+        )
+        let external = DisplayDescriptor(
+            id: 2,
+            frame: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+            isMain: false,
+            scaleFactor: 2.0
+        )
+
+        #expect(box.singleDisplayIfReady(for: .keepCurrent) == nil)
+        #expect(box.singleDisplayIfReady(for: .set(nil)) == nil)
+
+        // Single display with no explicit pin: keepCurrent, .set(nil), and .set(0) all hit lock-free fast path.
+        box.update(displays: [primary], isSingleDisplayReady: true, hasPinnedDisplay: false)
+        #expect(box.singleDisplayIfReady(for: .keepCurrent) == [primary])
+        #expect(box.singleDisplayIfReady(for: .set(nil)) == [primary])
+        #expect(box.singleDisplayIfReady(for: .set(0)) == [primary])
+        #expect(box.singleDisplayIfReady(for: .set(1)) == nil)
+
+        // When an explicit display pin exists, .set(nil) / .set(0) fall through to clear the pin once.
+        box.update(displays: [primary], isSingleDisplayReady: true, hasPinnedDisplay: true)
+        #expect(box.singleDisplayIfReady(for: .keepCurrent) == [primary])
+        #expect(box.singleDisplayIfReady(for: .set(nil)) == nil)
+        #expect(box.singleDisplayIfReady(for: .set(0)) == nil)
+
+        // Multi-display never takes the single-display fast path.
+        box.update(displays: [primary, external], isSingleDisplayReady: true, hasPinnedDisplay: false)
+        #expect(box.singleDisplayIfReady(for: .keepCurrent) == nil)
+        #expect(box.singleDisplayIfReady(for: .set(nil)) == nil)
+
+        box.reset()
+        #expect(box.singleDisplayIfReady(for: .keepCurrent) == nil)
+    }
+
+    @Test func frameStoreStaticFallbackDelayTracksSettleQuietDuration() {
+        let fastestStore = FrameStore(settleConfig: SettleConfig(quietDuration: EyesLimits.fastestQuietDuration))
+        #expect(fastestStore.defaultStaticFallbackDelay == .milliseconds(50))
+
+        let defaultStore = FrameStore(settleConfig: SettleConfig(quietDuration: EyesLimits.defaultQuietDuration))
+        #expect(defaultStore.defaultStaticFallbackDelay == .milliseconds(60))
+
+        let customShortStore = FrameStore(settleConfig: SettleConfig(quietDuration: .milliseconds(30)))
+        #expect(customShortStore.defaultStaticFallbackDelay == .milliseconds(40))
+    }
 }

@@ -276,7 +276,7 @@ public struct JevReflexes: Reflexes {
     static let maxApps = JevQuestion.maxOptions - 1
     /// Maximum apps sent in a live Router request (`app` + `app_reversed`).
     /// Keeps large installed-app catalogs compact so Jev evaluates fewer options with sharper probabilities.
-    static let routerMaxApps = 40
+    static let routerMaxApps = 16
 
     private static let intentQuestion = JevNamedQuestion(
         "intent",

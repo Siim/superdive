@@ -63,8 +63,9 @@ import Testing
     }
 
     private enum ExpectedOutcome: Sendable {
-        /// Must answer quickly via Jev with 0 Hands actions, 0 Brain calls, 0 Guard calls, 0 Eyes calls.
-        case quickAnswer(contains: [String], forbids: [String] = [])
+        /// Must answer quickly with 0 Hands actions, 0 Brain calls, 0 Guard calls, 0 Eyes calls.
+        /// `expectFollowUpCall` is `false` for 0-RPC local `fastSentStatusQuery` hits and `true` for Jev follow-up calls.
+        case quickAnswer(contains: [String], forbids: [String] = [], expectFollowUpCall: Bool = true)
         /// Must fall back to the Brain (`expectFollowUpCall` says whether Jev was queried before falling back).
         case brainFallback(expectFollowUpCall: Bool)
     }
@@ -89,17 +90,17 @@ import Testing
         LabelledUtterance(
             id: 1, utterance: "is it sent?", scenario: .sentMailEmail,
             simulatedRoute: .sentStatus,
-            expected: .quickAnswer(contains: ["Yes", "clicked Send in Mail"], forbids: ["No"])
+            expected: .quickAnswer(contains: ["Yes", "clicked Send in Mail"], forbids: ["No"], expectFollowUpCall: false)
         ),
         LabelledUtterance(
             id: 2, utterance: "did it send?", scenario: .sentMailEmail,
             simulatedRoute: .sentStatus,
-            expected: .quickAnswer(contains: ["Yes", "clicked Send in Mail"])
+            expected: .quickAnswer(contains: ["Yes", "clicked Send in Mail"], expectFollowUpCall: false)
         ),
         LabelledUtterance(
             id: 3, utterance: "was that email sent?", scenario: .draftOnlyMailEmail,
             simulatedRoute: .sentStatus,
-            expected: .quickAnswer(contains: ["No", "no send step ran", "Mail"], forbids: ["Yes"])
+            expected: .quickAnswer(contains: ["No", "no send step ran", "Mail"], forbids: ["Yes"], expectFollowUpCall: false)
         ),
         LabelledUtterance(
             id: 4, utterance: "did you actually post it?", scenario: .postedInSafari,
@@ -181,17 +182,17 @@ import Testing
         LabelledUtterance(
             id: 17, utterance: "make it shorter", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.99, actsProbability: 0.95,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 18, utterance: "send it again to Mark", scenario: .sentMailEmail,
             simulatedRoute: .brain, routeProbability: 0.99, actsProbability: 0.99,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 19, utterance: "add a sign-off", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.98, actsProbability: 0.96,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 20, utterance: "change the subject to Running late", scenario: .draftOnlyMailEmail,
@@ -201,17 +202,17 @@ import Testing
         LabelledUtterance(
             id: 21, utterance: "actually send it now", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.99, actsProbability: 0.99,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 22, utterance: "delete that draft", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.99, actsProbability: 0.99,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 23, utterance: "cc bob@example.com too", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.98, actsProbability: 0.95,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 24, utterance: "is it sent? if not, send it", scenario: .draftOnlyMailEmail,
@@ -233,22 +234,22 @@ import Testing
         LabelledUtterance(
             id: 27, utterance: "check my calendar for tomorrow", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.99, actsProbability: 0.91,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 28, utterance: "summarize the webpage in Safari", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.97, actsProbability: 0.45,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 29, utterance: "find the invoice PDF in Finder", scenario: .sentMailEmail,
             simulatedRoute: .brain, routeProbability: 0.99, actsProbability: 0.96,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
         LabelledUtterance(
             id: 30, utterance: "write a haiku about rain", scenario: .draftOnlyMailEmail,
             simulatedRoute: .brain, routeProbability: 0.98, actsProbability: 0.50,
-            expected: .brainFallback(expectFollowUpCall: true)
+            expected: .brainFallback(expectFollowUpCall: false) // imperative skipped by mightBeFollowUp
         ),
 
         // --- Gating & safety boundary utterances (6) ---
@@ -259,7 +260,7 @@ import Testing
             expected: .brainFallback(expectFollowUpCall: true) // below 0.85 threshold
         ),
         LabelledUtterance(
-            id: 32, utterance: "is it sent?", scenario: .sentMailEmail,
+            id: 32, utterance: "did you actually send that?", scenario: .sentMailEmail,
             simulatedRoute: .sentStatus, routeProbability: 0.94, actsProbability: 0.35,
             expected: .brainFallback(expectFollowUpCall: true) // acts >= 0.2 veto
         ),
@@ -541,13 +542,14 @@ import Testing
             let followUpCalls = rig.reflexes.followUpCalls.get()
 
             switch item.expected {
-            case .quickAnswer(let expectedSubstrings, let forbiddenSubstrings):
+            case .quickAnswer(let expectedSubstrings, let forbiddenSubstrings, let expectFollowUpCall):
                 quickAnsweredCount += 1
                 guard case .done(let reply?) = outcome else {
                     Issue.record("#\(item.id) \"\(item.utterance)\": expected quick .done(reply), got \(outcome)")
                     continue
                 }
-                #expect(followUpCalls.count == 1, "#\(item.id) should make exactly 1 Jev follow-up call")
+                #expect(followUpCalls.count == (expectFollowUpCall ? 1 : 0),
+                        "#\(item.id) followUpCalls=\(followUpCalls.count), expected \(expectFollowUpCall ? 1 : 0)")
                 #expect(routeDelta == 0, "#\(item.id) should not call Router after quick answer")
                 #expect(handsDelta == 0, "#\(item.id) quick answer must perform 0 Hands actions")
                 #expect(brainDelta == 0, "#\(item.id) quick answer must make 0 Brain calls")
@@ -860,14 +862,16 @@ import Testing
             FollowUpClassification(route: .sentStatus, probability: 0.96, confidence: 0.96, acts: 0.01)
         }
 
-        // Exactly at 120 s: still within window -> quick Jev answer!
+        // Exactly at 120 s: still within window -> local 0-RPC fastSentStatusQuery AND Jev follow-up both answer!
         clock.advance(by: .seconds(120))
         #expect(await rig.run("is it sent?") == .done("Yes — clicked Send in Mail."))
+        #expect(rig.reflexes.followUpCalls.get().isEmpty, "fastSentStatusQuery answers locally with 0 Jev RPCs")
+        #expect(await rig.run("has that gone out yet?") == .done("Yes — clicked Send in Mail."))
         #expect(rig.reflexes.followUpCalls.get().count == 1)
         #expect(rig.reflexes.followUpCalls.get().first?.recent.secondsAgo == 120)
         #expect(rig.brain.requests.get().count == 1)
 
-        // At 121 s (> 120 s): quick Jev follow-up is skipped completely; Brain still receives the 10-min recap.
+        // At 121 s (> 120 s): quick follow-up is skipped completely; Brain still receives the 10-min recap.
         clock.advance(by: .seconds(1))
         #expect(await rig.run("is it sent?") == .done("Brain checked it."))
         #expect(rig.reflexes.followUpCalls.get().count == 1, "expired >120 s must not call Jev follow-up")
@@ -959,7 +963,7 @@ import Testing
         rig.reflexes.followUpHandler.set { _, _ in
             throw SuperdiveError.jev(status: 500, message: "server error")
         }
-        #expect(await rig.run("is it sent?") == .done("Brain rescued."))
+        #expect(await rig.run("did you click send?") == .done("Brain rescued."))
         #expect(rig.reflexes.followUpCalls.get().count == 1)
         #expect(rig.brain.requests.get().count == 2)
     }
@@ -976,9 +980,11 @@ import Testing
         rig.ax.elements.set([button(3, "Send", CGRect(x: 450, y: 450, width: 100, height: 100))])
         _ = await rig.run("send the email to Anna")
 
+        // `prepare` adopts the warm pool session rather than cold-opening a second session.
         await rig.pilot.prepare("is it sent?")
         await brain.sessions.get().last?.turnFinished.wait()
         #expect(await rig.pilot.isSpeculating)
+        #expect(brain.opened == 1)
 
         reflexes.followUpHandler.set { _, _ in
             FollowUpClassification(route: .sentStatus, probability: 0.97, confidence: 0.97, acts: 0.01)
@@ -986,9 +992,32 @@ import Testing
         let outcome = await rig.run("is it sent?")
         #expect(outcome == .done("Yes — clicked Send in Mail."))
         #expect(await !rig.pilot.isSpeculating)
-        #expect(brain.closed == 1, "speculated session is closed; completed email task stays warm in pool")
+        #expect(reflexes.followUpCalls.get().isEmpty, "fastSentStatusQuery answers locally with 0 Jev RPCs")
+        #expect(brain.closed == 0, "discarding warm speculation returns the healthy session back to the warm pool")
+        #expect(await rig.pilot.hasWarmSession)
         await rig.pilot.clearWarmSession()
-        #expect(brain.closed == 2)
+        #expect(brain.closed == 1)
+    }
+
+    @Test func fastSentStatusQueryResolvesLocallyWithZeroJevCallsAndMightBeFollowUpSkipsImperatives() async {
+        let rig = await setupScenario(.sentMailEmail, brainFallbackReply: "Brain ran command.")
+        rig.reflexes.followUpHandler.set { _, _ in
+            Issue.record("Jev followUp RPC must not be called for fastSentStatusQuery or imperative commands")
+            return FollowUpClassification(route: .brain, probability: 0.99, confidence: 0.99, acts: 0.95)
+        }
+
+        // Unambiguous EN + ET sent-status queries resolve in <1 ms locally with 0 Jev calls and 0 Brain calls.
+        let brainBefore = rig.brain.requests.get().count
+        for query in ["is it sent?", "Did you send it?", "kas see saadeti ära?"] {
+            #expect(await rig.run(query) == .done("Yes — clicked Send in Mail."), "\(query)")
+        }
+        #expect(rig.reflexes.followUpCalls.get().isEmpty)
+        #expect(rig.brain.requests.get().count == brainBefore)
+
+        // Ordinary imperative commands within 120 s skip the network `quickFollowUp` RPC completely.
+        #expect(await rig.run("search YouTube for jazz") == .done("Brain ran command."))
+        #expect(rig.reflexes.followUpCalls.get().isEmpty)
+        #expect(rig.brain.requests.get().count == brainBefore + 1)
     }
 
     @Test func pilotSettingsDecodesLegacyJSONWithFollowUpDefaults() throws {

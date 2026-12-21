@@ -24,17 +24,12 @@ extension JevReflexes {
     }
 
     static let addressedInstructions = """
-        `utterance` was heard by an always-on microphone at a Mac where the user talks naturally to a desktop voice \
-        assistant that can both operate the Mac and answer questions about the screen or anything else. \
-        Is it said to the assistant? Answer yes for: any command or request to act on the Mac (open, click, type, \
-        scroll, search, draw, send, fix, control); any question or request for information, explanation, summary, \
-        status, or help (with or without a question mark, e.g. asking what something means, why something happened, \
-        what is on screen, asking about a topic, or checking if the assistant hears or sees something); or any \
-        correction, follow-up, or continuation of `active_task` or a recent command (small `seconds_since_last_command`). \
-        Answer no only when it is clearly speech not directed at the assistant: talking to another person in the room \
-        or on a call (especially when `in_call` is true), casual personal remarks to oneself with no question or ask, \
-        or audio from a video, podcast, music, or TV. \
-        `utterance` may be in any language (such as English, Estonian, or mixed-language commands and questions); \
-        judge it by intent regardless of language.
+        `utterance` was heard on an always-on mic at a Mac with a desktop voice assistant that operates the Mac \
+        and answers questions. Is it directed at the assistant? \
+        Yes: commands or requests to act on the Mac (open, click, type, scroll, search, draw, send, fix); \
+        questions or requests for info, explanation, summary, status, or help (with or without a question mark, \
+        about the screen or any topic); or follow-ups/corrections to `active_task` or a recent command (small `seconds_since_last_command`). \
+        No: speech to another person or on a call (especially if `in_call` is true), self-talk with no ask, or media/video/podcast audio. \
+        `utterance` may be in any language (e.g. English, Estonian, or mixed); judge it by intent regardless of language.
         """
 }

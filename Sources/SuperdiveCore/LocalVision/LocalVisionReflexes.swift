@@ -342,8 +342,8 @@ public struct LocalVisionReflexes: Reflexes {
         let nextRisk = Self.nonEmpty(ask.nextRisk)
         let nextDoneWhen = Self.nonEmpty(ask.nextDoneWhen)
         let risk = Self.nonEmpty(ask.risk)
-        let askTargets = ask.targets ?? []
-        let hasBatchTargets = askTargets.contains { Self.nonEmpty($0) != nil }
+        let batch = JevReflexes.batchTargetSlots(ask)
+        let hasBatchTargets = !batch.unique.isEmpty
 
         let hasQuestions = doneWhen != nil || target != nil || nextTarget != nil || hasBatchTargets || ask.screen || risk != nil
         guard hasQuestions else {
@@ -362,11 +362,11 @@ public struct LocalVisionReflexes: Reflexes {
             nextTarget: nextTarget,
             nextRisk: nextRisk,
             nextDoneWhen: nextDoneWhen,
-            askTargets: hasBatchTargets ? askTargets : [],
+            batchUnique: batch.unique,
             risk: risk
         )
 
-        let maxTokens = hasBatchTargets ? min(1024, max(256, askTargets.count * 48 + 96)) : 256
+        let maxTokens = hasBatchTargets ? min(1024, max(256, batch.unique.count * 48 + 96)) : 256
         let output = try await engine.complete(
             modelID: modelID,
             systemPrompt: systemPrompt,
@@ -386,7 +386,7 @@ public struct LocalVisionReflexes: Reflexes {
             nextTarget: nextTarget,
             nextRisk: nextRisk,
             nextDoneWhen: nextDoneWhen,
-            askTargets: hasBatchTargets ? askTargets : [],
+            batch: batch,
             risk: risk
         )
     }
@@ -412,7 +412,7 @@ public struct LocalVisionReflexes: Reflexes {
         nextTarget: String?,
         nextRisk: String?,
         nextDoneWhen: String?,
-        askTargets: [String],
+        batchUnique: [(target: String, risk: String?)],
         risk: String?
     ) -> (system: String, user: String) {
         let system = """
@@ -460,7 +460,7 @@ public struct LocalVisionReflexes: Reflexes {
             }
         }
 
-        if !askTargets.isEmpty {
+        if !batchUnique.isEmpty {
             var schemaParts = [
                 "\"box\": [x1,y1,x2,y2]|null",
                 "\"visible\": 0.0..1.0",
@@ -469,18 +469,16 @@ public struct LocalVisionReflexes: Reflexes {
             if ask.count {
                 schemaParts.append("\"count\": \"none\"|\"one\"|\"several\"")
             }
-            let hasAnyTargetRisk = (ask.targetRisks ?? []).contains { nonEmpty($0) != nil }
+            let hasAnyTargetRisk = batchUnique.contains { $0.risk != nil }
             if hasAnyTargetRisk {
                 schemaParts.append("\"risk\": 0.0..1.0")
             }
-            lines.append("- \"targets\": array of \(askTargets.count) objects {\(schemaParts.joined(separator: ", "))} matching these indices:")
-            for (index, item) in askTargets.enumerated() {
-                let desc = nonEmpty(item) ?? "(empty)"
-                let itemRisk = targetRisk(at: index, in: ask)
-                if let itemRisk {
-                    lines.append("  [\(index)] target: \(desc) | risk_action: \(itemRisk)")
+            lines.append("- \"targets\": array of \(batchUnique.count) objects {\(schemaParts.joined(separator: ", "))} matching these indices:")
+            for (slot, entry) in batchUnique.enumerated() {
+                if let itemRisk = entry.risk {
+                    lines.append("  [\(slot)] target: \(entry.target) | risk_action: \(itemRisk)")
                 } else {
-                    lines.append("  [\(index)] target: \(desc)")
+                    lines.append("  [\(slot)] target: \(entry.target)")
                 }
             }
         }
@@ -507,7 +505,7 @@ public struct LocalVisionReflexes: Reflexes {
         nextTarget: String?,
         nextRisk: String?,
         nextDoneWhen: String?,
-        askTargets: [String],
+        batch: (unique: [(target: String, risk: String?)], mapping: [Int?]),
         risk: String?
     ) -> Verdict {
         let usage = Usage(input: output.promptTokens, output: output.completionTokens)
@@ -522,7 +520,7 @@ public struct LocalVisionReflexes: Reflexes {
                 nextTarget: nextTarget,
                 nextRisk: nextRisk,
                 nextDoneWhen: nextDoneWhen,
-                askTargets: askTargets,
+                batch: batch,
                 risk: risk,
                 usage: usage,
                 latency: output.latency
@@ -575,38 +573,34 @@ public struct LocalVisionReflexes: Reflexes {
             }
         }
 
-        if !askTargets.isEmpty {
+        if !batch.unique.isEmpty {
             let array = json["targets"] as? [Any]
-            var results: [TargetVerdict] = []
-            results.reserveCapacity(askTargets.count)
-            for (index, rawDesc) in askTargets.enumerated() {
-                guard nonEmpty(rawDesc) != nil else {
-                    results.append(TargetVerdict())
-                    continue
-                }
-                let riskRequested = targetRisk(at: index, in: ask) != nil
-                if let array, index < array.count {
-                    results.append(parseBatchTargetEntry(
-                        array[index],
+            var decoded: [TargetVerdict] = []
+            decoded.reserveCapacity(batch.unique.count)
+            for (slot, entry) in batch.unique.enumerated() {
+                let riskRequested = entry.risk != nil
+                if let array, slot < array.count {
+                    decoded.append(parseBatchTargetEntry(
+                        array[slot],
                         wantCount: ask.count,
                         riskRequested: riskRequested,
                         frameSize: frameSize,
                         coordinateSpace: coordinateSpace
                     ))
                 } else {
-                    results.append(parseSingleTarget(
-                        boxRaw: json["target_\(index)"],
-                        visibleRaw: json["target_\(index)_visible"],
-                        confidenceRaw: json["target_\(index)_confidence"],
-                        countRaw: ask.count ? json["target_\(index)_count"] : nil,
-                        riskRaw: riskRequested ? json["target_\(index)_risk"] : nil,
+                    decoded.append(parseSingleTarget(
+                        boxRaw: json["target_\(slot)"],
+                        visibleRaw: json["target_\(slot)_visible"],
+                        confidenceRaw: json["target_\(slot)_confidence"],
+                        countRaw: ask.count ? json["target_\(slot)_count"] : nil,
+                        riskRaw: riskRequested ? json["target_\(slot)_risk"] : nil,
                         riskRequested: riskRequested,
                         frameSize: frameSize,
                         coordinateSpace: coordinateSpace
                     ))
                 }
             }
-            verdict.targets = results
+            verdict.targets = batch.mapping.map { $0.map { decoded[$0] } ?? TargetVerdict() }
         }
 
         if ask.screen {
@@ -629,7 +623,7 @@ public struct LocalVisionReflexes: Reflexes {
         nextTarget: String?,
         nextRisk: String?,
         nextDoneWhen: String?,
-        askTargets: [String],
+        batch: (unique: [(target: String, risk: String?)], mapping: [Int?]),
         risk: String?,
         usage: Usage,
         latency: Duration
@@ -662,18 +656,17 @@ public struct LocalVisionReflexes: Reflexes {
             }
         }
 
-        if !askTargets.isEmpty {
-            verdict.targets = askTargets.enumerated().map { index, rawDesc in
-                guard nonEmpty(rawDesc) != nil else { return TargetVerdict() }
-                let riskRequested = targetRisk(at: index, in: ask) != nil
-                return TargetVerdict(
+        if !batch.unique.isEmpty {
+            let decoded: [TargetVerdict] = batch.unique.map { entry in
+                TargetVerdict(
                     box: nil,
                     confidence: 0.0,
                     visible: 0.0,
                     count: ask.count ? TargetCount.none : nil,
-                    risk: riskRequested ? 1.0 : nil
+                    risk: entry.risk != nil ? 1.0 : nil
                 )
             }
+            verdict.targets = batch.mapping.map { $0.map { decoded[$0] } ?? TargetVerdict() }
         }
 
         return verdict
@@ -780,11 +773,6 @@ public struct LocalVisionReflexes: Reflexes {
             verdict.screenConfidence = 0.0
             verdict.screenProbabilities = [.loading: 0.0, .dialog: 0.0, .error: 0.0, .ready: 0.0]
         }
-    }
-
-    private static func targetRisk(at index: Int, in ask: ReflexAsk) -> String? {
-        guard let risks = ask.targetRisks, index < risks.count else { return nil }
-        return nonEmpty(risks[index])
     }
 
     // MARK: - Pick

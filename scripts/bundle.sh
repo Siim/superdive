@@ -3,20 +3,53 @@
 #   scripts/bundle.sh                release build, signed with your Developer ID (else Apple Development, else ad-hoc)
 #   scripts/bundle.sh debug          debug build
 #   scripts/bundle.sh --notarize     release build, notarized and stapled, zipped to dist/Superdive.zip
+#   scripts/bundle.sh --dmg          release build packaged into dist/Superdive.dmg
+#   scripts/bundle.sh --release      shorthand for --notarize --dmg (notarized, stapled .app, .zip, and .dmg)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="release"
 NOTARIZE=false
+DMG=false
 for arg in "$@"; do
     case "$arg" in
         --notarize) NOTARIZE=true ;;
+        --dmg) DMG=true ;;
+        --release) NOTARIZE=true; DMG=true ;;
         debug|release) CONFIG="$arg" ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
 APP="dist/Superdive.app"
 ICNS="assets/icons/macos/AppIcon.icns"
+DMG_OUT="dist/Superdive.dmg"
+DMG_BG="assets/dmg/dmg-background.png"
+PROFILE="${SUPERDIVE_NOTARY_PROFILE:-superscribe-notarize-2}"
+
+if [[ "$DMG" == true ]]; then
+    if ! command -v create-dmg >/dev/null 2>&1; then
+        echo "Error: create-dmg is required for --dmg/--release. Install it with: brew install create-dmg" >&2
+        exit 1
+    fi
+    if [[ ! -f "$DMG_BG" ]]; then
+        echo "Error: missing DMG background asset: $DMG_BG" >&2
+        exit 1
+    fi
+fi
+
+SUBMIT_DIR=""
+DMG_STAGE=""
+DMG_MOUNT=""
+cleanup() {
+    if [[ -n "$DMG_MOUNT" ]]; then
+        hdiutil detach "$DMG_MOUNT" -quiet 2>/dev/null || hdiutil detach "$DMG_MOUNT" -force -quiet 2>/dev/null || true
+        rmdir "$DMG_MOUNT" 2>/dev/null || true
+    fi
+    [[ -z "$SUBMIT_DIR" ]] || rm -rf "$SUBMIT_DIR"
+    [[ -z "$DMG_STAGE" ]] || rm -rf "$DMG_STAGE"
+    rm -f dist/rw.*.Superdive.dmg(N)
+}
+trap cleanup EXIT
 
 swift build -c "$CONFIG" --product Superdive
 swift build -c "$CONFIG" --product superdive-cli
@@ -27,6 +60,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/Superdive" "$APP/Contents/MacOS/Superdive"
 cp "Sources/Superdive/Info.plist" "$APP/Contents/Info.plist"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$BIN/superdive-cli" "dist/superdive"
 
 # App icon: the committed .icns (Ink variant, Apple margins, hand-tuned 16/32 px slots).
@@ -79,11 +113,10 @@ codesign --force --sign - "$FIXTURE" >/dev/null
 
 if [[ "$NOTARIZE" == true ]]; then
     # notarytool's stored credentials: `xcrun notarytool store-credentials <profile>` once per Mac.
-    PROFILE="${SUPERDIVE_NOTARY_PROFILE:-superscribe-notarize-2}"
     # The submission goes from a temporary archive: dist/Superdive.zip only ever holds the stapled, assessed app.
+    # Notarize and staple the app first so the copy staged into Superdive.dmg also carries its own offline ticket.
     ZIP="dist/Superdive.zip"
     SUBMIT_DIR="$(mktemp -d)"
-    trap 'rm -rf "$SUBMIT_DIR"' EXIT
     SUBMIT="$SUBMIT_DIR/Superdive.zip"
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$SUBMIT"
@@ -93,4 +126,60 @@ if [[ "$NOTARIZE" == true ]]; then
     ditto -c -k --keepParent "$APP" "$ZIP"
     echo "Notarized and stapled: $APP, $ZIP"
 fi
+
+if [[ "$DMG" == true ]]; then
+    # Unmount any stale volume from an interrupted run and remove stale temporary images.
+    hdiutil detach "/Volumes/Superdive" -quiet 2>/dev/null || true
+    rm -f "$DMG_OUT" dist/rw.*.Superdive.dmg(N)
+
+    # Stage with ditto so Contents/MacOS/mlx.metallib -> ../Resources/mlx.metallib and the CodeResources seal stay intact.
+    DMG_STAGE="$(mktemp -d)"
+    ditto "$APP" "$DMG_STAGE/Superdive.app"
+
+    create-dmg \
+        --volname "Superdive" \
+        --volicon "$ICNS" \
+        --background "$DMG_BG" \
+        --window-pos 200 120 \
+        --window-size 600 400 \
+        --icon-size 100 \
+        --icon "Superdive.app" 150 190 \
+        --hide-extension "Superdive.app" \
+        --app-drop-link 450 190 \
+        --no-internet-enable \
+        "$DMG_OUT" \
+        "$DMG_STAGE"
+
+    if [[ "$IDENTITY" != "-" ]]; then
+        codesign --force "$TIMESTAMP" --sign "$IDENTITY" "$DMG_OUT"
+        codesign --verify --verbose=2 "$DMG_OUT"
+    fi
+
+    if [[ "$NOTARIZE" == true ]]; then
+        xcrun notarytool submit "$DMG_OUT" --keychain-profile "$PROFILE" --wait
+        xcrun stapler staple "$DMG_OUT"
+        xcrun stapler validate "$DMG_OUT"
+        spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_OUT"
+    fi
+
+    # Smoke-check the packaged DMG: verify the mlx.metallib symlink and sealed app signature inside the read-only mount.
+    DMG_MOUNT="$(mktemp -d)"
+    hdiutil attach "$DMG_OUT" -readonly -nobrowse -mountpoint "$DMG_MOUNT" >/dev/null
+    METALLIB_LINK="$(readlink "$DMG_MOUNT/Superdive.app/Contents/MacOS/mlx.metallib" || true)"
+    if [[ "$METALLIB_LINK" != "../Resources/mlx.metallib" ]]; then
+        echo "Error: expected Contents/MacOS/mlx.metallib -> ../Resources/mlx.metallib in $DMG_OUT, got '${METALLIB_LINK}'" >&2
+        exit 1
+    fi
+    codesign --verify --deep --strict "$DMG_MOUNT/Superdive.app"
+    hdiutil detach "$DMG_MOUNT" -quiet || hdiutil detach "$DMG_MOUNT" -force -quiet
+    rmdir "$DMG_MOUNT" 2>/dev/null || true
+    DMG_MOUNT=""
+
+    if [[ "$NOTARIZE" == true ]]; then
+        echo "Notarized and stapled DMG: $DMG_OUT"
+    else
+        echo "Packaged DMG: $DMG_OUT"
+    fi
+fi
+
 echo "Built $APP, $FIXTURE, dist/superdive and dist/mlx.metallib"

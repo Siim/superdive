@@ -3,7 +3,7 @@ import CoreText
 import Foundation
 import ImageIO
 import SuperdiveCore
-import SuperdiveMac
+@testable import SuperdiveMac
 import Testing
 import UniformTypeIdentifiers
 
@@ -264,6 +264,235 @@ import UniformTypeIdentifiers
                 Issue.record("Expected small UI label '\(target)' to match; got \(lines.map(\.text))")
                 return
             }
+        }
+    }
+
+    @Test func cachesByLastChangeSequenceAcrossIdlePromotedFramesWith3EntryLRU() async throws {
+        let displayA = CGRect(x: 0, y: 0, width: 800, height: 400)
+        let imageA = try renderSyntheticImage(
+            width: 800,
+            height: 400,
+            format: .png,
+            labels: [DrawnLabel(text: "Compose", origin: CGPoint(x: 40, y: 310), fontSize: 44)]
+        )
+        let imageB = try renderSyntheticImage(
+            width: 800,
+            height: 400,
+            format: .png,
+            labels: [DrawnLabel(text: "Archive", origin: CGPoint(x: 40, y: 310), fontSize: 44)]
+        )
+        let imageC = try renderSyntheticImage(
+            width: 800,
+            height: 400,
+            format: .png,
+            labels: [DrawnLabel(text: "Settings", origin: CGPoint(x: 40, y: 310), fontSize: 44)]
+        )
+        let imageD = try renderSyntheticImage(
+            width: 800,
+            height: 400,
+            format: .png,
+            labels: [DrawnLabel(text: "Delete", origin: CGPoint(x: 40, y: 310), fontSize: 44)]
+        )
+
+        let ocr = AppleVisionOCR()
+
+        // Frame 1 with lastChangeSequence 10 populates cache.
+        let frame1 = Frame(
+            sequence: 1,
+            capturedAt: .now,
+            image: imageA,
+            format: .png,
+            pixelSize: CGSize(width: 800, height: 400),
+            displayFrame: displayA,
+            displayID: 1,
+            lastChangeSequence: 10
+        )
+        let lines1 = await ocr.recognizeText(in: frame1)
+        #expect(!lines1.isEmpty)
+
+        // Idle-promoted static frame (higher sequence, SAME lastChangeSequence & displayID) hits cache even with empty image.
+        let idlePromoted = Frame(
+            sequence: 2,
+            capturedAt: .now,
+            image: Data(),
+            format: .png,
+            pixelSize: CGSize(width: 800, height: 400),
+            displayFrame: displayA,
+            displayID: 1,
+            lastChangeSequence: 10
+        )
+        #expect(await ocr.recognizeText(in: idlePromoted) == lines1)
+
+        // Different displayID or newer lastChangeSequence misses cache.
+        let otherDisplay = Frame(
+            sequence: 2,
+            capturedAt: .now,
+            image: Data(),
+            format: .png,
+            pixelSize: CGSize(width: 800, height: 400),
+            displayFrame: displayA,
+            displayID: 2,
+            lastChangeSequence: 10
+        )
+        #expect(await ocr.recognizeText(in: otherDisplay).isEmpty)
+
+        let changedFrame = Frame(
+            sequence: 3,
+            capturedAt: .now,
+            image: Data(),
+            format: .png,
+            pixelSize: CGSize(width: 800, height: 400),
+            displayFrame: displayA,
+            displayID: 1,
+            lastChangeSequence: 11
+        )
+        #expect(await ocr.recognizeText(in: changedFrame).isEmpty)
+
+        // Fill the 3-entry LRU with change keys 10 (already present), 20, 30 -> all 3 remain cached.
+        let lines2 = await ocr.recognizeText(in: Frame(
+            sequence: 20, capturedAt: .now, image: imageB, format: .png,
+            pixelSize: CGSize(width: 800, height: 400), displayFrame: displayA, displayID: 1, lastChangeSequence: 20
+        ))
+        let lines3 = await ocr.recognizeText(in: Frame(
+            sequence: 30, capturedAt: .now, image: imageC, format: .png,
+            pixelSize: CGSize(width: 800, height: 400), displayFrame: displayA, displayID: 1, lastChangeSequence: 30
+        ))
+        #expect(!lines2.isEmpty && !lines3.isEmpty)
+        #expect(await ocr.recognizeText(in: idlePromoted) == lines1) // touches key 10 -> LRU order is now [20, 30, 10]
+
+        // Inserting 4th entry (key 40) evicts LRU key 20 while keeping keys 30, 10, 40 warm.
+        let lines4 = await ocr.recognizeText(in: Frame(
+            sequence: 40, capturedAt: .now, image: imageD, format: .png,
+            pixelSize: CGSize(width: 800, height: 400), displayFrame: displayA, displayID: 1, lastChangeSequence: 40
+        ))
+        #expect(!lines4.isEmpty)
+        let probe20 = Frame(
+            sequence: 21, capturedAt: .now, image: Data(), format: .png,
+            pixelSize: CGSize(width: 800, height: 400), displayFrame: displayA, displayID: 1, lastChangeSequence: 20
+        )
+        let probe30 = Frame(
+            sequence: 31, capturedAt: .now, image: Data(), format: .png,
+            pixelSize: CGSize(width: 800, height: 400), displayFrame: displayA, displayID: 1, lastChangeSequence: 30
+        )
+        #expect(await ocr.recognizeText(in: probe20).isEmpty)
+        #expect(await ocr.recognizeText(in: probe30) == lines3)
+        #expect(await ocr.recognizeText(in: idlePromoted) == lines1)
+    }
+
+    @Test func splitsWideGapButtonBarsIntoExactPerControlBoundingBoxes() async throws {
+        // Pure token-gap splitting unit test: normal phrase stays grouped, wide gaps split cleanly.
+        let bar = "Don't Save Cancel Save"
+        let rDont = try #require(bar.range(of: "Don't"))
+        let rSave1 = try #require(bar.range(of: "Save"))
+        let rCancel = try #require(bar.range(of: "Cancel"))
+        let rSave2 = try #require(bar.range(of: "Save", range: rCancel.upperBound..<bar.endIndex))
+
+        let boxDont = CGRect(x: 0.10, y: 0.20, width: 0.06, height: 0.03)
+        let boxSave1 = CGRect(x: 0.17, y: 0.20, width: 0.05, height: 0.03) // gap 0.01 <= 0.054 -> grouped
+        let boxCancel = CGRect(x: 0.40, y: 0.20, width: 0.08, height: 0.03) // gap 0.18 > 0.054 -> split
+        let boxSave2 = CGRect(x: 0.60, y: 0.20, width: 0.06, height: 0.03)  // gap 0.12 > 0.054 -> split
+        let fullBox = boxDont.union(boxSave2)
+
+        let segments = AppleVisionOCR.splitWideGapTokens(
+            in: bar,
+            tokens: [
+                AppleVisionOCR.TokenBox(range: rDont, box: boxDont),
+                AppleVisionOCR.TokenBox(range: rSave1, box: boxSave1),
+                AppleVisionOCR.TokenBox(range: rCancel, box: boxCancel),
+                AppleVisionOCR.TokenBox(range: rSave2, box: boxSave2),
+            ],
+            lineHeight: 0.03,
+            fallbackBox: fullBox
+        )
+        #expect(segments.count == 3)
+        #expect(segments[0].text == "Don't Save")
+        #expect(segments[0].box == boxDont.union(boxSave1))
+        #expect(segments[1].text == "Cancel")
+        #expect(segments[1].box == boxCancel)
+        #expect(segments[2].text == "Save")
+        #expect(segments[2].box == boxSave2)
+
+        // Live Vision test on a synthetic button/menu bar where adjacent labels share one baseline.
+        let imageData = try renderSyntheticImage(
+            width: 1024,
+            height: 640,
+            format: .png,
+            labels: [
+                DrawnLabel(text: "File", origin: CGPoint(x: 60, y: 560), fontSize: 16),
+                DrawnLabel(text: "Edit", origin: CGPoint(x: 150, y: 560), fontSize: 16),
+                DrawnLabel(text: "View", origin: CGPoint(x: 240, y: 560), fontSize: 16),
+                DrawnLabel(text: "Cancel", origin: CGPoint(x: 200, y: 120), fontSize: 20),
+                DrawnLabel(text: "Save", origin: CGPoint(x: 340, y: 120), fontSize: 20),
+            ]
+        )
+        let displayFrame = CGRect(x: 0, y: 0, width: 1024, height: 640)
+        let frame = Frame(
+            sequence: 50,
+            capturedAt: .now,
+            image: imageData,
+            format: .png,
+            pixelSize: CGSize(width: 1024, height: 640),
+            displayFrame: displayFrame
+        )
+        let ocr = AppleVisionOCR()
+        let lines = await ocr.recognizeText(in: frame)
+
+        guard case .matched(let cancel) = OCRMatch.match(target: "Cancel", in: lines),
+              case .matched(let save) = OCRMatch.match(target: "Save", in: lines),
+              case .matched(let file) = OCRMatch.match(target: "File", in: lines),
+              case .matched(let edit) = OCRMatch.match(target: "Edit", in: lines),
+              case .matched(let view) = OCRMatch.match(target: "View", in: lines) else {
+            Issue.record("Expected separated button/menu bar labels; got \(lines.map(\.text))")
+            return
+        }
+        // Per-control boxes must not overlap the dead gap between buttons.
+        #expect(cancel.frame.maxX < save.frame.minX)
+        #expect(file.frame.maxX < edit.frame.minX)
+        #expect(edit.frame.maxX < view.frame.minX)
+    }
+
+    @Test func warmUpAndRegionOfInterestWorkCleanly() async throws {
+        let ocr = AppleVisionOCR()
+        await ocr.warmUp()
+        await ocr.warmUp() // idempotent second call
+
+        let imageData = try renderSyntheticImage(
+            width: 800,
+            height: 400,
+            format: .png,
+            labels: [
+                DrawnLabel(text: "Compose", origin: CGPoint(x: 40, y: 310), fontSize: 44),
+                DrawnLabel(text: "Archive", origin: CGPoint(x: 540, y: 50), fontSize: 44),
+            ]
+        )
+        let displayFrame = CGRect(x: 0, y: 0, width: 800, height: 400)
+        let frame = Frame(
+            sequence: 60,
+            capturedAt: .now,
+            image: imageData,
+            format: .png,
+            pixelSize: CGSize(width: 800, height: 400),
+            displayFrame: displayFrame
+        )
+
+        // Vision bottom-left ROI covering only the top-left quadrant (where "Compose" sits).
+        let topLeftROI = CGRect(x: 0.0, y: 0.55, width: 0.60, height: 0.45)
+        let roiLines = await ocr.recognizeText(in: frame, regionOfInterest: topLeftROI)
+        guard case .matched(let compose) = OCRMatch.match(target: "Compose", in: roiLines) else {
+            Issue.record("Expected 'Compose' in top-left ROI; got \(roiLines.map(\.text))")
+            return
+        }
+        #expect(compose.frame.midX < 400 && compose.frame.midY < 200)
+        if case .matched = OCRMatch.match(target: "Archive", in: roiLines) {
+            Issue.record("Expected 'Archive' outside top-left ROI to be excluded")
+        }
+
+        // Full-frame query still returns both labels and isn't poisoned by the ROI cache entry.
+        let fullLines = await ocr.recognizeText(in: frame)
+        guard case .matched = OCRMatch.match(target: "Compose", in: fullLines),
+              case .matched = OCRMatch.match(target: "Archive", in: fullLines) else {
+            Issue.record("Expected full-frame OCR to recognize both labels; got \(fullLines.map(\.text))")
+            return
         }
     }
 }

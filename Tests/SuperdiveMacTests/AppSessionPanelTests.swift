@@ -760,8 +760,21 @@ private func settled() async {
         let json = #"{"panelAnchor": "bottomLeft", "showInDock": true, "customInstructions": "Be brief"}"#
         let saved = try JSONDecoder().decode(AppPreferences.self, from: Data(json.utf8))
         #expect(saved.panelAnchor == .topCenter)
+        #expect(saved.panelPosition == nil)
         #expect(saved.showInDock)
         #expect(saved.customInstructions == "Be brief")
+    }
+
+    @Test func panelPositionPersistsAndCorruptPayloadFallsBackCleanly() throws {
+        var preferences = AppPreferences()
+        preferences.panelPosition = PanelPosition(xFraction: 0.28, yFraction: 0.22, edge: .bottom)
+        let saved = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(preferences))
+        #expect(saved.panelPosition == preferences.panelPosition)
+
+        let corrupt = #"{"panelPosition": {"xFraction": 0.5, "yFraction": 0.5, "edge": "sideways"}, "showInDock": true}"#
+        let recovered = try JSONDecoder().decode(AppPreferences.self, from: Data(corrupt.utf8))
+        #expect(recovered.panelPosition == nil)
+        #expect(recovered.showInDock)
     }
 
     @Test func instructionsAreCappedAt1000CharactersAndTrimmedForTheBrain() throws {
@@ -841,6 +854,76 @@ private func settled() async {
         #expect(orb.maxX == frame.maxX && orb.maxY == frame.maxY)
         relaunched.snapPanel(midX: 200, visible: visible)
         #expect(SettingsStore(defaults: defaults).app.panelAnchor == .topLeft)
+    }
+
+    @Test func freeDraggedPositionPersistsAcrossRelaunchInUpperAndLowerHalves() throws {
+        let suite = "superdive.tests.panel.pin.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = HUDModel(session: HUDTestSession(), settings: SettingsStore(defaults: defaults))
+        // Drag into the middle-upper area (NOT snapped to top-24 or top-centre).
+        let upperDrag = CGRect(x: 410, y: 740, width: 340, height: 40)
+        first.pinPanel(frame: upperDrag, visible: visible)
+        #expect(first.homeEdge == .top)
+        #expect(first.settings.app.panelAnchor == .topCenter)
+        let restoredUpper = first.panelFrame(size: upperDrag.size, visible: visible, edge: first.homeEdge)
+        #expect(abs(restoredUpper.minX - upperDrag.minX) < 0.001)
+        #expect(abs(restoredUpper.minY - upperDrag.minY) < 0.001)
+
+        // Relaunch restores the exact dragged upper-half spot and grows cards downward from it.
+        let relaunched = HUDModel(session: HUDTestSession(), settings: SettingsStore(defaults: defaults))
+        #expect(relaunched.homeEdge == .top)
+        let upperCard = relaunched.panelFrame(size: CGSize(width: 400, height: 220), visible: visible, edge: relaunched.homeEdge)
+        #expect(abs(upperCard.maxY - upperDrag.maxY) < 0.001)
+        #expect(abs(upperCard.midX - upperDrag.midX) < 0.001)
+
+        // Drag into the lower-right area: pins minY so cards grow upward, and persists across relaunch.
+        let lowerDrag = CGRect(x: 1180, y: 190, width: 340, height: 40)
+        relaunched.pinPanel(frame: lowerDrag, visible: visible)
+        #expect(relaunched.homeEdge == .bottom)
+        #expect(relaunched.settings.app.panelAnchor == .topRight)
+        let relaunchedLower = HUDModel(session: HUDTestSession(), settings: SettingsStore(defaults: defaults))
+        #expect(relaunchedLower.homeEdge == .bottom)
+        let lowerCard = relaunchedLower.panelFrame(size: CGSize(width: 400, height: 220), visible: visible, edge: relaunchedLower.homeEdge)
+        #expect(abs(lowerCard.minY - lowerDrag.minY) < 0.001)
+        #expect(abs(lowerCard.midX - lowerDrag.midX) < 0.001)
+    }
+
+    @Test func movedAsideReturnsToExactPinnedPositionNotTopCenter() throws {
+        let suite = "superdive.tests.panel.aside.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hud = HUDModel(session: HUDTestSession(), settings: SettingsStore(defaults: defaults))
+        let dragged = CGRect(x: 320, y: 210, width: 340, height: 40)
+        hud.pinPanel(frame: dragged, visible: visible)
+        #expect(hud.homeEdge == .bottom)
+
+        // Temporarily moved aside to opposite edge (.top): keeps horizontal center near the user's column.
+        let movedAside = hud.panelFrame(size: dragged.size, visible: visible, edge: HUDPlacement.opposite(hud.homeEdge))
+        #expect(movedAside.maxY == visible.maxY - HUDPlacement.margin)
+        #expect(abs(movedAside.midX - dragged.midX) < 0.001)
+
+        // Returning to homeEdge restores the user's exact dragged coordinates.
+        let returned = hud.panelFrame(size: dragged.size, visible: visible, edge: hud.homeEdge)
+        #expect(abs(returned.minX - dragged.minX) < 0.001)
+        #expect(abs(returned.minY - dragged.minY) < 0.001)
+    }
+
+    @Test func hudControllerUsesWindowDelegateFreeDragAndHidesBackdropForMinimizedOrb() throws {
+        let controller = try AppSource("Sources/Superdive/HUD/HUDController.swift")
+        #expect(controller.text.contains("NSWindowDelegate"))
+        #expect(controller.text.contains("func windowWillMove("))
+        #expect(controller.text.contains("func windowDidMove("))
+        #expect(controller.text.contains("panel.delegate = windowDelegate"))
+        #expect(controller.text.contains("model.pinPanel(frame: panel.frame, visible: visibleFrame)"))
+        #expect(controller.text.contains("effect.isHidden = orb"))
+        #expect(controller.text.contains("panel.hasShadow = !orb"))
+        #expect(!controller.text.contains("snapWhenReleased"))
+        #expect(!controller.text.contains("snapTask"))
+        #expect(!controller.text.contains("didMoveNotification"))
+        #expect(!controller.text.contains("pressedMouseButtons"))
     }
 }
 

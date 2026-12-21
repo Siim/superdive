@@ -28,6 +28,7 @@ struct SettingsView: View {
     var onWarmUpVision: @MainActor () -> Void = {}
     var onDetectOllama: @MainActor () -> Void = {}
     var onOpenVisionDownloadAssistant: @MainActor () -> Void = {}
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
     @State private var newRuleCommand = ""
@@ -76,19 +77,33 @@ struct SettingsView: View {
     // MARK: Custom instructions
 
     private var instructionsSection: some View {
-        Section {
+        let editorShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Section {
             TextEditor(text: $settings.app.customInstructions)
                 .font(.body)
                 .frame(minHeight: 72, maxHeight: 140)
                 .scrollContentBackground(.hidden)
-                .padding(4)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                .padding(8)
+                .background {
+                    ZStack {
+                        editorShape.fill(.ultraThinMaterial)
+                        editorShape.fill(Color(nsColor: .textBackgroundColor).opacity(0.48))
+                    }
+                }
+                .overlay(
+                    editorShape
+                        .strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.35 : 0.10),
+                            lineWidth: contrast == .increased ? 1 : 0.75
+                        )
+                        .allowsHitTesting(false)
+                )
                 .overlay(alignment: .topLeading) {
                     if settings.app.customInstructions.isEmpty {
                         Text("For example: Use Apple Mail for email.")
                             .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
                             .allowsHitTesting(false)
                     }
                 }
@@ -389,12 +404,17 @@ struct SettingsView: View {
                 ForEach(ActionSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
+            Picker("Pointer", selection: $settings.app.agentPointer) {
+                ForEach(AgentPointerStyle.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
         } header: {
             Text("Speed")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(settings.service.resolvedSpeed(pilot: settings.pilot).summary(for: settings.service.brain))
                 Text(settings.app.actionSpeed.detail)
+                Text(settings.app.agentPointer.detail)
                 Text("Applies to the next task")
             }
         }
@@ -824,35 +844,7 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(ok ? Color.green : Color.orange)
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Here is the answer shown on screen.")
-                        .font(.system(size: CGFloat(resolved.fontSize)))
-                        .foregroundStyle(resolved.textColor.swiftUIColor)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("Click Export…")
-                        .font(.system(size: CGFloat(resolved.fontSize), weight: .medium))
-                        .foregroundStyle(resolved.textColor.swiftUIColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(resolved.effectiveBackground.swiftUIColor)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(HUDColor.warn.opacity(0.7), lineWidth: 1)
-                        )
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(resolved.effectiveBackground.swiftUIColor)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
-                )
+                OnScreenTextPreview(style: style, resolved: resolved)
                 if !style.meetsContrastRequirement {
                     HStack {
                         Text("Selected colors have too little contrast; on-screen text adjusts to stay readable.")
@@ -862,6 +854,7 @@ struct SettingsView: View {
                         Button("Fix contrast") {
                             settings.app.textStyle = settings.app.textStyle.ensuringReadableContrast()
                         }
+                        .buttonStyle(.glass)
                         .controlSize(.small)
                     }
                 }
@@ -923,6 +916,7 @@ struct SettingsView: View {
             HStack {
                 Spacer()
                 Button("Reset style") { settings.resetTextStyle() }
+                    .buttonStyle(.glass)
                     .disabled(style.isDefault)
             }
         } header: {
@@ -1178,9 +1172,136 @@ private struct StandingRuleRow: View {
     }
 }
 
+/// Live preview of on-screen replies and overlay callouts: renders a genuine atmospheric mesh backdrop behind
+/// macOS 26 Liquid Glass pills when Default (glass) is active, or the selected solid background when customized.
+private struct OnScreenTextPreview: View {
+    let style: OnScreenTextStyle
+    let resolved: OnScreenTextStyle.Resolved
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let strong = contrast == .increased
+        let outerShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        if style.backgroundColor == nil {
+            GlassEffectContainer(spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Circle()
+                            .fill(resolved.textColor.swiftUIColor.opacity(0.85))
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                        Text("Here is the answer shown on screen.")
+                            .font(.system(size: CGFloat(resolved.fontSize), weight: .medium))
+                            .foregroundStyle(resolved.textColor.swiftUIColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .glassEffect(
+                        .regular.tint(HUDColor.tint.opacity(strong ? 0.90 : 0.58)),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(strong ? 0.65 : 0.24),
+                                        Color.white.opacity(strong ? 0.45 : 0.06),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: strong ? 1.25 : 0.75
+                            )
+                    )
+
+                    Text("Click Export…")
+                        .font(.system(size: CGFloat(resolved.fontSize), weight: .medium))
+                        .foregroundStyle(resolved.textColor.swiftUIColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .glassEffect(
+                            .regular.tint(HUDColor.tint.opacity(strong ? 0.92 : 0.64)),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(HUDColor.warn.opacity(strong ? 1.0 : 0.72), lineWidth: strong ? 1.5 : 1)
+                        )
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background { atmosphericBackdrop }
+            .clipShape(outerShape)
+            .overlay(
+                outerShape.strokeBorder(
+                    Color.white.opacity(strong ? 0.45 : 0.14),
+                    lineWidth: strong ? 1 : 0.75
+                )
+            )
+            .environment(\.colorScheme, .dark)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Here is the answer shown on screen.")
+                    .font(.system(size: CGFloat(resolved.fontSize)))
+                    .foregroundStyle(resolved.textColor.swiftUIColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Click Export…")
+                    .font(.system(size: CGFloat(resolved.fontSize), weight: .medium))
+                    .foregroundStyle(resolved.textColor.swiftUIColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(resolved.effectiveBackground.swiftUIColor)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(HUDColor.warn.opacity(strong ? 1.0 : 0.72), lineWidth: strong ? 1.5 : 1)
+                    )
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(outerShape.fill(resolved.effectiveBackground.swiftUIColor))
+            .overlay(
+                outerShape.strokeBorder(
+                    Color.secondary.opacity(strong ? 0.5 : 0.25),
+                    lineWidth: 1
+                )
+            )
+        }
+    }
+
+    private var atmosphericBackdrop: some View {
+        MeshGradient(
+            width: 3,
+            height: 3,
+            points: [
+                SIMD2<Float>(0.0, 0.0), SIMD2<Float>(0.5, 0.0), SIMD2<Float>(1.0, 0.0),
+                SIMD2<Float>(0.0, 0.5), SIMD2<Float>(0.55, 0.45), SIMD2<Float>(1.0, 0.5),
+                SIMD2<Float>(0.0, 1.0), SIMD2<Float>(0.5, 1.0), SIMD2<Float>(1.0, 1.0),
+            ],
+            colors: [
+                Color(.sRGB, red: 0.17, green: 0.16, blue: 0.24),
+                Color(.sRGB, red: 0.30, green: 0.22, blue: 0.19),
+                Color(.sRGB, red: 0.14, green: 0.21, blue: 0.30),
+                Color(.sRGB, red: 0.22, green: 0.27, blue: 0.37),
+                Color(.sRGB, red: 0.38, green: 0.29, blue: 0.24),
+                Color(.sRGB, red: 0.19, green: 0.30, blue: 0.39),
+                Color(.sRGB, red: 0.11, green: 0.13, blue: 0.19),
+                Color(.sRGB, red: 0.18, green: 0.25, blue: 0.33),
+                Color(.sRGB, red: 0.26, green: 0.20, blue: 0.23),
+            ]
+        )
+    }
+}
+
 /// User-editable list of bundle IDs or app names that always run in front even when background mode is on.
 struct AlwaysInFrontEditor: View {
     @Binding var apps: [String]
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var draft = ""
 
     var body: some View {
@@ -1193,31 +1314,49 @@ struct AlwaysInFrontEditor: View {
                         .onSubmit(addDraft)
                         .accessibilityLabel("Always in front app name or bundle ID")
                     Button("Add", action: addDraft)
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .help("Bundle IDs or app names that always run in front, even with background mode enabled.")
             if !apps.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(apps, id: \.self) { app in
-                        HStack(spacing: 8) {
-                            Text(app)
-                                .font(.callout)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            Button {
-                                apps = AlwaysInFrontList.removing(app, from: apps)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
+                GlassEffectContainer(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(apps, id: \.self) { app in
+                            HStack(spacing: 8) {
+                                Image(systemName: "macwindow")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                                Text(app)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Button {
+                                    apps = AlwaysInFrontList.removing(app, from: apps)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove \(app)")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Remove \(app)")
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .glassEffect(
+                                .regular.tint(Color.accentColor.opacity(0.06)),
+                                in: .capsule
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(
+                                        Color.primary.opacity(contrast == .increased ? 0.34 : 0.08),
+                                        lineWidth: contrast == .increased ? 1 : 0.5
+                                    )
+                            )
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.quaternary.opacity(0.5)))
                     }
                 }
             }

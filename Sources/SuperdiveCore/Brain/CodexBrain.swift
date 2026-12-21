@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// How Codex is reached.
 public enum CodexTransport: Sendable, Equatable {
@@ -67,6 +68,13 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     /// Bumped by `shutdown()`, so a spare that finishes starting afterwards is let go.
     private var spareGeneration = 0
 
+    private struct AppServerProbeKey: Hashable, Sendable {
+        let path: String
+        let mtime: Date
+    }
+
+    private static let appServerProbeCache = Mutex<[AppServerProbeKey: Bool]>([:])
+
     struct Spare {
         let session: CodexSession
         let startedAt: ContinuousClock.Instant
@@ -88,7 +96,7 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     static let signInHint = "Open Terminal and run codex login."
 
     public init(model: String = "gpt-6-sol", effort: String = "low", speedTier: BrainSpeedTier = .standard,
-                runner: any ProcessRunner = FoundationProcessRunner(),
+                runner: any ProcessRunner = FoundationProcessRunner.shared,
                 executable: URL? = nil, timeout: Duration = .seconds(120), maxSteps: Int = PlanSchema.maxSteps,
                 home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true), transport: CodexTransport = .automatic,
                 keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60)) {
@@ -194,7 +202,7 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
     public func openSession(effort requested: String? = nil) async throws -> CodexSession {
         try ClaudeCodeBrain.checkModel(model)
         let targetEffort = requested.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
-        if let warm = await takeSpare() {
+        if let warm = try await takeSpare() {
             if targetEffort != effort {
                 await warm.setDefaultEffort(targetEffort)
             }
@@ -216,6 +224,9 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
                                                speedTier: speedTier, timeout: timeout, maxSteps: maxSteps)
         } catch {
             if case ProcessFailure.notFound = error { // moved or uninstalled: look again next time
+                if let previousPath = executable?.standardizedFileURL.path {
+                    Self.invalidateAppServerProbeCache(forPath: previousPath)
+                }
                 executable = nil
                 hasAppServer = nil
                 self.server = nil
@@ -260,9 +271,28 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
             && Calendar.current.isDate(candidate.startedOn, inSameDayAs: Date())
     }
 
-    /// The spare when its server is up, it is younger than `spareLifetime` and it was started today; else nil, and a
-    /// spare that can't be used is let go. The process is checked too: a session learns that it ended a moment later.
-    private func takeSpare() async -> CodexSession? {
+    /// The spare when its server is up, it is younger than `spareLifetime` and it was started today; else adopts an
+    /// active in-flight refill (or cancels a sleeping delayed refill so we never double-spawn). A spare that can't be
+    /// used is let go. The process is checked too: a session learns that it ended a moment later.
+    private func takeSpare() async throws -> CodexSession? {
+        if let valid = await consumeValidSpare() {
+            return valid
+        }
+        if let inFlight = refilling {
+            if refillingDelayed {
+                refillID += 1
+                inFlight.cancel()
+                refilling = nil
+                refillingDelayed = false
+            } else {
+                try await awaitInFlightRefill(inFlight)
+                return await consumeValidSpare()
+            }
+        }
+        return nil
+    }
+
+    private func consumeValidSpare() async -> CodexSession? {
         guard let spare else { return nil }
         self.spare = nil
         if await isValid(spare) {
@@ -270,6 +300,18 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
         }
         await spare.session.close()
         return nil
+    }
+
+    private func awaitInFlightRefill(_ task: Task<Void, Never>) async throws {
+        try Task.checkCancellation()
+        let (done, finish) = AsyncStream.makeStream(of: Void.self)
+        let bridge = Task {
+            await task.value
+            finish.finish()
+        }
+        defer { bridge.cancel() }
+        for await _ in done {}
+        try Task.checkCancellation()
     }
 
     /// Starts a spare thread after `delay` unless one is ready or on its way. Passing `.zero` cancels any sleeping
@@ -332,6 +374,13 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
         if let hasAppServer { return hasAppServer }
         let executable = try await resolveExecutable()
         if let hasAppServer { return hasAppServer }
+        let cacheKey: AppServerProbeKey? = (runner is FoundationProcessRunner)
+            ? Self.appServerProbeKey(for: executable)
+            : nil
+        if let cacheKey, let cached = Self.appServerProbeCache.withLock({ $0[cacheKey] }) {
+            hasAppServer = cached
+            return cached
+        }
         let check: Task<Bool?, Never>
         if let checking { check = checking } else {
             let runner = runner
@@ -348,10 +397,33 @@ public actor CodexBrain: HarnessBrain, UsageReportingBrain {
         let found = await check.value
         if checking == check {
             checking = nil
-            if let found { hasAppServer = found }
+            if let found {
+                hasAppServer = found
+                if let cacheKey {
+                    Self.appServerProbeCache.withLock { cache in
+                        if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
+                        cache[cacheKey] = found
+                    }
+                }
+            }
         }
         try Task.checkCancellation()
         return found ?? false
+    }
+
+    private static func appServerProbeKey(for executable: URL) -> AppServerProbeKey? {
+        let resolved = executable.standardizedFileURL
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        return AppServerProbeKey(path: resolved.path, mtime: mtime)
+    }
+
+    private static func invalidateAppServerProbeCache(forPath path: String) {
+        appServerProbeCache.withLock { cache in
+            cache = cache.filter { $0.key.path != path }
+        }
     }
 
     /// `codex app-server --help` exits 0 and lists every flag in `appServerFlags`.

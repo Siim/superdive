@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -270,12 +271,14 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     public func element(identifier: String) async -> UIElement? {
         await onQueue {
             guard let window = self.targetWindow() else { return nil }
+            let deadline = ContinuousClock.now + self.lookupDeadline
             if let cached = self.identifierCache[identifier] {
                 let values = self.reader.values(cached.element, AX.labelledAttributes + [AX.window, AX.parent])
                 let count = AX.labelledAttributes.count
                 if AX.string(values[AX.elementAttributes.count]) == identifier,
                    let owner = AX.element(values[count]), CFEqual(owner, window),
-                   self.isAttached(cached.element, parent: AX.element(values[count + 1]), to: window) {
+                   self.isAttached(cached.element, parent: AX.element(values[count + 1]), to: window,
+                                   deadline: deadline) {
                     return self.makeElement(cached.element, info: AXNodeInfo(values: values), snapshot: self.newSnapshot(),
                                             id: 0, inWebArea: cached.inWebArea)
                 }
@@ -513,7 +516,22 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         if let cachedApp { return cachedApp }
         let app = reader.application(target.app.pid)
         cachedApp = app
+        if reader is LiveAXReader {
+            prepareAppIfNeeded(app, pid: target.app.pid)
+        }
         return app
+    }
+
+    /// Enables `AXEnhancedUserInterface` / `AXManualAccessibility` once per target app so Chromium/Electron
+    /// background windows expose their Accessibility tree.
+    private func prepareAppIfNeeded(_ app: AXUIElement, pid: pid_t) {
+        guard pid > 0, pid != AX.ownPID else { return }
+        let running = NSRunningApplication(processIdentifier: pid)
+        let bundleID = running?.bundleIdentifier ?? target.app.bundleID
+        let attributes = AXAccessibility.preparationAttributes(bundleID: bundleID, bundleURL: running?.bundleURL)
+        for attribute in attributes {
+            AXUIElementSetAttributeValue(app, attribute as CFString, kCFBooleanTrue)
+        }
     }
 
     private func appFocusedElement() -> AXUIElement? {
@@ -554,11 +572,13 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// Whether `element` (whose AXParent is `parent`) is still in `window`'s tree: every parent up to the window lists
-    /// the one below it among its children. Two reads a level.
-    private func isAttached(_ element: AXUIElement, parent: AXUIElement?, to window: AXUIElement) -> Bool {
+    /// the one below it among its children. Two reads a level, bounded by `deadline`.
+    private func isAttached(_ element: AXUIElement, parent: AXUIElement?, to window: AXUIElement,
+                            deadline: ContinuousClock.Instant = ContinuousClock.now + .milliseconds(300)) -> Bool {
         var current = element
         var next = parent
         for _ in 0..<24 {
+            guard ContinuousClock.now < deadline else { return false }
             guard let up = next, reader.children(up, limit: 400).contains(where: { CFEqual($0, current) }) else {
                 return false
             }
@@ -644,30 +664,79 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         let inWebArea: Bool
     }
 
-    /// Breadth-first under `root`, reading `attributes` (which start with `AX.elementAttributes`) once per node.
-    /// `visit` returns false to stop. Bounded by node count, depth and `deadline` (`walkDeadline` unless given).
-    private func walk(from root: AXUIElement, maxNodes: Int, maxDepth: Int, deadline budget: Duration? = nil,
-                      attributes: [String] = AX.elementAttributes, visit: (Node, [AnyObject?]) -> Bool) {
-        let deadline = ContinuousClock.now + (budget ?? walkDeadline)
-        var frontier: [(element: AXUIElement, depth: Int, inWebArea: Bool)] = [(root, 0, false)]
-        var head = 0
-        var seen = Set<AXUIElement>()
-        while head < frontier.count, seen.count < maxNodes, ContinuousClock.now < deadline {
-            let item = frontier[head]
-            head += 1
-            guard seen.insert(item.element).inserted else { continue }
-            let values = reader.values(item.element, attributes)
-            let info = AXNodeInfo(values: values)
-            if AXAccessibility.skippedRoles.contains(info.role) { continue }
-            guard visit(Node(element: item.element, info: info, depth: item.depth, inWebArea: item.inWebArea), values) else {
-                return
+    /// Queries `AXVisibleChildren` first for list/table/scroll containers so off-screen rows don't starve
+    /// sibling panes, falling back to `AXChildren` when empty or unsupported.
+    private func preferredChildren(of element: AXUIElement, role: String, limit: Int) -> [AXUIElement] {
+        guard limit > 0 else { return [] }
+        if AX.visibleChildrenRoles.contains(role) {
+            if let live = reader as? LiveAXReader {
+                let visible = live.visibleChildren(element, limit: limit)
+                if !visible.isEmpty { return visible }
+            } else if let raw = reader.attribute(element, AX.visibleChildren) as? [AnyObject] {
+                let visible = raw.prefix(limit).compactMap { AX.element($0) }
+                if !visible.isEmpty { return visible }
             }
-            guard item.depth < maxDepth, !AXRules.leafRoles.contains(info.role) else { continue }
-            let room = maxNodes - seen.count - (frontier.count - head)
-            guard room > 0 else { continue }
-            let childInWeb = item.inWebArea || info.role == "AXWebArea"
-            for child in reader.children(item.element, limit: min(room, 200)) {
-                frontier.append((child, item.depth + 1, childInWeb))
+        }
+        return reader.children(element, limit: limit)
+    }
+
+    /// Breadth-first under `root`, reading `attributes` (which start with `AX.elementAttributes`) once per node.
+    /// `visit` returns false to stop. Bounded by visible/kept node count, depth, frontier cap (`maxNodes * 3`),
+    /// optional viewport `clip`, and `deadline` (`walkDeadline` unless given).
+    private func walk(from root: AXUIElement, maxNodes: Int, maxDepth: Int, deadline budget: Duration? = nil,
+                      attributes: [String] = AX.elementAttributes, clip: CGRect? = nil,
+                      prefetchedRoot: (element: AXUIElement, info: AXNodeInfo, values: [AnyObject?])? = nil,
+                      visit: (Node, [AnyObject?]) -> Bool) {
+        let deadline = ContinuousClock.now + (budget ?? walkDeadline)
+        var frontier: [(element: AXUIElement, depth: Int, inWebArea: Bool, clip: CGRect?)] = [(root, 0, false, clip)]
+        var head = 0
+        var visited = 0
+        var seen = Set<AXUIElement>()
+        var stopped = false
+
+        while !stopped, head < frontier.count, visited < maxNodes, ContinuousClock.now < deadline {
+            autoreleasepool {
+                var batchSteps = 0
+                while !stopped, batchSteps < 64, head < frontier.count, visited < maxNodes,
+                      ContinuousClock.now < deadline {
+                    batchSteps += 1
+                    let item = frontier[head]
+                    head += 1
+                    guard seen.insert(item.element).inserted else { continue }
+                    let values: [AnyObject?]
+                    let info: AXNodeInfo
+                    if let prefetched = prefetchedRoot, CFEqual(item.element, prefetched.element) {
+                        values = prefetched.values
+                        info = prefetched.info
+                    } else {
+                        values = reader.values(item.element, attributes)
+                        info = AXNodeInfo(values: values)
+                    }
+                    if AXAccessibility.skippedRoles.contains(info.role) { continue }
+                    if let activeClip = item.clip, !AXRules.isVisible(info.frame, in: activeClip) { continue }
+                    visited += 1
+                    guard visit(Node(element: item.element, info: info, depth: item.depth, inWebArea: item.inWebArea),
+                                values) else {
+                        stopped = true
+                        return
+                    }
+                    guard item.depth < maxDepth, !AXRules.leafRoles.contains(info.role) else { continue }
+                    var childClip = item.clip
+                    if info.role == "AXScrollArea", let frame = info.frame, frame.width > 0, frame.height > 0 {
+                        childClip = childClip.map { $0.intersection(frame) } ?? frame
+                        if let c = childClip, c.isNull || c.isEmpty { continue }
+                    }
+                    let childLimit = AXAccessibility.bfsChildLimit(
+                        frontierCount: frontier.count,
+                        maxNodes: maxNodes,
+                        maxChildrenPerNode: AXAccessibility.defaultMaxChildrenPerNode
+                    )
+                    guard childLimit > 0, ContinuousClock.now < deadline else { continue }
+                    let childInWeb = item.inWebArea || info.role == "AXWebArea"
+                    for child in preferredChildren(of: item.element, role: info.role, limit: childLimit) {
+                        frontier.append((child, item.depth + 1, childInWeb, childClip))
+                    }
+                }
             }
         }
     }
@@ -698,13 +767,14 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// the foreground grounding does: the app knows what it draws on top inside its window. While the window has a
     /// sheet, a control beside the sheet is no answer either: the window is modal, as the walk treats it.
     private func hitElement(_ point: CGPoint, window: AXUIElement) -> HitAnswer {
+        let deadline = ContinuousClock.now + walkDeadline
         guard let hit = reader.element(in: appElement(), at: point), !CFEqual(hit, window),
               isInside(hit, window: window) else { return .noAnswer }
         if hasSheet(window), !isInSheet(hit) { return .answered(nil) }
         var chain: [(element: AXUIElement, role: String, subrole: String?)] = []
         var inWebArea = false
         var current: AXUIElement? = hit
-        while let element = current, chain.count < 40 {
+        while let element = current, chain.count < 40, ContinuousClock.now < deadline {
             let values = reader.values(element, [AX.role, AX.subrole, AX.parent])
             let role = AX.string(values[0]) ?? "AXUnknown"
             if role == "AXWebArea" { inWebArea = true; break }
@@ -714,7 +784,8 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         }
         var fallback: (element: AXUIElement, actions: [String])?
         for link in chain {
-            let actions = reader.actions(link.element)
+            guard ContinuousClock.now < deadline else { break }
+            let actions = AXRules.needsActions(role: link.role, inWebArea: inWebArea) ? reader.actions(link.element) : []
             switch AXRules.verdict(role: link.role, subrole: link.subrole, actions: actions, inWebArea: inWebArea) {
             case .actionable:
                 return .answered(makeElement(link.element, info: info(link.element), snapshot: newSnapshot(), id: 0,
@@ -725,7 +796,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
                 continue
             }
         }
-        guard let fallback else { return .answered(nil) }
+        guard let fallback, ContinuousClock.now < deadline else { return .answered(nil) }
         return .answered(makeElement(fallback.element, info: info(fallback.element), snapshot: newSnapshot(), id: 0,
                                      inWebArea: inWebArea, actions: fallback.actions))
     }
@@ -782,7 +853,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         var seen = Set<AXUIElement>()
         var head = 0
         var windowHasSheet = false
-        while head < frontier.count, seen.count < walkLimit, ContinuousClock.now < deadline {
+        while head < frontier.count, kept.count < walkLimit, ContinuousClock.now < deadline {
             let item = frontier[head]
             head += 1
             // An element listed twice (a table's cell under its row and its column) is one element.
@@ -801,7 +872,13 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
             let index = kept.count - 1
             let childInWeb = item.inWebArea || role == "AXWebArea"
             let childInSheet = item.inSheet || role == "AXSheet"
-            for child in reader.children(item.element, limit: max(1, min(200, walkLimit - seen.count))) {
+            let childLimit = AXAccessibility.bfsChildLimit(
+                frontierCount: frontier.count,
+                maxNodes: walkLimit,
+                maxChildrenPerNode: AXAccessibility.defaultMaxChildrenPerNode
+            )
+            guard childLimit > 0 else { continue }
+            for child in preferredChildren(of: item.element, role: role, limit: childLimit) {
                 frontier.append(Item(element: child, depth: item.depth + 1, inWebArea: childInWeb, inSheet: childInSheet,
                                      parent: index))
             }
@@ -858,20 +935,26 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         let maxNodes = walkLimit * 2
         var frontier: [(element: AXUIElement, depth: Int, inWebArea: Bool)] = [(window, 0, false)]
         var head = 0
+        var visited = 0
         var seen = Set<AXUIElement>()
-        while head < frontier.count, seen.count < maxNodes, ContinuousClock.now < deadline {
+        while head < frontier.count, visited < maxNodes, ContinuousClock.now < deadline {
             let item = frontier[head]
             head += 1
             guard seen.insert(item.element).inserted else { continue }
             let values = reader.values(item.element, [AX.role, AX.identifier])
             let role = AX.string(values[0]) ?? "AXUnknown"
             if AXAccessibility.skippedRoles.contains(role) { continue }
+            visited += 1
             if AX.string(values[1]) == identifier { return (item.element, item.inWebArea) }
             guard item.depth < 16, !AXRules.leafRoles.contains(role) else { continue }
-            let room = maxNodes - seen.count - (frontier.count - head)
-            guard room > 0 else { continue }
+            let childLimit = AXAccessibility.bfsChildLimit(
+                frontierCount: frontier.count,
+                maxNodes: maxNodes,
+                maxChildrenPerNode: AXAccessibility.defaultMaxChildrenPerNode
+            )
+            guard childLimit > 0, ContinuousClock.now < deadline else { continue }
             let childInWeb = item.inWebArea || role == "AXWebArea"
-            for child in reader.children(item.element, limit: min(room, 200)) {
+            for child in preferredChildren(of: item.element, role: role, limit: childLimit) {
                 frontier.append((child, item.depth + 1, childInWeb))
             }
         }
@@ -879,11 +962,13 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// The window IDs of the target window's attached sheets among `own` (the app's windows above it): by the private
-    /// window ID, else the one window with the sheet's frame.
+    /// window ID, else the one window with the sheet's frame. Bounded by `walkDeadline`.
     private func attachedSheets(among own: [WindowRecord]) -> Set<UInt32> {
+        let deadline = ContinuousClock.now + walkDeadline
         guard let window = targetWindow() else { return [] }
         var ids: Set<UInt32> = []
         for child in reader.children(window, limit: 200) {
+            guard ContinuousClock.now < deadline else { break }
             let values = reader.values(child, [AX.role, AX.position, AX.size])
             guard AX.string(values[0]) == "AXSheet" else { continue }
             if let id = reader.windowID(of: child), own.contains(where: { $0.id == id }) {
@@ -935,18 +1020,66 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         return matches
     }
 
+    private static let peekableControlRoles: Set<String> = ["AXButton", "AXLink", "AXMenuItem"]
+
+    private func peekStaticTextLabel(of element: AXUIElement) -> String? {
+        for child in reader.children(element, limit: 4) {
+            let values = reader.values(child, [AX.role, AX.subrole, AX.title, AX.description, AX.value])
+            let role = AX.string(values[0])
+            guard role == "AXStaticText" else { continue }
+            guard !AXRules.isSecure(role: role, subrole: AX.string(values[1])) else { continue }
+            if let text = AXRules.label(title: AX.string(values[2]),
+                                        description: AX.string(values[3]),
+                                        placeholder: AX.string(values[4])) {
+                return text
+            }
+        }
+        return nil
+    }
+
     private func findLabelled(_ match: LabelMatch, near: CGPoint?) -> [UIElement] {
         let snapshot = newSnapshot()
         var found: [(element: AXUIElement, info: AXNodeInfo, label: String, score: Double, inWebArea: Bool)] = []
         if let window = targetWindow() {
-            walk(from: window, maxNodes: walkLimit * 2, maxDepth: 12) { node, _ in
-                guard !AXRules.structuralRoles.contains(node.info.role), !node.info.isSecure,
-                      let label = self.label(node.element, info: node.info) else { return true }
-                let score = match.score(label: label)
-                if score > 0, let frame = node.info.frame, frame.width > 0, frame.height > 0 {
-                    found.append((node.element, node.info, label, score, node.inWebArea))
+            let rootValues = reader.values(window, AX.elementAttributes)
+            let rootInfo = AXNodeInfo(values: rootValues)
+            let screens = server.screens().reduce(CGRect.null) { $0.union($1) }
+            let clip: CGRect?
+            var windowOffScreen = false
+            if let wf = rootInfo.frame, wf.width > 0, wf.height > 0 {
+                if !screens.isNull, !screens.isEmpty {
+                    let intersection = wf.intersection(screens)
+                    if intersection.isNull || intersection.isEmpty {
+                        clip = nil
+                        windowOffScreen = true
+                    } else {
+                        clip = intersection
+                    }
+                } else {
+                    clip = wf
                 }
-                return true
+            } else {
+                clip = (!screens.isNull && !screens.isEmpty) ? screens : nil
+            }
+            if !windowOffScreen {
+                walk(from: window, maxNodes: walkLimit * 2, maxDepth: 16, clip: clip,
+                     prefetchedRoot: (window, rootInfo, rootValues)) { node, _ in
+                    guard !AXRules.structuralRoles.contains(node.info.role), !node.info.isSecure else { return true }
+                    let resolvedLabel: String?
+                    if let direct = self.label(node.element, info: node.info) {
+                        resolvedLabel = direct
+                    } else if Self.peekableControlRoles.contains(node.info.role) {
+                        resolvedLabel = self.peekStaticTextLabel(of: node.element)
+                    } else {
+                        resolvedLabel = nil
+                    }
+                    guard let label = resolvedLabel else { return true }
+                    let score = match.score(label: label)
+                    if score > 0, let frame = node.info.frame, frame.width > 0, frame.height > 0 {
+                        found.append((node.element, node.info, label, score, node.inWebArea))
+                    }
+                    return true
+                }
             }
         }
         var ranked = LabelMatch.rank(found.enumerated().map { index, hit in
@@ -1040,19 +1173,28 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     }
 
     private func findMenuItem(path: [String]) -> MenuItemInfo? {
+        let deadline = ContinuousClock.now + walkDeadline * 3
         let bar = menuBarItems()
-        guard path.count >= 2,
-              let top = bar.first(where: {
-                  AXMenuRules.titleMatches(AX.string(reader.attribute($0.element, AX.title)), path[0])
-              })
-        else { return nil }
+        guard path.count >= 2 else { return nil }
+        var matchedTop: (index: Int, element: AXUIElement, title: String?)?
+        for item in bar {
+            guard ContinuousClock.now < deadline else { return nil }
+            let title = AX.string(reader.attribute(item.element, AX.title))
+            if AXMenuRules.titleMatches(title, path[0]) {
+                matchedTop = (item.index, item.element, title)
+                break
+            }
+        }
+        guard let top = matchedTop else { return nil }
         var current = top.element
-        let topTitle = AX.string(reader.attribute(top.element, AX.title))
+        let topTitle = top.title
         var walked = [topTitle ?? path[0]]
         for (index, title) in path.dropFirst().enumerated() {
+            guard ContinuousClock.now < deadline else { return nil }
             let candidates = menuChildren(of: current)
             var hit: (element: AXUIElement, values: [AnyObject?])?
             for candidate in candidates {
+                guard ContinuousClock.now < deadline else { return nil }
                 let values = reader.values(candidate, Self.menuItemAttributes)
                 if AXMenuRules.titleMatches(AX.string(values[1]), title) { hit = (candidate, values); break }
             }

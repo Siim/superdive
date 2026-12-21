@@ -80,6 +80,7 @@ final class AppModel {
     @ObservationIgnored let mlxManager = Services.sharedMLXManager
     @ObservationIgnored private(set) var hudController: HUDController?
     @ObservationIgnored private var overlayController: OverlayController?
+    @ObservationIgnored private var agentPointer: AgentPointerController?
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var setupWindow: NSWindow?
     @ObservationIgnored private var settingsWindow: NSWindow?
@@ -120,8 +121,13 @@ final class AppModel {
         self.hudController = hudController
         let overlayController = OverlayController(model: overlay, capturable: options.capturable)
         self.overlayController = overlayController
+        let agentPointer = AgentPointerController(feed: (session as? LiveSessionController)?.agentPointer ?? AgentPointerFeed())
+        self.agentPointer = agentPointer
         hud.onReset = { [weak self] in self?.overlay.clear() }
-        hud.onSessionEnd = { [weak self] in self?.overlay.clearAll() }
+        hud.onSessionEnd = { [weak self] in
+            self?.overlay.clearAll()
+            self?.agentPointer?.release()
+        }
         hud.onOpenSettings = { [weak self] in self?.showSettings() }
         overlay.onTarget = { [weak hudController] rect in hudController?.avoid(target: rect) }
         if let live = session as? LiveSessionController {
@@ -155,6 +161,7 @@ final class AppModel {
                 self.feedbackLog.record(event)
                 self.hud.apply(event)
                 self.overlay.apply(event)
+                self.agentPointer?.apply(event)
             }
         }
         registerShortcuts()
@@ -183,6 +190,12 @@ final class AppModel {
             guard let self else { return }
             let style = self.settings.app.textStyle
             if self.overlay.textStyle != style { self.overlay.textStyle = style }
+        }
+        // Superdive's pointer follows Settings › Speed › Pointer (the Mac pointer style lets go at once).
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let style = self.settings.app.agentPointer
+            if self.agentPointer?.style != style { self.agentPointer?.style = style }
         }
         // Keep floating subtitles enabled state in sync with Settings and menu bar toggles.
         observeChanges { [weak self] in
@@ -251,6 +264,8 @@ final class AppModel {
         ollamaDetectTask = nil
         remoteRelaySyncTask?.cancel()
         remoteRelaySyncTask = nil
+        // The WindowServer shows the pointer again when Superdive's connection closes anyway; this is just tidy.
+        agentPointer?.release()
         let relay = remoteRelayServer
         Task { await relay.stop() }
         (session as? LiveSessionController)?.shutdown()
@@ -1050,6 +1065,11 @@ final class AppModel {
         host.sizingOptions = []
         window.contentView = host
         window.title = title
+        window.titleVisibility = .visible
+        window.titlebarAppearsTransparent = true
+        window.toolbarStyle = .unified
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
         window.contentMinSize = NSSize(width: size.width, height: 420)
         window.contentMaxSize = NSSize(width: size.width, height: 2000)

@@ -274,4 +274,75 @@ import Testing
                                             frame: CGRect(x: 520, y: 492, width: 10, height: 10))
         #expect(!Grounding.lands(insideButton, on: text, target: "the Archive button"))
     }
+
+    // MARK: Nested same-label dedup & proximity tie-breaking
+
+    @Test func actionableCollapsesNestedSameLabelButtonAndStaticTextIntoInteractiveControl() {
+        let app = "com.electron.app"
+        let button = Self.makeControl(1, role: "AXButton", label: "Save",
+                                      frame: CGRect(x: 400, y: 300, width: 90, height: 32), owner: app)
+        let innerText = Self.makeControl(2, role: "AXStaticText", label: "Save",
+                                         frame: CGRect(x: 420, y: 307, width: 50, height: 18), owner: app)
+        // Slight 1 pt subpixel overhang on inner text still collapses within 2 pt tolerance.
+        let subpixelText = Self.makeControl(3, role: "AXStaticText", label: "save",
+                                            frame: CGRect(x: 420, y: 299, width: 50, height: 34), owner: app)
+
+        // Button first, then text -> keeps button.
+        let keptButtonFirst = Grounding.actionable([button, innerText], display: Self.display)
+        #expect(keptButtonFirst == [button])
+        #expect(Grounding.chooseWindowFallback(byLabel: keptButtonFirst, target: "the Save button") == .one(button))
+
+        // Text first, then button -> upgrades to interactive button!
+        let keptTextFirst = Grounding.actionable([innerText, subpixelText, button], display: Self.display)
+        #expect(keptTextFirst == [button])
+        #expect(Grounding.choose(byLabel: keptTextFirst, target: "the Save button") == .one(button))
+
+        // Two distinct side-by-side Save buttons do NOT collapse and remain `.several`.
+        let secondButton = Self.makeControl(4, role: "AXButton", label: "Save",
+                                            frame: CGRect(x: 650, y: 300, width: 90, height: 32), owner: app)
+        let distinct = Grounding.actionable([button, innerText, secondButton], display: Self.display)
+        #expect(distinct == [button, secondButton])
+        #expect(Grounding.chooseWindowFallback(byLabel: distinct, target: "the Save button") == .several)
+
+        // Same-label element belonging to a different app is not collapsed.
+        let otherAppText = Self.makeControl(5, role: "AXStaticText", label: "Save",
+                                            frame: CGRect(x: 420, y: 307, width: 50, height: 18), owner: "com.other.app")
+        #expect(Grounding.actionable([button, otherAppText], display: Self.display) == [button, otherAppText])
+    }
+
+    @Test func chooseWindowFallbackDisambiguatesMultiMatchWithNearOnlyWhenClearlyCloser() {
+        // Centers: topSave = (200, 100), bottomSave = (200, 360) -> 260 pt apart.
+        let topSave = Self.makeControl(1, label: "Save", frame: CGRect(x: 160, y: 84, width: 80, height: 32))
+        let bottomSave = Self.makeControl(2, label: "Save", frame: CGRect(x: 160, y: 344, width: 80, height: 32))
+        let pair = [topSave, bottomSave]
+
+        // Without `near`, ties stay `.several`.
+        #expect(Grounding.chooseWindowFallback(byLabel: pair, target: "the Save button") == .several)
+        #expect(Grounding.chooseWindowFallback(byLabel: pair, target: "the Save button", near: nil) == .several)
+
+        // Clearly closer to topSave (dist 20 <= 120, runnerUp 240 >= 2× and >= +80) -> picks topSave.
+        #expect(Grounding.chooseWindowFallback(byLabel: pair, target: "the Save button",
+                                               near: CGPoint(x: 200, y: 120)) == .one(topSave))
+        // Within 120 pt (dist 90) and runner-up is 170 pt away (margin 80 >= 80) -> picks topSave.
+        #expect(Grounding.chooseWindowFallback(byLabel: pair, target: "the Save button",
+                                               near: CGPoint(x: 200, y: 190)) == .one(topSave))
+        // Midpoint (130 pt from each, > 120 and tied) -> `.several`.
+        #expect(Grounding.chooseWindowFallback(byLabel: pair, target: "the Save button",
+                                               near: CGPoint(x: 200, y: 230)) == .several)
+
+        // Closer pair: (200, 100) and (200, 220), 120 pt apart. At y=150: d0=50, d1=70 (< 2× and margin 20 < 80) -> `.several`.
+        let closeBottom = Self.makeControl(3, label: "Save", frame: CGRect(x: 160, y: 204, width: 80, height: 32))
+        #expect(Grounding.chooseWindowFallback(byLabel: [topSave, closeBottom], target: "the Save button",
+                                               near: CGPoint(x: 200, y: 150)) == .several)
+        // At y=130: d0=30 <= 120, d1=90 >= 2×30 -> picks topSave.
+        #expect(Grounding.chooseWindowFallback(byLabel: [topSave, closeBottom], target: "the Save button",
+                                               near: CGPoint(x: 200, y: 130)) == .one(topSave))
+
+        // Also disambiguates strong superset ties when `near` clearly points at one.
+        let sendMsg = Self.makeControl(4, label: "Send message (⌘↩)", frame: CGRect(x: 100, y: 100, width: 100, height: 32))
+        let sendPrompt = Self.makeControl(5, label: "Send prompt", frame: CGRect(x: 700, y: 600, width: 100, height: 32))
+        #expect(Grounding.chooseWindowFallback(byLabel: [sendMsg, sendPrompt], target: "the Send button") == .several)
+        #expect(Grounding.chooseWindowFallback(byLabel: [sendMsg, sendPrompt], target: "the Send button",
+                                               near: CGPoint(x: 740, y: 610)) == .one(sendPrompt))
+    }
 }

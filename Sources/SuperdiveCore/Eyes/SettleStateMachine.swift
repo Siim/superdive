@@ -86,26 +86,30 @@ public struct SettleStateMachine: Sendable, Equatable {
         hasDirtyRects: Bool
     ) {
         lastFrameAt = now
-        let significant: Bool
-        if !hasDirtyRects && changedFraction < config.changeFractionThreshold {
-            significant = false
-        } else {
-            significant = changedFraction >= config.changeFractionThreshold
-        }
+        let zeroDirtyIdle = !hasDirtyRects && changedFraction < config.changeFractionThreshold
+        let significant = !zeroDirtyIdle && changedFraction >= config.changeFractionThreshold
 
         if significant {
             lastChangeAt = now
             lastSettledAt = nil
             isIdle = false
-        } else if let lastChangeAt {
-            if lastChangeAt.duration(to: now) >= config.quietDuration {
-                isIdle = true
-                if lastSettledAt == nil {
-                    lastSettledAt = now
-                }
-            }
         } else {
-            isIdle = true
+            if zeroDirtyIdle {
+                // Explicit zero-dirty-rect idle confirmation from ScreenCaptureKit;
+                // `evaluate` still enforces `minIdleConfirmationLag` / `minNoChangeIdleLag`.
+                lastIdleAt = now
+                isIdle = true
+            }
+            if let lastChangeAt {
+                if lastChangeAt.duration(to: now) >= config.quietDuration {
+                    isIdle = true
+                    if lastSettledAt == nil {
+                        lastSettledAt = now
+                    }
+                }
+            } else {
+                isIdle = true
+            }
         }
     }
 

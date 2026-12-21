@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 import enum SuperdiveCore.DrawingGeometry
 import enum SuperdiveCore.DrawingShape
@@ -243,5 +245,221 @@ import struct SuperdiveCore.TypedTexts
         #expect(stepLine.contains("<17 characters>"))
 
         #expect(EventTrace.line(.clearDrawings, typed: &typed) == "clear drawings")
+    }
+
+    // MARK: - Target Click Confirmation, Corner Brackets, Smooth Path, and Rendering
+
+    @MainActor
+    @Test func targetClickConfirmationSetsConfirmedAndClearsAfterConfirmFade() async throws {
+        let model = OverlayModel()
+        let rect = CGRect(x: 120, y: 80, width: 96, height: 34)
+
+        model.apply(.target(rect, label: "Send"))
+        let initial = try #require(model.target)
+        #expect(initial.shown)
+        #expect(!initial.confirmed)
+        #expect(initial.rect == rect)
+
+        // Finishing the step marks the target confirmed and starts its 240 ms confirmation ripple fade.
+        model.apply(.stepFinished(index: 0))
+        let confirming = try #require(model.target)
+        #expect(confirming.id == initial.id)
+        #expect(confirming.confirmed)
+        #expect(!confirming.shown)
+
+        // Subsequent fadeTarget() calls (e.g. next step transition) do not prematurely clear the ripple.
+        model.apply(.step(index: 1, Step(kind: .say, text: "Done")))
+        #expect(model.target?.id == initial.id)
+        #expect(model.target?.confirmed == true)
+
+        let cleared = await Starved.eventually { model.target == nil }
+        #expect(cleared, "confirmed target should clear after OverlayModel.confirmFade")
+        #expect(model.isEmpty)
+
+        // Withdrawing confirmation fades the target without setting confirmed.
+        model.apply(.target(rect, label: "Delete"))
+        model.apply(.confirmWithdrawn)
+        let withdrawn = try #require(model.target)
+        #expect(!withdrawn.shown)
+        #expect(!withdrawn.confirmed)
+
+        // A new target arriving during a fade replaces it cleanly with a fresh unconfirmed target.
+        let nextRect = CGRect(x: 260, y: 140, width: 80, height: 28)
+        model.apply(.target(nextRect, label: "Cancel"))
+        let replacement = try #require(model.target)
+        #expect(replacement.id != withdrawn.id)
+        #expect(replacement.shown)
+        #expect(!replacement.confirmed)
+        #expect(replacement.rect == nextRect)
+    }
+
+    @MainActor
+    @Test func cornerBracketsShapeProducesValidFourCornerPathAndClampsSmallRects() {
+        #expect(abs(CornerBracketsShape.defaultArmLength(for: CGSize(width: 120, height: 44)) - 10.56) < 0.01)
+        #expect(CornerBracketsShape.defaultArmLength(for: CGSize(width: 240, height: 180)) == 12)
+        #expect(CornerBracketsShape.defaultArmLength(for: CGSize(width: 12, height: 12)) == 6)
+
+        let standardRect = CGRect(x: 0, y: 0, width: 100, height: 48)
+        let standardPath = CornerBracketsShape(cornerRadius: 10).path(in: standardRect)
+        #expect(!standardPath.isEmpty)
+        let bounds = standardPath.boundingRect
+        #expect(abs(bounds.minX - standardRect.minX) < 0.01)
+        #expect(abs(bounds.minY - standardRect.minY) < 0.01)
+        #expect(abs(bounds.maxX - standardRect.maxX) < 0.01)
+        #expect(abs(bounds.maxY - standardRect.maxY) < 0.01)
+
+        let tinyRect = CGRect(x: 0, y: 0, width: 8, height: 8)
+        let tinyPath = CornerBracketsShape(cornerRadius: 4).path(in: tinyRect)
+        #expect(!tinyPath.isEmpty)
+        #expect(tinyRect.insetBy(dx: -0.05, dy: -0.05).contains(tinyPath.boundingRect))
+
+        #expect(CornerBracketsShape(cornerRadius: 8).path(in: .zero).isEmpty)
+    }
+
+    @Test func smoothPathThroughPointsHandlesShortListsAndPreservesEndpoints() {
+        #expect(OverlayTheme.smoothPath(through: []).isEmpty)
+        #expect(OverlayTheme.smoothPath(through: [CGPoint(x: 10, y: 20)]).isEmpty)
+
+        let segment = OverlayTheme.smoothPath(through: [CGPoint(x: 10, y: 20), CGPoint(x: 90, y: 60)])
+        #expect(segment.boundingRect == CGRect(x: 10, y: 20, width: 80, height: 40))
+
+        let points = [
+            CGPoint(x: 10, y: 10),
+            CGPoint(x: 50, y: 10),
+            CGPoint(x: 50, y: 60),
+            CGPoint(x: 90, y: 60),
+        ]
+        let smoothed = OverlayTheme.smoothPath(through: points)
+        #expect(!smoothed.isEmpty)
+        let bounds = smoothed.boundingRect
+        #expect(abs(bounds.minX - 10) < 0.01)
+        #expect(abs(bounds.maxX - 90) < 0.01)
+        #expect(abs(bounds.minY - 10) < 0.01)
+        #expect(abs(bounds.maxY - 60) < 0.01)
+    }
+
+    @MainActor
+    @Test func overlayViewRendersTargetDrawingsAndAnnotationCleanly() throws {
+        let screen = CGRect(x: 0, y: 0, width: 320, height: 240)
+
+        // 1. TargetOutline: centered symmetrically at U6 4 pt clearance, and Increase Contrast widens solid border.
+        let targetModel = OverlayModel()
+        let targetRect = CGRect(x: 110, y: 90, width: 100, height: 48)
+        targetModel.apply(.target(targetRect, label: "Submit"))
+
+        let normalTargetRep = try render(OverlayView(
+            model: targetModel,
+            screen: screen,
+            screens: [screen],
+            reduceMotionOverride: true,
+            increasedContrastOverride: false
+        ))
+        let contrastTargetRep = try render(OverlayView(
+            model: targetModel,
+            screen: screen,
+            screens: [screen],
+            reduceMotionOverride: true,
+            increasedContrastOverride: true
+        ))
+
+        let frame = targetRect.insetBy(dx: -4, dy: -4)
+        #expect(opaquePixels(in: normalTargetRep, rect: CGRect(x: frame.minX - 2, y: frame.minY - 2, width: frame.width + 4, height: 6)) > 20)
+        #expect(opaquePixels(in: normalTargetRep, rect: CGRect(x: frame.minX - 2, y: frame.maxY - 4, width: frame.width + 4, height: 6)) > 20)
+        #expect(opaquePixels(in: normalTargetRep, rect: CGRect(x: frame.minX - 2, y: frame.minY - 2, width: 6, height: frame.height + 4)) > 20)
+        #expect(opaquePixels(in: normalTargetRep, rect: CGRect(x: frame.maxX - 4, y: frame.minY - 2, width: 6, height: frame.height + 4)) > 20)
+        #expect(opaquePixels(in: normalTargetRep, rect: CGRect(x: 0, y: 0, width: 40, height: 40)) == 0)
+
+        let perimeterZone = frame.insetBy(dx: -8, dy: -8)
+        let normalSolid = opaquePixels(in: normalTargetRep, rect: perimeterZone, threshold: 230)
+        let contrastSolid = opaquePixels(in: contrastTargetRep, rect: perimeterZone, threshold: 230)
+        #expect(contrastSolid > normalSolid, "Increase Contrast should produce denser solid reticle strokes (\(contrastSolid) vs \(normalSolid))")
+
+        // 2. Persistent drawings (.box, .circle with badge, .arrow, .path, .text) render cleanly in their expected regions.
+        let drawingModel = OverlayModel()
+        drawingModel.apply(.drawing(OverlayDrawing(shape: .box, geometry: .rect(CGRect(x: 24, y: 24, width: 64, height: 32)))))
+        drawingModel.apply(.drawing(OverlayDrawing(shape: .circle, geometry: .rect(CGRect(x: 184, y: 24, width: 48, height: 30)), stepNumber: 1)))
+        drawingModel.apply(.drawing(OverlayDrawing(
+            shape: .arrow,
+            geometry: .arrow(from: CGRect(x: 24, y: 130, width: 32, height: 24),
+                             to: CGRect(x: 164, y: 130, width: 36, height: 24))
+        )))
+        drawingModel.apply(.drawing(OverlayDrawing(
+            shape: .path,
+            geometry: .path([CGPoint(x: 230, y: 120), CGPoint(x: 262, y: 152), CGPoint(x: 296, y: 128)])
+        )))
+        drawingModel.apply(.drawing(OverlayDrawing(
+            shape: .text,
+            geometry: .text(anchor: CGRect(x: 152, y: 196, width: 16, height: 16)),
+            label: "Check"
+        )))
+
+        let drawingsRep = try render(OverlayView(
+            model: drawingModel,
+            screen: screen,
+            screens: [screen],
+            reduceMotionOverride: true,
+            increasedContrastOverride: false
+        ))
+        #expect(opaquePixels(in: drawingsRep, rect: CGRect(x: 12, y: 12, width: 88, height: 56)) > 60)
+        #expect(opaquePixels(in: drawingsRep, rect: CGRect(x: 170, y: 10, width: 84, height: 58)) > 60)
+        #expect(opaquePixels(in: drawingsRep, rect: CGRect(x: 84, y: 132, width: 36, height: 20)) > 20, "arrow shaft should render")
+        #expect(opaquePixels(in: drawingsRep, rect: CGRect(x: 146, y: 130, width: 22, height: 24)) > 20, "arrow head should render")
+        #expect(opaquePixels(in: drawingsRep, rect: CGRect(x: 224, y: 114, width: 78, height: 46)) > 30, "smooth path should render")
+        #expect(opaquePixels(in: drawingsRep, rect: CGRect(x: 60, y: 174, width: 200, height: 56)) > 60, "text callout pill should render")
+
+        // 3. PointAnnotation renders both its ring and its unified DrawingLabelPill.
+        let annotationModel = OverlayModel()
+        let annotationRect = CGRect(x: 136, y: 66, width: 48, height: 34)
+        annotationModel.apply(.annotation(annotationRect, label: "Click here"))
+        let annotationRep = try render(OverlayView(
+            model: annotationModel,
+            screen: screen,
+            screens: [screen],
+            reduceMotionOverride: true,
+            increasedContrastOverride: false
+        ))
+        let ring = AnnotationLayout.ring(around: annotationRect, display: screen)
+        #expect(opaquePixels(in: annotationRep, rect: ring.insetBy(dx: -4, dy: -4)) > 60)
+        #expect(opaquePixels(in: annotationRep, rect: CGRect(x: 60, y: ring.maxY + 4, width: 200, height: 48)) > 60)
+    }
+
+    @MainActor
+    private func render<V: View>(_ view: V) throws -> NSBitmapImageRep {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        var cgImage: CGImage?
+        renderer.render { size, draw in
+            let width = max(1, Int(size.width.rounded(.up)))
+            let height = max(1, Int(size.height.rounded(.up)))
+            guard let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return }
+            context.clear(CGRect(origin: .zero, size: CGSize(width: width, height: height)))
+            draw(context)
+            cgImage = context.makeImage()
+        }
+        return NSBitmapImageRep(cgImage: try #require(cgImage, "ImageRenderer produced no image"))
+    }
+
+    private func opaquePixels(in rep: NSBitmapImageRep, rect: CGRect, threshold: UInt8 = 0) -> Int {
+        let minX = max(0, Int(rect.minX.rounded(.down)))
+        let maxX = min(rep.pixelsWide, Int(rect.maxX.rounded(.up)))
+        let minY = max(0, Int(rect.minY.rounded(.down)))
+        let maxY = min(rep.pixelsHigh, Int(rect.maxY.rounded(.up)))
+        guard minX < maxX, minY < maxY else { return 0 }
+        var count = 0
+        for y in minY..<maxY {
+            for x in minX..<maxX {
+                let alpha = UInt8(((rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) * 255).rounded())
+                if alpha > threshold { count += 1 }
+            }
+        }
+        return count
     }
 }

@@ -38,11 +38,72 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     private var snapshotCounter: UInt64 = 0
     private var preparedPIDs: Set<pid_t> = []
     /// Bundle IDs of the apps that own reported elements, by pid, with when each was looked up (`ownerBundleID`).
-    private var owners: [pid_t: (bundleID: String?, at: ContinuousClock.Instant)] = [:]
+    /// Guarded by a `Mutex` so `windowOwner(at:)` can run off `queue` without waiting behind AX walks.
+    private let owners = Mutex<[pid_t: (bundleID: String?, at: ContinuousClock.Instant)]>([:])
+    /// Per-PID short backoff after consecutive `.cannotComplete` AX timeouts so hung apps fail fast.
+    let circuitBreaker = Mutex(TimeoutCircuitBreaker())
     /// Which apps own menu-bar extras, shared with the background discovery in `AXLabelled.swift`.
     let extrasOwners = ExtrasOwnerCache()
 
+    /// Process-wide caches keyed by immutable bundle path so `prepare` and `owningAppBundleID` never repeat
+    /// filesystem/Info.plist walks on the serial AX queue.
+    private static let preparationCache = Mutex<[String: [String]]>([:])
+    private static let outerBundleIDCache = Mutex<[String: String?]>([:])
+
+    static let hitTestDeadline: Duration = .milliseconds(50)
+    static let pointerElementDeadline: Duration = .milliseconds(40)
+    static let scrollPaneDeadline: Duration = .milliseconds(50)
     static let overlayWindowLayer = Int(CGWindowLevelForKey(.screenSaverWindow))
+
+    /// Per-PID short backoff circuit breaker (1.5 s after 2 consecutive `.cannotComplete` timeouts).
+    struct TimeoutCircuitBreaker: Sendable {
+        static let defaultBackoff: Duration = .milliseconds(1500)
+        static let defaultThreshold = 2
+
+        let backoff: Duration
+        let threshold: Int
+        private var openUntil: [pid_t: ContinuousClock.Instant] = [:]
+
+        init(backoff: Duration = Self.defaultBackoff, threshold: Int = Self.defaultThreshold) {
+            self.backoff = backoff
+            self.threshold = max(1, threshold)
+        }
+
+        func isOpen(for pid: pid_t, now: ContinuousClock.Instant = .now) -> Bool {
+            guard let until = openUntil[pid] else { return false }
+            return now < until
+        }
+
+        mutating func trip(pid: pid_t, now: ContinuousClock.Instant = .now) {
+            if openUntil.count >= 64 {
+                openUntil = openUntil.filter { $0.value > now }
+            }
+            openUntil[pid] = now + backoff
+        }
+
+        mutating func clear(pid: pid_t) {
+            openUntil.removeValue(forKey: pid)
+        }
+    }
+
+    func isCircuitOpen(for pid: pid_t) -> Bool {
+        circuitBreaker.withLock { $0.isOpen(for: pid) }
+    }
+
+    func isCircuitOpen(for element: AXUIElement) -> Bool {
+        AX.pid(element).map(isCircuitOpen(for:)) ?? false
+    }
+
+    func tripCircuit(for pid: pid_t) {
+        guard pid > 0, pid != AX.ownPID else { return }
+        circuitBreaker.withLock { $0.trip(pid: pid) }
+    }
+
+    func tripCircuit(for element: AXUIElement) {
+        if let pid = AX.pid(element) {
+            tripCircuit(for: pid)
+        }
+    }
 
     enum HitTestTarget: Equatable {
         case systemWide
@@ -110,7 +171,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     public func recipientFieldValue() async -> String? {
         guard let pid = await frontmostApp()?.pid else { return nil }
-        return await Task.detached { RecipientField.read(pid: pid).recipient }.value
+        return await RecipientField.readAsync(pid: pid).recipient
     }
 
     public func focusedWindowTitle() async -> String? {
@@ -146,12 +207,10 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     public func windowOwner(at point: CGPoint) async -> String? {
         guard point.x.isFinite, point.y.isFinite else { return nil }
-        let me = ProcessInfo.processInfo.processIdentifier
-        return await onQueue {
-            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]] ?? []
-            return Self.windowOwnerPID(at: point, in: windows, excluding: me).flatMap { self.ownerBundleID(pid: $0) }
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) else {
+            return nil
         }
+        return Self.windowOwnerPID(at: point, inCFWindows: windows, excluding: AX.ownPID).flatMap { self.ownerBundleID(pid: $0) }
     }
 
     public func isSecureInputActive() -> Bool {
@@ -194,37 +253,76 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// The vertical scroll position (0 top … 1 bottom) of the scroll area under `point`, or nil.
+    /// Skips the upward `focusIsInside` walk used by `scrollPane(at:)`.
+    public func verticalScrollPositionOnly(at point: CGPoint) async -> Double? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        return await onQueue {
+            let deadline = ContinuousClock.now + Self.scrollPaneDeadline
+            return self.findScrollArea(at: point, deadline: deadline)?.position
+        }
+    }
+
+    /// The vertical scroll position (0 top … 1 bottom) of the scroll area under `point`, or nil.
     public func verticalScrollPosition(at point: CGPoint) async -> Double? {
-        await scrollPane(at: point)?.position
+        await verticalScrollPositionOnly(at: point)
     }
 
     /// The scroll area under `point`, or nil when there is none: its position, and whether the keyboard focus is in it.
     public func scrollPane(at point: CGPoint) async -> ScrollPane? {
         guard point.x.isFinite, point.y.isFinite else { return nil }
         return await onQueue {
-            var current = self.elementAtPosition(point)
-            for _ in 0..<20 {
-                guard let element = current else { return nil }
-                let values = AX.values(element, [AX.role, AX.parent, AX.verticalScrollBar])
-                let role = AX.string(values[0])
-                if role == "AXScrollArea" {
-                    let position = AX.element(values[2]).flatMap { AX.double(AX.attribute($0, AX.value)) }
-                    return ScrollPane(position: position, holdsFocus: self.focusIsInside(element))
-                }
-                if let role, AXRules.boundaryRoles.contains(role) { return nil }
-                current = AX.element(values[1])
-            }
-            return nil
+            let deadline = ContinuousClock.now + Self.scrollPaneDeadline
+            guard let found = self.findScrollArea(at: point, deadline: deadline) else { return nil }
+            return ScrollPane(position: found.position, holdsFocus: self.focusIsInside(found.area, deadline: deadline))
         }
     }
 
+    private func findScrollArea(at point: CGPoint,
+                                deadline: ContinuousClock.Instant) -> (area: AXUIElement, position: Double?)? {
+        guard ContinuousClock.now < deadline, var current = elementAtPosition(point) else { return nil }
+        if isCircuitOpen(for: current) { return nil }
+        var consecutiveTimeouts = 0
+        for _ in 0..<20 {
+            guard ContinuousClock.now < deadline else { return nil }
+            let read = AX.copyRawValuesChecked(current, AX.cfRoleParentScrollBarAttributes)
+            if read.timedOut {
+                consecutiveTimeouts += 1
+                if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                    tripCircuit(for: current)
+                    return nil
+                }
+                return nil
+            }
+            consecutiveTimeouts = 0
+            guard let raw = read.values else { return nil }
+            let role = AX.rawString(raw, at: 0)
+            if role == "AXScrollArea" {
+                let position: Double?
+                if ContinuousClock.now < deadline, let bar = AX.rawElement(raw, at: 2) {
+                    let val = AX.attributeChecked(bar, AX.cfValue)
+                    position = val.timedOut ? nil : AX.double(val.value)
+                } else {
+                    position = nil
+                }
+                return (current, position)
+            }
+            if let role, AXRules.boundaryRoles.contains(role) { return nil }
+            guard let parent = AX.rawElement(raw, at: 1) else { return nil }
+            current = parent
+        }
+        return nil
+    }
+
     /// Whether the keyboard focus is `area` or inside it. On `queue`.
-    private func focusIsInside(_ area: AXUIElement) -> Bool {
+    private func focusIsInside(_ area: AXUIElement, deadline: ContinuousClock.Instant) -> Bool {
+        guard ContinuousClock.now < deadline else { return false }
         var current = focusedAXElement()
         for _ in 0..<40 {
-            guard let element = current else { return false }
+            guard ContinuousClock.now < deadline, let element = current else { return false }
             if CFEqual(element, area) { return true }
-            current = AX.element(AX.attribute(element, AX.parent))
+            let read = AX.attributeChecked(element, AX.cfParent)
+            if read.timedOut { return false }
+            current = AX.element(read.value)
         }
         return false
     }
@@ -308,24 +406,37 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// AX attributes to set to `true` on first contact so Chromium, Electron and CEF apps build their AX tree.
+    /// Cached by immutable bundle path so filesystem probes never repeat on the serial AX queue.
     static func preparationAttributes(bundleID: String?, bundleURL: URL?) -> [String] {
-        if let bundleURL, isElectron(bundleURL: bundleURL) {
-            return ["AXManualAccessibility", "AXEnhancedUserInterface"]
-        }
-        if let bundleID, chromiumBundleIDs.contains(bundleID) {
-            return ["AXEnhancedUserInterface"]
-        }
-        if let bundleURL {
-            if AppClassifier.shipsChromium(bundleURL) {
+        guard let bundleURL else {
+            if let bundleID, chromiumBundleIDs.contains(bundleID) {
                 return ["AXEnhancedUserInterface"]
             }
-            if let outer = outermostApp(containing: bundleURL),
-               outer.standardizedFileURL.path != bundleURL.standardizedFileURL.path,
-               AppClassifier.shipsChromium(outer) {
-                return ["AXEnhancedUserInterface"]
-            }
+            return []
         }
-        return []
+        let cacheKey = "\(bundleURL.standardizedFileURL.path)\0\(bundleID ?? "")"
+        if let cached = preparationCache.withLock({ $0[cacheKey] }) {
+            return cached
+        }
+        let result: [String]
+        if isElectron(bundleURL: bundleURL) {
+            result = ["AXManualAccessibility", "AXEnhancedUserInterface"]
+        } else if let bundleID, chromiumBundleIDs.contains(bundleID) {
+            result = ["AXEnhancedUserInterface"]
+        } else if AppClassifier.shipsChromium(bundleURL) {
+            result = ["AXEnhancedUserInterface"]
+        } else if let outer = outermostApp(containing: bundleURL),
+                  outer.standardizedFileURL.path != bundleURL.standardizedFileURL.path,
+                  AppClassifier.shipsChromium(outer) {
+            result = ["AXEnhancedUserInterface"]
+        } else {
+            result = []
+        }
+        preparationCache.withLock { cache in
+            if cache.count >= 256 { cache.removeAll() }
+            cache[cacheKey] = result
+        }
+        return result
     }
 
     static func isElectron(bundleURL: URL) -> Bool {
@@ -341,8 +452,9 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     func focusedAppElement() -> AXUIElement? {
-        if let app = AX.element(AX.attribute(systemWide, AX.focusedApplication)), let pid = AX.pid(app),
+        if let app = AX.element(AX.attribute(systemWide, AX.cfFocusedApplication)), let pid = AX.pid(app),
            pid != AX.ownPID {
+            if isCircuitOpen(for: pid) { return nil }
             prepare(pid)
             AXUIElementSetMessagingTimeout(app, messagingTimeout)
             return app
@@ -352,6 +464,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         // target app. Fall through to the frontmost app (still returning nil if Superdive itself is frontmost).
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               pid != AX.ownPID else { return nil }
+        if isCircuitOpen(for: pid) { return nil }
         prepare(pid)
         return appElement(pid)
     }
@@ -402,14 +515,21 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         AX.pid(element).flatMap { ownerBundleID(pid: $0) }
     }
 
-    /// The bundle ID of the app process `pid` belongs to (`ownerBundleID(of:)`), cached per pid.
+    /// The bundle ID of the app process `pid` belongs to (`ownerBundleID(of:)`), cached per pid behind a `Mutex`.
     func ownerBundleID(pid: pid_t) -> String? {
         let now = ContinuousClock.now
-        if let known = owners[pid], now - known.at < Self.ownerLifetime { return known.bundleID }
-        if owners.count >= 256 { owners.removeAll() }
+        if let known = owners.withLock({ state -> String?? in
+            guard let entry = state[pid], now - entry.at < Self.ownerLifetime else { return nil }
+            return .some(entry.bundleID)
+        }) {
+            return known
+        }
         let running = NSRunningApplication(processIdentifier: pid)
         let bundleID = Self.owningAppBundleID(bundleURL: running?.bundleURL, bundleID: running?.bundleIdentifier)
-        owners[pid] = (bundleID, now)
+        owners.withLock { state in
+            if state.count >= 256 { state.removeAll() }
+            state[pid] = (bundleID, now)
+        }
         return bundleID
     }
 
@@ -417,11 +537,69 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// outermost app's. Passwords' menu-bar extra,
     /// `Passwords.app/Contents/Library/LoginItems/PasswordsMenuBarExtra.app` ("com.apple.Passwords.MenuBarExtra"), is
     /// Passwords ("com.apple.Passwords"), so the gate for an app covers the status items and panels its helpers show.
+    /// Cached by immutable outer `.app` path so Info.plist reads never repeat.
     static func owningAppBundleID(bundleURL: URL?, bundleID: String?) -> String? {
-        guard let bundleURL, let outer = outermostApp(containing: bundleURL),
-              outer.standardizedFileURL.path != bundleURL.standardizedFileURL.path,
-              let outerID = Bundle(url: outer)?.bundleIdentifier else { return bundleID }
-        return outerID
+        guard let bundleURL, let outer = outermostApp(containing: bundleURL) else { return bundleID }
+        let outerPath = outer.standardizedFileURL.path
+        guard outerPath != bundleURL.standardizedFileURL.path else { return bundleID }
+        if let cached = outerBundleIDCache.withLock({ $0[outerPath] }) {
+            return cached ?? bundleID
+        }
+        let outerID = Bundle(url: outer)?.bundleIdentifier
+        outerBundleIDCache.withLock { cache in
+            if cache.count >= 256 { cache.removeAll() }
+            cache[outerPath] = outerID
+        }
+        return outerID ?? bundleID
+    }
+
+    private static let cfDictionaryTypeID: CFTypeID = CFDictionaryGetTypeID()
+
+    private static func cfInt32(_ dict: CFDictionary, key: CFString) -> Int32? {
+        guard let ptr = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else { return nil }
+        let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+        guard CFGetTypeID(obj) == AX.cfNumberTypeID else { return nil }
+        return (obj as? NSNumber)?.int32Value
+    }
+
+    private static func cfDouble(_ dict: CFDictionary, key: CFString) -> Double? {
+        guard let ptr = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else { return nil }
+        let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+        guard CFGetTypeID(obj) == AX.cfNumberTypeID else { return nil }
+        return (obj as? NSNumber)?.doubleValue
+    }
+
+    private static func cfString(_ dict: CFDictionary, key: CFString) -> String? {
+        guard let ptr = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else { return nil }
+        return Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue() as? String
+    }
+
+    /// Direct-CF counterpart to `windowOwnerPID(at:in:excluding:)`, avoiding Swift `[[String: Any]]` bridging of
+    /// every window entry returned by `CGWindowListCopyWindowInfo`.
+    static func windowOwnerPID(at point: CGPoint, inCFWindows windows: CFArray, excluding excluded: pid_t) -> pid_t? {
+        let dockLevel = CGWindowLevelForKey(.dockWindow)
+        let count = CFArrayGetCount(windows)
+        for i in 0..<count {
+            guard let rawDict = CFArrayGetValueAtIndex(windows, i) else { continue }
+            let dictObj = Unmanaged<AnyObject>.fromOpaque(rawDict).takeUnretainedValue()
+            guard CFGetTypeID(dictObj) == cfDictionaryTypeID else { continue }
+            let dict = unsafeDowncast(dictObj, to: CFDictionary.self)
+            guard let pid = cfInt32(dict, key: kCGWindowOwnerPID), pid > 0, pid != excluded else { continue }
+            if let layer = cfInt32(dict, key: kCGWindowLayer), layer == dockLevel,
+               cfString(dict, key: kCGWindowOwnerName) == "Dock" {
+                continue
+            }
+            if let alpha = cfDouble(dict, key: kCGWindowAlpha), alpha <= 0 { continue }
+            guard let boundsPtr = CFDictionaryGetValue(dict, Unmanaged.passUnretained(kCGWindowBounds).toOpaque()) else {
+                continue
+            }
+            let boundsObj = Unmanaged<AnyObject>.fromOpaque(boundsPtr).takeUnretainedValue()
+            guard CFGetTypeID(boundsObj) == cfDictionaryTypeID,
+                  let frame = CGRect(dictionaryRepresentation: unsafeDowncast(boundsObj, to: CFDictionary.self)),
+                  frame.contains(point) else { continue }
+            return pid
+        }
+        return nil
     }
 
     /// Of `windows` (`CGWindowListCopyWindowInfo` entries, front to back), the owner pid of the first one that
@@ -535,14 +713,14 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         case .systemWide:
             root = systemWide
         case .application(let pid):
-            guard pid > 0, pid != AX.ownPID else { return nil }
+            guard pid > 0, pid != AX.ownPID, !isCircuitOpen(for: pid) else { return nil }
             root = appElement(pid)
         case .skip:
             return nil
         }
         var raw: AXUIElement?
         guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &raw) == .success,
-              let hit = raw, !AX.isOwnProcess(hit) else { return nil }
+              let hit = raw, !AX.isOwnProcess(hit), !isCircuitOpen(for: hit) else { return nil }
         return hit
     }
 
@@ -580,17 +758,20 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     /// The element under `point` for the Brain's context: the enclosing actionable control when there is one, else the
     /// hit element itself when meaningful. Never inspects Superdive's own windows and never returns secure fields.
     private func pointerElement(at point: CGPoint) -> UIElement? {
+        let deadline = ContinuousClock.now + Self.pointerElementDeadline
         guard var hit = elementAtPosition(point) else { return nil }
-        if let pid = AX.pid(hit), prepare(pid), let again = elementAtPosition(point) {
+        if ContinuousClock.now < deadline, let pid = AX.pid(hit), prepare(pid),
+           ContinuousClock.now < deadline, let again = elementAtPosition(point) {
             hit = again
         }
-        return pointerElement(from: hit)
+        return pointerElement(from: hit, deadline: deadline)
     }
 
     /// Resolves `hit` into the `UIElement` to report for the pointer context. Guarded against own-process elements and
     /// secure text fields (including any enclosing secure ancestor).
-    func pointerElement(from hit: AXUIElement) -> UIElement? {
-        guard !AX.isOwnProcess(hit) else { return nil }
+    func pointerElement(from hit: AXUIElement,
+                        deadline: ContinuousClock.Instant = ContinuousClock.now + AXAccessibility.pointerElementDeadline) -> UIElement? {
+        guard !AX.isOwnProcess(hit), !isCircuitOpen(for: hit) else { return nil }
 
         struct Link {
             let element: AXUIElement
@@ -600,22 +781,48 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         var chain: [Link] = []
         var inWebArea = false
         var current: AXUIElement? = hit
-        while let element = current, chain.count < 40 {
+        var consecutiveTimeouts = 0
+        while let element = current, chain.count < 40, ContinuousClock.now < deadline {
             guard !AX.isOwnProcess(element) else { return nil }
-            let values = AX.values(element, [AX.role, AX.subrole, AX.parent])
-            guard let role = AX.string(values[0]) else { break }
-            let subrole = AX.string(values[1])
+            let read = AX.copyRawValuesChecked(element, AX.cfRoleSubroleParentAttributes)
+            if read.timedOut {
+                consecutiveTimeouts += 1
+                if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                    tripCircuit(for: element)
+                    return nil
+                }
+                break
+            }
+            consecutiveTimeouts = 0
+            guard let raw = read.values, let role = AX.rawString(raw, at: 0) else { break }
+            let subrole = AX.rawString(raw, at: 1)
             if AXRules.isSecure(role: role, subrole: subrole) { return nil }
             if role == "AXWebArea" { inWebArea = true; break }
             if AXRules.boundaryRoles.contains(role) { break }
             chain.append(Link(element: element, role: role, subrole: subrole))
-            current = AX.element(values[2])
+            current = AX.rawElement(raw, at: 2)
         }
         guard let first = chain.first else { return nil }
 
         var fallback: (Link, [String])?
         for link in chain {
-            let actions = AX.actions(link.element)
+            guard ContinuousClock.now < deadline else { break }
+            let actions: [String]
+            if AXRules.needsActions(role: link.role, inWebArea: inWebArea) {
+                let res = AX.actionsChecked(link.element)
+                if res.timedOut {
+                    consecutiveTimeouts += 1
+                    if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                        tripCircuit(for: link.element)
+                        return nil
+                    }
+                    continue
+                }
+                consecutiveTimeouts = 0
+                actions = res.actions
+            } else {
+                actions = []
+            }
             switch AXRules.verdict(role: link.role, subrole: link.subrole, actions: actions, inWebArea: inWebArea) {
             case .actionable:
                 let info = AXNodeInfo(link.element)
@@ -628,13 +835,13 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                 continue
             }
         }
-        if let (link, actions) = fallback {
+        if let (link, actions) = fallback, ContinuousClock.now < deadline {
             let info = AXNodeInfo(link.element)
             guard !info.isSecure else { return nil }
             return makeElement(link.element, info: info, snapshot: newSnapshot(), id: 0,
                                inWebArea: inWebArea, actions: actions)
         }
-        guard !Self.skippedRoles.contains(first.role) else { return nil }
+        guard ContinuousClock.now < deadline, !Self.skippedRoles.contains(first.role) else { return nil }
         let info = AXNodeInfo(first.element)
         guard !info.isSecure else { return nil }
         let text = self.label(first.element, info: info)
@@ -644,9 +851,11 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     private func hitTest(_ point: CGPoint) -> UIElement? {
+        let deadline = ContinuousClock.now + Self.hitTestDeadline
         guard var hit = elementAtPosition(point) else { return nil }
         // The first contact with a Chromium or Electron app turns its tree on; the hit is then worth repeating.
-        if let pid = AX.pid(hit), prepare(pid), let again = elementAtPosition(point) {
+        if ContinuousClock.now < deadline, let pid = AX.pid(hit), prepare(pid),
+           ContinuousClock.now < deadline, let again = elementAtPosition(point) {
             hit = again
         }
 
@@ -659,18 +868,45 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         var chain: [Link] = []
         var inWebArea = false
         var current: AXUIElement? = hit
-        while let element = current, chain.count < 40 {
-            let values = AX.values(element, [AX.role, AX.subrole, AX.parent])
-            let role = AX.string(values[0]) ?? "AXUnknown"
+        var consecutiveTimeouts = 0
+        while let element = current, chain.count < 40, ContinuousClock.now < deadline {
+            let read = AX.copyRawValuesChecked(element, AX.cfRoleSubroleParentAttributes)
+            if read.timedOut {
+                consecutiveTimeouts += 1
+                if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                    tripCircuit(for: element)
+                    return nil
+                }
+                break
+            }
+            consecutiveTimeouts = 0
+            let role = read.values.flatMap { AX.rawString($0, at: 0) } ?? "AXUnknown"
             if role == "AXWebArea" { inWebArea = true; break }
             if AXRules.boundaryRoles.contains(role) { break }
-            chain.append(Link(element: element, role: role, subrole: AX.string(values[1])))
-            current = AX.element(values[2])
+            let subrole = read.values.flatMap { AX.rawString($0, at: 1) }
+            chain.append(Link(element: element, role: role, subrole: subrole))
+            current = read.values.flatMap { AX.rawElement($0, at: 2) }
         }
 
         var fallback: (Link, [String])?
         for link in chain {
-            let actions = AX.actions(link.element)
+            guard ContinuousClock.now < deadline else { break }
+            let actions: [String]
+            if AXRules.needsActions(role: link.role, inWebArea: inWebArea) {
+                let res = AX.actionsChecked(link.element)
+                if res.timedOut {
+                    consecutiveTimeouts += 1
+                    if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                        tripCircuit(for: link.element)
+                        return nil
+                    }
+                    continue
+                }
+                consecutiveTimeouts = 0
+                actions = res.actions
+            } else {
+                actions = []
+            }
             switch AXRules.verdict(role: link.role, subrole: link.subrole, actions: actions, inWebArea: inWebArea) {
             case .actionable:
                 return makeElement(link.element, info: AXNodeInfo(link.element), snapshot: newSnapshot(), id: 0,
@@ -681,7 +917,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                 continue
             }
         }
-        guard let (link, actions) = fallback else { return nil }
+        guard let (link, actions) = fallback, ContinuousClock.now < deadline else { return nil }
         return makeElement(link.element, info: AXNodeInfo(link.element), snapshot: newSnapshot(), id: 0,
                            inWebArea: inWebArea, actions: actions)
     }
@@ -700,35 +936,102 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     /// Cap on direct children enqueued from any single container so one huge list or chat transcript can't
     /// consume the entire walk budget and starve sibling panes (like a composer or toolbar).
-    static let defaultMaxChildrenPerNode = 200
+    static let defaultMaxChildrenPerNode = 80
+
+    /// Overall frontier cap multiplier over `maxNodes` so off-screen siblings pruned during traversal never starve
+    /// visible toolbar or composer siblings queued later in the same level.
+    static let frontierCapMultiplier = 3
+
+    /// Direct children a BFS node may enqueue without starving sibling subtrees.
+    static func bfsChildLimit(frontierCount: Int, maxNodes: Int, maxChildrenPerNode: Int) -> Int {
+        guard maxNodes > 0, maxChildrenPerNode > 0 else { return 0 }
+        let remaining = maxNodes * frontierCapMultiplier - frontierCount
+        guard remaining > 0 else { return 0 }
+        return min(remaining, maxChildrenPerNode)
+    }
 
     /// Breadth-first walk under `roots`, pruning subtrees that are off-screen or outside their scroll area.
     /// `visit` returns false to stop. `seen` skips elements already walked.
     func walk(roots: [AXUIElement], inWebArea: Bool, clip: CGRect, maxNodes: Int, maxDepth: Int,
               maxChildrenPerNode: Int = AXAccessibility.defaultMaxChildrenPerNode, deadline: ContinuousClock.Instant,
+              prefetchedRoot: (element: AXUIElement, info: AXNodeInfo)? = nil,
               seen: inout Set<AXUIElement>, visit: (WalkNode) -> Bool) {
+        guard maxNodes > 0, ContinuousClock.now < deadline else { return }
+        if let pid = roots.first.flatMap(AX.pid), isCircuitOpen(for: pid) { return }
+
         var frontier: [(element: AXUIElement, depth: Int, inWebArea: Bool, clip: CGRect)] =
             roots.map { ($0, 0, inWebArea, clip) }
+        frontier.reserveCapacity(min(maxNodes * Self.frontierCapMultiplier, 256))
         var head = 0
         var visited = 0
-        while head < frontier.count, visited < maxNodes, ContinuousClock.now < deadline {
-            let item = frontier[head]
-            head += 1
-            guard seen.insert(item.element).inserted else { continue }
-            let info = AXNodeInfo(item.element)
-            visited += 1
-            if Self.skippedRoles.contains(info.role) || !AXRules.isVisible(info.frame, in: item.clip) { continue }
-            guard visit(WalkNode(element: item.element, info: info, depth: item.depth, inWebArea: item.inWebArea)) else { return }
-            guard item.depth < maxDepth, !AXRules.leafRoles.contains(info.role) else { continue }
-            var childClip = item.clip
-            if info.role == "AXScrollArea", let frame = info.frame, frame.width > 0, frame.height > 0 {
-                childClip = childClip.intersection(frame)
-            }
-            let childInWeb = item.inWebArea || info.role == "AXWebArea"
-            let room = maxNodes - visited - (frontier.count - head)
-            guard room > 0 else { continue }
-            for child in AX.children(item.element, limit: min(room, maxChildrenPerNode)) {
-                frontier.append((child, item.depth + 1, childInWeb, childClip))
+        var consecutiveTimeouts = 0
+        var stopped = false
+
+        while !stopped, head < frontier.count, visited < maxNodes, ContinuousClock.now < deadline {
+            autoreleasepool {
+                var batchSteps = 0
+                while !stopped, batchSteps < 64, head < frontier.count, visited < maxNodes,
+                      ContinuousClock.now < deadline {
+                    batchSteps += 1
+                    let item = frontier[head]
+                    head += 1
+                    guard seen.insert(item.element).inserted else { continue }
+
+                    let info: AXNodeInfo
+                    if let prefetched = prefetchedRoot, CFEqual(item.element, prefetched.element) {
+                        info = prefetched.info
+                    } else {
+                        let read = AX.copyRawValuesChecked(item.element, AX.cfElementAttributes)
+                        if read.timedOut {
+                            consecutiveTimeouts += 1
+                            if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                                tripCircuit(for: item.element)
+                                stopped = true
+                                return
+                            }
+                            continue
+                        }
+                        consecutiveTimeouts = 0
+                        guard let raw = read.values else { continue }
+                        info = AXNodeInfo(rawValues: raw)
+                    }
+
+                    if Self.skippedRoles.contains(info.role) || !AXRules.isVisible(info.frame, in: item.clip) {
+                        continue
+                    }
+                    visited += 1
+                    guard visit(WalkNode(element: item.element, info: info, depth: item.depth,
+                                         inWebArea: item.inWebArea)) else {
+                        stopped = true
+                        return
+                    }
+                    guard item.depth < maxDepth, !AXRules.leafRoles.contains(info.role) else { continue }
+                    var childClip = item.clip
+                    if info.role == "AXScrollArea", let frame = info.frame, frame.width > 0, frame.height > 0 {
+                        childClip = childClip.intersection(frame)
+                        if childClip.isNull || childClip.isEmpty { continue }
+                    }
+                    let childLimit = Self.bfsChildLimit(frontierCount: frontier.count, maxNodes: maxNodes,
+                                                        maxChildrenPerNode: maxChildrenPerNode)
+                    guard childLimit > 0, ContinuousClock.now < deadline else { continue }
+                    let childInWeb = item.inWebArea || info.role == "AXWebArea"
+                    let nextDepth = item.depth + 1
+                    let childResult = AX.forEachChild(of: item.element, role: info.role, limit: childLimit) { child in
+                        guard ContinuousClock.now < deadline else { return false }
+                        frontier.append((child, nextDepth, childInWeb, childClip))
+                        return true
+                    }
+                    if childResult.timedOut {
+                        consecutiveTimeouts += 1
+                        if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                            tripCircuit(for: item.element)
+                            stopped = true
+                            return
+                        }
+                    } else if childResult.yielded > 0 {
+                        consecutiveTimeouts = 0
+                    }
+                }
             }
         }
     }
@@ -775,10 +1078,18 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
 
     private func walkFocusedWindow(limit: Int) -> [UIElement] {
         guard let window = focusedWindow() else { return [] }
+        if isCircuitOpen(for: window) { return [] }
         let deadline = ContinuousClock.now + walkDeadline
         let snapshot = newSnapshot()
         var visible = AX.screensBounds()
-        if let frame = AXNodeInfo(window).frame, frame.width > 0, frame.height > 0 { visible = visible.intersection(frame) }
+        let windowRead = AX.copyRawValuesChecked(window, AX.cfElementAttributes)
+        if windowRead.timedOut { return [] }
+        guard let windowRaw = windowRead.values else { return [] }
+        let windowInfo = AXNodeInfo(rawValues: windowRaw)
+        if let frame = windowInfo.frame, frame.width > 0, frame.height > 0 {
+            visible = visible.intersection(frame)
+            if visible.isNull || visible.isEmpty { return [] }
+        }
         var seen = Set<AXUIElement>()
 
         struct Candidate {
@@ -797,7 +1108,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         let maxNodes = max(limit * Self.summaryNodesPerLimit, Self.summaryMinMaxNodes)
 
         walk(roots: [window], inWebArea: false, clip: visible, maxNodes: maxNodes, maxDepth: Self.summaryMaxDepth,
-             deadline: deadline, seen: &seen) { node in
+             deadline: deadline, prefetchedRoot: (window, windowInfo), seen: &seen) { node in
             let role = node.info.role
             let hasVisibleFrame = node.info.frame.map { $0.width >= 1 && $0.height >= 1 } ?? false
 
@@ -811,8 +1122,12 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                 return true
             }
 
-            let shouldReadActions = AXRules.needsActions(role: role, inWebArea: node.inWebArea)
-                && (hasVisibleFrame || node.info.label != nil || AXRules.actionableRoles.contains(role))
+            // Skip `AX.actions` IPC for roles already classified as `.actionable` by role or link-like subrole.
+            let isKnownActionable = AXRules.actionableRoles.contains(role)
+                || (node.inWebArea && AXRules.isLinkLike(node.info.subrole))
+            let shouldReadActions = !isKnownActionable
+                && AXRules.needsActions(role: role, inWebArea: node.inWebArea)
+                && (hasVisibleFrame || node.info.label != nil)
             let actions = shouldReadActions ? AX.actions(node.element) : []
             let verdict = AXRules.verdict(role: role, subrole: node.info.subrole, actions: actions,
                                           inWebArea: node.inWebArea)
@@ -859,6 +1174,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     private func findLookalikes(of target: UIElement) -> [UIElement] {
+        let deadline = ContinuousClock.now + walkDeadline
         let live: AXUIElement
         if let known = registry.value(snapshot: target.snapshot, id: target.id) {
             live = known
@@ -869,37 +1185,60 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                   let known = registry.value(snapshot: found.snapshot, id: found.id) else { return [] }
             live = known
         }
-        let deadline = ContinuousClock.now + walkDeadline
+        guard ContinuousClock.now < deadline, !isCircuitOpen(for: live) else { return [] }
 
         // Ancestors up to the window: start near the element (siblings, cousins) and widen to the window if time allows.
         var ancestors: [AXUIElement] = []
         var window: AXUIElement?
-        var current = AX.element(AX.attribute(live, AX.parent))
-        while let element = current, ancestors.count < 30 {
-            let values = AX.values(element, [AX.role, AX.parent])
-            let role = AX.string(values[0])
+        var consecutiveTimeouts = 0
+        let firstParent = AX.attributeChecked(live, AX.cfParent)
+        if firstParent.timedOut {
+            consecutiveTimeouts += 1
+        }
+        var current = firstParent.timedOut ? nil : AX.element(firstParent.value)
+        while let element = current, ancestors.count < 30, ContinuousClock.now < deadline {
+            let read = AX.copyRawValuesChecked(element, AX.cfRoleParentAttributes)
+            if read.timedOut {
+                consecutiveTimeouts += 1
+                if consecutiveTimeouts >= TimeoutCircuitBreaker.defaultThreshold {
+                    tripCircuit(for: element)
+                    return []
+                }
+                break
+            }
+            consecutiveTimeouts = 0
+            let role = read.values.flatMap { AX.rawString($0, at: 0) }
             if role == "AXWindow" || role == "AXSheet" { window = element; break }
             if role == "AXApplication" { break }
             ancestors.append(element)
-            current = AX.element(values[1])
+            current = read.values.flatMap { AX.rawElement($0, at: 1) }
         }
         var roots: [AXUIElement] = []
         if ancestors.count > 2 { roots.append(ancestors[2]) } else if let last = ancestors.last { roots.append(last) }
         if let window { roots.append(window) }
-        guard !roots.isEmpty else { return [] }
+        guard !roots.isEmpty, ContinuousClock.now < deadline else { return [] }
 
         var visible = AX.screensBounds()
-        if let window, let frame = AXNodeInfo(window).frame, frame.width > 0, frame.height > 0 {
-            visible = visible.intersection(frame)
+        var prefetchedWindow: (element: AXUIElement, info: AXNodeInfo)?
+        if let window {
+            let read = AX.copyRawValuesChecked(window, AX.cfElementAttributes)
+            if read.timedOut { return [] }
+            if let raw = read.values {
+                let info = AXNodeInfo(rawValues: raw)
+                prefetchedWindow = (window, info)
+                if let frame = info.frame, frame.width > 0, frame.height > 0 {
+                    visible = visible.intersection(frame)
+                }
+            }
         }
         let snapshot = newSnapshot()
         var seen: Set<AXUIElement> = [live]
         var matches: [UIElement] = []
         var budget = 250
-        for root in roots where budget > 0 {
+        for root in roots where budget > 0 && ContinuousClock.now < deadline {
             var walked = 0
             walk(roots: [root], inWebArea: target.inWebArea, clip: visible, maxNodes: budget, maxDepth: 8,
-                 deadline: deadline, seen: &seen) { node in
+                 deadline: deadline, prefetchedRoot: prefetchedWindow, seen: &seen) { node in
                 walked += 1
                 if node.info.role == target.role, !node.info.isSecure, label(node.element, info: node.info) == target.label,
                    let frame = node.info.frame, frame.width > 0, frame.height > 0 {

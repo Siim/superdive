@@ -55,6 +55,14 @@ import Testing
         #expect(AXAccessibility.systemExtrasHosts.contains("com.apple.systemuiserver"))
         #expect(AXAccessibility.systemExtrasHosts.contains("com.apple.controlcenter"))
     }
+
+    @Test func elementAttributesIncludeHelpAndVisibleChildrenRolesCoverListContainers() {
+        #expect(AX.elementAttributes.contains(AX.help))
+        #expect(AX.labelledAttributes.last == AX.identifier)
+        for role in ["AXTable", "AXOutline", "AXList", "AXScrollArea", "AXBrowser"] {
+            #expect(AX.visibleChildrenRoles.contains(role), "\(role)")
+        }
+    }
 }
 
 /// Real Accessibility reads of the menu bar. Run with `SUPERDIVE_LIVE=1 swift test --filter LabelledLiveTests`.

@@ -76,6 +76,16 @@ public actor CodexAppServer {
     /// `stderrCount` of the process when it last answered a request: what it wrote before that doesn't explain its end.
     private var stderrMark = 0
 
+    private struct ConfigFileFingerprint: Equatable {
+        let exists: Bool
+        let mtime: Date?
+        let size: UInt64?
+        let dirMtime: Date?
+    }
+
+    private var codexHomePath: String?
+    private var cachedMCPServers: (fingerprint: ConfigFileFingerprint, names: [String])?
+
     /// Processes started so far.
     private(set) var launches = 0
     /// The methods of the server's requests that were declined, oldest first.
@@ -191,15 +201,43 @@ public actor CodexAppServer {
         }
     }
 
-    /// The names of the user's MCP servers, from `config/read`. A CLI that can't answer it gets none: the user's
-    /// servers then start with the thread, which is slower but never wrong.
+    /// The names of the user's MCP servers, from `config/read`. Cached by `~/.codex/config.toml` mtime on real
+    /// `FoundationProcessRunner` runs so consecutive `thread/start` calls skip the redundant RPC when `config.toml`
+    /// hasn't changed. A CLI that can't answer `config/read` gets none: the user's servers then start with the thread,
+    /// which is slower but never wrong.
     private func mcpServerNames(cwd: String) async throws -> [String] {
+        let fingerprint: ConfigFileFingerprint? = (runner is FoundationProcessRunner)
+            ? codexHomePath.map(Self.configFileFingerprint(codexHome:))
+            : nil
+        if let fingerprint, let cached = cachedMCPServers, cached.fingerprint == fingerprint {
+            return cached.names
+        }
         do {
             let config = try await call("config/read", params: CodexProtocol.configRead(cwd: cwd), timeout: handshakeTimeout)
-            return CodexProtocol.mcpServerNames(inConfigRead: config, using: decoder)
+            let names = CodexProtocol.mcpServerNames(inConfigRead: config, using: decoder)
+            if let fingerprint {
+                cachedMCPServers = (fingerprint, names)
+            }
+            return names
         } catch CodexRPCError.response {
             return []
         }
+    }
+
+    private static func configFileFingerprint(codexHome: String) -> ConfigFileFingerprint {
+        let manager = FileManager.default
+        let configPath = URL(fileURLWithPath: codexHome, isDirectory: true)
+            .appendingPathComponent("config.toml").path
+        let dirMtime = (try? manager.attributesOfItem(atPath: codexHome))?[.modificationDate] as? Date
+        if let attrs = try? manager.attributesOfItem(atPath: configPath) {
+            return ConfigFileFingerprint(
+                exists: true,
+                mtime: attrs[.modificationDate] as? Date,
+                size: (attrs[.size] as? NSNumber)?.uint64Value,
+                dirMtime: dirMtime
+            )
+        }
+        return ConfigFileFingerprint(exists: false, mtime: nil, size: nil, dirMtime: dirMtime)
     }
 
     /// Lets a thread go: ends its stream, interrupts `turn` when given and unsubscribes. Returns without waiting for
@@ -299,10 +337,22 @@ public actor CodexAppServer {
         self.workspace = workspace
         stderrMark = 0
         lastEnd = nil
+        cachedMCPServers = nil
+        codexHomePath = nil
         startReading(process)
         startWriting(process)
         do {
-            _ = try await call("initialize", params: CodexProtocol.initialize, timeout: handshakeTimeout)
+            let initResult = try await call("initialize", params: CodexProtocol.initialize, timeout: handshakeTimeout)
+            let reportedHome = ((try? JSONSerialization.jsonObject(with: initResult)) as? [String: Any])?["codexHome"] as? String
+            if let reportedHome, !reportedHome.isEmpty {
+                codexHomePath = reportedHome
+            } else if let envHome = environment["CODEX_HOME"], !envHome.isEmpty {
+                codexHomePath = envHome
+            } else {
+                let home = environment["HOME"] ?? NSHomeDirectory()
+                codexHomePath = URL(fileURLWithPath: home, isDirectory: true)
+                    .appendingPathComponent(".codex", isDirectory: true).path
+            }
             outbox?.yield(Line(data: CodexProtocol.notification("initialized"), id: nil))
         } catch {
             if self.process === process { letGo(process, end: .died(stderr: recentStderr(process))) }
@@ -368,6 +418,8 @@ public actor CodexAppServer {
         writer?.cancel()
         writer = nil
         launchedAt = nil
+        codexHomePath = nil
+        cachedMCPServers = nil
         process.closeStdin()
         process.terminate()
         workspace?.remove()

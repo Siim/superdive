@@ -77,14 +77,26 @@ struct AgentCursorStyle: Equatable, Sendable {
         shadowRadius: 3.5
     )
 
+    private static let standardFill = Color(.sRGB, red: 0.20, green: 0.56, blue: 0.99, opacity: 1)
+    private static let standardFillTop = Color(.sRGB, red: 0.42, green: 0.74, blue: 1.0, opacity: 1)
+    private static let standardFillBottom = Color(.sRGB, red: 0.14, green: 0.44, blue: 0.94, opacity: 1)
     private static let highContrastFill = Color(.sRGB, red: 0.2, green: 0.55, blue: 1, opacity: 1)
+
+    /// Subtle top-to-bottom sky gradient aligned to the Facet arrow inside `AgentCursorMetrics.canvasSize`.
+    static var standardFillGradient: LinearGradient {
+        LinearGradient(
+            colors: [standardFillTop, standardFill, standardFillBottom],
+            startPoint: UnitPoint(x: 0.5, y: AgentCursorMetrics.canvasPadding / AgentCursorMetrics.canvasSize.height),
+            endPoint: UnitPoint(x: 0.5, y: (AgentCursorMetrics.canvasPadding + AgentCursorMetrics.height) / AgentCursorMetrics.canvasSize.height)
+        )
+    }
 
     static func forContrast(increased: Bool) -> AgentCursorStyle {
         increased ? Self.increased : Self.standard
     }
 
     var fillColor: Color {
-        contrastBorderWidth > 0 ? Self.highContrastFill : HUDColor.accent
+        contrastBorderWidth > 0 ? Self.highContrastFill : Self.standardFill
     }
 }
 
@@ -174,17 +186,25 @@ struct AgentCursorView: View {
     let gesture: AgentGesture
     let actionID: Int
     let shown: Bool
-    /// Optional overrides for deterministic snapshot tests (nil reads SwiftUI's environment).
+    /// Optional overrides for deterministic snapshot tests (nil reads SwiftUI's environment or live motion state).
     var reduceMotionOverride: Bool? = nil
     var increasedContrastOverride: Bool? = nil
+    var moveGlowOverride: Double? = nil
 
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulseExpanded = false
+    @State private var moveGlow: Double = 0
+    @State private var glowTask: Task<Void, Never>?
 
     private struct PulseTrigger: Equatable {
         let actionID: Int
         let gesture: AgentGesture
+    }
+
+    private struct GlowTrigger: Equatable {
+        let point: CGPoint
+        let actionID: Int
     }
 
     private static let tipPoint = CGPoint(x: AgentCursorMetrics.canvasPadding, y: AgentCursorMetrics.canvasPadding)
@@ -192,6 +212,10 @@ struct AgentCursorView: View {
     private static let badgeOffset = AgentCursorMetrics.canvasPadding + 14
     private static let contrastBorderColor = Color.black.opacity(0.95)
     private static let shadowColor = Color.black.opacity(0.35)
+    private static let glowOuterColor = Color(.sRGB, red: 0.23, green: 0.62, blue: 1.0, opacity: 1)
+    private static let glowInnerColor = Color(.sRGB, red: 0.76, green: 0.91, blue: 1.0, opacity: 1)
+    private static let pressRingBackingColor = Color.black.opacity(0.32)
+    private static let pressRingColor = Color(.sRGB, red: 0.78, green: 0.92, blue: 1.0, opacity: 1)
     private static let ringShape = Circle()
 
     var body: some View {
@@ -200,11 +224,24 @@ struct AgentCursorView: View {
         let style = AgentCursorStyle.forContrast(increased: strong)
         let pad = AgentCursorMetrics.canvasPadding
         let hasShadow = style.shadowRadius > 0
+        let activeGlow = hasShadow && motion.glides ? (moveGlowOverride ?? moveGlow) : 0
 
         ZStack(alignment: .topLeading) {
             Color.clear
             if gesture == .press {
                 pressRing(at: Self.tipPoint, motion: motion, style: style)
+            }
+            if hasShadow && motion.glides {
+                ZStack {
+                    Self.pointerShape
+                        .fill(Self.glowOuterColor)
+                        .shadow(color: Self.glowOuterColor.opacity(0.62), radius: 10, x: 0, y: 0)
+                    Self.pointerShape
+                        .stroke(Self.glowInnerColor.opacity(0.9),
+                                style: StrokeStyle(lineWidth: (style.outerStrokeWidth + 1.1) * 2, lineJoin: .round))
+                        .shadow(color: Self.glowInnerColor.opacity(0.88), radius: 4, x: 0, y: 0)
+                }
+                .opacity(activeGlow)
             }
             if style.contrastBorderWidth > 0 {
                 Self.pointerShape
@@ -216,8 +253,13 @@ struct AgentCursorView: View {
                 .stroke(Color.white, style: StrokeStyle(lineWidth: style.outerStrokeWidth * 2, lineJoin: .round))
                 .shadow(color: hasShadow ? Self.shadowColor : .clear,
                         radius: style.shadowRadius, x: 0, y: hasShadow ? 1.5 : 0)
-            Self.pointerShape
-                .fill(style.fillColor)
+            if style.contrastBorderWidth > 0 {
+                Self.pointerShape
+                    .fill(style.fillColor)
+            } else {
+                Self.pointerShape
+                    .fill(AgentCursorStyle.standardFillGradient)
+            }
             if gesture == .type {
                 AgentCaretBadge(increasedContrast: style.contrastBorderWidth > 0)
                     .offset(x: Self.badgeOffset, y: Self.badgeOffset)
@@ -231,8 +273,23 @@ struct AgentCursorView: View {
         .opacity(shown ? 1 : 0)
         .animation(motion.glides ? .easeOut(duration: motion.glideDuration) : nil, value: point)
         .animation(.easeOut(duration: motion.fadeDuration), value: shown)
-        .onAppear { triggerPulse(motion: motion) }
+        .onAppear {
+            triggerPulse(motion: motion)
+            triggerMoveGlow(motion: motion, style: style)
+        }
         .onChange(of: PulseTrigger(actionID: actionID, gesture: gesture)) { triggerPulse(motion: motion) }
+        .onChange(of: GlowTrigger(point: point, actionID: actionID)) { triggerMoveGlow(motion: motion, style: style) }
+        .onChange(of: shown) {
+            if !shown {
+                glowTask?.cancel()
+                glowTask = nil
+                moveGlow = 0
+            }
+        }
+        .onDisappear {
+            glowTask?.cancel()
+            glowTask = nil
+        }
     }
 
     @ViewBuilder
@@ -240,15 +297,32 @@ struct AgentCursorView: View {
         let radius: CGFloat = motion.pulses
             ? (pulseExpanded ? AgentCursorMetrics.pressRingEndRadius : AgentCursorMetrics.pressRingStartRadius)
             : AgentCursorMetrics.staticRingRadius
-        let ringOpacity: Double = motion.pulses ? (pulseExpanded ? 0 : 0.9) : 0.9
+        let ringOpacity: Double = motion.pulses ? (pulseExpanded ? 0 : 0.92) : 0.92
         let diameter = radius * 2
+        let highContrast = style.contrastBorderWidth > 0
         ZStack {
-            if style.contrastBorderWidth > 0 {
+            if !highContrast {
+                Self.ringShape
+                    .fill(
+                        RadialGradient(
+                            colors: [Self.glowInnerColor.opacity(motion.pulses ? 0.34 : 0.16),
+                                     Self.glowOuterColor.opacity(0)],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: radius
+                        )
+                    )
+                Self.ringShape
+                    .stroke(Self.pressRingBackingColor, lineWidth: style.ringStrokeWidth + 2)
+                Self.ringShape
+                    .stroke(Self.pressRingColor, lineWidth: style.ringStrokeWidth)
+                    .shadow(color: Self.glowOuterColor.opacity(0.55), radius: 3, x: 0, y: 0)
+            } else {
                 Self.ringShape
                     .stroke(Self.contrastBorderColor, lineWidth: style.ringStrokeWidth + style.contrastBorderWidth * 2)
+                Self.ringShape
+                    .stroke(style.fillColor, lineWidth: style.ringStrokeWidth)
             }
-            Self.ringShape
-                .stroke(style.fillColor, lineWidth: style.ringStrokeWidth)
         }
         .frame(width: diameter, height: diameter)
         .offset(x: tip.x - radius, y: tip.y - radius)
@@ -265,26 +339,66 @@ struct AgentCursorView: View {
             pulseExpanded = true
         }
     }
+
+    private func triggerMoveGlow(motion: AgentCursorMotion, style: AgentCursorStyle) {
+        glowTask?.cancel()
+        glowTask = nil
+        guard motion.glides, style.shadowRadius > 0, shown else {
+            if moveGlow != 0 { moveGlow = 0 }
+            return
+        }
+        withAnimation(.easeOut(duration: 0.06)) {
+            moveGlow = 1
+        }
+        let hold = Duration.milliseconds(Int((motion.glideDuration * 1000).rounded()))
+        glowTask = Task {
+            try? await Task.sleep(for: hold)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.24)) {
+                moveGlow = 0
+            }
+        }
+    }
 }
 
 private struct AgentCaretBadge: View {
     let increasedContrast: Bool
 
-    private static let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
-    private static let fillColor = Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: 0.96)
-    private static let regularBorder = Color.white.opacity(0.85)
+    private static let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+    private static let fillRegular = Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: 0.94)
+    private static let fillStrong = Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: 1)
+    private static var topSheen: LinearGradient {
+        LinearGradient(
+            colors: [Color.white.opacity(0.22), Color.white.opacity(0.03), .clear],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+    private static var specularRim: LinearGradient {
+        LinearGradient(
+            colors: [Color.white.opacity(0.68), Color.white.opacity(0.20)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+    private static let badgeShadow = Color.black.opacity(0.32)
 
     var body: some View {
         ZStack {
-            Self.shape.fill(Self.fillColor)
-            Self.shape.strokeBorder(increasedContrast ? Color.white : Self.regularBorder,
-                                    lineWidth: increasedContrast ? 1.5 : 1)
+            Self.shape.fill(increasedContrast ? Self.fillStrong : Self.fillRegular)
+            if !increasedContrast {
+                Self.shape.fill(Self.topSheen)
+                Self.shape.strokeBorder(Self.specularRim, lineWidth: 0.9)
+            } else {
+                Self.shape.strokeBorder(Color.white, lineWidth: 1.5)
+            }
             VStack(spacing: 0) {
                 Rectangle().fill(Color.white).frame(width: 5, height: 1.2)
                 Rectangle().fill(Color.white).frame(width: 1.5, height: 8)
                 Rectangle().fill(Color.white).frame(width: 5, height: 1.2)
             }
         }
+        .shadow(color: increasedContrast ? .clear : Self.badgeShadow, radius: increasedContrast ? 0 : 2.5, x: 0, y: 1)
         .frame(width: 13, height: 17)
     }
 }
@@ -292,22 +406,42 @@ private struct AgentCaretBadge: View {
 private struct AgentMenuBadge: View {
     let increasedContrast: Bool
 
-    private static let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
-    private static let fillColor = Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: 0.96)
-    private static let regularBorder = Color.white.opacity(0.85)
+    private static let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+    private static let fillRegular = Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: 0.94)
+    private static let fillStrong = Color(.sRGB, red: 0.08, green: 0.09, blue: 0.12, opacity: 1)
+    private static var topSheen: LinearGradient {
+        LinearGradient(
+            colors: [Color.white.opacity(0.22), Color.white.opacity(0.03), .clear],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+    private static var specularRim: LinearGradient {
+        LinearGradient(
+            colors: [Color.white.opacity(0.68), Color.white.opacity(0.20)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+    private static let badgeShadow = Color.black.opacity(0.32)
     private static let barShape = Capsule()
 
     var body: some View {
         ZStack {
-            Self.shape.fill(Self.fillColor)
-            Self.shape.strokeBorder(increasedContrast ? Color.white : Self.regularBorder,
-                                    lineWidth: increasedContrast ? 1.5 : 1)
+            Self.shape.fill(increasedContrast ? Self.fillStrong : Self.fillRegular)
+            if !increasedContrast {
+                Self.shape.fill(Self.topSheen)
+                Self.shape.strokeBorder(Self.specularRim, lineWidth: 0.9)
+            } else {
+                Self.shape.strokeBorder(Color.white, lineWidth: 1.5)
+            }
             VStack(spacing: 2) {
                 Self.barShape.fill(Color.white).frame(width: 7, height: 1.3)
                 Self.barShape.fill(Color.white).frame(width: 7, height: 1.3)
                 Self.barShape.fill(Color.white).frame(width: 7, height: 1.3)
             }
         }
+        .shadow(color: increasedContrast ? .clear : Self.badgeShadow, radius: increasedContrast ? 0 : 2.5, x: 0, y: 1)
         .frame(width: 15, height: 15)
     }
 }

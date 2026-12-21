@@ -9,15 +9,28 @@ final class HUDPanel: NSPanel {
     override var canBecomeKey: Bool { allowsKey }
     override var canBecomeMain: Bool { false }
 
-    /// When the left button went down on the panel, until it comes up on it (a click) or the drag that followed was
-    /// snapped. A move meanwhile is the user's drag, however late the window server reports it.
+    /// Non-nil while the left mouse button is held down on the panel.
     private(set) var grabbedAt: ContinuousClock.Instant?
+    /// Invoked when the mouse button releases on the panel (including after an internal AppKit tracking loop).
+    var onMouseUp: (() -> Void)?
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
-        case .leftMouseDown: grabbedAt = .now
-        case .leftMouseUp: grabbedAt = nil
-        default: break
+        case .leftMouseDown:
+            grabbedAt = .now
+            super.sendEvent(event)
+            // If `super.sendEvent` entered a nested modal tracking loop (such as `isMovableByWindowBackground`),
+            // `.leftMouseUp` was consumed inside it; release the grab immediately when the loop returns.
+            if grabbedAt != nil, NSApp.currentEvent !== event {
+                grabbedAt = nil
+                onMouseUp?()
+            }
+            return
+        case .leftMouseUp:
+            grabbedAt = nil
+            onMouseUp?()
+        default:
+            break
         }
         super.sendEvent(event)
     }
@@ -25,9 +38,24 @@ final class HUDPanel: NSPanel {
     func releaseGrab() { grabbedAt = nil }
 }
 
-/// Owns the HUD panel: shows and hides it with the model, keeps it 24 pt below the top of the visible frame at its
-/// anchor (top centre, or a top corner it was dragged to and snapped into, remembered in AppPreferences), or above the
-/// bottom when it would cover the target; hands the keyboard over while typing, and publishes its frame.
+/// Synchronous `NSWindowDelegate` bridge so `windowWillMove` and `windowDidMove` run inside `panel.setFrame(...)`
+/// while `HUDController.settingFrame` is true (never asynchronously after it clears).
+@MainActor
+private final class HUDWindowDelegate: NSObject, NSWindowDelegate {
+    var onWillMove: (() -> Void)?
+    var onDidMove: (() -> Void)?
+    var onDidBecomeKey: (() -> Void)?
+    var onDidResignKey: (() -> Void)?
+
+    func windowWillMove(_ notification: Notification) { onWillMove?() }
+    func windowDidMove(_ notification: Notification) { onDidMove?() }
+    func windowDidBecomeKey(_ notification: Notification) { onDidBecomeKey?() }
+    func windowDidResignKey(_ notification: Notification) { onDidResignKey?() }
+}
+
+/// Owns the HUD panel: shows and hides it with the model, remembers wherever the user drags it (normalized to the
+/// screen's visible frame in `AppPreferences.panelPosition`), moves it temporarily to the opposite edge when it would
+/// cover a target and returns it when idle, hands the keyboard over while typing, and publishes its frame.
 @MainActor
 @Observable
 final class HUDController {
@@ -38,12 +66,15 @@ final class HUDController {
 
     @ObservationIgnored private let model: HUDModel
     @ObservationIgnored private let panel: HUDPanel
+    @ObservationIgnored private let windowDelegate = HUDWindowDelegate()
     @ObservationIgnored private let effect = NSVisualEffectView()
-    @ObservationIgnored private var edge: HUDPlacement.Edge = HUDPlacement.home
-    /// While the user drags the panel: placement leaves it where the pointer has it until the button is let go, then it
-    /// snaps to the nearest top anchor (`snapWhenReleased`).
+    @ObservationIgnored private var edge: HUDPlacement.Edge
+    /// True while the user is dragging the panel (mouse, tap-and-drag, or trackpad three-finger drag).
     @ObservationIgnored private var dragging = false
-    @ObservationIgnored private var snapTask: Task<Void, Never>?
+    /// Debounced end-of-drag timer so trackpad three-finger drags settle cleanly without polling mouse buttons.
+    @ObservationIgnored private var dragEndTask: Task<Void, Never>?
+    /// A placement call was deferred while the panel was grabbed or dragged and should run once released.
+    @ObservationIgnored private var pendingPlace = false
     /// Whether the orb was showing at the last sync, to cross-fade the swap between it and the panel.
     @ObservationIgnored private var showedOrb = false
     /// Last synced HUD phase, to detect transitions into `.needsYou` and re-front the panel.
@@ -62,6 +93,7 @@ final class HUDController {
 
     init(model: HUDModel, capturable: Bool) {
         self.model = model
+        self.edge = model.homeEdge
         panel = HUDPanel(contentRect: NSRect(x: 0, y: 0, width: HUDMetrics.stripWidth, height: HUDMetrics.stripHeight),
                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
@@ -79,8 +111,8 @@ final class HUDController {
         panel.sharingType = capturable ? .readOnly : .none
         panel.setAccessibilityLabel("Superdive")
 
-        // The HUD material sits behind SwiftUI at the panel level, as in Superscribe's floater: hosted inside
-        // SwiftUI the behind-window blur didn't take, and text behind the HUD showed through sharp.
+        // The HUD material sits behind SwiftUI at the panel level, as in Superscribe's Liquid Glass floater: hosted
+        // inside SwiftUI the behind-window blur didn't take, and text behind the HUD showed through sharp.
         let container = NSView()
         container.wantsLayer = true
         effect.material = .hudWindow
@@ -90,7 +122,7 @@ final class HUDController {
         effect.layer?.cornerRadius = HUDMetrics.stripRadius
         effect.layer?.cornerCurve = .continuous
         effect.layer?.masksToBounds = true
-        effect.alphaValue = 1
+        effect.alphaValue = 0.92
         effect.autoresizingMask = [.width, .height]
         container.addSubview(effect)
         let host = NSHostingView(rootView: HUDRootView(model: model) { _ in })
@@ -102,15 +134,13 @@ final class HUDController {
         host.frame = container.bounds
         host.rootView = HUDRootView(model: model) { [weak self] size in self?.contentSizeChanged(size) }
 
-        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.panelMoved() }
-        }
-        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.frameBox.setFocused(true) }
-        }
-        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.frameBox.setFocused(false) }
-        }
+        windowDelegate.onWillMove = { [weak self] in self?.windowWillMove() }
+        windowDelegate.onDidMove = { [weak self] in self?.windowDidMove() }
+        windowDelegate.onDidBecomeKey = { [weak self] in self?.frameBox.setFocused(true) }
+        windowDelegate.onDidResignKey = { [weak self] in self?.frameBox.setFocused(false) }
+        panel.delegate = windowDelegate
+        panel.onMouseUp = { [weak self] in self?.mouseUpOnPanel() }
+
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
                                                queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.screensChanged() }
@@ -127,18 +157,27 @@ final class HUDController {
         let phase = model.phase
         let enteredNeedsYou = phase == .needsYou && lastPhase != .needsYou
         lastPhase = phase
-        effect.layer?.cornerRadius = model.isRounded ? HUDMetrics.stripRadius : HUDMetrics.cardRadius
+        let orb = model.showsOrb
+        effect.isHidden = orb
+        if panel.hasShadow == orb {
+            panel.hasShadow = !orb
+            if !orb { panel.invalidateShadow() }
+        }
+        let targetRadius = model.isRounded ? HUDMetrics.stripRadius : HUDMetrics.cardRadius
+        if effect.layer?.cornerRadius != targetRadius {
+            effect.layer?.cornerRadius = targetRadius
+        }
         if phase == .hidden { hide() } else { show() }
         if enteredNeedsYou { panel.orderFrontRegardless() }
         if phase == .needsYou { installEscapeMonitors() } else { removeEscapeMonitors() }
-        let orb = model.showsOrb
         if orb != showedOrb {
             showedOrb = orb
             if visible { crossFade() }
         }
-        // Moved aside for a target while the task ran: once it's over the panel goes back to the top.
-        if model.restsAtAnchor, edge != HUDPlacement.home, !dragging {
-            edge = HUDPlacement.home
+        // Moved aside for a target while the task ran: once it's over the panel goes back to its pinned position.
+        let home = model.homeEdge
+        if model.restsAtAnchor, edge != home, !dragging {
+            edge = home
             place(animated: false)
         }
         // The panel stays up all session: each new request brings it to the display the user is on.
@@ -148,7 +187,7 @@ final class HUDController {
     private func followPointer() {
         guard visible, !dragging, let pointer = screenWithPointer(), pointer != screen else { return }
         screen = pointer
-        edge = HUDPlacement.home
+        edge = model.homeEdge
         place(animated: false)
     }
 
@@ -167,8 +206,10 @@ final class HUDController {
         guard !visible else { return }
         visible = true
         screen = screenWithPointer()
-        edge = HUDPlacement.home
+        edge = model.homeEdge
         showedOrb = model.showsOrb
+        effect.isHidden = showedOrb
+        panel.hasShadow = !showedOrb
         place(animated: false)
         panel.alphaValue = 0
         panel.orderFrontRegardless()
@@ -181,6 +222,14 @@ final class HUDController {
 
     private func hide() {
         guard visible else { return }
+        if dragging {
+            commitCurrentDragPosition()
+            dragEndTask?.cancel()
+            dragEndTask = nil
+            dragging = false
+        }
+        panel.releaseGrab()
+        pendingPlace = false
         visible = false
         hideGeneration += 1
         let generation = hideGeneration
@@ -208,65 +257,108 @@ final class HUDController {
         place(animated: false)
     }
 
-    private func place(animated: Bool) {
-        // Mid-drag the panel stays under the pointer; it snaps into place once let go.
-        guard !dragging, let visibleFrame = (screen ?? screenWithPointer())?.visibleFrame else { return }
+    private func targetFrame(in visibleFrame: CGRect) -> CGRect {
         let clampedSize = CGSize(
             width: contentSize.width,
             height: min(contentSize.height, max(200, visibleFrame.height - 96))
         )
-        let frame = model.panelFrame(size: clampedSize, visible: visibleFrame, edge: edge)
+        return model.panelFrame(size: clampedSize, visible: visibleFrame, edge: edge)
+    }
+
+    private func place(animated: Bool) {
+        // Mid-drag or while actively held, the panel stays strictly under the pointer.
+        guard !dragging, panel.grabbedAt == nil else {
+            pendingPlace = true
+            return
+        }
+        pendingPlace = false
+        guard let visibleFrame = (screen ?? screenWithPointer())?.visibleFrame else { return }
+        let frame = targetFrame(in: visibleFrame)
         settingFrame = true
         panel.setFrame(frame, display: true, animate: animated)
         settingFrame = false
-        panel.invalidateShadow()
+        if panel.hasShadow { panel.invalidateShadow() }
         publishFrame()
     }
 
-    private func panelMoved() {
-        publishFrame()
-        // Only a move the user made by grabbing the panel is a drag; macOS moving it (a display change) isn't a new anchor.
-        let grabbed = panel.grabbedAt.map { $0.duration(to: .now) < .seconds(10) } ?? false
-        guard !settingFrame, visible, grabbed || NSEvent.pressedMouseButtons & 1 != 0 else { return }
-        // The user is dragging the panel: once the button is up it snaps to the nearest top anchor.
+    private func windowWillMove() {
+        guard !settingFrame, visible else { return }
         dragging = true
-        snapWhenReleased()
+        scheduleDragFinish()
     }
 
-    private func snapWhenReleased() {
-        guard snapTask == nil else { return }
-        snapTask = Task { [weak self] in
-            while NSEvent.pressedMouseButtons & 1 != 0, !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(30))
-            }
-            guard let self else { return }
-            self.snapTask = nil
-            self.snap()
+    private func windowDidMove() {
+        publishFrame()
+        guard !settingFrame, visible else { return }
+        dragging = true
+        if let currentScreen = panel.screen { screen = currentScreen }
+        scheduleDragFinish()
+    }
+
+    private func mouseUpOnPanel() {
+        if dragging {
+            finishDrag()
+        } else if pendingPlace {
+            place(animated: false)
         }
     }
 
-    /// Snaps the dragged panel to the top-left, top-centre or top-right of the screen it was let go on, whichever third
-    /// its centre is in, and remembers it for later sessions and launches.
-    private func snap() {
+    private func scheduleDragFinish() {
+        dragEndTask?.cancel()
+        dragEndTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self else { return }
+            self.finishDrag()
+        }
+    }
+
+    private func commitCurrentDragPosition() {
+        let targetScreen = panel.screen ?? screen ?? screenWithPointer()
+        screen = targetScreen
+        if let visibleFrame = targetScreen?.visibleFrame {
+            model.pinPanel(frame: panel.frame, visible: visibleFrame)
+            edge = model.homeEdge
+        }
+    }
+
+    /// Finishes a drag once movement stops (or on mouse-up): pins the exact dropped position and only nudges softly if
+    /// the panel was left partially off-screen or resized mid-drag — never snaps back to top-centre.
+    private func finishDrag() {
+        dragEndTask?.cancel()
+        dragEndTask = nil
+        guard dragging else { return }
+        if visible { commitCurrentDragPosition() }
         dragging = false
         panel.releaseGrab()
-        guard visible else { return }
-        let target = panel.screen ?? screen ?? screenWithPointer()
-        screen = target
-        if let visibleFrame = target?.visibleFrame { model.snapPanel(midX: panel.frame.midX, visible: visibleFrame) }
-        edge = HUDPlacement.home
-        place(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        guard visible else {
+            pendingPlace = false
+            return
+        }
+        guard let visibleFrame = (screen ?? screenWithPointer())?.visibleFrame else {
+            pendingPlace = false
+            publishFrame()
+            return
+        }
+        let desired = targetFrame(in: visibleFrame)
+        let needsNudge = abs(panel.frame.minX - desired.minX) > 0.5
+            || abs(panel.frame.minY - desired.minY) > 0.5
+            || abs(panel.frame.width - desired.width) > 0.5
+            || abs(panel.frame.height - desired.height) > 0.5
+        if needsNudge || pendingPlace {
+            place(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        } else {
+            publishFrame()
+        }
     }
 
     /// Moves the HUD to the opposite edge at once when it covers `point` (global CG), also while the pointer is on it:
-    /// the Pilot is about to click there, and the HUD is left out of the screen it sees.
+    /// the Pilot is about to click there, and the HUD is left out of the screen it sees. Never teleports mid-drag.
     func moveAside(from point: CGPoint) {
-        guard visible, let primary = NSScreen.screens.first else { return }
+        guard visible, !dragging, let primary = NSScreen.screens.first else { return }
         let spot = ScreenGeometry.appKitRect(fromGlobal: CGRect(origin: point, size: .zero).insetBy(dx: -2, dy: -2),
                                              primaryHeight: primary.frame.height)
         guard panel.frame.intersects(spot) else { return }
         edge = HUDPlacement.opposite(edge)
-        dragging = false
         place(animated: false)
     }
 
@@ -282,7 +374,13 @@ final class HUDController {
 
     private func screensChanged() {
         guard visible else { return }
-        if let screen, !NSScreen.screens.contains(screen) { self.screen = screenWithPointer() }
+        if let screen, !NSScreen.screens.contains(screen) {
+            dragEndTask?.cancel()
+            dragEndTask = nil
+            dragging = false
+            panel.releaseGrab()
+            self.screen = screenWithPointer()
+        }
         place(animated: false)
     }
 

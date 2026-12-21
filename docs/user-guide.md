@@ -163,6 +163,8 @@ A review card never grows past the screen: long content, such as a whole script 
 - **Escape twice** (within 1.0 seconds) stops from anywhere, at any moment, also while Superdive is listening or while you are typing in the HUD. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a non-empty draft in the HUD field.
 - **Talk and Type never stop anything.** Talk mutes or unmutes the open mic, or with push to talk starts listening or sends what you said; Type opens the text field.
 
+While Superdive moves the pointer, it is Superdive's own: the app icon's split pointer, drawn exactly where your pointer is, which leans into each glide and closes its split as it clicks. Your Mac's pointer is back the moment you move the mouse or take over, and when the task pauses, waits for you or ends; during a review countdown Superdive's pointer rests on the control it is about to press until you move. Choose **Sky** for the same pointer in blue, or **Mac pointer** to keep your own (Settings › Speed › Pointer). The pointer follows the size set in System Settings › Accessibility › Display, Reduce Motion keeps it still apart from the click, and it shows in your screen recordings and screen shares but never in the screenshots the Reflexes or the Brain see.
+
 Clicks on the HUD itself, such as Stop or Resume, don't count as taking over. After you press Resume or answer a card, moving the pointer back to your work doesn't either.
 
 Superdive also pauses while a password field has the keyboard, and it never types into a password field.
@@ -237,7 +239,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Brain | Claude Code, Codex or Antigravity; the model; the effort (not used by Antigravity); **Speed tier** (`Standard`, `Fast` or `Ultrafast` for Codex; `Standard` or `Fast` for Claude Code — uses a higher speed/priority tier when available on your account; not used by Antigravity) |
 | T3 Code | Direct T3 Code server pairing via pairing URL, authorization code or **Scan QR on Screen** (token kept in Keychain), plus default project and thread selection |
 | CarPlay & iPhone Remote | Off by default (no port open). Turn on to pair [Superdive Car](../SuperdiveCar/README.md) with a single-use QR code that expires after 10 minutes; paired device tokens are kept in the Keychain; **Revoke Paired Devices** removes them |
-| Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default). Applies to the next task |
+| Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default); Pointer (Superdive, Sky or Mac pointer; Superdive by default, see [Taking over and stopping](#taking-over-and-stopping)). Applies to the next task |
 | Vision & Reflexes | The engine (Jev by default, Groq, Local MLX or Ollama, see [above](#vision--reflexes)) and its model, key or server; Tier 0 Apple Vision OCR (on by default); the Instant Local Fast Planner; screen frames per second (60 by default); local model downloads, warm-up and deletion |
 | Staying in control | Before sending, deleting, paying or posting: **Ask me every time**, **Count down, then go ahead** (5 s by default) or **Never ask (fully automatic)**; Keep focus in Superdive; go on by itself after you let go of the mouse (off by default) |
 | Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |

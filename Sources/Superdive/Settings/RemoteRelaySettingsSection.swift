@@ -59,6 +59,7 @@ struct RemoteRelaySettingsSection: View {
 
     private let explicitResolvedHost: LocalNetworkAddress.ResolvedHost?
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var detectedHost: LocalNetworkAddress.ResolvedHost
     @State private var portText: String
     @State private var portValidationError: String?
@@ -171,11 +172,15 @@ struct RemoteRelaySettingsSection: View {
         return Label(state.label, systemImage: state.symbol)
             .font(.caption.weight(.medium))
             .foregroundStyle(state.color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .glassEffect(.regular.tint(state.color.opacity(0.16)), in: .capsule)
+            .overlay(
                 Capsule(style: .continuous)
-                    .fill(state.color.opacity(0.14))
+                    .strokeBorder(
+                        state.color.opacity(contrast == .increased ? 0.55 : 0.22),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
             )
             .accessibilityLabel("Remote relay status: \(state.label)")
     }
@@ -234,17 +239,22 @@ struct RemoteRelaySettingsSection: View {
         return Label(title, systemImage: symbol)
             .font(.caption2.weight(.medium))
             .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2.5)
+            .glassEffect(.regular.tint(color.opacity(0.14)), in: .capsule)
+            .overlay(
                 Capsule(style: .continuous)
-                    .fill(color.opacity(0.12))
+                    .strokeBorder(
+                        color.opacity(contrast == .increased ? 0.50 : 0.20),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
             )
     }
 
     @ViewBuilder
     private var pairingQRCodeCard: some View {
         if let link = pairingLink, let qrImage = Self.makeQRNSImage(for: link.qrPayloadString) {
+            let frameShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
             VStack(spacing: 10) {
                 Image(nsImage: qrImage)
                     .interpolation(.none)
@@ -258,7 +268,15 @@ struct RemoteRelaySettingsSection: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.75)
+                    )
+                    .padding(8)
+                    .glassEffect(.regular, in: frameShape)
+                    .overlay(
+                        frameShape.strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.35 : 0.10),
+                            lineWidth: contrast == .increased ? 1 : 0.5
+                        )
                     )
                     .accessibilityLabel("CarPlay and iPhone pairing QR code")
 
@@ -282,24 +300,29 @@ struct RemoteRelaySettingsSection: View {
     }
 
     private var runningActionsRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                copyPairingLink()
-            } label: {
-                Label("Copy Pairing Link", systemImage: "doc.on.doc")
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    copyPairingLink()
+                } label: {
+                    Label("Copy Pairing Link", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(isBusy || pairingLink == nil)
+
+                Button {
+                    regenerateQR()
+                } label: {
+                    Label("New QR Code", systemImage: "qrcode")
+                }
+                .buttonStyle(.glass)
+                .disabled(isBusy)
+
+                Spacer(minLength: 4)
+
+                revokeButton
             }
-            .disabled(isBusy || pairingLink == nil)
-
-            Button {
-                regenerateQR()
-            } label: {
-                Label("New QR Code", systemImage: "qrcode")
-            }
-            .disabled(isBusy)
-
-            Spacer()
-
-            revokeButton
+            .controlSize(.small)
         }
     }
 
@@ -307,6 +330,7 @@ struct RemoteRelaySettingsSection: View {
         Button("Revoke Paired Devices (\(pairedCount))", role: .destructive) {
             revokeAllDevices()
         }
+        .buttonStyle(.glass)
         .disabled(isBusy || pairedCount == 0)
     }
 

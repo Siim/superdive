@@ -33,6 +33,8 @@ import Testing
         #expect(AXRules.label(title: "  ", description: "Close", placeholder: "x") == "Close")
         #expect(AXRules.label(title: "Send", description: "Close", placeholder: nil) == "Send")
         #expect(AXRules.label(title: nil, description: nil, placeholder: "Search") == "Search")
+        #expect(AXRules.label(title: nil, description: nil, placeholder: nil, help: "Archive message") == "Archive message")
+        #expect(AXRules.label(title: nil, description: "Archive", placeholder: nil, help: "Archive message") == "Archive")
         #expect(AXRules.label(title: nil, description: "", placeholder: nil) == nil)
         let long = String(repeating: "a", count: 300)
         #expect(AXRules.label(title: long, description: nil, placeholder: nil)?.count == 201)
@@ -94,5 +96,20 @@ import Testing
         #expect(!AXRules.isMeaningfulUnderPointer(role: "AXUnknown", label: nil))
         #expect(!AXRules.isMeaningfulUnderPointer(role: "AXWindow", label: "Settings"))
         #expect(!AXRules.isMeaningfulUnderPointer(role: "AXWebArea", label: "Page"))
+    }
+
+    @Test func timeoutCircuitBreakerBacksOffHungPIDAndExpires() {
+        var breaker = AXAccessibility.TimeoutCircuitBreaker(backoff: .milliseconds(1500), threshold: 2)
+        let t0 = ContinuousClock.now
+        #expect(!breaker.isOpen(for: 1234, now: t0))
+
+        breaker.trip(pid: 1234, now: t0)
+        #expect(breaker.isOpen(for: 1234, now: t0 + .milliseconds(500)))
+        #expect(!breaker.isOpen(for: 5678, now: t0 + .milliseconds(500)))
+        #expect(!breaker.isOpen(for: 1234, now: t0 + .milliseconds(1500)))
+
+        breaker.trip(pid: 5678, now: t0)
+        breaker.clear(pid: 5678)
+        #expect(!breaker.isOpen(for: 5678, now: t0 + .milliseconds(100)))
     }
 }

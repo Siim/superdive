@@ -1,26 +1,63 @@
 import Foundation
+import Synchronization
 
 /// Ephemeral `URLSession`-backed `HTTPTransport` tuned for Groq's OpenAI-compatible inference API.
 public final class GroqURLSessionTransport: HTTPTransport {
-    private let session: URLSession
+    /// Process-wide tuned session for Groq inference so TLS/HTTP2/HTTP3 connections stay warm across rebuilds.
+    public static let sharedSession: URLSession = makeSession(
+        timeoutIntervalForRequest: 6,
+        timeoutIntervalForResource: 60
+    )
 
-    public init(timeoutIntervalForRequest: TimeInterval = 15, timeoutIntervalForResource: TimeInterval = 60) {
+    /// Shared transport backed by `sharedSession`.
+    public static let shared = GroqURLSessionTransport()
+
+    private let session: URLSession
+    private let ownsSession: Bool
+
+    public init(timeoutIntervalForRequest: TimeInterval = 6, timeoutIntervalForResource: TimeInterval = 60) {
+        if timeoutIntervalForRequest == 6 && timeoutIntervalForResource == 60 {
+            self.session = Self.sharedSession
+            self.ownsSession = false
+        } else {
+            self.session = Self.makeSession(
+                timeoutIntervalForRequest: timeoutIntervalForRequest,
+                timeoutIntervalForResource: timeoutIntervalForResource
+            )
+            self.ownsSession = true
+        }
+    }
+
+    private static func makeSession(
+        timeoutIntervalForRequest: TimeInterval,
+        timeoutIntervalForResource: TimeInterval
+    ) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
         configuration.waitsForConnectivity = false
-        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.networkServiceType = .responsiveData
+        configuration.httpMaximumConnectionsPerHost = 8
         configuration.timeoutIntervalForRequest = timeoutIntervalForRequest
         configuration.timeoutIntervalForResource = timeoutIntervalForResource
-        self.session = URLSession(configuration: configuration)
+        return URLSession(configuration: configuration)
     }
 
-    deinit { session.finishTasksAndInvalidate() }
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
+    }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        var outgoing = request
+        outgoing.networkServiceType = .responsiveData
+        outgoing.assumesHTTP3Capable = true
+        let (data, response) = try await session.data(for: outgoing)
         guard let http = response as? HTTPURLResponse else {
             throw SuperdiveError.invalidOutput("Groq returned a non-HTTP response.")
         }
@@ -37,29 +74,38 @@ public final class GroqURLSessionTransport: HTTPTransport {
 /// 3. Image requests never send `response_format: {type: "json_object"}` (which breaks spatial coordinates on Qwen3.8).
 public struct GroqVisionEngine: LocalVisionEngine, Sendable {
     public static let defaultBaseURL = URL(string: "https://api.groq.com/openai/v1")!
+    public static let minRetryDelay: Duration = .milliseconds(150)
+    public static let maxRetryDelay: Duration = .seconds(1)
+
+    private static let httpDateFormatter = Mutex<DateFormatter?>(nil)
 
     public let baseURL: URL
     public let apiKeyProvider: @Sendable () -> String?
     public let transport: any HTTPTransport
     public let timeout: TimeInterval
 
+    private let chatCompletionsURL: URL?
+    private let modelsURL: URL?
+
     public init(
         baseURL: URL = GroqVisionEngine.defaultBaseURL,
         apiKeyProvider: @escaping @Sendable () -> String?,
-        transport: any HTTPTransport = GroqURLSessionTransport(),
-        timeout: TimeInterval = 15
+        transport: any HTTPTransport = GroqURLSessionTransport.shared,
+        timeout: TimeInterval = 6
     ) {
         self.baseURL = baseURL
         self.apiKeyProvider = apiKeyProvider
         self.transport = transport
         self.timeout = timeout
+        self.chatCompletionsURL = try? Self.endpointURL(baseURL: baseURL, path: "/chat/completions")
+        self.modelsURL = try? Self.endpointURL(baseURL: baseURL, path: "/models")
     }
 
     public init(
         baseURL: URL = GroqVisionEngine.defaultBaseURL,
         apiKey: String?,
-        transport: any HTTPTransport = GroqURLSessionTransport(),
-        timeout: TimeInterval = 15
+        transport: any HTTPTransport = GroqURLSessionTransport.shared,
+        timeout: TimeInterval = 6
     ) {
         self.init(baseURL: baseURL, apiKeyProvider: { apiKey }, transport: transport, timeout: timeout)
     }
@@ -68,7 +114,7 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
     @discardableResult
     public func prewarm() async -> Bool {
         guard let apiKey = cleanAPIKey() else { return false }
-        guard let url = try? Self.endpointURL(baseURL: baseURL, path: "/models") else { return false }
+        guard let url = modelsURL ?? (try? Self.endpointURL(baseURL: baseURL, path: "/models")) else { return false }
         let request = makeRequest(url: url, method: "GET", apiKey: apiKey)
         do {
             let (_, response) = try await transport.send(request)
@@ -83,7 +129,7 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
         guard let apiKey = cleanAPIKey() else {
             throw SuperdiveError.missingKey("Groq")
         }
-        let url = try Self.endpointURL(baseURL: baseURL, path: "/models")
+        let url = try modelsURL ?? Self.endpointURL(baseURL: baseURL, path: "/models")
         let request = makeRequest(url: url, method: "GET", apiKey: apiKey)
         let (data, response) = try await send(request)
         guard (200..<300).contains(response.statusCode) else {
@@ -107,6 +153,7 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
         maxTokens: Int,
         temperature: Float
     ) async throws -> LocalVisionOutput {
+        try Task.checkCancellation()
         guard let apiKey = cleanAPIKey() else {
             throw SuperdiveError.missingKey("Groq")
         }
@@ -118,7 +165,8 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
         let clock = ContinuousClock()
         let start = clock.now
 
-        let url = try Self.endpointURL(baseURL: baseURL, path: "/chat/completions")
+        let url = try chatCompletionsURL ?? Self.endpointURL(baseURL: baseURL, path: "/chat/completions")
+        try Task.checkCancellation()
         let body = try Self.encodeChatRequest(
             modelID: cleanModel,
             systemPrompt: systemPrompt,
@@ -128,7 +176,7 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
             temperature: temperature
         )
         let request = makeJSONRequest(url: url, body: body, apiKey: apiKey)
-        let (data, response) = try await send(request)
+        let (data, response) = try await sendWithRetry(request)
 
         guard (200..<300).contains(response.statusCode) else {
             throw Self.httpError(status: response.statusCode, body: data)
@@ -158,6 +206,8 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
+        request.networkServiceType = .responsiveData
+        request.assumesHTTP3Capable = true
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Superdive/1.0", forHTTPHeaderField: "User-Agent")
@@ -172,22 +222,76 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
         return request
     }
 
+    private func sendWithRetry(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        var (data, response): (Data, HTTPURLResponse)
+        do {
+            (data, response) = try await transport.send(request)
+        } catch let error as URLError where error.code == .networkConnectionLost {
+            try Task.checkCancellation()
+            (data, response) = try await send(request)
+        } catch {
+            throw Self.mapTransportError(error)
+        }
+        if Self.isRetryable(response.statusCode) {
+            let jitter = Duration.milliseconds(Int.random(in: 0...50))
+            try await Task.sleep(for: Self.retryDelay(response, jitter: jitter))
+            try Task.checkCancellation()
+            (data, response) = try await send(request)
+        }
+        return (data, response)
+    }
+
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
             return try await transport.send(request)
-        } catch let error as SuperdiveError {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .timedOut {
-            throw SuperdiveError.timeout("Groq Vision")
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch let error as URLError {
-            throw SuperdiveError.refused("Couldn't reach Groq (network error \(error.code.rawValue)).")
         } catch {
-            throw SuperdiveError.refused("Groq request failed: \(Self.shorten(error.localizedDescription))")
+            throw Self.mapTransportError(error)
         }
+    }
+
+    private static func mapTransportError(_ error: any Error) -> any Error {
+        switch error {
+        case let error as SuperdiveError: return error
+        case is CancellationError: return CancellationError()
+        case let error as URLError where error.code == .timedOut: return SuperdiveError.timeout("Groq Vision")
+        case let error as URLError where error.code == .cancelled: return CancellationError()
+        case let error as URLError: return SuperdiveError.refused("Couldn't reach Groq (network error \(error.code.rawValue)).")
+        default: return SuperdiveError.refused("Groq request failed: \(Self.shorten(error.localizedDescription))")
+        }
+    }
+
+    static func isRetryable(_ status: Int) -> Bool {
+        status == 429 || status == 502 || status == 503 || status == 529
+    }
+
+    static func retryDelay(_ response: HTTPURLResponse, jitter: Duration = .zero) -> Duration {
+        var delay = minRetryDelay
+        if let value = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces) {
+            let seconds: Double?
+            if let number = Double(value), number.isFinite {
+                seconds = number
+            } else {
+                seconds = httpDateFormatter.withLock { cached in
+                    let formatter: DateFormatter
+                    if let existing = cached {
+                        formatter = existing
+                    } else {
+                        let created = DateFormatter()
+                        created.locale = Locale(identifier: "en_US_POSIX")
+                        created.timeZone = TimeZone(identifier: "GMT")
+                        created.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+                        cached = created
+                        formatter = created
+                    }
+                    return formatter.date(from: value)?.timeIntervalSinceNow
+                }
+            }
+            if let seconds, seconds > 0 {
+                delay = max(delay, .milliseconds(Int((min(seconds, 60) * 1000).rounded(.up))))
+            }
+        }
+        let total = jitter > .zero ? delay + jitter : delay
+        return min(total, maxRetryDelay)
     }
 
     // MARK: - Wire Encoding & Decoding
@@ -232,32 +336,47 @@ public struct GroqVisionEngine: LocalVisionEngine, Sendable {
         maxTokens: Int,
         temperature: Float
     ) throws -> Data {
-        let userContent: GroqChatRequest.MessageContent
-        if let image {
-            let dataURI = "data:\(image.format.mimeType);base64,\(image.image.base64EncodedString())"
-            // IMPORTANT: Keep `image_url` BEFORE `text` for Qwen3.8/3.6 on Groq; placing text first degrades boxes.
-            userContent = .parts([
-                .imageURL(dataURI),
-                .text(userPrompt),
-            ])
-        } else {
-            userContent = .text(userPrompt)
-        }
-
-        let payload = GroqChatRequest(
-            model: modelID,
-            stream: false,
-            temperature: temperature,
-            max_tokens: maxTokens,
-            reasoning_effort: reasoningEffort(for: modelID),
-            messages: [
-                .init(role: "system", content: .text(systemPrompt)),
-                .init(role: "user", content: userContent),
-            ]
+        let effort = reasoningEffort(for: modelID)
+        let base64 = image?.image.base64EncodedData()
+        let tempText = (temperature.isFinite && temperature != 0) ? String(temperature) : "0"
+        var data = Data()
+        data.reserveCapacity(
+            256
+            + modelID.utf8.count
+            + systemPrompt.utf8.count
+            + userPrompt.utf8.count
+            + (base64?.count ?? 0)
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        return try encoder.encode(payload)
+        data.append(contentsOf: #"{"model":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: modelID, to: &data)
+        data.append(contentsOf: #"","stream":false,"temperature":"#.utf8)
+        data.append(contentsOf: tempText.utf8)
+        data.append(contentsOf: #","max_tokens":"#.utf8)
+        data.append(contentsOf: String(maxTokens).utf8)
+        if let effort {
+            data.append(contentsOf: #","reasoning_effort":""#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: effort, to: &data)
+            data.append(0x22)
+        }
+        data.append(contentsOf: #","messages":[{"role":"system","content":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: systemPrompt, to: &data)
+        data.append(contentsOf: #""},{"role":"user","content":"#.utf8)
+        if let image, let base64 {
+            // IMPORTANT: Keep `image_url` BEFORE `text` for Qwen3.8/3.6 on Groq; placing text first degrades boxes.
+            data.append(contentsOf: #"[{"type":"image_url","image_url":{"url":"data:"#.utf8)
+            data.append(contentsOf: image.format.mimeType.utf8)
+            data.append(contentsOf: #";base64,"#.utf8)
+            data.append(base64)
+            data.append(contentsOf: #""}},{"type":"text","text":""#.utf8)
+            BrainStreamIO.appendJSONEscapedContents(of: userPrompt, to: &data)
+            data.append(contentsOf: #""}]"#.utf8)
+        } else {
+            data.append(0x22)
+            BrainStreamIO.appendJSONEscapedContents(of: userPrompt, to: &data)
+            data.append(0x22)
+        }
+        data.append(contentsOf: #"}]}"#.utf8)
+        return data
     }
 
     private static func decodeModels(_ data: Data) throws -> [String] {
@@ -345,53 +464,6 @@ private struct GroqModelsResponse: Decodable {
         var id: String?
     }
     var data: [Model]
-}
-
-private struct GroqChatRequest: Encodable {
-    enum MessageContent: Encodable {
-        case text(String)
-        case parts([ContentPart])
-
-        func encode(to encoder: any Encoder) throws {
-            var container = encoder.singleValueContainer()
-            switch self {
-            case .text(let value):
-                try container.encode(value)
-            case .parts(let parts):
-                try container.encode(parts)
-            }
-        }
-    }
-
-    struct ContentPart: Encodable {
-        struct ImageURL: Encodable {
-            var url: String
-        }
-
-        var type: String
-        var text: String?
-        var image_url: ImageURL?
-
-        static func text(_ value: String) -> ContentPart {
-            ContentPart(type: "text", text: value, image_url: nil)
-        }
-
-        static func imageURL(_ url: String) -> ContentPart {
-            ContentPart(type: "image_url", text: nil, image_url: ImageURL(url: url))
-        }
-    }
-
-    struct Message: Encodable {
-        var role: String
-        var content: MessageContent
-    }
-
-    var model: String
-    var stream: Bool
-    var temperature: Float
-    var max_tokens: Int
-    var reasoning_effort: String?
-    var messages: [Message]
 }
 
 private struct GroqChatResponse: Decodable {

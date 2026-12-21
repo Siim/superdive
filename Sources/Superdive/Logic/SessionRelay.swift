@@ -22,8 +22,10 @@ struct SessionRelay {
     private var outcomes = 0
     private var replaced: Set<Int> = []
     private var holdingClose = false
-    /// `.confirm` events so far. The nth goes with the Guard's nth request.
+    /// Review requests so far (both `.confirm` events and `allowForeground` prompts), matching `ReviewGate`'s numbering.
     private(set) var reviews = 0
+    /// `.confirm` events so far (1-based index into `ReviewGate.confirmRequest(at:)`).
+    private(set) var confirms = 0
     /// A risky step was approved in an earlier run of this task, or in the current run.
     private var approvedEarlier = false
     private var approvedNow = false
@@ -54,6 +56,12 @@ struct SessionRelay {
     /// The user (or a countdown) approved a risky step of the current run.
     mutating func approved() {
         approvedNow = true
+    }
+
+    /// Records a bring-forward prompt (`ActionGuard.allowForeground`), which consumes a `ReviewGate` request number
+    /// without emitting a `.confirm` `PilotEvent`, keeping `reviews` synchronized with `ReviewGate`.
+    mutating func foregroundAsked() {
+        reviews += 1
     }
 
     /// A correction replaces the run in progress. Nothing is held when that run has already reported.
@@ -88,6 +96,7 @@ struct SessionRelay {
             return false
         case .confirm:
             reviews += 1
+            confirms += 1
             return true
         default:
             return true

@@ -442,7 +442,7 @@ import Testing
             let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
             wireOpenApp(rig)
 
-            await rig.pilot.prepare("open Numbers and make a table")
+            await rig.pilot.prepare("make a spending spreadsheet for me")
             rig.eyes.failure.set(.refused("Screen capture stopped."))
             ready.open()
             await brain.sessions.get().last?.turnFinished.wait()
@@ -500,7 +500,7 @@ import Testing
             let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
             wireOpenApp(rig)
 
-            await rig.pilot.prepare("open Numbers and make a table")
+            await rig.pilot.prepare("make a spending spreadsheet for me")
             #expect(await rig.pilot.isSpeculating)
             await rig.pilot.pause()
             #expect(await !rig.pilot.isSpeculating)
@@ -530,9 +530,178 @@ import Testing
 
             let outcome = await rig.run("open Numbers and open a blank template")
             #expect(outcome == .done("Fresh."))
-            #expect(brain.requests.get().first?.history.isEmpty == true)
+            // Speculation was dropped (not adopted); foreground `leadingOpenAppPrefix` re-opened Numbers fresh before Turn 1.
+            #expect(!rig.events.get().contains(.note("Planned while you spoke")))
+            #expect(brain.requests.get().first?.observation?.app?.name == "Numbers")
             #expect(rig.hands.actions.get().filter { $0 == .openApp("Numbers") }.count == 2)
         }
+    }
+
+    // MARK: - Wave 2B: Mid-sentence open_app, glowing pointer pre-glide, warm-pool adopt & Router skip
+
+    @Test func compoundMidSentenceOpenAppPrefixLaunchesBeforeBrainResponds() async {
+        let brainGate = Gate()
+        let brain = StreamingBrain([[
+            .hold(brainGate),
+            .step(Step(kind: .openApp, app: "Safari")),
+            .step(Step(kind: .key, keys: "cmd+l")),
+            .end(reply: "Focused URL bar."),
+        ]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        wireOpenApp(rig)
+
+        // Mid-sentence compound partial launches Safari immediately BEFORE Brain streams a single step.
+        await rig.pilot.prepare("open Safari and search for flights")
+        #expect(rig.hands.actions.get() == [.openApp("Safari")])
+        #expect(brain.requests.get().first?.observation?.app?.name == "Safari")
+        #expect(brain.requests.get().first?.history.map(\.text) == ["Done: Open Safari"])
+
+        brainGate.open()
+        await brain.sessions.get().last?.turnFinished.wait()
+        await rig.pilot.waitForSpeculativeActions()
+
+        let outcome = await rig.run("open Safari and search for flights")
+        #expect(outcome == .done(nil))
+        #expect(rig.hands.actions.get().filter { $0 == .openApp("Safari") }.count == 1,
+                "duplicate open_app from Brain turn is skipped once Safari is already in front")
+        #expect(rig.hands.actions.get() == [.openApp("Safari"), pressed("cmd+l")])
+    }
+
+    @Test func foregroundCompoundRequestPreOpensLeadingAppBeforeTurnOne() async {
+        let brain = StreamingBrain([[
+            .step(Step(kind: .openApp, app: "Safari")),
+            .step(Step(kind: .key, keys: "cmd+l")),
+            .end(reply: "Ready."),
+        ]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain)
+        wireOpenApp(rig)
+
+        // Direct run without `prepare`: foreground `plan()` pre-opens Safari before capturing Turn 1 screenshot.
+        let outcome = await rig.run("open Safari and search for Swift")
+        #expect(outcome == .done(nil))
+        #expect(brain.requests.get().count == 1)
+        #expect(brain.requests.get().first?.observation?.app?.name == "Safari")
+        #expect(brain.requests.get().first?.history.map(\.text) == ["Done: Open Safari"])
+        #expect(rig.hands.actions.get() == [.openApp("Safari"), pressed("cmd+l")])
+    }
+
+    @Test func midSentenceSafeClickTargetPreLocatesGlidesPointerAndHitsCacheOnCommit() async {
+        let compose = button(1, "Compose", CGRect(x: 200, y: 120, width: 80, height: 32))
+        let eyes = FakeEyes()
+        let ax = FakeAccessibility()
+        ax.find([compose])
+        let reflexes = ScriptedReflexes(readyReflexes().verdictHandler.get())
+        let hands = RecordingHands()
+        var settings = PilotSettings()
+        settings.settleTimeout = .milliseconds(5)
+        settings.verifyTimeout = .milliseconds(60)
+        let pilot = Pilot(
+            ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes,
+                              brain: ScriptedBrain([]), hands: hands, guardian: FakeGuard(), apps: FakeApps()),
+            settings: settings
+        )
+
+        // Mid-sentence safe click target: pre-locates via Tier 0 and glides pointer via `.move(to:)`, never clicking!
+        await pilot.prepare("click Compose")
+        #expect(hands.actions.get() == [.move(to: compose.frame.center)])
+        #expect(reflexes.asks.get().isEmpty)
+        let labelledAfterFirstPrepare = ax.labelledCalls.get().count
+        let observesAfterFirstPrepare = eyes.observeCount.get()
+        #expect(labelledAfterFirstPrepare == 1)
+
+        // Extending the partial keeps the cached target and deduplicates `.move(to:)` within 8 pt.
+        await pilot.prepare("click Compose and")
+        #expect(hands.actions.get() == [.move(to: compose.frame.center)], "same point within 8 pt does not re-glide")
+        #expect(ax.labelledCalls.get().count == labelledAfterFirstPrepare)
+
+        // Commit consumes `speculativePreLocate` in 0 ms: 0 Jev calls, 0 extra observes, 0 extra labelled walks!
+        let outcome = await pilot.run("click Compose")
+        #expect(outcome == .done(nil))
+        #expect(reflexes.asks.get().isEmpty)
+        #expect(eyes.observeCount.get() == observesAfterFirstPrepare)
+        #expect(ax.labelledCalls.get().count == labelledAfterFirstPrepare)
+        #expect(hands.actions.get() == [
+            .move(to: compose.frame.center),
+            .click(at: compose.frame.center, button: .left, count: 1),
+        ])
+    }
+
+    @Test func midSentencePointerPreGlideRespectsRiskyTargetsSensitiveAppsAndHook() async {
+        // 1. Risky target ("click Send") NEVER glides speculatively.
+        do {
+            let sendBtn = button(1, "Send", CGRect(x: 300, y: 200, width: 80, height: 32))
+            let rig = PilotRig(reflexes: readyReflexes(), brain: StreamingBrain([]))
+            rig.ax.find([sendBtn])
+            await rig.pilot.prepare("click Send")
+            #expect(rig.hands.actions.get().isEmpty)
+        }
+
+        // 2. `canMovePointerSpeculatively = { false }` blocks `.move(to:)` while still caching Tier-0 pre-locate!
+        do {
+            let compose = button(1, "Compose", CGRect(x: 200, y: 120, width: 80, height: 32))
+            let eyes = FakeEyes()
+            let ax = FakeAccessibility()
+            ax.find([compose])
+            let reflexes = ScriptedReflexes(readyReflexes().verdictHandler.get())
+            let hands = RecordingHands()
+            var settings = PilotSettings()
+            settings.settleTimeout = .milliseconds(5)
+            let pilot = Pilot(
+                ports: PilotPorts(eyes: eyes, accessibility: ax, reflexes: reflexes,
+                                  brain: ScriptedBrain([]), hands: hands, guardian: FakeGuard(), apps: FakeApps(),
+                                  canMovePointerSpeculatively: { false }),
+                settings: settings
+            )
+            await pilot.prepare("click Compose")
+            #expect(hands.actions.get().isEmpty, "hook returning false blocks speculative pointer glide")
+            let outcome = await pilot.run("click Compose")
+            #expect(outcome == .done(nil))
+            #expect(reflexes.asks.get().isEmpty, "pre-located target still hits cache on commit")
+            #expect(hands.actions.get() == [.click(at: compose.frame.center, button: .left, count: 1)])
+        }
+
+        // 3. Sensitive app in front (Terminal): never glides speculatively.
+        do {
+            let terminal = AppInfo(name: "Terminal", bundleID: "com.apple.Terminal", pid: 5)
+            let compose = button(1, "Compose", CGRect(x: 200, y: 120, width: 80, height: 32))
+            let rig = PilotRig(reflexes: readyReflexes(), brain: StreamingBrain([]))
+            rig.ax.front.set(terminal)
+            rig.eyes.app.set(terminal)
+            rig.ax.find([compose])
+            await rig.pilot.prepare("click Compose")
+            #expect(rig.hands.actions.get().isEmpty)
+        }
+    }
+
+    @Test func prepareAdoptsWarmPoolSessionAndExactReadySpeculationSkipsRouter() async {
+        let brain = StreamingBrain([
+            [.step(keyStep("cmd+n")), .end(reply: "Created.")],
+            [.step(keyStep("cmd+a")), .step(keyStep("cmd+b")), .end(reply: "Bolded.")],
+        ])
+        let reflexes = ScriptedReflexes(readyReflexes().verdictHandler.get())
+        reflexes.routeHandler.set { _, _ in
+            Route(intent: .task, probability: 0.95, confidence: 0.95, single: 0.1,
+                  complexity: .standard, complexityProbability: 0.9)
+        }
+        let rig = PilotRig(reflexes: reflexes, brain: brain)
+
+        // Task 1 parks a warm session in the pool.
+        #expect(await rig.run("create a new note") == .done(nil))
+        #expect(brain.opened == 1)
+        #expect(await rig.pilot.hasWarmSession)
+
+        // `prepare` adopts the warm session rather than opening a second one.
+        let routeCallsBefore = reflexes.routeCalls.get()
+        await speculate(rig, brain, "select all of it and then bold it")
+        #expect(brain.opened == 1, "prepare must adopt the parked warm session")
+
+        // Exact + ready multi-step speculation skips calling the Router completely on commit.
+        let outcome = await rig.run("select all of it and then bold it")
+        #expect(outcome == .done(nil))
+        #expect(brain.opened == 1)
+        #expect(reflexes.routeCalls.get() == routeCallsBefore, "ready exact speculation skips Router")
+        #expect(rig.hands.actions.get() == [pressed("cmd+n"), pressed("cmd+a"), pressed("cmd+b")])
+        #expect(await rig.pilot.hasWarmSession)
     }
 }
 
@@ -611,6 +780,13 @@ import Testing
         #expect(SpeculationPrefix.isEligiblePartial("open Numbers"))
         #expect(SpeculationPrefix.isEligiblePartial("launch Safari"))
         #expect(SpeculationPrefix.isEligiblePartial("start Calculator"))
+        #expect(SpeculationPrefix.isEligiblePartial("ava Mail"))
+        #expect(SpeculationPrefix.isEligiblePartial("avada Safari"))
+        #expect(SpeculationPrefix.isEligiblePartial("käivita Notes"))
+        #expect(SpeculationPrefix.isEligiblePartial("käivitada Chrome"))
+        #expect(SpeculationPrefix.isEligiblePartial("click Compose"))
+        #expect(SpeculationPrefix.isEligiblePartial("tap Settings"))
+        #expect(SpeculationPrefix.isEligiblePartial("kliki Seaded"))
         #expect(SpeculationPrefix.isEligiblePartial("open the Numbers app"))
         #expect(SpeculationPrefix.isEligiblePartial("select all of it"))
 
@@ -619,8 +795,56 @@ import Testing
         #expect(!SpeculationPrefix.isEligiblePartial("open the"))
         #expect(!SpeculationPrefix.isEligiblePartial("open a"))
         #expect(!SpeculationPrefix.isEligiblePartial("open my"))
+        #expect(!SpeculationPrefix.isEligiblePartial("ava see"))
         #expect(!SpeculationPrefix.isEligiblePartial("scroll down"))
         #expect(!SpeculationPrefix.isEligiblePartial("click Send"))
+        #expect(!SpeculationPrefix.isEligiblePartial("click Delete"))
+        #expect(!SpeculationPrefix.isEligiblePartial("click on"))
+        #expect(!SpeculationPrefix.isEligiblePartial("click the"))
+        #expect(!SpeculationPrefix.isEligiblePartial("click it"))
+        #expect(!SpeculationPrefix.isEligiblePartial("tap at"))
+        #expect(!SpeculationPrefix.isEligiblePartial("kliki seda"))
         #expect(!SpeculationPrefix.isEligiblePartial("hello world"))
+    }
+
+    @Test func lockedActionablePrefixDetectsWordLockedClausesWithoutRetractions() {
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open Safari and") == "open Safari")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open Safari and search Swift") == "open Safari")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "switch to Mail then click Compose") == "switch to Mail")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "launch Google Chrome and open YouTube") == "launch Google Chrome")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "ava Mail ja kirjuta Siimule") == "ava Mail")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "käivita Safari ning otsi ilma") == "käivita Safari")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "click Compose and write an email") == "click Compose")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "tap Settings then scroll down") == "tap Settings")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "kliki Seaded ja vali") == "kliki Seaded")
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open Numbers and wait for it to load") == "open Numbers")
+
+        // No joiner yet, risky clicks, incomplete targets, and retractions return nil.
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open Safari") == nil)
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "click Compose") == nil)
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "click Send and close") == nil)
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open Safari, actually open Notes") == nil)
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open Safari and never mind") == nil)
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open Safari and wait no") == nil)
+        #expect(SpeculationPrefix.lockedActionablePrefix(in: "open the and search") == nil)
+    }
+
+    @Test func leadingClickTargetExtractsCleanNonRiskyTargets() {
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click Compose") == "Compose")
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click on Compose") == "Compose")
+        #expect(SpeculationPrefix.leadingClickTarget(in: "tap Settings") == "Settings")
+        #expect(SpeculationPrefix.leadingClickTarget(in: "point at Export") == "Export")
+        #expect(SpeculationPrefix.leadingClickTarget(in: "kliki Seaded") == "Seaded")
+        #expect(SpeculationPrefix.leadingClickTarget(in: "kliki Seaded nupule") == "Seaded")
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click Compose and write an email") == "Compose")
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click on Compose and compose a reply") == "Compose")
+
+        // Rejects risky, deictic, incomplete, retracted, and non-click phrases.
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click Send") == nil)
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click Delete and confirm") == nil)
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click it") == nil)
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click on") == nil)
+        #expect(SpeculationPrefix.leadingClickTarget(in: "click Compose, actually never mind") == nil)
+        #expect(SpeculationPrefix.leadingClickTarget(in: "open Safari and click Compose") == nil)
     }
 }

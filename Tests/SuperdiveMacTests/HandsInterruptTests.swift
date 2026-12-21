@@ -112,9 +112,10 @@ private final class TaskSlot: Sendable {
         let brake = ActionBrake()
         let hands = hands(poster, brake: brake)
         // A key the user presses lands while the third character goes out (its down and up are events 5 and 6).
+        // Short text (<= 12 chars) is posted one grapheme per key event.
         poster.onPost.withLock { $0 = { count in if count == 6 { brake.engage() } } }
         await #expect(throws: ActionInterrupted(partial: true)) {
-            try await hands.perform(.type("hello there, see you at five", into: nil))
+            try await hands.perform(.type("hello there!", into: nil))
         }
         #expect(poster.events.map(\.text) == ["h", "h", "e", "e", "l", "l"], "three characters, then nothing")
     }
@@ -148,7 +149,7 @@ private final class TaskSlot: Sendable {
         }
         let typing = task.start { try await hands.perform(.type("Hi\nSee you at 5", into: nil)) }
         await #expect(throws: ActionInterrupted(partial: true)) { try await typing.value }
-        #expect(!poster.events.map(\.text).contains("S"), "nothing after Stop")
+        #expect(!poster.events.map(\.text).joined().contains("S"), "nothing after Stop")
     }
 
     @Test func aChordCutOffPartWayLetsGoOfTheModifiersItHeld() async {
@@ -378,7 +379,7 @@ private final class TaskSlot: Sendable {
         #expect(strokes.count >= 6 && strokes.allSatisfy { $0.type == dragged && $0.clickState == 1 })
         #expect(strokes.contains { $0.location == corner }, "through every vertex")
         #expect(strokes.last?.location == end)
-        #expect(strokes.first?.delta == CGPoint(x: 6, y: 0), "each says how far it moved")
+        #expect(strokes.first?.delta == CGPoint(x: 20, y: 0), "each says how far it moved")
         #expect(pressed.last?.type == up && pressed.last?.location == end)
         #expect(poster.events.allSatisfy { $0.tag == SuperdiveEventTag }, "every event is ours to the takeover monitor")
     }
@@ -488,7 +489,7 @@ private final class TaskSlot: Sendable {
         try await hands.perform(.scroll(.bottom, at: sidebar))
         #expect(poster.events.filter { keyTypes.contains($0.type) }.isEmpty, "no key reaches the focus")
         let wheel = poster.events.filter { $0.type == CGEventType.scrollWheel.rawValue }
-        #expect(wheel.count == 2 * (CGEventHands.scrollSteps + 1), "two gestures, until it got to the bottom")
+        #expect(wheel.count == 2 * (CGEventHands.wheelToEndSteps + 1), "two gestures, until it got to the bottom")
         #expect(wheel.allSatisfy { $0.location == sidebar })
         #expect(wheel.filter { $0.scrollPhase != 4 }.allSatisfy { $0.scrollDelta < 0 }, "down")
 
@@ -594,7 +595,7 @@ private final class VirtualClock: Sendable {
     }
 }
 
-/// Post-click focus polling before typing (#44): fast polling up to 60 ms instead of a fixed 60 ms sleep.
+/// Post-click focus polling before typing (#44): fast polling up to 40 ms instead of a fixed sleep.
 @Suite struct HandsFocusPollingTests {
     private let target = CGPoint(x: 300, y: 350)
     private let subject = UIElement(id: 0, snapshot: 1, role: "AXTextField", label: "Subject",
@@ -689,7 +690,7 @@ private final class VirtualClock: Sendable {
         #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.text) == ["a"])
     }
 
-    @Test func capsCleanlyAt60msWhenFocusNeverChanges() async throws {
+    @Test func capsCleanlyAt40msWhenFocusNeverChanges() async throws {
         let poster = RecordingPoster(pointer: target)
         let clock = VirtualClock()
         let reads = Mutex(0)
@@ -701,13 +702,13 @@ private final class VirtualClock: Sendable {
         }
         try await h.perform(.type("ok", into: target))
         #expect(clock.totalSlept == CGEventHands.focusPollTimeout)
-        #expect(clock.slept.count == 12, "12 × 5 ms = 60 ms cap")
-        #expect(reads.withLock { $0 } == 14, "1 before click + 13 polls covering 0...60 ms")
+        #expect(clock.slept.count == 14, "13 × 3 ms + 1 ms = 40 ms cap")
+        #expect(reads.withLock { $0 } == 16, "1 before click + 15 polls covering 0...40 ms")
         #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.text) == ["o", "k"])
     }
 
     @Test func capsCleanlyWhenSlowFocusReadsConsumeTheBudget() async throws {
-        // If each AX focus read takes 25 ms, polling must still stop at the 60 ms deadline instead of sleeping 12 times.
+        // If each AX focus read takes 25 ms, polling must still stop at the 40 ms deadline instead of sleeping 14 times.
         let poster = RecordingPoster(pointer: target)
         let clock = VirtualClock()
         let reads = Mutex(0)
@@ -717,8 +718,8 @@ private final class VirtualClock: Sendable {
             return subject
         }
         try await h.perform(.type("ok", into: target))
-        #expect(clock.slept == [.milliseconds(5), .milliseconds(5)])
-        #expect(reads.withLock { $0 } == 4, "before click + 3 slow polls hit the 60 ms deadline")
+        #expect(clock.slept == [.milliseconds(3)])
+        #expect(reads.withLock { $0 } == 3, "before click + 2 slow polls hit the 40 ms deadline")
     }
 
     @Test func stopsPollingImmediatelyWhenFocusLandsOnAPasswordField() async {

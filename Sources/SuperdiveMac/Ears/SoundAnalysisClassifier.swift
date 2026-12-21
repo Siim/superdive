@@ -15,7 +15,7 @@ public protocol SoundAnalyzingAudioSource: AudioCaptureSource {
 ///
 /// - Off by default (`isEnabled == false`): allocates no `SNAudioStreamAnalyzer`, loads no CoreML model, copies no
 ///   audio buffers, and dispatches nothing onto its worker queue (zero CPU overhead).
-/// - When enabled, analyzes owned mono PCM buffers off the real-time audio thread on a dedicated serial `.utility`
+/// - When enabled, analyzes owned mono PCM buffers off the real-time audio thread on a dedicated serial `.userInitiated`
 ///   queue and emits `SoundDetection` events through the active capture's `sounds` stream.
 /// - Rebuilds `SNAudioStreamAnalyzer` automatically if the input format changes (device switch or voice processing
 ///   toggle), and tears it down completely when disabled or when capture stops.
@@ -23,11 +23,11 @@ public final class SoundAnalysisClassifier: Sendable {
     /// Analysis window duration fed to `SNClassifySoundRequest`. Short enough for responsive triggers while retaining
     /// acoustic context for `finger_snapping`, `clapping`, `whistling`, `knock`, and `tap`.
     public static let defaultWindowDuration: Double = 0.75
-    /// 50% overlap gives a classification every 375 ms.
-    public static let defaultOverlapFactor: Double = 0.5
-    /// Minimum time between two distinct `"tap"` windows so one physical tap across two overlapping 375 ms-hop windows
+    /// 75% overlap gives a classification every 187.5 ms.
+    public static let defaultOverlapFactor: Double = 0.75
+    /// Minimum time between two distinct `"tap"` windows so one physical tap across overlapping 187.5 ms-hop windows
     /// is never misclassified as a double tap.
-    public static let defaultDoubleTapMinInterval: Duration = .milliseconds(500)
+    public static let defaultDoubleTapMinInterval: Duration = .milliseconds(250)
     public static let defaultDoubleTapMaxInterval: Duration = .milliseconds(1500)
 
     private struct ControlState {
@@ -82,7 +82,7 @@ public final class SoundAnalysisClassifier: Sendable {
 
     private let control: Mutex<ControlState>
     private let worker = WorkerState()
-    private let queue = DispatchQueue(label: "com.haugas.superdive.sound-analysis", qos: .utility)
+    private let queue = DispatchQueue(label: "com.haugas.superdive.sound-analysis", qos: .userInitiated)
     private let windowDuration: Double
     private let overlapFactor: Double
     private let doubleTapMinInterval: Duration

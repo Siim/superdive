@@ -400,6 +400,7 @@ struct VisionModelPromptView: View {
         HStack(alignment: .top, spacing: 14) {
             Image(nsImage: Self.headerIcon)
                 .frame(width: 56, height: 56)
+                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 6) {
@@ -431,15 +432,12 @@ struct VisionModelPromptView: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 3.5)
-        .background(
-            Capsule(style: .continuous)
-                .fill(.quaternary.opacity(0.65))
-        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .glassEffect(.regular, in: .capsule)
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(.quaternary, lineWidth: contrast == .increased ? 1 : 0.75)
+                .strokeBorder(Color.primary.opacity(contrast == .increased ? 0.35 : 0), lineWidth: 1)
         )
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Apple Silicon with \(systemRAMGB) gigabytes of memory")
@@ -448,32 +446,34 @@ struct VisionModelPromptView: View {
     // MARK: - Profile Cards
 
     private var profileCardsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ProfileOptionCard(
-                title: "Unified",
-                badgeText: "Recommended",
-                badgeTone: .accent,
-                specText: "\(LocalVisionModelPreset.qwen3VL4B.shortName) · \(unifiedSizeLabel)",
-                description: "One compact model for clicking, verifying steps, and instant 1–3 step commands. Fast and light on memory.",
-                isSelected: selectedProfile == .unified,
-                isInstalled: visionState.areReady(modelIDs(for: .unified)),
-                isDownloadingThisCard: isDownloading && activeProfileForDownload == .unified,
-                isDisabled: isDownloading,
-                onSelect: { selectProfile(.unified) }
-            )
+        GlassEffectContainer(spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                ProfileOptionCard(
+                    title: "Unified",
+                    badgeText: "Recommended",
+                    badgeTone: .accent,
+                    specText: "\(LocalVisionModelPreset.qwen3VL4B.shortName) · \(unifiedSizeLabel)",
+                    description: "One compact model for clicking, verifying steps, and instant 1–3 step commands. Fast and light on memory.",
+                    isSelected: selectedProfile == .unified,
+                    isInstalled: visionState.areReady(modelIDs(for: .unified)),
+                    isDownloadingThisCard: isDownloading && activeProfileForDownload == .unified,
+                    isDisabled: isDownloading,
+                    onSelect: { selectProfile(.unified) }
+                )
 
-            ProfileOptionCard(
-                title: "Dual-Model Turbo",
-                badgeText: systemRAMGB >= 24 ? "Great fit for your \(systemRAMGB) GB Mac" : "Best with 24 GB+ RAM",
-                badgeTone: systemRAMGB >= 24 ? .positive : .neutral,
-                specText: "\(LocalVisionModelPreset.gemma4E2B.shortName) + \(LocalVisionModelPreset.qwen3VL4B.shortName) · \(dualTurboSizeLabel)",
-                description: "Ultra-fast ~150 ms screen reflexes plus dedicated precision UI grounding.",
-                isSelected: selectedProfile == .dualTurbo,
-                isInstalled: visionState.areReady(modelIDs(for: .dualTurbo)),
-                isDownloadingThisCard: isDownloading && activeProfileForDownload == .dualTurbo,
-                isDisabled: isDownloading,
-                onSelect: { selectProfile(.dualTurbo) }
-            )
+                ProfileOptionCard(
+                    title: "Dual-Model Turbo",
+                    badgeText: systemRAMGB >= 24 ? "Great fit for your \(systemRAMGB) GB Mac" : "Best with 24 GB+ RAM",
+                    badgeTone: systemRAMGB >= 24 ? .positive : .neutral,
+                    specText: "\(LocalVisionModelPreset.gemma4E2B.shortName) + \(LocalVisionModelPreset.qwen3VL4B.shortName) · \(dualTurboSizeLabel)",
+                    description: "Ultra-fast ~150 ms screen reflexes plus dedicated precision UI grounding.",
+                    isSelected: selectedProfile == .dualTurbo,
+                    isInstalled: visionState.areReady(modelIDs(for: .dualTurbo)),
+                    isDownloadingThisCard: isDownloading && activeProfileForDownload == .dualTurbo,
+                    isDisabled: isDownloading,
+                    onSelect: { selectProfile(.dualTurbo) }
+                )
+            }
         }
     }
 
@@ -493,7 +493,7 @@ struct VisionModelPromptView: View {
     }
 
     private var readyBanner: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return HStack(spacing: 12) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 22))
@@ -515,19 +515,21 @@ struct VisionModelPromptView: View {
             Button("Start using Superdive") {
                 finishReady()
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .controlSize(.large)
             .fixedSize()
             .keyboardShortcut(.defaultAction)
         }
-        .padding(14)
-        .background(
-            shape.fill(Color.green.opacity(colorScheme == .dark ? 0.14 : 0.09))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .glassEffect(
+            .regular.tint(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.12)),
+            in: shape
         )
         .overlay(
             shape.strokeBorder(
-                Color.green.opacity(contrast == .increased ? 0.7 : 0.35),
-                lineWidth: 1
+                Color.green.opacity(contrast == .increased ? 0.75 : 0.30),
+                lineWidth: contrast == .increased ? 1.25 : 0.75
             )
         )
         .accessibilityElement(children: .contain)
@@ -541,7 +543,7 @@ struct VisionModelPromptView: View {
         let statusLine = progress.statusText.isEmpty
             ? (warmingGPU ? "Warming Metal GPU…" : "Preparing download…")
             : progress.statusText
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
@@ -562,9 +564,13 @@ struct VisionModelPromptView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule(style: .continuous).fill(.quaternary))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule(style: .continuous).fill(.quaternary.opacity(0.5)))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(Color.primary.opacity(contrast == .increased ? 0.32 : 0.10), lineWidth: 0.5)
+                        )
                 }
             }
 
@@ -583,23 +589,28 @@ struct VisionModelPromptView: View {
                 Spacer(minLength: 8)
 
                 Button("Cancel", role: .cancel, action: onCancelDownload)
+                    .buttonStyle(.glass)
                     .controlSize(.small)
                     .accessibilityHint("Cancels the local vision model download")
             }
         }
-        .padding(14)
-        .background(shape.fill(.quaternary.opacity(0.45)))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .glassEffect(
+            .regular.tint(Color.accentColor.opacity(0.10)),
+            in: shape
+        )
         .overlay(
             shape.strokeBorder(
-                Color.secondary.opacity(contrast == .increased ? 0.5 : 0.2),
-                lineWidth: 1
+                Color.accentColor.opacity(contrast == .increased ? 0.65 : 0.18),
+                lineWidth: contrast == .increased ? 1.25 : 0.75
             )
         )
         .accessibilityElement(children: .contain)
     }
 
     private func errorCard(message: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 16))
@@ -621,26 +632,28 @@ struct VisionModelPromptView: View {
             Button("Retry") {
                 startSelectedDownload()
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .controlSize(.regular)
             .keyboardShortcut(.defaultAction)
             .accessibilityHint("Retries downloading the selected local vision profile")
         }
-        .padding(14)
-        .background(
-            shape.fill(Color.red.opacity(colorScheme == .dark ? 0.14 : 0.08))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .glassEffect(
+            .regular.tint(Color.red.opacity(colorScheme == .dark ? 0.18 : 0.12)),
+            in: shape
         )
         .overlay(
             shape.strokeBorder(
-                Color.red.opacity(contrast == .increased ? 0.7 : 0.35),
-                lineWidth: 1
+                Color.red.opacity(contrast == .increased ? 0.75 : 0.32),
+                lineWidth: contrast == .increased ? 1.25 : 0.75
             )
         )
         .accessibilityElement(children: .contain)
     }
 
     private var downloadPromptCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(selectedProfile == .dualTurbo ? "Dual-Model Turbo" : "Unified Profile")
@@ -666,18 +679,22 @@ struct VisionModelPromptView: View {
                 }
                 .padding(.horizontal, 4)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .controlSize(.large)
             .fixedSize()
             .keyboardShortcut(.defaultAction)
             .accessibilityLabel("Download and enable \(selectedProfile.label), approximately \(selectedSizeLabel)")
         }
-        .padding(14)
-        .background(shape.fill(.quaternary.opacity(0.45)))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .glassEffect(
+            .regular.tint(Color.accentColor.opacity(0.08)),
+            in: shape
+        )
         .overlay(
             shape.strokeBorder(
-                Color.secondary.opacity(contrast == .increased ? 0.45 : 0.16),
-                lineWidth: 1
+                Color.primary.opacity(contrast == .increased ? 0.45 : 0.08),
+                lineWidth: contrast == .increased ? 1 : 0.5
             )
         )
     }
@@ -720,9 +737,8 @@ struct VisionModelPromptView: View {
                     localVision.dismissedStartupDownloadPrompt = true
                     onDismiss()
                 }
-                .buttonStyle(.plain)
-                .font(.callout)
-                .foregroundStyle(isDownloading ? .tertiary : .secondary)
+                .buttonStyle(.glass)
+                .controlSize(.small)
                 .disabled(isDownloading)
                 .keyboardShortcut(.cancelAction)
                 .accessibilityHint("Dismisses this window without downloading a local vision model")
@@ -904,7 +920,7 @@ private struct ProfileOptionCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         Button(action: onSelect) {
             HStack(alignment: .top, spacing: 12) {
@@ -937,9 +953,14 @@ private struct ProfileOptionCard: View {
                 selectionIndicator
                     .padding(.top, 1)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 13)
-            .background(cardBackground(shape: shape))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .glassEffect(
+                .regular
+                    .tint(isSelected ? Color.accentColor.opacity(0.18) : nil)
+                    .interactive(!isDisabled),
+                in: shape
+            )
             .overlay(cardBorder(shape: shape))
             .contentShape(shape)
         }
@@ -982,10 +1003,10 @@ private struct ProfileOptionCard: View {
         switch tone {
         case .accent:
             foreground = .accentColor
-            fill = Color.accentColor.opacity(colorScheme == .dark ? 0.2 : 0.12)
+            fill = Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
         case .positive:
             foreground = .green
-            fill = Color.green.opacity(colorScheme == .dark ? 0.2 : 0.12)
+            fill = Color.green.opacity(colorScheme == .dark ? 0.22 : 0.13)
         case .neutral:
             foreground = .secondary
             fill = Color.secondary.opacity(colorScheme == .dark ? 0.18 : 0.11)
@@ -999,6 +1020,10 @@ private struct ProfileOptionCard: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(Capsule(style: .continuous).fill(fill))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(foreground.opacity(contrast == .increased ? 0.45 : 0.18), lineWidth: 0.5)
+            )
             .fixedSize()
     }
 
@@ -1011,33 +1036,27 @@ private struct ProfileOptionCard: View {
             .padding(.vertical, 2)
             .background(
                 Capsule(style: .continuous)
-                    .fill(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.11))
+                    .fill(Color.green.opacity(colorScheme == .dark ? 0.20 : 0.12))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.green.opacity(contrast == .increased ? 0.48 : 0.20), lineWidth: 0.5)
             )
             .fixedSize()
-    }
-
-    @ViewBuilder
-    private func cardBackground(shape: RoundedRectangle) -> some View {
-        if isSelected {
-            ZStack {
-                shape.fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.5 : 0.85))
-                shape.fill(Color.accentColor.opacity(colorScheme == .dark ? 0.13 : 0.075))
-            }
-        } else {
-            shape.fill(.quaternary.opacity(isHovered && !isDisabled ? 0.55 : 0.35))
-        }
     }
 
     private func cardBorder(shape: RoundedRectangle) -> some View {
         let strokeColor: Color
         let lineWidth: CGFloat
         if isSelected {
-            strokeColor = Color.accentColor.opacity(contrast == .increased ? 1.0 : 0.9)
-            lineWidth = 1.5
+            strokeColor = Color.accentColor.opacity(contrast == .increased ? 0.95 : 0.62)
+            lineWidth = contrast == .increased ? 1.5 : 1.0
+        } else if contrast == .increased {
+            strokeColor = Color.secondary.opacity(0.55)
+            lineWidth = 1.0
         } else {
-            let hoverBoost = (isHovered && !isDisabled) ? 0.35 : 0.2
-            strokeColor = Color.secondary.opacity(contrast == .increased ? 0.55 : hoverBoost)
-            lineWidth = 1
+            strokeColor = Color.primary.opacity((isHovered && !isDisabled) ? 0.14 : 0.0)
+            lineWidth = 0.75
         }
         return shape.strokeBorder(strokeColor, lineWidth: lineWidth)
     }

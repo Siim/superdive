@@ -1,3 +1,4 @@
+import Foundation
 import SuperdiveCore
 import SwiftUI
 
@@ -92,7 +93,7 @@ struct SessionPanel: View {
     }
 }
 
-/// The hover X: a small dark disc at the panel's top-left corner, like a notification's close button.
+/// The hover X: a frosted glass mini disc at the panel's top-left corner, like a notification's close button.
 struct MinimizeButton: View {
     let help: String
     let action: () -> Void
@@ -102,14 +103,28 @@ struct MinimizeButton: View {
         Button(action: action) {
             Image(systemName: "xmark")
                 .font(.system(size: 7, weight: .heavy))
-                .foregroundStyle(HUDColor.foreground)
+                .foregroundStyle(hovering ? HUDColor.foreground : HUDColor.secondary)
                 .frame(width: 16, height: 16)
-                .background(Circle().fill(hovering ? Color(white: 0.32) : Color(white: 0.2)))
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
+                .background(
+                    Circle().fill(
+                        hovering
+                            ? Color(.sRGB, red: 0.17, green: 0.19, blue: 0.23, opacity: 0.92)
+                            : Color(.sRGB, red: 0.10, green: 0.12, blue: 0.15, opacity: 0.80)
+                    )
+                )
+                .overlay(
+                    Circle().strokeBorder(
+                        LinearGradient(colors: [HUDColor.edgeTop, HUDColor.edgeBottom],
+                                       startPoint: .top, endPoint: .bottom),
+                        lineWidth: 0.75
+                    )
+                )
+                .shadow(color: Color.black.opacity(0.32), radius: 2, y: 1)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.10), value: hovering)
         .help(help)
         .accessibilityLabel("Minimize")
     }
@@ -124,28 +139,59 @@ struct FacetGlyph: Shape {
     }
 }
 
-/// The minimized panel: the Facet mark in a 44 pt glass circle, ringed by what the session is doing. A click brings the
-/// panel back; right-click (or VoiceOver) also resumes a paused task, stops what is going on, or closes the session when
-/// nothing is.
+/// The minimized session indicator: Superdive's bare split-Facet cursor arrow with no round background,
+/// glowing softly along its silhouette while active or listening. A click brings the panel back; right-click
+/// (or VoiceOver) also resumes a paused task, stops what is going on, or closes the session when nothing is.
 struct SessionOrb: View {
     let model: HUDModel
     let state: OrbState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovering = false
+    @State private var actingPulse = false
+
+    private static let inkRim = Color(.sRGB, red: 0x15 / 255, green: 0x12 / 255, blue: 0x0F / 255)
+    private static let glassBottom = Color(.sRGB, red: 0xEA / 255, green: 0xEC / 255, blue: 0xEF / 255)
 
     var body: some View {
+        let motion = state.motion(reduceMotion: reduceMotion)
+        let arrow = FacetGlyph(seam: 1.35)
+        let increased = contrast == .increased
+
         ZStack {
-            OrbRing(state: state, motion: state.motion(reduceMotion: reduceMotion), level: model.session.micLevel)
+            glowLayers(arrow: arrow, motion: motion)
                 .id(state)
                 .transition(.opacity)
-            FacetGlyph()
-                .fill(state == .idle || state == .paused ? HUDColor.secondary : HUDColor.foreground)
-                .frame(width: 14, height: 18)
-                .offset(x: 0.5, y: 0.5)
+
+            // Crisp dark ink outline + soft drop shadow matching Superdive's pointer so the bare arrow reads cleanly
+            // over both pure white and pure black desktops (inner half covered by the glass fill above it).
+            arrow
+                .stroke(
+                    Self.inkRim.opacity(increased ? 1.0 : 0.90),
+                    style: StrokeStyle(lineWidth: increased ? 2.8 : 2.1, lineJoin: .round)
+                )
+                .shadow(color: Color.black.opacity(increased ? 0 : 0.40), radius: 2.8, x: 0, y: 1.4)
+
+            arrow
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white, Self.glassBottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
         }
+        .frame(width: 22, height: 26)
+        .opacity(state == .paused ? 0.68 : 1.0)
+        .scaleEffect(hovering && !reduceMotion ? 1.06 : 1.0)
         .frame(width: HUDMetrics.orbSize, height: HUDMetrics.orbSize)
-        .hudSurface(radius: HUDMetrics.orbSize / 2)
         .contentShape(Circle())
-        .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.35, dampingFraction: 0.8), value: state)
+        .onHover { hovering = $0 }
+        .onAppear { syncActingPulse() }
+        .onChange(of: state) { syncActingPulse() }
+        .onChange(of: reduceMotion) { syncActingPulse() }
+        .animation(.easeOut(duration: 0.14), value: hovering)
+        .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.32, dampingFraction: 0.82), value: state)
         .onTapGesture { model.restore() }
         .contextMenu {
             ForEach(model.orbActions, id: \.self) { action in
@@ -166,45 +212,55 @@ struct SessionOrb: View {
             }
         }
     }
-}
 
-/// The orb's ring: a faint hairline when idle, a green ring that swells with the mic level while listening, a blue arc
-/// that turns while acting, and a still dashed ring for a paused task (the paused strip's grey). Under Reduce Motion the
-/// rings stand still (`OrbMotion.still`).
-struct OrbRing: View {
-    let state: OrbState
-    let motion: OrbMotion
-    let level: Double
-    @State private var turning = false
-
-    var body: some View {
-        ZStack {
-            switch state {
-            case .idle:
-                Circle().strokeBorder(HUDColor.rule, lineWidth: 1).padding(4)
-            case .listening:
-                Circle().strokeBorder(HUDColor.foreground.opacity(0.85), lineWidth: 1.5)
-                    .padding(4)
-                    .scaleEffect(motion == .pulse ? 0.9 + 0.12 * min(1, max(0, level)) : 1)
-                    .animation(.linear(duration: 0.08), value: level)
-            case .acting:
-                Circle().stroke(HUDColor.foreground.opacity(0.16), lineWidth: 1.5).padding(5)
-                if motion == .spin {
-                    Circle().trim(from: 0, to: 0.28)
-                        .stroke(HUDColor.foreground.opacity(0.9), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                        .padding(5)
-                        .rotationEffect(.degrees(turning ? 360 : 0))
-                        .onAppear {
-                            withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { turning = true }
-                        }
-                } else {
-                    Circle().stroke(HUDColor.foreground.opacity(0.85), lineWidth: 1.5).padding(5)
-                }
-            case .paused:
-                Circle().strokeBorder(HUDColor.idle, style: StrokeStyle(lineWidth: 1.5, dash: [3, 3])).padding(4)
+    @ViewBuilder
+    private func glowLayers(arrow: FacetGlyph, motion: OrbMotion) -> some View {
+        switch state {
+        case .acting:
+            let outerOpacity: Double = motion == .spin ? (actingPulse ? 0.84 : 0.40) : 0.65
+            let innerOpacity: Double = motion == .spin ? (actingPulse ? 0.96 : 0.58) : 0.80
+            let blurRadius: CGFloat = motion == .spin ? (actingPulse ? 6.0 : 4.2) : 5.0
+            ZStack {
+                arrow
+                    .fill(HUDColor.luminousSky.opacity(outerOpacity))
+                    .blur(radius: blurRadius)
+                    .scaleEffect(motion == .spin && actingPulse ? 1.07 : 1.02)
+                arrow
+                    .stroke(
+                        HUDColor.luminousSky.opacity(innerOpacity),
+                        style: StrokeStyle(lineWidth: 2.2, lineJoin: .round)
+                    )
+                    .blur(radius: 1.6)
             }
+            .accessibilityHidden(true)
+        case .listening:
+            let energy = motion == .pulse ? pow(min(1, max(0, model.session.micLevel)), 0.4) : 0.48
+            ZStack {
+                arrow
+                    .fill(HUDColor.luminousSky.opacity(0.36 + 0.54 * energy))
+                    .blur(radius: 3.5 + 3.0 * energy)
+                    .scaleEffect(1.01 + 0.08 * energy)
+                arrow
+                    .stroke(
+                        HUDColor.luminousSky.opacity(0.62 + 0.34 * energy),
+                        style: StrokeStyle(lineWidth: 1.8 + 0.9 * energy, lineJoin: .round)
+                    )
+                    .blur(radius: 1.4)
+            }
+            .animation(reduceMotion ? .none : .spring(response: 0.16, dampingFraction: 0.82),
+                       value: model.session.micLevel)
+            .accessibilityHidden(true)
+        case .idle, .paused:
+            EmptyView()
         }
-        .accessibilityHidden(true)
+    }
+
+    private func syncActingPulse() {
+        actingPulse = false
+        guard state == .acting, !reduceMotion else { return }
+        withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
+            actingPulse = true
+        }
     }
 }
 
@@ -330,10 +386,12 @@ struct HUDStrip: View {
     }
 }
 
-/// Quick toggle for ElevenLabs spoken answers (TTS) in the HUD bar.
+/// Quick toggle for ElevenLabs spoken answers (TTS) in the HUD bar, styled in monochrome glass with a luminous
+/// ice-sky aura while actively speaking.
 struct VoiceReplyButton: View {
     let model: HUDModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovering = false
     @State private var pulsing = false
 
@@ -345,16 +403,14 @@ struct VoiceReplyButton: View {
             Image(systemName: enabled || speaking ? "speaker.wave.2.fill" : "speaker.slash")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(foregroundColor)
-                .scaleEffect(speaking && !reduceMotion ? (pulsing ? 1.08 : 0.94) : 1)
-                .opacity(speaking && !reduceMotion ? (pulsing ? 1.0 : 0.62) : 1)
+                .shadow(color: speaking ? HUDColor.luminousSky.opacity(0.55) : .clear, radius: 3)
+                .scaleEffect(speaking && !reduceMotion ? (pulsing ? 1.07 : 0.95) : 1)
+                .opacity(speaking && !reduceMotion ? (pulsing ? 1.0 : 0.72) : 1)
                 .frame(width: HUDMetrics.buttonHeight, height: HUDMetrics.buttonHeight)
                 .background(Circle().fill(backgroundColor))
-                .overlay {
-                    if speaking {
-                        Circle()
-                            .strokeBorder(Color.accentColor.opacity(pulsing ? 0.55 : 0.25), lineWidth: 1)
-                    }
-                }
+                .overlay(
+                    Circle().strokeBorder(borderColor, lineWidth: contrast == .increased ? 1 : 0.75)
+                )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -368,16 +424,24 @@ struct VoiceReplyButton: View {
     }
 
     private var foregroundColor: Color {
-        if speaking { return Color.accentColor }
+        if speaking { return HUDColor.luminousSky }
         if enabled || hovering { return HUDColor.foreground }
         return HUDColor.muted
     }
 
     private var backgroundColor: Color {
-        if speaking { return Color.accentColor.opacity(hovering ? 0.26 : 0.16) }
+        if speaking { return HUDColor.luminousSky.opacity(hovering ? 0.24 : 0.15) }
         if hovering { return HUDColor.hover }
         if enabled { return HUDColor.surface }
         return Color.clear
+    }
+
+    private var borderColor: Color {
+        if speaking { return HUDColor.luminousSky.opacity(pulsing ? 0.65 : 0.30) }
+        if enabled || hovering {
+            return contrast == .increased ? Color.white.opacity(0.50) : HUDColor.keyRim
+        }
+        return .clear
     }
 
     private var accessibilityLabel: String {
@@ -659,6 +723,10 @@ struct PlanRow: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(status == .current ? HUDColor.surface : .clear)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(status == .current ? HUDColor.keyRim : .clear, lineWidth: 0.75)
+        )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Step \(index + 1) of \(count), \(statusWord): \(safeSummary)")
     }
@@ -739,14 +807,24 @@ struct CorrectionBar: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .frame(minHeight: HUDMetrics.buttonHeight)
-            .background(Capsule(style: .continuous).fill(Color.white.opacity(0.06)))
-            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+            .background(Capsule(style: .continuous).fill(HUDColor.traySunk))
+            .overlay(
+                Capsule(style: .continuous).strokeBorder(
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.32), HUDColor.edgeTop.opacity(0.65)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
+            )
             Text("Esc ×2")
                 .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(HUDColor.muted)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                .foregroundStyle(HUDColor.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Capsule(style: .continuous).fill(HUDColor.surface))
+                .overlay(Capsule(style: .continuous).strokeBorder(HUDColor.keyRim, lineWidth: 0.75))
                 .help("Press Escape twice to stop")
                 .accessibilityLabel("Press Escape twice to stop")
         }
@@ -770,9 +848,9 @@ struct ReviewCard: View {
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(maxWidth: .infinity, maxHeight: 160)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(HUDColor.edgeTop, lineWidth: 0.75))
                         .accessibilityLabel("Preview of the background window")
                 }
                 ScrollView(.vertical) {
@@ -798,9 +876,17 @@ struct ReviewCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.05)))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75))
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(HUDColor.traySunk))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.32), HUDColor.edgeTop.opacity(0.55)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
+                )
                 if let countdown = model.countdown {
                     CountdownBar(verb: review.countdownVerb, deadline: countdown.deadline, total: countdown.total)
                 }
@@ -838,12 +924,22 @@ struct CountdownBar: View {
                     .foregroundStyle(HUDColor.warn)
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.1))
-                        Capsule().fill(HUDColor.warn)
+                        Capsule(style: .continuous)
+                            .fill(HUDColor.traySunk)
+                            .overlay(Capsule(style: .continuous).strokeBorder(HUDColor.rule, lineWidth: 0.5))
+                        Capsule(style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [HUDColor.warn, HUDColor.warn.opacity(0.76)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .shadow(color: HUDColor.warn.opacity(0.45), radius: 3)
                             .frame(width: proxy.size.width * (total > 0 ? remaining / total : 0))
                     }
                 }
-                .frame(height: 4)
+                .frame(height: 4.5)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(verb) in \(Int(remaining.rounded(.up))) seconds. Escape cancels.")
@@ -946,7 +1042,13 @@ struct SessionReminderBanner: View {
         }
         .padding(.horizontal, HUDMetrics.padding)
         .padding(.vertical, 8)
-        .background(HUDColor.warn.opacity(0.08))
+        .background(
+            LinearGradient(
+                colors: [HUDColor.warn.opacity(0.11), HUDColor.warn.opacity(0.05)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel(message)
     }
@@ -961,7 +1063,7 @@ struct ReminderBanner: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "clock")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(HUDColor.warn)
                 .accessibilityHidden(true)
             Text(message)
@@ -970,21 +1072,17 @@ struct ReminderBanner: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            Button(action: dismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(HUDColor.muted)
-                    .frame(width: 20, height: 20)
-                    .background(Circle().fill(HUDColor.surface))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Dismiss reminder")
-            .accessibilityLabel("Dismiss reminder")
+            HUDIconButton(systemName: "xmark", label: "Dismiss reminder", action: dismiss)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, HUDMetrics.padding)
         .padding(.vertical, 8)
-        .background(HUDColor.warn.opacity(0.08))
+        .background(
+            LinearGradient(
+                colors: [HUDColor.warn.opacity(0.11), HUDColor.warn.opacity(0.05)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .accessibilityElement(children: .contain)
     }
 }
@@ -1011,7 +1109,19 @@ struct RateLimitBanner: View {
         }
         .padding(.horizontal, HUDMetrics.padding)
         .padding(.vertical, 6)
-        .background(notice.isWarning ? HUDColor.warn.opacity(0.08) : Color.clear)
+        .background(
+            Group {
+                if notice.isWarning {
+                    LinearGradient(
+                        colors: [HUDColor.warn.opacity(0.11), HUDColor.warn.opacity(0.05)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                } else {
+                    Color.clear
+                }
+            }
+        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel(notice.message)
     }
@@ -1044,7 +1154,10 @@ struct DebugStrip: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, HUDMetrics.debugPadding)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.18))
+        .background(HUDColor.traySunk)
+        .overlay(alignment: .top) {
+            Rectangle().fill(HUDColor.rule).frame(height: 0.75)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Debug timing")
         .accessibilityValue("\(HUDCopy.decision(stats)). \(HUDCopy.waits(stats)). \(HUDCopy.jevUsage(stats.usage)). \(HUDCopy.brainSummary(stats)). \(HUDCopy.scribeUsage(scribe))")

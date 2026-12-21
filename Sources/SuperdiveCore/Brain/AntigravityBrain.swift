@@ -29,6 +29,9 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     public nonisolated var sessionFingerprint: BrainSessionFingerprint {
         BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort)
     }
+    public nonisolated func preferredImageDetail(isFirstSessionTurn: Bool, sharpLook: Bool) -> FrameDetail {
+        sharpLook ? .look : .glance
+    }
 
     public var supportsStreaming: Bool {
         get async {
@@ -54,6 +57,8 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     private var acpServer: AntigravityACPServer?
     private var spare: Spare?
     private var refilling: Task<Void, Never>?
+    /// True while `refilling` is sleeping out `refillDelay` before calling `startACPSession`.
+    private var refillingDelayed = false
     private var spareGeneration = 0
     private var refillToken = 0
 
@@ -85,7 +90,7 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     static let notRunning = "Antigravity isn't running. Open the Antigravity app (or install the agy CLI), then try again."
 
     public init(model: String = "gemini-4-neon", effort: String = "low",
-                runner: any ProcessRunner = FoundationProcessRunner(),
+                runner: any ProcessRunner = FoundationProcessRunner.shared,
                 executable: URL? = nil,
                 transport: AntigravityTransport = .automatic,
                 timeout: Duration = .seconds(90), pollInterval: Duration = .milliseconds(100),
@@ -128,14 +133,20 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
         } catch {
             return
         }
+        if let candidate = spare, !(await isValid(candidate, on: server)) {
+            if spare?.session === candidate.session { spare = nil }
+            await candidate.session.close()
+        }
         await refillSoon(after: .zero)?.value
     }
 
     /// Releases any warm spare session and shuts down the ACP server process.
     public func shutdown() async {
         spareGeneration += 1
+        refillToken += 1
         refilling?.cancel()
         refilling = nil
+        refillingDelayed = false
         if let spare {
             self.spare = nil
             await spare.session.close()
@@ -166,20 +177,19 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     private func openACPSession(on server: AntigravityACPServer, effort requested: String?) async throws -> AntigravityACPSession {
         try ClaudeCodeBrain.checkModel(model)
         let targetEffort = requested.flatMap(BrainEffort.init(rawValue:))?.rawValue ?? effort
-        if targetEffort == effort {
-            if let warm = await takeSpare(for: server) {
-                await warm.markUsedWarmSpare()
-                lastPlanUsedWarmSpare = true
-                refillSoon()
-                return warm
+        if let warm = try await takeSpare(for: server) {
+            if targetEffort != effort {
+                await warm.setDefaultEffort(targetEffort)
             }
-            lastPlanUsedWarmSpare = false
-            let session = try await startACPSession(on: server, effort: effort)
+            await warm.markUsedWarmSpare()
+            lastPlanUsedWarmSpare = true
             refillSoon()
-            return session
+            return warm
         }
         lastPlanUsedWarmSpare = false
-        return try await startACPSession(on: server, effort: targetEffort)
+        let session = try await startACPSession(on: server, effort: targetEffort)
+        refillSoon()
+        return session
     }
 
     private func startACPSession(on server: AntigravityACPServer, effort sessionEffort: String) async throws -> AntigravityACPSession {
@@ -191,6 +201,7 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
                 events: started.events,
                 model: model,
                 effort: sessionEffort,
+                supportsImages: started.supportsImages,
                 timeout: timeout,
                 maxSteps: maxSteps
             )
@@ -206,30 +217,75 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
         }
     }
 
-    private func takeSpare(for server: AntigravityACPServer) async -> AntigravityACPSession? {
+    private func isValid(_ candidate: Spare, on server: AntigravityACPServer) async -> Bool {
+        guard await candidate.session.isOpen, await server.isRunning else { return false }
+        return ContinuousClock.now - candidate.startedAt < spareLifetime
+            && Calendar.current.isDate(candidate.startedOn, inSameDayAs: Date())
+    }
+
+    private func takeSpare(for server: AntigravityACPServer) async throws -> AntigravityACPSession? {
+        if let valid = await consumeValidSpare(for: server) {
+            return valid
+        }
+        if let inFlight = refilling {
+            if refillingDelayed {
+                refillToken += 1
+                inFlight.cancel()
+                refilling = nil
+                refillingDelayed = false
+            } else {
+                try await awaitInFlightRefill(inFlight)
+                return await consumeValidSpare(for: server)
+            }
+        }
+        return nil
+    }
+
+    private func consumeValidSpare(for server: AntigravityACPServer) async -> AntigravityACPSession? {
         guard let spare else { return nil }
         self.spare = nil
-        if await spare.session.isOpen,
-           await server.isRunning,
-           ContinuousClock.now - spare.startedAt < spareLifetime,
-           Calendar.current.isDate(spare.startedOn, inSameDayAs: Date()) {
+        if await isValid(spare, on: server) {
             return spare.session
         }
         await spare.session.close()
         return nil
     }
 
+    private func awaitInFlightRefill(_ task: Task<Void, Never>) async throws {
+        try Task.checkCancellation()
+        let (done, finish) = AsyncStream.makeStream(of: Void.self)
+        let bridge = Task {
+            await task.value
+            finish.finish()
+        }
+        defer { bridge.cancel() }
+        for await _ in done {}
+        try Task.checkCancellation()
+    }
+
     /// Starts a warm spare ACP session after `delay` unless one is ready or already in flight.
+    /// Passing `.zero` cancels any sleeping delayed refill so `prewarm()` starts immediately.
     @discardableResult
     private func refillSoon(after delay: Duration? = nil) -> Task<Void, Never>? {
         guard keepsWarmSpare, spare == nil else { return nil }
-        if let refilling { return refilling }
         let delay = delay ?? refillDelay
+        if let refilling {
+            if delay == .zero && refillingDelayed {
+                refillToken += 1
+                refilling.cancel()
+                self.refilling = nil
+                self.refillingDelayed = false
+            } else {
+                return refilling
+            }
+        }
         let generation = spareGeneration
         refillToken += 1
         let token = refillToken
+        let delayed = delay > .zero
+        refillingDelayed = delayed
         let task = Task { [weak self] in
-            if delay > .zero {
+            if delayed {
                 do { try await Task.sleep(for: delay) } catch {
                     await self?.finishRefill(token: token)
                     return
@@ -242,10 +298,14 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     }
 
     private func finishRefill(token: Int) {
-        if refillToken == token { refilling = nil }
+        if refillToken == token {
+            refilling = nil
+            refillingDelayed = false
+        }
     }
 
     private func refill(generation: Int, token: Int) async {
+        if refillToken == token { refillingDelayed = false }
         defer { finishRefill(token: token) }
         guard !Task.isCancelled, spare == nil, generation == spareGeneration,
               let server = await activeACPServer() else { return }

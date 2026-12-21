@@ -87,6 +87,7 @@ struct SetupView: View {
     private var header: some View {
         HStack(spacing: 12) {
             Image(nsImage: BrandMark.appIcon(size: 48))
+                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Set up Superdive").font(.title2.weight(.semibold))
@@ -139,12 +140,7 @@ struct SetupView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text("Vision & Reflexes").font(.body.weight(.medium))
-                    Text(local.backend == .jev ? "Fastest" : "Optional offline")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(.quaternary))
+                    SetupRoleBadge(text: local.backend == .jev ? "Fastest" : "Optional offline")
                 }
                 Text("Defaults to Jev Cloud (~200 ms) + on-device Apple Vision OCR. Groq, Local MLX, and Ollama remain available in Settings.")
                     .font(.callout)
@@ -155,10 +151,11 @@ struct SetupView: View {
             Spacer(minLength: 8)
             if local.backend == .localMLX && !visionState.areReady(local.requiredMLXModelIDs) {
                 Button(visionState.isDownloadingAny ? "Progress…" : "Download…", action: openVisionSetup)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .controlSize(.small)
             } else {
                 Button("Configure…", action: openVisionSetup)
+                    .buttonStyle(.glass)
                     .controlSize(.small)
             }
         }
@@ -178,12 +175,17 @@ struct SetupView: View {
             Spacer()
             Button(FirstTask.request, action: tryIt)
                 .disabled(blocker != nil)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .controlSize(.large)
                 .accessibilityHint("Runs a first task that only points, without clicking")
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.quaternary.opacity(0.5)))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassEffect(
+            .regular.tint(blocker == nil ? Color.accentColor.opacity(0.08) : nil),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
     }
 }
 
@@ -194,11 +196,19 @@ struct SetupSection<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
-            VStack(alignment: .leading, spacing: 10) { content() }
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.quaternary.opacity(0.5)))
-            Text(footnote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(title)
+                .font(.headline)
+                .padding(.leading, 2)
+            VStack(alignment: .leading, spacing: 12) { content() }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            Text(footnote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 2)
         }
     }
 }
@@ -226,12 +236,7 @@ struct PermissionRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(permission.title).font(.body.weight(.medium))
-                    Text(permission.isRequired ? "Required" : "For voice")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(.quaternary))
+                    SetupRoleBadge(text: permission.isRequired ? "Required" : "For voice")
                 }
                 Text(permission.reason)
                     .font(.callout)
@@ -253,6 +258,7 @@ struct PermissionRow: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Button("Reopen", action: reopen)
+                            .buttonStyle(.glass)
                             .controlSize(.small)
                             .accessibilityHint("Quits and opens Superdive again")
                     }
@@ -261,6 +267,7 @@ struct PermissionRow: View {
             Spacer(minLength: 8)
             if status != .granted {
                 Button(permission == .microphone && status == .notDetermined ? "Allow…" : "Open Settings", action: open)
+                    .buttonStyle(.glass)
                     .accessibilityHint("Opens \(permission.title) in System Settings")
             }
         }
@@ -289,6 +296,30 @@ struct StatusLabel: View {
     }
 }
 
+private struct SetupRoleBadge: View {
+    let text: String
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(.quaternary.opacity(0.45))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(contrast == .increased ? 0.34 : 0.10),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
+            )
+    }
+}
+
 struct KeyRow: View {
     let kind: KeyKind
     let entry: KeyCenter.Entry
@@ -300,12 +331,7 @@ struct KeyRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(kind.title).font(.body.weight(.medium))
-                Text(kind.roleBadge)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(.quaternary))
+                SetupRoleBadge(text: kind.roleBadge)
                 Spacer()
                 Text(entry.masked ?? "No key")
                     .font(entry.masked == nil ? .callout : .system(.callout, design: .monospaced))
@@ -314,26 +340,41 @@ struct KeyRow: View {
             }
             Text(kind.purpose).font(.callout).foregroundStyle(.secondary)
             if replacing {
-                HStack {
-                    SecureField("Paste or type the \(kind.title) key", text: $typed)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(saveTyped)
-                        .accessibilityLabel("New \(kind.title) key")
-                    Button("Save", action: saveTyped).keyboardShortcut(.defaultAction)
-                    Button("Cancel") { replacing = false; typed = "" }
+                GlassEffectContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        SecureField("Paste or type the \(kind.title) key", text: $typed)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit(saveTyped)
+                            .accessibilityLabel("New \(kind.title) key")
+                        Button("Save", action: saveTyped)
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                            .keyboardShortcut(.defaultAction)
+                        Button("Cancel") { replacing = false; typed = "" }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                    }
                 }
             }
-            HStack(spacing: 8) {
-                Button("Paste") { keys.paste(kind) }
-                    .accessibilityLabel("Paste \(kind.title) key")
-                    .accessibilityHint("Saves the \(kind.title) key on the clipboard and tests it")
-                Button("Test") { keys.test(kind) }
-                    .disabled(entry.masked == nil || entry.isTesting)
-                    .accessibilityLabel("Test \(kind.title) key")
-                Button(entry.masked == nil ? "Type…" : "Replace…") { replacing = true }
-                    .accessibilityLabel(entry.masked == nil ? "Type \(kind.title) key" : "Replace \(kind.title) key")
-                Spacer()
-                if entry.isTesting { ProgressView().controlSize(.small) }
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Paste") { keys.paste(kind) }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .accessibilityLabel("Paste \(kind.title) key")
+                        .accessibilityHint("Saves the \(kind.title) key on the clipboard and tests it")
+                    Button("Test") { keys.test(kind) }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(entry.masked == nil || entry.isTesting)
+                        .accessibilityLabel("Test \(kind.title) key")
+                    Button(entry.masked == nil ? "Type…" : "Replace…") { replacing = true }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .accessibilityLabel(entry.masked == nil ? "Type \(kind.title) key" : "Replace \(kind.title) key")
+                    Spacer()
+                    if entry.isTesting { ProgressView().controlSize(.small) }
+                }
             }
             if let message = entry.message {
                 Label(message, systemImage: entry.isError ? "exclamationmark.triangle.fill"
@@ -354,7 +395,10 @@ struct KeyRow: View {
 
 /// U8 and G24: who gets what, before first use, and whose rules apply to it.
 struct PrivacyNote: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
             Label("Where your data goes", systemImage: "lock.shield").font(.headline)
             ForEach(SetupCopy.privacyNote, id: \.self) { paragraph in
@@ -364,6 +408,15 @@ struct PrivacyNote: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(shape.fill(.quaternary.opacity(0.32)))
+        .overlay(
+            shape.strokeBorder(
+                Color.primary.opacity(contrast == .increased ? 0.30 : 0.08),
+                lineWidth: contrast == .increased ? 1 : 0.5
+            )
+        )
         .accessibilityElement(children: .combine)
     }
 }
@@ -403,8 +456,10 @@ struct ShortcutSetupRow: View {
 struct AddAppHelper: View {
     let permission: Permission
     let app: URL
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         HStack(alignment: .center, spacing: 10) {
             AppDragSource(app: app)
                 .frame(width: 36, height: 36)
@@ -422,8 +477,15 @@ struct AddAppHelper: View {
                     .accessibilityHint("Shows Superdive in Finder and opens \(permission.title) in System Settings")
             }
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.quaternary, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(shape.fill(.quaternary.opacity(0.28)))
+        .overlay(
+            shape.strokeBorder(
+                Color.secondary.opacity(contrast == .increased ? 0.55 : 0.34),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+            )
+        )
     }
 }
 

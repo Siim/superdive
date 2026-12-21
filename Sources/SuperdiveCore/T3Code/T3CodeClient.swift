@@ -25,7 +25,10 @@ public final class URLSessionT3CodeHTTPTransport: HTTPTransport {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
         configuration.waitsForConnectivity = false
+        configuration.networkServiceType = .responsiveData
         configuration.timeoutIntervalForRequest = timeoutIntervalForRequest
         configuration.timeoutIntervalForResource = timeoutIntervalForResource
         self.session = URLSession(configuration: configuration)
@@ -34,7 +37,9 @@ public final class URLSessionT3CodeHTTPTransport: HTTPTransport {
     deinit { session.finishTasksAndInvalidate() }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        var outgoing = request
+        outgoing.networkServiceType = .responsiveData
+        let (data, response) = try await session.data(for: outgoing)
         guard let http = response as? HTTPURLResponse else {
             throw SuperdiveError.invalidOutput("T3 Code sent a non-HTTP response.")
         }
@@ -53,7 +58,10 @@ public final class URLSessionT3CodeWebSocketTransport: T3CodeWebSocketTransport 
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
         configuration.waitsForConnectivity = false
+        configuration.networkServiceType = .responsiveData
         configuration.timeoutIntervalForRequest = timeoutInterval
         self.session = URLSession(configuration: configuration)
         self.timeoutInterval = timeoutInterval
@@ -65,6 +73,7 @@ public final class URLSessionT3CodeWebSocketTransport: T3CodeWebSocketTransport 
         var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
+        request.networkServiceType = .responsiveData
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
@@ -328,11 +337,30 @@ public actor T3CodeClient {
         case ignore
     }
 
+    private enum TicketEndpointMode: Sendable {
+        case v2RPC
+        case legacyTicket
+        case httpFallback
+    }
+
+    private struct CachedSnapshot: Sendable {
+        let snapshot: T3CodeSnapshot
+        let fetchedAt: ContinuousClock.Instant
+    }
+
+    private static let snapshotCacheTTL: Duration = .seconds(15)
+    private static let bearerRedactionRegex = try? NSRegularExpression(
+        pattern: #"Bearer\s+[A-Za-z0-9._~+/=-]+"#,
+        options: .caseInsensitive
+    )
+
     private let http: any HTTPTransport
     private let webSocket: any T3CodeWebSocketTransport
     private let rpcTimeout: Duration
     private let idGenerator: @Sendable () -> String
     private var cachedModelSelections: [String: ModelSelectionPayload] = [:]
+    private var cachedSnapshots: [String: CachedSnapshot] = [:]
+    private var cachedTicketModes: [String: TicketEndpointMode] = [:]
 
     public init(
         http: any HTTPTransport = URLSessionT3CodeHTTPTransport(),
@@ -367,6 +395,8 @@ public actor T3CodeClient {
     /// 3. Already-exchanged bearer token: verify `GET /api/auth/session` with `Authorization: Bearer <token>` and accept on 200 authenticated.
     public func pair(with link: T3CodePairingLink) async throws -> (serverURL: URL, bearerToken: String) {
         let baseURL = try Self.validatedBaseURL(link.serverURL)
+        cachedTicketModes.removeValue(forKey: baseURL.absoluteString)
+        invalidateCachedSnapshots(for: baseURL)
         let pairingToken = link.token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pairingToken.isEmpty else {
             throw SuperdiveError.refused("Paste a T3 Code pairing link or authorization code first.")
@@ -445,15 +475,36 @@ public actor T3CodeClient {
 
     // MARK: - Snapshot & Orchestration Commands
 
+    /// Warms the connection and short-TTL snapshot & model-selection caches for `serverURL`. Never throws.
+    @discardableResult
+    public func prewarm(serverURL: URL, bearerToken: String) async -> Bool {
+        (try? await snapshot(serverURL: serverURL, bearerToken: bearerToken, forceRefresh: false)) != nil
+    }
+
     /// Fetches the current projects and threads snapshot from the T3 Code server.
     ///
     /// Order:
     /// 1. T3 Code V2 HTTP shell snapshot: `GET /api/orchestration/shell` (`x-t3-orchestration-protocol: 2`)
     /// 2. Legacy Effect-RPC over WebSocket: `orchestration.getSnapshot`
     /// 3. Legacy V1 HTTP fallback: `GET /api/orchestration/snapshot`
-    public func snapshot(serverURL: URL, bearerToken: String) async throws -> T3CodeSnapshot {
+    ///
+    /// Results are cached per `(serverURL, bearerToken)` for 15 s unless `forceRefresh` is `true`, and invalidated
+    /// automatically after thread mutations (`createThread`, `sendMessage`, `interruptThread`, `visitThread`).
+    public func snapshot(
+        serverURL: URL,
+        bearerToken: String,
+        forceRefresh: Bool = false
+    ) async throws -> T3CodeSnapshot {
         let baseURL = try Self.validatedBaseURL(serverURL)
         let token = try Self.validatedBearerToken(bearerToken)
+        let cacheKey = Self.snapshotCacheKey(baseURL: baseURL, bearerToken: token)
+
+        if !forceRefresh, let cached = cachedSnapshots[cacheKey] {
+            if ContinuousClock.now - cached.fetchedAt <= Self.snapshotCacheTTL {
+                return cached.snapshot
+            }
+            cachedSnapshots.removeValue(forKey: cacheKey)
+        }
 
         // 1. T3 Code V2 HTTP shell snapshot, without idle subagent threads, as T3 Code's own sidebar asks for it. On a
         //    busy server the full shell is tens of megabytes and takes seconds; this is a few hundred kilobytes.
@@ -468,7 +519,9 @@ public actor T3CodeClient {
             if let model = Self.extractDefaultModelSelection(from: shellData) {
                 cachedModelSelections[baseURL.absoluteString] = model
             }
-            return try Self.decodeSnapshot(from: shellData)
+            let decoded = try Self.decodeSnapshot(from: shellData)
+            cacheSnapshot(decoded, forKey: cacheKey)
+            return decoded
         }
         if shellResponse.statusCode == 401 || shellResponse.statusCode == 403 {
             throw SuperdiveError.refused("T3 Code session expired or unauthorized. Pair again in Settings.")
@@ -481,6 +534,7 @@ public actor T3CodeClient {
 
         // 2 & 3. Legacy WebSocket RPC (`orchestration.getSnapshot`) or V1 HTTP snapshot.
         let ticketResult = try await requestWebSocketTicket(baseURL: baseURL, bearerToken: token)
+        let decoded: T3CodeSnapshot
         switch ticketResult {
         case .ticket(let wsTicket):
             let payloadData = try await callRPC(
@@ -493,11 +547,13 @@ public actor T3CodeClient {
             if let model = Self.extractDefaultModelSelection(from: payloadData) {
                 cachedModelSelections[baseURL.absoluteString] = model
             }
-            return try Self.decodeSnapshot(from: payloadData)
+            decoded = try Self.decodeSnapshot(from: payloadData)
 
         case .endpointNotFound:
-            return try await fetchSnapshotHTTPFallback(baseURL: baseURL, bearerToken: token)
+            decoded = try await fetchSnapshotHTTPFallback(baseURL: baseURL, bearerToken: token)
         }
+        cacheSnapshot(decoded, forKey: cacheKey)
+        return decoded
     }
 
     /// Sends a user message turn to an existing T3 Code thread.
@@ -552,6 +608,7 @@ public actor T3CodeClient {
             )
             _ = try await dispatchCommandHTTPFallback(legacyCommand, baseURL: baseURL, bearerToken: token)
         }
+        invalidateCachedSnapshots(for: baseURL)
     }
 
     /// Creates a new thread in `projectID` and immediately starts its first turn with `prompt`.
@@ -577,6 +634,7 @@ public actor T3CodeClient {
         let requestedThreadID = idGenerator()
         let effectiveTitle = Self.resolvedThreadTitle(explicit: title, prompt: cleanPrompt)
         let ticketResult = try await requestWebSocketTicket(baseURL: baseURL, bearerToken: token)
+        defer { invalidateCachedSnapshots(for: baseURL) }
 
         switch ticketResult {
         case .ticket(let wsTicket):
@@ -683,6 +741,7 @@ public actor T3CodeClient {
             )
             _ = try await dispatchCommandHTTPFallback(legacyInterrupt, baseURL: baseURL, bearerToken: token)
         }
+        invalidateCachedSnapshots(for: baseURL)
     }
 
     /// Visits / focuses `threadID` on the T3 Code server.
@@ -704,21 +763,34 @@ public actor T3CodeClient {
             visitedAt: Date().ISO8601Format()
         )
         _ = try await dispatchCommand(command, baseURL: baseURL, bearerToken: token)
+        invalidateCachedSnapshots(for: baseURL)
+    }
+
+    private static func snapshotCacheKey(baseURL: URL, bearerToken: String) -> String {
+        "\(baseURL.absoluteString)|\(bearerToken)"
+    }
+
+    private func cacheSnapshot(_ snapshot: T3CodeSnapshot, forKey key: String) {
+        if cachedSnapshots.count > 16 {
+            cachedSnapshots.removeAll(keepingCapacity: true)
+        }
+        cachedSnapshots[key] = CachedSnapshot(snapshot: snapshot, fetchedAt: .now)
+    }
+
+    private func invalidateCachedSnapshots(for baseURL: URL) {
+        let prefix = baseURL.absoluteString + "|"
+        cachedSnapshots = cachedSnapshots.filter { !$0.key.hasPrefix(prefix) }
     }
 
     private func resolveModelSelection(baseURL: URL, bearerToken: String) async -> ModelSelectionPayload? {
         if let cached = cachedModelSelections[baseURL.absoluteString] {
             return cached
         }
-        guard let shellURL = try? Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/orchestration/shell") else {
-            return nil
+        var result = try? await fetchShell(baseURL: baseURL, bearerToken: bearerToken, queryItems: Self.slimShellQuery)
+        if let (_, response) = result, response.statusCode == 400 {
+            result = try? await fetchShell(baseURL: baseURL, bearerToken: bearerToken, queryItems: nil)
         }
-        var request = makeRequest(url: shellURL, method: "GET", bearerToken: bearerToken)
-        request.setValue(
-            T3CodeOAuthConstants.orchestrationProtocolVersion,
-            forHTTPHeaderField: T3CodeOAuthConstants.orchestrationProtocolHeader
-        )
-        guard let (data, response) = try? await performHTTP(request, secretsToRedact: [bearerToken]),
+        guard let (data, response) = result,
               (200..<300).contains(response.statusCode),
               let model = Self.extractDefaultModelSelection(from: data) else {
             return nil
@@ -752,19 +824,57 @@ public actor T3CodeClient {
     }
 
     private func requestWebSocketTicket(baseURL: URL, bearerToken: String) async throws -> TicketOutcome {
-        let ticketURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket/rpc")
-        let request = makeRequest(url: ticketURL, method: "POST", bearerToken: bearerToken)
-        var (data, response) = try await performHTTP(request, secretsToRedact: [bearerToken])
-
-        if response.statusCode == 404 {
-            // Older T3 Code servers mint tickets at the bare `/api/auth/websocket-ticket` route.
-            let legacyTicketURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket")
-            let legacyRequest = makeRequest(url: legacyTicketURL, method: "POST", bearerToken: bearerToken)
-            (data, response) = try await performHTTP(legacyRequest, secretsToRedact: [bearerToken])
-            if response.statusCode == 404 {
-                return .endpointNotFound
-            }
+        let serverKey = baseURL.absoluteString
+        let cachedMode = cachedTicketModes[serverKey]
+        if cachedMode == .httpFallback {
+            return .endpointNotFound
         }
+
+        let data: Data
+        let response: HTTPURLResponse
+        if cachedMode == .legacyTicket {
+            let legacyURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket")
+            let legacyRequest = makeRequest(url: legacyURL, method: "POST", bearerToken: bearerToken)
+            let legacyResult = try await performHTTP(legacyRequest, secretsToRedact: [bearerToken])
+            if legacyResult.1.statusCode != 404 {
+                (data, response) = legacyResult
+            } else {
+                // Server may have upgraded to V2; probe `/rpc` once and update cache.
+                cachedTicketModes.removeValue(forKey: serverKey)
+                let v2URL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket/rpc")
+                let v2Request = makeRequest(url: v2URL, method: "POST", bearerToken: bearerToken)
+                (data, response) = try await performHTTP(v2Request, secretsToRedact: [bearerToken])
+                if response.statusCode == 404 {
+                    cachedTicketModes[serverKey] = .httpFallback
+                    return .endpointNotFound
+                }
+                if (200..<300).contains(response.statusCode) {
+                    cachedTicketModes[serverKey] = .v2RPC
+                }
+            }
+        } else {
+            let ticketURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket/rpc")
+            let request = makeRequest(url: ticketURL, method: "POST", bearerToken: bearerToken)
+            var result = try await performHTTP(request, secretsToRedact: [bearerToken])
+
+            if result.1.statusCode == 404 {
+                // Older T3 Code servers mint tickets at the bare `/api/auth/websocket-ticket` route.
+                let legacyTicketURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/auth/websocket-ticket")
+                let legacyRequest = makeRequest(url: legacyTicketURL, method: "POST", bearerToken: bearerToken)
+                result = try await performHTTP(legacyRequest, secretsToRedact: [bearerToken])
+                if result.1.statusCode == 404 {
+                    cachedTicketModes[serverKey] = .httpFallback
+                    return .endpointNotFound
+                }
+                if (200..<300).contains(result.1.statusCode) {
+                    cachedTicketModes[serverKey] = .legacyTicket
+                }
+            } else if (200..<300).contains(result.1.statusCode) {
+                cachedTicketModes[serverKey] = .v2RPC
+            }
+            (data, response) = result
+        }
+
         if response.statusCode == 401 || response.statusCode == 403 {
             throw SuperdiveError.refused("T3 Code session expired or unauthorized. Pair again in Settings.")
         }
@@ -1555,7 +1665,8 @@ public actor T3CodeClient {
         }
 
         // Also redact any "Bearer <token>" patterns echoed back by proxies or servers.
-        if let regex = try? NSRegularExpression(pattern: #"Bearer\s+[A-Za-z0-9._~+/=-]+"#, options: .caseInsensitive) {
+        if result.range(of: "bearer", options: [.caseInsensitive, .literal]) != nil,
+           let regex = Self.bearerRedactionRegex {
             let ns = result as NSString
             result = regex.stringByReplacingMatches(
                 in: result,

@@ -190,4 +190,65 @@ import Testing
         #expect(OCRMatch.compactSummary(of: [], maxLines: 40).isEmpty)
         #expect(OCRMatch.compactSummary(of: lines, maxLines: 0).isEmpty)
     }
+
+    @Test func stripsSpatialLandmarksViaHeadSliceAndIgnoresQuotedLandmarks() {
+        let save = Self.line("Save", x: 120, y: 60)
+        let archive = Self.line("Archive", x: 820, y: 640)
+        let cancel = Self.line("Cancel", x: 220, y: 60)
+        let lines = [save, archive, cancel]
+
+        #expect(OCRMatch.match(target: "the Save button in the toolbar", in: lines) == .matched(save))
+        #expect(OCRMatch.match(target: "the Archive button at the bottom right", in: lines) == .matched(archive))
+        #expect(OCRMatch.match(target: "the Save button, top left", in: lines) == .matched(save))
+        #expect(OCRMatch.match(target: "the Save button next to the \"Cancel\" button", in: lines) == .matched(save))
+    }
+
+    @Test func extractsInnerQuotedTextWhileIgnoringContractions() {
+        let cont = Self.line("Continue", x: 400, y: 500)
+        let submit = Self.line("Submit", x: 400, y: 560)
+        let dontSave = Self.line("Don't Save", x: 200, y: 500)
+        let lines = [cont, submit, dontSave]
+
+        #expect(OCRMatch.match(target: "the green \"Continue\" button", in: lines) == .matched(cont))
+        #expect(OCRMatch.match(target: "the green \"Continue\" button at the bottom right", in: lines) == .matched(cont))
+        #expect(OCRMatch.match(target: "the blue 'Submit' button in the footer", in: lines) == .matched(submit))
+        // Contraction apostrophes must not be mistaken for a quote pair.
+        #expect(OCRMatch.match(target: "the \"Don't Save\" button", in: lines) == .matched(dontSave))
+        #expect(OCRMatch.match(target: "Don't Save button", in: lines) == .matched(dontSave))
+    }
+
+    @Test func stripsExpandedEnglishAndEstonianTrailingRoleWords() {
+        let remember = Self.line("Remember me", x: 100, y: 100, width: 120)
+        let darkMode = Self.line("Dark Mode", x: 100, y: 140, width: 100)
+        let email = Self.line("Email", x: 100, y: 180)
+        let country = Self.line("Country", x: 100, y: 220)
+        let volume = Self.line("Volume", x: 100, y: 260)
+        let otsing = Self.line("Otsing", x: 100, y: 300)
+        let tume = Self.line("Tume režiim", x: 100, y: 340, width: 120)
+        let nõustu = Self.line("Nõustu", x: 100, y: 380)
+        let seaded = Self.line("Seaded", x: 100, y: 420)
+        let lines = [remember, darkMode, email, country, volume, otsing, tume, nõustu, seaded]
+
+        #expect(OCRMatch.match(target: "the Remember me checkbox", in: lines) == .matched(remember))
+        #expect(OCRMatch.match(target: "the Dark Mode toggle switch", in: lines) == .matched(darkMode))
+        #expect(OCRMatch.match(target: "the Email input box", in: lines) == .matched(email))
+        #expect(OCRMatch.match(target: "the Country dropdown", in: lines) == .matched(country))
+        #expect(OCRMatch.match(target: "the Volume slider", in: lines) == .matched(volume))
+        #expect(OCRMatch.match(target: "Otsing väli", in: lines) == .matched(otsing))
+        #expect(OCRMatch.match(target: "Tume režiim lüliti", in: lines) == .matched(tume))
+        #expect(OCRMatch.match(target: "Nõustu märkeruut", in: lines) == .matched(nõustu))
+        #expect(OCRMatch.match(target: "Seaded menüü", in: lines) == .matched(seaded))
+    }
+
+    @Test func normalizesHyphenatedCompoundsBetweenTargetAndOCR() {
+        let wifiHyphen = Self.line("Wi-Fi", x: 100, y: 100)
+        let wifiJoined = Self.line("WiFi", x: 100, y: 100)
+        let wifiNBH = Self.line("Wi\u{2011}Fi", x: 100, y: 100)
+        let autoSave = Self.line("Auto-Save", x: 100, y: 160)
+
+        #expect(OCRMatch.match(target: "WiFi", in: [wifiHyphen]) == .matched(wifiHyphen))
+        #expect(OCRMatch.match(target: "the Wi-Fi toggle in the sidebar", in: [wifiJoined]) == .matched(wifiJoined))
+        #expect(OCRMatch.match(target: "WiFi switch", in: [wifiNBH]) == .matched(wifiNBH))
+        #expect(OCRMatch.match(target: "AutoSave checkbox", in: [autoSave]) == .matched(autoSave))
+    }
 }

@@ -474,6 +474,76 @@ final class MinimizedAnswers: Sendable {
         #expect(config.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
         #expect(config.includeChildWindows)
     }
+
+    @Test func startWarmupDoesNotExpireInitialShotReuseWindow() async throws {
+        let source = FakeWindowSource()
+        let eyes = WindowEyes(target: target, source: source, minimized: { false })
+        #expect(eyes.reuseWithin == .milliseconds(100))
+        try await eyes.start()
+        #expect(source.shots.load(ordering: .relaxed) == 1)
+        // Because encoder warmup runs concurrently/detached instead of blocking after the initial shot,
+        // an immediate `observe(after: nil)` reuses the initial shot with zero double-capture.
+        _ = try await eyes.observe(after: nil, detail: .look)
+        #expect(source.shots.load(ordering: .relaxed) == 1)
+        await eyes.stop()
+    }
+
+    @Test func settleAcceleratesOnTwoConsecutiveIdenticalShots35MsApart() async throws {
+        let source = FakeWindowSource()
+        source.set {
+            $0.shotDelay = .milliseconds(38)
+            $0.beforeShot = { index, script in
+                if index == 1 { script.luma = 180 }
+            }
+        }
+        // Long quiet duration (250 ms) proves settle finishes early via the 2-identical-shots >= 35 ms `onIdle` path.
+        let eyes = WindowEyes(
+            target: target,
+            source: source,
+            minimized: { false },
+            settle: SettleConfig(quietDuration: .milliseconds(250), minIdleConfirmationLag: .milliseconds(35))
+        )
+        try await eyes.start()
+        let action = ContinuousClock.now
+        try await eyes.settle(after: action, timeout: .milliseconds(600))
+        let elapsed = action.duration(to: .now)
+        #expect(elapsed < .milliseconds(220))
+        #expect(source.shots.load(ordering: .relaxed) <= 4)
+        await eyes.stop()
+    }
+
+    @Test func settleBurstCachesNotMinimizedFor250MsWhileObserveChecksLive() async throws {
+        let source = FakeWindowSource()
+        source.set {
+            $0.shotDelay = .milliseconds(2)
+            $0.beforeShot = { index, script in
+                if (1...3).contains(index) { script.luma = UInt8(100 + index * 25) }
+            }
+        }
+        let minimizedChecks = Atomic<Int>(0)
+        let eyes = WindowEyes(
+            target: target,
+            source: source,
+            minimized: {
+                minimizedChecks.add(1, ordering: .relaxed)
+                return false
+            },
+            settle: SettleConfig(quietDuration: .milliseconds(30)),
+            shotSpacing: .milliseconds(10)
+        )
+        try await eyes.start()
+        minimizedChecks.store(0, ordering: .relaxed)
+
+        try await eyes.settle(after: .now, timeout: Starved.patience)
+        // Settle takes multiple shots well within the 250 ms cache TTL, so AX minimized check runs only once.
+        #expect(source.shots.load(ordering: .relaxed) >= 5)
+        #expect(minimizedChecks.load(ordering: .relaxed) == 1)
+
+        // Outside settle, `observe` still performs a live minimized check.
+        _ = try await eyes.observe(after: .now, detail: .glance)
+        #expect(minimizedChecks.load(ordering: .relaxed) == 2)
+        await eyes.stop()
+    }
 }
 
 /// The screenshot source's window lookups, with the lookup and the capture stood in.

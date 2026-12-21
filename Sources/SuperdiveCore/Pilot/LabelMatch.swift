@@ -47,15 +47,15 @@ public struct LabelMatch: Sendable, Equatable {
 
         let (headWords, headTransformed) = Self.keysWithTransformFlag(headSlice)
         var keySet = Set<String>(minimumCapacity: headWords.count)
-        var contentSet = Set<String>(minimumCapacity: headWords.count)
         var hasMenuBarKind = false
         var hasWindowControlKind = false
         var negated = false
+        var nonFillerCount = 0
         for word in headWords {
+            if !Self.fillerWords.contains(word) {
+                nonFillerCount += 1
+            }
             if keySet.insert(word).inserted {
-                if !Self.fillerWords.contains(word) {
-                    contentSet.insert(word)
-                }
                 if !hasMenuBarKind && Self.menuBarKinds.contains(word) {
                     hasMenuBarKind = true
                 }
@@ -65,6 +65,30 @@ public struct LabelMatch: Sendable, Equatable {
                 if !negated && Grounding.isNegationWord(word) {
                     negated = true
                 }
+            }
+        }
+        // Strip trailing UI role words ("the Settings tab" → ["settings"], "the Search input field" → ["search"])
+        // only while at least one non-filler content word precedes them so literal names like "the Tab button",
+        // "Link", "the Control Center icon", and "the New Tab button" stay intact.
+        var trailingCutoff = headWords.count
+        var remainingContent = nonFillerCount
+        while trailingCutoff > 0 {
+            let word = headWords[trailingCutoff - 1]
+            guard Self.trailingRoleWords.contains(word) else { break }
+            if Self.fillerWords.contains(word) {
+                trailingCutoff -= 1
+            } else if remainingContent > 1 {
+                trailingCutoff -= 1
+                remainingContent -= 1
+            } else {
+                break
+            }
+        }
+        var contentSet = Set<String>(minimumCapacity: remainingContent)
+        for index in 0..<trailingCutoff {
+            let word = headWords[index]
+            if !Self.fillerWords.contains(word) {
+                contentSet.insert(word)
             }
         }
         self.keys = keySet
@@ -1040,6 +1064,14 @@ public struct LabelMatch: Sendable, Equatable {
     static let fillerWords: Set<String> = [
         "the", "a", "an", "my", "this", "that", "its", "icon", "logo", "symbol", "glyph", "button", "item", "menu",
         "bar", "extra", "status", "small", "little", "tiny", "image", "picture", "indicator",
+    ]
+
+    /// Trailing UI role words stripped from `content` only when at least one non-filler content word precedes them
+    /// ("the Settings tab" → ["settings"], "the Search input field" → ["search"]), preserving controls literally
+    /// named after a role word ("the Tab button", "Link", "the Control Center icon").
+    static let trailingRoleWords: Set<String> = [
+        "tab", "link", "field", "checkbox", "toggle", "switch", "input", "box", "option", "row", "item", "menu",
+        "control", "bar",
     ]
 
     /// Connector words that don't dilute a superset label's specificity ("New thread in skyclone", "Approve and run").

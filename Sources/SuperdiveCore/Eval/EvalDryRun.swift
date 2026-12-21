@@ -415,7 +415,7 @@ private final class DryRunWorld: EvalEnvironment, Sendable {
                 default:
                     break
                 }
-            case .press, .drag:
+            case .press, .drag, .move:
                 break
             }
             map[taskID] = state

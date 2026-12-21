@@ -341,3 +341,118 @@ import Testing
         }
     }
 }
+
+@Suite struct SentenceSplittingAndEstonianSpeechNormalizerTests {
+    @Test func splitsNaturalSentencesWhilePreservingDecimalsAbbreviationsAndEstonianOrdinals() {
+        #expect(
+            VoiceReplyCodec.splitSentences("Opened Safari. Checked version 3.14 for Dr. Smith! Ready now?")
+                == ["Opened Safari.", "Checked version 3.14 for Dr. Smith!", "Ready now?"]
+        )
+        #expect(
+            VoiceReplyCodec.splitSentences("Koosolek on 21. detsembril kl. 14:30. Kõik on valmis.")
+                == ["Koosolek on 21. detsembril kl. 14:30.", "Kõik on valmis."]
+        )
+        #expect(
+            VoiceReplyCodec.splitSentences("Single short reply.")
+                == ["Single short reply."]
+        )
+    }
+
+    @Test func autoModeDetectsEstonianEvenWithNumbersAndEnglishAppNames() {
+        #expect(
+            VoiceReplyCodec.detectLanguage(
+                of: "Kell on 15:00 ja 18% on valmis.",
+                primaryLanguage: nil,
+                secondaryLanguage: nil
+            ) == "et"
+        )
+        #expect(
+            VoiceReplyCodec.detectLanguage(
+                of: "Tulemus on 84.",
+                primaryLanguage: nil,
+                secondaryLanguage: nil
+            ) == "et"
+        )
+        #expect(
+            VoiceReplyCodec.detectLanguage(
+                of: "Your 3:00 PM meeting is ready.",
+                primaryLanguage: nil,
+                secondaryLanguage: nil
+            ) == "en"
+        )
+    }
+
+    @Test func normalizesAmericanTimesCurrenciesPercentagesUnitsAndNumbersToEstonian() {
+        // American 12-hour clock -> Estonian 24-hour spoken time without duplicating "kell".
+        #expect(
+            EstonianSpeechNormalizer.normalize("Koosolek on kell 3:00 PM.")
+                == "Koosolek on kell viisteist."
+        )
+        #expect(
+            EstonianSpeechNormalizer.normalize("Äratus on 9:30 AM ja lõuna 12:15 PM.")
+                == "Äratus on kell üheksa kolmkümmend ja lõuna kell kaksteist viisteist."
+        )
+        #expect(
+            EstonianSpeechNormalizer.normalize("Kell on 14:05.")
+                == "Kell on neliteist null viis."
+        )
+
+        // Currencies (US dollars with commas/decimals & Euros).
+        #expect(
+            EstonianSpeechNormalizer.normalize("Hind on $49.99 ja $1,200.")
+                == "Hind on nelikümmend üheksa dollarit ja üheksakümmend üheksa senti ja tuhat kakssada dollarit."
+        )
+        #expect(
+            EstonianSpeechNormalizer.normalize("Kokku 24,50 € ja 1 EUR.")
+                == "Kokku kakskümmend neli eurot ja viiskümmend senti ja üks euro."
+        )
+
+        // Percentages, units, math, ranges, ordinals, and American comma thousands.
+        #expect(
+            EstonianSpeechNormalizer.normalize("Valmis on 18% ja 3.5%.")
+                == "Valmis on kaheksateist protsenti ja kolm koma viis protsenti."
+        )
+        #expect(
+            EstonianSpeechNormalizer.normalize("Kiirus on 150 ms ja maht 2.4 MB.")
+                == "Kiirus on sada viiskümmend millisekundit ja maht kaks koma neli megabaiti."
+        )
+        #expect(
+            EstonianSpeechNormalizer.normalize("Arvutan 12 × 7 = 84.")
+                == "Arvutan kaksteist korda seitse võrdub kaheksakümmend neli."
+        )
+        #expect(
+            EstonianSpeechNormalizer.normalize("1st koht, 3–5 päeva, 1,234,567 kirjet, tulemus on 84.")
+                == "esimene koht, kolm kuni viis päeva, üks miljon kakssada kolmkümmend neli tuhat viissada kuuskümmend seitse kirjet, tulemus on kaheksakümmend neli."
+        )
+        // Preserves Estonian inflected case contexts (`5. mail`, `3 minutiga`, `2 tunni pärast`) so ElevenLabs
+        // declines them natively in Estonian instead of forcing wrong nominative words.
+        #expect(
+            EstonianSpeechNormalizer.normalize("Koosolek on 5. mail, valmis 3 minutiga ja 2 tunni pärast.")
+                == "Koosolek on 5. mail, valmis 3 minutiga ja 2 tunni pärast."
+        )
+
+        // Leaves URLs, emails, and alphanumeric identifiers untouched.
+        #expect(
+            EstonianSpeechNormalizer.normalize("Saatsin T3 Code lingi aadressile sarah@acme.dev.")
+                == "Saatsin T3 Code lingi aadressile sarah@acme.dev."
+        )
+        // Only runs for Estonian, never alters English text.
+        #expect(VoiceReplyCodec.prepareForSpeech("Meeting at 3:00 PM ($49.99).", languageCode: "en") == "Meeting at 3:00 PM ($49.99).")
+    }
+
+    @Test func requestEncodesOptionalPreviousAndNextTextContext() throws {
+        let req = try VoiceReplyCodec.request(
+            text: "Second sentence.",
+            settings: VoiceReplySettings(),
+            languageCode: "en",
+            previousText: "First sentence.",
+            nextText: "Third sentence.",
+            apiKey: "secret"
+        )
+        let body = try #require(req.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["text"] as? String == "Second sentence.")
+        #expect(json["previous_text"] as? String == "First sentence.")
+        #expect(json["next_text"] as? String == "Third sentence.")
+    }
+}

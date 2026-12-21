@@ -361,41 +361,80 @@ import Testing
             #expect(b > f, "balanced glide > fast glide at \(distance) pt")
             #expect(f == .zero, "fast glide is instant")
         }
-        #expect(deliberate.glideDuration(forDistance: 100) >= .milliseconds(400))
-        #expect(deliberate.glideDuration(forDistance: 5000) == .milliseconds(600))
-        #expect(balanced.glideDuration(forDistance: 100) <= .milliseconds(65))
-        #expect(balanced.glideDuration(forDistance: 5000) == .milliseconds(65))
+        #expect(deliberate.glideDuration(forDistance: 100) >= .milliseconds(140))
+        #expect(deliberate.glideDuration(forDistance: 5000) == .milliseconds(280))
+        #expect(balanced.glideDuration(forDistance: 100) <= .milliseconds(45))
+        #expect(balanced.glideDuration(forDistance: 5000) == .milliseconds(45))
         // Sub-point move is always zero.
         #expect(deliberate.glideDuration(forDistance: 0.5) == .zero)
         #expect(balanced.glideDuration(forDistance: 1.0) == .zero)
 
         // Post-move dwell, click hold, multi-click gap, typing interval, key tap, and inter-key delay.
-        #expect(deliberate.postMoveDwell == .milliseconds(25))
-        #expect(balanced.postMoveDwell == .milliseconds(18))
-        #expect(fast.postMoveDwell == .milliseconds(12))
+        #expect(deliberate.postMoveDwell == .milliseconds(12))
+        #expect(balanced.postMoveDwell == .milliseconds(6))
+        #expect(fast.postMoveDwell == .milliseconds(5))
         #expect(deliberate.postMoveDwell > balanced.postMoveDwell)
         #expect(balanced.postMoveDwell > fast.postMoveDwell)
         #expect(fast.postMoveDwell > .zero)
 
+        #expect(deliberate.clickHold == .milliseconds(25))
+        #expect(balanced.clickHold == .milliseconds(12))
+        #expect(fast.clickHold == .milliseconds(12))
         #expect(deliberate.clickHold > balanced.clickHold)
-        #expect(balanced.clickHold > fast.clickHold)
-        #expect(fast.clickHold == .milliseconds(15))
+        #expect(balanced.clickHold >= fast.clickHold)
+        #expect(fast.clickHold > .zero)
+        #expect(deliberate.postMoveDwell + deliberate.clickHold > balanced.postMoveDwell + balanced.clickHold)
+        #expect(balanced.postMoveDwell + balanced.clickHold > fast.postMoveDwell + fast.clickHold)
 
+        #expect(deliberate.multiClickGap == .milliseconds(35))
+        #expect(balanced.multiClickGap == .milliseconds(20))
+        #expect(fast.multiClickGap == .milliseconds(14))
         #expect(deliberate.multiClickGap > balanced.multiClickGap)
         #expect(balanced.multiClickGap > fast.multiClickGap)
         #expect(fast.multiClickGap > .zero)
 
+        #expect(deliberate.typingInterval == .milliseconds(14))
+        #expect(balanced.typingInterval == .milliseconds(2))
+        #expect(fast.typingInterval == .milliseconds(1))
         #expect(deliberate.typingInterval > balanced.typingInterval)
         #expect(balanced.typingInterval > fast.typingInterval)
         #expect(fast.typingInterval > .zero)
 
+        #expect(deliberate.keyTapDuration == .milliseconds(16))
+        #expect(balanced.keyTapDuration == .milliseconds(6))
+        #expect(fast.keyTapDuration == .milliseconds(4))
         #expect(deliberate.keyTapDuration > balanced.keyTapDuration)
         #expect(balanced.keyTapDuration > fast.keyTapDuration)
         #expect(fast.keyTapDuration > .zero)
 
+        #expect(deliberate.interKeyDelay == .milliseconds(12))
+        #expect(balanced.interKeyDelay == .milliseconds(2))
+        #expect(fast.interKeyDelay == .milliseconds(1))
         #expect(deliberate.interKeyDelay > balanced.interKeyDelay)
         #expect(balanced.interKeyDelay > fast.interKeyDelay)
         #expect(fast.interKeyDelay > .zero)
+
+        // Scroll pacing: identical 288 px total travel per gesture, fewer/faster ticks at faster speeds.
+        #expect(deliberate.scrollSteps == 6 && deliberate.scrollStepDelta == 48 && deliberate.scrollStepInterval == .milliseconds(6))
+        #expect(balanced.scrollSteps == 4 && balanced.scrollStepDelta == 72 && balanced.scrollStepInterval == .milliseconds(5))
+        #expect(fast.scrollSteps == 3 && fast.scrollStepDelta == 96 && fast.scrollStepInterval == .milliseconds(3))
+        #expect(deliberate.scrollSteps > balanced.scrollSteps && balanced.scrollSteps > fast.scrollSteps)
+        #expect(deliberate.scrollStepDelta < balanced.scrollStepDelta && balanced.scrollStepDelta < fast.scrollStepDelta)
+        #expect(deliberate.scrollStepInterval > balanced.scrollStepInterval && balanced.scrollStepInterval > fast.scrollStepInterval)
+        #expect(Int32(deliberate.scrollSteps) * deliberate.scrollStepDelta == 288)
+        #expect(Int32(balanced.scrollSteps) * balanced.scrollStepDelta == 288)
+        #expect(Int32(fast.scrollSteps) * fast.scrollStepDelta == 288)
+
+        // Drag pacing: deliberate > balanced > fast on hold, dwell, and sample cap; coarser spacing at faster speeds.
+        #expect(deliberate.dragHold == .milliseconds(40) && deliberate.dragDwell == .milliseconds(50))
+        #expect(balanced.dragHold == .milliseconds(30) && balanced.dragDwell == .milliseconds(30))
+        #expect(fast.dragHold == .milliseconds(20) && fast.dragDwell == .milliseconds(20))
+        #expect(deliberate.dragHold > balanced.dragHold && balanced.dragHold > fast.dragHold && fast.dragHold > .zero)
+        #expect(deliberate.dragDwell > balanced.dragDwell && balanced.dragDwell > fast.dragDwell && fast.dragDwell > .zero)
+        #expect(deliberate.dragSpacing == 10 && balanced.dragSpacing == 18 && fast.dragSpacing == 32)
+        #expect(deliberate.dragMaxSamples == 60 && balanced.dragMaxSamples == 36 && fast.dragMaxSamples == 20)
+        #expect(deliberate.dragSpacing < balanced.dragSpacing && balanced.dragSpacing < fast.dragSpacing)
+        #expect(deliberate.dragMaxSamples > balanced.dragMaxSamples && balanced.dragMaxSamples > fast.dragMaxSamples)
     }
 
     @Test func reduceMotionCollapsesPointerGlideWhileKeepingClickAndKeyPacing() {
@@ -410,6 +449,13 @@ import Testing
             #expect(reduced.typingInterval == normal.typingInterval)
             #expect(reduced.keyTapDuration == normal.keyTapDuration)
             #expect(reduced.interKeyDelay == normal.interKeyDelay)
+            #expect(reduced.scrollSteps == normal.scrollSteps)
+            #expect(reduced.scrollStepDelta == normal.scrollStepDelta)
+            #expect(reduced.scrollStepInterval == normal.scrollStepInterval)
+            #expect(reduced.dragHold == normal.dragHold)
+            #expect(reduced.dragDwell == normal.dragDwell)
+            #expect(reduced.dragSpacing == normal.dragSpacing)
+            #expect(reduced.dragMaxSamples == normal.dragMaxSamples)
         }
     }
 }

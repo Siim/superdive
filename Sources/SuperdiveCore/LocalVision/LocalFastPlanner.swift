@@ -567,7 +567,27 @@ private enum LocalFastPlannerRunner {
 
         let systemPrompt = LocalFastPlannerPrompt.system
         let userPrompt = LocalFastPlannerPrompt.user(for: request)
-        let frame = request.observation?.frame
+        let frame: Frame?
+        if let original = request.observation?.frame {
+            let fitted = BrainImage.fitted(original, maxSide: BrainImage.replanMaxSide)
+            if fitted.size != original.pixelSize
+                || fitted.format != original.format
+                || fitted.data.count != original.image.count
+            {
+                frame = Frame(
+                    sequence: original.sequence,
+                    capturedAt: original.capturedAt,
+                    image: fitted.data,
+                    format: fitted.format,
+                    pixelSize: fitted.size,
+                    displayFrame: original.displayFrame
+                )
+            } else {
+                frame = original
+            }
+        } else {
+            frame = nil
+        }
         let race = LocalFastTimeoutRace<LocalVisionOutput>()
 
         guard let output = try await race.run(timeout: timeout, operation: {
@@ -715,6 +735,7 @@ public final class HybridLocalFastSession: BrainSession, Sendable {
         var localTurnsCompleted = 0
         var cloudTurnOffset = 0
         var cloudSession: (any BrainSession)?
+        var openingCloudTask: Task<(any BrainSession)?, Never>?
         var telemetryForwardTask: Task<Void, Never>?
     }
 
@@ -849,16 +870,46 @@ public final class HybridLocalFastSession: BrainSession, Sendable {
                         if policyRequest.effort == nil, case .explicitEffort(let sessionEffort) = self.openMode {
                             policyRequest.effort = sessionEffort
                         }
-                        if let localPlan = try await LocalFastPlannerRunner.tryLocalPlan(
+                        let settings = self.settingsProvider()
+                        let sensitiveApps = self.sensitiveAppsProvider()
+                        let eligible = LocalFastPlannerPolicy.isEligible(
+                            request: policyRequest,
+                            settings: settings,
+                            sensitiveApps: sensitiveApps
+                        )
+                        // If local planning takes longer than a brief fast-path window, pre-open the streaming
+                        // cloud session concurrently so escalation doesn't pay cloud startup after local timeout.
+                        let preOpenDelay = min(self.timeout / 3, .milliseconds(450))
+                        let preOpenTask: Task<Void, Never>?
+                        if eligible && preOpenDelay >= .milliseconds(100) {
+                            preOpenTask = Task { [self] in
+                                do {
+                                    try await Task.sleep(for: preOpenDelay, clock: .continuous)
+                                } catch {
+                                    return
+                                }
+                                guard await self.fallback.supportsStreaming, !Task.isCancelled else { return }
+                                _ = await self.ensureCloudSession()
+                            }
+                        } else {
+                            preOpenTask = nil
+                        }
+                        defer { preOpenTask?.cancel() }
+
+                        if eligible, let localPlan = try await LocalFastPlannerRunner.tryLocalPlan(
                             request: policyRequest,
                             engine: self.engine,
-                            settings: self.settingsProvider(),
-                            sensitiveApps: self.sensitiveAppsProvider(),
+                            settings: settings,
+                            sensitiveApps: sensitiveApps,
                             timeout: self.timeout
                         ) {
+                            preOpenTask?.cancel()
                             let accepted = self.state.withLock { s -> Bool in
                                 guard !s.closed else { return false }
                                 s.localTurnsCompleted += 1
+                                if s.cloudSession != nil {
+                                    s.cloudTurnOffset = s.localTurnsCompleted
+                                }
                                 return true
                             }
                             guard accepted else {
@@ -896,6 +947,7 @@ public final class HybridLocalFastSession: BrainSession, Sendable {
             s.closed = true
             let cloud = s.cloudSession
             s.cloudSession = nil
+            s.openingCloudTask = nil
             let forward = s.telemetryForwardTask
             s.telemetryForwardTask = nil
             return (cloud, forward)
@@ -908,40 +960,47 @@ public final class HybridLocalFastSession: BrainSession, Sendable {
     }
 
     private func ensureCloudSession() async -> (any BrainSession)? {
-        let existing: (closed: Bool, cloud: (any BrainSession)?) = state.withLock {
-            ($0.closed, $0.cloudSession)
-        }
-        if existing.closed { return nil }
-        if let cloud = existing.cloud { return cloud }
-
-        let opened: any BrainSession
-        switch openMode {
-        case .defaultEffort:
-            opened = await fallback.open()
-        case .explicitEffort(let effort):
-            opened = await fallback.open(effort: effort)
-        }
-
-        let resolved: (chosen: (any BrainSession)?, discard: (any BrainSession)?) = state.withLock { s in
-            if s.closed {
-                return (nil, opened)
-            }
-            if let existing = s.cloudSession {
-                return (existing, opened)
-            }
-            s.cloudTurnOffset = s.localTurnsCompleted
-            s.cloudSession = opened
-            let sink = self.telemetrySink
-            s.telemetryForwardTask = Task {
-                for await event in opened.telemetry {
-                    sink.yield(event)
+        let step: (closed: Bool, cloud: (any BrainSession)?, task: Task<(any BrainSession)?, Never>?) = state.withLock { s in
+            if s.closed { return (true, nil, nil) }
+            if let cloud = s.cloudSession { return (false, cloud, nil) }
+            if let existing = s.openingCloudTask { return (false, nil, existing) }
+            let task = Task<(any BrainSession)?, Never> { [self] in
+                let opened: any BrainSession
+                switch self.openMode {
+                case .defaultEffort:
+                    opened = await self.fallback.open()
+                case .explicitEffort(let effort):
+                    opened = await self.fallback.open(effort: effort)
                 }
+
+                let resolved: (chosen: (any BrainSession)?, discard: (any BrainSession)?) = self.state.withLock { s in
+                    s.openingCloudTask = nil
+                    if s.closed {
+                        return (nil, opened)
+                    }
+                    if let existing = s.cloudSession {
+                        return (existing, opened)
+                    }
+                    s.cloudTurnOffset = s.localTurnsCompleted
+                    s.cloudSession = opened
+                    let sink = self.telemetrySink
+                    s.telemetryForwardTask = Task {
+                        for await event in opened.telemetry {
+                            sink.yield(event)
+                        }
+                    }
+                    return (opened, nil)
+                }
+                if let discard = resolved.discard {
+                    await discard.close()
+                }
+                return resolved.chosen
             }
-            return (opened, nil)
+            s.openingCloudTask = task
+            return (false, nil, task)
         }
-        if let discard = resolved.discard {
-            await discard.close()
-        }
-        return resolved.chosen
+        if step.closed { return nil }
+        if let cloud = step.cloud { return cloud }
+        return await step.task?.value
     }
 }

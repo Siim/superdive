@@ -331,6 +331,31 @@ public struct SoundTriggerMatch: Sendable, Equatable {
 /// - Per-rule cooldown (default 3.0 s), preventing overlapping analysis windows from double-firing or falling through
 public struct SoundTriggerEngine: Sendable {
     public static let defaultCooldown: Duration = .seconds(3)
+    /// Shorter cooldown for repeatable non-risky navigation commands (scroll, zoom, next/previous tab or page).
+    /// Still longer than the 750 ms analysis window so overlapping hops from one physical gesture never double-fire.
+    public static let repeatableNavigationCooldown: Duration = .milliseconds(900)
+
+    private static let repeatableNavigationPhrases: Set<String> = [
+        "next tab", "previous tab", "next page", "previous page",
+        "go back", "go forward", "navigate back", "navigate forward",
+        "zoom in", "zoom out", "page up", "page down",
+        "suumi sisse", "suumi välja",
+    ]
+
+    /// True when `command` is a repeatable, non-risky navigation command safe for a snappier cooldown.
+    public static func isRepeatableNavigationCommand(_ command: String) -> Bool {
+        let normalized = Grammar.normalize(command)
+        guard !normalized.isEmpty, !Grammar.isCompound(normalized), !RiskWords.isRisky(command) else {
+            return false
+        }
+        return Grammar.scrollDirection(normalized) != nil || repeatableNavigationPhrases.contains(normalized)
+    }
+
+    /// Returns the effective per-rule cooldown: `min(defaultCooldown, repeatableNavigationCooldown)` for repeatable
+    /// non-risky navigation commands, and `defaultCooldown` for all other rules.
+    public static func effectiveCooldown(for command: String, defaultCooldown: Duration = defaultCooldown) -> Duration {
+        isRepeatableNavigationCommand(command) ? min(defaultCooldown, repeatableNavigationCooldown) : defaultCooldown
+    }
 
     public var isEnabled: Bool
     public var rules: [StandingRule]
@@ -393,8 +418,9 @@ public struct SoundTriggerEngine: Sendable {
         // App-specific rules take precedence over global rules; user list order breaks ties.
         let winner = candidates.first(where: { $0.appFilter != nil }) ?? candidates[0]
 
+        let ruleCooldown = Self.effectiveCooldown(for: winner.trimmedCommand, defaultCooldown: cooldown)
         if let previous = lastFired[winner.id] {
-            if timestamp < previous || timestamp - previous < cooldown {
+            if timestamp < previous || timestamp - previous < ruleCooldown {
                 return nil
             }
         }

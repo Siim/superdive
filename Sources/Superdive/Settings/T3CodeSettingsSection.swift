@@ -62,6 +62,7 @@ struct T3CodeSettingsSection: View {
     let onRefresh: @MainActor () async -> Result<T3CodeSnapshot, any Error>
     let onDisconnect: @MainActor () -> Void
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var pairingInput = ""
     @State private var snapshot: T3CodeSnapshot?
     @State private var busyAction: BusyAction?
@@ -185,38 +186,46 @@ struct T3CodeSettingsSection: View {
         return Label(state.label, systemImage: state.symbol)
             .font(.caption.weight(.medium))
             .foregroundStyle(state.color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .glassEffect(.regular.tint(state.color.opacity(0.16)), in: .capsule)
+            .overlay(
                 Capsule(style: .continuous)
-                    .fill(state.color.opacity(0.14))
+                    .strokeBorder(
+                        state.color.opacity(contrast == .increased ? 0.55 : 0.22),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
             )
             .accessibilityLabel("T3 Code status: \(state.label)")
     }
 
     private var pairingActionsRow: some View {
-        HStack(spacing: 8) {
-            Button("Pair") {
-                pairFromInput()
-            }
-            .disabled(isBusy || parsedInputLink == nil)
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button("Pair") {
+                    pairFromInput()
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(isBusy || parsedInputLink == nil)
 
-            Button {
-                scanAndPair()
-            } label: {
-                Label("Scan QR on Screen", systemImage: "qrcode.viewfinder")
-            }
-            .disabled(isBusy)
+                Button {
+                    scanAndPair()
+                } label: {
+                    Label("Scan QR on Screen", systemImage: "qrcode.viewfinder")
+                }
+                .buttonStyle(.glass)
+                .disabled(isBusy)
 
-            Spacer()
+                Spacer()
 
-            if let busyAction {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(busyAction.label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if let busyAction {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(busyAction.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -253,20 +262,24 @@ struct T3CodeSettingsSection: View {
     }
 
     private var connectionActionsRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                refreshThreads()
-            } label: {
-                Label("Refresh Threads", systemImage: "arrow.clockwise")
-            }
-            .disabled(isBusy || !isPaired)
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    refreshThreads()
+                } label: {
+                    Label("Refresh Threads", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.glass)
+                .disabled(isBusy || !isPaired)
 
-            Spacer()
+                Spacer()
 
-            Button("Disconnect", role: .destructive) {
-                disconnect()
+                Button("Disconnect", role: .destructive) {
+                    disconnect()
+                }
+                .buttonStyle(.glass)
+                .disabled(isBusy || !isPaired)
             }
-            .disabled(isBusy || !isPaired)
         }
     }
 

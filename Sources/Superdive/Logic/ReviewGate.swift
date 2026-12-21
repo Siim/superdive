@@ -23,10 +23,14 @@ final class ReviewGate: ActionGuard, Sendable {
     }
 
     private struct State {
-        /// Requests started, and the newest one whose mode the session may read.
+        /// Requests started (both `confirm` and `allowForeground`), and per-request recorded modes.
         var started = 0
         var asked = 0
         var mode = ConfirmMode.explicit
+        var modes: [Int: ConfirmMode] = [:]
+        /// Maps 1-based `confirm(_:mode:)` sequence index to `(requestNumber, mode)` so `allowForeground`
+        /// requests (even if pre-cancelled before notifying the session) can never desync future `.confirm` reviews.
+        var confirmRequests: [(number: Int, mode: ConfirmMode)] = []
         var pending: Pending?
         var onResolve: (@Sendable (Int) -> Void)?
         var onBringForward: (@Sendable (Int, ForegroundRequest) -> Void)?
@@ -69,6 +73,10 @@ final class ReviewGate: ActionGuard, Sendable {
                     state -> (Pending?, Bool, (@Sendable (Int) -> Void)?, (@Sendable (Int, ForegroundRequest) -> Void)?) in
                     state.asked = number
                     state.mode = mode
+                    state.modes[number] = mode
+                    if bringForward == nil {
+                        state.confirmRequests.append((number: number, mode: mode))
+                    }
                     let stale = state.pending
                     let cancelled = Task.isCancelled
                     state.pending = cancelled ? nil : Pending(number: number, continuation: continuation)
@@ -99,7 +107,20 @@ final class ReviewGate: ActionGuard, Sendable {
 
     /// The mode of the `number`th request (from 1), once the Pilot has asked it. Nil until then.
     func mode(ofRequest number: Int) -> ConfirmMode? {
-        state.withLock { $0.asked >= number ? $0.mode : nil }
+        state.withLock { state in
+            if let recorded = state.modes[number] { return recorded }
+            return state.asked >= number ? state.mode : nil
+        }
+    }
+
+    /// The `(number, mode)` of the `confirmNumber`th `confirm(_:mode:)` call (from 1), unaffected by any interleaved
+    /// `allowForeground` requests (including pre-cancelled ones). Nil until that `confirm` has been asked.
+    func confirmRequest(at confirmNumber: Int) -> (number: Int, mode: ConfirmMode)? {
+        guard confirmNumber >= 1 else { return nil }
+        return state.withLock { state in
+            guard confirmNumber <= state.confirmRequests.count else { return nil }
+            return state.confirmRequests[confirmNumber - 1]
+        }
     }
 
     /// True while a review waits for an answer.

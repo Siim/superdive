@@ -87,8 +87,33 @@ public enum Grammar {
         // Shortcut-only leading words (O(1) direct table hit)
         case "undo", "redo", "copy", "paste", "cut", "save", "new", "close", "reopen",
              "reload", "refresh", "navigate", "previous", "next", "zoom", "reset",
-             "actual", "minimize", "focus":
+             "actual", "minimize", "find", "print", "bold", "italic", "underline",
+             "full", "fullscreen", "toggle", "escape", "enter", "tab", "space",
+             "backspace", "page",
+             "kopeeri", "kleebi", "lõika", "võta", "salvesta", "uus", "sulge",
+             "värskenda", "lae", "suumi", "otsi":
             return commonShortcutTable[text].map(Command.keys)
+
+        case "focus":
+            if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "return":
+            if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
+            if let rest = stripPrefixSlice(textSub, "return to ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
+
+        case "back":
+            if let scroll = scrollDirection(text) { return .scroll(scroll) }
+            if let rest = stripPrefixSlice(textSub, "back to ") {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
+            }
+            return nil
 
         case "select":
             if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
@@ -159,7 +184,16 @@ public enum Grammar {
             }
             return nil
 
-        case "press", "hit", "push":
+        case "press":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                if let chord = chordSlice(rest) { return .keys(chord) }
+                if !looksLikeMalformedChord(rest) {
+                    return target(rest).map { .click(target: $0, kind: .click) }
+                }
+            }
+            return nil
+
+        case "hit", "push":
             if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
                 if let chord = chordSlice(rest) { return .keys(chord) }
                 if rest.hasPrefix("the ") || rest.hasPrefix("on ") {
@@ -212,19 +246,26 @@ public enum Grammar {
             }
             return nil
 
-        case "choose":
+        case "choose", "pick":
             if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
                 return target(rest).map { .click(target: $0, kind: .click) }
             }
             return nil
 
-        case "kliki", "klõpsa", "puuduta", "vali":
+        case "vali":
+            if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
             if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
                 return estonianTarget(rest).map { .click(target: $0, kind: .click) }
             }
             return nil
 
-        case "scroll", "jump", "keri", "skrolli":
+        case "kliki", "klõpsa", "puuduta":
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return estonianTarget(rest).map { .click(target: $0, kind: .click) }
+            }
+            return nil
+
+        case "scroll", "jump", "keri", "skrolli", "top", "bottom", "the":
             return scrollDirection(text).map(Command.scroll)
 
         case "clear", "remove", "hide", "erase", "dismiss":
@@ -237,6 +278,7 @@ public enum Grammar {
             return nil
 
         case "switch":
+            if let shortcut = commonShortcutTable[text] { return .keys(shortcut) }
             if let rest = stripPrefixSlice(textSub, "switch to ") {
                 return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
             }
@@ -280,9 +322,15 @@ public enum Grammar {
             return nil
 
         case "show":
-            if !text.hasPrefix("show me how"),
-               let rest = stripPrefixSlice(textSub, "show me ") {
-                return pointCommand(rest)
+            if text.hasPrefix("show me ") {
+                if !text.hasPrefix("show me how"),
+                   let rest = stripPrefixSlice(textSub, "show me ") {
+                    return pointCommand(rest)
+                }
+                return nil
+            }
+            if let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx) {
+                return matchOpenAppTarget(rest, in: apps).map(Command.openApp)
             }
             return nil
 
@@ -350,6 +398,30 @@ public enum Grammar {
         let text = normalizeSlice(originalSub)
         guard !text.isEmpty, memoryCommand(original: originalSub, normalized: text) == nil else { return false }
         return restyle(text) != nil
+    }
+
+    /// True when `request` parses deterministically as an app-independent fast command (universal shortcut,
+    /// scroll direction, explicit key chord, or clear-drawings phrase) needing no app list, screen grounding, or Brain.
+    public static func isFastCommand(_ request: String) -> Bool {
+        let originalSub = trimWhitespaceAndNewlines(request)
+        guard !originalSub.isEmpty, typedTextSlice(originalSub) == nil else { return false }
+        let text = normalizeSlice(originalSub)
+        guard !text.isEmpty, !isCompound(text), memoryCommand(original: originalSub, normalized: text) == nil else {
+            return false
+        }
+        if commonShortcutTable[text] != nil { return true }
+        if scrollDirection(text) != nil && text != "scroll" { return true }
+        if clearDrawingsPhrases.contains(text) { return true }
+        let textSub = text[...]
+        if let spaceIdx = firstSpaceIndex(in: textSub) {
+            let firstWord = textSub[..<spaceIdx]
+            if (firstWord == "press" || firstWord == "hit" || firstWord == "push" || firstWord == "vajuta"),
+               let rest = stripAfterSpace(textSub, spaceIdx: spaceIdx),
+               chordSlice(rest) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Low-level slice helpers
@@ -727,25 +799,39 @@ public enum Grammar {
                 next = dropASCIIPrefixCaseInsensitive(value, prefix: "superdive, ")
                     ?? dropASCIIPrefixCaseInsensitive(value, prefix: "superdive ")
             case 0x70: // 'p'
-                next = dropASCIIPrefixCaseInsensitive(value, prefix: "please ")
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "please, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "please ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "palun, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "palun ")
             case 0x63: // 'c'
-                if let rest = dropASCIIPrefixCaseInsensitive(value, prefix: "can you ")
+                if let rest = dropASCIIPrefixCaseInsensitive(value, prefix: "can you please ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "could you please ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "can you ")
                     ?? dropASCIIPrefixCaseInsensitive(value, prefix: "could you ") {
                     modal = true
                     next = rest
                 }
             case 0x77: // 'w'
-                if let rest = dropASCIIPrefixCaseInsensitive(value, prefix: "would you ") {
+                if let rest = dropASCIIPrefixCaseInsensitive(value, prefix: "would you please ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "would you ") {
                     modal = true
                     next = rest
                 }
             case 0x67: // 'g'
                 next = dropASCIIPrefixCaseInsensitive(value, prefix: "go ahead and ")
             case 0x6E: // 'n'
-                next = dropASCIIPrefixCaseInsensitive(value, prefix: "now ")
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "now, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "now ")
             case 0x6F: // 'o'
-                next = dropASCIIPrefixCaseInsensitive(value, prefix: "ok ")
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "okay, ")
                     ?? dropASCIIPrefixCaseInsensitive(value, prefix: "okay ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "ok, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "ok ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "okei, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "okei ")
+            case 0x6B: // 'k'
+                next = dropASCIIPrefixCaseInsensitive(value, prefix: "kuule, ")
+                    ?? dropASCIIPrefixCaseInsensitive(value, prefix: "kuule ")
             default:
                 break
             }
@@ -796,12 +882,19 @@ public enum Grammar {
         guard let spaceIdx = firstSpaceIndex(in: text) else { return nil }
         let firstWord = text[..<spaceIdx]
         switch firstWord {
-        case "open", "launch", "start", "ava", "avada", "käivita", "käivitada":
+        case "open", "launch", "start", "focus", "ava", "avada", "käivita", "käivitada":
+            return stripAfterSpace(text, spaceIdx: spaceIdx)
+        case "show":
+            guard !text.hasPrefix("show me ") else { return nil }
             return stripAfterSpace(text, spaceIdx: spaceIdx)
         case "switch":
             return stripPrefixSlice(text, "switch to ")
         case "go":
             return stripPrefixSlice(text, "go to ")
+        case "back":
+            return stripPrefixSlice(text, "back to ")
+        case "return":
+            return stripPrefixSlice(text, "return to ")
         case "bring":
             return stripPrefixSlice(text, "bring up ")
         case "try":
@@ -902,7 +995,8 @@ public enum Grammar {
         typedTextSlice(request[...])
     }
 
-    private static func typedTextSlice(_ request: Substring) -> String? {
+    private static func typedTextSlice(_ rawRequest: Substring) -> String? {
+        let (request, _) = stripLeadingFillersPreservingCaseSlice(rawRequest)
         guard let rawFirst = request.utf8.first else { return nil }
         let first = (rawFirst >= 0x41 && rawFirst <= 0x5A) ? (rawFirst &+ 32) : rawFirst
 
@@ -1294,13 +1388,32 @@ public enum Grammar {
         return KeyChord(parsing: value)
     }
 
+    private static let malformedChordPrefixes: [String] = [
+        "cmd ", "cmd+", "command ", "command+", "ctrl ", "ctrl+", "control+",
+        "opt ", "opt+", "option+", "alt ", "alt+", "shift+",
+        "⌘", "⌃", "⌥", "⇧",
+    ]
+
+    private static func looksLikeMalformedChord(_ rest: Substring) -> Bool {
+        if rest.hasSuffix(" key") || rest.hasSuffix(" keys") || rest.hasSuffix(" shortcut") {
+            return true
+        }
+        return malformedChordPrefixes.contains { rest.hasPrefix($0) }
+    }
+
     private static let scrollDirectionTable: [String: ScrollDirection] = [
         "scroll up": .up, "scroll down": .down, "scroll to the top": .top, "scroll to top": .top,
         "scroll to the bottom": .bottom, "scroll to bottom": .bottom, "scroll all the way up": .top,
-        "scroll all the way down": .bottom, "go to the top": .top, "go to the bottom": .bottom,
-        "jump to the top": .top, "jump to the bottom": .bottom, "scroll the page up": .up,
-        "scroll the page down": .down, "scroll up a bit": .up, "scroll down a bit": .down,
-        "scroll a bit up": .up, "scroll a bit down": .down, "scroll more": .down, "scroll": .down,
+        "scroll all the way down": .bottom, "go to the top": .top, "go to top": .top,
+        "go to the bottom": .bottom, "go to bottom": .bottom,
+        "jump to the top": .top, "jump to top": .top, "jump to the bottom": .bottom, "jump to bottom": .bottom,
+        "scroll the page up": .up, "scroll the page down": .down,
+        "scroll up a bit": .up, "scroll down a bit": .down, "scroll a bit up": .up, "scroll a bit down": .down,
+        "scroll down more": .down, "scroll up more": .up, "scroll more": .down, "scroll": .down,
+        "go up": .up, "go down": .down,
+        "back to top": .top, "back to the top": .top,
+        "top of the page": .top, "the top of the page": .top,
+        "bottom of the page": .bottom, "the bottom of the page": .bottom,
         // Estonian
         "keri alla": .down, "skrolli alla": .down, "keri allapoole": .down, "skrolli allapoole": .down,
         "keri lehte alla": .down, "keri natuke alla": .down, "keri veidi alla": .down,
@@ -1365,8 +1478,48 @@ public enum Grammar {
         "new window": KeyChord(modifiers: [.command], key: "n"),
         "open new window": KeyChord(modifiers: [.command], key: "n"),
         "open a new window": KeyChord(modifiers: [.command], key: "n"),
+        "close window": KeyChord(modifiers: [.command], key: "w"),
+        "close this window": KeyChord(modifiers: [.command], key: "w"),
         "next tab": KeyChord(modifiers: [.control], key: "tab"),
         "previous tab": KeyChord(modifiers: [.control, .shift], key: "tab"),
+        "find": KeyChord(modifiers: [.command], key: "f"),
+        "find on page": KeyChord(modifiers: [.command], key: "f"),
+        "find in page": KeyChord(modifiers: [.command], key: "f"),
+        "open settings": KeyChord(modifiers: [.command], key: ","),
+        "open preferences": KeyChord(modifiers: [.command], key: ","),
+        "print": KeyChord(modifiers: [.command], key: "p"),
+        "bold": KeyChord(modifiers: [.command], key: "b"),
+        "italic": KeyChord(modifiers: [.command], key: "i"),
+        "underline": KeyChord(modifiers: [.command], key: "u"),
+        "full screen": KeyChord(modifiers: [.control, .command], key: "f"),
+        "fullscreen": KeyChord(modifiers: [.control, .command], key: "f"),
+        "toggle fullscreen": KeyChord(modifiers: [.control, .command], key: "f"),
+        "toggle full screen": KeyChord(modifiers: [.control, .command], key: "f"),
+        "next window": KeyChord(modifiers: [.command], key: "`"),
+        "switch window": KeyChord(modifiers: [.command], key: "`"),
+        "escape": KeyChord(key: "escape"),
+        "return": KeyChord(key: "return"),
+        "enter": KeyChord(key: "return"),
+        "tab": KeyChord(key: "tab"),
+        "space": KeyChord(key: "space"),
+        "backspace": KeyChord(key: "delete"),
+        "page up": KeyChord(key: "pageup"),
+        "page down": KeyChord(key: "pagedown"),
+        // Estonian
+        "kopeeri": KeyChord(modifiers: [.command], key: "c"),
+        "kleebi": KeyChord(modifiers: [.command], key: "v"),
+        "lõika": KeyChord(modifiers: [.command], key: "x"),
+        "võta tagasi": KeyChord(modifiers: [.command], key: "z"),
+        "salvesta": KeyChord(modifiers: [.command], key: "s"),
+        "uus vaheleht": KeyChord(modifiers: [.command], key: "t"),
+        "sulge vaheleht": KeyChord(modifiers: [.command], key: "w"),
+        "värskenda": KeyChord(modifiers: [.command], key: "r"),
+        "lae uuesti": KeyChord(modifiers: [.command], key: "r"),
+        "vali kõik": KeyChord(modifiers: [.command], key: "a"),
+        "suumi sisse": KeyChord(modifiers: [.command], key: "="),
+        "suumi välja": KeyChord(modifiers: [.command], key: "-"),
+        "otsi": KeyChord(modifiers: [.command], key: "f"),
+        "sulge aken": KeyChord(modifiers: [.command], key: "w"),
     ]
 
     /// Unambiguous universal macOS shortcuts that need neither Jev nor the Brain (~5 ms fast path).

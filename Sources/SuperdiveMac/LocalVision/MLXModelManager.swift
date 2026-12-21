@@ -62,6 +62,9 @@ public actor MLXModelManager {
     private var loadedContainers: [LoadedEntry] = []
     private var activeDownloads: [String: ActiveDownload] = [:]
     private var inFlightLoads: [String: ActiveLoad] = [:]
+    /// In-memory cache for `isModelDownloaded` (GPU-resident fast path + verified weights path) so
+    /// `ResilientReflexes` avoids recursive `FileManager.enumerator` walks on every reflex.
+    private nonisolated let downloadCache = DownloadStatusCache()
 
     /// Creates a model manager storing checkpoints under `modelsRootURL`.
     ///
@@ -98,10 +101,25 @@ public actor MLXModelManager {
 
     /// Returns `true` only when the local directory exists, has no incomplete-download marker,
     /// contains `config.json`, and contains at least one non-empty `.safetensors` file.
+    /// Fast-paths GPU-resident models (0 syscalls) and cached weights paths (O(1) stat checks, no directory walk).
     public nonisolated func isModelDownloaded(_ modelID: String) -> Bool {
         let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        return Self.hasCompleteModelFiles(in: modelDirectory(for: trimmed))
+        if downloadCache.isLoaded(trimmed) {
+            return true
+        }
+        let directory = modelDirectory(for: trimmed)
+        if let cachedPath = downloadCache.cachedWeightsPath(for: trimmed),
+           Self.verifyCachedModelFiles(in: directory, weightsPath: cachedPath)
+        {
+            return true
+        }
+        if let weightsPath = Self.findCompleteModelWeightsPath(in: directory) {
+            downloadCache.setWeightsPath(weightsPath, for: trimmed)
+            return true
+        }
+        downloadCache.invalidate(trimmed)
+        return false
     }
 
     /// Filters `candidates` to the subset that is completely downloaded on disk.
@@ -261,6 +279,7 @@ public actor MLXModelManager {
         for modelID: String,
         onProgress: (@Sendable (LocalVisionModelProgress) -> Void)? = nil
     ) async throws -> ModelContainer {
+        try Task.checkCancellation()
         let trimmedID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = Self.displayName(for: trimmedID)
 
@@ -294,7 +313,8 @@ public actor MLXModelManager {
         } else {
             // Evict oldest resident model(s) before allocating weights for the new one.
             while loadedContainers.count >= maxLoadedModels {
-                loadedContainers.removeFirst()
+                let evicted = loadedContainers.removeFirst()
+                downloadCache.unmarkLoaded(evicted.modelID)
             }
 
             let taskID = UUID()
@@ -355,15 +375,17 @@ public actor MLXModelManager {
             }
         }
 
-        return try await active.task.value
+        return try await CancellableLoadWaiter().wait(for: active.task)
     }
 
-    /// Preloads `modelID` into GPU memory so the first inference call has no cold-load latency.
+    /// Preloads `modelID` into GPU memory and runs a best-effort 1-token dummy pass so Metal shaders and
+    /// allocator pools are hot before the first live inference call.
     public func warmUp(
         modelID: String,
         onProgress: (@Sendable (LocalVisionModelProgress) -> Void)? = nil
     ) async throws {
-        _ = try await loadContainer(for: modelID, onProgress: onProgress)
+        let container = try await loadContainer(for: modelID, onProgress: onProgress)
+        await Self.warmMetalShaders(container: container)
     }
 
     /// Releases all GPU-resident `ModelContainer` instances and cancels any in-flight loads.
@@ -373,6 +395,7 @@ public actor MLXModelManager {
         }
         inFlightLoads.removeAll()
         loadedContainers.removeAll()
+        downloadCache.clearLoaded()
     }
 
     /// Evicts `modelID` from GPU memory, cancels any active transfer/load, and removes its files from disk.
@@ -388,6 +411,7 @@ public actor MLXModelManager {
             _ = try? await activeLoad.task.value
         }
         loadedContainers.removeAll { $0.modelID == trimmedID }
+        downloadCache.invalidate(trimmedID)
 
         guard !trimmedID.isEmpty else { return }
         let directory = modelDirectory(for: trimmedID)
@@ -418,6 +442,7 @@ public actor MLXModelManager {
         if activeDownloads[modelID]?.id == taskID {
             activeDownloads.removeValue(forKey: modelID)
         }
+        downloadCache.invalidate(modelID)
     }
 
     private func finishLoad(
@@ -434,9 +459,11 @@ public actor MLXModelManager {
         inFlightLoads.removeValue(forKey: modelID)
         loadedContainers.removeAll { $0.modelID == modelID }
         while loadedContainers.count >= maxLoadedModels {
-            loadedContainers.removeFirst()
+            let evicted = loadedContainers.removeFirst()
+            downloadCache.unmarkLoaded(evicted.modelID)
         }
         loadedContainers.append(LoadedEntry(modelID: modelID, container: container))
+        downloadCache.markLoaded(modelID)
 
         broadcaster.send(LocalVisionModelProgress(
             modelID: modelID,
@@ -669,24 +696,71 @@ public actor MLXModelManager {
         )
     }
 
+    private nonisolated static func warmMetalShaders(container: ModelContainer) async {
+        guard !Task.isCancelled else { return }
+        do {
+            try await MLXVisionEngine.gpuGate.acquire()
+            defer { MLXVisionEngine.gpuGate.release() }
+            guard !Task.isCancelled else { return }
+            var parameters = GenerateParameters(maxTokens: 1, temperature: 0)
+            parameters.prefill.stepSize = 2048
+            let session = ChatSession(
+                container,
+                generateParameters: parameters,
+                additionalContext: ["enable_thinking": false]
+            )
+            for try await _ in session.streamDetails(to: "ok", images: []) {
+                break
+            }
+        } catch {
+            // Best-effort warm pass; safe no-op if cancelled or unsupported.
+        }
+    }
+
     private nonisolated static func hasCompleteModelFiles(in directory: URL) -> Bool {
+        findCompleteModelWeightsPath(in: directory) != nil
+    }
+
+    private nonisolated static func verifyCachedModelFiles(in directory: URL, weightsPath: String) -> Bool {
+        let fileManager = FileManager.default
+        let markerPath = directory.appendingPathComponent(incompleteMarkerFilename).path
+        if fileManager.fileExists(atPath: markerPath) {
+            return false
+        }
+        let configPath = directory.appendingPathComponent("config.json").path
+        var configIsDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: configPath, isDirectory: &configIsDir),
+              !configIsDir.boolValue else {
+            return false
+        }
+        let weightsURL = URL(fileURLWithPath: weightsPath)
+        guard let values = try? weightsURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize,
+              size > 0 else {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func findCompleteModelWeightsPath(in directory: URL) -> String? {
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            return false
+            return nil
         }
 
         let markerURL = directory.appendingPathComponent(incompleteMarkerFilename)
         if fileManager.fileExists(atPath: markerURL.path) {
-            return false
+            return nil
         }
 
         let configURL = directory.appendingPathComponent("config.json")
         var configIsDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: configURL.path, isDirectory: &configIsDirectory),
               !configIsDirectory.boolValue else {
-            return false
+            return nil
         }
 
         guard let enumerator = fileManager.enumerator(
@@ -694,7 +768,7 @@ public actor MLXModelManager {
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return false
+            return nil
         }
 
         for case let fileURL as URL in enumerator {
@@ -705,10 +779,10 @@ public actor MLXModelManager {
                   size > 0 else {
                 continue
             }
-            return true
+            return fileURL.path
         }
 
-        return false
+        return nil
     }
 
     private nonisolated static func directoryByteCount(at directory: URL) -> Int64 {
@@ -789,6 +863,101 @@ private struct LocalOnlyDownloader: MLXLMCommon.Downloader {
         progressHandler: @Sendable @escaping (Progress) -> Void
     ) async throws -> URL {
         throw SuperdiveError.refused("Local vision model \(id) isn't downloaded yet.")
+    }
+}
+
+/// Cancellation-responsive bridge around a shared GPU `ModelContainer` load task so Stop/cancel returns
+/// immediately without blocking on multi-GB weight loading.
+private final class CancellableLoadWaiter: Sendable {
+    private struct State: Sendable {
+        var continuation: CheckedContinuation<ModelContainer, any Error>?
+        var result: Result<ModelContainer, any Error>?
+    }
+
+    private let state = Mutex(State())
+
+    func wait(for task: Task<ModelContainer, Error>) async throws -> ModelContainer {
+        try Task.checkCancellation()
+        let bridge = Task<Void, Never> {
+            let result: Result<ModelContainer, any Error>
+            do {
+                result = .success(try await task.value)
+            } catch {
+                result = .failure(error)
+            }
+            self.finish(result)
+        }
+        defer { bridge.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let immediate: Result<ModelContainer, any Error>? = state.withLock { s in
+                    if let done = s.result { return done }
+                    if Task.isCancelled {
+                        s.result = .failure(CancellationError())
+                        return .failure(CancellationError())
+                    }
+                    s.continuation = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(with: immediate)
+                }
+            }
+        } onCancel: {
+            self.finish(.failure(CancellationError()))
+        }
+    }
+
+    private func finish(_ result: Result<ModelContainer, any Error>) {
+        let continuation: CheckedContinuation<ModelContainer, any Error>? = state.withLock { s in
+            guard s.result == nil else { return nil }
+            s.result = result
+            let c = s.continuation
+            s.continuation = nil
+            return c
+        }
+        continuation?.resume(with: result)
+    }
+}
+
+/// Thread-safe in-memory cache of GPU-resident models and verified `.safetensors` file paths.
+private final class DownloadStatusCache: Sendable {
+    private struct State: Sendable {
+        var loadedIDs: Set<String> = []
+        var weightsPathByID: [String: String] = [:]
+    }
+
+    private let state = Mutex(State())
+
+    func isLoaded(_ modelID: String) -> Bool {
+        state.withLock { $0.loadedIDs.contains(modelID) }
+    }
+
+    func markLoaded(_ modelID: String) {
+        state.withLock { _ = $0.loadedIDs.insert(modelID) }
+    }
+
+    func unmarkLoaded(_ modelID: String) {
+        state.withLock { _ = $0.loadedIDs.remove(modelID) }
+    }
+
+    func clearLoaded() {
+        state.withLock { $0.loadedIDs.removeAll() }
+    }
+
+    func cachedWeightsPath(for modelID: String) -> String? {
+        state.withLock { $0.weightsPathByID[modelID] }
+    }
+
+    func setWeightsPath(_ path: String, for modelID: String) {
+        state.withLock { $0.weightsPathByID[modelID] = path }
+    }
+
+    func invalidate(_ modelID: String) {
+        state.withLock { s in
+            s.loadedIDs.remove(modelID)
+            s.weightsPathByID.removeValue(forKey: modelID)
+        }
     }
 }
 

@@ -194,10 +194,12 @@ public actor Ears: Overhearing {
         var output: AsyncStream<TranscriptEvent>.Continuation
         var sender: Task<Void, Never>?
         var tasks: [Task<Void, Never>] = []
-        /// The open socket, nil until speech and again after an idle close.
+        /// The open socket, nil until speech (or preconnect) and again after an idle close.
         var session: (any SpeechSession)?
         /// Made up front, so a missing key fails `listen` instead of the first words. Connected on the first speech.
         var spare: (any SpeechSession)?
+        /// An in-flight pre-connection started in parallel with mic startup when `listen(..., preconnect: true)` is used.
+        var preconnect: Preconnect?
         /// Bumped for every socket, so a closed one's late events and end are ignored.
         var sessionToken = 0
         var lastSent: ContinuousClock.Instant?
@@ -249,6 +251,14 @@ public actor Ears: Overhearing {
         var speechSince: ContinuousClock.Instant?
     }
 
+    /// An in-flight pre-connection started alongside `microphone.start()` so the Scribe TLS+WebSocket handshake
+    /// overlaps mic startup instead of waiting for the first audio chunk.
+    private struct Preconnect {
+        var session: any SpeechSession
+        var resultTask: Task<(any Error)?, Never>
+        var task: Task<Void, Never>
+    }
+
     /// Where a socket was lost: in gate stretch `stretch`, at chunk `at`.
     struct LostSpeech: Equatable {
         var stretch: Int
@@ -263,16 +273,18 @@ public actor Ears: Overhearing {
     static let lostLimitChunks = 125
 
     /// Opens the microphone and streams what the user says, for as long as it stays open. A second call replaces the
-    /// first. Only speech is sent: a Scribe socket opens on the first words and after an idle close (`.started` each
-    /// time). The stream finishes when listening stops: `stopListening()`, the source ending (after its last words are
-    /// committed), an error only the user can fix (a rejected key, no quota), or the caller dropping or cancelling the
-    /// stream (which also stops listening). A socket that fails or drops otherwise (or reconnects by itself, which counts
-    /// as a drop) is reported as `.error` and opened again on the next utterance; the rest of what was being said when
-    /// it was lost is dropped, up to a pause where Scribe would end the turn and for at most 5 s, so a new socket never
-    /// commits half of it and speech that holds the gate open can't keep the mic deaf. A key removed meanwhile ends
-    /// listening, with `listenFailure` saying so.
+    /// first. When `preconnect` is false (default), a Scribe socket opens lazily on the first words and after an idle
+    /// close (`.started` each time). When `preconnect` is true (Push-to-Talk and initial Open-Mic start), the first
+    /// Scribe WebSocket handshake starts in parallel with microphone startup so the 150–400 ms TLS+WS connect finishes
+    /// before the user finishes their first syllable. The stream finishes when listening stops: `stopListening()`, the
+    /// source ending (after its last words are committed), an error only the user can fix (a rejected key, no quota), or
+    /// the caller dropping or cancelling the stream (which also stops listening). A socket that fails or drops otherwise
+    /// (or reconnects by itself, which counts as a drop) is reported as `.error` and opened again on the next utterance;
+    /// the rest of what was being said when it was lost is dropped, up to a pause where Scribe would end the turn and
+    /// for at most 5 s, so a new socket never commits half of it and speech that holds the gate open can't keep the mic
+    /// deaf. A key removed meanwhile ends listening, with `listenFailure` saying so.
     /// Throws `SuperdiveError.permission("Microphone")` or `.missingKey`.
-    public func listen(keyterms: [String] = []) async throws -> AsyncStream<TranscriptEvent> {
+    public func listen(keyterms: [String] = [], preconnect: Bool = false) async throws -> AsyncStream<TranscriptEvent> {
         // Claimed before the session this replaces is closed: a stop that comes meanwhile (mute, the screen locking)
         // cancels this listen too.
         listenGeneration += 1
@@ -288,9 +300,20 @@ public actor Ears: Overhearing {
             throw CancellationError()
         }
 
+        let preconnectStarted = ContinuousClock.now
+        let preconnectResultTask: Task<(any Error)?, Never>? = preconnect ? Task {
+            do {
+                try await spare.connect()
+                return nil
+            } catch {
+                return error
+            }
+        } : nil
+
         if let source = microphone as? any SoundAnalyzingAudioSource {
             await source.setSoundAnalysisEnabled(soundAnalysisEnabled)
             guard listenGeneration == id else {
+                preconnectResultTask?.cancel()
                 await spare.close()
                 throw CancellationError()
             }
@@ -300,19 +323,35 @@ public actor Ears: Overhearing {
         do {
             capture = try await microphone.start()
         } catch {
+            preconnectResultTask?.cancel()
             await spare.close()
             await releaseMicrophone(startedBy: id)
             throw error
         }
         // Stopped while the microphone was opening (the first-use permission prompt can take a while): close it again.
         guard listenGeneration == id else {
+            preconnectResultTask?.cancel()
             await spare.close()
             await releaseMicrophone(startedBy: id)
             throw CancellationError()
         }
 
         let (stream, output) = AsyncStream.makeStream(of: TranscriptEvent.self, bufferingPolicy: .unbounded)
-        listening = Listening(id: id, config: config, output: output, spare: spare, marks: capture.marks)
+        listening = Listening(id: id, config: config, output: output, spare: preconnect ? nil : spare,
+                              marks: capture.marks)
+        if let preconnectResultTask {
+            let initialKeyterms = config.keyterms
+            let adoption = Task {
+                await self.adoptPreconnected(
+                    session: spare,
+                    resultTask: preconnectResultTask,
+                    started: preconnectStarted,
+                    initialKeyterms: initialKeyterms,
+                    id: id
+                )
+            }
+            listening?.preconnect = Preconnect(session: spare, resultTask: preconnectResultTask, task: adoption)
+        }
         // One chunk at a time: while a socket opens, later chunks wait in the capture's stream and go out in a burst.
         // Each is numbered as the capture's marks count them.
         let sender = Task {
@@ -553,6 +592,13 @@ public actor Ears: Overhearing {
     private func micSession(id: Int, index: Int) async -> (any SpeechSession)? {
         guard let current = listening, current.id == id else { return nil }
         if let session = current.session { return session }
+        if let preconnect = current.preconnect {
+            await preconnect.task.value
+            guard let after = listening, after.id == id else { return nil }
+            if let session = after.session { return session }
+            loseStretch(of: index)
+            return nil
+        }
         if let retryAfter = current.retryAfter, now() < retryAfter {
             loseStretch(of: index)
             return nil
@@ -574,6 +620,41 @@ public actor Ears: Overhearing {
             connectFailed(error, id: id)
             return nil
         }
+        guard listening?.id == id else {
+            await session.close()
+            return nil
+        }
+        return await installMicSession(session, started: started, initialKeyterms: initialKeyterms, id: id)
+    }
+
+    private func adoptPreconnected(
+        session: any SpeechSession,
+        resultTask: Task<(any Error)?, Never>,
+        started: ContinuousClock.Instant,
+        initialKeyterms: [String],
+        id: Int
+    ) async {
+        let connectError = await resultTask.value
+        if listening?.id == id {
+            listening?.preconnect = nil
+        }
+        guard let current = listening, current.id == id, !current.stopping else {
+            await session.close()
+            return
+        }
+        if let connectError {
+            connectFailed(connectError, id: id)
+            return
+        }
+        _ = await installMicSession(session, started: started, initialKeyterms: initialKeyterms, id: id)
+    }
+
+    private func installMicSession(
+        _ session: any SpeechSession,
+        started: ContinuousClock.Instant,
+        initialKeyterms: [String],
+        id: Int
+    ) async -> (any SpeechSession)? {
         guard listening?.id == id else {
             await session.close()
             return nil
@@ -881,6 +962,9 @@ public actor Ears: Overhearing {
         current.output.finish()
         activitySink.yield(.off)
         // A socket still opening isn't here: it sees the session gone once it has opened, and closes itself.
+        current.preconnect?.resultTask.cancel()
+        current.preconnect?.task.cancel()
+        await current.preconnect?.session.close()
         await current.session?.close()
         await current.spare?.close()
     }

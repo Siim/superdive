@@ -2,9 +2,14 @@ import CoreImage
 import Foundation
 import MLXLMCommon
 import SuperdiveCore
+import Synchronization
 
 /// Native Apple Silicon local VLM inference engine backed by `MLXModelManager` and `MLXLMCommon.ChatSession`.
 public final class MLXVisionEngine: LocalVisionEngine, Sendable {
+    /// Process-wide FIFO gate serializing MLX Metal GPU passes so concurrent router/reflex/warm-up tasks never
+    /// thrash unified GPU memory or Metal command buffers.
+    static let gpuGate = MLXInferenceGate()
+
     public let manager: MLXModelManager
 
     public init(manager: MLXModelManager = MLXModelManager()) {
@@ -23,7 +28,9 @@ public final class MLXVisionEngine: LocalVisionEngine, Sendable {
         maxTokens: Int,
         temperature: Float
     ) async throws -> LocalVisionOutput {
+        try Task.checkCancellation()
         let container = try await manager.loadContainer(for: modelID)
+        try Task.checkCancellation()
 
         let inputImage: MLXLMCommon.UserInput.Image?
         if let frame = image {
@@ -36,6 +43,10 @@ public final class MLXVisionEngine: LocalVisionEngine, Sendable {
         } else {
             inputImage = nil
         }
+
+        try await Self.gpuGate.acquire()
+        defer { Self.gpuGate.release() }
+        try Task.checkCancellation()
 
         let trimmedSystem = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let instructions: String? = trimmedSystem.isEmpty ? nil : systemPrompt
@@ -69,6 +80,7 @@ public final class MLXVisionEngine: LocalVisionEngine, Sendable {
         var jsonTracker = StreamingJSONObjectTracker()
 
         for try await event in session.streamDetails(to: userPrompt, images: images) {
+            try Task.checkCancellation()
             switch event {
             case .chunk(let piece):
                 response.append(piece)
@@ -85,6 +97,7 @@ public final class MLXVisionEngine: LocalVisionEngine, Sendable {
                 break
             }
         }
+        try Task.checkCancellation()
         let elapsed = clock.now - started
 
         return LocalVisionOutput(
@@ -93,6 +106,69 @@ public final class MLXVisionEngine: LocalVisionEngine, Sendable {
             promptTokens: promptTokens,
             completionTokens: completionTokens > 0 ? completionTokens : max(1, response.count / 4)
         )
+    }
+}
+
+/// Cancellation-aware FIFO async mutex that serializes Metal GPU inference passes.
+final class MLXInferenceGate: Sendable {
+    private struct Waiter: Sendable {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private struct State: Sendable {
+        var locked = false
+        var waiters: [Waiter] = []
+    }
+
+    private let state = Mutex(State())
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                enum Action {
+                    case acquired
+                    case cancelled
+                    case queued
+                }
+                let action: Action = state.withLock { s in
+                    if Task.isCancelled { return .cancelled }
+                    if !s.locked {
+                        s.locked = true
+                        return .acquired
+                    }
+                    s.waiters.append(Waiter(id: waiterID, continuation: continuation))
+                    return .queued
+                }
+                switch action {
+                case .acquired:
+                    continuation.resume()
+                case .cancelled:
+                    continuation.resume(throwing: CancellationError())
+                case .queued:
+                    break
+                }
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, any Error>? = state.withLock { s in
+                guard let idx = s.waiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                return s.waiters.remove(at: idx).continuation
+            }
+            cancelled?.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        let next: CheckedContinuation<Void, any Error>? = state.withLock { s in
+            if !s.waiters.isEmpty {
+                return s.waiters.removeFirst().continuation
+            }
+            s.locked = false
+            return nil
+        }
+        next?.resume()
     }
 }
 

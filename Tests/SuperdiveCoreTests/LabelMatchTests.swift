@@ -244,4 +244,42 @@ import Testing
         let candidates = [(element: element(0, x: 500), score: 1.0), (element: element(1, x: 0), score: 0.6)]
         #expect(LabelMatch.rank(candidates, near: near).map(\.id) == [1, 0])
     }
+
+    @Test func stripsTrailingRoleWordsOnlyWhenOtherContentWordsRemain() {
+        let strippedCases: [(target: String, label: String, expectedContent: Set<String>)] = [
+            ("the Settings tab", "Settings", ["settings"]),
+            ("the Sign In link", "Sign In", ["sign", "in"]),
+            ("the Search field", "Search", ["search"]),
+            ("the Email input field", "Email", ["email"]),
+            ("the Remember Me checkbox", "Remember Me", ["remember", "me"]),
+            ("the Dark Mode toggle", "Dark Mode", ["dark", "mode"]),
+            ("the Notifications switch", "Notifications", ["notifications"]),
+            ("the Search box", "Search", ["search"]),
+            ("the English option", "English", ["english"]),
+            ("the Inbox row", "Inbox", ["inbox"]),
+            ("the Volume control", "Sound", ["sound"]),
+            ("the Search bar", "Search", ["search"]),
+        ]
+        for item in strippedCases {
+            let match = LabelMatch(item.target)
+            #expect(match.content == item.expectedContent, "\(item.target)")
+            #expect(abs(match.score(label: item.label) - 1.0) < 0.0001, "\(item.target) ← \(item.label)")
+        }
+
+        // Literal role-word controls stay intact when no other non-filler content word precedes them.
+        #expect(LabelMatch("the Tab button").content == ["tab"])
+        #expect(abs(LabelMatch("the Tab button").score(label: "Tab") - 1.0) < 0.0001)
+        #expect(LabelMatch("Link").content == ["link"])
+        #expect(abs(LabelMatch("Link").score(label: "Link") - 1.0) < 0.0001)
+        #expect(LabelMatch("the Tab").content == ["tab"])
+        #expect(abs(LabelMatch("the Tab").score(label: "Tab") - 1.0) < 0.0001)
+
+        // Leading or non-trailing role words remain content ("Control Center", "New Tab button", "Toggle Sidebar button").
+        #expect(LabelMatch("the Control Center icon").content == ["control", "center"])
+        #expect(abs(LabelMatch("the Control Center icon").score(label: "Control") - 0.75) < 0.0001)
+        #expect(LabelMatch("the New Tab button").content == ["new", "tab"])
+        #expect(abs(LabelMatch("the New Tab button").score(label: "New") - 0.75) < 0.0001)
+        #expect(abs(LabelMatch("the New Tab button").score(label: "New Tab") - 1.0) < 0.0001)
+        #expect(LabelMatch("the Toggle Sidebar button").content == ["toggle", "sidebar"])
+    }
 }

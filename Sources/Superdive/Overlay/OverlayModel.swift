@@ -18,8 +18,10 @@ final class OverlayModel {
         var id: Int
         var rect: CGRect
         var label: String?
-        /// False while it fades out (120 ms).
+        /// False while it fades out (120 ms, or 240 ms after click confirmation).
         var shown: Bool
+        /// True when the action on this target finishes (`.stepFinished`), driving a confirmation ripple.
+        var confirmed: Bool = false
     }
 
     struct Annotation: Equatable, Sendable {
@@ -124,6 +126,7 @@ final class OverlayModel {
     @ObservationIgnored var postSpeechSubtitleAutoHide: Duration = OverlayModel.defaultPostSpeechAutoHide
 
     static let fade: Duration = .milliseconds(120)
+    static let confirmFade: Duration = .milliseconds(240)
     static let defaultPostSpeechAutoHide: Duration = .milliseconds(2400)
     /// 10 Hz refresh while a background overlay element is shown, so dragging a covering window updates within 100 ms.
     static let defaultRefreshInterval: Duration = .milliseconds(100)
@@ -172,7 +175,13 @@ final class OverlayModel {
         case .clearDrawings:
             clearDrawings()
             fadeAnnotation()
-        case .stepFinished, .confirmWithdrawn:
+        case .stepFinished:
+            confirmAndFadeTarget()
+            if var cursor = agentCursor, cursor.shown, cursor.gesture == .type {
+                cursor.gesture = .move
+                agentCursor = cursor
+            }
+        case .confirmWithdrawn:
             fadeTarget()
             if var cursor = agentCursor, cursor.shown, cursor.gesture == .type {
                 cursor.gesture = .move
@@ -479,6 +488,23 @@ final class OverlayModel {
         target = Target(id: nextID, rect: rect, label: label, shown: true)
         // In background mode, the HUD counts as an occluder and stays put rather than jumping aside.
         if venue.target == nil { onTarget(rect) }
+    }
+
+    private func confirmAndFadeTarget() {
+        guard var current = target, current.shown else { return }
+        current.confirmed = true
+        current.shown = false
+        target = current
+        syncRefreshLoop()
+        let id = current.id
+        cancelTargetTask()
+        targetTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.confirmFade)
+            guard !Task.isCancelled, let self, self.target?.id == id else { return }
+            self.target = nil
+            self.targetTask = nil
+            self.syncRefreshLoop()
+        }
     }
 
     private func fadeTarget() {

@@ -1022,6 +1022,69 @@ public enum SafetyRules {
         return false
     }
 
+    /// Pure local non-commerce utility bundle IDs that cannot host web/in-app payment checkout pages.
+    /// Explicit payment controls (`isPaymentControl`) and checkout window titles still catch any payment button.
+    private static let nonPaymentPageBundleIDs: Set<String> = [
+        "com.apple.notes",
+        "com.apple.finder",
+        "com.apple.calculator",
+        "com.apple.textedit",
+        "com.apple.preview",
+        "com.apple.terminal",
+        "com.apple.dt.xcode",
+        "com.apple.ical",
+        "com.apple.reminders",
+        "com.apple.addressbook",
+        "com.apple.clock",
+        "com.apple.music",
+        "com.apple.photos",
+        "com.apple.dictionary",
+        "com.apple.activitymonitor",
+        "com.apple.console",
+        "com.apple.stickies",
+        "com.apple.fontbook",
+        "com.apple.scripteditor2",
+        "com.apple.grapher",
+        "com.apple.digitalcolormeter",
+        "com.apple.quicktimeplayerx",
+        "com.apple.voicememos",
+        "com.apple.chess",
+        "com.apple.freeform",
+        "com.apple.iwork.pages",
+        "com.apple.iwork.numbers",
+        "com.apple.iwork.keynote",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm",
+    ]
+
+    /// Fallback display names (used only when `app.bundleID == nil`) for pure local non-commerce utilities.
+    private static let nonPaymentPageNames: Set<String> = [
+        "notes", "finder", "calculator", "textedit", "preview", "terminal", "xcode",
+        "calendar", "reminders", "contacts", "clock", "music", "photos", "dictionary",
+        "activity monitor", "console",
+    ]
+
+    /// Whether `app` could reasonably host a payment or checkout page (browsers, Electron/WebView hosts, App Store,
+    /// System Settings, unknown apps, or payment/commerce apps). Returns `false` only for pure local non-commerce
+    /// utilities (Notes, Finder, Calculator, TextEdit, Preview, Terminal, Xcode, Calendar, Reminders, Contacts, Clock,
+    /// Music, Photos, Dictionary, Activity Monitor, Console) so Return/Space/Continue there avoids an 80 ms AX walk.
+    public static func canHostPaymentPage(app: AppInfo) -> Bool {
+        if SendApps.isBrowser(app.name) { return true }
+        if let bundleID = normalizedBundleID(app.bundleID) {
+            if nonPaymentPageBundleIDs.contains(bundleID) { return false }
+            for base in nonPaymentPageBundleIDs where matchesBundleOrHelper(bundleID, base: base) {
+                return false
+            }
+            return true
+        }
+        let cleanName = app.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanName.isEmpty else { return true }
+        return !nonPaymentPageNames.contains(cleanName)
+    }
+
     /// Whether the current window and visible elements look like a payment or checkout page.
     /// Mail and messaging apps are excluded so an email titled "Payment" isn't mistaken for a checkout page;
     /// an explicit payment button inside them is still caught by `isPaymentControl`.

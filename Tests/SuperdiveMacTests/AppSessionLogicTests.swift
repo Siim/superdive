@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import SuperdiveCore
-import SuperdiveMac
+@testable import SuperdiveMac
 import Synchronization
 import Testing
 
@@ -845,8 +845,7 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
 
         let session = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
         let mute = try #require(session.body(of: "func setMicMuted(_ muted: Bool)"))
-        // Muting the open mic pauses listening without wiping recent-task context.
-        #expect(!mute.contains("recentLifecycle.micMuted()"))
+        #expect(mute.contains("recentLifecycle.micMuted()"))
         let userForget = try #require(session.body(of: "func forgetRecentTasks(confirm: Bool)"))
         #expect(userForget.contains("recentLifecycle.forgetByUser()"))
         #expect(userForget.contains("HUDCopy.forgotRecentTasks"))
@@ -887,5 +886,284 @@ private struct LifecycleNoOpKeyTransport: KeyTestTransport {
         #expect(reloaded.pilot.maxSteps == 25)
         #expect(reloaded.pilot.maxTurns == 6)
         #expect(reloaded.pilot.maxReplans == 2)
+    }
+}
+
+// MARK: - Wave-2B Regression Tests
+
+private actor ControlledSelfSpeakingMic: SelfSpeakingAwareAudioSource {
+    private(set) var selfSpeakingHistory: [Bool] = []
+    private var chunks: AsyncStream<Data>.Continuation?
+
+    func start() async throws -> AudioCapture {
+        stop()
+        let (stream, cont) = AsyncStream.makeStream(of: Data.self)
+        let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        levelSink.finish()
+        chunks = cont
+        return AudioCapture(chunks: stream, levels: levels)
+    }
+
+    func stop() {
+        chunks?.finish()
+        chunks = nil
+    }
+
+    func setSelfSpeaking(_ active: Bool) async {
+        selfSpeakingHistory.append(active)
+    }
+}
+
+private actor NoOpSpeechSession: SpeechSession {
+    nonisolated let events: AsyncStream<TranscriptEvent>
+    private let continuation: AsyncStream<TranscriptEvent>.Continuation
+    init() {
+        (events, continuation) = AsyncStream.makeStream(of: TranscriptEvent.self)
+    }
+    func connect() async throws { continuation.yield(.started) }
+    func send(pcm: Data) async {}
+    func commit() async {}
+    func close() async { continuation.finish() }
+}
+
+private final class StubTTSTransport: TTSStreamTransport {
+    private let statusCode: Mutex<Int>
+    init(statusCode: Int = 200) {
+        self.statusCode = Mutex(statusCode)
+    }
+    func setStatusCode(_ code: Int) { statusCode.withLock { $0 = code } }
+    func stream(_ request: URLRequest) async throws -> TTSResponseStream {
+        let code = statusCode.withLock { $0 }
+        let (chunks, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()
+        if (200..<300).contains(code) {
+            continuation.yield(Data(repeating: 1, count: 4800))
+        }
+        continuation.finish()
+        return TTSResponseStream(statusCode: code, chunks: chunks)
+    }
+}
+
+private actor HeldSpeechAudioSink: SpeechAudioSink {
+    private(set) var starts = 0
+    private(set) var stops = 0
+    private var generation = 0
+    private var finishWaiter: (generation: Int, continuation: CheckedContinuation<Void, Never>)?
+
+    func startPCMStream(sampleRate: Double) async throws {
+        release()
+        generation += 1
+        starts += 1
+    }
+
+    func enqueuePCM(_ data: Data) async throws {}
+
+    func finishPCMStream() async {
+        let gen = generation
+        guard !Task.isCancelled else { return }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || self.generation != gen {
+                    continuation.resume()
+                    return
+                }
+                finishWaiter = (gen, continuation)
+            }
+        } onCancel: {
+            Task { await self.release(generation: gen) }
+        }
+    }
+
+    func playMP3(_ data: Data) async throws {}
+
+    func stop() async {
+        stops += 1
+        release()
+    }
+
+    func release(generation target: Int? = nil) {
+        guard let pending = finishWaiter, target == nil || pending.generation == target else { return }
+        finishWaiter = nil
+        pending.continuation.resume()
+    }
+}
+
+private final class AtomicScanCounter: Sendable {
+    private let storage = Mutex(0)
+    var value: Int { storage.withLock { $0 } }
+    func increment() -> Int {
+        storage.withLock { count in
+            count += 1
+            return count
+        }
+    }
+}
+
+@MainActor
+@Suite struct Wave2BSessionRegressionTests {
+    private func waitOnMain(_ condition: () async -> Bool) async -> Bool {
+        for _ in 0..<250 {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await condition()
+    }
+
+    @Test func stopSpeakingClearsSelfSpeakingRecordsEchoTailAndStaleFalseNeverClobbersNewerReply() async throws {
+        let suite = "superdive.tests.wave2b.tts.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = SettingsStore(defaults: defaults)
+        settings.app.voiceReply.enabled = true
+        let secrets = LifecycleMemorySecrets()
+        try secrets.write("el-test-key-0123456789", account: KeyKind.elevenLabs.account)
+        let keys = KeyStore(secrets: secrets, environment: [:], devFiles: [], transport: LifecycleNoOpKeyTransport())
+
+        let mic = ControlledSelfSpeakingMic()
+        let ears = Ears(microphone: mic, computer: ControlledSelfSpeakingMic()) { _ in NoOpSpeechSession() }
+        let transport = StubTTSTransport(statusCode: 200)
+        let sink = HeldSpeechAudioSink()
+        let speaker = ElevenLabsSpeaker(transport: transport, sink: sink)
+        let overlay = OverlayModel()
+
+        let controller = LiveSessionController(
+            settings: settings,
+            keys: keys,
+            speaker: speaker,
+            ears: ears
+        )
+        controller.overlay = overlay
+
+        // 1. Start speaking reply 1 and wait until active playback starts.
+        overlay.showSubtitle("First spoken reply.", kind: .reply, speaking: true)
+        controller.speakReply("First spoken reply.")
+        #expect(await waitOnMain { controller.isSpeakingReply })
+        #expect(controller.activeSpokenReply == "First spoken reply.")
+        #expect(await waitOnMain { await mic.selfSpeakingHistory.last == true })
+
+        // 2. stopSpeaking() MUST clear selfSpeaking(false), record lastSpokenReplyEndedAt, and clear activeSpokenReply.
+        controller.stopSpeaking()
+        #expect(!controller.isSpeakingReply)
+        #expect(controller.activeSpokenReply == nil)
+        #expect(controller.lastSpokenReplyEndedAt != nil, "echo tail timestamp must be set when stopping active speech")
+        #expect(overlay.subtitle?.speaking == false)
+        #expect(await waitOnMain { await mic.selfSpeakingHistory.last == false },
+                "stopSpeaking() must always clear ears.setSelfSpeaking(false)")
+
+        // 3. Starting reply 2 while reply 1 is playing: reply 1's teardown false callback must NEVER clobber reply 2.
+        overlay.showSubtitle("Reply one.", kind: .reply, speaking: true)
+        controller.speakReply("Reply one.")
+        #expect(await waitOnMain { controller.isSpeakingReply })
+
+        overlay.showSubtitle("Reply two.", kind: .reply, speaking: true)
+        controller.speakReply("Reply two.")
+        #expect(await waitOnMain { controller.isSpeakingReply && controller.activeSpokenReply == "Reply two." })
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(controller.isSpeakingReply, "stale false callback from Reply one must not clobber Reply two")
+        #expect(controller.activeSpokenReply == "Reply two.")
+        #expect(overlay.subtitle?.speaking == true)
+
+        // Release reply 2 cleanly and verify normal completion fallback clears speaking state.
+        await sink.release()
+        #expect(await waitOnMain { !controller.isSpeakingReply && controller.activeSpokenReply == nil })
+        #expect(await waitOnMain { await mic.selfSpeakingHistory.last == false })
+
+        // 4. Failed TTS (HTTP 500, never emits onSpeakingChanged(true)): completion fallback clears subtitle speaking.
+        transport.setStatusCode(500)
+        overlay.showSubtitle("Offline reply.", kind: .reply, speaking: true)
+        controller.speakReply("Offline reply.")
+        #expect(await waitOnMain { controller.activeSpokenReply == nil && overlay.subtitle?.speaking == false })
+    }
+
+    @Test func preparePilotSetupRetainsCustomTextStyle() throws {
+        let customStyle = OnScreenTextStyle(textColor: .yellow, backgroundColor: .black, fontSize: 22)
+        var app = AppPreferences()
+        app.textStyle = customStyle
+        app.customInstructions = "Use Apple Mail"
+
+        let setup = LiveSessionController.makePilotSetup(service: ServiceSettings(), pilot: PilotSettings(), app: app)
+        #expect(setup.textStyle == customStyle)
+        #expect(setup.instructions == "Use Apple Mail")
+
+        let source = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
+        let prepareBody = try #require(source.body(of: "private func prepare("))
+        #expect(prepareBody.contains("makePilotSetup(") || prepareBody.contains("textStyle: settings.app.textStyle"))
+    }
+
+    @Test func reviewGateAndSessionRelayStayInSyncAfterAllowForeground() async {
+        let gate = ReviewGate()
+        var relay = SessionRelay()
+        relay.runStarted()
+
+        let rightClick = Step(kind: .rightClick, target: "the item")
+        let send = Step(kind: .click, target: "the Send button", risky: true)
+
+        // 1. Background bring-forward prompt increments ReviewGate.started without emitting `.confirm`.
+        let fgTask = Task { await gate.allowForeground(rightClick, app: "Finder", reason: "needs focus") }
+        #expect(await waitOnMain { gate.isPending(request: 1) })
+        relay.foregroundAsked()
+        #expect(relay.reviews == 1)
+        #expect(relay.confirms == 0)
+        gate.answer(true, request: 1)
+        #expect(await fgTask.value)
+
+        // 2. A pre-cancelled allowForeground still increments ReviewGate.started without invoking onBringForward.
+        let cancelledFg = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await gate.allowForeground(rightClick, app: "Finder", reason: "cancelled")
+        }
+        #expect(await cancelledFg.value == false)
+
+        // 3. Next normal `.confirm` review MUST resolve its exact gate request number (3) and countdown mode without hanging.
+        let passed = relay.passes(.confirm(send))
+        #expect(passed)
+        #expect(relay.confirms == 1)
+        let confirmIndex = relay.confirms
+        let confirmTask = Task { await gate.confirm(send, mode: .countdown(.seconds(5))) }
+        #expect(await waitOnMain { gate.confirmRequest(at: confirmIndex) != nil })
+        let entry = gate.confirmRequest(at: confirmIndex)
+        #expect(entry?.number == 3)
+        #expect(entry?.mode == .countdown(.seconds(5)))
+        #expect(gate.isPending(request: 3))
+        gate.answer(true, request: 3)
+        #expect(await confirmTask.value)
+    }
+
+    @Test func installedAppsStaleWhileRevalidateReturnsImmediatelyAfterTTLExpiry() async {
+        let scanCount = AtomicScanCounter()
+        let scan2Completed = AtomicScanCounter()
+        let releaseSecondScan = DispatchSemaphore(value: 0)
+        defer { releaseSecondScan.signal() }
+
+        let catalog = InstalledApps(limit: 50, ttl: .milliseconds(80)) { _ in
+            let count = scanCount.increment()
+            if count == 1 {
+                return (["Safari", "Notes"], [:])
+            }
+            _ = releaseSecondScan.wait(timeout: .now() + 5.0)
+            _ = scan2Completed.increment()
+            return (["Safari", "Notes", "Mail"], [:])
+        }
+
+        // Cold read blocks on scan 1 and populates cache.
+        let initial = await catalog.appNames()
+        #expect(initial == ["Safari", "Notes"])
+        #expect(scanCount.value == 1)
+
+        // Wait for TTL to expire.
+        try? await Task.sleep(for: .milliseconds(100))
+
+        // Post-TTL read MUST return cached snapshot while scan 2 is still blocked on `releaseSecondScan`.
+        let stale = await catalog.appNames()
+        #expect(stale == ["Safari", "Notes"])
+        #expect(scan2Completed.value == 0, "stale-while-revalidate must return before background rescan completes")
+
+        // Release background scan 2 and verify cache updates asynchronously.
+        releaseSecondScan.signal()
+        let refreshed = await waitOnMain {
+            await catalog.appNames() == ["Safari", "Notes", "Mail"]
+        }
+        #expect(refreshed)
+        #expect(scanCount.value >= 2)
     }
 }

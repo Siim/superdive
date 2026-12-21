@@ -81,6 +81,65 @@ import Testing
         #expect(HUDPlacement.covers(hud: hud, target: CGRect(x: 800, y: 150, width: 40, height: 20))) // within 8 pt
         #expect(!HUDPlacement.covers(hud: hud, target: CGRect(x: 800, y: 400, width: 40, height: 20)))
     }
+
+    @Test func panelPositionRoundTripsUpperHalfAndGrowsDownward() {
+        // Upper half (midY = 820 >= visible.midY = 580): pins maxY so cards grow downward.
+        let dragged = CGRect(x: 240, y: 800, width: 340, height: 40)
+        let position = PanelPosition.from(frame: dragged, in: visible)
+        #expect(position.edge == .top)
+        let restored = position.frame(size: dragged.size, in: visible)
+        #expect(abs(restored.minX - dragged.minX) < 0.001)
+        #expect(abs(restored.minY - dragged.minY) < 0.001)
+
+        let card = position.frame(size: CGSize(width: 400, height: 260), in: visible)
+        #expect(abs(card.maxY - dragged.maxY) < 0.001, "upper-half card stays pinned at dragged maxY and grows downward")
+        #expect(abs(card.midX - dragged.midX) < 0.001, "horizontal centre stays put across resize")
+    }
+
+    @Test func panelPositionRoundTripsLowerHalfAndGrowsUpward() {
+        // Lower half (midY = 220 < visible.midY = 580): pins minY so cards grow upward.
+        let dragged = CGRect(x: 980, y: 200, width: 340, height: 40)
+        let position = PanelPosition.from(frame: dragged, in: visible)
+        #expect(position.edge == .bottom)
+        let restored = position.frame(size: dragged.size, in: visible)
+        #expect(abs(restored.minX - dragged.minX) < 0.001)
+        #expect(abs(restored.minY - dragged.minY) < 0.001)
+
+        let card = position.frame(size: CGSize(width: 400, height: 260), in: visible)
+        #expect(abs(card.minY - dragged.minY) < 0.001, "lower-half card stays pinned at dragged minY and grows upward")
+        #expect(abs(card.midX - dragged.midX) < 0.001)
+    }
+
+    @Test func panelPositionClampsOffScreenFramesInsideSafeInset() {
+        let safe = visible.insetBy(dx: PanelPosition.screenInset, dy: PanelPosition.screenInset)
+        let tooFarRight = PanelPosition.from(frame: CGRect(x: 1650, y: 950, width: 340, height: 40), in: visible)
+        let clampedRight = tooFarRight.frame(size: CGSize(width: 340, height: 40), in: visible)
+        #expect(safe.contains(clampedRight))
+        #expect(clampedRight.maxX == safe.maxX)
+
+        let tooFarBottomLeft = PanelPosition.from(frame: CGRect(x: -120, y: 20, width: 340, height: 40), in: visible)
+        let clampedBottomLeft = tooFarBottomLeft.frame(size: CGSize(width: 340, height: 40), in: visible)
+        #expect(safe.contains(clampedBottomLeft))
+        #expect(clampedBottomLeft.minX == safe.minX)
+        #expect(clampedBottomLeft.minY == safe.minY)
+
+        // Corrupt out-of-range or NaN fractions also clamp safely inside the screen.
+        let corrupt = PanelPosition(xFraction: .nan, yFraction: 5.0, edge: .top)
+        let safeCorrupt = corrupt.frame(size: CGSize(width: 340, height: 40), in: visible)
+        #expect(safe.contains(safeCorrupt))
+    }
+
+    @Test func panelPositionWorksOnNegativeOriginDisplayAndRoundTripsJSON() throws {
+        let secondary = CGRect(x: -1920, y: 0, width: 1920, height: 1050)
+        let dragged = CGRect(x: -1400, y: 180, width: 340, height: 40)
+        let position = PanelPosition.from(frame: dragged, in: secondary)
+        #expect(position.edge == .bottom)
+        let decoded = try JSONDecoder().decode(PanelPosition.self, from: JSONEncoder().encode(position))
+        #expect(decoded == position)
+        let restored = decoded.frame(size: dragged.size, in: secondary)
+        #expect(abs(restored.minX - dragged.minX) < 0.001)
+        #expect(abs(restored.minY - dragged.minY) < 0.001)
+    }
 }
 
 @Suite struct AppUIAnnotationLayoutTests {

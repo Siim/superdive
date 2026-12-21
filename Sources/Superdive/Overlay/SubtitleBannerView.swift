@@ -88,7 +88,7 @@ struct SubtitleBannerView: View {
         let bottomPadding = min(SubtitleLayout.bottomMargin, max(0, display.height - SubtitleLayout.topMargin - 44))
         let horizontalPadding: CGFloat = fontSize >= 28 ? 22 : 18
         let verticalPadding: CGFloat = fontSize >= 28 ? 14 : 11
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
         HStack(alignment: .center, spacing: 11) {
             SubtitleAccentIndicator(
@@ -112,6 +112,7 @@ struct SubtitleBannerView: View {
         .background(pillBackground(shape: shape, customBackground: resolved.backgroundColor, strong: strong))
         .overlay(pillBorder(shape: shape, customBackground: resolved.backgroundColor, inkColor: inkColor, strong: strong))
         .shadow(color: Color.black.opacity(strong ? 0 : 0.42), radius: strong ? 0 : 18, x: 0, y: strong ? 0 : 8)
+        .shadow(color: Color.black.opacity(strong ? 0 : 0.28), radius: strong ? 0 : 4, x: 0, y: strong ? 0 : 1)
         .frame(maxWidth: maxPillWidth)
         .scaleEffect(reduce ? 1 : (subtitle.shown ? 1 : 0.96), anchor: .bottom)
         .opacity(subtitle.shown ? 1 : 0)
@@ -131,12 +132,18 @@ struct SubtitleBannerView: View {
             shape.fill(customBackground.swiftUIColor)
         } else {
             ZStack {
-                shape.fill(Color(.sRGB, red: 0.06, green: 0.07, blue: 0.09, opacity: strong ? 1.0 : 0.86))
+                shape.fill(Color(.sRGB, red: 0.06, green: 0.07, blue: 0.095, opacity: strong ? 1.0 : 0.80))
                 if !strong {
                     LinearGradient(
-                        colors: [Color.white.opacity(0.06), .clear],
+                        colors: [Color.white.opacity(0.11), Color.white.opacity(0.025), .clear],
                         startPoint: .top,
-                        endPoint: .bottom
+                        endPoint: UnitPoint(x: 0.5, y: 0.58)
+                    )
+                    .clipShape(shape)
+                    LinearGradient(
+                        colors: [Color(.sRGB, red: 0.86, green: 0.95, blue: 1.0, opacity: 0.06), .clear],
+                        startPoint: .topLeading,
+                        endPoint: UnitPoint(x: 0.65, y: 0.85)
                     )
                     .clipShape(shape)
                 }
@@ -147,13 +154,17 @@ struct SubtitleBannerView: View {
     @ViewBuilder
     private func pillBorder(shape: RoundedRectangle, customBackground: StyleColor?, inkColor: Color, strong: Bool) -> some View {
         if strong {
-            shape.strokeBorder(inkColor.opacity(0.70), lineWidth: 1.5)
+            shape.strokeBorder(inkColor.opacity(0.75), lineWidth: 1.5)
         } else if customBackground != nil {
             shape.strokeBorder(inkColor.opacity(0.22), lineWidth: 1)
         } else {
             shape.strokeBorder(
                 LinearGradient(
-                    colors: [Color.white.opacity(0.20), Color.white.opacity(0.06)],
+                    colors: [
+                        Color(.sRGB, red: 0.92, green: 0.98, blue: 1.0, opacity: 0.28),
+                        Color(.sRGB, red: 0.92, green: 0.98, blue: 1.0, opacity: 0.13),
+                        Color(.sRGB, red: 0.92, green: 0.98, blue: 1.0, opacity: 0.06),
+                    ],
                     startPoint: .top,
                     endPoint: .bottom
                 ),

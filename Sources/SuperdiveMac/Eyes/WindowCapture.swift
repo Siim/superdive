@@ -244,10 +244,22 @@ actor ScreenshotWindowSource: WindowShotSource {
         return filter
     }
 
-    /// The live lookup: the window among all of SCShareableContent's, and its desktop-independent filter.
+    /// The live lookup: tries `onScreenWindowsOnly: true` first when WindowServer reports the window on screen
+    /// (~20 ms faster than enumerating all Spaces), falling back to `onScreenWindowsOnly: false` only if not found.
     static func findWindow(_ windowID: UInt32, appName: String) async throws -> WindowFilter {
         guard CGPreflightScreenCaptureAccess() else {
             throw SuperdiveError.permission(Permission.screenRecording.title)
+        }
+        if LiveWindowServer().windowGeometry(of: windowID)?.isOnScreen == true {
+            let onScreenContent: SCShareableContent
+            do {
+                onScreenContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            } catch {
+                throw mapError(error, appName: appName)
+            }
+            if let filter = makeWindowFilter(for: windowID, in: onScreenContent) {
+                return filter
+            }
         }
         let content: SCShareableContent
         do {
@@ -255,9 +267,16 @@ actor ScreenshotWindowSource: WindowShotSource {
         } catch {
             throw mapError(error, appName: appName)
         }
-        return try autoreleasepool {
+        guard let filter = makeWindowFilter(for: windowID, in: content) else {
+            throw SuperdiveError.refused("\(appName)'s window closed.")
+        }
+        return filter
+    }
+
+    private static func makeWindowFilter(for windowID: UInt32, in content: SCShareableContent) -> WindowFilter? {
+        autoreleasepool {
             guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
-                throw SuperdiveError.refused("\(appName)'s window closed.")
+                return nil
             }
             let filter = SCContentFilter(desktopIndependentWindow: window)
             return WindowFilter(filter: filter, scale: Double(filter.pointPixelScale))

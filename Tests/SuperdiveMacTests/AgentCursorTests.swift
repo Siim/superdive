@@ -366,6 +366,87 @@ private final class FakeVisibility {
         #expect(menuBadge > moveBadge + 50, "menu gesture should draw the menu badge")
     }
 
+    @Test func backgroundCursorFillIsSkyBlueAndDistinctFromWhiteStroke() throws {
+        let standard = AgentCursorStyle.forContrast(increased: false)
+        let fill = try #require(NSColor(standard.fillColor).usingColorSpace(.sRGB))
+        #expect(fill.alphaComponent > 0.95)
+        #expect(fill.blueComponent > 0.85 && fill.redComponent < 0.35,
+                "standard background cursor fill must be luminous sky blue, not white-on-white")
+        #expect(fill.blueComponent - fill.redComponent > 0.5)
+
+        let model = OverlayModel(readVisibleRegion: { _, _ in [self.window] }, waitTick: { _ in false })
+        model.apply(.venue(.background(calculator)))
+        model.apply(.agentCursor(CGPoint(x: 100, y: 100), .move))
+        let rep = try render(OverlayView(model: model, screen: screen, screens: [screen],
+                                         increasedContrastOverride: false))
+
+        var skyBlueFillPixels = 0
+        for y in 100..<124 {
+            for x in 100..<120 {
+                guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                if color.alphaComponent > 0.9 && color.blueComponent > 0.75 && color.blueComponent - color.redComponent > 0.35 {
+                    skyBlueFillPixels += 1
+                }
+            }
+        }
+        #expect(skyBlueFillPixels > 40,
+                "rendered background Facet arrow interior must be unmistakably sky blue on light surfaces, got \(skyBlueFillPixels)")
+    }
+
+    @Test func backgroundCursorMovementGlowHugsSilhouetteAndRespectsAccessibilityAndClipping() throws {
+        let tip = CGPoint(x: AgentCursorMetrics.canvasPadding, y: AgentCursorMetrics.canvasPadding)
+        let canvas = AgentCursorMetrics.canvasSize
+
+        func blueHaloPixels(in rep: NSBitmapImageRep) -> Int {
+            var count = 0
+            for y in 24..<46 {
+                for x in 12..<19 {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if c.alphaComponent > 0.03 && c.blueComponent > c.redComponent + 0.1 {
+                        count += 1
+                    }
+                }
+            }
+            return count
+        }
+
+        let restRep = try render(
+            AgentCursorView(point: tip, gesture: .move, actionID: 1, shown: true,
+                            reduceMotionOverride: false, increasedContrastOverride: false, moveGlowOverride: 0)
+                .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+        )
+        let glowRep = try render(
+            AgentCursorView(point: tip, gesture: .move, actionID: 1, shown: true,
+                            reduceMotionOverride: false, increasedContrastOverride: false, moveGlowOverride: 1)
+                .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+        )
+        let contrastGlowRep = try render(
+            AgentCursorView(point: tip, gesture: .move, actionID: 1, shown: true,
+                            reduceMotionOverride: false, increasedContrastOverride: true, moveGlowOverride: 1)
+                .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+        )
+        let reducedGlowRep = try render(
+            AgentCursorView(point: tip, gesture: .move, actionID: 1, shown: true,
+                            reduceMotionOverride: true, increasedContrastOverride: false, moveGlowOverride: 1)
+                .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+        )
+
+        #expect(blueHaloPixels(in: restRep) == 0, "at rest no movement glow halo surrounds the arrow")
+        #expect(blueHaloPixels(in: glowRep) > 20, "moving cursor emits silhouette-hugging sky-cyan glow")
+        #expect(blueHaloPixels(in: contrastGlowRep) == 0, "Increase Contrast zeroes out blurred movement glow")
+        #expect(blueHaloPixels(in: reducedGlowRep) == 0, "Reduce Motion suppresses dynamic movement glow")
+
+        // Glow remains strictly clipped to VisibleRegionShape with zero leakage into occluded regions.
+        let clippedRep = try render(
+            AgentCursorView(point: tip, gesture: .move, actionID: 1, shown: true,
+                            reduceMotionOverride: false, increasedContrastOverride: false, moveGlowOverride: 1)
+                .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+                .clipShape(VisibleRegionShape(rects: [CGRect(x: 0, y: 0, width: 32, height: canvas.height)]))
+        )
+        let leaked = opaquePixels(in: clippedRep, rect: CGRect(x: 32, y: 0, width: canvas.width - 32, height: canvas.height))
+        #expect(leaked == 0, "movement glow must never bleed outside VisibleRegionShape, got \(leaked)")
+    }
+
     @Test func overlayPanelsStayExcludedFromScreenCapture() throws {
         #expect(OverlayController.panelSharingType(capturable: false) == .none)
         #expect(OverlayController.panelSharingType(capturable: true) == .readOnly)

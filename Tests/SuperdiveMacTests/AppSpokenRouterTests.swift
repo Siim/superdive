@@ -46,6 +46,7 @@ private final class FakeHost: SpokenRouterHost {
     var reviewWaiting = false
     var speakersMayEcho = false
     var filtersSideTalk = true
+    var inCall = false
     var lastRequest: String?
     var micStaysOpen = true
     var wordsShowing = ""
@@ -59,7 +60,7 @@ private final class FakeHost: SpokenRouterHost {
         if let jev { addressee = { context in await jev.answer(context) } }
     }
 
-    func addressContext(_ text: String) -> AddressContext { AddressContext(utterance: text) }
+    func addressContext(_ text: String) -> AddressContext { AddressContext(utterance: text, inCall: inCall) }
     func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {
         gateEvents.append((result, probability))
     }
@@ -708,5 +709,92 @@ private func until(_ condition: () async -> Bool) async {
         #expect(localHost.runs.count == 1)
         #expect(localHost.gateEvents.last?.result == .droppedSideTalk)
         #expect(localHost.gateEvents.last?.probability == 0.42)
+    }
+
+    @Test func checkReusesStrongPrefixAddressAheadOutsideCallsAndReasksOnWeakCallOrContradiction() async {
+        // 1. Strong prefix check (>= 0.75) outside a call is reused on growing sentence with zero extra Jev call.
+        let localJev = FakeJev([
+            "open Numbers": 0.92,
+            "open Safari": 0.70,
+            "open Safari and search Swift": 0.91,
+            "open Numbers and make a table": 0.93,
+            "open Numbers, actually open Notes": 0.89,
+        ])
+        let localHost = FakeHost(jev: localJev)
+        let localRouter = SpokenRouter(now: { [clock] in clock.now })
+        localRouter.host = localHost
+
+        localHost.wordsShowing = "open Numbers"
+        localRouter.steady("open Numbers", mode: .openMic)
+        await until { await localJev.asked.count == 1 }
+        localRouter.heard("open Numbers and make a table", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs == [.newTask("open Numbers and make a table")])
+        #expect(await localJev.asked == ["open Numbers"], "reused strong prefix check without a second Jev round-trip")
+
+        // 2. Weak prefix score (< 0.75) is NOT blindly reused: re-asks Jev on the full committed sentence.
+        localHost.taskDone()
+        localHost.wordsShowing = "open Safari"
+        localRouter.steady("open Safari", mode: .openMic)
+        await until { await localJev.asked.count == 2 }
+        localRouter.heard("open Safari and search Swift", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(await localJev.asked == ["open Numbers", "open Safari", "open Safari and search Swift"])
+        #expect(localHost.runs.last == .newTask("open Safari and search Swift"))
+
+        // 3. During a call (`inCall == true`), prefix check is never reused for a longer committed sentence.
+        localHost.taskDone()
+        localHost.inCall = true
+        localHost.wordsShowing = "open Numbers"
+        localRouter.steady("open Numbers", mode: .openMic)
+        await until { await localJev.asked.count == 4 }
+        localRouter.heard("open Numbers and make a table", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(await localJev.asked.last == "open Numbers and make a table")
+
+        // 4. Contradiction never reuses the prefix check.
+        localHost.taskDone()
+        localHost.inCall = false
+        localHost.wordsShowing = "open Numbers"
+        localRouter.steady("open Numbers", mode: .openMic)
+        await until { await localJev.asked.count == 6 }
+        localRouter.heard("open Numbers, actually open Notes", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(await localJev.asked.last == "open Numbers, actually open Notes")
+    }
+
+    @Test func steadyWarmsCheckAheadForShortStandaloneAndFastCommandsWithoutCapture() async {
+        let localJev = FakeJev(["scroll down": 0.94, "kopeeri": 0.91])
+        let localHost = FakeHost(jev: localJev)
+        let localRouter = SpokenRouter(now: { [clock] in clock.now })
+        localRouter.host = localHost
+
+        #expect(VoiceRouting.isCompleteFastCommand("scroll down"))
+        #expect(VoiceRouting.isCompleteFastCommand("kopeeri"))
+        #expect(VoiceRouting.isStandaloneCommand("ava Mail"))
+        #expect(VoiceRouting.isStandaloneCommand("kliki Seaded"))
+        #expect(!VoiceRouting.isStandaloneCommand("kliki seda"))
+
+        // Short 2-word fast command warms Jev checkAhead without calling prepareAhead, then commits with 0 extra calls.
+        localHost.wordsShowing = "scroll down"
+        localRouter.steady("scroll down", mode: .openMic)
+        await until { await localJev.asked == ["scroll down"] }
+        try? await Task.sleep(for: .milliseconds(25))
+        #expect(!localHost.calls.contains { $0.hasPrefix("prepare") }, "fast command skips screen capture / Brain prepare")
+
+        localRouter.heard("Scroll down.", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs == [.newTask("Scroll down.")])
+        #expect(await localJev.asked == ["scroll down"], "commit reused warmed checkAhead")
+
+        // 1-word Estonian fast command works identically.
+        localHost.taskDone()
+        localHost.wordsShowing = "kopeeri"
+        localRouter.steady("kopeeri", mode: .openMic)
+        await until { await localJev.asked == ["scroll down", "kopeeri"] }
+        localRouter.heard("Kopeeri.", explicit: false, mode: .openMic)
+        await localRouter.settled()
+        #expect(localHost.runs.last == .newTask("Kopeeri."))
+        #expect(await localJev.asked == ["scroll down", "kopeeri"])
     }
 }

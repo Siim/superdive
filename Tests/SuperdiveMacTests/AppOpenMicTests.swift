@@ -1,8 +1,9 @@
 import AppKit
 import Foundation
+import Synchronization
 import Testing
 import SuperdiveCore
-import SuperdiveMac
+@testable import SuperdiveMac
 
 // The open mic's app logic (G7, G16), compiled in through the AppUIShared*.swift symlinks.
 
@@ -849,5 +850,125 @@ private actor KeytermSocketRecorder {
 
         await ears.stopListening(flush: false)
         await drain.value
+    }
+}
+
+private actor SpeechStartTestMic: AudioCaptureSource {
+    private var chunks: AsyncStream<Data>.Continuation?
+    private var voice: AsyncStream<VoiceActivity>.Continuation?
+
+    func start() async throws -> AudioCapture {
+        stop()
+        let (chunkStream, chunks) = AsyncStream.makeStream(of: Data.self)
+        let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        levelSink.finish()
+        let (voiceStream, voice) = AsyncStream.makeStream(of: VoiceActivity.self)
+        self.chunks = chunks
+        self.voice = voice
+        return AudioCapture(chunks: chunkStream, levels: levels, voice: voiceStream)
+    }
+
+    func stop() {
+        chunks?.finish()
+        voice?.finish()
+        chunks = nil
+        voice = nil
+    }
+
+    func signal(_ activity: VoiceActivity) {
+        voice?.yield(activity)
+    }
+}
+
+private final class SpeechStartMemorySecrets: SecretStore {
+    func read(account: String) throws -> String? { nil }
+    func write(_ secret: String, account: String) throws {}
+    func delete(account: String) throws {}
+}
+
+private struct SpeechStartNoApps: AppCatalog {
+    func appNames() async -> [String] { [] }
+}
+
+@MainActor
+@Suite struct Wave2BOpenMicRegressionTests {
+    private func waitUntil(_ condition: () async -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + Starved.patience
+        while ContinuousClock.now < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await condition()
+    }
+
+    @Test func listenerOnSpeechStartFiresOnArmedToStreamingTransition() async throws {
+        let suite = "superdive.tests.wave2b.speechstart.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = SettingsStore(defaults: defaults)
+        settings.app.voiceMode = .openMic
+        let keys = KeyStore(secrets: SpeechStartMemorySecrets(), environment: ["ELEVENLABS_API_KEY": "test-key"], devFiles: [])
+        let mic = SpeechStartTestMic()
+        let ears = Ears(microphone: mic, computer: SpeechStartTestMic()) { config in
+            KeytermTestSocket(config: config)
+        }
+        let listener = Listener(ears: ears, keys: keys, settings: settings, apps: SpeechStartNoApps())
+        var speechStarts = 0
+        listener.onSpeechStart = { speechStarts += 1 }
+
+        #expect(listener.start() == nil)
+        #expect(await waitUntil { await ears.isListening })
+        // `.off -> .armed` must NOT fire `onSpeechStart`.
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(speechStarts == 0)
+
+        // `.armed -> .streaming` MUST fire `onSpeechStart`.
+        await mic.signal(.gateOpened)
+        #expect(await waitUntil { speechStarts == 1 })
+
+        // Returning to `.armed` then opening gate again fires a second `onSpeechStart`.
+        await mic.signal(.gateClosed)
+        #expect(await waitUntil { !listener.streaming })
+        await mic.signal(.gateOpened)
+        #expect(await waitUntil { speechStarts == 2 })
+
+        _ = listener.stop()
+        #expect(await waitUntil { await !ears.isListening })
+
+        // Push-to-Talk start fires `onSpeechStart` immediately on press.
+        settings.app.voiceMode = .pushToTalk
+        #expect(listener.start() == nil)
+        #expect(speechStarts == 3)
+        _ = listener.stop()
+    }
+
+    @Test func activeTaskSingleWordNoiseDoesNotInterruptWhileExplicitStopInterruptsImmediately() {
+        // Explicit single-word control interrupts ALWAYS remain instant in VoiceRouting and active-task guards.
+        for control in ["stop", "Stop!", "wait", "pause", "cancel", "peata", "oota"] {
+            let routed = VoiceRouting.heard(control, mode: .openMic, taskRunning: true, checking: false)
+            #expect(routed == .stopTask || routed == .pauseTask, "\(control) must route immediately")
+            #expect(LiveSessionController.allowsActiveTaskOpenMicSentence(control, filterSideTalk: true))
+            #expect(LiveSessionController.allowsActiveTaskOpenMicSentence(control, filterSideTalk: false))
+            #expect(LiveSessionController.allowsActiveTaskOpenMicUtterance(control, probability: 0.45))
+        }
+
+        // Pure 1-word backchannel/filler noise is dropped immediately (never cancels Brain Turn 1).
+        for filler in ["okay", "yeah", "uh", "hmm", "thanks", "well", "(coughing)", "just"] {
+            #expect(!LiveSessionController.allowsActiveTaskOpenMicSentence(filler, filterSideTalk: true),
+                    "filler '\(filler)' must be dropped during an active task")
+            #expect(!LiveSessionController.allowsActiveTaskOpenMicUtterance(filler, probability: 0.52))
+            #expect(!LiveSessionController.allowsActiveTaskOpenMicUtterance(filler, probability: 0.90))
+        }
+
+        // Low-confidence 1-word trailing noise (`p=520/450` from live logs) is rejected during an active task.
+        #expect(!LiveSessionController.allowsActiveTaskOpenMicUtterance("hello", probability: 0.52))
+        #expect(!LiveSessionController.allowsActiveTaskOpenMicUtterance("actually mail", probability: 0.52))
+        #expect(!LiveSessionController.allowsActiveTaskOpenMicSentence("hello", filterSideTalk: false))
+
+        // Substantive multi-word corrections (>= 2 substantive words) still pass at active-task threshold (`0.52`).
+        #expect(LiveSessionController.allowsActiveTaskOpenMicUtterance("actually make it about snow", probability: 0.52))
+        #expect(LiveSessionController.allowsActiveTaskOpenMicUtterance("use Chrome instead", probability: 0.48))
+        #expect(LiveSessionController.allowsActiveTaskOpenMicSentence("use Chrome instead", filterSideTalk: false))
     }
 }

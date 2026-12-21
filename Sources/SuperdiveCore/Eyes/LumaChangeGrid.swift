@@ -200,21 +200,20 @@ public struct LumaGrid: Sendable, Equatable {
         var cells = [UInt8](repeating: 0, count: cellCount)
         let samplesPerAxis = 4
 
-        // Precompute X sample offsets (64 * 4 = 256 entries on stack/small array)
-        var xOffsets = [Int](repeating: 0, count: columns * samplesPerAxis)
-        for col in 0..<columns {
-            let x0 = (col * width) / columns
-            let x1 = max(x0 + 1, ((col + 1) * width) / columns)
-            let span = x1 - x0
-            let base = col * samplesPerAxis
-            for sx in 0..<samplesPerAxis {
-                let offset = x0 + ((sx * 2 + 1) * span) / (samplesPerAxis * 2)
-                xOffsets[base + sx] = min(offset, width - 1)
+        // Precompute X sample offsets (64 * 4 = 256 entries) in stack temporary storage (zero heap allocation).
+        withUnsafeTemporaryAllocation(of: Int.self, capacity: columns * samplesPerAxis) { xPtr in
+            for col in 0..<columns {
+                let x0 = (col * width) / columns
+                let x1 = max(x0 + 1, ((col + 1) * width) / columns)
+                let span = x1 - x0
+                let base = col * samplesPerAxis
+                for sx in 0..<samplesPerAxis {
+                    let offset = x0 + ((sx * 2 + 1) * span) / (samplesPerAxis * 2)
+                    xPtr.initializeElement(at: base + sx, to: min(offset, width - 1))
+                }
             }
-        }
 
-        cells.withUnsafeMutableBufferPointer { dst in
-            xOffsets.withUnsafeBufferPointer { xPtr in
+            cells.withUnsafeMutableBufferPointer { dst in
                 for row in 0..<rows {
                     let y0 = (row * height) / rows
                     let y1 = max(y0 + 1, ((row + 1) * height) / rows)
@@ -304,13 +303,15 @@ public struct FrameChangeRecord: Sendable, Equatable {
     }
 }
 
-/// Ring buffer holding the last `capacity` (~48) frames of changed-cell bitmasks and `dirtyRects`,
+/// Ring buffer holding the last `capacity` (~96) frames of changed-cell bitmasks and `dirtyRects`,
 /// plus a lightweight per-cell `lastChangedSequence` map so queries older than `capacity` frames stay accurate.
 public struct ChangeHistory: Sendable {
     private static let localizedDirtyAreaFraction: Double = 0.15
 
     public let capacity: Int
     private var entries: [FrameChangeRecord] = []
+    /// Circular buffer head index pointing at the oldest retained entry (0 until buffer wraps).
+    private var head: Int = 0
     public private(set) var lastAnyChangeSequence: UInt64 = 0
     private var lastDisplaySwitchSequence: UInt64 = 0
     private var hasWrapped: Bool = false
@@ -324,6 +325,28 @@ public struct ChangeHistory: Sendable {
     }
 
     public var count: Int { entries.count }
+
+    private var oldestEntry: FrameChangeRecord? {
+        entries.isEmpty ? nil : entries[head]
+    }
+
+    private var latestEntry: FrameChangeRecord? {
+        let n = entries.count
+        guard n > 0 else { return nil }
+        let idx = head == 0 ? n - 1 : head - 1
+        return entries[idx]
+    }
+
+    /// Visits retained entries from newest to oldest; return `false` from `body` to stop early.
+    private func forEachEntryReversed(_ body: (FrameChangeRecord) -> Bool) {
+        let n = entries.count
+        guard n > 0 else { return }
+        var idx = head == 0 ? n - 1 : head - 1
+        for _ in 0..<n {
+            if !body(entries[idx]) { return }
+            idx = idx == 0 ? n - 1 : idx - 1
+        }
+    }
 
     /// Records a display change so queries spanning across a display switch report changed.
     public mutating func recordDisplaySwitch(atSequence sequence: UInt64, newDisplayFrame: CGRect) {
@@ -342,11 +365,16 @@ public struct ChangeHistory: Sendable {
             currentDisplayFrame = entry.displayFrame
         }
 
-        if entries.count >= capacity {
-            entries.removeFirst()
+        if entries.count < capacity {
+            entries.append(entry)
+        } else {
+            entries[head] = entry
+            head += 1
+            if head == capacity {
+                head = 0
+            }
             hasWrapped = true
         }
-        entries.append(entry)
 
         if !entry.changedCells.isEmpty {
             lastAnyChangeSequence = max(lastAnyChangeSequence, entry.sequence)
@@ -379,6 +407,7 @@ public struct ChangeHistory: Sendable {
 
     public mutating func reset() {
         entries.removeAll(keepingCapacity: true)
+        head = 0
         lastAnyChangeSequence = 0
         lastDisplaySwitchSequence = 0
         hasWrapped = false
@@ -404,16 +433,17 @@ public struct ChangeHistory: Sendable {
             return displayFrame
         }
 
-        if hasWrapped, let oldest = entries.first, sequence < oldest.sequence {
+        if hasWrapped, let oldest = oldestEntry, sequence < oldest.sequence {
             return displayFrame
         }
 
         var unionMask = CellChangeMask()
-        for entry in entries.reversed() {
-            if entry.sequence <= sequence { break }
+        forEachEntryReversed { entry in
+            if entry.sequence <= sequence { return false }
             if !entry.changedCells.isEmpty {
                 unionMask.formUnion(entry.changedCells)
             }
+            return true
         }
 
         return unionMask.dirtyBoundingRect(in: displayFrame, paddingFraction: paddingFraction)
@@ -434,38 +464,56 @@ public struct ChangeHistory: Sendable {
         // When both the baseline frame at `sequence` and the latest frame are retained with luma grids,
         // compare `latestGrid.diff(from: baselineGrid)` so transient `A -> B -> A` blinks cancel out
         // while preserving real pixel diffs (and isoluminant localized dirty rects for region queries).
-        if let latest = entries.last, latest.sequence > sequence,
-           let latestGrid = latest.grid,
-           let baseline = entries.first(where: { $0.sequence == sequence }),
-           let baselineGrid = baseline.grid,
-           baseline.displayFrame == latest.displayFrame {
-            let netDiff = latestGrid.diff(from: baselineGrid)
-            if let region {
-                if netDiff.intersects(region: region, in: latest.displayFrame) {
-                    return true
+        if let latest = latestEntry, latest.sequence > sequence,
+           let latestGrid = latest.grid {
+            var baseline: FrameChangeRecord?
+            forEachEntryReversed { entry in
+                if entry.sequence == sequence {
+                    baseline = entry
+                    return false
                 }
-                for entry in entries.reversed() {
-                    if entry.sequence <= sequence { break }
-                    if entry.changedCells.isEmpty && dirtyRectsChanged(entry, in: region) {
+                return entry.sequence > sequence
+            }
+            if let baseline,
+               let baselineGrid = baseline.grid,
+               baseline.displayFrame == latest.displayFrame {
+                let netDiff = latestGrid.diff(from: baselineGrid)
+                if let region {
+                    if netDiff.intersects(region: region, in: latest.displayFrame) {
                         return true
                     }
+                    var foundLocalizedDirty = false
+                    forEachEntryReversed { entry in
+                        if entry.sequence <= sequence { return false }
+                        if entry.changedCells.isEmpty && dirtyRectsChanged(entry, in: region) {
+                            foundLocalizedDirty = true
+                            return false
+                        }
+                        return true
+                    }
+                    return foundLocalizedDirty
+                } else {
+                    return !netDiff.isEmpty
                 }
-                return false
-            } else {
-                return !netDiff.isEmpty
             }
         }
 
-        // Fast check across the retained ring buffer (~48 frames).
-        for entry in entries.reversed() {
-            if entry.sequence <= sequence { break }
+        // Fast check across the retained ring buffer.
+        var changedInRing = false
+        forEachEntryReversed { entry in
+            if entry.sequence <= sequence { return false }
             if entryChanged(entry, in: region) {
-                return true
+                changedInRing = true
+                return false
             }
+            return true
+        }
+        if changedInRing {
+            return true
         }
 
         // If `sequence` predates the oldest retained ring-buffer entry, consult per-cell sequence fallback.
-        if let oldest = entries.first, sequence < oldest.sequence {
+        if let oldest = oldestEntry, sequence < oldest.sequence {
             guard let region else {
                 return lastAnyChangeSequence > sequence
             }

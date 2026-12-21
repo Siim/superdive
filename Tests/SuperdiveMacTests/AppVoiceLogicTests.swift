@@ -223,12 +223,13 @@ import Testing
     let start = ContinuousClock.now
     func at(_ milliseconds: Int) -> ContinuousClock.Instant { start + .milliseconds(milliseconds) }
 
-    @Test func aPartialThatHoldsStillFor250msIsPlannedAhead() {
+    @Test func aPartialThatHoldsStillFor160msIsPlannedAhead() {
         var timer = SpeculationTimer()
+        #expect(SpeculationTimer.window == .milliseconds(160))
         timer.heard("email Anna that I'm late", at: at(0))
-        #expect(timer.deadline == at(250))
-        let early = timer.fire(at: at(249), busy: false)
-        let due = timer.fire(at: at(250), busy: false)
+        #expect(timer.deadline == at(160))
+        let early = timer.fire(at: at(159), busy: false)
+        let due = timer.fire(at: at(160), busy: false)
         #expect(early == nil)
         #expect(due == "email Anna that I'm late")
         #expect(timer.deadline == nil)
@@ -239,52 +240,97 @@ import Testing
     @Test func theSameWordsAgainKeepTheirDeadline() {
         var timer = SpeculationTimer()
         timer.heard("email Anna that", at: at(0))
-        timer.heard(" email Anna that ", at: at(200))
-        #expect(timer.deadline == at(250))
-        let due = timer.fire(at: at(250), busy: false)
+        timer.heard(" email Anna that ", at: at(100))
+        #expect(timer.deadline == at(160))
+        let due = timer.fire(at: at(160), busy: false)
         #expect(due == "email Anna that")
     }
 
     @Test func newWordsRestartTheWait() {
         var timer = SpeculationTimer()
         timer.heard("email Anna that", at: at(0))
-        timer.heard("email Anna that I'm", at: at(200))
-        let early = timer.fire(at: at(250), busy: false)
-        let due = timer.fire(at: at(450), busy: false)
+        timer.heard("email Anna that I'm", at: at(100))
+        let early = timer.fire(at: at(160), busy: false)
+        let due = timer.fire(at: at(260), busy: false)
         #expect(early == nil)
         #expect(due == "email Anna that I'm")
     }
 
-    @Test func shortNonOpenAppPartialsAreNotPlannedWhileTwoWordOpenAppPrefixesAre() {
+    @Test func incompletePartialsAreNotPlannedWhileOpenAppClickAndFastCommandsAre() {
         var timer = SpeculationTimer()
-        timer.heard("scroll down", at: at(0))
+        timer.heard("hello world", at: at(0))
         #expect(timer.deadline == nil)
         timer.heard("open the", at: at(50))
         #expect(timer.deadline == nil, "incomplete open phrase waits for an app name")
+        timer.heard("click Send", at: at(75))
+        #expect(timer.deadline == nil, "risky 2-word click never speculates")
         timer.heard("open Mail", at: at(100))
-        #expect(timer.deadline == at(350), "2-word app-opening prefix is eligible for side-effect-free speculation")
+        #expect(timer.deadline == at(260), "2-word app-opening prefix is eligible for side-effect-free speculation")
+        timer.heard("scroll down", at: at(120))
+        #expect(timer.deadline == at(280), "complete fast command warms addressee check on steady partial")
         timer.heard("", at: at(200))
         #expect(timer.deadline == nil, "an emptied partial drops the pending one")
         let due = timer.fire(at: at(1000), busy: false)
         #expect(due == nil)
     }
 
+    @Test func lockedPrefixFiresImmediatelyMidSentenceOncePerClause() {
+        var timer = SpeculationTimer()
+        // Fluent continuous speech never pauses for 160 ms, yet crossing "and" locks "open Safari" with 0 ms wait.
+        timer.heard("open Safari", at: at(0))
+        #expect(timer.deadline == at(160))
+        timer.heard("open Safari and", at: at(80))
+        #expect(timer.deadline == at(80), "word-locked prefix fires immediately with 0 ms wait")
+        let immediate = timer.fire(at: at(80), busy: false)
+        #expect(immediate == "open Safari")
+
+        // Continuing past the locked prefix falls back to the normal 160 ms steady window (fires locked clause once).
+        timer.heard("open Safari and search Swift", at: at(140))
+        #expect(timer.deadline == at(300))
+        let full = timer.fire(at: at(300), busy: false)
+        #expect(full == "open Safari and search Swift")
+
+        // Contradiction clears prepared + locked state so a replacement locked prefix fires immediately too.
+        let contradicted = timer.heard("switch to Mail then reply", at: at(350))
+        #expect(contradicted)
+        #expect(timer.deadline == at(350))
+        #expect(timer.fire(at: at(350), busy: false) == "switch to Mail")
+
+        // Works for safe clicks and Estonian open verbs as well.
+        var clickTimer = SpeculationTimer()
+        clickTimer.heard("click Compose and write an email", at: at(0))
+        #expect(clickTimer.deadline == at(0))
+        #expect(clickTimer.fire(at: at(0), busy: false) == "click Compose")
+
+        var etTimer = SpeculationTimer()
+        etTimer.heard("ava Mail ja kirjuta Siimule", at: at(0))
+        #expect(etTimer.deadline == at(0))
+        #expect(etTimer.fire(at: at(0), busy: false) == "ava Mail")
+
+        // Retractions and risky clicks never early-fire.
+        var safeTimer = SpeculationTimer()
+        safeTimer.heard("click Send and close the window", at: at(0))
+        #expect(safeTimer.deadline == at(160))
+        safeTimer.heard("open Safari, actually open Notes", at: at(50))
+        #expect(safeTimer.deadline == at(210))
+    }
+
     @Test func extendingPrefixKeepsPreparedSpeculationWhileContradictionFlagsDrop() {
         var timer = SpeculationTimer()
         let firstHeard = timer.heard("open Numbers", at: at(0))
         #expect(!firstHeard)
-        let firstFired = timer.fire(at: at(250), busy: false)
+        let firstFired = timer.fire(at: at(160), busy: false)
         #expect(firstFired == "open Numbers")
 
         // Extending the prefix does not contradict what already ran, and schedules the longer partial.
         let extended = timer.heard("open Numbers and make a table", at: at(400))
         #expect(!extended)
-        #expect(timer.deadline == at(650))
+        #expect(timer.deadline == at(560))
 
         // Diverging or retracting flags contradiction immediately so callers drop speculation before commit.
         let diverged = timer.heard("open Notes instead", at: at(500))
         #expect(diverged)
-        let secondFired = timer.fire(at: at(750), busy: false)
+        let secondFired = timer.fire(at: at(660), busy: false)
         #expect(secondFired == "open Notes instead")
         let retracted = timer.heard("open Notes, actually never mind", at: at(800))
         #expect(retracted)
@@ -293,11 +339,11 @@ import Testing
     @Test func nothingIsPlannedWhileATaskRuns() {
         var timer = SpeculationTimer()
         timer.heard("make it say twenty minutes", at: at(0))
-        let busy = timer.fire(at: at(300), busy: true)
+        let busy = timer.fire(at: at(200), busy: true)
         #expect(busy == nil)
         #expect(timer.pending == nil)
         timer.heard("make it say twenty minutes", at: at(400))
-        let due = timer.fire(at: at(650), busy: false)
+        let due = timer.fire(at: at(560), busy: false)
         #expect(due == "make it say twenty minutes", "words skipped while busy don't count as prepared")
     }
 
@@ -306,23 +352,23 @@ import Testing
         timer.heard("open the downloads folder", at: at(0))
         timer.cancel()
         #expect(timer.deadline == nil)
-        let due = timer.fire(at: at(300), busy: false)
+        let due = timer.fire(at: at(200), busy: false)
         #expect(due == nil)
     }
 
     @Test func wordsAlreadyPreparedAreNotPreparedAgain() {
         var timer = SpeculationTimer()
         timer.heard("open the downloads folder", at: at(0))
-        let first = timer.fire(at: at(250), busy: false)
+        let first = timer.fire(at: at(160), busy: false)
         #expect(first == "open the downloads folder")
         timer.heard("open the downloads folder", at: at(300))
         #expect(timer.deadline == nil)
 
         // Different words replace the Pilot's plan, so going back to the first words plans them again.
         timer.heard("open the documents folder", at: at(400))
-        let second = timer.fire(at: at(650), busy: false)
+        let second = timer.fire(at: at(560), busy: false)
         timer.heard("open the downloads folder", at: at(700))
-        let third = timer.fire(at: at(950), busy: false)
+        let third = timer.fire(at: at(860), busy: false)
         #expect(second == "open the documents folder")
         #expect(third == "open the downloads folder")
     }
@@ -330,10 +376,10 @@ import Testing
     @Test func aNewSessionForgetsWhatWasPrepared() {
         var timer = SpeculationTimer()
         timer.heard("open the downloads folder", at: at(0))
-        _ = timer.fire(at: at(250), busy: false)
+        _ = timer.fire(at: at(160), busy: false)
         timer.reset()
         timer.heard("open the downloads folder", at: at(5000))
-        let due = timer.fire(at: at(5250), busy: false)
+        let due = timer.fire(at: at(5160), busy: false)
         #expect(due == "open the downloads folder")
     }
 }

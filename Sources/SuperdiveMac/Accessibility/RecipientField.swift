@@ -146,37 +146,55 @@ public enum RecipientField {
         return nil
     }
 
+    /// Dedicated GCD queue so blocking AX IPC never runs on the Swift cooperative thread pool.
+    private static let queue = DispatchQueue(label: "com.superdive.accessibility.recipient", qos: .userInitiated)
+
+    /// Async counterpart to `read(pid:timeout:budget:)` running on a dedicated GCD queue off the cooperative pool.
+    public static func readAsync(pid: pid_t, timeout: Float = 0.25,
+                                 budget: Duration = .milliseconds(300)) async -> (window: String?, recipient: String?) {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: read(pid: pid, timeout: timeout, budget: budget))
+            }
+        }
+    }
+
     /// The front window of the app with `pid`: its title, and the value of the recipient field of the draft that holds
     /// the app's focus, read live with a short Accessibility timeout per call and `budget` for the whole search. Runs off
     /// the main thread.
     public static func read(pid: pid_t, timeout: Float = 0.25,
                             budget: Duration = .milliseconds(300)) -> (window: String?, recipient: String?) {
         guard pid > 0, pid != AX.ownPID else { return (nil, nil) }
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, timeout)
-        guard let window = AX.element(AX.attribute(application, AX.focusedWindow)) else { return (nil, nil) }
-        AXUIElementSetMessagingTimeout(window, timeout)
-        let title = AX.string(AX.attribute(window, AX.title))
-        let focused = AX.element(AX.attribute(application, AX.focusedUIElement))
-        let titleElement = "AXTitleUIElement"
-        let attributes = [AX.role, AX.subrole, AX.title, AX.description, AX.placeholder, titleElement]
-        let recipient = find(from: window, focused: focused, deadline: .now + budget, parent: { element in
-            AXUIElementSetMessagingTimeout(element, timeout)
-            return AX.element(AX.attribute(element, AX.parent))
-        }, children: { element in
-            (AX.attribute(element, AX.children) as? [AXUIElement]) ?? []
-        }, fields: { element in
-            AXUIElementSetMessagingTimeout(element, timeout)
-            let values = AX.values(element, attributes)
-            var labels = [values[2], values[3], values[4]].compactMap(AX.string)
-            if let label = AX.element(values[5]) {
-                AXUIElementSetMessagingTimeout(label, timeout)
-                labels += [AX.attribute(label, AX.value), AX.attribute(label, AX.title)].compactMap(AX.string)
-            }
-            return Fields(role: AX.string(values[0]), subrole: AX.string(values[1]), labels: labels)
-        }, value: { element in
-            AX.string(AX.attribute(element, AX.value))
-        })
-        return (title, recipient)
+        return autoreleasepool {
+            let application = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(application, timeout)
+            let appValues = AX.values(application, AX.cfFocusedWindowAndElementAttributes)
+            guard let window = AX.element(appValues[0]) else { return (nil, nil) }
+            AXUIElementSetMessagingTimeout(window, timeout)
+            let title = AX.string(AX.attribute(window, AX.title))
+            let focused = AX.element(appValues[1])
+            let titleElement = "AXTitleUIElement"
+            let attributes = [AX.role, AX.subrole, AX.title, AX.description, AX.placeholder, titleElement]
+            let recipient = find(from: window, focused: focused, deadline: .now + budget, parent: { element in
+                AXUIElementSetMessagingTimeout(element, timeout)
+                return AX.element(AX.attribute(element, AX.cfParent))
+            }, children: { element in
+                AXUIElementSetMessagingTimeout(element, timeout)
+                return AX.children(element, limit: 100)
+            }, fields: { element in
+                AXUIElementSetMessagingTimeout(element, timeout)
+                let values = AX.values(element, attributes)
+                var labels = [values[2], values[3], values[4]].compactMap(AX.string)
+                if let label = AX.element(values[5]) {
+                    AXUIElementSetMessagingTimeout(label, timeout)
+                    labels += AX.values(label, AX.cfValueTitleAttributes).compactMap(AX.string)
+                }
+                return Fields(role: AX.string(values[0]), subrole: AX.string(values[1]), labels: labels)
+            }, value: { element in
+                AXUIElementSetMessagingTimeout(element, timeout)
+                return AX.string(AX.attribute(element, AX.cfValue))
+            })
+            return (title, recipient)
+        }
     }
 }

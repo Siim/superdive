@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800">
+  <defs>
+    <!-- Refined warm alabaster-glass vertical backdrop -->
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FAF9F7"/>
+      <stop offset="50%" stop-color="#F3F1ED"/>
+      <stop offset="100%" stop-color="#ECEAE5"/>
+    </linearGradient>
+
+    <!-- Soft top glass specular sheen -->
+    <radialGradient id="top-sheen" cx="0.5" cy="-0.1" r="0.72">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.82"/>
+      <stop offset="52%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle warm highlight echoing Superdive's amber-ink icon glow -->
+    <radialGradient id="warm-glow" cx="0.20" cy="0.26" r="0.54">
+      <stop offset="0%" stop-color="#E5C3A2" stop-opacity="0.22"/>
+      <stop offset="52%" stop-color="#E9CEB3" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#E9CEB3" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle cool sky-tint glow balancing the Applications side -->
+    <radialGradient id="cool-glow" cx="0.82" cy="0.60" r="0.56">
+      <stop offset="0%" stop-color="#84B1CC" stop-opacity="0.20"/>
+      <stop offset="52%" stop-color="#98BDD4" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#98BDD4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Whisper-soft luminous halos behind icon centers (300,380) & (900,380) -->
+    <radialGradient id="icon-halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58"/>
+      <stop offset="58%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft translucent glass mist behind the center arrow -->
+    <radialGradient id="arrow-aura" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Directional gradient along the drag arrow shaft (x: 472..724) -->
+    <linearGradient id="arrow-shaft" gradientUnits="userSpaceOnUse" x1="472" y1="380" x2="726" y2="380">
+      <stop offset="0%" stop-color="#8A827A" stop-opacity="0.14"/>
+      <stop offset="28%" stop-color="#6A635C" stop-opacity="0.52"/>
+      <stop offset="78%" stop-color="#3F3A36" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#2B2724" stop-opacity="0.90"/>
+    </linearGradient>
+
+    <!-- Soft glass highlight along the arrow -->
+    <linearGradient id="arrow-highlight" gradientUnits="userSpaceOnUse" x1="472" y1="380" x2="726" y2="380">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Subtle footer hairline fade -->
+    <linearGradient id="divider-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#CFCAC3" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#C4BEB6" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#CFCAC3" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Soft glass shadow under the sleek floating arrow -->
+    <filter id="arrow-shadow" x="-15%" y="-80%" width="130%" height="280%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="6.5" result="blur"/>
+      <feOffset in="blur" dx="0" dy="7" result="offsetBlur"/>
+      <feFlood flood-color="#25201D" flood-opacity="0.16" result="shadowColor"/>
+      <feComposite in="shadowColor" in2="offsetBlur" operator="in" result="coloredShadow"/>
+      <feMerge>
+        <feMergeNode in="coloredShadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Alabaster glass surface & ambient warm/cool lighting -->
+  <rect width="1200" height="800" fill="url(#bg)"/>
+  <rect width="1200" height="800" fill="url(#warm-glow)"/>
+  <rect width="1200" height="800" fill="url(#cool-glow)"/>
+  <rect width="1200" height="800" fill="url(#top-sheen)"/>
+
+  <!-- Soft luminous icon wells centered at (300, 380) and (900, 380) -->
+  <circle cx="300" cy="380" r="184" fill="url(#icon-halo)"/>
+  <circle cx="900" cy="380" r="184" fill="url(#icon-halo)"/>
+
+  <!-- Subtle light lift beneath the floating drag arrow -->
+  <ellipse cx="600" cy="380" rx="176" ry="56" fill="url(#arrow-aura)"/>
+
+  <!-- Clean, refined top header -->
+  <text x="600" y="106"
+        text-anchor="middle"
+        font-family="'SF Pro Display', 'SF Pro Text', 'Helvetica Neue', sans-serif"
+        font-size="44"
+        font-weight="600"
+        letter-spacing="-0.8"
+        fill="#1E1B19">Superdive</text>
+
+  <text x="600" y="148"
+        text-anchor="middle"
+        font-family="'SF Pro Text', 'SF Pro Display', 'Helvetica Neue', sans-serif"
+        font-size="24"
+        font-weight="400"
+        letter-spacing="-0.15"
+        fill="#6A645E">Drag Superdive to Applications</text>
+
+  <!-- Sleek, minimal gently-curved arrow centered between (300,380) and (900,380) -->
+  <!-- Subtle crisp white glass highlight underneath for lifted glass feel -->
+  <g transform="translate(0, 2)" opacity="0.88">
+    <path d="M 474 384 C 548 370, 648 379, 721.2 380"
+          fill="none"
+          stroke="url(#arrow-highlight)"
+          stroke-width="4.6"
+          stroke-linecap="round"/>
+    <path d="M 703.0 363.5 L 720.6 377.7 Q 723.8 380.0 720.6 382.3 L 703.0 396.5"
+          fill="none"
+          stroke="#FFFFFF"
+          stroke-opacity="0.78"
+          stroke-width="4.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"/>
+  </g>
+
+  <!-- Primary arrow stroke & symmetric rounded head with soft glass shadow -->
+  <g filter="url(#arrow-shadow)">
+    <path d="M 474 384 C 548 370, 648 379, 721.2 380"
+          fill="none"
+          stroke="url(#arrow-shaft)"
+          stroke-width="4.6"
+          stroke-linecap="round"/>
+    <path d="M 703.0 363.5 L 720.6 377.7 Q 723.8 380.0 720.6 382.3 L 703.0 396.5"
+          fill="none"
+          stroke="#2B2724"
+          stroke-opacity="0.88"
+          stroke-width="4.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"/>
+  </g>
+
+  <!-- Subtle footer (positioned well above Finder's bottom edge on macOS 26+) -->
+  <rect x="464" y="624" width="272" height="1.5" rx="0.75" fill="url(#divider-grad)"/>
+  <text x="600" y="666"
+        text-anchor="middle"
+        font-family="'SF Pro Text', 'SF Pro Display', 'Helvetica Neue', sans-serif"
+        font-size="21"
+        font-weight="500"
+        letter-spacing="0.25"
+        fill="#847D76">Apple Silicon &#183; macOS 26+</text>
+</svg>

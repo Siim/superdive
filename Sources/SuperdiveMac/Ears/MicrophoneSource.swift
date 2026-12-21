@@ -23,6 +23,9 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
     private let restarter = EngineRestarter()
     private var policy = VoiceProcessingPolicy()
     private var voiceProcessing = false
+    /// Target voice-processing state for an already-scheduled `EngineRestarter` rebuild, preventing the 1 s route
+    /// watcher from repeatedly cancelling and resetting the 250 ms debounce timer for the same target state.
+    private var pendingVoiceProcessing: Bool?
     private var selfSpeaking = false
     private var routeWatch: Task<Void, Never>?
     /// When the route check last found the speakers playing another app's sound with nothing cancelling it on the mic.
@@ -60,14 +63,12 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
     }
 
     /// Tells the microphone whether Superdive's own TTS speaker is actively talking: tightens the local speech gate
-    /// immediately (rejecting background noise & bleed) and engages Apple Voice Processing AEC on built-in speakers.
+    /// immediately (rejecting background noise & bleed) without toggling hardware Apple Voice Processing mid-playback.
+    /// Superdive's own speech is already protected by `SpeechGate.setSelfSpeaking` and `VoiceBargeInPolicy.isSelfEcho`.
     public func setSelfSpeaking(_ active: Bool) async {
         guard selfSpeaking != active else { return }
         selfSpeaking = active
         pipeline?.setSelfSpeaking(active)
-        if active, pipeline != nil {
-            await checkRoute()
-        }
     }
 
     /// Opens the microphone. Throws `CancellationError` when `stop()` or another `start()` came in while the first-use
@@ -81,8 +82,8 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
         let (pipeline, capture) = AudioPipeline.make(gate: gate, soundClassifier: soundClassifier)
         pipeline.setSelfSpeaking(selfSpeaking)
         let (route, otherPlaying) = Self.readRouteState()
-        let playing = otherPlaying || selfSpeaking
-        voiceProcessing = wantsVoiceProcessing(route: route, playing: playing)
+        voiceProcessing = wantsVoiceProcessing(route: route, playing: otherPlaying)
+        pendingVoiceProcessing = nil
         do {
             try build(into: pipeline, route: route, otherPlaying: otherPlaying)
         } catch {
@@ -98,6 +99,7 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
         token += 1
         routeWatch?.cancel()
         routeWatch = nil
+        pendingVoiceProcessing = nil
         await restarter.cancel()
         teardownEngine()
         pipeline?.finish()
@@ -168,11 +170,11 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
 
     /// Replaces the engine, keeping the capture. False when the device still isn't ready (0 Hz or no channels).
     private func rebuild() -> Bool {
+        pendingVoiceProcessing = nil
         guard let pipeline else { return true }
         teardownEngine()
         let (route, otherPlaying) = Self.readRouteState()
-        let playing = otherPlaying || selfSpeaking
-        voiceProcessing = wantsVoiceProcessing(route: route, playing: playing)
+        voiceProcessing = wantsVoiceProcessing(route: route, playing: otherPlaying)
         do {
             try build(into: pipeline, route: route, otherPlaying: otherPlaying)
             return true
@@ -209,18 +211,29 @@ public actor MicrophoneSource: SoundAnalyzingAudioSource, SelfSpeakingAwareAudio
         }
     }
 
+    internal var hasPendingVoiceProcessingRebuild: Bool { pendingVoiceProcessing != nil }
+
     private func checkRoute() async {
         guard pipeline != nil else { return }
         let (route, otherPlaying) = Self.readRouteState()
-        let playing = otherPlaying || selfSpeaking
-        noteUnprotected(route: route, otherPlaying: otherPlaying)
-        guard wantsVoiceProcessing(route: route, playing: playing) != voiceProcessing else { return }
+        guard evaluateRouteCheck(route: route, otherPlaying: otherPlaying) else { return }
         await configurationChanged()
     }
 
+    /// Evaluates one route check against current `voiceProcessing` and `pendingVoiceProcessing`.
+    /// Returns `true` only when a fresh `EngineRestarter` rebuild should be scheduled via `configurationChanged()`.
+    internal func evaluateRouteCheck(route: OutputRoute, otherPlaying: Bool) -> Bool {
+        noteUnprotected(route: route, otherPlaying: otherPlaying)
+        let wants = wantsVoiceProcessing(route: route, playing: otherPlaying)
+        guard wants != voiceProcessing else { return false }
+        guard pendingVoiceProcessing != wants else { return false }
+        pendingVoiceProcessing = wants
+        return true
+    }
+
     /// Notes the speakers playing another app's sound with nothing cancelling it on the mic (`speakersUnprotected`).
-    /// Superdive's own reply turns voice processing on, but never blocks the open mic
-    /// (`VoiceProcessingPolicy.speakersUnprotected`).
+    /// Superdive's own reply is protected by `SpeechGate.setSelfSpeaking` and `VoiceBargeInPolicy.isSelfEcho`, and
+    /// never enables hardware voice processing or blocks the open mic (`VoiceProcessingPolicy.speakersUnprotected`).
     private func noteUnprotected(route: OutputRoute, otherPlaying: Bool) {
         if VoiceProcessingPolicy.speakersUnprotected(route: route, otherAppPlaying: otherPlaying,
                                                      voiceProcessing: voiceProcessing) {

@@ -9,11 +9,13 @@ enum AX {
     static let title = "AXTitle"
     static let description = "AXDescription"
     static let placeholder = "AXPlaceholderValue"
+    static let help = "AXHelp"
     static let position = "AXPosition"
     static let size = "AXSize"
     static let enabled = "AXEnabled"
     static let parent = "AXParent"
     static let children = "AXChildren"
+    static let visibleChildren = "AXVisibleChildren"
     static let value = "AXValue"
     static let selectedText = "AXSelectedText"
     static let window = "AXWindow"
@@ -43,8 +45,14 @@ enum AX {
     static let menuItemCmdChar = "AXMenuItemCmdChar"
     static let menuItemCmdModifiers = "AXMenuItemCmdModifiers"
 
+    /// Container roles whose full `AXChildren` may include thousands of off-screen rows; query `AXVisibleChildren`
+    /// first and fall back to `AXChildren` when empty or unsupported.
+    static let visibleChildrenRoles: Set<String> = [
+        "AXTable", "AXOutline", "AXList", "AXScrollArea", "AXBrowser",
+    ]
+
     /// The attributes read for every element Superdive reports, in one round trip.
-    static let elementAttributes = [role, subrole, title, description, placeholder, position, size, enabled]
+    static let elementAttributes = [role, subrole, title, description, placeholder, position, size, enabled, help]
     /// `elementAttributes` plus the identifier, which names Apple menu extras ("com.apple.menuextra.wifi").
     static let labelledAttributes = elementAttributes + [identifier]
 
@@ -92,7 +100,10 @@ enum AX {
 
     // Hot single-attribute `CFString` constants.
     static let cfChildren = CFAttrName(children)
+    static let cfVisibleChildren = CFAttrName(visibleChildren)
+    static let cfParent = CFAttrName(parent)
     static let cfValue = CFAttrName(value)
+    static let cfHelp = CFAttrName(help)
     static let cfMenuBar = CFAttrName(menuBar)
     static let cfExtrasMenuBar = CFAttrName(extrasMenuBar)
     static let cfFocusedApplication = CFAttrName(focusedApplication)
@@ -105,15 +116,22 @@ enum AX {
     static let cfLabelledAttributes = CFAttrList(labelledAttributes)
     static let cfWindowLookupAttributes = CFAttrList([focusedWindow, mainWindow])
     static let cfMenuBarAndWindowAttributes = CFAttrList([menuBar, focusedWindow, mainWindow])
+    static let cfRoleParentAttributes = CFAttrList([role, parent])
+    static let cfRoleSubroleParentAttributes = CFAttrList([role, subrole, parent])
+    static let cfRoleParentScrollBarAttributes = CFAttrList([role, parent, verticalScrollBar])
+    static let cfPeekTextAttributes = CFAttrList([role, subrole, title, description, value])
+    static let cfValueTitleAttributes = CFAttrList([value, title])
+    static let cfFocusedWindowAndElementAttributes = CFAttrList([focusedWindow, focusedUIElement])
 
     /// Lock-free lookup table for known single-attribute names so `AX.attribute(_:_:)` avoids bridging.
     private static let cfAttributeNames: [String: CFAttrName] = {
         let names = [
-            role, subrole, title, description, placeholder, position, size, enabled, parent, children, value,
-            selectedText, window, focusedUIElement, focusedApplication, focusedWindow, mainWindow, windows, frontmost,
-            verticalScrollBar, press, cancel, identifier, menuBar, extrasMenuBar, minimized, closeButton, cancelButton,
-            edited, document, focused, selected, selectedTextRange, numberOfCharacters, main, menuItemMarkChar,
-            menuItemCmdChar, menuItemCmdModifiers, "AXTitleUIElement", "AXSelectedRows", "AXSelectedChildren",
+            role, subrole, title, description, placeholder, help, position, size, enabled, parent, children,
+            visibleChildren, value, selectedText, window, focusedUIElement, focusedApplication, focusedWindow,
+            mainWindow, windows, frontmost, verticalScrollBar, press, cancel, identifier, menuBar, extrasMenuBar,
+            minimized, closeButton, cancelButton, edited, document, focused, selected, selectedTextRange,
+            numberOfCharacters, main, menuItemMarkChar, menuItemCmdChar, menuItemCmdModifiers, "AXTitleUIElement",
+            "AXSelectedRows", "AXSelectedChildren",
         ]
         var table: [String: CFAttrName] = [:]
         table.reserveCapacity(names.count)
@@ -127,10 +145,7 @@ enum AX {
     private static let cfAttributeLists: [[String]: CFAttrList] = {
         let common: [[String]] = [
             [role, subrole],
-            [role, parent],
             [role, identifier],
-            [role, subrole, parent],
-            [role, parent, verticalScrollBar],
             [role, position, size],
             [role, subrole, position, size],
             [role, subrole, focused],
@@ -146,6 +161,12 @@ enum AX {
             labelledAttributes: cfLabelledAttributes,
             [focusedWindow, mainWindow]: cfWindowLookupAttributes,
             [menuBar, focusedWindow, mainWindow]: cfMenuBarAndWindowAttributes,
+            [role, parent]: cfRoleParentAttributes,
+            [role, subrole, parent]: cfRoleSubroleParentAttributes,
+            [role, parent, verticalScrollBar]: cfRoleParentScrollBarAttributes,
+            [role, subrole, title, description, value]: cfPeekTextAttributes,
+            [value, title]: cfValueTitleAttributes,
+            [focusedWindow, focusedUIElement]: cfFocusedWindowAndElementAttributes,
         ]
         table.reserveCapacity(table.count + common.count)
         for list in common {
@@ -158,14 +179,21 @@ enum AX {
         pid(element) == ownPID
     }
 
-    /// Reads `attributes` in one IPC round trip, returning the raw `CFArray` without bridging to Swift arrays.
-    /// Individual unsupported attributes stay as `kAXValueAXErrorType` or `kCFNull` placeholders inside the `CFArray`.
-    static func copyRawValues(_ element: AXUIElement, _ attributes: CFAttrList) -> CFArray? {
-        copyRawValues(element, attributes.raw, expectedCount: attributes.count)
+    /// Result of a batched AX read that also reports whether the IPC hit `.cannotComplete` (messaging timeout / hung app).
+    struct RawValuesResult {
+        let values: CFArray?
+        let timedOut: Bool
     }
 
-    static func copyRawValues(_ element: AXUIElement, _ attributes: CFArray, expectedCount: Int) -> CFArray? {
-        guard expectedCount > 0, !isOwnProcess(element) else { return nil }
+    /// Reads `attributes` in one IPC round trip, returning both the raw `CFArray` and whether the call timed out.
+    static func copyRawValuesChecked(_ element: AXUIElement, _ attributes: CFAttrList) -> RawValuesResult {
+        copyRawValuesChecked(element, attributes.raw, expectedCount: attributes.count)
+    }
+
+    static func copyRawValuesChecked(_ element: AXUIElement, _ attributes: CFArray, expectedCount: Int) -> RawValuesResult {
+        guard expectedCount > 0, !isOwnProcess(element) else {
+            return RawValuesResult(values: nil, timedOut: false)
+        }
         var raw: CFArray?
         let error = AXUIElementCopyMultipleAttributeValues(
             element,
@@ -173,8 +201,23 @@ enum AX {
             AXCopyMultipleAttributeOptions(rawValue: 0),
             &raw
         )
-        guard error == .success, let cfResult = raw, CFArrayGetCount(cfResult) == expectedCount else { return nil }
-        return cfResult
+        if error == .cannotComplete {
+            return RawValuesResult(values: nil, timedOut: true)
+        }
+        guard error == .success, let cfResult = raw, CFArrayGetCount(cfResult) == expectedCount else {
+            return RawValuesResult(values: nil, timedOut: false)
+        }
+        return RawValuesResult(values: cfResult, timedOut: false)
+    }
+
+    /// Reads `attributes` in one IPC round trip, returning the raw `CFArray` without bridging to Swift arrays.
+    /// Individual unsupported attributes stay as `kAXValueAXErrorType` or `kCFNull` placeholders inside the `CFArray`.
+    static func copyRawValues(_ element: AXUIElement, _ attributes: CFAttrList) -> CFArray? {
+        copyRawValuesChecked(element, attributes).values
+    }
+
+    static func copyRawValues(_ element: AXUIElement, _ attributes: CFArray, expectedCount: Int) -> CFArray? {
+        copyRawValuesChecked(element, attributes, expectedCount: expectedCount).values
     }
 
     /// Unpacks a raw `CFArray` from `AXUIElementCopyMultipleAttributeValues`, converting `kAXValueAXErrorType` and
@@ -228,12 +271,18 @@ enum AX {
         return unpackValues(raw, count: count)
     }
 
-    static func attribute(_ element: AXUIElement, _ name: CFAttrName) -> AnyObject? {
-        guard !isOwnProcess(element) else { return nil }
+    static func attributeChecked(_ element: AXUIElement, _ name: CFAttrName) -> (value: AnyObject?, timedOut: Bool) {
+        guard !isOwnProcess(element) else { return (nil, false) }
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name.raw, &value) == .success, let value else { return nil }
-        if CFGetTypeID(value) == cfNullTypeID { return nil }
-        return value
+        let error = AXUIElementCopyAttributeValue(element, name.raw, &value)
+        if error == .cannotComplete { return (nil, true) }
+        guard error == .success, let value else { return (nil, false) }
+        if CFGetTypeID(value) == cfNullTypeID { return (nil, false) }
+        return (value, false)
+    }
+
+    static func attribute(_ element: AXUIElement, _ name: CFAttrName) -> AnyObject? {
+        attributeChecked(element, name).value
     }
 
     static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
@@ -346,12 +395,14 @@ enum AX {
         return CGRect(origin: origin, size: extent)
     }
 
-    static func actions(_ element: AXUIElement) -> [String] {
-        guard !isOwnProcess(element) else { return [] }
+    static func actionsChecked(_ element: AXUIElement) -> (actions: [String], timedOut: Bool) {
+        guard !isOwnProcess(element) else { return ([], false) }
         var names: CFArray?
-        guard AXUIElementCopyActionNames(element, &names) == .success, let cfArray = names else { return [] }
+        let error = AXUIElementCopyActionNames(element, &names)
+        if error == .cannotComplete { return ([], true) }
+        guard error == .success, let cfArray = names else { return ([], false) }
         let count = CFArrayGetCount(cfArray)
-        guard count > 0 else { return [] }
+        guard count > 0 else { return ([], false) }
         var result: [String] = []
         result.reserveCapacity(count)
         for i in 0..<count {
@@ -360,7 +411,11 @@ enum AX {
                 result.append(name)
             }
         }
-        return result
+        return (result, false)
+    }
+
+    static func actions(_ element: AXUIElement) -> [String] {
+        actionsChecked(element).actions
     }
 
     /// Reads only the first `AXUIElement` of an array-valued attribute (such as `AXWindows`) without copying the rest.
@@ -376,41 +431,71 @@ enum AX {
     }
 
     /// Streams up to `limit` direct children directly from `AXUIElementCopyAttributeValues` batches without allocating
-    /// intermediate `[AnyObject]` or `[AXUIElement]` arrays.
-    static func forEachChild(_ element: AXUIElement, limit: Int, _ body: (AXUIElement) -> Void) {
-        guard limit > 0, !isOwnProcess(element) else { return }
+    /// intermediate `[AnyObject]` or `[AXUIElement]` arrays. Returning `false` from `body` stops iteration immediately.
+    @discardableResult
+    static func forEachChild(
+        _ element: AXUIElement,
+        attribute: CFAttrName = cfChildren,
+        limit: Int,
+        body: (AXUIElement) -> Bool
+    ) -> (yielded: Int, timedOut: Bool) {
+        guard limit > 0, !isOwnProcess(element) else { return (0, false) }
         var yielded = 0
         var index = 0
         while yielded < limit {
             let batch = min(100, limit - yielded)
             var raw: CFArray?
-            guard AXUIElementCopyAttributeValues(element, cfChildren.raw, index, batch, &raw) == .success,
-                  let cfArray = raw else { break }
+            let error = AXUIElementCopyAttributeValues(element, attribute.raw, index, batch, &raw)
+            if error == .cannotComplete {
+                return (yielded, true)
+            }
+            guard error == .success, let cfArray = raw else { break }
             let count = CFArrayGetCount(cfArray)
             guard count > 0 else { break }
             for i in 0..<count {
                 guard let ptr = CFArrayGetValueAtIndex(cfArray, i) else { continue }
                 let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
                 if CFGetTypeID(obj) == axUIElementTypeID {
-                    body(unsafeDowncast(obj, to: AXUIElement.self))
                     yielded += 1
-                    if yielded >= limit { return }
+                    if !body(unsafeDowncast(obj, to: AXUIElement.self)) {
+                        return (yielded, false)
+                    }
+                    if yielded >= limit { return (yielded, false) }
                 }
             }
             if count < batch { break }
             index += count
         }
+        return (yielded, false)
+    }
+
+    /// Streams children of `element`, preferring `AXVisibleChildren` for list/table/scroll containers so off-screen
+    /// rows don't starve sibling panes, falling back to `AXChildren` when `AXVisibleChildren` is empty or unsupported.
+    @discardableResult
+    static func forEachChild(
+        of element: AXUIElement,
+        role: String,
+        limit: Int,
+        body: (AXUIElement) -> Bool
+    ) -> (yielded: Int, timedOut: Bool) {
+        if visibleChildrenRoles.contains(role) {
+            let visible = forEachChild(element, attribute: cfVisibleChildren, limit: limit, body: body)
+            if visible.timedOut || visible.yielded > 0 {
+                return visible
+            }
+        }
+        return forEachChild(element, attribute: cfChildren, limit: limit, body: body)
     }
 
     /// Up to `limit` children, fetched in batches of 100 so huge tables and lists are never copied whole.
-    static func children(_ element: AXUIElement, limit: Int) -> [AXUIElement] {
+    static func children(_ element: AXUIElement, attribute: CFAttrName = cfChildren, limit: Int) -> [AXUIElement] {
         guard limit > 0, !isOwnProcess(element) else { return [] }
         var result: [AXUIElement] = []
         var index = 0
         while result.count < limit {
             let batch = min(100, limit - result.count)
             var raw: CFArray?
-            guard AXUIElementCopyAttributeValues(element, cfChildren.raw, index, batch, &raw) == .success,
+            guard AXUIElementCopyAttributeValues(element, attribute.raw, index, batch, &raw) == .success,
                   let cfArray = raw else { break }
             let count = CFArrayGetCount(cfArray)
             guard count > 0 else { break }
@@ -475,23 +560,26 @@ struct AXNodeInfo: Sendable {
     var title: String?
     var description: String?
     var placeholder: String?
+    var help: String?
     var frame: CGRect?
     var enabled: Bool
 
     init(role: String, subrole: String?, title: String?, description: String?, placeholder: String?,
-         frame: CGRect?, enabled: Bool) {
+         help: String? = nil, frame: CGRect?, enabled: Bool) {
         self.role = role
         self.subrole = subrole
         self.title = title
         self.description = description
         self.placeholder = placeholder
+        self.help = help
         self.frame = frame
         self.enabled = enabled
     }
 
     init(_ element: AXUIElement) {
         guard let raw = AX.copyRawValues(element, AX.cfElementAttributes) else {
-            self.init(role: "AXUnknown", subrole: nil, title: nil, description: nil, placeholder: nil, frame: nil, enabled: true)
+            self.init(role: "AXUnknown", subrole: nil, title: nil, description: nil, placeholder: nil, help: nil,
+                      frame: nil, enabled: true)
             return
         }
         self.init(rawValues: raw)
@@ -508,6 +596,7 @@ struct AXNodeInfo: Sendable {
         placeholder = AX.rawString(raw, at: 4)
         frame = AX.rawFrame(raw, originIndex: 5, extentIndex: 6)
         enabled = AX.rawBool(raw, at: 7) ?? true
+        help = AX.rawString(raw, at: 8)
     }
 
     /// From values read in `AX.elementAttributes` order (extra trailing values are ignored).
@@ -520,9 +609,10 @@ struct AXNodeInfo: Sendable {
         placeholder = AX.string(values[4])
         frame = AX.frame(origin: values[5], extent: values[6])
         enabled = AX.bool(values[7]) ?? true
+        help = AX.string(values[8])
     }
 
     var isSecure: Bool { AXRules.isSecure(role: role, subrole: subrole) }
 
-    var label: String? { AXRules.label(title: title, description: description, placeholder: placeholder) }
+    var label: String? { AXRules.label(title: title, description: description, placeholder: placeholder, help: help) }
 }

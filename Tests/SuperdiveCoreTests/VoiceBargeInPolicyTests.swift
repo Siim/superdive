@@ -48,6 +48,41 @@ struct VoiceBargeInPolicyTests {
         ))
     }
 
+    @Test func recognizesHardenedTwoWordSelfEchoAndNumberEquivalentsWhilePreservingExplicitInterrupts() {
+        let spoken = "Found 3 unread emails in Safari."
+        // Two-word partials with 1 substantive word (>= 4 chars, non-backchannel) match as self-echo.
+        for echo in ["actually Safari", "uh unread", "mumbled emails", "Found three", "three mumbled"] {
+            #expect(VoiceBargeInPolicy.isSelfEcho(echo, spokenReply: spoken), "Expected '\(echo)' to be self-echo")
+            #expect(!VoiceBargeInPolicy.shouldInterrupt(
+                partial: echo,
+                spokenReply: spoken,
+                isPushToTalk: false
+            ), "Expected '\(echo)' not to cut off TTS")
+        }
+
+        // Digit <-> spelled-out number equivalents ("3"/"three", "2"/"two", "1"/"one") work in both directions.
+        #expect(VoiceBargeInPolicy.isSelfEcho("2 items", spokenReply: "You have two items left."))
+        #expect(VoiceBargeInPolicy.isSelfEcho("two mumbled", spokenReply: "You have 2 items left."))
+        #expect(VoiceBargeInPolicy.isSelfEcho("1 tab", spokenReply: "Closed one tab."))
+        #expect(VoiceBargeInPolicy.isSelfEcho("one mumbled", spokenReply: "Closed 1 tab."))
+
+        // Backchannel / short non-substantive overlap alone does NOT make a 2-word partial self-echo.
+        #expect(!VoiceBargeInPolicy.isSelfEcho("and compose", spokenReply: "I opened Safari and checked your inbox."))
+        #expect(!VoiceBargeInPolicy.isSelfEcho("I think", spokenReply: "I opened Safari and checked your inbox."))
+        #expect(!VoiceBargeInPolicy.isSelfEcho("okay compose", spokenReply: "Okay, I opened Safari."))
+
+        // Explicit interrupts STILL cut off immediately even when paired with words from the spoken reply.
+        for interrupt in ["stop", "wait", "stop Safari", "wait emails"] {
+            #expect(!VoiceBargeInPolicy.isSelfEcho(interrupt, spokenReply: spoken),
+                    "Explicit interrupt '\(interrupt)' must never be suppressed as self-echo")
+            #expect(VoiceBargeInPolicy.shouldInterrupt(
+                partial: interrupt,
+                spokenReply: spoken,
+                isPushToTalk: false
+            ), "Explicit interrupt '\(interrupt)' must interrupt TTS")
+        }
+    }
+
     @Test func explicitInterruptCommandsCutOffImmediately() {
         let spoken = "I opened Safari and checked your latest pull requests."
         for cmd in ["Stop", "wait", "Quiet!", "hold on", "cancel", "peata", "oota", "aitab"] {

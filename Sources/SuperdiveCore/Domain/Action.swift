@@ -18,4 +18,6 @@ public enum Action: Sendable, Equatable {
     case openApp(String)
     /// The left button goes down at the first point, moves through the rest held, and comes up at the last.
     case drag([CGPoint])
+    /// Moves the pointer to a global point without clicking (e.g. mid-sentence pre-positioning).
+    case move(to: CGPoint)
 }

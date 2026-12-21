@@ -87,36 +87,118 @@ public enum Grounding {
         }
     }
 
+    /// Role priority when collapsing duplicate or nested same-label candidates: interactive controls beat clickable
+    /// wrappers, which beat passive wrappers, which beat passive leaf text/icons (`<button><span>Save</span></button>`).
+    private static func actionableRolePriority(_ element: UIElement) -> Int {
+        let role = element.role
+        if passiveChildRoles.contains(role) || role == "AXInlineTextBox" {
+            return 0
+        }
+        if passiveWrapperRoles.contains(role) || passiveContainerRoles.contains(role) {
+            return element.actions.contains("AXPress") ? 2 : 1
+        }
+        return 3
+    }
+
+    private static let passiveContainerRoles: Set<String> = [
+        "AXWindow", "AXSheet", "AXDrawer", "AXSplitGroup", "AXScrollArea", "AXToolbar", "AXTabGroup", "AXLayoutArea",
+        "AXList", "AXTable", "AXOutline", "AXBrowser", "AXWebArea", "AXColumn",
+    ]
+
+    /// Canonical normalized label key for collapsing nested same-label parent/child pairs.
+    private static func normalizedActionableLabel(_ label: String?) -> String? {
+        guard let label, !label.isEmpty else { return nil }
+        let trimmed = LabelMatch.trimWhitespace(label[...])
+        guard !trimmed.isEmpty else { return nil }
+        let primary = LabelMatch.stripTrailingHints(String(trimmed)) ?? String(trimmed)
+        let keys = LabelMatch.keys(primary)
+        return keys.isEmpty ? nil : keys.joined(separator: " ")
+    }
+
+    @inline(__always)
+    private static func framesNest(_ a: CGRect, _ b: CGRect) -> Bool {
+        a.insetBy(dx: -2, dy: -2).contains(b) || b.insetBy(dx: -2, dy: -2).contains(a)
+    }
+
     /// Controls found by label (`Accessibility.labelled`) that may be acted on: with a size, on the observed display
-    /// and not secure. The same spot reported twice counts once: clicking either is the same click.
+    /// and not secure. The same spot reported twice counts once, and nested same-label parent/child duplicates (such
+    /// as Electron/SwiftUI `<button><span>Save</span></button>` where one frame contains the other within 2 pt)
+    /// collapse into the interactive control rather than returning `.several`.
     public static func actionable(_ candidates: [UIElement], display: CGRect) -> [UIElement] {
         guard !candidates.isEmpty else { return [] }
-        var kept: [UIElement] = []
+        var kept: [UIElement?] = []
         kept.reserveCapacity(candidates.count)
-        if candidates.count <= 16 {
-            for element in candidates {
-                guard !element.isSecure else { continue }
-                let f = element.frame
-                guard f.width > 0, f.height > 0, f.intersects(display) else { continue }
-                var duplicate = false
-                for existing in kept where existing.frame == f {
-                    duplicate = true
-                    break
+        var seenFrames: [FrameKey: Int] = [:]
+        seenFrames.reserveCapacity(candidates.count)
+        var byLabel: [String: [Int]] = [:]
+        var collapsedAny = false
+
+        for element in candidates {
+            guard !element.isSecure else { continue }
+            let f = element.frame
+            guard f.width > 0, f.height > 0, f.intersects(display) else { continue }
+            let frameKey = FrameKey(f)
+            let priority = actionableRolePriority(element)
+
+            // 1. Exact same frame: keep the higher-priority interactive control (first wins on tie).
+            if let existingIndex = seenFrames[frameKey], let existing = kept[existingIndex] {
+                if priority > actionableRolePriority(existing) {
+                    kept[existingIndex] = element
+                    if let labelKey = normalizedActionableLabel(element.label),
+                       labelKey != normalizedActionableLabel(existing.label) {
+                        byLabel[labelKey, default: []].append(existingIndex)
+                    }
                 }
-                if !duplicate { kept.append(element) }
+                continue
             }
-        } else {
-            var seen = Set<FrameKey>(minimumCapacity: candidates.count)
-            for element in candidates {
-                guard !element.isSecure else { continue }
-                let f = element.frame
-                guard f.width > 0, f.height > 0, f.intersects(display) else { continue }
-                if seen.insert(FrameKey(f)).inserted {
-                    kept.append(element)
+
+            // 2. Nested same-label parent/child within 2 pt (same owner): collapse to the interactive control.
+            let labelKey = normalizedActionableLabel(element.label)
+            if let labelKey, let indices = byLabel[labelKey] {
+                var matchedIndices: [Int] = []
+                var maxExistingPriority = Int.min
+                for idx in indices {
+                    guard let existing = kept[idx],
+                          existing.ownerBundleID == element.ownerBundleID,
+                          framesNest(existing.frame, f) else { continue }
+                    matchedIndices.append(idx)
+                    let p = actionableRolePriority(existing)
+                    if p > maxExistingPriority { maxExistingPriority = p }
                 }
+                if !matchedIndices.isEmpty {
+                    if priority > maxExistingPriority {
+                        let primaryIdx = matchedIndices[0]
+                        if let old = kept[primaryIdx] {
+                            seenFrames.removeValue(forKey: FrameKey(old.frame))
+                        }
+                        kept[primaryIdx] = element
+                        seenFrames[frameKey] = primaryIdx
+                        if matchedIndices.count > 1 {
+                            for extraIdx in matchedIndices.dropFirst() {
+                                if let extra = kept[extraIdx] {
+                                    seenFrames.removeValue(forKey: FrameKey(extra.frame))
+                                }
+                                kept[extraIdx] = nil
+                                collapsedAny = true
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+
+            let newIndex = kept.count
+            kept.append(element)
+            seenFrames[frameKey] = newIndex
+            if let labelKey {
+                byLabel[labelKey, default: []].append(newIndex)
             }
         }
-        return kept
+
+        if collapsedAny {
+            return kept.compactMap { $0 }
+        }
+        return kept.map { $0! }
     }
 
     /// Among the candidates that fit `target` best, the one nearest Jev's box whose centre is within the `agrees`
@@ -292,15 +374,26 @@ public enum Grounding {
         return found.map(LabelChoice.one) ?? .none
     }
 
-    /// Minimum superset score for `chooseWindowFallback(byLabel:target:)` to accept a window control whose aria-label
-    /// adds concise context around every content word of `target` (e.g. "Send message (⌘↩)" → 0.79 for "the Send
-    /// button", "New thread in skyclone" → 0.82 for "the New Thread button").
+    /// Minimum superset score for `chooseWindowFallback(byLabel:target:near:)` to accept a window control whose
+    /// aria-label adds concise context around every content word of `target` (e.g. "Send message (⌘↩)" → 0.79 for
+    /// "the Send button", "New thread in skyclone" → 0.82 for "the New Thread button").
     public static let strongSupersetFit = 0.78
+
+    /// Maximum distance from `near` for proximity tie-breaking in `chooseWindowFallback(byLabel:target:near:)`.
+    private static let nearTieMaxDistance: CGFloat = 120
+    /// Minimum absolute distance margin over the runner-up when `runnerUp < 2 × best`.
+    private static let nearTieMinMargin: CGFloat = 80
 
     /// Window-button fallback when Jev gives no usable box: excludes `AXMenuBarItem` unless the description names or
     /// may name a menu-bar item, checks exact/full fits first (`>= fullFit`), and only if none exist falls back to
     /// strong superset fits (`!match.content.isEmpty`, `>= strongSupersetFit`, covering every content word of `target`).
-    public static func chooseWindowFallback(byLabel candidates: [UIElement], target: String) -> LabelChoice {
+    /// When `near` is supplied and multiple candidates tie, picks the closest candidate only if it lies within 120 pt
+    /// of `near` and is strictly closer than the runner-up by at least 2× or 80 pt.
+    public static func chooseWindowFallback(
+        byLabel candidates: [UIElement],
+        target: String,
+        near: CGPoint? = nil
+    ) -> LabelChoice {
         guard !candidates.isEmpty else { return .none }
         let match = LabelMatch(target)
         let allowMenuBar = match.mentionsMenuBar || match.mayNameMenuBarItem
@@ -308,9 +401,35 @@ public enum Grounding {
         let supersetThreshold = strongSupersetFit - tolerance
         let checkSuperset = !match.content.isEmpty
 
-        var fullMatch: UIElement?
-        var supersetMatch: UIElement?
-        var supersetCount = 0
+        if near == nil {
+            var fullMatch: UIElement?
+            var supersetMatch: UIElement?
+            var supersetCount = 0
+
+            for element in candidates {
+                let isMenuItem = element.role == "AXMenuBarItem"
+                if isMenuItem && !allowMenuBar { continue }
+
+                let eval = match.evaluate(label: element.label, identifier: nil)
+                let score = isMenuItem ? (eval.score > 0 || eval.wholeContradicts ? eval.score : 1) : eval.score
+
+                if score >= fullThreshold {
+                    if fullMatch != nil { return .several }
+                    fullMatch = element
+                } else if fullMatch == nil, checkSuperset, supersetCount < 2,
+                          score >= supersetThreshold, eval.coversContent {
+                    supersetCount += 1
+                    if supersetMatch == nil { supersetMatch = element }
+                }
+            }
+
+            if let fullMatch { return .one(fullMatch) }
+            if supersetCount == 0 { return .none }
+            return supersetCount == 1 ? .one(supersetMatch!) : .several
+        }
+
+        var fullMatches: [UIElement] = []
+        var supersetMatches: [UIElement] = []
 
         for element in candidates {
             let isMenuItem = element.role == "AXMenuBarItem"
@@ -320,18 +439,38 @@ public enum Grounding {
             let score = isMenuItem ? (eval.score > 0 || eval.wholeContradicts ? eval.score : 1) : eval.score
 
             if score >= fullThreshold {
-                if fullMatch != nil { return .several }
-                fullMatch = element
-            } else if fullMatch == nil, checkSuperset, supersetCount < 2,
-                      score >= supersetThreshold, eval.coversContent {
-                supersetCount += 1
-                if supersetMatch == nil { supersetMatch = element }
+                fullMatches.append(element)
+            } else if fullMatches.isEmpty, checkSuperset, score >= supersetThreshold, eval.coversContent {
+                supersetMatches.append(element)
             }
         }
 
-        if let fullMatch { return .one(fullMatch) }
-        if supersetCount == 0 { return .none }
-        return supersetCount == 1 ? .one(supersetMatch!) : .several
+        if fullMatches.count == 1 { return .one(fullMatches[0]) }
+        if fullMatches.count > 1 {
+            return disambiguateByNear(fullMatches, near: near!).map(LabelChoice.one) ?? .several
+        }
+        if supersetMatches.isEmpty { return .none }
+        if supersetMatches.count == 1 { return .one(supersetMatches[0]) }
+        return disambiguateByNear(supersetMatches, near: near!).map(LabelChoice.one) ?? .several
+    }
+
+    private static func disambiguateByNear(_ matches: [UIElement], near: CGPoint) -> UIElement? {
+        guard near.x.isFinite, near.y.isFinite, matches.count >= 2 else { return nil }
+        var best: UIElement?
+        var bestDist = CGFloat.infinity
+        var runnerUpDist = CGFloat.infinity
+        for element in matches {
+            let d = hypot(element.frame.midX - near.x, element.frame.midY - near.y)
+            if d < bestDist {
+                runnerUpDist = bestDist
+                bestDist = d
+                best = element
+            } else if d < runnerUpDist {
+                runnerUpDist = d
+            }
+        }
+        guard let winner = best, bestDist <= nearTieMaxDistance, runnerUpDist > bestDist else { return nil }
+        return (runnerUpDist >= bestDist * 2 || runnerUpDist - bestDist >= nearTieMinMargin) ? winner : nil
     }
 
     static let labelMargin = 0.1

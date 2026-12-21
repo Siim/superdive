@@ -24,16 +24,19 @@ public struct JevClient: Sendable {
     private let cachedModelsRequest: URLRequest?
     private let transport: any HTTPTransport
     private let sleep: @Sendable (Duration) async throws -> Void
+    private let jitter: @Sendable () -> Duration
 
     public init(apiKey: String?, model: String, transport: any HTTPTransport,
                 baseURL: URL = JevClient.defaultBaseURL) {
         self.init(apiKey: apiKey, model: model, transport: transport, baseURL: baseURL,
-                  sleep: { try await Task.sleep(for: $0) })
+                  sleep: { try await Task.sleep(for: $0) },
+                  jitter: { .milliseconds(Int.random(in: 0...50)) })
     }
 
-    /// `sleep` is injectable so tests can observe retry delays.
+    /// `sleep` and `jitter` are injectable so tests can observe deterministic retry delays.
     init(apiKey: String?, model: String, transport: any HTTPTransport, baseURL: URL,
-         sleep: @escaping @Sendable (Duration) async throws -> Void) {
+         sleep: @escaping @Sendable (Duration) async throws -> Void,
+         jitter: @escaping @Sendable () -> Duration = { .zero }) {
         let resolvedAuth: String?
         if let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             resolvedAuth = "Bearer \(trimmed)"
@@ -45,6 +48,7 @@ public struct JevClient: Sendable {
         self.transport = transport
         self.baseURL = baseURL
         self.sleep = sleep
+        self.jitter = jitter
 
         let systemOneURL = baseURL.appending(path: "v1/systemone")
         let modelsURL = baseURL.appending(path: "v1/models")
@@ -80,14 +84,25 @@ public struct JevClient: Sendable {
     /// Asks `questions` (in order) about `state`. When `image` is set, `state` must contain `.image` where the
     /// image belongs, and questions refer to it by that key (e.g. `screen`).
     public func ask(state: JevValue, image: Frame? = nil, questions: [JevNamedQuestion]) async throws -> JevResponse {
+        try Task.checkCancellation()
         let authorization = try requireAuthorization()
         let request = try makeRequest(state: state, image: image, questions: questions, authorization: authorization)
         let clock = ContinuousClock()
         let start = clock.now
         var attempts = 1
-        var (data, response) = try await send(request)
+        var (data, response): (Data, HTTPURLResponse)
+        do {
+            (data, response) = try await transport.send(request)
+        } catch let error as URLError where error.code == .networkConnectionLost {
+            try Task.checkCancellation()
+            attempts += 1
+            (data, response) = try await send(request)
+        } catch {
+            throw Self.mapTransportError(error)
+        }
         if Self.isRetryable(response.statusCode) {
-            try await sleep(Self.retryDelay(response))
+            try await sleep(Self.retryDelay(response, jitter: jitter()))
+            try Task.checkCancellation()
             attempts += 1
             (data, response) = try await send(request)
         }
@@ -170,6 +185,7 @@ public struct JevClient: Sendable {
             imageRef = nil
         }
 
+        try Task.checkCancellation()
         let boundary = Self.makeBoundary()
         let data = try Self.encodeMultipartBody(
             boundary: boundary,
@@ -669,25 +685,28 @@ public struct JevClient: Sendable {
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
             return try await transport.send(request)
-        } catch let error as SuperdiveError {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .timedOut {
-            throw SuperdiveError.timeout("Jev")
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch let error as URLError {
-            throw SuperdiveError.jev(status: 0, message: "network error \(error.code.rawValue)")
         } catch {
-            throw SuperdiveError.jev(status: 0, message: "network error")
+            throw Self.mapTransportError(error)
         }
     }
 
-    static func isRetryable(_ status: Int) -> Bool { status == 429 || status == 529 }
+    private static func mapTransportError(_ error: any Error) -> any Error {
+        switch error {
+        case let error as SuperdiveError: return error
+        case is CancellationError: return CancellationError()
+        case let error as URLError where error.code == .timedOut: return SuperdiveError.timeout("Jev")
+        case let error as URLError where error.code == .cancelled: return CancellationError()
+        case let error as URLError: return SuperdiveError.jev(status: 0, message: "network error \(error.code.rawValue)")
+        default: return SuperdiveError.jev(status: 0, message: "network error")
+        }
+    }
 
-    /// max(Retry-After, 150 ms), capped at 1 s. Retry-After may be seconds or an HTTP date.
-    static func retryDelay(_ response: HTTPURLResponse) -> Duration {
+    static func isRetryable(_ status: Int) -> Bool {
+        status == 429 || status == 502 || status == 503 || status == 504 || status == 529
+    }
+
+    /// max(Retry-After, 150 ms) + optional jitter, capped at 1 s. Retry-After may be seconds or an HTTP date.
+    static func retryDelay(_ response: HTTPURLResponse, jitter: Duration = .zero) -> Duration {
         var delay = minRetryDelay
         if let value = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces) {
             let seconds: Double?
@@ -713,7 +732,8 @@ public struct JevClient: Sendable {
                 delay = max(delay, .milliseconds(Int((min(seconds, 60) * 1000).rounded(.up))))
             }
         }
-        return min(delay, maxRetryDelay)
+        let total = jitter > .zero ? delay + jitter : delay
+        return min(total, maxRetryDelay)
     }
 
     /// A short, user-safe message. Never echoes request input (422 details include it).

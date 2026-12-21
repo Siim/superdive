@@ -10,6 +10,8 @@ struct ShortcutRecorder: View {
     let problem: (Shortcut) -> String?
     let onRecording: (Bool) -> Void
 
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var recording = false
     @State private var monitor: Any?
     @State private var message: String?
@@ -19,10 +21,44 @@ struct ShortcutRecorder: View {
             Button {
                 recording ? stop() : start()
             } label: {
-                Text(recording ? "Press the shortcut…" : shortcut.display)
-                    .font(.system(.body, design: recording ? .default : .rounded).weight(.medium))
-                    .frame(minWidth: 110)
+                HStack(spacing: 5) {
+                    if recording {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
+                    Text(recording ? "Press the shortcut…" : shortcut.display)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(recording ? Color.accentColor : Color.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .frame(minWidth: 112)
+                .glassEffect(
+                    .regular
+                        .tint(recording ? Color.accentColor.opacity(0.24) : nil)
+                        .interactive(),
+                    in: .capsule
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(
+                            recording
+                                ? Color.accentColor.opacity(contrast == .increased ? 1.0 : 0.85)
+                                : Color.primary.opacity(contrast == .increased ? 0.35 : 0.08),
+                            lineWidth: recording ? 1.5 : (contrast == .increased ? 1 : 0.5)
+                        )
+                )
+                .shadow(
+                    color: recording ? Color.accentColor.opacity(0.32) : .clear,
+                    radius: recording ? 6 : 0
+                )
+                .contentShape(Capsule(style: .continuous))
             }
+            .buttonStyle(.plain)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: recording)
             .accessibilityLabel(recording ? "Recording \(title) shortcut. Press the new keys." : "\(title) shortcut, \(shortcut.spoken)")
             .accessibilityHint("Click, then press a new shortcut. Escape cancels.")
             if let message {

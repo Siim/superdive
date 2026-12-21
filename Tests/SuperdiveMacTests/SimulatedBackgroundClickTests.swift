@@ -864,6 +864,58 @@ private final class Box<Value: Sendable>: Sendable {
         let roundTripped = try JSONDecoder().decode(PilotSettings.self, from: encoded)
         #expect(roundTripped.privateBackgroundClicksEnabled == true)
     }
+
+    @Test func defaultTimingsMatchTightenedBackgroundClickConstants() {
+        #expect(SimulatedBackgroundClick.defaultClickHold == .milliseconds(20))
+        #expect(SimulatedBackgroundClick.defaultVerificationPollInterval == .milliseconds(10))
+        #expect(SimulatedBackgroundClick.defaultModifierPollInterval == .milliseconds(5))
+    }
+
+    @Test func windowEyesChangeObserverChecksAXBeforeTakingScreenshot() async throws {
+        final class CountingEyes: Eyes, Sendable {
+            private let seq = Mutex<UInt64>(0)
+            let observeCalls = Mutex(0)
+            let changedCalls = Mutex(0)
+
+            func observe(after: ContinuousClock.Instant?, detail: FrameDetail) async throws -> Observation {
+                let next = seq.withLock { value -> UInt64 in value += 1; return value }
+                observeCalls.withLock { $0 += 1 }
+                let frame = Frame(
+                    sequence: next,
+                    capturedAt: .now,
+                    image: Data(),
+                    format: .jpeg,
+                    pixelSize: CGSize(width: 100, height: 100),
+                    displayFrame: CGRect(x: 0, y: 0, width: 100, height: 100)
+                )
+                return Observation(frame: frame)
+            }
+
+            func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {}
+            func crop(_ region: CGRect) async throws -> Frame { try await observe(after: nil, detail: .glance).frame }
+            func changed(_ region: CGRect?, since sequence: UInt64) async -> Bool {
+                changedCalls.withLock { $0 += 1 }
+                return false
+            }
+        }
+
+        let calc = FakeCalculator()
+        let displayText = try #require(calc.tree.children(calc.display, limit: 10).first)
+        let eyes = CountingEyes()
+        let observer = WindowEyesChangeObserver(eyes: eyes, accessibility: calc.scoped())
+
+        let baseline = try #require(await observer.captureBaseline(for: calculatorTarget, region: sevenRegion))
+        #expect(baseline.frameSequence == 1)
+        #expect(baseline.axFingerprint != nil)
+        #expect(eyes.observeCalls.withLock { $0 } == 1)
+
+        // Mutating AX state causes hasObservedChange to return true from AX alone without another screenshot!
+        calc.tree.set(displayText, AX.value, "999" as NSString)
+        let changed = await observer.hasObservedChange(for: calculatorTarget, region: sevenRegion, since: baseline)
+        #expect(changed)
+        #expect(eyes.observeCalls.withLock { $0 } == 1, "AX change detected without taking a second screenshot")
+        #expect(eyes.changedCalls.withLock { $0 } == 0)
+    }
 }
 
 private enum RecordedWindowLocations {

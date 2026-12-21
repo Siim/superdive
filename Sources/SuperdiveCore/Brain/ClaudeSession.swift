@@ -74,6 +74,7 @@ public actor ClaudeSession: BrainSession {
     private var sentHistoryCount = 0
     private var sentHeard: String?
     private var sentRouteContext: RouteContext?
+    private var sentInstalledApps: [String] = []
     /// `stderrCount` after the most recent successful turn, so earlier warnings never misclassify a later error or exit.
     private var stderrMark = 0
     /// New turns and dropped streams in the order they happened, handled one at a time (each command's writes
@@ -346,6 +347,7 @@ public actor ClaudeSession: BrainSession {
         sentTask = nil
         sentHeard = nil
         sentRouteContext = nil
+        sentInstalledApps.removeAll(keepingCapacity: false)
         wakeTelemetryWaiters()
         telemetrySink.finish()
         reader?.cancel()
@@ -362,17 +364,25 @@ public actor ClaudeSession: BrainSession {
         let continuation = pending.continuation
         if closed { return continuation.finish(throwing: CancellationError()) }
         if let failure { return continuation.finish(throwing: failure) }
-        noteEffort(pending.request.effort)
-        let message: (data: Data, imageSize: CGSize?)
-        do { message = try self.message(for: pending.request) } catch { return continuation.finish(throwing: error) }
-        // Older turns still waiting for their result are superseded and interrupted before this message goes out.
-        var interrupts: [Data] = []
+        // Supersede and interrupt older turns BEFORE encoding the new turn's screenshot and prompt, so Claude Code
+        // begins cancelling immediately while we prepare the next payload.
         if !queue.isEmpty {
+            var interrupts: [Data] = []
             queue.forEach { older in
                 finish(older, throwing: CancellationError())
                 if let interrupt = interruption(for: older) { interrupts.append(interrupt) }
             }
+            if !interrupts.isEmpty {
+                startReading()
+                for interrupt in interrupts { try? await process.write(interrupt) }
+                if pending.handle.dropped { return }
+                if closed { return continuation.finish(throwing: CancellationError()) }
+                if let failure { return continuation.finish(throwing: failure) }
+            }
         }
+        noteEffort(pending.request.effort)
+        let message: (data: Data, imageSize: CGSize?)
+        do { message = try self.message(for: pending.request) } catch { return continuation.finish(throwing: error) }
         let turn = Turn(id: turnsSent, handle: pending.handle, continuation: continuation, imageSize: message.imageSize)
         turnsSent += 1
         queue.append(turn)
@@ -384,7 +394,6 @@ public actor ClaudeSession: BrainSession {
         }
         startReading()
         // A failed write means the process is gone; the reader reports why once stdout ends.
-        for interrupt in interrupts { try? await process.write(interrupt) }
         try? await process.write(message.data)
     }
 
@@ -428,6 +437,9 @@ public actor ClaudeSession: BrainSession {
         let heardChanged = heard?.isEmpty == false && heard != sentHeard
         let routeChanged = request.routeContext != nil && request.routeContext != sentRouteContext
         let taskChanged = request.isFollowUpTask || (sentTask != nil && sentTask != request.task)
+        let includeInstalledApps = request.isFollowUpTask
+            && !request.installedApps.isEmpty
+            && request.installedApps != sentInstalledApps
         var image: (data: Data, format: ImageFormat, size: CGSize)?
         if let frame = request.observation?.frame {
             image = BrainImage.fitted(frame, maxSide: (first || request.sharpLook) ? 1024 : replanImageMaxSide)
@@ -436,12 +448,14 @@ public actor ClaudeSession: BrainSession {
             ? BrainPrompt.user(for: request, screenshotAttached: image != nil, format: .lines, imageSize: image?.size)
             : BrainPrompt.followUp(for: request, newHistory: newHistory, heard: heardChanged ? heard : nil,
                                    taskChanged: taskChanged, screenshotAttached: image != nil, imageSize: image?.size,
-                                   routeContext: routeChanged ? request.routeContext : nil)
+                                   routeContext: routeChanged ? request.routeContext : nil,
+                                   includeInstalledApps: includeInstalledApps)
         let data = try encodeMessage(prompt: prompt, attaching: image.map { ($0.data, $0.format) })
         sentTask = request.task
         sentHistoryCount = history.count
         if heardChanged { sentHeard = heard }
         if first || routeChanged { sentRouteContext = request.routeContext }
+        if first || includeInstalledApps { sentInstalledApps = request.installedApps }
         return (data, image?.size)
     }
 
@@ -730,6 +744,7 @@ public actor ClaudeSession: BrainSession {
         sentTask = nil
         sentHeard = nil
         sentRouteContext = nil
+        sentInstalledApps.removeAll(keepingCapacity: false)
         wakeTelemetryWaiters()
         telemetrySink.finish()
     }

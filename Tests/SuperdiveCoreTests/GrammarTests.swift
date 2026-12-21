@@ -528,6 +528,115 @@ import Testing
         #expect(Grammar.leadingOpenAppPrefix("ava t kolm code ja tee korda", apps: devApps) == "T3 Code (Nightly)")
     }
 
+    @Test func politeFillersBeforeTypedTextPreserveCase() {
+        for (request, expected) in [
+            ("please type hello world", "hello world"),
+            ("Please type Hello World", "Hello World"),
+            ("can you type Running Late", "Running Late"),
+            ("could you type \"Hello, World\"", "Hello, World"),
+            ("Superdive, type: See you at Five", "See you at Five"),
+            ("Hey Superdive, please type: Q3 Budget", "Q3 Budget"),
+            ("Palun kirjuta: Tere Maailm!", "Tere Maailm!"),
+            ("Palun trüki: Hello 123", "Hello 123"),
+        ] {
+            #expect(Grammar.parse(request, apps: apps) == .type(expected), "\(request)")
+        }
+        // Unquoted "write" remains a Brain task even with polite fillers.
+        #expect(Grammar.parse("please write an email to Anna", apps: apps) == nil)
+        #expect(Grammar.parse("can you type", apps: apps) == nil)
+    }
+
+    @Test func expandedUniversalShortcutsAndNavigationFastPaths() {
+        for (request, chord) in [
+            ("find", "cmd+f"),
+            ("find on page", "cmd+f"),
+            ("close window", "cmd+w"),
+            ("close this window", "cmd+w"),
+            ("open settings", "cmd+,"),
+            ("open preferences", "cmd+,"),
+            ("print", "cmd+p"),
+            ("bold", "cmd+b"),
+            ("italic", "cmd+i"),
+            ("underline", "cmd+u"),
+            ("full screen", "ctrl+cmd+f"),
+            ("toggle fullscreen", "ctrl+cmd+f"),
+            ("next window", "cmd+`"),
+            ("switch window", "cmd+`"),
+            ("escape", "escape"),
+            ("return", "return"),
+            ("enter", "return"),
+            ("tab", "tab"),
+            ("space", "space"),
+            ("backspace", "delete"),
+            ("page up", "pageup"),
+            ("page down", "pagedown"),
+            // Estonian universal shortcuts
+            ("kopeeri", "cmd+c"),
+            ("kleebi", "cmd+v"),
+            ("lõika", "cmd+x"),
+            ("võta tagasi", "cmd+z"),
+            ("salvesta", "cmd+s"),
+            ("uus vaheleht", "cmd+t"),
+            ("sulge vaheleht", "cmd+w"),
+            ("värskenda", "cmd+r"),
+            ("lae uuesti", "cmd+r"),
+            ("vali kõik", "cmd+a"),
+            ("suumi sisse", "cmd+="),
+            ("suumi välja", "cmd+-"),
+            ("otsi", "cmd+f"),
+            ("sulge aken", "cmd+w"),
+        ] {
+            #expect(Grammar.parse(request, apps: apps) == .keys(KeyChord(parsing: chord)!), "\(request)")
+            #expect(Grammar.isFastCommand(request), "\(request) should be a fast command")
+        }
+
+        // Expanded app focus/switch/show/return verbs and click/pick/press/scroll phrasings.
+        for (request, expected) in [
+            ("focus Safari", Command.openApp("Safari")),
+            ("show Mail", .openApp("Mail")),
+            ("back to Notes", .openApp("Notes")),
+            ("return to Safari", .openApp("Safari")),
+            ("press Continue", .click(target: "the Continue", kind: .click)),
+            ("pick Dark Mode", .click(target: "the Dark Mode", kind: .click)),
+            ("go up", .scroll(.up)),
+            ("go down", .scroll(.down)),
+            ("back to top", .scroll(.top)),
+            ("top of the page", .scroll(.top)),
+            ("bottom of the page", .scroll(.bottom)),
+            ("scroll down more", .scroll(.down)),
+            ("scroll up more", .scroll(.up)),
+            // Preserved disambiguations
+            ("focus address bar", .keys(KeyChord(modifiers: [.command], key: "l"))),
+            ("open system settings", .openApp("System Settings")),
+            ("show me Export", .point("the Export")),
+            ("vali Seaded", .click(target: "the Seaded", kind: .click)),
+        ] {
+            #expect(Grammar.parse(request, apps: apps) == expected, "\(request)")
+        }
+
+        // Safety & Brain fallbacks preserved.
+        for request in [
+            "show me how to add a mask",
+            "hide this window",
+            "quit",
+            "quit Safari",
+            "press cmd+banana",
+            "press it",
+            "make the text bold",
+            "find the invoice PDF in Finder",
+        ] {
+            #expect(Grammar.parse(request, apps: apps) == nil, "\(request)")
+        }
+
+        #expect(Grammar.isFastCommand("scroll down"))
+        #expect(Grammar.isFastCommand("keri alla"))
+        #expect(Grammar.isFastCommand("press command s"))
+        #expect(Grammar.isFastCommand("clear drawings"))
+        #expect(!Grammar.isFastCommand("open Safari"))
+        #expect(!Grammar.isFastCommand("click Send"))
+        #expect(!Grammar.isFastCommand("search YouTube for jazz"))
+    }
+
     @Test func estonianSpokenControlAndRouterShortlisting() {
         for stop in ["peata", "stopp", "katkesta", "lõpeta", "tühista", "seis",
                      "ära tee", "jäta pooleli", "unusta ära",
@@ -657,5 +766,86 @@ import Testing
                       ("Compose", false), (nil, false), ("Empty Trash", true), ("Postpone", false)])
     func riskWords(label: String?, risky: Bool) {
         #expect(RiskWords.isRisky(label) == risky)
+    }
+}
+
+@Suite struct FollowUpFastPathTests {
+    @Test func fastSentStatusQueryMatchesUnambiguousQueriesOnly() {
+        for query in [
+            "is it sent",
+            "Is it sent?",
+            "did it send?",
+            "did you send it?",
+            "did that send",
+            "was it sent?",
+            "has it been sent?",
+            "please is it sent?",
+            "kas see saadeti?",
+            "kas saatsid ära",
+            "kas see on saadetud?",
+        ] {
+            #expect(FollowUpAnswerer.fastSentStatusQuery(query), "\(query)")
+        }
+
+        for nonQuery in [
+            "",
+            "send it",
+            "actually send it now",
+            "send it again to Mark",
+            "is it sent? if not, send it",
+            "is it sent and can you close Mail",
+            "think hard: is it sent?",
+            "what's the subject?",
+            "open Mail",
+        ] {
+            #expect(!FollowUpAnswerer.fastSentStatusQuery(nonQuery), "\(nonQuery)")
+        }
+    }
+
+    @Test func mightBeFollowUpSkipsOrdinaryImperativesAndKeepsQuestionsAndRecallCues() {
+        for followUp in [
+            "is it sent?",
+            "did it send",
+            "was that email sent",
+            "has it been sent",
+            "have you finished",
+            "what's the subject",
+            "who did you address it to",
+            "where did you save it",
+            "which one did you pick",
+            "how did that go",
+            "can you repeat that",
+            "could you read that back",
+            "tell me what you wrote",
+            "repeat the reply",
+            "read the subject",
+            "show the recipient",
+            "kas see saadeti",
+            "mis oli teema",
+            "kes sai kirja",
+            "kus see oli",
+            "kuidas läks",
+            "the subject line",
+            "what you typed",
+            "check if done?",
+        ] {
+            #expect(FollowUpAnswerer.mightBeFollowUp(followUp), "\(followUp)")
+        }
+
+        for imperative in [
+            "",
+            "search YouTube for jazz",
+            "write an email to Anna",
+            "open Safari and check the weather",
+            "make it shorter",
+            "add a sign-off",
+            "delete that draft",
+            "check my calendar for tomorrow",
+            "summarize the webpage in Safari",
+            "find the invoice PDF in Finder",
+            "scroll down",
+        ] {
+            #expect(!FollowUpAnswerer.mightBeFollowUp(imperative), "\(imperative)")
+        }
     }
 }

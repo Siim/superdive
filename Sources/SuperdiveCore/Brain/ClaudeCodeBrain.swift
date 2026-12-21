@@ -20,6 +20,9 @@ public actor ClaudeCodeBrain: HarnessBrain {
         BrainSessionFingerprint(harness: kind, brainType: String(reflecting: Self.self), model: model, effort: effort,
                                 speedTier: speedTier.effective(for: .claudeCode))
     }
+    public nonisolated func preferredImageDetail(isFirstSessionTurn: Bool, sharpLook: Bool) -> FrameDetail {
+        sharpLook ? .look : .glance
+    }
     /// Whether the most recent plan or session ran on a warm spare.
     public private(set) var lastPlanUsedWarmSpare = false
 
@@ -80,7 +83,7 @@ public actor ClaudeCodeBrain: HarnessBrain {
     static let signInHint = "Open Terminal, run claude, and sign in."
 
     public init(model: String = "claude-sonnet-5-5", effort: String = "low", speedTier: BrainSpeedTier = .standard,
-                runner: any ProcessRunner = FoundationProcessRunner(), executable: URL? = nil,
+                runner: any ProcessRunner = FoundationProcessRunner.shared, executable: URL? = nil,
                 timeout: Duration = .seconds(90), keepsWarmSpare: Bool = true, spareLifetime: Duration = .seconds(30 * 60),
                 sessionLifetime: Duration = .seconds(30 * 60), maxSteps: Int = PlanSchema.maxSteps,
                 home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) {
@@ -313,7 +316,9 @@ public actor ClaudeCodeBrain: HarnessBrain {
     private func spawn(effort sessionEffort: String? = nil) async throws -> Spare {
         let executable = try await resolveExecutable()
         let environment = Self.environment(await runner.environment())
-        let workspace = try HarnessWorkspace.make()
+        let workspace = try (runner is FoundationProcessRunner
+            ? HarnessWorkspace.makeStable(named: "claude-code")
+            : HarnessWorkspace.make())
         do {
             let process = try await runner.start(ProcessRequest(
                 executable: executable,
@@ -331,19 +336,52 @@ public actor ClaudeCodeBrain: HarnessBrain {
         candidate.process.isRunning && ContinuousClock.now - candidate.startedAt < spareLifetime
     }
 
-    /// The warm spare when it's alive and younger than `spareLifetime`, else a cold start.
+    /// The warm spare when it's alive and younger than `spareLifetime`, else adopts an active in-flight refill or
+    /// performs a cold start (cancelling any sleeping delayed refill so we never double-spawn).
     private func take() async throws -> (Spare, warm: Bool) {
-        if let spare {
-            self.spare = nil
-            if isValid(spare) {
-                lastPlanUsedWarmSpare = true
-                return (spare, true)
+        if let spare = consumeValidSpare() {
+            lastPlanUsedWarmSpare = true
+            return (spare, true)
+        }
+        if let inFlight = refilling {
+            if refillingDelayed {
+                refillID += 1
+                inFlight.cancel()
+                refilling = nil
+                refillingDelayed = false
+            } else {
+                try await awaitInFlightRefill(inFlight)
+                if let adopted = consumeValidSpare() {
+                    lastPlanUsedWarmSpare = true
+                    return (adopted, true)
+                }
             }
-            spare.process.terminate()
-            spare.workspace.remove()
         }
         lastPlanUsedWarmSpare = false
         return (try await spawn(), false)
+    }
+
+    private func consumeValidSpare() -> Spare? {
+        guard let spare else { return nil }
+        self.spare = nil
+        if isValid(spare) {
+            return spare
+        }
+        spare.process.terminate()
+        spare.workspace.remove()
+        return nil
+    }
+
+    private func awaitInFlightRefill(_ task: Task<Void, Never>) async throws {
+        try Task.checkCancellation()
+        let (done, finish) = AsyncStream.makeStream(of: Void.self)
+        let bridge = Task {
+            await task.value
+            finish.finish()
+        }
+        defer { bridge.cancel() }
+        for await _ in done {}
+        try Task.checkCancellation()
     }
 
     @discardableResult

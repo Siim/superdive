@@ -238,6 +238,97 @@ public struct RecentTaskRecord: Sendable, Equatable {
 
 /// Resolves a Jev follow-up classification into a zero-action answer, or nil to fall back to the Brain.
 public enum FollowUpAnswerer {
+    /// Unambiguous read-only sent-status queries (EN + ET) that can be answered in <1 ms directly from
+    /// `RecentTaskRecord.sentStatusAnswer()` with zero Jev call.
+    private static let fastSentStatusPhrases: Set<String> = [
+        "is it sent", "is it sent yet", "is that sent", "is that sent yet",
+        "did it send", "did it send yet", "did that send", "did that send yet",
+        "did you send it", "did you send that", "did you send it yet",
+        "did you send the email", "did you send the message",
+        "was it sent", "was it sent yet", "was that sent", "was that sent yet",
+        "was the email sent", "was that email sent", "was the message sent",
+        "has it been sent", "has it been sent yet", "has that been sent",
+        "has it sent", "has it sent yet",
+        "did it go through", "did that go through", "did it go out",
+        "has it gone out", "has it gone out yet",
+        // Estonian
+        "kas see saadeti", "kas see saadeti ära", "kas see on saadetud",
+        "kas see läks ära", "kas see läks teele",
+        "kas saatsid ära", "kas saatsid selle ära",
+        "kas sa saatsid ära", "kas sa saatsid selle ära",
+        "kas saatsid kirja ära", "kas saatsid sõnumi ära",
+    ]
+
+    private static let followUpLeadingWords: Set<String> = [
+        "is", "isn't", "was", "wasn't", "did", "didn't", "has", "hasn't", "have", "haven't",
+        "what", "what's", "who", "who's", "where", "where's", "which", "how", "how's",
+        "can", "could", "tell", "repeat", "read", "show",
+        // Estonian
+        "kas", "mis", "kes", "kus", "kuidas",
+    ]
+
+    private static let followUpRecallCues: Set<String> = [
+        "sent", "posted", "published", "submitted",
+        "wrote", "typed", "said",
+        "subject", "recipient", "address", "addressed", "reply", "replied",
+        // Estonian
+        "saadetud", "saadeti", "saatsid", "kirjutasid", "teema", "vastus",
+    ]
+
+    private static let followUpAddressFillers: [String] = [
+        "hey superdive, ", "hey superdive ", "superdive, ", "superdive ",
+        "please, ", "please ", "ok, ", "ok ", "okay, ", "okay ",
+        "palun, ", "palun ", "okei, ", "okei ", "kuule, ", "kuule ",
+    ]
+
+    /// True when `request` is an unambiguous read-only sent-status question (`"is it sent?"`, `"did it send?"`,
+    /// `"did you send it?"`, `"was it sent?"`, `"has it been sent?"`, `"kas see saadeti?"`, `"kas saatsid ära?"`)
+    /// with no second clause, condition, or deep-thinking prefix, so Pilot can answer directly from the ground-truth
+    /// ledger in <1 ms with zero Jev call.
+    public static func fastSentStatusQuery(_ request: String) -> Bool {
+        let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        // Reject multi-clause utterances like "is it sent? if not, send it".
+        if let questionIdx = trimmed.firstIndex(of: "?") {
+            let afterQuestion = trimmed[trimmed.index(after: questionIdx)...]
+            if afterQuestion.contains(where: { !$0.isWhitespace && $0 != "?" && $0 != "!" && $0 != "." }) {
+                return false
+            }
+        }
+        let lowerRaw = trimmed.lowercased()
+        if lowerRaw.hasPrefix("think hard") || lowerRaw.hasPrefix("think carefully") || lowerRaw.hasPrefix("carefully:")
+            || lowerRaw.hasPrefix("carefully,") || lowerRaw.hasPrefix("carefully ") {
+            return false
+        }
+        let normalized = Grammar.normalize(trimmed)
+        guard !normalized.isEmpty, !Grammar.isCompound(normalized) else { return false }
+        return fastSentStatusPhrases.contains(normalized)
+    }
+
+    /// Fast (<1 ms) heuristic identifying utterances that might be a read-only follow-up question to the previous task,
+    /// so ordinary imperative commands (`"search YouTube for jazz"`, `"write an email to Anna"`) skip the serial
+    /// `quickFollowUp` Jev HTTP round-trip.
+    public static func mightBeFollowUp(_ request: String) -> Bool {
+        let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("?") { return true }
+
+        var lower = trimmed.replacingOccurrences(of: "\u{2019}", with: "'").lowercased()
+        var stripped = true
+        while stripped {
+            stripped = false
+            for filler in followUpAddressFillers where lower.hasPrefix(filler) {
+                lower = String(lower.dropFirst(filler.count)).trimmingCharacters(in: .whitespaces)
+                stripped = true
+                break
+            }
+        }
+        let tokens = lower.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+        guard let first = tokens.first else { return false }
+        if followUpLeadingWords.contains(first) { return true }
+        return tokens.contains(where: followUpRecallCues.contains)
+    }
+
     public static func resolve(_ classification: FollowUpClassification, for recent: RecentTaskRecord,
                                settings: PilotSettings = PilotSettings()) -> String? {
         guard !recent.sensitive else { return nil }

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import SuperdiveCore
@@ -90,14 +91,20 @@ import Testing
 
         // Blinking cursor changes only 2 of 2560 cells (0.078% < 0.5%) at t0 + 40ms.
         sm.onFrame(at: t0.advanced(by: .milliseconds(40)), changedFraction: 2.0 / 2560.0, hasDirtyRects: true)
-        // Frame with zero dirty rects at t0 + 60ms.
-        sm.onFrame(at: t0.advanced(by: .milliseconds(60)), changedFraction: 0.0, hasDirtyRects: false)
-
-        // Quiet target must remain t0 + 85ms (unextended by cursor blink).
+        // Quiet target remains t0 + 85ms (unextended by cursor blink).
         #expect(
-            sm.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(60)))
+            sm.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(40)))
                 == .waitUntil(t0.advanced(by: .milliseconds(85)))
         )
+
+        // Frame with explicit zero dirty rects at t0 + 60ms confirms idle, accelerating wakeup
+        // to `minNoChangeIdleLag` (65 ms) while still respecting the no-change lag guard.
+        sm.onFrame(at: t0.advanced(by: .milliseconds(60)), changedFraction: 0.0, hasDirtyRects: false)
+        #expect(
+            sm.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(60)))
+                == .waitUntil(t0.advanced(by: .milliseconds(65)))
+        )
+        #expect(sm.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(65))) == .settled)
         #expect(sm.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(85))) == .settled)
     }
 
@@ -227,12 +234,12 @@ import Testing
     @Test func alreadyQuietDisplaySkipsSubsequentSettleAfterFirstSettledFrame() {
         var sm = SettleStateMachine(config: SettleConfig(quietDuration: .milliseconds(85)))
         let t0 = ContinuousClock.now
-        // Before any frame has settled, the first settle waits out the quiet period.
+        // Before any frame has settled, an explicit zero-dirty-rect frame still waits for `minNoChangeIdleLag` (65 ms).
         sm.onFrame(at: t0, changedFraction: 0.0, hasDirtyRects: false)
         #expect(!sm.isQuietSinceSettled)
         #expect(
             sm.evaluateAndRecord(after: t0, deadline: t0.advanced(by: .milliseconds(600)), now: t0)
-                == .waitUntil(t0.advanced(by: .milliseconds(85)))
+                == .waitUntil(t0.advanced(by: .milliseconds(65)))
         )
 
         // Once the first quiet period settles, `evaluateAndRecord` records the settled frame.
@@ -247,7 +254,7 @@ import Testing
         #expect(sm.evaluate(after: t90, deadline: t120.advanced(by: .milliseconds(600)), now: t120) == .settled)
         #expect(
             sm.evaluate(after: t120, deadline: t120.advanced(by: .milliseconds(600)), now: t120)
-                == .waitUntil(t120.advanced(by: .milliseconds(85)))
+                == .waitUntil(t120.advanced(by: .milliseconds(65)))
         )
     }
 
@@ -313,5 +320,88 @@ import Testing
                 == .waitUntil(t0.advanced(by: .milliseconds(40)))
         )
         #expect(fast.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(40))) == .settled)
+    }
+
+    @Test func zeroDirtyRectsAcceleratesSettleAfterMotionWhileRespectingIdleLagGuard() {
+        var sm = SettleStateMachine(
+            config: SettleConfig(
+                quietDuration: .milliseconds(85),
+                minIdleConfirmationLag: .milliseconds(35),
+                minNoChangeIdleLag: .milliseconds(65)
+            )
+        )
+        let t0 = ContinuousClock.now
+        let deadline = t0.advanced(by: .milliseconds(600))
+
+        // Action paints at t0 + 20ms.
+        sm.onFrame(at: t0.advanced(by: .milliseconds(20)), changedFraction: 0.14, hasDirtyRects: true)
+
+        // Zero-dirty-rect frame only 20 ms later (< 35 ms `minIdleConfirmationLag`) must NOT settle early.
+        sm.onFrame(at: t0.advanced(by: .milliseconds(40)), changedFraction: 0.0, hasDirtyRects: false)
+        #expect(
+            sm.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(40)))
+                == .waitUntil(t0.advanced(by: .milliseconds(105)))
+        )
+
+        // Zero-dirty-rect frame 35 ms after motion (>= `minIdleConfirmationLag`) settles immediately.
+        sm.onFrame(at: t0.advanced(by: .milliseconds(55)), changedFraction: 0.0, hasDirtyRects: false)
+        #expect(sm.evaluate(after: t0, deadline: deadline, now: t0.advanced(by: .milliseconds(55))) == .settled)
+    }
+
+    @Test func planCropQuantizesDimensionsToCleanVideoToolboxBuckets() {
+        let validBuckets: Set<Int> = [280, 384, 512, 768, 1024]
+        #expect(EyesGeometry.quantizeCropSide(280) == 280)
+        #expect(EyesGeometry.quantizeCropSide(310) == 280)
+        #expect(EyesGeometry.quantizeCropSide(360) == 384)
+        #expect(EyesGeometry.quantizeCropSide(490) == 512)
+        #expect(EyesGeometry.quantizeCropSide(720) == 768)
+        #expect(EyesGeometry.quantizeCropSide(960) == 1024)
+        #expect(EyesGeometry.quantizeCropSide(1400) == 1024)
+
+        let displayFrame = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let bufferSize = CGSize(width: 1568, height: 1018)
+        let regions: [CGRect] = [
+            CGRect(x: 200, y: 200, width: 320, height: 320),
+            CGRect(x: 300, y: 200, width: 470, height: 470),
+            CGRect(x: 100, y: 100, width: 700, height: 500),
+            CGRect(x: 50, y: 50, width: 920, height: 880),
+        ]
+        for region in regions {
+            let plan = EyesGeometry.planCrop(region: region, displayFrame: displayFrame, bufferSize: bufferSize)
+            #expect(validBuckets.contains(plan.encodedPixelSize.width))
+            #expect(validBuckets.contains(plan.encodedPixelSize.height))
+            #expect(plan.coveredDisplayFrame.contains(region))
+        }
+    }
+
+    @Test func changeHistoryCircularBufferHandlesRepeatedWrapsAnd96DefaultCapacity() {
+        #expect(EyesLimits.defaultHistoryCapacity == 96)
+
+        let display = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+        var history = ChangeHistory(capacity: 4)
+        let gridA = LumaGrid(repeating: 50)
+        var gridB = gridA
+        gridB.cells[5 * LumaGrid.columns + 5] = 220
+
+        // Push 12 frames (3 full ring-buffer wraps) so head wraps around multiple times.
+        for seq in UInt64(1)...UInt64(9) {
+            history.record(FrameChangeRecord(sequence: seq, displayFrame: display, changedCells: CellChangeMask(), grid: gridA))
+        }
+        history.record(FrameChangeRecord(sequence: 10, displayFrame: display, changedCells: gridB.diff(from: gridA), grid: gridB))
+        history.record(FrameChangeRecord(sequence: 11, displayFrame: display, changedCells: gridA.diff(from: gridB), grid: gridA))
+        history.record(FrameChangeRecord(sequence: 12, displayFrame: display, changedCells: CellChangeMask(), grid: gridA))
+
+        #expect(history.count == 4)
+        // Retained entries are [9, 10, 11, 12]; net diff 9 -> 12 cancels A -> B -> A blink.
+        #expect(!history.hasChanged(in: nil, since: 9))
+        // Sequence 8 was evicted: dirtyRect falls back to full display.
+        #expect(history.dirtyRect(since: 8, in: display) == display)
+        // Sequence 10 -> 12 still shows localized dirty rect for cell (5, 5).
+        #expect(history.dirtyRect(since: 10, in: display) != nil)
+        #expect(history.dirtyRect(since: 12, in: display) == nil)
+
+        history.reset()
+        #expect(history.count == 0)
+        #expect(history.dirtyRect(since: 0, in: display) == nil)
     }
 }

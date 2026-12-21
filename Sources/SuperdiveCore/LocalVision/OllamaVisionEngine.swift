@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Metadata for a model advertised by an Ollama or OpenAI-compatible local vision server.
 public struct OllamaModelInfo: Identifiable, Sendable, Equatable, Codable {
@@ -16,25 +17,60 @@ public struct OllamaModelInfo: Identifiable, Sendable, Equatable, Codable {
 
 /// Ephemeral `URLSession`-backed `HTTPTransport` tuned for local vision servers (Ollama, LM Studio, `mlx_vlm.server`).
 public final class OllamaURLSessionTransport: HTTPTransport {
+    /// Process-wide tuned session for local vision servers so loopback keep-alive sockets persist across rebuilds.
+    public static let sharedSession: URLSession = makeSession(
+        timeoutIntervalForRequest: 15,
+        timeoutIntervalForResource: 300
+    )
+
+    /// Shared transport backed by `sharedSession`.
+    public static let shared = OllamaURLSessionTransport()
+
     private let session: URLSession
+    private let ownsSession: Bool
 
     public init(timeoutIntervalForRequest: TimeInterval = 15, timeoutIntervalForResource: TimeInterval = 300) {
+        if timeoutIntervalForRequest == 15 && timeoutIntervalForResource == 300 {
+            self.session = Self.sharedSession
+            self.ownsSession = false
+        } else {
+            self.session = Self.makeSession(
+                timeoutIntervalForRequest: timeoutIntervalForRequest,
+                timeoutIntervalForResource: timeoutIntervalForResource
+            )
+            self.ownsSession = true
+        }
+    }
+
+    private static func makeSession(
+        timeoutIntervalForRequest: TimeInterval,
+        timeoutIntervalForResource: TimeInterval
+    ) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
         configuration.waitsForConnectivity = false
-        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.networkServiceType = .responsiveData
+        configuration.httpMaximumConnectionsPerHost = 8
         configuration.timeoutIntervalForRequest = timeoutIntervalForRequest
         configuration.timeoutIntervalForResource = timeoutIntervalForResource
-        self.session = URLSession(configuration: configuration)
+        return URLSession(configuration: configuration)
     }
 
-    deinit { session.finishTasksAndInvalidate() }
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
+    }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        var outgoing = request
+        outgoing.networkServiceType = .responsiveData
+        let (data, response) = try await session.data(for: outgoing)
         guard let http = response as? HTTPURLResponse else {
             throw SuperdiveError.invalidOutput("Local Vision server sent a non-HTTP response.")
         }
@@ -48,13 +84,69 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
     public static let defaultBaseURL: URL = URL(string: LocalVisionSettings.defaultOllamaBaseURL)
         ?? URL(string: "http://127.0.0.1:11434")!
 
+    private enum APIMode: Sendable {
+        case ollama
+        case openAI
+    }
+
+    private final class EngineCache: Sendable {
+        struct ReadyEntry: Sendable {
+            let ready: Bool
+            let checkedAt: ContinuousClock.Instant
+        }
+
+        struct State: Sendable {
+            var apiModes: [String: APIMode] = [:]
+            var readyByKey: [String: ReadyEntry] = [:]
+        }
+
+        private let state = Mutex(State())
+        private let readyTTL: Duration = .seconds(15)
+
+        func mode(for baseKey: String) -> APIMode? {
+            state.withLock { $0.apiModes[baseKey] }
+        }
+
+        func setMode(_ mode: APIMode, for baseKey: String) {
+            state.withLock { s in
+                if s.apiModes.count > 32 { s.apiModes.removeAll(keepingCapacity: true) }
+                s.apiModes[baseKey] = mode
+            }
+        }
+
+        func clearMode(for baseKey: String) {
+            state.withLock { _ = $0.apiModes.removeValue(forKey: baseKey) }
+        }
+
+        func cachedReady(baseKey: String, canonicalModel: String, now: ContinuousClock.Instant) -> Bool? {
+            let key = "\(baseKey)|\(canonicalModel)"
+            return state.withLock { s in
+                guard let entry = s.readyByKey[key] else { return nil }
+                if now - entry.checkedAt <= readyTTL {
+                    return entry.ready
+                }
+                s.readyByKey.removeValue(forKey: key)
+                return nil
+            }
+        }
+
+        func setReady(_ ready: Bool, baseKey: String, canonicalModel: String, now: ContinuousClock.Instant) {
+            let key = "\(baseKey)|\(canonicalModel)"
+            state.withLock { s in
+                if s.readyByKey.count > 64 { s.readyByKey.removeAll(keepingCapacity: true) }
+                s.readyByKey[key] = ReadyEntry(ready: ready, checkedAt: now)
+            }
+        }
+    }
+
     public let baseURLProvider: @Sendable () -> URL
     public let transport: any HTTPTransport
     public let timeout: TimeInterval
+    private let cache = EngineCache()
 
     public init(
         baseURLProvider: @escaping @Sendable () -> URL = { OllamaVisionEngine.defaultBaseURL },
-        transport: any HTTPTransport = OllamaURLSessionTransport(),
+        transport: any HTTPTransport = OllamaURLSessionTransport.shared,
         timeout: TimeInterval = 15
     ) {
         self.baseURLProvider = baseURLProvider
@@ -64,37 +156,100 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
 
     public init(
         baseURL: URL,
-        transport: any HTTPTransport = OllamaURLSessionTransport(),
+        transport: any HTTPTransport = OllamaURLSessionTransport.shared,
         timeout: TimeInterval = 15
     ) {
         self.init(baseURLProvider: { baseURL }, transport: transport, timeout: timeout)
     }
 
-    // MARK: - Model Discovery
+    // MARK: - Prewarm & Model Discovery
+
+    /// Preloads `modelID` into local memory via Ollama `POST /api/chat` (`messages: []`, `keep_alive: "15m"`),
+    /// falling back to `isModelReady` on OpenAI-compatible servers. Never throws.
+    @discardableResult
+    public func prewarm(modelID: String) async -> Bool {
+        let cleanModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanModel.isEmpty else { return false }
+        let baseURL = baseURLProvider()
+        let baseKey = Self.normalizedBaseKey(for: baseURL)
+        if cache.mode(for: baseKey) == .openAI {
+            return await isModelReady(cleanModel)
+        }
+        guard let url = try? Self.endpointURL(baseURL: baseURL, path: "/api/chat") else { return false }
+        var body = Data()
+        body.reserveCapacity(96 + cleanModel.utf8.count)
+        body.append(contentsOf: #"{"model":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: cleanModel, to: &body)
+        body.append(contentsOf: #"","messages":[],"stream":false,"keep_alive":"15m"}"#.utf8)
+        let request = makeJSONRequest(url: url, body: body)
+        do {
+            let (_, response) = try await transport.send(request)
+            if response.statusCode == 404 {
+                cache.setMode(.openAI, for: baseKey)
+                return await isModelReady(cleanModel)
+            }
+            if (200..<300).contains(response.statusCode) {
+                cache.setMode(.ollama, for: baseKey)
+                cache.setReady(true, baseKey: baseKey, canonicalModel: Self.canonicalModelName(cleanModel), now: .now)
+                return true
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
 
     /// Lists available models via Ollama `GET /api/tags`, falling back to OpenAI `GET /v1/models` on HTTP 404.
     public func listModels() async throws -> [OllamaModelInfo] {
         let baseURL = baseURLProvider()
+        let baseKey = Self.normalizedBaseKey(for: baseURL)
+        if cache.mode(for: baseKey) == .openAI {
+            let modelsURL = try Self.endpointURL(baseURL: baseURL, path: "/v1/models")
+            let request = makeRequest(url: modelsURL, method: "GET")
+            let (data, response) = try await send(request, baseURL: baseURL)
+            if response.statusCode != 404 {
+                guard (200..<300).contains(response.statusCode) else {
+                    throw Self.httpError(status: response.statusCode, body: data)
+                }
+                return try Self.decodeOpenAIModels(data)
+            }
+            cache.clearMode(for: baseKey)
+        }
+
         let tagsURL = try Self.endpointURL(baseURL: baseURL, path: "/api/tags")
         let tagsRequest = makeRequest(url: tagsURL, method: "GET")
         let (data, response) = try await send(tagsRequest, baseURL: baseURL)
 
         if response.statusCode == 404 {
+            cache.setMode(.openAI, for: baseKey)
             return try await listOpenAIModels(baseURL: baseURL)
         }
         guard (200..<300).contains(response.statusCode) else {
             throw Self.httpError(status: response.statusCode, body: data)
         }
+        cache.setMode(.ollama, for: baseKey)
         return try Self.decodeOllamaTags(data)
     }
 
     /// Returns whether `modelID` is advertised by the configured local server (case-insensitive exact or `:latest`
-    /// match across Ollama `/api/tags` and OpenAI `/v1/models`). Never throws.
+    /// match across Ollama `/api/tags` and OpenAI `/v1/models`), cached per server for 15 s. Never throws.
     public func isModelReady(_ modelID: String) async -> Bool {
         let requested = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !requested.isEmpty else { return false }
-        guard let models = try? await listModels(), !models.isEmpty else { return false }
-        return models.contains { Self.modelNamesMatch(requested: requested, installed: $0.name) }
+        let baseURL = baseURLProvider()
+        let baseKey = Self.normalizedBaseKey(for: baseURL)
+        let canonical = Self.canonicalModelName(requested)
+        let now = ContinuousClock.now
+        if let cached = cache.cachedReady(baseKey: baseKey, canonicalModel: canonical, now: now) {
+            return cached
+        }
+        guard let models = try? await listModels(), !models.isEmpty else {
+            cache.setReady(false, baseKey: baseKey, canonicalModel: canonical, now: .now)
+            return false
+        }
+        let ready = models.contains { Self.modelNamesMatch(requested: requested, installed: $0.name) }
+        cache.setReady(ready, baseKey: baseKey, canonicalModel: canonical, now: .now)
+        return ready
     }
 
     // MARK: - Completion
@@ -109,16 +264,34 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
         maxTokens: Int,
         temperature: Float
     ) async throws -> LocalVisionOutput {
+        try Task.checkCancellation()
         let cleanModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanModel.isEmpty else {
             throw SuperdiveError.refused("Local Vision model ID is empty. Choose a model in Settings.")
         }
 
         let baseURL = baseURLProvider()
+        let baseKey = Self.normalizedBaseKey(for: baseURL)
         let clock = ContinuousClock()
         let start = clock.now
 
+        if cache.mode(for: baseKey) == .openAI {
+            try Task.checkCancellation()
+            return try await completeOpenAI(
+                baseURL: baseURL,
+                modelID: cleanModel,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                image: image,
+                maxTokens: maxTokens,
+                temperature: temperature,
+                start: start,
+                clock: clock
+            )
+        }
+
         let ollamaURL = try Self.endpointURL(baseURL: baseURL, path: "/api/chat")
+        try Task.checkCancellation()
         let ollamaBody = try Self.encodeOllamaChatRequest(
             modelID: cleanModel,
             systemPrompt: systemPrompt,
@@ -131,6 +304,8 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
         let (data, response) = try await send(ollamaRequest, baseURL: baseURL)
 
         if response.statusCode == 404 {
+            cache.setMode(.openAI, for: baseKey)
+            try Task.checkCancellation()
             return try await completeOpenAI(
                 baseURL: baseURL,
                 modelID: cleanModel,
@@ -147,6 +322,7 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
         guard (200..<300).contains(response.statusCode) else {
             throw Self.httpError(status: response.statusCode, body: data)
         }
+        cache.setMode(.ollama, for: baseKey)
 
         let parsed = try Self.decodeOllamaChatResponse(data)
         return LocalVisionOutput(
@@ -211,6 +387,7 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
+        request.networkServiceType = .responsiveData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return request
     }
@@ -320,10 +497,23 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
 
     // MARK: - Wire Encoding & Decoding
 
-    private static func makeJSONEncoder() -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        return encoder
+    private static func normalizedBaseKey(for url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString.lowercased()
+        }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        components.path = path
+        components.query = nil
+        components.fragment = nil
+        return components.string ?? url.absoluteString.lowercased()
+    }
+
+    private static func isQwen3Model(_ modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        return lower.contains("qwen3") || lower.contains("qwen-3")
     }
 
     private static func encodeOllamaChatRequest(
@@ -334,18 +524,38 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
         maxTokens: Int,
         temperature: Float
     ) throws -> Data {
-        let images = image.map { [$0.image.base64EncodedString()] }
-        let payload = OllamaChatRequest(
-            model: modelID,
-            stream: false,
-            format: "json",
-            options: .init(temperature: temperature, num_predict: maxTokens),
-            messages: [
-                .init(role: "system", content: systemPrompt, images: nil),
-                .init(role: "user", content: userPrompt, images: images),
-            ]
+        let base64 = image?.image.base64EncodedData()
+        let tempText = (temperature.isFinite && temperature != 0) ? String(temperature) : "0"
+        var data = Data()
+        data.reserveCapacity(
+            256
+            + modelID.utf8.count
+            + systemPrompt.utf8.count
+            + userPrompt.utf8.count
+            + (base64?.count ?? 0)
         )
-        return try makeJSONEncoder().encode(payload)
+        data.append(contentsOf: #"{"model":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: modelID, to: &data)
+        data.append(contentsOf: #"","stream":false,"format":"json","keep_alive":"15m""#.utf8)
+        if isQwen3Model(modelID) {
+            data.append(contentsOf: #","think":false"#.utf8)
+        }
+        data.append(contentsOf: #","options":{"temperature":"#.utf8)
+        data.append(contentsOf: tempText.utf8)
+        data.append(contentsOf: #","num_predict":"#.utf8)
+        data.append(contentsOf: String(maxTokens).utf8)
+        data.append(contentsOf: #"},"messages":[{"role":"system","content":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: systemPrompt, to: &data)
+        data.append(contentsOf: #""},{"role":"user","content":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: userPrompt, to: &data)
+        data.append(0x22)
+        if let base64 {
+            data.append(contentsOf: #","images":[""#.utf8)
+            data.append(base64)
+            data.append(contentsOf: #""]"#.utf8)
+        }
+        data.append(contentsOf: #"}]}"#.utf8)
+        return data
     }
 
     private static func encodeOpenAIChatRequest(
@@ -356,27 +566,51 @@ public struct OllamaVisionEngine: LocalVisionEngine, Sendable {
         maxTokens: Int,
         temperature: Float
     ) throws -> Data {
-        let userContent: OpenAIChatRequest.MessageContent
-        if let image {
-            let dataURI = "data:\(image.format.mimeType);base64,\(image.image.base64EncodedString())"
-            userContent = .parts([
-                .text(userPrompt),
-                .imageURL(dataURI),
-            ])
-        } else {
-            userContent = .text(userPrompt)
-        }
-        let payload = OpenAIChatRequest(
-            model: modelID,
-            stream: false,
-            temperature: temperature,
-            max_tokens: maxTokens,
-            messages: [
-                .init(role: "system", content: .text(systemPrompt)),
-                .init(role: "user", content: userContent),
-            ]
+        let base64 = image?.image.base64EncodedData()
+        let tempText = (temperature.isFinite && temperature != 0) ? String(temperature) : "0"
+        var data = Data()
+        data.reserveCapacity(
+            256
+            + modelID.utf8.count
+            + systemPrompt.utf8.count
+            + userPrompt.utf8.count
+            + (base64?.count ?? 0)
         )
-        return try makeJSONEncoder().encode(payload)
+        data.append(contentsOf: #"{"model":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: modelID, to: &data)
+        data.append(contentsOf: #"","stream":false,"temperature":"#.utf8)
+        data.append(contentsOf: tempText.utf8)
+        data.append(contentsOf: #","max_tokens":"#.utf8)
+        data.append(contentsOf: String(maxTokens).utf8)
+        data.append(contentsOf: #","messages":[{"role":"system","content":""#.utf8)
+        BrainStreamIO.appendJSONEscapedContents(of: systemPrompt, to: &data)
+        data.append(contentsOf: #""},{"role":"user","content":"#.utf8)
+        if let image, let base64 {
+            if isQwen3Model(modelID) {
+                // Qwen3 VLMs achieve sharper box grounding when `image_url` precedes `text`.
+                data.append(contentsOf: #"[{"type":"image_url","image_url":{"url":"data:"#.utf8)
+                data.append(contentsOf: image.format.mimeType.utf8)
+                data.append(contentsOf: #";base64,"#.utf8)
+                data.append(base64)
+                data.append(contentsOf: #""}},{"type":"text","text":""#.utf8)
+                BrainStreamIO.appendJSONEscapedContents(of: userPrompt, to: &data)
+                data.append(contentsOf: #""}]"#.utf8)
+            } else {
+                data.append(contentsOf: #"[{"type":"text","text":""#.utf8)
+                BrainStreamIO.appendJSONEscapedContents(of: userPrompt, to: &data)
+                data.append(contentsOf: #""},{"type":"image_url","image_url":{"url":"data:"#.utf8)
+                data.append(contentsOf: image.format.mimeType.utf8)
+                data.append(contentsOf: #";base64,"#.utf8)
+                data.append(base64)
+                data.append(contentsOf: #""}}]"#.utf8)
+            }
+        } else {
+            data.append(0x22)
+            BrainStreamIO.appendJSONEscapedContents(of: userPrompt, to: &data)
+            data.append(0x22)
+        }
+        data.append(contentsOf: #"}]}"#.utf8)
+        return data
     }
 
     private static func decodeOllamaTags(_ data: Data) throws -> [OllamaModelInfo] {
@@ -558,25 +792,6 @@ private struct OpenAIModelsResponse: Decodable {
     }
 }
 
-private struct OllamaChatRequest: Encodable {
-    struct Options: Encodable {
-        var temperature: Float
-        var num_predict: Int
-    }
-
-    struct Message: Encodable {
-        var role: String
-        var content: String
-        var images: [String]?
-    }
-
-    var model: String
-    var stream: Bool
-    var format: String
-    var options: Options
-    var messages: [Message]
-}
-
 private struct OllamaChatResponse: Decodable {
     struct Message: Decodable {
         var role: String?
@@ -588,52 +803,6 @@ private struct OllamaChatResponse: Decodable {
     var prompt_eval_count: Int?
     var eval_count: Int?
     var error: String?
-}
-
-private struct OpenAIChatRequest: Encodable {
-    enum MessageContent: Encodable {
-        case text(String)
-        case parts([ContentPart])
-
-        func encode(to encoder: any Encoder) throws {
-            var container = encoder.singleValueContainer()
-            switch self {
-            case .text(let value):
-                try container.encode(value)
-            case .parts(let parts):
-                try container.encode(parts)
-            }
-        }
-    }
-
-    struct ContentPart: Encodable {
-        struct ImageURL: Encodable {
-            var url: String
-        }
-
-        var type: String
-        var text: String?
-        var image_url: ImageURL?
-
-        static func text(_ value: String) -> ContentPart {
-            ContentPart(type: "text", text: value, image_url: nil)
-        }
-
-        static func imageURL(_ url: String) -> ContentPart {
-            ContentPart(type: "image_url", text: nil, image_url: ImageURL(url: url))
-        }
-    }
-
-    struct Message: Encodable {
-        var role: String
-        var content: MessageContent
-    }
-
-    var model: String
-    var stream: Bool
-    var temperature: Float
-    var max_tokens: Int
-    var messages: [Message]
 }
 
 private struct OpenAIChatResponse: Decodable {

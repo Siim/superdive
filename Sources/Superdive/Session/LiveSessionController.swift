@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import os
+import QuartzCore
 import SuperdiveMac
 import Synchronization
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
@@ -19,6 +20,7 @@ import enum SuperdiveCore.StartupVisionPromptPolicy
 import class SuperdiveCore.URLSessionTransport
 import protocol SuperdiveCore.Brain
 import enum SuperdiveCore.BrainFactory
+import enum SuperdiveCore.Command
 import enum SuperdiveCore.ConfirmMode
 import enum SuperdiveCore.Grammar
 import enum SuperdiveCore.DiagnosticAppClass
@@ -47,6 +49,7 @@ import enum SuperdiveCore.SensitiveDataScanner
 import struct SuperdiveCore.ServiceSettings
 import struct SuperdiveCore.SoundTriggerMatch
 import enum SuperdiveCore.SpeculationPrefix
+import enum SuperdiveCore.SpokenControl
 import enum SuperdiveCore.StandingRuleCommand
 import enum SuperdiveCore.StandingRuleGrammar
 import enum SuperdiveCore.SuperdiveError
@@ -62,9 +65,11 @@ import struct SuperdiveCore.TargetWindow
 import struct SuperdiveCore.TypedTexts
 import struct SuperdiveCore.UIElement
 import enum SuperdiveCore.VoiceBargeInPolicy
+import enum SuperdiveCore.VoiceMode
 import enum SuperdiveCore.VoiceReplyCodec
 import enum SuperdiveCore.VoiceReplyCommand
 import struct SuperdiveCore.VoiceReplySettings
+import enum SuperdiveCore.WakePhrase
 
 /// Runs real tasks: bridges the HUD to the Pilot over the real adapters (`Services`), as the CLI's `run` does.
 ///
@@ -179,6 +184,10 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored var moveHUDAside: (CGPoint) -> Void = { _ in }
     /// Re-asserts key focus on the HUD panel after non-keyboard steps while composing under `KeepFocusMode.automatic`.
     @ObservationIgnored var keepHUDKey: () -> Void = {}
+    /// Superdive's own pointer's inbox (`AppModel` draws it with an `AgentPointerController` around this feed): it hears
+    /// each engine's pointer events and every takeover, the latter right on the tap's thread so the Mac's pointer is back
+    /// at once. Made with the session, so every engine is wired to it.
+    @ObservationIgnored let agentPointer = AgentPointerFeed()
 
     @ObservationIgnored private let listener: Listener
     @ObservationIgnored private let settings: SettingsStore
@@ -243,6 +252,9 @@ final class LiveSessionController: SessionController {
     /// A recent-task forget in flight on the Pilot: the next run and plan-ahead wait for it so ordering is deterministic.
     @ObservationIgnored private var pendingForget: Task<Void, Never>?
     @ObservationIgnored private var lastPrewarm: ContinuousClock.Instant?
+    @ObservationIgnored private var lastVoicePrewarm: ContinuousClock.Instant?
+    /// Ensures mid-sentence T3 Code prewarm runs at most once per spoken utterance.
+    @ObservationIgnored private var prewarmedT3ThisUtterance = false
     /// Pauses a running task when the screen locks.
     @ObservationIgnored private let screenLock = ScreenLockMonitor()
     /// Clears recent-task memory on screen lock, system sleep, mic mute, Brain/model/key change, or user request.
@@ -299,14 +311,68 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var speakGeneration: UInt64 = 0
     @ObservationIgnored private var speakerSetupTask: Task<Void, Never>?
     private final class SpeakingSequenceBox: Sendable {
-        private let storage = Mutex<UInt64>(0)
-        func next() -> UInt64 {
-            storage.withLock { value in
-                value &+= 1
-                return value
+        private struct State {
+            var utterance: UInt64 = 0
+            var eventSeq: UInt64 = 0
+            var started = false
+        }
+
+        private let storage = Mutex(State())
+
+        /// Begins a new spoken reply generation. Any late `false` callback from an older cancelled reply arriving
+        /// before the new reply emits `true` is ignored. Returns whether the prior reply had started audio.
+        @discardableResult
+        func beginUtterance(_ utterance: UInt64) -> Bool {
+            storage.withLock { state in
+                let wasStarted = state.started
+                state.utterance = utterance
+                state.eventSeq &+= 1
+                state.started = false
+                return wasStarted
             }
         }
-        var current: UInt64 { storage.withLock { $0 } }
+
+        /// Invalidates any in-flight callbacks (on `stopSpeaking`). Returns whether audio had started.
+        @discardableResult
+        func invalidate(to utterance: UInt64) -> Bool {
+            storage.withLock { state in
+                let wasStarted = state.started
+                state.utterance = utterance
+                state.eventSeq &+= 1
+                state.started = false
+                return wasStarted
+            }
+        }
+
+        /// Records an `onSpeakingChanged(speaking)` callback from `ElevenLabsSpeaker`. Returns `nil` when a stale
+        /// `false` arrives from a previous utterance's teardown before the current utterance began playing.
+        func recordCallback(speaking: Bool) -> (utterance: UInt64, eventSeq: UInt64)? {
+            storage.withLock { state in
+                if speaking {
+                    state.started = true
+                    state.eventSeq &+= 1
+                    return (state.utterance, state.eventSeq)
+                }
+                guard state.started else { return nil }
+                state.started = false
+                state.eventSeq &+= 1
+                return (state.utterance, state.eventSeq)
+            }
+        }
+
+        func isCurrent(utterance: UInt64, eventSeq: UInt64) -> Bool {
+            storage.withLock { $0.utterance == utterance && $0.eventSeq == eventSeq }
+        }
+
+        /// Marks `utterance` complete when `speaker.speak` returns so a slower queued `false` callback is ignored.
+        func finishUtteranceIfCurrent(_ utterance: UInt64) -> Bool {
+            storage.withLock { state in
+                guard state.utterance == utterance else { return false }
+                state.started = false
+                state.eventSeq &+= 1
+                return true
+            }
+        }
     }
     @ObservationIgnored private let speakingSeq = SpeakingSequenceBox()
     /// Direct T3 Code RPC client and Keychain bearer-token store for zero-click voice control.
@@ -317,10 +383,12 @@ final class LiveSessionController: SessionController {
     /// Deduplicates identical `.reply` + `.outcome(.done(reply))` pairs emitted within the same run.
     @ObservationIgnored private var lastPresentedReplyRunID = -1
     @ObservationIgnored private var lastPresentedReplyText: String?
+    /// The reply currently being spoken (cleared on `stopSpeaking()` or speech completion).
+    @ObservationIgnored private(set) var activeSpokenReply: String?
     /// The text Superdive is currently speaking (or just finished speaking within `VoiceBargeInPolicy.selfEchoTail`)
     /// so speaker bleed never triggers a false barge-in or executes Superdive's own reply as a command.
     @ObservationIgnored private var lastSpokenReplyText: String?
-    @ObservationIgnored private var lastSpokenReplyEndedAt: ContinuousClock.Instant?
+    @ObservationIgnored private(set) var lastSpokenReplyEndedAt: ContinuousClock.Instant?
 
     private struct ShownReview {
         let number: Int
@@ -340,7 +408,8 @@ final class LiveSessionController: SessionController {
          diagnostics: (any DiagnosticSink)? = DiagnosticLog.shared,
          speaker: ElevenLabsSpeaker = ElevenLabsSpeaker(),
          t3CodeClient: T3CodeClient = T3CodeClient(),
-         t3CodeTokens: T3CodeTokenStore = T3CodeTokenStore()) {
+         t3CodeTokens: T3CodeTokenStore = T3CodeTokenStore(),
+         ears customEars: Ears? = nil) {
         self.settings = settings
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
         self.keys = keys
@@ -353,7 +422,8 @@ final class LiveSessionController: SessionController {
         self.speaker = speaker
         self.t3CodeClient = t3CodeClient
         self.t3CodeTokens = t3CodeTokens
-        let ears = audioFile.map { Ears.live(keys: keys, settings: settings.service, microphone: FileAudioSource(url: $0)) }
+        let ears = customEars
+            ?? audioFile.map { Ears.live(keys: keys, settings: settings.service, microphone: FileAudioSource(url: $0)) }
             ?? Ears.live(keys: keys, settings: settings.service)
         listener = Listener(ears: ears, keys: keys, settings: settings)
         (events, continuation) = AsyncStream.makeStream(of: PilotEvent.self)
@@ -362,22 +432,38 @@ final class LiveSessionController: SessionController {
         listener.keepsOpen = { [weak self] in self?.taskActing ?? false }
         listener.onSentence = { [weak self] sentence, explicit, mode in
             guard let self else { return }
+            self.prewarmedT3ThisUtterance = false
             if mode.staysOpen, !explicit,
                VoiceBargeInPolicy.isSelfEcho(sentence, spokenReply: self.activeOrRecentSpokenReply) {
                 // Superdive's own reply heard back: the check asked ahead and any plan made ahead for it go too.
                 self.voice.wordsLost()
                 return
             }
+            if self.taskRunning, mode.staysOpen, !explicit,
+               !Self.allowsActiveTaskOpenMicSentence(sentence, filterSideTalk: self.settings.app.filterSideTalk) {
+                self.recordVoiceGate(result: .droppedSideTalk, probability: nil, context: self.addressContext(sentence))
+                self.voice.wordsLost()
+                return
+            }
             self.voice.heard(sentence, explicit: explicit, mode: mode)
         }
-        listener.onWordsLost = { [weak self] in self?.voice.wordsLost() }
+        listener.onWordsLost = { [weak self] in
+            self?.prewarmedT3ThisUtterance = false
+            self?.voice.wordsLost()
+        }
+        listener.onSpeechStart = { [weak self] in
+            guard let self else { return }
+            self.prewarmedT3ThisUtterance = false
+            OutputRouteReader.warmMicHolders()
+            self.prewarm()
+        }
         listener.onFirstWords = { [weak self] in
             guard let self else { return }
-            let partial = self.partialTranscript
-            if self.isSpeakingReply,
+            let partial = self.listener.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.isSpeakingReply, !partial.isEmpty,
                VoiceBargeInPolicy.shouldInterrupt(
                    partial: partial,
-                   spokenReply: self.activeOrRecentSpokenReply,
+                   spokenReply: self.activeSpokenReply ?? self.activeOrRecentSpokenReply,
                    isPushToTalk: !self.listener.staysOpen
                ) {
                 self.stopSpeaking()
@@ -550,11 +636,35 @@ final class LiveSessionController: SessionController {
         presentReply(reply)
     }
 
-    /// Runs a matched standing sound-trigger rule through the normal Pilot + ActionGuard + SafetyRules pipeline.
+    /// Runs a matched standing sound-trigger rule through the fast deterministic routers (`SpokenControl`,
+    /// `VoiceReplyCommand`, `T3CodeVoiceCommand`) and otherwise through the normal Pilot + ActionGuard pipeline.
     private func soundTriggered(_ match: SoundTriggerMatch) {
-        guard runner == nil, !reviewWaiting, !voice.checking, !ScreenLock.isLocked() else { return }
+        guard !ScreenLock.isLocked() else { return }
         let command = match.command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty, Grammar.parseStandingRule(command) == nil else { return }
+        if let control = SpokenControl.parse(command) {
+            switch control {
+            case .stop:
+                if taskRunning { stop() } else if voice.checking { voice.cancelChecks() }
+            case .pause:
+                if taskRunning { pause() } else if voice.checking { voice.cancelChecks() }
+            case .resume:
+                if taskRunning, (watch.paused || pausePending), !reviewWaiting { resume() }
+            }
+            return
+        }
+        if let voiceCommand = VoiceReplyCommand.parse(command) {
+            handleVoiceReplyCommand(voiceCommand, utterance: command)
+            return
+        }
+        if let t3Command = T3CodeVoiceCommand.parse(command) {
+            if runner == nil || stopping {
+                handleT3CodeCommand(t3Command, requested: command, origin: .openMic)
+                return
+            }
+            if runT3CodeAlongside(t3Command) { return }
+        }
+        guard runner == nil, !reviewWaiting, !voice.checking else { return }
         startTask(command, corrections: [], origin: .openMic, replacing: nil, sessionKind: .appVoice)
     }
 
@@ -661,7 +771,9 @@ final class LiveSessionController: SessionController {
 
     func setMicMuted(_ muted: Bool) {
         if muted {
+            prewarmedT3ThisUtterance = false
             voice.cutOff()
+            recentLifecycle.micMuted()
             clearListeningSubtitle()
             if listener.stop() { listeningEnded() }
         } else {
@@ -898,6 +1010,7 @@ final class LiveSessionController: SessionController {
 
     func prewarm() {
         let now = ContinuousClock.now
+        prewarmVoiceReplyIfEnabled(now: now)
         if runner == nil {
             let jevKey = keys.key(.jev)
             let groqKey = keys.key(.groq)
@@ -932,12 +1045,23 @@ final class LiveSessionController: SessionController {
         }
     }
 
+    private func prewarmVoiceReplyIfEnabled(now: ContinuousClock.Instant = .now) {
+        guard shouldSpeakReplies else { return }
+        if let last = lastVoicePrewarm, last.duration(to: now) < Self.prewarmInterval { return }
+        guard let key = keys.key(.elevenLabs)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else { return }
+        lastVoicePrewarm = now
+        let speaker = self.speaker
+        Task { await speaker.prewarm() }
+    }
+
     func forgetRecentTasks(confirm: Bool) {
         recentLifecycle.forgetByUser()
         if confirm { show(HUDCopy.forgotRecentTasks, for: Self.confirmationDuration) }
     }
 
     func keysChanged() {
+        keys.invalidateCache()
         recentLifecycle.keysChanged()
         invalidateWarmSession()
     }
@@ -960,15 +1084,21 @@ final class LiveSessionController: SessionController {
         speakGeneration &+= 1
         speakTask?.cancel()
         speakTask = nil
-        _ = speakingSeq.next()
-        let wasSpeaking = isSpeakingReply
-        if wasSpeaking {
+        let hadStartedAudio = speakingSeq.invalidate(to: speakGeneration)
+        let wasSpeaking = isSpeakingReply || hadStartedAudio
+        if wasSpeaking, lastSpokenReplyText != nil {
+            lastSpokenReplyEndedAt = .now
+        }
+        activeSpokenReply = nil
+        if isSpeakingReply {
             isSpeakingReply = false
             hud?.isSpeakingReply = false
             overlay?.setSubtitleSpeaking(false)
         } else if overlay?.subtitle?.speaking == true {
             overlay?.setSubtitleSpeaking(false)
         }
+        let ears = listener.ears
+        Task { await ears.setSelfSpeaking(false) }
         if hadTask || wasSpeaking {
             let speaker = self.speaker
             Task { await speaker.stop() }
@@ -985,7 +1115,7 @@ final class LiveSessionController: SessionController {
     func shutdown() {
         stopSpeaking()
         overlay?.clearSubtitle()
-        engine?.retire()
+        engine?.retire(shutdownBrain: true)
         engine = nil
     }
 
@@ -1146,8 +1276,15 @@ final class LiveSessionController: SessionController {
         }
         var ran = false
         var ended: Outcome?
-        let localOnly = !correcting && !staysPaused && Grammar.isRestyle(text)
-        if !Task.isCancelled, let engine = await prepare(continuing: correcting, staysPaused: staysPaused, localOnly: localOnly),
+        let localOnly = !correcting && !staysPaused && (Grammar.isRestyle(text) || Grammar.parse(text, apps: []) == .clearDrawings)
+        let eyeFree: Bool
+        if !correcting, !staysPaused, preset == nil, !localOnly {
+            eyeFree = await Self.isEyeFreeGrammarCommand(text)
+        } else {
+            eyeFree = false
+        }
+        if !Task.isCancelled, let engine = await prepare(continuing: correcting, staysPaused: staysPaused,
+                                                         localOnly: localOnly, eyeFree: eyeFree),
            !Task.isCancelled {
             relay.runStarted()
             ran = true
@@ -1176,11 +1313,52 @@ final class LiveSessionController: SessionController {
         finish(ended)
     }
 
+    /// True for 1-step deterministic Grammar commands (`.openApp`, `.keys`, `.scroll`) that act without waiting on a
+    /// screen capture frame, so `prepare()` can warm capture non-blockingly (`beginEarly()`) instead of stalling 150–250 ms.
+    static func isEyeFreeGrammarCommand(_ text: String, apps: [String]? = nil) async -> Bool {
+        if let command = Grammar.parse(text, apps: []) {
+            switch command {
+            case .keys, .scroll:
+                return true
+            default:
+                return false
+            }
+        }
+        let lowered = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let firstToken = lowered.split(maxSplits: 1, whereSeparator: \.isWhitespace).first else { return false }
+        let openLeadWords: Set<Substring> = [
+            "open", "launch", "start", "focus", "switch", "bring", "go", "back", "return", "show", "try",
+            "ava", "avada", "käivita", "käivitada", "lülitu", "mine", "too",
+            "hey", "superdive", "please", "can", "could", "would", "just", "now", "palun", "kas",
+        ]
+        guard openLeadWords.contains(firstToken) else { return false }
+        let catalog: [String]
+        if let apps {
+            catalog = apps
+        } else {
+            catalog = await InstalledApps.shared.appNames()
+        }
+        if case .openApp? = Grammar.parse(text, apps: catalog) {
+            return true
+        }
+        return false
+    }
+
+    /// Builds the `PilotSetup` applied in `prepare()`, preserving `textStyle` alongside effective Pilot settings and
+    /// custom Brain instructions.
+    static func makePilotSetup(service: ServiceSettings, pilot: PilotSettings, app: AppPreferences) -> PilotSetup {
+        PilotSetup(settings: service.effectivePilotSettings(from: pilot),
+                   instructions: app.brainInstructions,
+                   textStyle: app.textStyle)
+    }
+
     /// A takeover (or a pause asked for) before the run existed couldn't pause it (`Pilot.pause` found nothing running).
     /// The run is paused as soon as it exists, before the Pilot can reach its first action, rather than when its first
-    /// state has gone round through the HUD.
+    /// state has gone round through the HUD. Returns immediately when no pause is pending.
     private func pauseIfTakenOver(_ pilot: Pilot) async {
+        guard pausePending else { return }
         for _ in 0..<200 {
+            guard pausePending else { return }
             if await pilot.isRunning { break }
             await Task.yield()
         }
@@ -1225,9 +1403,12 @@ final class LiveSessionController: SessionController {
     /// Everything a run needs: the permissions, the Jev key, an engine for the current settings, screen capture,
     /// takeover and the user's app in front. Says why and returns nil when the task can't run. `staysPaused`: the run
     /// starts paused (`correct`), so nothing is brought to the front now and the app the task acts in stays the one
-    /// Resume brings back. `localOnly`: a pure on-screen restyle command that changes only Superdive's own UI and
-    /// needs no screen capture, permissions, Jev key or external app in front.
-    private func prepare(continuing: Bool, staysPaused: Bool = false, localOnly: Bool = false) async -> Engine? {
+    /// Resume brings back. `localOnly`: a pure on-screen restyle or clear-drawings command that changes only
+    /// Superdive's own UI and needs no screen capture, permissions, Jev key or external app in front. `eyeFree`: a
+    /// deterministic 1-step Grammar command (`.openApp`, `.keys`, `.scroll`) that starts capture non-blockingly via
+    /// `beginEarly()` instead of blocking on `eyes.begin()`.
+    private func prepare(continuing: Bool, staysPaused: Bool = false, localOnly: Bool = false,
+                         eyeFree: Bool = false) async -> Engine? {
         // Nothing acts on a locked Mac: say so, rather than fail later on blank frames.
         if ScreenLock.isLocked() {
             clearRecentTasks()
@@ -1271,16 +1452,49 @@ final class LiveSessionController: SessionController {
         } else {
             engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
         }
-        let setup = PilotSetup(settings: engine.config.service.effectivePilotSettings(from: settings.pilot),
-                               instructions: settings.app.brainInstructions)
-        await setup.apply(to: engine.pilot)
-        do {
-            try await engine.eyes.begin()
-        } catch let SuperdiveError.permission(name) {
-            fail("Superdive needs \(name) before it can act. Allow it in Setup.", setup: true, fresh: !continuing)
-            return nil
-        } catch {
-            fail(String(describing: error), setup: false, fresh: !continuing)
+        let setup = Self.makePilotSetup(service: engine.config.service, pilot: settings.pilot, app: settings.app)
+        let needsBringBack = !(staysPaused && taskApp != nil)
+        let pilot = engine.pilot
+        let eyes = engine.eyes
+        async let setupDone: Void = setup.apply(to: pilot)
+
+        if eyeFree {
+            eyes.beginEarly()
+            screenObserved = true
+            let inFront: Bool = needsBringBack ? await bringBack() : true
+            await setupDone
+            do {
+                monitor.escapeOnly = false
+                updateMonitor()
+                try monitor.start()
+            } catch {
+                eyes.end()
+                screenObserved = false
+                fail("Superdive needs Input Monitoring so you can take over at any moment. Allow it in Setup.", setup: true,
+                     fresh: !continuing)
+                return nil
+            }
+            if !needsBringBack { return engine }
+            guard inFront else {
+                eyes.end()
+                screenObserved = false
+                fail(Self.ownWindowFailure, setup: false, fresh: !continuing)
+                return nil
+            }
+            taskApp = frontmostUserApp()
+            return engine
+        }
+
+        // Overlap ScreenCaptureKit startup with `setup.apply` and `bringBack()` so neither stalls the other.
+        async let eyesError = Self.beginEyes(eyes)
+        let inFront: Bool = needsBringBack ? await bringBack() : true
+        await setupDone
+        if let error = await eyesError {
+            if case let SuperdiveError.permission(name) = error {
+                fail("Superdive needs \(name) before it can act. Allow it in Setup.", setup: true, fresh: !continuing)
+            } else {
+                fail(String(describing: error), setup: false, fresh: !continuing)
+            }
             return nil
         }
         screenObserved = true
@@ -1290,19 +1504,32 @@ final class LiveSessionController: SessionController {
             updateMonitor()
             try monitor.start()
         } catch {
+            eyes.end()
+            screenObserved = false
             fail("Superdive needs Input Monitoring so you can take over at any moment. Allow it in Setup.", setup: true,
                  fresh: !continuing)
             return nil
         }
-        if staysPaused, taskApp != nil { return engine }
+        if !needsBringBack { return engine }
         // Superdive's windows are left out of capture, so the Pilot couldn't see one still in front, yet its keys and
         // clicks would land in it.
-        guard await bringBack() else {
+        guard inFront else {
+            eyes.end()
+            screenObserved = false
             fail(Self.ownWindowFailure, setup: false, fresh: !continuing)
             return nil
         }
         taskApp = frontmostUserApp()
         return engine
+    }
+
+    private nonisolated static func beginEyes(_ eyes: TaskEyes) async -> (any Error)? {
+        do {
+            try await eyes.begin()
+            return nil
+        } catch {
+            return error
+        }
     }
 
     /// The task is over (or never started), with the run's `outcome` when it ran: capture, takeover and any review end
@@ -1390,6 +1617,7 @@ final class LiveSessionController: SessionController {
 
     /// The Pilot asked `allowForeground(step, app, reason)`: show the explicit bring-forward card with no countdown.
     private func bringForwardAsked(number: Int, request: ForegroundRequest) {
+        relay.foregroundAsked()
         guard !relay.fromReplacedRun, gate.isPending(request: number) else { return }
         reviewPlace = nil
         confirmMode = .explicit
@@ -1689,12 +1917,14 @@ final class LiveSessionController: SessionController {
     /// The Pilot is about to put the pointer down where `action` acts: when the HUD is there, it moves off first. The HUD
     /// is left out of screen capture, so the Pilot can't see it in the way.
     private func clearHUD(for action: Action) async {
-        guard let frame = hudFrame?.frame,
+        guard hud?.phase != .hidden,
+              let frame = hudFrame?.frame, !frame.isEmpty,
               let point = TaskHands.point(of: action, pointer: CGEvent(source: nil)?.location),
               frame.insetBy(dx: -2, dy: -2).contains(point) else { return }
         moveHUDAside(point)
-        // Let the window server move the panel before the click is posted.
-        try? await Task.sleep(for: .milliseconds(40))
+        CATransaction.flush()
+        // Let the window server commit the moved panel frame (~1 display frame) before the click is posted.
+        try? await Task.sleep(for: .milliseconds(16))
     }
 
     // MARK: Events
@@ -1722,8 +1952,10 @@ final class LiveSessionController: SessionController {
         case .venue(.background(let target)):
             if let app = NSRunningApplication(processIdentifier: target.app.pid) { taskApp = app }
         case .confirm(let step):
-            let number = relay.reviews
-            let mode = await reviewMode(number)
+            let confirmIndex = relay.confirms
+            let resolved = await confirmRequest(confirmIndex)
+            let number = resolved?.number ?? relay.reviews
+            let mode = resolved?.mode
             // Asked while the user is in control: the step is for the app the task was acting in, not where they went.
             let backgroundApp = watch.venue.target.flatMap { NSRunningApplication(processIdentifier: $0.app.pid) }
             let front = backgroundApp ?? (watch.paused ? (taskApp ?? frontmostUserApp()) : frontmostUserApp())
@@ -1790,11 +2022,11 @@ final class LiveSessionController: SessionController {
         if passes { continuation.yield(relay.outgoing(event)) }
     }
 
-    /// The mode of the Guard request that goes with the nth `.confirm`. The Pilot asks right after emitting it. Nil
-    /// should the request never come; the card is then explicit, as the HUD never approves an explicit review by itself.
-    private func reviewMode(_ number: Int) async -> ConfirmMode? {
+    /// The Guard request number and mode that go with the `confirmIndex`th `.confirm` event (unaffected by interleaved
+    /// `allowForeground` calls). Nil should the request never come; the card is then explicit.
+    private func confirmRequest(_ confirmIndex: Int) async -> (number: Int, mode: ConfirmMode)? {
         for _ in 0..<200 {
-            if let mode = gate.mode(ofRequest: number) { return mode }
+            if let entry = gate.confirmRequest(at: confirmIndex) { return entry }
             try? await Task.sleep(for: .milliseconds(5))
         }
         return nil
@@ -1850,6 +2082,76 @@ final class LiveSessionController: SessionController {
                               inCall: AddressPolicy.inCall(micHolders: OutputRouteReader.micHolders()))
     }
 
+    /// Minimum Jev addressee probability required for a single non-control word to interrupt an actively running task
+    /// (live logs showed trailing 1-word noise scoring `p=520/450` and cancelling Brain Turn 1).
+    nonisolated static let activeTaskSingleWordThreshold = 0.85
+
+    /// Backchannels and filler words that must never cancel an in-flight Brain turn by themselves.
+    nonisolated private static let activeTaskNoiseWords: Set<String> = [
+        "um", "uh", "ah", "oh", "eh", "er", "hm", "hmm", "mm", "mhm", "uhhuh", "huh",
+        "yeah", "yep", "yup", "ok", "okay", "right", "sure", "yes", "no", "so", "well",
+        "you", "thanks", "thank", "bye", "a", "i", "the", "it", "is", "to", "and", "or",
+        "like", "just", "actually", "maybe", "here", "there", "then", "now",
+        "ja", "jah", "ei", "noh", "okei", "palun", "aitah", "mmh", "aa", "oo",
+    ]
+
+    /// Substantive words remaining after stripping Scribe non-speech tags and filler/backchannel words.
+    nonisolated static func substantiveWords(in text: String) -> [String] {
+        VoiceBargeInPolicy.normalizedWords(text).filter { !activeTaskNoiseWords.contains($0) }
+    }
+
+    /// Pre-gate check on open-mic commits while a task is actively running: explicit controls (`stop`/`wait`/`pause`/
+    /// `cancel`/`resume`), voice-reply commands, T3 commands, and wake-phrase utterances always pass; pure filler/
+    /// backchannel noise (0 substantive words) is dropped immediately; when side-talk filtering is off (no Jev score),
+    /// non-control active-task interrupts also require at least 2 substantive words.
+    nonisolated static func allowsActiveTaskOpenMicSentence(_ text: String, filterSideTalk: Bool) -> Bool {
+        if SpokenControl.parse(text) != nil
+            || VoiceReplyCommand.parse(text) != nil
+            || T3CodeVoiceCommand.parse(text) != nil
+            || WakePhrase.request(in: text) != nil {
+            return true
+        }
+        let substantive = substantiveWords(in: text)
+        if substantive.isEmpty { return false }
+        if !filterSideTalk { return substantive.count >= 2 }
+        return true
+    }
+
+    /// Active-task Jev voice-gate guard: allows explicit controls, voice/T3 commands, wake-phrase utterances, and
+    /// utterances with >= 2 substantive words at the normal active-task threshold; requires high confidence
+    /// (`>= activeTaskSingleWordThreshold`) for a single non-control substantive word, and rejects pure filler noise.
+    nonisolated static func allowsActiveTaskOpenMicUtterance(_ text: String, probability: Double) -> Bool {
+        if SpokenControl.parse(text) != nil
+            || VoiceReplyCommand.parse(text) != nil
+            || T3CodeVoiceCommand.parse(text) != nil
+            || WakePhrase.request(in: text) != nil {
+            return true
+        }
+        let substantive = substantiveWords(in: text)
+        if substantive.count >= 2 { return true }
+        if substantive.isEmpty { return false }
+        return probability >= activeTaskSingleWordThreshold
+    }
+
+    /// Cheap ASCII/substring check for mid-sentence T3 Code prewarm (mirrors `T3CodeVoiceCommand`'s pre-check).
+    private static func partialMayMentionT3(_ text: String) -> Bool {
+        var has3 = false
+        var hasT = false
+        for byte in text.utf8 {
+            if byte == 0x33 { // '3'
+                has3 = true
+                if hasT { return true }
+            } else if byte == 0x74 || byte == 0x54 { // 't' or 'T'
+                hasT = true
+                if has3 { return true }
+            }
+        }
+        if hasT, text.range(of: "three", options: [.caseInsensitive, .literal]) != nil {
+            return true
+        }
+        return T3CodeVoiceCommand.parse(text) != nil
+    }
+
     /// Jev for the addressee check: the running engine's, or one for the current key. Nil without a Jev key.
     var addressee: (@Sendable (AddressContext) async -> Double?)? {
         let reflexes: JevReflexes
@@ -1861,18 +2163,30 @@ final class LiveSessionController: SessionController {
         } else {
             return nil
         }
-        return { context in try? await reflexes.addressed(context).probability }
+        return { context in
+            guard let probability = try? await reflexes.addressed(context).probability else { return nil }
+            if context.activeTask != nil,
+               !LiveSessionController.allowsActiveTaskOpenMicUtterance(context.utterance, probability: probability) {
+                return 0
+            }
+            return probability
+        }
     }
 
     /// The user's first words of a new request: the engine for the current settings gets ready, so a partial that holds
     /// still can be planned ahead. The screen isn't captured yet: only once there is something to plan (`prepareAhead`).
+    /// Re-prewarms at most once per `prewarmInterval` (20 s) so Brain spares, Jev TLS, and TTS stay hot across idle gaps.
     private func readyToPlanAhead() {
+        let now = ContinuousClock.now
+        prewarmVoiceReplyIfEnabled(now: now)
         let jevKey = keys.key(.jev)
         let groqKey = keys.key(.groq)
         guard runner == nil, isVisionReady(jevKey: jevKey, groqKey: groqKey) else { return }
         recentLifecycle.checkIdentity()
         let engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
-        if !engine.warmed { warm(engine) }
+        if !engine.warmed || lastPrewarm.map({ $0.duration(to: now) >= Self.prewarmInterval }) ?? true {
+            warm(engine)
+        }
         let pilot = engine.pilot, setup = settings.pilotSetup
         Task { await setup.apply(to: pilot) }
     }
@@ -1917,6 +2231,7 @@ final class LiveSessionController: SessionController {
     /// Listening ended without a request: the plan made ahead goes, and capture stops. A task that started meanwhile (a
     /// request typed while talking) adopts or drops the plan itself, and the capture is its own.
     private func listeningEnded() {
+        prewarmedT3ThisUtterance = false
         clearListeningSubtitle()
         guard planningAhead else { return }
         planningAhead = false
@@ -1925,9 +2240,12 @@ final class LiveSessionController: SessionController {
     }
 
     /// No request took up the plan made ahead: it goes, and so does the capture started for it, without discarding a
-    /// carried warm Brain session.
+    /// carried warm Brain session. Also releases any mid-sentence speculative pointer glide cleanly back to the user.
     private func abandonPlanAhead() {
         planAheadGeneration &+= 1
+        if runner == nil {
+            agentPointer.userTookOver()
+        }
         guard let engine else { return }
         let pilot = engine.pilot
         dropPlanAhead = Task { await pilot.discardSpeculation() }
@@ -1962,6 +2280,16 @@ final class LiveSessionController: SessionController {
             var jevKey: String?
             var groqKey: String?
             var brainOff: Bool
+
+            /// True only when Brain harness/model/effort/speed-tier or enabled state actually changed, so minor
+            /// non-Brain settings tweaks don't tear down shared `CodexAppServer` / `AntigravityACPServer` processes.
+            func brainChanged(comparedTo other: Config) -> Bool {
+                brainOff != other.brainOff
+                    || service.brain != other.service.brain
+                    || service.effectiveBrainModel != other.service.effectiveBrainModel
+                    || service.effectiveBrainEffort != other.service.effectiveBrainEffort
+                    || service.effectiveBrainSpeedTier != other.service.effectiveBrainSpeedTier
+            }
         }
 
         let id: Int
@@ -1980,6 +2308,7 @@ final class LiveSessionController: SessionController {
              readPilotSettings: @escaping @Sendable () -> PilotSettings,
              isHUDFocused: @escaping @Sendable () -> Bool,
              onSyntheticPointer: (@Sendable (CGPoint) -> Void)?,
+             canMovePointerSpeculatively: (@Sendable () -> Bool)?,
              beforeAction: @escaping @Sendable (Action) async -> Bool,
              afterAction: @escaping @Sendable (Action) async -> Void) {
             self.id = id
@@ -1998,18 +2327,23 @@ final class LiveSessionController: SessionController {
             let stage = services.stage(settings: readPilotSettings, eyes: eyes, hands: hands)
             pilot = services.pilot(brain: brain, guardian: guardian, settings: settings, overhearing: overhearing,
                                    memory: memory, eyes: eyes, hands: hands, diagnostics: diagnostics, stage: stage,
-                                   recipes: RecipeStore.shared)
+                                   recipes: RecipeStore.shared,
+                                   canMovePointerSpeculatively: canMovePointerSpeculatively)
         }
 
         /// Only ever between tasks. Stopping the Pilot drops a plan it made ahead. Its events aren't cut off: the
         /// forwarder passes on what the last run still has queued, so the review and outcome counts stay paired, and
-        /// ends when the Pilot is released.
-        func retire() {
+        /// ends when the Pilot is released. `shutdownBrain` is true only when Brain config actually changed or on app
+        /// termination so shared app-servers (`CodexAppServer`, `AntigravityACPServer`) stay alive across minor tweaks.
+        func retire(shutdownBrain: Bool) {
             eyes.end()
             services.hands.onSyntheticPointer = nil
+            services.hands.onPointerEvent = nil
             let brain = brain, pilot = pilot
             Task { await pilot.stop() }
-            Task { await Services.underlyingHarnessBrain(of: brain)?.shutdown() }
+            if shutdownBrain {
+                Task { await Services.underlyingHarnessBrain(of: brain)?.shutdown() }
+            }
         }
     }
 
@@ -2030,7 +2364,8 @@ final class LiveSessionController: SessionController {
     private func currentEngine(jevKey: String?, groqKey: String?) -> Engine {
         let config = desiredEngineConfig(jevKey: jevKey, groqKey: groqKey)
         if let engine, engine.config == config { return engine }
-        engine?.retire()
+        let shutdownBrain = engine.map { $0.config.brainChanged(comparedTo: config) } ?? false
+        engine?.retire(shutdownBrain: shutdownBrain)
         let hudFocusBox = self.hudFocusBox
         let pilotSettingsBox = self.pilotSettingsBox
         let monitor = self.monitor
@@ -2043,13 +2378,30 @@ final class LiveSessionController: SessionController {
                            readPilotSettings: { [pilotSettingsBox] in pilotSettingsBox.value },
                            isHUDFocused: { [hudFocusBox] in hudFocusBox.value },
                            onSyntheticPointer: { [weak monitor] point in monitor?.noteSyntheticPointer(at: point) },
+                           canMovePointerSpeculatively: { [weak monitor] in
+                               if let lastInput = monitor?.userInputAt,
+                                  lastInput.duration(to: .now) < .milliseconds(400) {
+                                   return false
+                               }
+                               if CGEventSource.buttonState(.combinedSessionState, button: .left)
+                                   || CGEventSource.buttonState(.combinedSessionState, button: .right) {
+                                   return false
+                               }
+                               return CGEventSource.flagsState(.combinedSessionState)
+                                   .intersection(AutoResume.heldModifiers).isEmpty
+                           },
                            beforeAction: { [weak self] action in await self?.beforeAction(action) ?? true },
                            afterAction: { [weak self] action in await self?.afterAction(action) })
         let pilot = fresh.pilot, gate = gate, brake = fresh.services.brake
+        let agentPointer = self.agentPointer
+        // Superdive's pointer follows this engine's pointer events, and never takes over while the brake holds.
+        agentPointer.isBlocked = { [brake] in brake.isEngaged }
+        fresh.services.hands.onPointerEvent = { [agentPointer] event in agentPointer.note(event) }
         // User input wins: a takeover engages the brake right on the tap's thread, so the action in flight stops at its
         // next event, before any of the hops below.
         monitor.brake = fresh.services.brake
         monitor.onTakeover = { [weak self] in
+            agentPointer.userTookOver()
             Task { await pilot.pause() }
             Task { @MainActor in self?.tookOver() }
         }
@@ -2075,7 +2427,9 @@ final class LiveSessionController: SessionController {
 
     private func warm(_ engine: Engine) {
         engine.warmed = true
-        lastPrewarm = .now
+        let now = ContinuousClock.now
+        lastPrewarm = now
+        prewarmVoiceReplyIfEnabled(now: now)
         let services = engine.services, brain = engine.brain, warmUpServices = warmUpServices
         Task {
             async let servicesReady: Void = warmUpServices(services)
@@ -2151,9 +2505,12 @@ final class LiveSessionController: SessionController {
         let speaker = self.speaker
         speakerSetupTask = Task { [weak self] in
             await speaker.setOnSpeakingChanged { [weak self] speaking in
-                let seq = speakingSeq.next()
+                guard let token = speakingSeq.recordCallback(speaking: speaking) else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.speakingSeq.current == seq else { return }
+                    guard let self,
+                          self.speakingSeq.isCurrent(utterance: token.utterance, eventSeq: token.eventSeq) else {
+                        return
+                    }
                     self.applySpeakingState(speaking)
                 }
             }
@@ -2161,6 +2518,7 @@ final class LiveSessionController: SessionController {
     }
 
     private var activeOrRecentSpokenReply: String? {
+        if let active = activeSpokenReply { return active }
         guard let text = lastSpokenReplyText else { return nil }
         if isSpeakingReply { return text }
         guard let endedAt = lastSpokenReplyEndedAt,
@@ -2173,6 +2531,9 @@ final class LiveSessionController: SessionController {
     private func applySpeakingState(_ speaking: Bool) {
         if !speaking, isSpeakingReply {
             lastSpokenReplyEndedAt = .now
+        }
+        if !speaking {
+            activeSpokenReply = nil
         }
         isSpeakingReply = speaking
         hud?.isSpeakingReply = speaking
@@ -2207,19 +2568,34 @@ final class LiveSessionController: SessionController {
             lastTextStyle = style
             self.overlay?.textStyle = style
         }
+        // Track only live `listener.partialTranscript` changes (never carried `voice.draft` or stale partials sitting
+        // on screen when TTS begins) so TTS never suffers false self-barge-in.
+        var lastObservedPartial = ""
         observeChanges { [weak self] in
             guard let self else { return }
             let live = self.listener.micLive
-            let partial = self.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if live, self.isSpeakingReply, !partial.isEmpty,
-               VoiceBargeInPolicy.shouldInterrupt(
-                   partial: partial,
-                   spokenReply: self.activeOrRecentSpokenReply,
-                   isPushToTalk: !self.listener.staysOpen
-               ) {
-                // Noise- and self-echo-resistant TTS barge-in: ignores Scribe noise tags, single-word ambient
-                // hallucinations, and Superdive's own spoken reply bleeding back into the mic.
-                self.stopSpeaking()
+            let partial = self.listener.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard partial != lastObservedPartial else { return }
+            lastObservedPartial = partial
+            guard live, !partial.isEmpty else { return }
+            if !self.prewarmedT3ThisUtterance, Self.partialMayMentionT3(partial),
+               let connection = self.t3CodeConnection() {
+                self.prewarmedT3ThisUtterance = true
+                let client = self.t3CodeClient
+                Task { await client.prewarm(serverURL: connection.serverURL, bearerToken: connection.token) }
+            }
+            if self.isSpeakingReply {
+                let spoken = self.activeSpokenReply ?? self.activeOrRecentSpokenReply
+                if !VoiceBargeInPolicy.isSelfEcho(partial, spokenReply: spoken),
+                   VoiceBargeInPolicy.shouldInterrupt(
+                       partial: partial,
+                       spokenReply: spoken,
+                       isPushToTalk: !self.listener.staysOpen
+                   ) {
+                    // Noise- and self-echo-resistant TTS barge-in: ignores Scribe noise tags, single-word ambient
+                    // hallucinations, and Superdive's own spoken reply bleeding back into the mic.
+                    self.stopSpeaking()
+                }
             }
         }
     }
@@ -2268,7 +2644,9 @@ final class LiveSessionController: SessionController {
     private func resolvedTTSLanguageCode(for text: String, override: String? = nil) -> String? {
         if let override { return override }
         let setting = settings.app.voiceLanguage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard setting != VoiceRouting.autoLanguage else { return nil }
+        if setting == VoiceRouting.autoLanguage {
+            return VoiceReplyCodec.detectLanguage(of: text, primaryLanguage: nil, secondaryLanguage: nil)
+        }
         let primary = VoiceRouting.languageCode(setting: settings.app.voiceLanguage)
         let secondary = VoiceRouting.secondaryLanguages(
             primarySetting: settings.app.voiceLanguage,
@@ -2287,26 +2665,37 @@ final class LiveSessionController: SessionController {
               let prepared = VoiceReplyCodec.sanitize(text) else {
             return
         }
-        lastSpokenReplyText = prepared
-        lastSpokenReplyEndedAt = nil
         speakTask?.cancel()
         speakGeneration &+= 1
         let gen = speakGeneration
+        let priorAudioStarted = speakingSeq.beginUtterance(gen)
+        if isSpeakingReply || priorAudioStarted {
+            isSpeakingReply = false
+            hud?.isSpeakingReply = false
+            let ears = listener.ears
+            Task { await ears.setSelfSpeaking(false) }
+        }
         let voiceSettings = settings.app.voiceReply
         let language = resolvedTTSLanguageCode(for: prepared, override: overrideLanguage)
+        let spokenEchoTarget = VoiceReplyCodec.prepareForSpeech(prepared, languageCode: language)
+        let echoCorpus = spokenEchoTarget == prepared ? prepared : "\(prepared) \(spokenEchoTarget)"
+        activeSpokenReply = echoCorpus
+        lastSpokenReplyText = echoCorpus
+        lastSpokenReplyEndedAt = nil
         let speaker = self.speaker
         let setupTask = self.speakerSetupTask
         speakTask = Task { [weak self] in
             await setupTask?.value
-            guard !Task.isCancelled else { return }
-            await speaker.speak(text, settings: voiceSettings, languageCode: language, apiKey: key)
-            guard !Task.isCancelled else { return }
+            if !Task.isCancelled {
+                await speaker.speak(text, settings: voiceSettings, languageCode: language, apiKey: key)
+            }
             guard let self, self.speakGeneration == gen else { return }
             self.speakTask = nil
-            if self.isSpeakingReply || self.overlay?.subtitle?.speaking == true {
-                self.isSpeakingReply = false
-                self.hud?.isSpeakingReply = false
-                self.overlay?.setSubtitleSpeaking(false)
+            // Guaranteed completion fallback: if `onSpeakingChanged(false)` didn't already run (e.g. HTTP/audio error
+            // or cancellation before first audio chunk), clear speaking state, subtitle pulse, and `selfSpeaking`.
+            let claimedEnd = self.speakingSeq.finishUtteranceIfCurrent(gen)
+            if claimedEnd || self.isSpeakingReply || self.activeSpokenReply != nil || self.overlay?.subtitle?.speaking == true {
+                self.applySpeakingState(false)
             }
         }
     }
@@ -2428,7 +2817,7 @@ final class LiveSessionController: SessionController {
             }
             return candidate
         }()
-        guard let token = t3CodeTokens.load(), let serverURL = resolvedURL else { return nil }
+        guard let serverURL = resolvedURL, let token = t3CodeTokens.load() else { return nil }
         return (serverURL, token, t3Settings)
     }
 
@@ -2438,7 +2827,6 @@ final class LiveSessionController: SessionController {
     /// and is said. False for one that needs the screen (`leavesScreenAlone`), which goes to the task as before.
     private func runT3CodeAlongside(_ command: T3CodeVoiceCommand) -> Bool {
         guard command.leavesScreenAlone else { return false }
-        dropUnusedPlanAhead()
         clearListeningSubtitle()
         guard let connection = t3CodeConnection() else {
             show(Self.t3CodeNotPaired)
@@ -2493,8 +2881,10 @@ final class LiveSessionController: SessionController {
     }
 
     private func executeT3CodeCommand(_ command: T3CodeVoiceCommand, id: Int, origin: RequestOrigin) async {
-        await dropPlanAhead?.value
-        await pendingForget?.value
+        if !command.leavesScreenAlone {
+            await dropPlanAhead?.value
+            await pendingForget?.value
+        }
         guard id == runnerID else { return }
         if Task.isCancelled {
             report(.stopped(SessionRelay.nothingSent), fresh: true)
@@ -2580,7 +2970,7 @@ final class LiveSessionController: SessionController {
         bearerToken: String,
         settings: T3CodeSettings
     ) async throws -> T3CodeResult {
-        let snapshot = try await t3CodeClient.snapshot(serverURL: serverURL, bearerToken: bearerToken)
+        let snapshot = try await t3CodeClient.snapshot(serverURL: serverURL, bearerToken: bearerToken, forceRefresh: false)
         switch command {
         case .listThreads:
             return .reply(Self.formatT3CodeThreadList(snapshot))
@@ -2648,12 +3038,16 @@ final class LiveSessionController: SessionController {
             guard let thread = snapshot.matchThread(named: target) else {
                 return .reply("Couldn't find a T3 Code thread matching \"\(target)\".")
             }
-            // Marks it read on the server, as opening it in T3 Code does; the window is switched by `showT3CodeThread`.
-            try? await t3CodeClient.visitThread(
-                threadID: thread.id,
-                serverURL: serverURL,
-                bearerToken: bearerToken
-            )
+            // Fire-and-forget server visit/read-mark so switching to the thread in T3 Code never blocks on network RPC.
+            let client = t3CodeClient
+            let threadID = thread.id
+            Task {
+                try? await client.visitThread(
+                    threadID: threadID,
+                    serverURL: serverURL,
+                    bearerToken: bearerToken
+                )
+            }
             return .show(thread)
 
         case .threadStatus(let target):

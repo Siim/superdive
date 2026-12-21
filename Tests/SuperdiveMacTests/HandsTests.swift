@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import SuperdiveCore
@@ -207,6 +208,8 @@ import Testing
             var flags: UInt64
             var text: String
             var delta: CGPoint
+            var scrollDelta: Int64
+            var scrollPhase: Int64
         }
 
         let entries = Mutex<[Entry]>([])
@@ -226,7 +229,9 @@ import Testing
                     flags: event.flags.rawValue,
                     text: String(utf16CodeUnits: units, count: length),
                     delta: CGPoint(x: Double(event.getIntegerValueField(.mouseEventDeltaX)),
-                                   y: Double(event.getIntegerValueField(.mouseEventDeltaY)))
+                                   y: Double(event.getIntegerValueField(.mouseEventDeltaY))),
+                    scrollDelta: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                    scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase)
                 ))
             }
         }
@@ -303,15 +308,15 @@ import Testing
         #expect(moveCounts[.balanced]! > moveCounts[.fast]!)
         #expect(moveCounts[.fast] == 1, "fast jumps straight to the target")
 
-        #expect(ActionPacing.deliberate.postMoveDwell == .milliseconds(25))
-        #expect(ActionPacing.balanced.postMoveDwell == .milliseconds(18))
-        #expect(ActionPacing.fast.postMoveDwell == .milliseconds(12))
-        #expect(ActionPacing.fast.clickHold == .milliseconds(15))
-        #expect(ActionPacing.balanced.glideBase == .milliseconds(25))
-        #expect(ActionPacing.balanced.glideMax == .milliseconds(65))
-        #expect(ActionPacing.balanced.typingInterval == .milliseconds(4))
-        #expect(ActionPacing.balanced.interKeyDelay == .milliseconds(4))
-        #expect(ActionPacing.balanced.keyTapDuration == .milliseconds(10))
+        #expect(ActionPacing.deliberate.postMoveDwell == .milliseconds(12))
+        #expect(ActionPacing.balanced.postMoveDwell == .milliseconds(6))
+        #expect(ActionPacing.fast.postMoveDwell == .milliseconds(5))
+        #expect(ActionPacing.fast.clickHold == .milliseconds(12))
+        #expect(ActionPacing.balanced.glideBase == .milliseconds(20))
+        #expect(ActionPacing.balanced.glideMax == .milliseconds(45))
+        #expect(ActionPacing.balanced.typingInterval == .milliseconds(2))
+        #expect(ActionPacing.balanced.interKeyDelay == .milliseconds(2))
+        #expect(ActionPacing.balanced.keyTapDuration == .milliseconds(6))
 
         for speed in ActionSpeed.allCases {
             let expected = speed.pacing(reduceMotion: false)
@@ -491,7 +496,7 @@ import Testing
         #expect(activated.withLock { $0 }.count == 1)
     }
 
-    @Test func typeIntoAlreadyFocusedEditableFieldCapsFocusWaitAt15ms() async throws {
+    @Test func typeIntoAlreadyFocusedEditableFieldCapsFocusWaitAt5ms() async throws {
         let fieldFrame = CGRect(x: 100, y: 200, width: 400, height: 30)
         let insideField = CGPoint(x: 250, y: 215)
         let editableField = UIElement(id: 1, snapshot: 1, role: "AXTextField", label: "Message", frame: fieldFrame)
@@ -523,20 +528,21 @@ import Testing
 
         let editableSleeps = try await runFocusPoll(before: editableField)
         #expect(editableSleeps.reduce(.zero, +) == CGEventHands.sameEditableFieldFocusPollTimeout)
-        #expect(editableSleeps.count == 3, "3 × 5 ms = 15 ms cap when clicking inside already-focused editable field")
+        #expect(editableSleeps == [.milliseconds(3), .milliseconds(2)],
+                "3 ms + 2 ms = 5 ms cap when clicking inside already-focused editable field")
 
         let nonEditableSleeps = try await runFocusPoll(before: groupElement)
         #expect(nonEditableSleeps.reduce(.zero, +) == CGEventHands.focusPollTimeout)
-        #expect(nonEditableSleeps.count == 12, "non-editable role keeps full 60 ms cap")
+        #expect(nonEditableSleeps.count == 14, "non-editable role keeps full 40 ms cap (13 × 3 ms + 1 ms)")
     }
 
-    @Test func scrollTopAndBottomPollsEvery20msAndExitsEarlyOnceAtEnd() async throws {
+    @Test func scrollTopAndBottomPollsEvery10msAndExitsEarlyOnceAtEnd() async throws {
         let list = CGPoint(x: 500, y: 400)
         let endCode = Int64(KeyCodes.code(for: "end")!)
         let downCode = Int64(KeyCodes.code(for: "down")!)
         let homeCode = Int64(KeyCodes.code(for: "home")!)
 
-        // Scroll to bottom: pane reaches 1.0 after 1 poll (20 ms) -> exits early without pressing cmd+down.
+        // Scroll to bottom: pane reaches 1.0 after 1 poll (10 ms) -> exits early without pressing cmd+down.
         let fastPoster = CapturingPoster(start: list)
         let fastClock = Mutex<ContinuousClock.Instant>(.now)
         let fastSlept = Mutex<[Duration]>([])
@@ -552,7 +558,7 @@ import Testing
             secureFocus: { false },
             scrollPane: { _ in
                 let call = fastReads.withLock { count -> Int in count += 1; return count }
-                // Call 1: pre-End check (0.5). Call 2: first post-End poll (still 0.5). Call 3: after 20 ms (1.0).
+                // Call 1: pre-End check (0.5). Call 2: first post-End poll (still 0.5). Call 3: after 10 ms (1.0).
                 return ScrollPane(position: call <= 2 ? 0.5 : 1.0, holdsFocus: true)
             },
             now: { fastClock.withLock { $0 } },
@@ -562,11 +568,11 @@ import Testing
             }
         )
         try await fastHands.perform(.scroll(.bottom, at: list))
-        #expect(fastSlept.withLock { $0 } == [.milliseconds(20)])
+        #expect(fastSlept.withLock { $0 } == [.milliseconds(10)])
         let fastKeys = fastPoster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.keyCode)
         #expect(fastKeys == [endCode], "reached bottom early so cmd+down is not needed")
 
-        // Scroll to bottom when End doesn't move it: polls up to 120 ms, then falls back to cmd+down.
+        // Scroll to bottom when End doesn't move it: polls up to 60 ms, then falls back to cmd+down.
         let fallbackPoster = CapturingPoster(start: list)
         let fallbackClock = Mutex<ContinuousClock.Instant>(.now)
         let fallbackSlept = Mutex<[Duration]>([])
@@ -587,7 +593,7 @@ import Testing
             }
         )
         try await fallbackHands.perform(.scroll(.bottom, at: list))
-        #expect(fallbackSlept.withLock { $0 } == Array(repeating: .milliseconds(20), count: 6))
+        #expect(fallbackSlept.withLock { $0 } == Array(repeating: .milliseconds(10), count: 6))
         let fallbackKeys = fallbackPoster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.keyCode)
         #expect(fallbackKeys.contains(endCode) && fallbackKeys.contains(downCode))
 
@@ -700,5 +706,194 @@ import Testing
         custom.settleQuietDuration = .milliseconds(60)
         #expect(ScreenCaptureEyes(settings: custom).store.settleQuietDuration == .milliseconds(60))
         #expect(WindowEyes(target: target, settings: custom).settleQuietDuration == .milliseconds(60))
+    }
+
+    @Test func actionMoveMovesPointerWithoutClickingAndHonorsBrake() async throws {
+        let start = CGPoint(x: 10, y: 20)
+        let target = CGPoint(x: 610, y: 220)
+        let (hands, poster, _) = makeHands(actionSpeed: .balanced, start: start)
+        try await hands.perform(.move(to: target))
+        #expect(poster.count(of: .mouseMoved) > 1)
+        #expect(poster.count(of: .leftMouseDown) == 0 && poster.count(of: .leftMouseUp) == 0)
+        #expect(poster.events.last?.location == target)
+
+        // Invalid coordinates are rejected before posting anything.
+        await #expect(throws: SuperdiveError.self) {
+            try await hands.perform(.move(to: CGPoint(x: CGFloat.nan, y: 10)))
+        }
+
+        // Engaged brake stops `.move` with partial: false.
+        let brake = ActionBrake()
+        brake.engage()
+        let brakedPoster = CapturingPoster(start: start)
+        let brakedHands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: brake,
+            poster: brakedPoster,
+            pointer: { brakedPoster.pointer },
+            pause: { _ in },
+            secureFocus: { false }
+        )
+        await #expect(throws: ActionInterrupted(partial: false)) {
+            try await brakedHands.perform(.move(to: target))
+        }
+        #expect(brakedPoster.events.isEmpty)
+    }
+
+    @Test func typingUses12CharPerGraphemeThresholdAndChunksLongerText() async throws {
+        let twelve = "123456789012"
+        let (shortHands, shortPoster, _) = makeHands(actionSpeed: .fast)
+        try await shortHands.perform(.type(twelve, into: nil))
+        #expect(shortPoster.count(of: .keyDown) == 12, "12 chars stays 1 grapheme per keyDown")
+
+        let thirteen = "1234567890123"
+        let (chunkHands, chunkPoster, chunkSleeps) = makeHands(actionSpeed: .fast)
+        try await chunkHands.perform(.type(thirteen, into: nil))
+        #expect(chunkPoster.count(of: .keyDown) == 1, "13 chars switches to 20-unit chunking")
+        #expect(chunkPoster.events.first?.text == thirteen)
+        #expect(chunkSleeps.durations.isEmpty, "single chunk needs zero inter-chunk sleeps")
+    }
+
+    @Test func scrollAndDragHonorActionPacingAndOmitFinalScrollSleep() async throws {
+        let origin = CGPoint(x: 200, y: 200)
+        var dragCounts: [ActionSpeed: Int] = [:]
+
+        for speed in ActionSpeed.allCases {
+            let expected = speed.pacing(reduceMotion: false)
+
+            // Standard scroll uses pacing steps, delta, and interval, omitting sleep after the final tick.
+            let (scrollHands, scrollPoster, scrollSleeps) = makeHands(actionSpeed: speed, start: origin)
+            try await scrollHands.perform(.scroll(.down, at: origin))
+            let wheel = scrollPoster.events.filter { $0.type == CGEventType.scrollWheel.rawValue }
+            #expect(wheel.count == expected.scrollSteps + 1, "\(speed): ticks + ended")
+            let ticks = wheel.dropLast()
+            #expect(ticks.allSatisfy { $0.scrollDelta == -Int64(expected.scrollStepDelta) }, "\(speed)")
+            #expect(wheel.last?.scrollPhase == 4 && wheel.last?.scrollDelta == 0)
+            #expect(scrollSleeps.durations == Array(repeating: expected.scrollStepInterval, count: expected.scrollSteps - 1),
+                    "\(speed): omits sleep after final scroll tick")
+
+            // Drag uses pacing dragHold, dragDwell, dragSpacing, and dragMaxSamples.
+            let (dragHands, dragPoster, dragSleeps) = makeHands(actionSpeed: speed, start: origin)
+            #expect(dragHands.dragHold == expected.dragHold)
+            #expect(dragHands.dragDwell == expected.dragDwell)
+            try await dragHands.perform(.drag([origin, CGPoint(x: origin.x + 600, y: origin.y)]))
+            let draggedCount = dragPoster.count(of: .leftMouseDragged)
+            dragCounts[speed] = draggedCount
+            #expect(draggedCount <= expected.dragMaxSamples, "\(speed)")
+            #expect(dragSleeps.durations.first == expected.dragHold, "\(speed)")
+            #expect(dragSleeps.durations.last == expected.dragDwell, "\(speed)")
+        }
+
+        #expect(dragCounts[.deliberate]! > dragCounts[.balanced]!)
+        #expect(dragCounts[.balanced]! > dragCounts[.fast]!)
+    }
+
+    @Test func typeSkipsRedundantSecureFocusIPCWhenWaitForFocusChangeConfirmsNonSecureElement() async throws {
+        let point = CGPoint(x: 250, y: 215)
+        let subject = UIElement(id: 1, snapshot: 1, role: "AXTextField", label: "Subject",
+                                frame: CGRect(x: 100, y: 150, width: 300, height: 24))
+        let body = UIElement(id: 2, snapshot: 2, role: "AXTextArea", label: "Body",
+                             frame: CGRect(x: 100, y: 200, width: 300, height: 120), isSecure: false)
+        let secureField = UIElement(id: 3, snapshot: 3, role: "AXTextField", subrole: "AXSecureTextField",
+                                    label: "Password", frame: CGRect(x: 100, y: 200, width: 300, height: 24), isSecure: true)
+
+        let poster = CapturingPoster(start: point)
+        let reads = Mutex(0)
+        let secureChecks = Mutex(0)
+        let hands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: poster,
+            pointer: { poster.pointer },
+            pause: { _ in },
+            secureFocus: {
+                secureChecks.withLock { $0 += 1 }
+                return false
+            },
+            secureInputActive: { false },
+            focusedElement: {
+                let call = reads.withLock { c -> Int in c += 1; return c }
+                return call == 1 ? subject : body
+            },
+            now: { .now },
+            sleep: { _ in }
+        )
+        try await hands.perform(.type("hello", into: point))
+        #expect(secureChecks.withLock { $0 } == 0,
+                "non-secure element from waitForFocusChange skips redundant isSecureFocus() AX IPC")
+
+        // When focus lands on a secure UIElement, typing is still refused immediately.
+        let securePoster = CapturingPoster(start: point)
+        let secureReads = Mutex(0)
+        let secureHands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: securePoster,
+            pointer: { securePoster.pointer },
+            pause: { _ in },
+            secureFocus: { false },
+            secureInputActive: { false },
+            focusedElement: {
+                let call = secureReads.withLock { c -> Int in c += 1; return c }
+                return call == 1 ? subject : secureField
+            },
+            now: { .now },
+            sleep: { _ in }
+        )
+        await #expect(throws: SuperdiveError.refused("Superdive doesn't type into password fields.")) {
+            try await secureHands.perform(.type("secret", into: point))
+        }
+        #expect(securePoster.count(of: .keyDown) == 0)
+    }
+
+    @Test func waitUntilFrontmostWakesImmediatelyOnWorkspaceActivationNotification() async throws {
+        struct SendableActivation: @unchecked Sendable {
+            let center: NotificationCenter
+            let app: NSRunningApplication
+        }
+
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard let sampleApp = NSWorkspace.shared.runningApplications.first(where: {
+            $0.processIdentifier > 0 && $0.processIdentifier != frontPID && $0.activationPolicy != .regular
+        }) ?? NSWorkspace.shared.runningApplications.first(where: {
+            $0.processIdentifier > 0 && $0.processIdentifier != frontPID
+        }) else {
+            return
+        }
+        let activation = SendableActivation(center: NotificationCenter(), app: sampleApp)
+        let targetPID = activation.app.processIdentifier
+        let poster = CapturingPoster(start: .zero)
+        let hands = CGEventHands(
+            accessibility: AXAccessibility(),
+            apps: NoApps(),
+            actionSpeed: .fast,
+            brake: nil,
+            poster: poster,
+            pointer: { poster.pointer },
+            pause: { _ in },
+            secureFocus: { false },
+            activationNotificationCenter: activation.center
+        )
+
+        let started = ContinuousClock.now
+        let notifier = Task {
+            try? await Task.sleep(for: .milliseconds(8))
+            activation.center.post(
+                name: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                userInfo: [NSWorkspace.applicationUserInfoKey: activation.app]
+            )
+        }
+        defer { notifier.cancel() }
+
+        try await hands.waitUntilFrontmost(pid: targetPID, timeout: .seconds(3))
+        let elapsed = started.duration(to: .now)
+        #expect(elapsed < .milliseconds(1200), "woke on workspace activation notification instead of timing out (\(elapsed))")
     }
 }

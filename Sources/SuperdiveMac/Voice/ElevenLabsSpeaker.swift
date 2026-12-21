@@ -49,20 +49,20 @@ public final class URLSessionTTSStreamTransport: TTSStreamTransport {
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 120
-        config.httpMaximumConnectionsPerHost = 2
+        config.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: config)
     }()
 
     private let session: URLSession
-    private let firstChunkBytes: Int
-    private let chunkBytes: Int
+    internal let firstChunkBytes: Int
+    internal let chunkBytes: Int
     private let maxErrorBodyBytes: Int
 
-    /// `firstChunkBytes` defaults to 1920 bytes (~40 ms of 24 kHz mono Int16 PCM) for low time-to-first-audio;
+    /// `firstChunkBytes` defaults to 2400 bytes (~50 ms of 24 kHz mono Int16 PCM) for smooth initial framing;
     /// subsequent chunks default to 4800 bytes (~100 ms).
     public init(
         session: URLSession = URLSessionTTSStreamTransport.defaultSession,
-        firstChunkBytes: Int = 1920,
+        firstChunkBytes: Int = 2400,
         chunkBytes: Int = 4800,
         maxErrorBodyBytes: Int = 4096
     ) {
@@ -70,6 +70,18 @@ public final class URLSessionTTSStreamTransport: TTSStreamTransport {
         self.firstChunkBytes = max(2, firstChunkBytes)
         self.chunkBytes = max(2, chunkBytes)
         self.maxErrorBodyBytes = max(0, maxErrorBodyBytes)
+    }
+
+    /// Fires a lightweight `HEAD` request over `defaultSession` (ignoring any errors) so TLS/HTTP2/HTTP3 stays warm
+    /// before the next spoken reply begins.
+    public static func prewarm(baseURL: URL = VoiceReplyCodec.defaultBaseURL) {
+        var request = URLRequest(url: baseURL)
+        request.httpMethod = "HEAD"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.networkServiceType = .responsiveData
+        request.timeoutInterval = 5
+        let task = defaultSession.dataTask(with: request) { _, _, _ in }
+        task.resume()
     }
 
     private struct CancelState {
@@ -369,12 +381,66 @@ public protocol SpeechAudioSink: Sendable {
     func stop() async
 }
 
+/// Internal player session seam backing `LiveSpeechAudioSink` so pre-buffer and EOF-flush lifecycles
+/// can be verified headlessly without opening macOS audio output hardware.
+internal protocol PCMPlayerSession: AnyObject, Sendable {
+    func borrowBuffer(frameCount: AVAudioFrameCount) -> AVAudioPCMBuffer?
+    func recycleBuffer(_ buffer: AVAudioPCMBuffer)
+    func enqueue(_ buffer: AVAudioPCMBuffer, onPlayed: @escaping @Sendable () -> Void) throws
+    @discardableResult func startPlaybackIfNeeded() -> Bool
+    func stop()
+}
+
 /// Live macOS audio sink using `AVAudioEngine` + `AVAudioPlayerNode` for streaming 24 kHz PCM
 /// and `AVAudioPlayer` for MP3 fallback.
 public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
+    /// 180 ms pre-buffer jitter cushion at 24 kHz before starting `AVAudioPlayerNode`, avoiding immediate underruns
+    /// after chunk 1 while EOF still flushes short one-word replies immediately.
+    internal static let prebufferFrames: AVAudioFrameCount = 4320
+
+    /// Pure pre-buffer state machine shared by `PCMPlayerBox` and headless unit tests.
+    internal struct PrebufferState: Sendable {
+        let thresholdFrames: AVAudioFrameCount
+        private(set) var playbackStarted = false
+        private(set) var queuedFrames: AVAudioFrameCount = 0
+        private(set) var stopped = false
+
+        init(thresholdFrames: AVAudioFrameCount = LiveSpeechAudioSink.prebufferFrames) {
+            self.thresholdFrames = thresholdFrames
+        }
+
+        /// Records newly scheduled frames and returns `true` when `AVAudioPlayerNode` should be playing.
+        mutating func recordQueued(frames: AVAudioFrameCount) -> Bool {
+            guard !stopped else { return false }
+            queuedFrames &+= frames
+            if !playbackStarted, queuedFrames >= thresholdFrames {
+                playbackStarted = true
+                return true
+            }
+            return playbackStarted
+        }
+
+        /// Flushes a short utterance (< `thresholdFrames`) at EOF so playback starts immediately and never hangs.
+        /// Returns `true` when playback transitioned from pre-buffering to started.
+        mutating func flushForPlaybackStart() -> Bool {
+            guard !stopped, !playbackStarted, queuedFrames > 0 else { return false }
+            playbackStarted = true
+            return true
+        }
+
+        /// Whether an `.AVAudioEngineConfigurationChange` notification should restart the engine and player node.
+        var shouldRecoverOnConfigurationChange: Bool {
+            playbackStarted && !stopped
+        }
+
+        mutating func markStopped() {
+            stopped = true
+        }
+    }
+
     private struct State {
         var sessionID: UInt64 = 0
-        var pcmPlayer: PCMPlayerBox?
+        var pcmPlayer: (any PCMPlayerSession)?
         var pendingBuffers = 0
         var streamFinished = false
         var mp3Player: MP3PlayerBox?
@@ -383,8 +449,15 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
     }
 
     private let state = Mutex(State())
+    private let makePCMPlayer: @Sendable (Double) throws -> any PCMPlayerSession
 
-    public init() {}
+    public init() {
+        self.makePCMPlayer = { try PCMPlayerBox(sampleRate: $0) }
+    }
+
+    internal init(makePCMPlayer: @escaping @Sendable (Double) throws -> any PCMPlayerSession) {
+        self.makePCMPlayer = makePCMPlayer
+    }
 
     deinit {
         stopSync()
@@ -392,7 +465,7 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
 
     public func startPCMStream(sampleRate: Double) async throws {
         stopSync()
-        let box = try PCMPlayerBox(sampleRate: sampleRate)
+        let box = try makePCMPlayer(sampleRate)
         state.withLock { s in
             s.sessionID &+= 1
             s.pcmPlayer = box
@@ -405,7 +478,7 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
     }
 
     public func enqueuePCM(_ data: Data) async throws {
-        let snapshot = state.withLock { s -> (UInt64, PCMPlayerBox)? in
+        let snapshot = state.withLock { s -> (UInt64, any PCMPlayerSession)? in
             guard let box = s.pcmPlayer else { return nil }
             return (s.sessionID, box)
         }
@@ -438,11 +511,16 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
     }
 
     public func finishPCMStream() async {
-        let sid = state.withLock { s -> UInt64? in
-            guard s.pcmPlayer != nil else { return nil }
-            return s.sessionID
+        let active = state.withLock { s -> (UInt64, any PCMPlayerSession, Bool)? in
+            guard let box = s.pcmPlayer else { return nil }
+            return (s.sessionID, box, s.pendingBuffers > 0)
         }
-        guard let sid else { return }
+        guard let (sid, box, hasPending) = active else { return }
+
+        if hasPending, !box.startPlaybackIfNeeded() {
+            stopIfSession(id: sid)
+            return
+        }
 
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -587,7 +665,7 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
     }
 
     private func stopIfSession(id sid: UInt64) {
-        let cleanup: (PCMPlayerBox?, MP3PlayerBox?, CheckedContinuation<Void, Never>?) = state.withLock { s in
+        let cleanup: ((any PCMPlayerSession)?, MP3PlayerBox?, CheckedContinuation<Void, Never>?) = state.withLock { s in
             guard s.sessionID == sid else { return (nil, nil, nil) }
             s.sessionID &+= 1
             let pcm = s.pcmPlayer
@@ -607,7 +685,7 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
     }
 
     private func stopSync() {
-        let cleanup: (PCMPlayerBox?, MP3PlayerBox?, CheckedContinuation<Void, Never>?) = state.withLock { s in
+        let cleanup: ((any PCMPlayerSession)?, MP3PlayerBox?, CheckedContinuation<Void, Never>?) = state.withLock { s in
             s.sessionID &+= 1
             let pcm = s.pcmPlayer
             let mp3 = s.mp3Player
@@ -629,7 +707,8 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
 
     /// Owns one `AVAudioEngine` + `AVAudioPlayerNode` pair and a bounded pool of reusable `AVAudioPCMBuffer`s
     /// for a single PCM playback session.
-    private final class PCMPlayerBox: @unchecked Sendable {
+    private final class PCMPlayerBox: PCMPlayerSession, @unchecked Sendable {
+        private static let prebufferFrames: AVAudioFrameCount = LiveSpeechAudioSink.prebufferFrames
         private static let defaultBufferFrames: AVAudioFrameCount = 2400
         private static let maxPooledBuffers = 8
 
@@ -642,10 +721,16 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
             var available: [AVAudioPCMBuffer] = []
         }
 
+        private struct PlaybackState {
+            var prebuffer = PrebufferState(thresholdFrames: PCMPlayerBox.prebufferFrames)
+            var configurationObserver: SendableObserverToken?
+        }
+
         let engine: AVAudioEngine
         let node: AVAudioPlayerNode
         let format: AVAudioFormat
         private let pool = Mutex(PoolState())
+        private let playback = Mutex(PlaybackState())
 
         init(sampleRate: Double) throws {
             let engine = AVAudioEngine()
@@ -670,6 +755,25 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
             self.engine = engine
             self.node = node
             self.format = format
+
+            let observer = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                guard let box = self else { return }
+                Task { [weak box] in
+                    box?.handleConfigurationChange()
+                }
+            }
+            let token = SendableObserverToken(token: observer)
+            playback.withLock { s in
+                s.configurationObserver = token
+            }
+        }
+
+        deinit {
+            stop()
         }
 
         func borrowBuffer(frameCount: AVAudioFrameCount) -> AVAudioPCMBuffer? {
@@ -704,16 +808,62 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
         }
 
         func enqueue(_ buffer: AVAudioPCMBuffer, onPlayed: @escaping @Sendable () -> Void) throws {
-            if !engine.isRunning {
-                try engine.start()
-            }
             let owned = OwnedPCMBuffer(buffer: buffer)
-            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                self?.recycleBuffer(owned.buffer)
+            let frameCount = buffer.frameLength
+            let scheduled: Bool = try playback.withLock { s in
+                guard !s.prebuffer.stopped else { return false }
+                if !engine.isRunning {
+                    try engine.start()
+                }
+                node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    self?.recycleBuffer(owned.buffer)
+                    onPlayed()
+                }
+                if s.prebuffer.recordQueued(frames: frameCount), !node.isPlaying {
+                    node.play()
+                }
+                return true
+            }
+            if !scheduled {
                 onPlayed()
             }
-            if !node.isPlaying {
-                node.play()
+        }
+
+        /// Starts playback for queued PCM buffers that have not yet reached `prebufferFrames` (e.g. short 1-word
+        /// replies at EOF) so `finishPCMStream()` never hangs waiting on an unstarted `AVAudioPlayerNode`.
+        @discardableResult
+        func startPlaybackIfNeeded() -> Bool {
+            playback.withLock { s in
+                guard !s.prebuffer.stopped else { return false }
+                let shouldPlay = s.prebuffer.flushForPlaybackStart() || s.prebuffer.playbackStarted
+                guard shouldPlay else { return false }
+                do {
+                    if !engine.isRunning {
+                        try engine.start()
+                    }
+                    if !node.isPlaying {
+                        node.play()
+                    }
+                    return true
+                } catch {
+                    return false
+                }
+            }
+        }
+
+        private func handleConfigurationChange() {
+            playback.withLock { s in
+                guard s.prebuffer.shouldRecoverOnConfigurationChange else { return }
+                guard !engine.isRunning else { return }
+                do {
+                    engine.prepare()
+                    try engine.start()
+                    if !node.isPlaying {
+                        node.play()
+                    }
+                } catch {
+                    // Best-effort recovery; caller stops playback if the new route cannot start.
+                }
             }
         }
 
@@ -722,8 +872,20 @@ public final class LiveSpeechAudioSink: SpeechAudioSink, Sendable {
                 p.stopped = true
                 p.available.removeAll(keepingCapacity: false)
             }
-            node.stop()
-            engine.stop()
+            let observer: SendableObserverToken? = playback.withLock { s in
+                let wasStopped = s.prebuffer.stopped
+                s.prebuffer.markStopped()
+                let token = s.configurationObserver
+                s.configurationObserver = nil
+                if !wasStopped {
+                    node.stop()
+                    engine.stop()
+                }
+                return token
+            }
+            if let observer {
+                NotificationCenter.default.removeObserver(observer.token)
+            }
         }
     }
 
@@ -817,6 +979,13 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
         onSpeakingChanged = handler
     }
 
+    /// Warms the underlying TLS/HTTP2 connection to ElevenLabs so the next spoken reply avoids a cold handshake.
+    public func prewarm() {
+        if transport is URLSessionTTSStreamTransport {
+            URLSessionTTSStreamTransport.prewarm(baseURL: baseURL)
+        }
+    }
+
     /// Immediately cancels any in-flight HTTP TTS stream and halts audio playback.
     public func stop() async {
         generation &+= 1
@@ -875,6 +1044,12 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
 
     // MARK: Streaming & fallback orchestration
 
+    private struct OpenedStream: Sendable {
+        let response: TTSResponseStream
+        let model: String
+        let format: VoiceReplyCodec.OutputFormat
+    }
+
     private func performSpeak(
         text: String,
         settings: VoiceReplySettings,
@@ -888,94 +1063,62 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
             }
         }
 
-        let requestedModel = settings.effectiveModelID
-        var currentModel = modelFallbacks[requestedModel] ?? requestedModel
-        var currentFormat: VoiceReplyCodec.OutputFormat = preferMP3 ? .mp3 : .pcm24000
-        var triedMP3ForCurrentModel = (currentFormat == .mp3)
-        var modelFallbackSteps = 0
-        let maxModelFallbackSteps = 2
+        let rawSentences = VoiceReplyCodec.splitSentences(text)
+        let sentences = rawSentences.map {
+            VoiceReplyCodec.prepareForSpeech($0, languageCode: languageCode)
+        }
+        guard !sentences.isEmpty else { return }
 
         do {
-            while isCurrent(gen) {
-                var attemptSettings = settings
-                attemptSettings.modelID = currentModel
-
-                let request = try VoiceReplyCodec.request(
-                    text: text,
-                    settings: attemptSettings,
-                    languageCode: languageCode,
-                    format: currentFormat,
-                    apiKey: apiKey,
-                    baseURL: baseURL
-                )
-
-                let response = try await transport.stream(request)
-                guard isCurrent(gen) else { return }
-
-                if (200..<300).contains(response.statusCode) {
-                    if currentFormat == .mp3 {
-                        preferMP3 = true
-                    }
-                    if currentModel != requestedModel {
-                        modelFallbacks[requestedModel] = currentModel
-                    }
-                    switch currentFormat {
-                    case .pcm24000:
-                        try await playPCMStream(response.chunks, generation: gen)
-                    case .mp3:
-                        try await playMP3Stream(response.chunks, generation: gen)
-                    }
-                    return
-                }
-
-                let errorBody: String
-                if response.statusCode == 400 || response.statusCode == 403
-                    || response.statusCode == 404 || response.statusCode == 422 {
-                    errorBody = await Self.readErrorSnippet(from: response.chunks)
-                } else {
-                    errorBody = ""
-                }
-                guard isCurrent(gen) else { return }
-
-                if Self.isFatalAccountError(statusCode: response.statusCode, body: errorBody) {
-                    return
-                }
-
-                let explicitModelError = Self.isExplicitModelError(statusCode: response.statusCode, body: errorBody)
-                let explicitFormatError = Self.isExplicitFormatError(statusCode: response.statusCode, body: errorBody)
-
-                // 1. Format fallback (`pcm_24000` -> `mp3_44100_128`) on 403/422 when not clearly a model error.
-                if !explicitModelError,
-                   !triedMP3ForCurrentModel,
-                   response.statusCode == 403 || response.statusCode == 422 {
-                    triedMP3ForCurrentModel = true
-                    currentFormat = .mp3
-                    if explicitFormatError {
-                        preferMP3 = true
-                    }
-                    continue
-                }
-
-                // 2. Model fallback (`eleven_v4_turbo` -> `eleven_v3` -> `eleven_multilingual_v2`)
-                // when the model is unavailable or not enabled on the workspace.
-                let shouldFallbackModel = !explicitFormatError
-                    && modelFallbackSteps < maxModelFallbackSteps
-                    && (explicitModelError
-                        || response.statusCode == 400
-                        || response.statusCode == 404
-                        || (triedMP3ForCurrentModel && (response.statusCode == 403 || response.statusCode == 422)))
-
-                if shouldFallbackModel, let nextModel = VoiceReplySettings.nextFallbackModel(after: currentModel) {
-                    currentModel = nextModel
-                    modelFallbackSteps += 1
-                    if !preferMP3 {
-                        currentFormat = .pcm24000
-                        triedMP3ForCurrentModel = false
-                    }
-                    continue
-                }
-
+            // Sentence 0 probes format/model fallbacks and locks the session's winning format & model.
+            guard let firstOpened = try await openStreamWithFallback(
+                text: sentences[0],
+                previousText: nil,
+                nextText: sentences.count > 1 ? sentences[1] : nil,
+                settings: settings,
+                languageCode: languageCode,
+                apiKey: apiKey,
+                generation: gen
+            ) else {
                 return
+            }
+            guard isCurrent(gen) else { return }
+
+            if sentences.count == 1 {
+                switch firstOpened.format {
+                case .pcm24000:
+                    try await playPCMStream(firstOpened.response.chunks, generation: gen)
+                case .mp3:
+                    try await playMP3Stream(firstOpened.response.chunks, generation: gen)
+                }
+                return
+            }
+
+            // Multi-sentence pipelined streaming: start playing sentence `i` immediately while prefetching
+            // sentence `i + 1` in parallel over the warm HTTP/2 connection (passing `previous_text`/`next_text`
+            // for natural prosody) and appending all PCM sentences into one gapless `AVAudioPlayerNode` session.
+            var resolvedSettings = settings
+            resolvedSettings.modelID = firstOpened.model
+
+            switch firstOpened.format {
+            case .pcm24000:
+                try await playPipelinedPCMSentences(
+                    sentences: sentences,
+                    firstStream: firstOpened.response.chunks,
+                    settings: resolvedSettings,
+                    languageCode: languageCode,
+                    apiKey: apiKey,
+                    generation: gen
+                )
+            case .mp3:
+                try await playPipelinedMP3Sentences(
+                    sentences: sentences,
+                    firstStream: firstOpened.response.chunks,
+                    settings: resolvedSettings,
+                    languageCode: languageCode,
+                    apiKey: apiKey,
+                    generation: gen
+                )
             }
         } catch {
             // Network, cancellation, or audio-engine failures degrade silently and always leave `isSpeaking == false`.
@@ -983,66 +1126,244 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
         }
     }
 
+    private func openStreamWithFallback(
+        text: String,
+        previousText: String?,
+        nextText: String?,
+        settings: VoiceReplySettings,
+        languageCode: String?,
+        apiKey: String,
+        generation gen: UInt64
+    ) async throws -> OpenedStream? {
+        let requestedModel = settings.effectiveModelID
+        var currentModel = modelFallbacks[requestedModel] ?? requestedModel
+        var currentFormat: VoiceReplyCodec.OutputFormat = preferMP3 ? .mp3 : .pcm24000
+        var triedMP3ForCurrentModel = (currentFormat == .mp3)
+        var modelFallbackSteps = 0
+        let maxModelFallbackSteps = 2
+
+        while isCurrent(gen) {
+            var attemptSettings = settings
+            attemptSettings.modelID = currentModel
+
+            let request = try VoiceReplyCodec.request(
+                text: text,
+                settings: attemptSettings,
+                languageCode: languageCode,
+                format: currentFormat,
+                previousText: previousText,
+                nextText: nextText,
+                apiKey: apiKey,
+                baseURL: baseURL
+            )
+
+            let response = try await transport.stream(request)
+            guard isCurrent(gen) else { return nil }
+
+            if (200..<300).contains(response.statusCode) {
+                if currentFormat == .mp3 {
+                    preferMP3 = true
+                }
+                if currentModel != requestedModel {
+                    modelFallbacks[requestedModel] = currentModel
+                }
+                return OpenedStream(response: response, model: currentModel, format: currentFormat)
+            }
+
+            let errorBody: String
+            if response.statusCode == 400 || response.statusCode == 403
+                || response.statusCode == 404 || response.statusCode == 422 {
+                errorBody = await Self.readErrorSnippet(from: response.chunks)
+            } else {
+                errorBody = ""
+            }
+            guard isCurrent(gen) else { return nil }
+
+            if Self.isFatalAccountError(statusCode: response.statusCode, body: errorBody) {
+                return nil
+            }
+
+            let explicitModelError = Self.isExplicitModelError(statusCode: response.statusCode, body: errorBody)
+            let explicitFormatError = Self.isExplicitFormatError(statusCode: response.statusCode, body: errorBody)
+
+            // 1. Format fallback (`pcm_24000` -> `mp3_44100_128`) on 403/422 when not clearly a model error.
+            if !explicitModelError,
+               !triedMP3ForCurrentModel,
+               response.statusCode == 403 || response.statusCode == 422 {
+                triedMP3ForCurrentModel = true
+                currentFormat = .mp3
+                if explicitFormatError {
+                    preferMP3 = true
+                }
+                continue
+            }
+
+            // 2. Model fallback (`eleven_v4_turbo` -> `eleven_v3` -> `eleven_multilingual_v2`)
+            // when the model is unavailable or not enabled on the workspace.
+            let shouldFallbackModel = !explicitFormatError
+                && modelFallbackSteps < maxModelFallbackSteps
+                && (explicitModelError
+                    || response.statusCode == 400
+                    || response.statusCode == 404
+                    || (triedMP3ForCurrentModel && (response.statusCode == 403 || response.statusCode == 422)))
+
+            if shouldFallbackModel, let nextModel = VoiceReplySettings.nextFallbackModel(after: currentModel) {
+                currentModel = nextModel
+                modelFallbackSteps += 1
+                if !preferMP3 {
+                    currentFormat = .pcm24000
+                    triedMP3ForCurrentModel = false
+                }
+                continue
+            }
+
+            return nil
+        }
+        return nil
+    }
+
+    private func prefetchSentenceStream(
+        sentence: String,
+        previousText: String?,
+        nextText: String?,
+        settings: VoiceReplySettings,
+        languageCode: String?,
+        format: VoiceReplyCodec.OutputFormat,
+        apiKey: String
+    ) -> Task<TTSResponseStream?, Never> {
+        let transport = self.transport
+        let baseURL = self.baseURL
+        return Task {
+            do {
+                let request = try VoiceReplyCodec.request(
+                    text: sentence,
+                    settings: settings,
+                    languageCode: languageCode,
+                    format: format,
+                    previousText: previousText,
+                    nextText: nextText,
+                    apiKey: apiKey,
+                    baseURL: baseURL
+                )
+                let response = try await transport.stream(request)
+                guard !Task.isCancelled, (200..<300).contains(response.statusCode) else {
+                    return nil
+                }
+                return response
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    private func playPipelinedPCMSentences(
+        sentences: [String],
+        firstStream: AsyncThrowingStream<Data, any Error>,
+        settings: VoiceReplySettings,
+        languageCode: String?,
+        apiKey: String,
+        generation gen: UInt64
+    ) async throws {
+        var started = false
+        var nextPrefetch: Task<TTSResponseStream?, Never>?
+        defer { nextPrefetch?.cancel() }
+
+        do {
+            var currentChunks: AsyncThrowingStream<Data, any Error>? = firstStream
+            for index in sentences.indices {
+                guard isCurrent(gen), let chunks = currentChunks else { break }
+
+                // Immediately kick off sentence `index + 1` while streaming & playing sentence `index`.
+                if index + 1 < sentences.count {
+                    nextPrefetch = prefetchSentenceStream(
+                        sentence: sentences[index + 1],
+                        previousText: sentences[index],
+                        nextText: index + 2 < sentences.count ? sentences[index + 2] : nil,
+                        settings: settings,
+                        languageCode: languageCode,
+                        format: .pcm24000,
+                        apiKey: apiKey
+                    )
+                } else {
+                    nextPrefetch = nil
+                }
+
+                try await streamPCMChunks(chunks, started: &started, generation: gen)
+                guard isCurrent(gen) else { break }
+
+                if let prefetch = nextPrefetch {
+                    nextPrefetch = nil
+                    if let nextResponse = await prefetch.value, isCurrent(gen) {
+                        currentChunks = nextResponse.chunks
+                    } else {
+                        currentChunks = nil
+                    }
+                } else {
+                    currentChunks = nil
+                }
+            }
+
+            if started {
+                if isCurrent(gen) {
+                    await sink.finishPCMStream()
+                } else if generation == gen {
+                    await sink.stop()
+                }
+            }
+        } catch {
+            nextPrefetch?.cancel()
+            if started, generation == gen {
+                await sink.stop()
+            }
+            throw error
+        }
+    }
+
+    private func playPipelinedMP3Sentences(
+        sentences: [String],
+        firstStream: AsyncThrowingStream<Data, any Error>,
+        settings: VoiceReplySettings,
+        languageCode: String?,
+        apiKey: String,
+        generation gen: UInt64
+    ) async throws {
+        var nextPrefetch: Task<TTSResponseStream?, Never>?
+        defer { nextPrefetch?.cancel() }
+
+        var currentChunks: AsyncThrowingStream<Data, any Error>? = firstStream
+        for index in sentences.indices {
+            guard isCurrent(gen), let chunks = currentChunks else { break }
+            if index + 1 < sentences.count {
+                nextPrefetch = prefetchSentenceStream(
+                    sentence: sentences[index + 1],
+                    previousText: sentences[index],
+                    nextText: index + 2 < sentences.count ? sentences[index + 2] : nil,
+                    settings: settings,
+                    languageCode: languageCode,
+                    format: .mp3,
+                    apiKey: apiKey
+                )
+            } else {
+                nextPrefetch = nil
+            }
+            try await playMP3Stream(chunks, generation: gen)
+            guard isCurrent(gen) else { break }
+            if let prefetch = nextPrefetch {
+                nextPrefetch = nil
+                currentChunks = (await prefetch.value)?.chunks
+            } else {
+                currentChunks = nil
+            }
+        }
+    }
+
     private func playPCMStream(
         _ chunks: AsyncThrowingStream<Data, any Error>,
         generation gen: UInt64
     ) async throws {
-        var pendingByte: UInt8?
         var started = false
-
         do {
-            for try await chunk in chunks {
-                guard isCurrent(gen) else { break }
-                guard !chunk.isEmpty else { continue }
-
-                let frame: Data
-                if let carry = pendingByte {
-                    let total = chunk.count + 1
-                    let evenCount = total & ~1
-                    let takeFromChunk = evenCount - 1
-                    if total & 1 != 0 {
-                        pendingByte = chunk[chunk.index(before: chunk.endIndex)]
-                    } else {
-                        pendingByte = nil
-                    }
-                    var combined = Data(capacity: evenCount)
-                    combined.append(carry)
-                    if takeFromChunk > 0 {
-                        chunk.withUnsafeBytes { raw in
-                            guard let base = raw.baseAddress else { return }
-                            combined.append(base.assumingMemoryBound(to: UInt8.self), count: takeFromChunk)
-                        }
-                    }
-                    frame = combined
-                } else if chunk.count & 1 == 0 {
-                    // Zero-copy fast path for aligned chunks.
-                    frame = chunk
-                } else if chunk.count == 1 {
-                    pendingByte = chunk[chunk.startIndex]
-                    continue
-                } else {
-                    // Zero-copy slice dropping only the stray odd trailing byte.
-                    let lastIndex = chunk.index(before: chunk.endIndex)
-                    pendingByte = chunk[lastIndex]
-                    frame = chunk[chunk.startIndex..<lastIndex]
-                }
-                guard !frame.isEmpty else { continue }
-
-                if !started {
-                    guard isCurrent(gen) else { break }
-                    try await sink.startPCMStream(sampleRate: Self.pcmSampleRate)
-                    guard isCurrent(gen) else {
-                        if generation == gen { await sink.stop() }
-                        return
-                    }
-                    started = true
-                    setSpeaking(true)
-                }
-
-                guard isCurrent(gen) else { break }
-                try await sink.enqueuePCM(frame)
-            }
-
+            try await streamPCMChunks(chunks, started: &started, generation: gen)
             if started {
                 if isCurrent(gen) {
                     await sink.finishPCMStream()
@@ -1055,6 +1376,66 @@ public actor ElevenLabsSpeaker: SpeechSynthesizer {
                 await sink.stop()
             }
             throw error
+        }
+    }
+
+    private func streamPCMChunks(
+        _ chunks: AsyncThrowingStream<Data, any Error>,
+        started: inout Bool,
+        generation gen: UInt64
+    ) async throws {
+        var pendingByte: UInt8?
+
+        for try await chunk in chunks {
+            guard isCurrent(gen) else { break }
+            guard !chunk.isEmpty else { continue }
+
+            let frame: Data
+            if let carry = pendingByte {
+                let total = chunk.count + 1
+                let evenCount = total & ~1
+                let takeFromChunk = evenCount - 1
+                if total & 1 != 0 {
+                    pendingByte = chunk[chunk.index(before: chunk.endIndex)]
+                } else {
+                    pendingByte = nil
+                }
+                var combined = Data(capacity: evenCount)
+                combined.append(carry)
+                if takeFromChunk > 0 {
+                    chunk.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        combined.append(base.assumingMemoryBound(to: UInt8.self), count: takeFromChunk)
+                    }
+                }
+                frame = combined
+            } else if chunk.count & 1 == 0 {
+                // Zero-copy fast path for aligned chunks.
+                frame = chunk
+            } else if chunk.count == 1 {
+                pendingByte = chunk[chunk.startIndex]
+                continue
+            } else {
+                // Zero-copy slice dropping only the stray odd trailing byte.
+                let lastIndex = chunk.index(before: chunk.endIndex)
+                pendingByte = chunk[lastIndex]
+                frame = chunk[chunk.startIndex..<lastIndex]
+            }
+            guard !frame.isEmpty else { continue }
+
+            if !started {
+                guard isCurrent(gen) else { break }
+                try await sink.startPCMStream(sampleRate: Self.pcmSampleRate)
+                guard isCurrent(gen) else {
+                    if generation == gen { await sink.stop() }
+                    return
+                }
+                started = true
+                setSpeaking(true)
+            }
+
+            guard isCurrent(gen) else { break }
+            try await sink.enqueuePCM(frame)
         }
     }
 

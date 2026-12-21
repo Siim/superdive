@@ -40,8 +40,8 @@ public final class Services: Sendable {
 
     public init(service: ServiceSettings = ServiceSettings(), jevKey: String?, groqKey: String? = nil,
                 actionSpeed: ActionSpeed = .balanced,
-                jevTransport: any HTTPTransport = URLSessionTransport(),
-                groqTransport: any HTTPTransport = GroqURLSessionTransport(),
+                jevTransport: any HTTPTransport = URLSessionTransport.shared,
+                groqTransport: any HTTPTransport = GroqURLSessionTransport.shared,
                 mlxManager: MLXModelManager = Services.sharedMLXManager,
                 onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.service = service
@@ -67,7 +67,7 @@ public final class Services: Sendable {
         let mlxEngine = MLXVisionEngine(manager: mlxManager)
         let ollamaEngine = OllamaVisionEngine(
             baseURLProvider: { localVision.normalizedOllamaURL ?? OllamaVisionEngine.defaultBaseURL },
-            transport: OllamaURLSessionTransport()
+            transport: OllamaURLSessionTransport.shared
         )
         let groqEngine = GroqVisionEngine(apiKey: trimmedGroqKey, transport: groqTransport)
         self.mlxVisionEngine = mlxEngine
@@ -95,8 +95,8 @@ public final class Services: Sendable {
 
     public convenience init(service: ServiceSettings = ServiceSettings(), jevKey: String?, groqKey: String? = nil,
                             cursor: CursorSpeed,
-                            jevTransport: any HTTPTransport = URLSessionTransport(),
-                            groqTransport: any HTTPTransport = GroqURLSessionTransport(),
+                            jevTransport: any HTTPTransport = URLSessionTransport.shared,
+                            groqTransport: any HTTPTransport = GroqURLSessionTransport.shared,
                             mlxManager: MLXModelManager = Services.sharedMLXManager,
                             onSyntheticPointer: (@Sendable (CGPoint) -> Void)? = nil) {
         self.init(service: service, jevKey: jevKey, groqKey: groqKey, actionSpeed: ActionSpeed(cursorSpeed: cursor),
@@ -116,12 +116,24 @@ public final class Services: Sendable {
         return classified
     }
 
+    private func prewarmJevIfConfigured() async -> Bool {
+        guard hasJevKeyValue else { return false }
+        return await jev.prewarm()
+    }
+
     /// Pays the first-call costs up front, in parallel: warming the active vision backend (GPU weights if already
-    /// downloaded for MLX, Ollama ping, or Jev TLS) and the first walk of the apps that own menu-bar status items
-    /// (70–190 ms cold). Never downloads models automatically.
+    /// downloaded for MLX, Ollama model keep-alive, Groq TLS, or Jev TLS), ALWAYS prewarming Jev TLS when a Jev key
+    /// is configured (open-mic `addressed` uses Jev regardless of vision backend), Apple Vision OCR's Neural Engine
+    /// pipeline when OCR is enabled, and the first walk of the apps that own menu-bar status items (70–190 ms cold).
+    /// Never downloads models automatically.
     @discardableResult
     public func warmUp() async -> Bool {
         async let extras: Void = accessibility.prepareMenuBarExtras()
+        async let jevWarmed = prewarmJevIfConfigured()
+        let ocrToWarm: AppleVisionOCR? = service.localVision.visionOCREnabled ? ocr : nil
+        async let ocrWarmed: Void = {
+            if let ocrToWarm { await ocrToWarm.warmUp() }
+        }()
         let visionReady: Bool
         switch service.localVision.backend {
         case .localMLX:
@@ -138,24 +150,24 @@ public final class Services: Sendable {
                 }
                 visionReady = allWarmed
             } else if hasJevKeyValue {
-                visionReady = await jev.prewarm()
+                visionReady = await jevWarmed
             } else {
                 visionReady = false
             }
         case .ollama:
-            visionReady = await ollamaVisionEngine.isModelReady(service.localVision.ollamaModel)
+            visionReady = await ollamaVisionEngine.prewarm(modelID: service.localVision.ollamaModel)
         case .groq:
             if hasGroqKeyValue {
                 visionReady = await groqVisionEngine.prewarm()
             } else if hasJevKeyValue {
-                visionReady = await jev.prewarm()
+                visionReady = await jevWarmed
             } else {
                 visionReady = false
             }
         case .jev:
-            visionReady = await jev.prewarm()
+            visionReady = await jevWarmed
         }
-        await extras
+        _ = await (extras, jevWarmed, ocrWarmed)
         return visionReady
     }
 
@@ -210,11 +222,13 @@ public final class Services: Sendable {
                       overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
                       eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
                       diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil,
-                      recipes: (any RecipeStoring)? = nil) -> Pilot {
+                      recipes: (any RecipeStoring)? = nil,
+                      canMovePointerSpeculatively: (@Sendable () -> Bool)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
-                                ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes),
+                                ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes,
+                                canMovePointerSpeculatively: canMovePointerSpeculatively),
               settings: service.effectivePilotSettings(from: settings))
     }
 
@@ -261,7 +275,7 @@ public final class Services: Sendable {
 public enum BrainChoice {
     public static func make(_ service: ServiceSettings?) -> any Brain {
         guard let service else { return NoBrain(reason: "Started with --brain none.") }
-        return BrainFactory.make(settings: service, runner: FoundationProcessRunner())
+        return BrainFactory.make(settings: service, runner: FoundationProcessRunner.shared)
     }
 }
 

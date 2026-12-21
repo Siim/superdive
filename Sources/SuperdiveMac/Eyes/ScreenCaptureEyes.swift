@@ -329,15 +329,14 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     private func observeInternal(
         after: ContinuousClock.Instant?,
         detail: FrameDetail,
-        targetSelection: StreamLifecycle.DisplayTargetSelection
+        targetSelection: DisplayTargetSelection
     ) async throws -> Observation {
         guard isRunning else {
             throw SuperdiveError.refused("Screen capture is not running. Call start() first.")
         }
 
         let snapshot: StreamLifecycle.ObserveSnapshot
-        if case .keepCurrent = targetSelection,
-           let fastDisplays = fastObserve.singleDisplayIfReady() {
+        if let fastDisplays = fastObserve.singleDisplayIfReady(for: targetSelection) {
             let frontApp = system.frontmostApp()
             let frontPID = frontApp?.pid
             let frontWindowDisplayID = (frontPID != nil && frontPID != system.ownPID) ? fastDisplays.first?.id : nil
@@ -703,18 +702,25 @@ internal final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDeleg
 
 // MARK: - Lock-free single-display fast-observe snapshot
 
+internal enum DisplayTargetSelection: Sendable, Equatable {
+    case keepCurrent
+    case set(Int?)
+}
+
 private struct FastObserveSnapshot: Sendable {
     var displays: [DisplayDescriptor] = []
     var isSingleDisplayReady: Bool = false
+    var hasPinnedDisplay: Bool = false
 }
 
-private final class FastObserveBox: Sendable {
+internal final class FastObserveBox: Sendable {
     private let state = Mutex<FastObserveSnapshot>(FastObserveSnapshot())
 
-    func update(displays: [DisplayDescriptor], isSingleDisplayReady: Bool) {
+    func update(displays: [DisplayDescriptor], isSingleDisplayReady: Bool, hasPinnedDisplay: Bool = false) {
         state.withLock {
             $0.displays = displays
             $0.isSingleDisplayReady = isSingleDisplayReady
+            $0.hasPinnedDisplay = hasPinnedDisplay
         }
     }
 
@@ -722,12 +728,21 @@ private final class FastObserveBox: Sendable {
         state.withLock {
             $0.displays.removeAll(keepingCapacity: false)
             $0.isSingleDisplayReady = false
+            $0.hasPinnedDisplay = false
         }
     }
 
-    func singleDisplayIfReady() -> [DisplayDescriptor]? {
-        state.withLock {
-            $0.isSingleDisplayReady && $0.displays.count == 1 ? $0.displays : nil
+    func singleDisplayIfReady(for targetSelection: DisplayTargetSelection = .keepCurrent) -> [DisplayDescriptor]? {
+        state.withLock { snapshot in
+            guard snapshot.isSingleDisplayReady, snapshot.displays.count == 1 else { return nil }
+            switch targetSelection {
+            case .keepCurrent:
+                return snapshot.displays
+            case .set(nil), .set(0):
+                return snapshot.hasPinnedDisplay ? nil : snapshot.displays
+            case .set:
+                return nil
+            }
         }
     }
 }
@@ -735,11 +750,6 @@ private final class FastObserveBox: Sendable {
 // MARK: - Actor-serialized SCStream lifecycle & display switching (never on hot frame path)
 
 private actor StreamLifecycle {
-    enum DisplayTargetSelection: Sendable {
-        case keepCurrent
-        case set(Int?)
-    }
-
     struct ObserveSnapshot: Sendable {
         var displays: [DisplayDescriptor]
         var frontApp: AppInfo?
@@ -906,13 +916,22 @@ private actor StreamLifecycle {
     func switchDisplay(to display: Int?) async {
         pinnedDisplay = display
         _ = await syncDisplay(reconfigureIfGeometryChanged: false)
+        updateFastObserveSnapshot()
     }
 
     func prepareForObserve(targetSelection: DisplayTargetSelection) async -> ObserveSnapshot {
+        let pinChanged: Bool
         if case .set(let target) = targetSelection {
+            pinChanged = pinnedDisplay != target
             pinnedDisplay = target
+        } else {
+            pinChanged = false
         }
-        return await syncDisplay(reconfigureIfGeometryChanged: true)
+        let snapshot = await syncDisplay(reconfigureIfGeometryChanged: true)
+        if pinChanged {
+            updateFastObserveSnapshot()
+        }
+        return snapshot
     }
 
     func switchDisplayIfNeeded(forRegion region: CGRect) async {
@@ -994,7 +1013,12 @@ private actor StreamLifecycle {
             && cachedDisplays.count == 1
             && cachedDisplays[0].id == currentDisplayID
             && cachedDisplays[0].frame == currentDisplayFrame
-        fastObserve.update(displays: ready ? cachedDisplays : [], isSingleDisplayReady: ready)
+        let hasPin = pinnedDisplay.map { $0 > 0 } ?? false
+        fastObserve.update(
+            displays: ready ? cachedDisplays : [],
+            isSingleDisplayReady: ready,
+            hasPinnedDisplay: hasPin
+        )
     }
 
     private func performSwitch(to targetID: CGDirectDisplayID, activeHandle: any DisplayStreamHandle) async {
@@ -1009,15 +1033,19 @@ private actor StreamLifecycle {
                     outputBridge.beginDisplaySwitch()
                 }
             )
-            if switched.captureSize != currentCaptureSize {
-                Self.warmUpEncoders(encoder: encoder, captureSize: switched.captureSize, settings: settings)
-            }
+            let sizeChanged = switched.captureSize != currentCaptureSize
             currentDisplayID = switched.displayID
             currentDisplayFrame = switched.displayFrame
             currentCaptureSize = switched.captureSize
             outputBridge.configure(displayID: switched.displayID, displayFrame: switched.displayFrame)
             store.markDisplaySwitched(displayID: switched.displayID, displayFrame: switched.displayFrame, at: .now)
             updateFastObserveSnapshot()
+            if sizeChanged {
+                let newCaptureSize = switched.captureSize
+                Task.detached(priority: .userInitiated) { [encoder, settings] in
+                    Self.warmUpEncoders(encoder: encoder, captureSize: newCaptureSize, settings: settings)
+                }
+            }
             system.streamDidActivate(
                 activeHandle,
                 displayID: switched.displayID,
@@ -1041,11 +1069,11 @@ private actor StreamLifecycle {
     }
 
     private static func warmUpEncoders(encoder: HardwareJPEGEncoder, captureSize: PixelSize, settings: ServiceSettings) {
-        let glance = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .glance, settings: settings)
         let look = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .look, settings: settings)
-        try? encoder.warmUp(width: glance.width, height: glance.height)
-        if look != glance {
-            try? encoder.warmUp(width: look.width, height: look.height)
+        let glance = EyesGeometry.encodeSize(sourcePixelSize: captureSize.cgSize, detail: .glance, settings: settings)
+        try? encoder.warmUp(width: look.width, height: look.height)
+        if glance != look {
+            try? encoder.warmUp(width: glance.width, height: glance.height)
         }
         try? encoder.warmUp(width: EyesLimits.minImageSide, height: EyesLimits.minImageSide)
     }

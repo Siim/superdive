@@ -23,6 +23,8 @@ import enum SuperdiveMac.CursorSpeed
 struct AppPreferences: Codable, Equatable, Sendable {
     /// How quickly and visibly pointer movement, clicks, typing, and key presses are paced. Balanced by default.
     var actionSpeed: ActionSpeed = .balanced
+    /// What the pointer looks like while Superdive moves it in the foreground: its own (the app icon's) by default.
+    var agentPointer: AgentPointerStyle = .glass
     var listenToComputerAudio = false
     var talkShortcut: Shortcut = .talk
     var typeShortcut: Shortcut = .type
@@ -52,6 +54,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var showInDock = false
     /// Where the session panel sits, remembered across sessions and relaunches.
     var panelAnchor: PanelAnchor = .topCenter
+    /// Free-dragged session panel position normalized to the screen's visible frame; nil falls back to `panelAnchor`.
+    var panelPosition: PanelPosition? = nil
     /// Custom colors and text size for Superdive's on-screen replies and overlay callouts.
     var textStyle = OnScreenTextStyle()
     /// ElevenLabs spoken answers (TTS) preferences. Off by default.
@@ -66,12 +70,12 @@ struct AppPreferences: Codable, Equatable, Sendable {
     static let customInstructionsLimit = 1000
 
     private enum CodingKeys: String, CodingKey {
-        case actionSpeed
+        case actionSpeed, agentPointer
         /// Legacy key from builds before `ActionSpeed`: migrated on decode when `actionSpeed` is absent.
         case cursorSpeed
         case listenToComputerAudio, talkShortcut, typeShortcut, showDebugStrip
         case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
-        case customInstructions, showInDock, panelAnchor, textStyle
+        case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
         case voiceReply, subtitlesEnabled, t3Code, remoteRelay
     }
 
@@ -87,6 +91,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         } else {
             actionSpeed = defaults.actionSpeed
         }
+        // A style this build doesn't know (a newer one's) falls back to the default rather than losing every preference.
+        agentPointer = (try? container.decodeIfPresent(AgentPointerStyle.self, forKey: .agentPointer)) ?? defaults.agentPointer
         listenToComputerAudio = try container.decodeIfPresent(Bool.self, forKey: .listenToComputerAudio)
             ?? defaults.listenToComputerAudio
         talkShortcut = try container.decodeIfPresent(Shortcut.self, forKey: .talkShortcut) ?? defaults.talkShortcut
@@ -105,6 +111,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         showInDock = try container.decodeIfPresent(Bool.self, forKey: .showInDock) ?? defaults.showInDock
         // An anchor this build doesn't know (a newer one's) falls back to the default rather than losing every setting.
         panelAnchor = (try? container.decodeIfPresent(PanelAnchor.self, forKey: .panelAnchor)) ?? defaults.panelAnchor
+        panelPosition = (try? container.decodeIfPresent(PanelPosition.self, forKey: .panelPosition)) ?? defaults.panelPosition
         // A corrupted or newer text style falls back to defaults rather than losing every other preference.
         textStyle = (try? container.decodeIfPresent(OnScreenTextStyle.self, forKey: .textStyle)) ?? defaults.textStyle
         // Corrupted or newer voice reply, subtitle, or T3 Code preferences fall back to defaults cleanly.
@@ -117,6 +124,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(actionSpeed, forKey: .actionSpeed)
+        try container.encode(agentPointer, forKey: .agentPointer)
         try container.encode(listenToComputerAudio, forKey: .listenToComputerAudio)
         try container.encode(talkShortcut, forKey: .talkShortcut)
         try container.encode(typeShortcut, forKey: .typeShortcut)
@@ -130,6 +138,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(customInstructions, forKey: .customInstructions)
         try container.encode(showInDock, forKey: .showInDock)
         try container.encode(panelAnchor, forKey: .panelAnchor)
+        try container.encodeIfPresent(panelPosition, forKey: .panelPosition)
         try container.encode(textStyle, forKey: .textStyle)
         try container.encode(voiceReply, forKey: .voiceReply)
         try container.encode(subtitlesEnabled, forKey: .subtitlesEnabled)

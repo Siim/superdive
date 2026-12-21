@@ -800,6 +800,7 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
     /// Returns `nil` for unrelated commands and for app-launch phrases like `"open T3 Code"`,
     /// which continue to route through `Grammar.openApp`.
     public static func parse(_ utterance: String) -> T3CodeVoiceCommand? {
+        guard mayMentionT3(utterance) else { return nil }
         let cleaned = normalizeSpokenT3(stripLeadingFillersPreservingCase(utterance))
         guard !cleaned.isEmpty else { return nil }
 
@@ -850,9 +851,33 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
         #"(?<![\p{L}\p{N}])(?:tea|tee)[\s\-]+(?:three|3)(?=[\s\-]+(?:code|thread|lõim))"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
+    /// Cheap O(N) ASCII/substring pre-check so non-T3 utterances skip filler-stripping and regex scans.
+    @inline(__always)
+    private static func mayMentionT3(_ text: String) -> Bool {
+        var has3 = false
+        var hasT = false
+        for byte in text.utf8 {
+            if byte == 0x33 { // '3'
+                has3 = true
+                if hasT { return true }
+            } else if byte == 0x74 || byte == 0x54 { // 't' or 'T'
+                hasT = true
+                if has3 { return true }
+            }
+        }
+        guard hasT else { return false }
+        return text.range(of: "three", options: [.caseInsensitive, .literal]) != nil
+    }
+
+    private static let tSpaceThreeRegex = try? NSRegularExpression(pattern: #"(?<![a-z0-9])t\s+3(?![a-z0-9])"#)
+    private static let t3TokenRegex = try? NSRegularExpression(pattern: #"(?<![a-z0-9])t3(?![0-9])"#)
+
     /// Writes the spellings speech-to-text gives "T3" ("T three", "T. 3", "tea three code") as `T3`, as
     /// `Grammar` already reads them for opening the app, so these commands reach the paired server too.
     static func normalizeSpokenT3(_ text: String) -> String {
+        let hasThree = text.range(of: "three", options: [.caseInsensitive, .literal]) != nil
+        let hasDigit3 = text.utf8.contains(0x33)
+        guard hasThree || hasDigit3 else { return text }
         var result = text
         for pattern in spokenT3Patterns {
             let range = NSRange(result.startIndex..., in: result)
@@ -868,11 +893,12 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
     private static let statusVerb = #"(?:say|reply|answer|do|write)"#
     private static let statusDone = #"(?:done|finished|ready|still running|still working)"#
 
-    /// Asked about the default or most recent thread ("what did T3 say", "is T3 done", "mida T3 ütles").
+    /// Asked about the default or most recent thread ("what did T3 say", "is T3 done", "how is T3 doing", "mida T3 ütles").
     private static let untargetedStatusPatterns: [NSRegularExpression] = [
         #"^what did (?:the )?\#(statusT3)(?: \#(statusThread))? \#(statusVerb)$"#,
         #"^(?:is|has) (?:the )?\#(statusT3)(?: \#(statusThread))? \#(statusDone)$"#,
         #"^what is (?:the )?\#(statusT3)(?: \#(statusThread))? (?:doing|status)$"#,
+        #"^how is (?:the )?\#(statusT3)(?: \#(statusThread))? doing$"#,
         #"^(?:what is )?(?:the )?status of (?:the )?\#(statusT3)(?: \#(statusThread))?$"#,
         #"^(?:the )?\#(statusT3)(?: \#(statusThread))? status$"#,
         #"^read (?:me |out )?(?:the )?(?:last |latest )?\#(statusT3)(?: \#(statusThread))? (?:reply|message|answer)$"#,
@@ -881,12 +907,15 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
         #"^kas \#(statusT3)(?: \#(statusThread))? on valmis$"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
-    /// Asked about a named thread ("what did T3 thread skyclone say", "is the skyclone T3 thread done").
+    /// Asked about a named thread ("what did T3 thread skyclone say", "is the skyclone T3 thread done", "how's skyclone T3 doing").
     private static let targetedStatusPatterns: [NSRegularExpression] = [
         #"^what did (?:the )?\#(statusT3) \#(statusThread) (?<target>.+?) \#(statusVerb)$"#,
         #"^what did (?:the )?(?<target>.+?) \#(statusT3) \#(statusThread) \#(statusVerb)$"#,
         #"^(?:is|has) (?:the )?\#(statusT3) \#(statusThread) (?<target>.+?) \#(statusDone)$"#,
         #"^(?:is|has) (?:the )?(?<target>.+?) \#(statusT3) \#(statusThread) \#(statusDone)$"#,
+        #"^how is (?:the )?\#(statusT3) \#(statusThread) (?<target>.+?) doing$"#,
+        #"^how is (?:the )?(?<target>.+?) \#(statusT3)(?: \#(statusThread))? doing$"#,
+        #"^how is (?:the )?(?<target>.+?) in \#(statusT3) doing$"#,
         #"^(?:what is )?(?:the )?status of (?:the )?\#(statusT3) \#(statusThread) (?<target>.+)$"#,
         #"^read (?:me |out )?(?:the )?(?:last |latest )?(?:reply|message|answer) (?:from|of|in) (?:the )?\#(statusT3) \#(statusThread) (?<target>.+)$"#,
         #"^(?:mida|mis) \#(statusT3) \#(statusThread)(?:i|is)? (?<target>.+?) (?:ütles|vastas|tegi|teeb)$"#,
@@ -897,6 +926,8 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
         let text = stripTrailingPunctuationAndFillersPreservingCase(cleaned)
             .replacingOccurrences(of: "what's", with: "what is", options: .caseInsensitive)
             .replacingOccurrences(of: "whats", with: "what is", options: .caseInsensitive)
+            .replacingOccurrences(of: "how's", with: "how is", options: .caseInsensitive)
+            .replacingOccurrences(of: "hows", with: "how is", options: .caseInsensitive)
         let whole = NSRange(text.startIndex..., in: text)
         // Untargeted first: "what did the T3 thread say" must not read "the" as a thread's name.
         if untargetedStatusPatterns.contains(where: { $0.firstMatch(in: text, range: whole) != nil }) {
@@ -1131,6 +1162,7 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
     private static let sendPrefixes = [
         // English (longest first)
         "send a message to ", "send message to ", "send to ",
+        "respond to ", "reply to ",
         "tell ", "ask ", "message ", "prompt ", "instruct ",
         // Estonian
         "ütle ", "küsi ", "palu ", "saada ",
@@ -1163,13 +1195,24 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
 
     private static func parseSendToThread(original: String) -> T3CodeVoiceCommand? {
         // Pattern A: "in t3 thread <target>: <message>" / "in t3 thread <target>, <message>"
-        if let afterIn = matchPrefixPreservingCase(original, prefixes: ["in "], requireBoundary: false),
-           let afterThread = matchPrefixPreservingCase(afterIn, prefixes: targetedThreadPrefixes, requireBoundary: false),
-           let split = splitTargetAndPayload(afterThread, allowWordSplit: false) {
-            let target = cleanTargetName(split.target)
-            let message = cleanPayload(split.payload, stripLeadingTo: true)
-            if !target.isEmpty, !message.isEmpty {
-                return .sendToThread(target: target, message: message)
+        if let afterIn = matchPrefixPreservingCase(original, prefixes: ["in "], requireBoundary: false) {
+            if let afterThread = matchPrefixPreservingCase(afterIn, prefixes: targetedThreadPrefixes, requireBoundary: false),
+               let split = splitTargetAndPayload(afterThread, allowWordSplit: false) {
+                let target = cleanTargetName(split.target)
+                let message = cleanPayload(split.payload, stripLeadingTo: true)
+                if !target.isEmpty, !message.isEmpty {
+                    return .sendToThread(target: target, message: message)
+                }
+            }
+            // Pattern A2: "in t3: <message>" / "in t3 code: <message>" / "in t3, <message>"
+            if let afterApp = matchPrefixPreservingCase(afterIn, prefixes: untargetedAppPrefixes, requireBoundary: true) {
+                let trimmedRest = afterApp.trimmingCharacters(in: .whitespaces)
+                if let first = trimmedRest.first, ":,—–-".contains(first) {
+                    let message = cleanPayload(trimmedRest, stripLeadingTo: true)
+                    if !message.isEmpty {
+                        return .sendToThread(target: nil, message: message)
+                    }
+                }
             }
         }
 
@@ -1340,7 +1383,7 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
             .replacingOccurrences(of: "t3code", with: "t3 code")
             .replacingOccurrences(of: "t-3", with: "t3")
         // Replace word-bounded "t 3" with "t3" (never matching "at 3").
-        if let regex = try? NSRegularExpression(pattern: #"(?<![a-z0-9])t\s+3(?![a-z0-9])"#) {
+        if result.utf8.contains(0x33), let regex = Self.tSpaceThreeRegex {
             let ns = result as NSString
             result = regex.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: ns.length), withTemplate: "t3")
         }
@@ -1348,8 +1391,9 @@ public enum T3CodeVoiceCommand: Sendable, Equatable {
     }
 
     private static func containsT3Token(_ canonicalLower: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: #"(?<![a-z0-9])t3(?![0-9])"#) else {
-            return canonicalLower.contains("t3")
+        guard canonicalLower.range(of: "t3", options: .literal) != nil else { return false }
+        guard let regex = Self.t3TokenRegex else {
+            return true
         }
         let ns = canonicalLower as NSString
         return regex.firstMatch(in: canonicalLower, range: NSRange(location: 0, length: ns.length)) != nil

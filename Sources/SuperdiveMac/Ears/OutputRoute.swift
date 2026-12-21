@@ -1,6 +1,7 @@
 import CoreAudio
 import Foundation
 import SuperdiveCore
+import Synchronization
 
 /// Reads where sound goes and whether another app is playing, from CoreAudio. Reads only: nothing is played or changed.
 public enum OutputRouteReader {
@@ -45,9 +46,85 @@ public enum OutputRouteReader {
         return false
     }
 
+    private struct MicHoldersCache {
+        var holders: [String] = []
+        var updatedAt: ContinuousClock.Instant?
+        var refreshing = false
+    }
+
+    private static let micHoldersTTL: Duration = .seconds(1)
+    private static let micHoldersCache = Mutex(MicHoldersCache())
+    private static let coreAudioQueue = DispatchQueue(label: "com.superdive.coreaudio-route", qos: .utility)
+
+    /// Triggers an asynchronous off-main refresh of `micHolders()` if the 1 s cache is cold or expired.
+    public static func warmMicHolders() {
+        let now = ContinuousClock.now
+        let shouldRefresh = micHoldersCache.withLock { state -> Bool in
+            if let updatedAt = state.updatedAt, updatedAt.duration(to: now) < micHoldersTTL {
+                return false
+            }
+            guard !state.refreshing else { return false }
+            state.refreshing = true
+            return true
+        }
+        guard shouldRefresh else { return }
+        scheduleMicHoldersRefresh()
+    }
+
     /// The bundle IDs of the other processes recording from an input now, for `AddressPolicy.inCall(micHolders:)`: a
     /// call app or a browser among them means a call is on, even behind the app in front.
+    ///
+    /// Cached with a 1 s TTL and refreshed off `@MainActor` so hot-path main-thread reads never stall on CoreAudio
+    /// process enumeration.
     public static func micHolders() -> [String] {
+        let now = ContinuousClock.now
+        let (cached, shouldRefresh, needsColdSync) = micHoldersCache.withLock { state -> ([String], Bool, Bool) in
+            if let updatedAt = state.updatedAt {
+                if updatedAt.duration(to: now) < micHoldersTTL {
+                    return (state.holders, false, false)
+                }
+                if !state.refreshing {
+                    state.refreshing = true
+                    return (state.holders, true, false)
+                }
+                return (state.holders, false, false)
+            }
+            if Thread.isMainThread {
+                if !state.refreshing {
+                    state.refreshing = true
+                    return ([], true, false)
+                }
+                return ([], false, false)
+            }
+            return ([], false, true)
+        }
+        if needsColdSync {
+            let fresh = readMicHoldersSync()
+            micHoldersCache.withLock { state in
+                state.holders = fresh
+                state.updatedAt = .now
+                state.refreshing = false
+            }
+            return fresh
+        }
+        if shouldRefresh {
+            scheduleMicHoldersRefresh()
+        }
+        return cached
+    }
+
+    private static func scheduleMicHoldersRefresh() {
+        coreAudioQueue.async {
+            let fresh = readMicHoldersSync()
+            micHoldersCache.withLock { state in
+                state.holders = fresh
+                state.updatedAt = .now
+                state.refreshing = false
+            }
+        }
+    }
+
+    private static func readMicHoldersSync() -> [String] {
         let own = ProcessInfo.processInfo.processIdentifier
         return objects(kAudioHardwarePropertyProcessObjectList).compactMap { process in
             guard let pid: pid_t = property(process, kAudioProcessPropertyPID, scope: kAudioObjectPropertyScopeGlobal),

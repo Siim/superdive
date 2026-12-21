@@ -28,11 +28,17 @@ public protocol AXReader: Sendable {
 }
 
 /// `AXReader` over the real Accessibility API.
-public struct LiveAXReader: AXReader {
+public struct LiveAXReader: AXReader, @unchecked Sendable {
+    // @unchecked: holds an immutable system-wide AXUIElement reference alongside a value timeout.
     public let messagingTimeout: Float
+    private let systemWide: AXUIElement
 
     public init(messagingTimeout: Float = 0.12) {
         self.messagingTimeout = messagingTimeout
+        let systemWide = AXUIElementCreateSystemWide()
+        // Sets the process-wide default timeout so child elements never inherit macOS's 6.0 s default.
+        AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
+        self.systemWide = systemWide
     }
 
     public func application(_ pid: pid_t) -> AXUIElement {
@@ -55,6 +61,10 @@ public struct LiveAXReader: AXReader {
 
     public func children(_ element: AXUIElement, limit: Int) -> [AXUIElement] { AX.children(element, limit: limit) }
 
+    func visibleChildren(_ element: AXUIElement, limit: Int) -> [AXUIElement] {
+        AX.children(element, attribute: AX.cfVisibleChildren, limit: limit)
+    }
+
     public func actions(_ element: AXUIElement) -> [String] { AX.actions(element) }
 
     public func windowID(of window: AXUIElement) -> UInt32? {
@@ -65,7 +75,6 @@ public struct LiveAXReader: AXReader {
     }
 
     public func focusedApplicationPID() -> pid_t? {
-        let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
         return AX.element(AX.attribute(systemWide, AX.cfFocusedApplication)).flatMap(AX.pid)
     }

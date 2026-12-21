@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import SuperdiveCore
@@ -217,6 +218,118 @@ import Testing
         #expect(AXAccessibility.summaryNodesPerLimit >= 8)
         #expect(AXAccessibility.labelledWindowMaxDepth >= 22)
         #expect(AXAccessibility.labelledWindowMaxNodes >= 1200)
-        #expect(AXAccessibility.defaultMaxChildrenPerNode >= 100)
+        #expect(AXAccessibility.defaultMaxChildrenPerNode == 80)
+        #expect(AXAccessibility.frontierCapMultiplier == 3)
+    }
+
+    // MARK: BFS Sibling Preservation, AXVisibleChildren & Tooltip/Child-Text Label Extraction
+
+    @Test func bfsChildLimitPreservesRoomForSiblingsInsteadOfStarvingWhenQueueFills() {
+        // Even with 1500 items already queued for maxNodes=600 (frontierCap=1800), siblings still get full 80-child cap.
+        #expect(AXAccessibility.bfsChildLimit(frontierCount: 1500, maxNodes: 600, maxChildrenPerNode: 80) == 80)
+        // Only clamps near the 3x frontier cap (1750 -> 50 remaining).
+        #expect(AXAccessibility.bfsChildLimit(frontierCount: 1750, maxNodes: 600, maxChildrenPerNode: 80) == 50)
+        #expect(AXAccessibility.bfsChildLimit(frontierCount: 1800, maxNodes: 600, maxChildrenPerNode: 80) == 0)
+    }
+
+    @Test func bfsDoesNotStarveSiblingToolbarOrComposerBehindOffScreenTranscriptRows() async {
+        let tree = FakeAXTree()
+        let server = FakeWindowServer()
+        let windowFrame = CGRect(x: 100, y: 100, width: 900, height: 700)
+        let windowID: UInt32 = 8801
+        let pid: pid_t = 9001
+
+        let window = tree.add("AXWindow", parent: tree.app, frame: windowFrame, title: "Chat",
+                              subrole: "AXStandardWindow", windowID: windowID,
+                              extra: [AX.minimized: false as NSNumber])
+        tree.set(tree.app, AX.windows, [window] as NSArray)
+        tree.set(tree.app, AX.mainWindow, window)
+
+        // Sibling 0: a scroll area with 200 off-screen transcript rows (all outside windowFrame).
+        let transcript = tree.add("AXScrollArea", parent: window, frame: CGRect(x: 100, y: 100, width: 900, height: 550))
+        for i in 0..<200 {
+            let offscreenY = 1200.0 + Double(i) * 40.0
+            let row = tree.add("AXGroup", parent: transcript,
+                               frame: CGRect(x: 110, y: offscreenY, width: 880, height: 32))
+            tree.add("AXStaticText", parent: row,
+                     frame: CGRect(x: 120, y: offscreenY + 6, width: 400, height: 20),
+                     value: "Old message \(i)")
+        }
+
+        // Sibling 1: a deeply nested (depth 14) composer pane holding the Send button, an icon-only AXHelp button,
+        // and an unlabelled AXButton wrapping an inner AXStaticText("Continue").
+        var container = tree.add("AXGroup", parent: window, frame: CGRect(x: 100, y: 650, width: 900, height: 150))
+        for _ in 0..<12 {
+            container = tree.add("AXGroup", parent: container, frame: CGRect(x: 100, y: 650, width: 900, height: 150))
+        }
+        let sendFrame = CGRect(x: 880, y: 720, width: 80, height: 32)
+        tree.add("AXButton", parent: container, frame: sendFrame, title: "Send", actions: ["AXPress"])
+        let archiveFrame = CGRect(x: 780, y: 720, width: 32, height: 32)
+        tree.add("AXButton", parent: container, frame: archiveFrame, actions: ["AXPress"],
+                 extra: [AX.help: "Archive thread" as NSString])
+        let continueFrame = CGRect(x: 660, y: 720, width: 96, height: 32)
+        let continueButton = tree.add("AXButton", parent: container, frame: continueFrame, actions: ["AXPress"])
+        tree.add("AXStaticText", parent: continueButton, frame: CGRect(x: 675, y: 727, width: 66, height: 18),
+                 value: "Continue")
+
+        server.running = [pid]
+        server.windows = [WindowRecord(id: windowID, pid: pid, bounds: windowFrame, ownerName: "Chat")]
+        let target = TargetWindow(app: AppInfo(name: "Chat", bundleID: "com.example.chat", pid: pid), windowID: windowID)
+        // Small walkLimit (40 -> maxNodes 80) would starve sibling 1 immediately under the old frontier-room formula.
+        let scoped = ScopedAccessibility(target: target, reader: tree, server: server,
+                                         walkLimit: 40, walkDeadline: .milliseconds(500))
+
+        let foundSend = await scoped.labelled("the Send button", near: nil)
+        #expect(foundSend.first?.frame == sendFrame)
+
+        let foundArchive = await scoped.labelled("the Archive thread button", near: nil)
+        #expect(foundArchive.first?.frame == archiveFrame)
+
+        let foundContinue = await scoped.labelled("the Continue button", near: nil)
+        #expect(foundContinue.first?.frame == continueFrame)
+    }
+
+    @Test func listContainersPreferAXVisibleChildrenOverFullOffScreenChildren() async {
+        let tree = FakeAXTree()
+        let server = FakeWindowServer()
+        let windowFrame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let windowID: UInt32 = 8802
+        let pid: pid_t = 9002
+
+        let window = tree.add("AXWindow", parent: tree.app, frame: windowFrame, title: "Mail",
+                              subrole: "AXStandardWindow", windowID: windowID,
+                              extra: [AX.minimized: false as NSNumber])
+        tree.set(tree.app, AX.windows, [window] as NSArray)
+        tree.set(tree.app, AX.mainWindow, window)
+
+        let list = tree.add("AXList", parent: window, frame: CGRect(x: 0, y: 40, width: 300, height: 560))
+        // Add 150 rows to AXChildren; only row 140 is currently visible and listed in AXVisibleChildren.
+        var targetRowFrame = CGRect.zero
+        var visibleRow: AXUIElement?
+        for i in 0..<150 {
+            let isTarget = (i == 140)
+            let frame = isTarget ? CGRect(x: 10, y: 120, width: 280, height: 32)
+                                 : CGRect(x: 10, y: 900 + Double(i) * 40, width: 280, height: 32)
+            let row = tree.add("AXButton", parent: list, frame: frame,
+                               title: isTarget ? "Invoice 2026" : "Row \(i)", actions: ["AXPress"])
+            if isTarget {
+                visibleRow = row
+                targetRowFrame = frame
+            }
+        }
+        if let visibleRow {
+            tree.set(list, AX.visibleChildren, [visibleRow] as NSArray)
+        }
+
+        server.running = [pid]
+        server.windows = [WindowRecord(id: windowID, pid: pid, bounds: windowFrame, ownerName: "Mail")]
+        let target = TargetWindow(app: AppInfo(name: "Mail", bundleID: "com.example.mail", pid: pid), windowID: windowID)
+        let scoped = ScopedAccessibility(target: target, reader: tree, server: server,
+                                         walkLimit: 60, walkDeadline: .milliseconds(500))
+
+        // Row 140 sits past the 80-child per-container cap in AXChildren, so it is ONLY found because
+        // AXVisibleChildren is queried first on AXList!
+        let found = await scoped.labelled("the Invoice 2026 row", near: nil)
+        #expect(found.first?.frame == targetRowFrame)
     }
 }

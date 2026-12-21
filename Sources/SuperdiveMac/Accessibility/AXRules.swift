@@ -68,9 +68,10 @@ public enum AXRules {
         role == "AXSecureTextField" || subrole == "AXSecureTextField"
     }
 
-    /// Title, description or placeholder, whichever is first non-empty, trimmed and capped.
-    public static func label(title: String?, description: String?, placeholder: String?, maxLength: Int = 200) -> String? {
-        for candidate in [title, description, placeholder] {
+    /// Title, description, placeholder or help tooltip, whichever is first non-empty, trimmed and capped.
+    public static func label(title: String?, description: String?, placeholder: String?, help: String? = nil,
+                             maxLength: Int = 200) -> String? {
+        for candidate in [title, description, placeholder, help] {
             guard let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
             return text.count > maxLength ? String(text.prefix(maxLength)) + "…" : text
         }

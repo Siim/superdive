@@ -211,24 +211,54 @@ final class SpokenRouter {
         }
     }
 
-    /// The open mic: runs `text` only when it was said to Superdive. One asked ahead on the steady partial is used when
-    /// the words match (and asked again should it have failed). Without a Jev key the sentence runs, and the task says
-    /// the key is missing; with one, a sentence Jev couldn't answer for is dropped with a notice. A check cancelled
-    /// meanwhile (Stop, mute, the screen locking, typing) runs nothing.
+    /// Minimum cached probability required to reuse an earlier prefix addressee check for a longer extending sentence.
+    static let strongPrefixReuseFloor = 0.75
+
+    /// The open mic: runs `text` only when it was said to Superdive. One asked ahead on the steady partial is reused
+    /// when the words match OR (outside a call) when the committed sentence extends the checked prefix without
+    /// contradiction and scored strongly (`>= max(threshold, 0.75)`), avoiding a duplicate Jev HTTP round-trip.
+    /// Without a Jev key the sentence runs, and the task says the key is missing; with one, a sentence Jev couldn't
+    /// answer for is dropped with a notice. A check cancelled meanwhile (Stop, mute, the screen locking, typing) runs
+    /// nothing.
     private func check(_ text: String, origin: RequestOrigin) {
         guard let host else { return }
         let context = context(for: text)
         // Said while a review card waited: never a request, also once the card has been answered meanwhile.
         let duringReview = host.reviewWaiting
-        let ahead = addressAhead.flatMap { VoiceRouting.sameWords($0.words, text) ? $0.answer : nil }
+        let savedAhead = addressAhead
         addressAhead = nil
+        let exactAhead: Task<Double?, Never>?
+        let prefixAhead: Task<Double?, Never>?
+        if let savedAhead {
+            if VoiceRouting.sameWords(savedAhead.words, text) {
+                exactAhead = savedAhead.answer
+                prefixAhead = nil
+            } else if !context.inCall,
+                      !AddressPolicy.isCallApp(context.frontmostBundleID),
+                      SpeculationPrefix.relation(prefix: savedAhead.words, committed: text) != .contradiction {
+                exactAhead = nil
+                prefixAhead = savedAhead.answer
+            } else {
+                savedAhead.answer.cancel()
+                exactAhead = nil
+                prefixAhead = nil
+            }
+        } else {
+            exactAhead = nil
+            prefixAhead = nil
+        }
+        let strongFloor = max(AddressPolicy.threshold(for: context), Self.strongPrefixReuseFloor)
         let previous = chain
         let addressee = host.addressee
         let generation = spoken.checkStarted()
         chain = Task { [weak self] in
             await previous?.value
             var probability: Double?
-            if let ahead { probability = await ahead.value }
+            if let exactAhead {
+                probability = await exactAhead.value
+            } else if let prefixAhead, let aheadProb = await prefixAhead.value, aheadProb >= strongFloor {
+                probability = aheadProb
+            }
             if probability == nil, let addressee, !Task.isCancelled { probability = await addressee(context) }
             guard let self, self.spoken.checkFinished(generation) else { return }
             let runs = VoiceRouting.runsChecked(probability: probability, hasJev: addressee != nil, context: context)
@@ -276,17 +306,26 @@ final class SpokenRouter {
         case .none:
             return
         case .plan(let request):
+            guard SpeculationPrefix.isEligiblePartial(request) else { return }
             host?.prepareAhead(request)
         case .afterCheck(let words):
             // The open mic hears side talk too: the screen is captured and the Brain asked only for words said to
             // Superdive, only while they still show, and never while they may be the speakers' (they won't run).
+            // Short 1–2 word standalone/fast commands still pre-warm Jev's addressee check (`checkAhead`) without
+            // starting screen capture or Brain planning.
             guard host?.speakersMayEcho != true else { return }
+            let eligibleForPlan = SpeculationPrefix.isEligiblePartial(words)
             if host?.filtersSideTalk == false {
-                host?.prepareAhead(words)
+                if eligibleForPlan { host?.prepareAhead(words) }
+                return
+            }
+            guard eligibleForPlan
+                || VoiceRouting.isStandaloneCommand(words)
+                || VoiceRouting.isCompleteFastCommand(words) else {
                 return
             }
             checkAhead(words)
-            guard let answer = addressAhead?.answer else { return }
+            guard eligibleForPlan, let answer = addressAhead?.answer else { return }
             let context = context(for: words)
             let generation = spoken.generation
             Task { [weak self] in
@@ -301,10 +340,27 @@ final class SpokenRouter {
     }
 
     /// Asks whether `partial` is said to Superdive now, so the answer is usually in by the time it is committed.
+    /// Reuses a strong non-contradicting prefix check outside calls to avoid duplicate Jev round-trips as speech grows.
     private func checkAhead(_ partial: String) {
-        guard !VoiceRouting.sameWords(addressAhead?.words ?? "", partial) else { return }
+        if let existing = addressAhead, VoiceRouting.sameWords(existing.words, partial) { return }
         let context = context(for: partial)
         let addressee = host?.addressee
+        let strongFloor = max(AddressPolicy.threshold(for: context), Self.strongPrefixReuseFloor)
+        if let existing = addressAhead,
+           !context.inCall,
+           !AddressPolicy.isCallApp(context.frontmostBundleID),
+           SpeculationPrefix.relation(prefix: existing.words, committed: partial) != .contradiction {
+            let priorAnswer = existing.answer
+            addressAhead = (partial, Task {
+                if let priorProb = await priorAnswer.value, priorProb >= strongFloor {
+                    return priorProb
+                }
+                guard let addressee, !Task.isCancelled else { return nil }
+                return await addressee(context)
+            })
+            return
+        }
+        addressAhead?.answer.cancel()
         addressAhead = (partial, Task {
             guard let addressee else { return nil }
             return await addressee(context)

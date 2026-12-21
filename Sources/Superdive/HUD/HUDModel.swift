@@ -427,10 +427,12 @@ final class HUDModel {
         let task = taskPhase
         if session.micLive, session.micStaysOpen {
             // The open mic: with nothing else to show the HUD says it is listening, and words being said show over the
-            // task (never over a review card). Checking idle/hidden first avoids subscribing `phase` to partial
+            // task (never over a review card, an unread answer, or a failure card, so stray room speech never collapses
+            // the card or jumps the panel width). Checking idle/hidden first avoids subscribing `phase` to partial
             // transcript updates while listening at rest.
             if task == .hidden || task == .idle { return .listening }
-            if task != .needsYou, !session.partialTranscript.isEmpty { return .listening }
+            let preservesCard = task == .needsYou || task == .failed || (task == .done && reply != nil)
+            if !preservesCard, !session.partialTranscript.isEmpty { return .listening }
         }
         return task
     }
@@ -551,13 +553,14 @@ final class HUDModel {
     var showsOrb: Bool { minimized && orbState != nil }
 
     /// Two widths only, so the HUD rarely changes width: the 340 pt pill to talk or type a request, and
-    /// 400 pt for everything about a task (its strip, plan, review card and answer). It grows downward from the top.
+    /// 400 pt for everything about a task (its strip, plan, review card and answer). It grows away from its pinned edge.
     var width: CGFloat {
         if showsOrb { return HUDMetrics.orbSize }
         if hasBanner { return HUDMetrics.taskWidth }
         switch phase {
         case .composing, .hidden, .idle: return HUDMetrics.stripWidth
-        case .listening where !isTaskActive: return HUDMetrics.stripWidth
+        case .listening where !isTaskActive && taskPhase != .done && taskPhase != .failed && taskPhase != .stopped:
+            return HUDMetrics.stripWidth
         default: return HUDMetrics.taskWidth
         }
     }
@@ -1263,17 +1266,49 @@ final class HUDModel {
 
     // MARK: Placement
 
-    /// Where the panel goes for `size` on a screen whose visible frame is `visible`: at the top anchor the user last
-    /// snapped it to (top centre at first), or above the bottom while moved aside for a target (`edge`).
+    /// The panel's resting vertical edge: the user's dragged half when pinned, else `HUDPlacement.home` (`.top`).
+    var homeEdge: HUDPlacement.Edge {
+        settings.app.panelPosition?.edge ?? HUDPlacement.home
+    }
+
+    /// Where the panel goes for `size` on a screen whose visible frame is `visible`: at the user's pinned drag position
+    /// when on its home edge, at the top anchor if never dragged freely, or at the opposite edge while moved aside for
+    /// a target (`edge`).
     func panelFrame(size: CGSize, visible: CGRect, edge: HUDPlacement.Edge) -> CGRect {
-        HUDPlacement.frame(size: size, visible: visible, edge: edge, anchor: settings.app.panelAnchor)
+        if let position = settings.app.panelPosition {
+            if edge == position.edge {
+                return position.frame(size: size, in: visible)
+            }
+            let xFraction = position.xFraction.isFinite ? min(max(position.xFraction, 0), 1) : 0.5
+            let centerX = visible.minX + xFraction * visible.width
+            return HUDPlacement.frame(size: size, visible: visible, edge: edge, anchor: settings.app.panelAnchor,
+                                      centerX: centerX)
+        }
+        return HUDPlacement.frame(size: size, visible: visible, edge: edge, anchor: settings.app.panelAnchor)
+    }
+
+    /// Pins the panel at the user's dragged frame (normalized to `visible`), remembered across sessions and relaunches.
+    func pinPanel(frame: CGRect, visible: CGRect) {
+        let position = PanelPosition.from(frame: frame, in: visible)
+        let anchor = PanelAnchor.nearest(toMidX: frame.midX, in: visible)
+        if settings.app.panelPosition != position || settings.app.panelAnchor != anchor {
+            var updated = settings.app
+            updated.panelPosition = position
+            updated.panelAnchor = anchor
+            settings.app = updated
+        }
     }
 
     /// The dragged panel was let go with its centre at `midX` on a screen whose visible frame is `visible`: it snaps to
     /// the top anchor of that third of the screen, remembered (AppPreferences) for later sessions and launches.
     func snapPanel(midX: CGFloat, visible: CGRect) {
         let anchor = PanelAnchor.nearest(toMidX: midX, in: visible)
-        if settings.app.panelAnchor != anchor { settings.app.panelAnchor = anchor }
+        if settings.app.panelAnchor != anchor || settings.app.panelPosition != nil {
+            var updated = settings.app
+            updated.panelAnchor = anchor
+            updated.panelPosition = nil
+            settings.app = updated
+        }
     }
 
     /// The Dock's bundle identifier: the sender of the reopen event a click on the Dock icon makes.

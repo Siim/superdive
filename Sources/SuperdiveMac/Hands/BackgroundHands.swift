@@ -22,9 +22,14 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
     /// CGEvent field 51: the target window number (`NSEvent.windowNumber`).
     public static let windowField = CGEventField(rawValue: 51)!
 
+    /// Throttle thresholds for AX `userPIDs()` polling during `postKeys(text:)`; atomic `frontmostTracker?.pid`
+    /// (or window server frontmost PID) is still checked before every single character.
+    static let userPIDsThrottleCharacters = 8
+    static let userPIDsThrottleInterval: Duration = .milliseconds(25)
+
     /// Tuning and safety parameters, with production defaults from `docs/background-mode.md`.
     public struct Config: Sendable, Equatable {
-        /// Gap between posted key events during typing (measured: 6 ms).
+        /// Gap between posted key events during typing.
         public var keyGap: Duration
         /// Hold time between keyDown and keyUp for a posted key.
         public var keyHold: Duration
@@ -40,7 +45,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         public var modifierPollInterval: Duration
         /// Poll interval for `FocusSentinel` (safety rule 3: ≤ 50 ms).
         public var sentinelPollInterval: Duration
-        /// Post-action window after synchronous actions to catch immediate menu/sheet focus theft (≤ 50 ms).
+        /// Post-action window after synchronous press/click actions to catch immediate menu/sheet focus theft (≤ 50 ms).
         public var postActionFocusWindow: Duration
         /// How long `type` waits for an `AXValue` change after `postedKeys` before falling back to `axInsertText` on plain fields.
         public var keyVerifyTimeout: Duration
@@ -48,16 +53,16 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         public var sensitiveApps: [String]
 
         public init(
-            keyGap: Duration = .milliseconds(6),
-            keyHold: Duration = .milliseconds(2),
+            keyGap: Duration = .milliseconds(3),
+            keyHold: Duration = .milliseconds(1),
             focusTimeout: Duration = .milliseconds(500),
-            focusPollInterval: Duration = .milliseconds(10),
+            focusPollInterval: Duration = .milliseconds(5),
             menuEffectTimeout: Duration = .seconds(1),
             modifierTimeout: Duration = .milliseconds(500),
             modifierPollInterval: Duration = .milliseconds(10),
             sentinelPollInterval: Duration = .milliseconds(25),
-            postActionFocusWindow: Duration = .milliseconds(25),
-            keyVerifyTimeout: Duration = .milliseconds(80),
+            postActionFocusWindow: Duration = .milliseconds(12),
+            keyVerifyTimeout: Duration = .milliseconds(50),
             sensitiveApps: [String] = PilotSettings().sensitiveApps
         ) {
             self.keyGap = keyGap
@@ -237,6 +242,9 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             try checkStaticGuard()
             // Opening an app puts its new window over the user's windows (measured); explicit launches use `launchInBackground`.
             throw NeedsForeground(reason: BackgroundPolicy.Reason.openApp)
+        case .move:
+            // Background mode never moves or hijacks the foreground pointer: safe no-op.
+            return
         }
     }
 
@@ -350,7 +358,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             isKeyWindow: isKey
         )
         try await simulatedClick.click(request)
-        try await checkPostActionFocus()
     }
 
     // MARK: - Technique: axMenuItem
@@ -464,7 +471,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
                 }
                 if await menuEffectObserved(item: item, beforeMark: beforeMark, verify: verify,
                                             baselineSequence: baselineSequence) {
-                    try await checkPostActionFocus()
                     return
                 }
                 let now = ContinuousClock.now
@@ -514,7 +520,6 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         try checkNotSecureInput()
 
         if await accessibility.isElementFocused(element) {
-            try await checkPostActionFocus()
             return
         }
 
@@ -569,12 +574,12 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             try checkNotSecureInput()
             if let theft = await sentinel.checkOnce() { throw FocusStolen(theft: theft) }
             if await accessibility.isElementFocused(element) {
-                try await checkPostActionFocus()
+                try await checkPostActionFocusImmediate()
                 return
             }
             let now = ContinuousClock.now
             guard now < deadline else {
-                try await checkPostActionFocus()
+                try await checkPostActionFocusImmediate()
                 throw NeedsForeground(reason: BackgroundPolicy.Reason.noFocus)
             }
             let next = min(deadline, now + max(config.focusPollInterval, .milliseconds(1)))
@@ -679,7 +684,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             // Rule 9: check AXEdited after every AX text write.
             let edited = await accessibility.isEdited()
             state.withLock { $0.lastWriteEdited = edited }
-            try await checkPostActionFocus()
+            try await checkPostActionFocusImmediate()
             return edited
         }
     }
@@ -787,7 +792,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             throw NeedsForeground(reason: reason)
         case .copied(let text):
             clipboard.copy(text)
-            try await checkPostActionFocus()
+            try await checkPostActionFocusImmediate()
         case .cut(let text):
             clipboard.copy(text)
             let edited = await accessibility.isEdited()
@@ -797,8 +802,10 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             if command == .paste {
                 let edited = await accessibility.isEdited()
                 state.withLock { $0.lastWriteEdited = edited }
+                try await checkPostActionFocus()
+            } else {
+                try await checkPostActionFocusImmediate()
             }
-            try await checkPostActionFocus()
         }
     }
 
@@ -811,6 +818,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         try checkStaticGuard()
         if let expectedFocus { try checkElementShape(expectedFocus) }
         try await checkTargetNotUsers()
+        var lastAXUserPIDCheck = ContinuousClock.now
         try await checkKeyWindow()
         try checkNotSecureInput()
         try await verifyKeyFocus(expected: expectedFocus)
@@ -819,9 +827,18 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
 
         let stroke = Stroke()
         let pieces = text.flatMap { TextChunker.pieces(String($0)) }
+        var charsSinceAXCheck = 0
         do {
             for (index, piece) in pieces.enumerated() {
-                try await beforePostedKey(stroke: stroke)
+                let now = ContinuousClock.now
+                let checkAX = charsSinceAXCheck >= Self.userPIDsThrottleCharacters
+                    || lastAXUserPIDCheck.duration(to: now) >= Self.userPIDsThrottleInterval
+                try await beforePostedKey(stroke: stroke, checkAXUserPIDs: checkAX)
+                if checkAX {
+                    charsSinceAXCheck = 0
+                    lastAXUserPIDCheck = ContinuousClock.now
+                }
+                charsSinceAXCheck += 1
                 switch piece {
                 case .returnKey:
                     try await postKeyGesture(code: KeyCodes.returnKey, flags: [], unicode: nil, stroke: stroke)
@@ -838,7 +855,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             throw ActionInterrupted(partial: true)
         }
 
-        try await checkPostActionFocus()
+        try await checkPostActionFocusImmediate()
     }
 
     /// Posts a non-Command key chord straight to `target.app.pid` with field 51 set to `target.windowID`.
@@ -878,7 +895,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             throw ActionInterrupted(partial: true)
         }
 
-        try await checkPostActionFocus()
+        try await checkPostActionFocusImmediate()
     }
 
     /// Routes `.keys(chord)` through the BG5 rules: globe/window chords ask, `⌘A/C/X/V` run `axEditCommand`,
@@ -986,8 +1003,9 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
             if let nowValue = await readNonSecureValue(of: element), nowValue != beforeValue {
                 return
             }
-            if ContinuousClock.now >= deadline { break }
-            try? await Task.sleep(for: .milliseconds(10))
+            let now = ContinuousClock.now
+            guard now < deadline else { break }
+            try? await Task.sleep(for: min(.milliseconds(5), now.duration(to: deadline)))
         }
         try await insertText(text, into: element, isDocument: false)
     }
@@ -1065,10 +1083,17 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
     }
 
     /// Safety rule 1: never act when the target pid is frontmost or holds system-wide AXFocusedApplication.
-    private func checkTargetNotUsers(partial: Bool = false) async throws {
-        if frontmostTracker?.pid == target.app.pid {
+    /// When `checkAX` is false, performs only the fast non-AX frontmost PID check (atomic tracker when present, else
+    /// window server frontmost PID).
+    private func checkTargetNotUsers(partial: Bool = false, checkAX: Bool = true) async throws {
+        if let tracker = frontmostTracker {
+            if tracker.pid == target.app.pid {
+                throw partial ? ActionInterrupted(partial: true) : NeedsForeground(reason: "\(target.app.name) is active now")
+            }
+        } else if accessibility.server.frontmostPID() == target.app.pid {
             throw partial ? ActionInterrupted(partial: true) : NeedsForeground(reason: "\(target.app.name) is active now")
         }
+        guard checkAX else { return }
         let userPIDs = await currentUserPIDs()
         if userPIDs.contains(target.app.pid) {
             throw partial ? ActionInterrupted(partial: true) : NeedsForeground(reason: "\(target.app.name) is active now")
@@ -1162,14 +1187,15 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
     }
 
     /// Per-key safety barrier: checks cancellation, brake, user focus, secure input, and waits for held modifiers/buttons.
-    private func beforePostedKey(stroke: Stroke) async throws {
+    private func beforePostedKey(stroke: Stroke, checkAXUserPIDs: Bool = true) async throws {
         try checkStaticGuard(partial: stroke.landed)
-        try await checkTargetNotUsers(partial: stroke.landed)
+        try await checkTargetNotUsers(partial: stroke.landed, checkAX: checkAXUserPIDs)
         try checkNotSecureInput(partial: stroke.landed)
+        guard !modifierGuard.isClear else { return }
         do {
             try await modifierGuard.waitUntilClear {
                 try self.checkStaticGuard(partial: stroke.landed)
-                try await self.checkTargetNotUsers(partial: stroke.landed)
+                try await self.checkTargetNotUsers(partial: stroke.landed, checkAX: true)
                 try self.checkNotSecureInput(partial: stroke.landed)
             }
         } catch let held as ModifierGuard.StillHeld {
@@ -1208,9 +1234,16 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         brake?.posted(at: now)
     }
 
-    /// Post-action focus sentinel check within 50 ms (safety rule 3).
+    /// Post-action focus sentinel check within `config.postActionFocusWindow` (safety rule 3).
     private func checkPostActionFocus() async throws {
         if let theft = await sentinel.watch(for: config.postActionFocusWindow) {
+            throw FocusStolen(theft: theft)
+        }
+    }
+
+    /// Immediate single-shot focus sentinel check (0 ms sleep) for non-menu-opening actions.
+    private func checkPostActionFocusImmediate() async throws {
+        if let theft = await sentinel.checkOnce() {
             throw FocusStolen(theft: theft)
         }
     }

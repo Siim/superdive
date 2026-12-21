@@ -25,6 +25,8 @@ public struct Recipe: Codable, Sendable, Equatable {
 
     /// Most steps a recipe keeps; a longer task is the Brain's to plan.
     public static let maxSteps = 24
+    /// Wildcard app key used for `open_app`-first recipes that apply regardless of which app was frontmost.
+    public static let anyApp = "*"
 
     private static let leadingFillers = [
         "hey superdive ", "superdive ", "okay ", "ok ", "please ", "can you please ", "could you please ",
@@ -141,12 +143,23 @@ public protocol RecipeStoring: Sendable {
 /// With no file, in memory only.
 public actor RecipeStore: RecipeStoring {
     public static let capacity = 200
+    /// Debounce interval coalescing rapid disk writes off the hot path.
+    public static let persistDebounce: Duration = .milliseconds(50)
     /// The app's store, in `defaultFileURL`.
     public static let shared = RecipeStore(fileURL: RecipeStore.defaultFileURL)
 
+    private struct IndexKey: Hashable, Sendable {
+        var key: String
+        var app: String
+    }
+
     private let fileURL: URL?
-    private var recipes: [Recipe] = []
+    private var index: [IndexKey: Recipe] = [:]
     private var loaded = false
+    private var dirty = false
+    private var persistGeneration: UInt64 = 0
+    private var persistTask: Task<Void, Never>?
+    private var inFlightWrite: Task<Void, Never>?
 
     public init(fileURL: URL?) {
         self.fileURL = fileURL
@@ -159,66 +172,153 @@ public actor RecipeStore: RecipeStoring {
             .appendingPathComponent("recipes.json")
     }
 
+    /// Idempotently pre-loads recipes from disk off the task hot path.
+    public func preload() async {
+        load()
+    }
+
     public func recipe(key: String, app: String) async -> Recipe? {
         load()
-        return recipes.first { $0.key == key && $0.app == app }
+        if let exact = index[IndexKey(key: key, app: app)] {
+            return exact
+        }
+        if app != Recipe.anyApp, let wildcard = index[IndexKey(key: key, app: Recipe.anyApp)] {
+            return wildcard
+        }
+        return nil
     }
 
     public func save(_ recipe: Recipe) async {
         load()
-        recipes.removeAll { $0.key == recipe.key && $0.app == recipe.app }
-        recipes.append(recipe)
-        if recipes.count > Self.capacity {
-            recipes.sort { $0.usedAt > $1.usedAt }
-            recipes.removeLast(recipes.count - Self.capacity)
+        index[IndexKey(key: recipe.key, app: recipe.app)] = recipe
+        if index.count > Self.capacity {
+            let overflow = index.count - Self.capacity
+            let oldestKeys = index
+                .sorted { $0.value.usedAt < $1.value.usedAt }
+                .prefix(overflow)
+                .map(\.key)
+            for evicted in oldestKeys {
+                index.removeValue(forKey: evicted)
+            }
         }
-        persist()
+        schedulePersist()
     }
 
     public func noteUse(key: String, app: String) async {
         load()
-        guard let index = recipes.firstIndex(where: { $0.key == key && $0.app == app }) else { return }
-        recipes[index].uses += 1
-        recipes[index].usedAt = Date()
-        persist()
+        let exactKey = IndexKey(key: key, app: app)
+        let matchedKey: IndexKey
+        if index[exactKey] != nil {
+            matchedKey = exactKey
+        } else if app != Recipe.anyApp, index[IndexKey(key: key, app: Recipe.anyApp)] != nil {
+            matchedKey = IndexKey(key: key, app: Recipe.anyApp)
+        } else {
+            return
+        }
+        index[matchedKey]?.uses += 1
+        index[matchedKey]?.usedAt = Date()
+        schedulePersist()
     }
 
     public func remove(key: String, app: String) async {
         load()
-        let before = recipes.count
-        recipes.removeAll { $0.key == key && $0.app == app }
-        if recipes.count != before { persist() }
+        if index.removeValue(forKey: IndexKey(key: key, app: app)) != nil {
+            schedulePersist()
+        }
     }
 
     public func removeAll() async {
         loaded = true
-        recipes = []
-        persist()
+        index.removeAll()
+        dirty = true
+        await flush()
     }
 
     public func count() async -> Int {
         load()
-        return recipes.count
+        return index.count
+    }
+
+    /// Cancels any pending debounce wait and flushes the latest recipe snapshot to disk immediately.
+    public func flush() async {
+        persistGeneration &+= 1
+        persistTask?.cancel()
+        persistTask = nil
+        if let pending = inFlightWrite {
+            await pending.value
+        }
+        guard dirty else { return }
+        await writeSnapshotNow()
     }
 
     private func load() {
         guard !loaded else { return }
         loaded = true
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
-        recipes = (try? JSONDecoder.recipes.decode([Recipe].self, from: data)) ?? []
+        guard let fileURL, let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder.recipes.decode([Recipe].self, from: data) else { return }
+        index.reserveCapacity(decoded.count)
+        for recipe in decoded {
+            index[IndexKey(key: recipe.key, app: recipe.app)] = recipe
+        }
     }
 
-    private func persist() {
-        guard let fileURL else { return }
+    private func schedulePersist() {
+        guard fileURL != nil else { return }
+        dirty = true
+        persistGeneration &+= 1
+        let generation = persistGeneration
+        persistTask?.cancel()
+        persistTask = Task {
+            do {
+                try await Task.sleep(for: Self.persistDebounce)
+            } catch {
+                return
+            }
+            await self.runScheduledPersist(generation: generation)
+        }
+    }
+
+    private func runScheduledPersist(generation: UInt64) async {
+        guard generation == persistGeneration else { return }
+        persistTask = nil
+        if let pending = inFlightWrite {
+            await pending.value
+        }
+        guard generation == persistGeneration, dirty else { return }
+        await writeSnapshotNow()
+    }
+
+    private func writeSnapshotNow() async {
+        guard let fileURL else {
+            dirty = false
+            return
+        }
+        let snapshot = Array(index.values)
+        let writeGen = persistGeneration
+        dirty = false
+        let task = Task.detached(priority: .utility) {
+            Self.persistToDisk(snapshot, fileURL: fileURL)
+        }
+        inFlightWrite = task
+        await task.value
+        if inFlightWrite == task {
+            inFlightWrite = nil
+        }
+        if persistGeneration != writeGen, dirty, persistTask == nil {
+            schedulePersist()
+        }
+    }
+
+    private static func persistToDisk(_ recipes: [Recipe], fileURL: URL) {
         let manager = FileManager.default
         let directory = fileURL.deletingLastPathComponent()
         try? manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                      attributes: [.posixPermissions: 0o700])
-        guard let data = try? JSONEncoder.recipes.encode(recipes) else { return }
         if recipes.isEmpty {
             try? manager.removeItem(at: fileURL)
             return
         }
+        guard let data = try? JSONEncoder.recipes.encode(recipes) else { return }
         do {
             try data.write(to: fileURL, options: [.atomic])
             try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)

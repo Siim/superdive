@@ -202,11 +202,33 @@ enum BrandMark {
             NSGraphicsContext.restoreGraphicsState()
 
             NSGraphicsContext.restoreGraphicsState()
-            let rim = NSBezierPath(roundedRect: rect.insetBy(dx: 7 * unit, dy: 7 * unit), xRadius: radius - 7 * unit,
-                                   yRadius: radius - 7 * unit)
-            rim.lineWidth = max(14 * unit, 0.5)
-            NSColor.white.withAlphaComponent(0.36).setStroke()
-            rim.stroke()
+            let rimInset = 7 * unit
+            let rimRect = rect.insetBy(dx: rimInset, dy: rimInset)
+            let rimRadius = max(radius - rimInset, 0)
+            let rimPath = CGPath(roundedRect: rimRect, cornerWidth: rimRadius, cornerHeight: rimRadius, transform: nil)
+            context.saveGState()
+            context.addPath(rimPath)
+            context.setLineWidth(max(14 * unit, 0.5))
+            context.replacePathWithStrokedPath()
+            context.clip()
+            let rimColors = [
+                srgb(0xFFFFFF, 0.50).cgColor,
+                srgb(0xFFFFFF, 0.12).cgColor,
+                srgb(0xFFFFFF, 0.24).cgColor,
+            ] as CFArray
+            if let rimGradient = CGGradient(
+                colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
+                colors: rimColors,
+                locations: [0, 0.5, 1]
+            ) {
+                context.drawLinearGradient(
+                    rimGradient,
+                    start: CGPoint(x: rect.minX, y: rect.minY),
+                    end: CGPoint(x: rect.maxX, y: rect.maxY),
+                    options: []
+                )
+            }
+            context.restoreGState()
             return true
         }
     }

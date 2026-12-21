@@ -70,31 +70,92 @@ internal enum DisplayRouter {
         }
     }
 
-    /// Reads on-screen window geometries in front-to-back z-order via CoreGraphics.
+    /// Reads on-screen window geometries in front-to-back z-order via CoreGraphics directly over
+    /// `CFArray`/`CFDictionary` (avoiding per-call Objective-C `[[String: Any]]` bridging overhead).
     static func onScreenWindows() -> [WindowDescriptor] {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-
-        var descriptors: [WindowDescriptor] = []
-        descriptors.reserveCapacity(rawList.count)
-
-        for info in rawList {
-            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  let boundsObj = info[kCGWindowBounds as String] else {
-                continue
+        autoreleasepool {
+            let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+            guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+                return []
             }
-            let cfBounds = boundsObj as CFTypeRef
-            guard CFGetTypeID(cfBounds) == CFDictionaryGetTypeID(),
-                  let frame = CGRect(dictionaryRepresentation: cfBounds as! CFDictionary) else {
-                continue
+            let count = CFArrayGetCount(list)
+            guard count > 0 else { return [] }
+
+            var descriptors: [WindowDescriptor] = []
+            descriptors.reserveCapacity(count)
+
+            for index in 0..<count {
+                guard let dict = cfDictionary(at: index, in: list),
+                      let pid = cfInt32(dict, key: kCGWindowOwnerPID),
+                      let layer = cfInt(dict, key: kCGWindowLayer),
+                      let frame = cfRect(dict, key: kCGWindowBounds) else {
+                    continue
+                }
+                let onScreen = cfBool(dict, key: kCGWindowIsOnscreen, default: true)
+                descriptors.append(WindowDescriptor(ownerPID: pid, layer: layer, frame: frame, isOnScreen: onScreen))
             }
-            let onScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
-            descriptors.append(WindowDescriptor(ownerPID: pid, layer: layer, frame: frame, isOnScreen: onScreen))
+            return descriptors
         }
-        return descriptors
+    }
+
+    @inline(__always)
+    private static func cfDictionary(at index: CFIndex, in list: CFArray) -> CFDictionary? {
+        guard let raw = CFArrayGetValueAtIndex(list, index) else { return nil }
+        let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
+        guard CFGetTypeID(ref) == CFDictionaryGetTypeID() else { return nil }
+        return (ref as! CFDictionary)
+    }
+
+    @inline(__always)
+    private static func cfInt32(_ dict: CFDictionary, key: CFString) -> Int32? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else { return nil }
+        let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
+        guard CFGetTypeID(ref) == CFNumberGetTypeID() else { return nil }
+        var value: Int64 = 0
+        CFNumberGetValue((ref as! CFNumber), .sInt64Type, &value)
+        return Int32(truncatingIfNeeded: value)
+    }
+
+    @inline(__always)
+    private static func cfInt(_ dict: CFDictionary, key: CFString) -> Int? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else { return nil }
+        let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
+        guard CFGetTypeID(ref) == CFNumberGetTypeID() else { return nil }
+        var value: Int64 = 0
+        CFNumberGetValue((ref as! CFNumber), .sInt64Type, &value)
+        return Int(truncatingIfNeeded: value)
+    }
+
+    @inline(__always)
+    private static func cfRect(_ dict: CFDictionary, key: CFString) -> CGRect? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else { return nil }
+        let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
+        guard CFGetTypeID(ref) == CFDictionaryGetTypeID() else { return nil }
+        var rect = CGRect.zero
+        guard CGRectMakeWithDictionaryRepresentation((ref as! CFDictionary), &rect) else { return nil }
+        return rect
+    }
+
+    @inline(__always)
+    private static func cfBool(_ dict: CFDictionary, key: CFString, default defaultValue: Bool) -> Bool {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else { return defaultValue }
+        let ref = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
+        let typeID = CFGetTypeID(ref)
+        if typeID == CFBooleanGetTypeID() {
+            return CFBooleanGetValue((ref as! CFBoolean))
+        }
+        if typeID == CFNumberGetTypeID() {
+            let number = ref as! CFNumber
+            if CFNumberIsFloatType(number) {
+                var value: Double = 0
+                CFNumberGetValue(number, .float64Type, &value)
+                return value != 0
+            }
+            var value: Int64 = 0
+            CFNumberGetValue(number, .sInt64Type, &value)
+            return value != 0
+        }
+        return defaultValue
     }
 
     /// Resolves the `CGDirectDisplayID` to capture: explicit `target` (1-based index or display ID) when present,

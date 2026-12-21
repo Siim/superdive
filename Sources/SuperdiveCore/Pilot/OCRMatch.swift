@@ -48,11 +48,18 @@ public enum OCRMatch: Sendable {
     private static let nearMatchRadius: CGFloat = 120
     private static let nearExclusionRadius: CGFloat = 240
 
-    /// Common trailing UI role words stripped during target normalization (English + Estonian).
+    /// Common trailing UI role words stripped during target normalization (English + diacritic-folded Estonian).
     private static let trailingRoleWords: Set<String> = [
         "button", "tab", "link", "item", "menu", "icon", "field", "label", "option",
-        "nupp", "vahekaart",
+        "checkbox", "toggle", "switch", "input", "box", "textbox", "dropdown", "picker",
+        "slider", "row", "cell", "card", "tile", "pill", "chip", "badge", "bar",
+        "search", "key", "control", "heading",
+        // Estonian (diacritic-folded: nupp, vahekaart, väli, lüliti, märkeruut, menüü, ikoon, kast, valik, rida)
+        "nupp", "vahekaart", "vali", "luliti", "markeruut", "menuu", "ikoon", "kast", "valik", "rida",
     ]
+
+    /// Hyphen/dash variants joined when appearing between two letters ("Wi-Fi" <-> "WiFi").
+    private static let hyphenDashes: Set<Character> = ["-", "\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}"]
 
     /// Leading English articles stripped when additional words follow.
     private static let leadingArticles: Set<String> = ["the", "a", "an"]
@@ -223,8 +230,8 @@ public enum OCRMatch: Sendable {
             return 0
         }
 
-        // Tier 1: Exact match.
-        if normLine == target || (!targetTokens.isEmpty && lineTokens == targetTokens) {
+        // Tier 1: Exact match (including compound-spacing equivalence like "Wi-Fi" <-> "WiFi" <-> "Wi Fi").
+        if normLine == target || (!targetTokens.isEmpty && tokensMatchCompound(lineTokens, targetTokens)) {
             return exactPoints
         }
 
@@ -254,15 +261,19 @@ public enum OCRMatch: Sendable {
     // MARK: - Normalization & Tokenization
 
     private static func normalizeTarget(_ target: String) -> (stripped: String, raw: String) {
-        let folded = foldAndCollapseWhitespace(target)
+        // Strip spatial landmarks ("the Save button in the toolbar" -> "the Save button") first
+        // so landmark phrases (and any quoted landmarks) never dilute or hijack OCR matching.
+        let head = Grounding.headSlice(of: target)
+        let headFolded = foldAndCollapseWhitespace(String(head))
+        let folded = headFolded.isEmpty ? foldAndCollapseWhitespace(target) : headFolded
         guard !folded.isEmpty else { return ("", "") }
 
         let withoutLeadingArticle = stripLeadingArticle(folded)
         let raw = trimOuterPunctuation(withoutLeadingArticle)
 
         var current = withoutLeadingArticle
-        if let unwrapped = unwrapQuoted(current) {
-            let clean = trimOuterPunctuation(unwrapped)
+        if let quoted = extractQuoted(current) {
+            let clean = trimOuterPunctuation(quoted)
             return (stripped: clean, raw: raw.isEmpty ? clean : raw)
         }
 
@@ -273,8 +284,8 @@ public enum OCRMatch: Sendable {
             guard trailingRoleWords.contains(cleanLast) else { break }
             parts.removeLast()
             let joined = parts.joined(separator: " ")
-            if let unwrapped = unwrapQuoted(joined) {
-                current = trimOuterPunctuation(unwrapped)
+            if let quoted = extractQuoted(joined) {
+                current = trimOuterPunctuation(quoted)
                 return (stripped: current, raw: raw.isEmpty ? current : raw)
             }
             current = joined
@@ -314,6 +325,61 @@ public enum OCRMatch: Sendable {
         return inner.isEmpty ? nil : inner
     }
 
+    /// Extracts either a wholly quoted string or a single inner quoted span (e.g. `green "continue" button` ->
+    /// `"continue"`), ignoring apostrophes/contractions inside words (`"don't save"`).
+    private static func extractQuoted(_ text: String) -> String? {
+        if let whole = unwrapQuoted(text) {
+            return whole
+        }
+        let chars = Array(text)
+        var found: String?
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            guard let pair = quotePairs.first(where: { $0.0 == ch }) else {
+                i += 1
+                continue
+            }
+            // Opening quote must not immediately follow a letter or number (avoids apostrophes like "don't").
+            if i > 0, chars[i - 1].isLetter || chars[i - 1].isNumber {
+                i += 1
+                continue
+            }
+            var j = i + 1
+            var closeIndex: Int?
+            while j < chars.count {
+                if chars[j] == pair.1 {
+                    let nextIsAlnum = (j + 1 < chars.count) && (chars[j + 1].isLetter || chars[j + 1].isNumber)
+                    if !nextIsAlnum {
+                        closeIndex = j
+                        break
+                    }
+                }
+                j += 1
+            }
+            guard let close = closeIndex else {
+                i += 1
+                continue
+            }
+            let inner = String(chars[(i + 1)..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty {
+                // Multiple distinct quoted spans are ambiguous; fall back to full-head matching.
+                if found != nil { return nil }
+                found = inner
+            }
+            i = close + 1
+        }
+        return found
+    }
+
+    private static func tokensMatchCompound(_ lhs: [String], _ rhs: [String]) -> Bool {
+        if lhs == rhs { return true }
+        guard !lhs.isEmpty, !rhs.isEmpty, lhs.count != rhs.count else { return false }
+        let joinedLeft = lhs.joined()
+        guard joinedLeft.count >= 4 else { return false }
+        return joinedLeft == rhs.joined()
+    }
+
     private static func trimOuterPunctuation(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: outerTrimCharacters)
         if !trimmed.isEmpty { return trimmed }
@@ -329,10 +395,11 @@ public enum OCRMatch: Sendable {
             let ch = chars[index]
             if ch.isLetter || ch.isNumber {
                 current.append(ch)
-            } else if (ch == "'" || ch == "\u{2019}"),
+            } else if (ch == "'" || ch == "\u{2019}" || hyphenDashes.contains(ch)),
                       index > 0, index + 1 < chars.count,
                       chars[index - 1].isLetter, chars[index + 1].isLetter {
-                // Join contractions like "don't" -> "dont" so OCR punctuation variance doesn't split words.
+                // Join contractions ("don't" -> "dont") and hyphenated compounds ("Wi-Fi" -> "wifi")
+                // so OCR punctuation variance doesn't split words or miss exact matches.
                 continue
             } else if !current.isEmpty {
                 result.append(current)

@@ -57,18 +57,50 @@ import Testing
         let url = directory.appendingPathComponent("recipes.json")
         let recipe = Recipe(key: "open mail", app: "com.apple.mail", steps: [Step(kind: .openApp, app: "Mail")])
 
-        await RecipeStore(fileURL: url).save(recipe)
+        let store = RecipeStore(fileURL: url)
+        await store.save(recipe)
+        await store.flush()
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 
         let reopened = RecipeStore(fileURL: url)
+        await reopened.preload()
         #expect(await reopened.recipe(key: "open mail", app: "com.apple.mail")?.steps == recipe.steps)
         #expect(await reopened.recipe(key: "open mail", app: "com.apple.Notes") == nil)
         await reopened.noteUse(key: "open mail", app: "com.apple.mail")
+        await reopened.flush()
         #expect(await RecipeStore(fileURL: url).recipe(key: "open mail", app: "com.apple.mail")?.uses == 1)
 
         await reopened.removeAll()
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func wildcardAppRecipesMatchFromAnyFrontmostAppAndExactAppTakesPriority() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("recipes.json")
+
+        let wildcard = Recipe(key: "open notes and start a new note", app: Recipe.anyApp,
+                              steps: [Step(kind: .openApp, app: "Notes"), keyStep("cmd+n")])
+        let specific = Recipe(key: "open notes and start a new note", app: "com.apple.Safari",
+                              steps: [Step(kind: .openApp, app: "Notes"), keyStep("cmd+shift+n")])
+
+        let store = RecipeStore(fileURL: url)
+        await store.save(wildcard)
+        #expect(await store.recipe(key: wildcard.key, app: "com.apple.Finder")?.steps == wildcard.steps)
+        #expect(await store.recipe(key: wildcard.key, app: "com.apple.Safari")?.steps == wildcard.steps)
+        #expect(await store.recipe(key: wildcard.key, app: Recipe.anyApp)?.steps == wildcard.steps)
+
+        // App-specific entry takes precedence over wildcard when present.
+        await store.save(specific)
+        #expect(await store.recipe(key: wildcard.key, app: "com.apple.Safari")?.steps == specific.steps)
+        #expect(await store.recipe(key: wildcard.key, app: "com.apple.Finder")?.steps == wildcard.steps)
+
+        // Uses increment on wildcard when looked up via a concrete app.
+        await store.noteUse(key: wildcard.key, app: "com.apple.Finder")
+        await store.flush()
+        let reopened = RecipeStore(fileURL: url)
+        #expect(await reopened.recipe(key: wildcard.key, app: "com.apple.mail")?.uses == 1)
     }
 
     @Test func theLeastRecentlyUsedRecipesGoPastCapacity() async {
@@ -222,5 +254,27 @@ private struct RecipeRig {
         _ = await rig.pilot.run(boldRequest)
         #expect(rig.brainTurns == 2)
         #expect(await rig.recipes.count() == 0)
+    }
+
+    @Test func openAppFirstRecipeIsStoredUnderWildcardAndReplaysFromAnyApp() async {
+        let openNotesPlan = Plan(steps: [Step(kind: .openApp, app: "Notes"), keyStep("cmd+n")])
+        let rig = RecipeRig(plans: [openNotesPlan, openNotesPlan])
+        let notesApp = AppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 21)
+        let safariApp = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 22)
+        rig.hands.onPerform.set { [front = rig.ax.front] action in
+            if case .openApp("Notes") = action { front.set(notesApp) }
+        }
+
+        let request = "open Notes and start a new note"
+        #expect(await rig.pilot.run(request) == .done(nil))
+        #expect(rig.brainTurns == 1)
+        let saved = await rig.recipes.recipe(key: Recipe.key(for: request), app: Recipe.anyApp)
+        #expect(saved?.app == Recipe.anyApp)
+        #expect(saved?.steps == openNotesPlan.steps)
+
+        // Switching to a totally different starting app (Safari) still replays the wildcard open_app-first recipe!
+        rig.ax.front.set(safariApp)
+        #expect(await rig.pilot.run(request) == .done(nil))
+        #expect(rig.brainTurns == 1, "wildcard open_app recipe replays without calling Brain from Safari")
     }
 }

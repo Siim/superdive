@@ -375,11 +375,11 @@ enum Noise: String, CaseIterable, Sendable {
         tracker.turn(0.84, at: at(0))
         #expect(tracker.deadline == nil, "the user is still talking")
         tracker.speechStopped(at: at(100))
-        #expect(tracker.deadline == at(550), "450 ms after the last speech frame, past the 350 ms hold")
-        let fired1 = tracker.fire(at: at(549))
+        #expect(tracker.deadline == at(460), "360 ms after the last speech frame, past the 220 ms hold")
+        let fired1 = tracker.fire(at: at(459))
 
         #expect(!fired1)
-        let fired2 = tracker.fire(at: at(550))
+        let fired2 = tracker.fire(at: at(460))
 
         #expect(fired2)
         let fired3 = tracker.fire(at: at(800))
@@ -388,18 +388,23 @@ enum Noise: String, CaseIterable, Sendable {
         tracker.committed()
         tracker.partial("And Notes")
         tracker.turn(0.9, at: at(900))
-        #expect(tracker.deadline == at(1250))
+        #expect(tracker.deadline == at(1050), "high-confidence >= 0.86 uses 150 ms hold")
     }
 
-    @Test func belowTheThresholdNothingIsCommitted() {
+    @Test func belowTheThresholdUnfinishedOrLowProbabilityIsNotCommitted() {
         var tracker = TurnCommitTracker()
         tracker.partial("Email John at")
         tracker.turn(0.6, at: at(0))
         tracker.speechStopped(at: at(0))
-        #expect(tracker.deadline == nil, "an unfinished clause plateaus near 0.6")
+        #expect(tracker.deadline == nil, "an unfinished clause ending in a preposition does not plateau-commit")
         let fired4 = tracker.fire(at: at(5000))
-
         #expect(!fired4)
+
+        var low = TurnCommitTracker()
+        low.partial("Open Safari")
+        low.turn(0.54, at: at(0))
+        low.speechStopped(at: at(0))
+        #expect(low.deadline == nil, "below plateauThreshold 0.55 waits for Scribe")
     }
 
     @Test func newWordsRestartTheHold() {
@@ -409,7 +414,7 @@ enum Noise: String, CaseIterable, Sendable {
         tracker.turn(0.85, at: at(0))
         tracker.partial("Open Notes and")
         tracker.turn(0.82, at: at(300))
-        #expect(tracker.deadline == at(650))
+        #expect(tracker.deadline == at(520))
         tracker.turn(0.4, at: at(400))
         #expect(tracker.deadline == nil, "a drop below the threshold clears the hold")
     }
@@ -426,18 +431,57 @@ enum Noise: String, CaseIterable, Sendable {
         #expect(!fired5, "measured: an unguarded commit cut this sentence mid-word")
     }
 
-    @Test func theThresholdIsEightyPercentHeldFor350Ms() {
+    @Test func tieredAdaptiveCommitDeadlinesAndCompleteShortCommands() {
         let defaults = TurnCommitTracker()
         #expect(defaults.threshold == 0.80)
-        #expect(defaults.hold == .milliseconds(350))
-        #expect(defaults.silence == .milliseconds(450))
-        for (probability, commits) in [(0.79, false), (0.80, true)] {
-            var tracker = TurnCommitTracker()
-            tracker.partial("Open Notes and make")
-            tracker.turn(probability, at: at(0))
-            tracker.speechStopped(at: at(0))
-            #expect((tracker.deadline != nil) == commits, "\(probability): an unfinished clause plateaus under 0.80")
-        }
+        #expect(defaults.hold == .milliseconds(220))
+        #expect(defaults.silence == .milliseconds(360))
+        #expect(defaults.highConfidenceThreshold == 0.86)
+        #expect(defaults.highConfidenceHold == .milliseconds(150))
+        #expect(defaults.highConfidenceSilence == .milliseconds(300))
+        #expect(defaults.plateauThreshold == 0.55)
+        #expect(defaults.plateauSilence == .milliseconds(750))
+
+        // High-confidence fast tier (>= 0.86): 150 ms hold, 300 ms silence.
+        var highConf = TurnCommitTracker()
+        highConf.partial("Open Safari")
+        highConf.turn(0.88, at: at(0))
+        highConf.speechStopped(at: at(100))
+        #expect(highConf.deadline == at(400), "300 ms silence at >= 0.86")
+
+        // Plateau fallback tier (0.55..<0.80 on a non-dangling clause): 750 ms silence.
+        var plateau = TurnCommitTracker()
+        plateau.partial("Search YouTube for jazz")
+        plateau.turn(0.62, at: at(0))
+        plateau.speechStopped(at: at(100))
+        #expect(plateau.deadline == at(850), "750 ms plateau fallback instead of waiting for server VAD")
+
+        // Complete short command fast tier: 380 ms once prob >= 0.65, or 520 ms without turn prob.
+        #expect(TurnCommitTracker.looksLikeCompleteShortCommand("scroll down"))
+        #expect(TurnCommitTracker.looksLikeCompleteShortCommand("copy"))
+        #expect(TurnCommitTracker.looksLikeCompleteShortCommand("kopeeri"))
+        #expect(TurnCommitTracker.looksLikeCompleteShortCommand("voice off"))
+        #expect(TurnCommitTracker.looksLikeCompleteShortCommand("list T3 threads"))
+        #expect(!TurnCommitTracker.looksLikeCompleteShortCommand("open Safari"))
+
+        var fastWithProb = TurnCommitTracker()
+        fastWithProb.partial("scroll down")
+        fastWithProb.turn(0.68, at: at(0))
+        fastWithProb.speechStopped(at: at(100))
+        #expect(fastWithProb.deadline == at(480), "380 ms for complete short command with prob >= 0.65")
+
+        var fastNoProb = TurnCommitTracker()
+        fastNoProb.partial("copy")
+        fastNoProb.speechStopped(at: at(100))
+        #expect(fastNoProb.deadline == at(620), "520 ms for complete short command without turn prob")
+
+        // Custom caller isCompleteCommand closure works while preserving Equatable.
+        var custom = TurnCommitTracker()
+        custom.isCompleteCommand = { $0 == "quick custom" }
+        custom.partial("quick custom")
+        custom.turn(0.70, at: at(0))
+        custom.speechStopped(at: at(100))
+        #expect(custom.deadline == at(480))
     }
 
     @Test func withoutTheLocalGateNothingIsCommitted() {
@@ -625,7 +669,7 @@ enum Noise: String, CaseIterable, Sendable {
     @Test func theOpenMicChannelUsesTurnPredictionAndALanguage() {
         let url = ScribeCodec.url(for: .openMic(languageCode: "en")).absoluteString
         #expect(url.contains("commit_strategy=turn_prediction"))
-        #expect(url.contains("vad_silence_threshold_secs=1.5"))
+        #expect(url.contains("vad_silence_threshold_secs=1.15"))
         #expect(url.contains("language_code=en"))
         #expect(!ScribeCodec.url(for: .openMic(languageCode: nil)).absoluteString.contains("language_code"))
     }
@@ -751,14 +795,14 @@ enum Noise: String, CaseIterable, Sendable {
     }
 
     @Test func aSpokenStopIsCommittedOnLocalSilenceAlone() {
-        // "Stop." peaks near 0.6 turn probability, so it would wait out Scribe's 1.5 s.
+        // "Stop." peaks near 0.6 turn probability, so it would wait out Scribe's silence threshold.
         var tracker = TurnCommitTracker()
         let start = ContinuousClock.now
         tracker.speechStarted()
         tracker.partial("Stop.")
         tracker.turn(0.6, at: start)
         tracker.speechStopped(at: start + .milliseconds(50))
-        #expect(tracker.deadline == start + .milliseconds(500))
+        #expect(tracker.deadline == start + .milliseconds(410))
         var request = TurnCommitTracker()
         request.speechStarted()
         request.partial("Stop the")

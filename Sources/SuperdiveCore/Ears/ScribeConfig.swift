@@ -60,10 +60,10 @@ public struct ScribeConfig: Sendable, Equatable {
         self.includeTimestamps = includeTimestamps
     }
 
-    /// The microphone channel of the open mic: `turn_prediction` with a 1.5 s silence threshold, so a thinking pause
-    /// ("open Notes … and make a note") is not split while a finished command still commits on turn prediction (or on
-    /// the client's own commit, `TurnCommitTracker`). The language is given so Scribe doesn't guess it from the first
-    /// syllable (measured: no foreign-script partial flicker, faster commits).
+    /// The microphone channel of the open mic: `turn_prediction` with a 1.15 s silence threshold, so a thinking pause
+    /// ("open Notes … and make a note") is not split while a finished command still commits promptly on turn prediction
+    /// (or on the client's own commit, `TurnCommitTracker`). The language is given so Scribe doesn't guess it from the
+    /// first syllable (measured: no foreign-script partial flicker, faster commits).
     ///
     /// On `scribe_v3_live`, `multilangMode` defaults to `true` when `languageCode == nil` (auto-detect code-switching)
     /// and `false` when a primary language is set (where `languageCode` + `secondaryLanguages` constrain detection).
@@ -80,5 +80,5 @@ public struct ScribeConfig: Sendable, Equatable {
                             multilangMode: resolvedMultilang)
     }
 
-    public static let openMicSilence = 1.5
+    public static let openMicSilence = 1.15
 }

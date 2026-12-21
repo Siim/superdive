@@ -65,9 +65,14 @@ internal final class FrameStore: Sendable {
     }
 
     private let state: Mutex<State>
+    let defaultStaticFallbackDelay: Duration
 
     init(settleConfig: SettleConfig = SettleConfig()) {
         self.state = Mutex(State(settleConfig: settleConfig))
+        self.defaultStaticFallbackDelay = min(
+            max(.zero, settleConfig.quietDuration) + .milliseconds(10),
+            .milliseconds(60)
+        )
     }
 
     var isRunning: Bool {
@@ -298,13 +303,14 @@ internal final class FrameStore: Sendable {
     /// Returns the newest frame captured strictly after `after` (or any frame if `after == nil`).
     ///
     /// If ScreenCaptureKit goes completely silent on a static display while a valid buffer is already in RAM,
-    /// confirms stasis after `staticFallbackDelay` (~95 ms) and mints a fresh timestamped snapshot so callers
-    /// never deadlock on an unchanged screen.
+    /// confirms stasis after `staticFallbackDelay` (defaults to `min(quietDuration + 10 ms, 60 ms)`) and mints
+    /// a fresh timestamped snapshot so callers never deadlock on an unchanged screen.
     func waitForFrame(
         after: ContinuousClock.Instant?,
         firstFrameTimeout: Duration = .seconds(5),
-        staticFallbackDelay: Duration = .milliseconds(95)
+        staticFallbackDelay: Duration? = nil
     ) async throws -> StoredFrame {
+        let effectiveFallbackDelay = staticFallbackDelay ?? defaultStaticFallbackDelay
         // Fast path: check under Mutex first.
         enum Immediate {
             case ready(StoredFrame)
@@ -320,7 +326,7 @@ internal final class FrameStore: Sendable {
                     if latest.capturedAt > after {
                         return .ready(latest)
                     }
-                    if canPromoteImmediatelyLocked(state, after: after, now: now, staticFallbackDelay: staticFallbackDelay),
+                    if canPromoteImmediatelyLocked(state, after: after, now: now, staticFallbackDelay: effectiveFallbackDelay),
                        let promoted = promoteLatestLocked(&state, after: after, now: now) {
                         return .ready(promoted)
                     }
@@ -342,7 +348,7 @@ internal final class FrameStore: Sendable {
                 after: after,
                 hasLatestAtStart: hasLatest,
                 firstFrameTimeout: firstFrameTimeout,
-                staticFallbackDelay: staticFallbackDelay
+                staticFallbackDelay: effectiveFallbackDelay
             )
         }
     }

@@ -175,7 +175,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         let socket = try await openAndConnect()
         #expect(socket.config.languageCode == "et", "the Settings language, not Scribe's guess")
         #expect(socket.config.commitStrategy == .turnPrediction)
-        #expect(socket.config.vadSilenceThresholdSecs == 1.5)
+        #expect(socket.config.vadSilenceThresholdSecs == 1.15)
         _ = listener.stop()
     }
 

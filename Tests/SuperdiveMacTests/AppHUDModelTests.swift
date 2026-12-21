@@ -937,4 +937,56 @@ private func until(_ condition: () -> Bool) async {
         session.notice = nil
         #expect(hud.stripText == click.summary)
     }
+
+    @Test func openMicPartialDoesNotCollapseAnswerOrFailureCardOrJumpWidth() {
+        session.micStaysOpen = true
+        session.micLive = true
+
+        // Answer card stays open and steady at taskWidth during stray open-mic partials.
+        apply(.state(.routing), .state(.acting), .reply("The meeting starts at 3 PM."),
+              .outcome(.done("The meeting starts at 3 PM.")), .state(.done))
+        #expect(hud.phase == .done)
+        #expect(hud.card == .answer)
+        #expect(hud.width == HUDMetrics.taskWidth)
+        session.partialTranscript = "oh nice thanks"
+        #expect(hud.phase == .done, "open-mic partial never collapses an unread Answer card")
+        #expect(hud.card == .answer)
+        #expect(hud.width == HUDMetrics.taskWidth)
+
+        // Actually submitting a new request still transitions cleanly to planning.
+        session.tasksStarted += 1
+        session.hasTask = true
+        #expect(hud.phase == .planning)
+        #expect(hud.width == HUDMetrics.taskWidth)
+
+        // Failure card also stays open and steady at taskWidth during open-mic partials.
+        session.partialTranscript = ""
+        session.hasTask = false
+        apply(.state(.routing), .state(.acting),
+              .outcome(.failed("Couldn't find the Export button in Preview right now.")), .state(.failed))
+        #expect(hud.phase == .failed)
+        #expect(hud.card == .failure)
+        #expect(hud.width == HUDMetrics.taskWidth)
+        session.partialTranscript = "huh what happened"
+        #expect(hud.phase == .failed, "open-mic partial never collapses a Failure card")
+        #expect(hud.card == .failure)
+        #expect(hud.width == HUDMetrics.taskWidth)
+    }
+
+    @Test func sessionOrbRendersBareCursorArrowAcrossAllStatesWithoutRoundBackdrop() throws {
+        hud.openSession(minimized: true)
+        session.micLevel = 0.65
+        for state in [OrbState.idle, .listening, .acting, .paused] {
+            let renderer = ImageRenderer(content: SessionOrb(model: hud, state: state))
+            renderer.scale = 1
+            let image = try #require(renderer.cgImage, "SessionOrb renders cleanly for \(state)")
+            #expect(image.width >= Int(HUDMetrics.orbSize))
+            #expect(image.height >= Int(HUDMetrics.orbSize))
+        }
+        let views = try AppSource("Sources/Superdive/HUD/HUDViews.swift")
+        let orbBody = try #require(views.body(of: "struct SessionOrb: View"))
+        #expect(!orbBody.contains(".hudSurface("), "minimized SessionOrb has no round background surface")
+        #expect(!orbBody.contains("OrbRing("), "minimized SessionOrb has no circular ring border")
+        #expect(orbBody.contains("FacetGlyph(seam: 1.35)"), "renders Superdive's split-Facet cursor arrow")
+    }
 }

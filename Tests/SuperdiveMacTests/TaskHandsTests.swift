@@ -125,6 +125,7 @@ private func until(_ condition: () -> Bool) async {
         #expect(TaskHands.point(of: .type("hi", into: nil), pointer: pointer) == nil)
         #expect(TaskHands.point(of: .scroll(.down, at: nil), pointer: pointer) == pointer)
         #expect(TaskHands.point(of: .press(button), pointer: pointer) == CGPoint(x: 120, y: 210))
+        #expect(TaskHands.point(of: .move(to: CGPoint(x: 42, y: 84)), pointer: pointer) == CGPoint(x: 42, y: 84))
         #expect(TaskHands.point(of: .keys(KeyChord(key: "return")), pointer: pointer) == nil)
         #expect(TaskHands.point(of: .openApp("Notes"), pointer: pointer) == nil)
     }
@@ -172,5 +173,48 @@ private func until(_ condition: () -> Bool) async {
         let click = Action.click(at: CGPoint(x: 10, y: 10), button: .left, count: 1)
         try? await hands.perform(click)
         #expect(completed.withLock { $0 } == [click])
+    }
+
+    @Test func moveIsNonKeyboardAndDoesNotBlockIdleKeyboard() async {
+        let fake = FakeHands()
+        let hands = TaskHands(fake)
+        fake.hold()
+        let moving = Task { try await hands.perform(.move(to: CGPoint(x: 120, y: 240))) }
+        await until { hands.isActing }
+        #expect(hands.isActing)
+        #expect(!hands.isKeyboardActing)
+        #expect(await hands.idleKeyboard(timeout: .milliseconds(50)),
+                "pointer pre-positioning does not block keyboard-only idle")
+        fake.release()
+        try? await moving.value
+        #expect(await hands.idle())
+    }
+
+    @Test func idleAndIdleKeyboardWakeImmediatelyViaContinuationsAndHandleCancellation() async {
+        let fake = FakeHands()
+        let hands = TaskHands(fake)
+        fake.hold()
+        let typing = Task { try await hands.perform(.type("burst", into: nil)) }
+        await until { hands.isKeyboardActing }
+
+        // Spawn multiple concurrent waiters + one cancelled waiter.
+        let waiter1 = Task { await hands.idle(timeout: .seconds(5)) }
+        let waiter2 = Task { await hands.idle(timeout: .seconds(5)) }
+        let kbWaiter = Task { await hands.idleKeyboard(timeout: .seconds(5)) }
+        let cancelled = Task { await hands.idle(timeout: .seconds(5)) }
+        try? await Task.sleep(for: .milliseconds(5))
+        cancelled.cancel()
+        #expect(await cancelled.value == false)
+
+        let releasedAt = ContinuousClock.now
+        fake.release()
+        let r1 = await waiter1.value
+        let r2 = await waiter2.value
+        let rKB = await kbWaiter.value
+        let wakeupLatency = releasedAt.duration(to: .now)
+        try? await typing.value
+
+        #expect(r1 && r2 && rKB)
+        #expect(wakeupLatency < .milliseconds(8), "continuation wakeup avoids 10 ms polling delay (\(wakeupLatency))")
     }
 }

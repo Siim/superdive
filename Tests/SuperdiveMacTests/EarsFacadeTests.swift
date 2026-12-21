@@ -493,8 +493,8 @@ extension Array where Element: Sendable {
         await mic.signal(.speechStopped(at: stopped))
         #expect(await eventually { await session.commits == 1 })
         let at = try #require(await session.commitTimes.first)
-        #expect(at - stopped >= .milliseconds(440) && at - stopped < .milliseconds(700) + Starved.lag,
-                "450 ms of local silence")
+        #expect(at - stopped >= .milliseconds(350) && at - stopped < .milliseconds(600) + Starved.lag,
+                "360 ms of local silence")
         #expect(await ears.stats.clientCommits == 1)
         // Scribe answers; the next segment starts afresh.
         await session.emit(.committed("Open Safari."))
@@ -1396,6 +1396,23 @@ extension Array where Element: Sendable {
         #expect(await ears.isOverhearing)
         #expect(await computer.isOpen)
         try await ears.overhear(enabled: false)
+    }
+
+    @Test func preconnectOpensScribeBeforeSpeechAndCleansUpOnStop() async throws {
+        let mic = FakeAudioSource()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, mic: mic)
+        let events = try await ears.listen(keyterms: ["Safari"], preconnect: true)
+        let session = try #require(factory.sessions.first)
+        #expect(await eventually { await session.connected }, "preconnect opens the socket before any audio chunk")
+        #expect(await eventually { await ears.isMicSocketOpen })
+        #expect(await ears.stats.connects == 1)
+
+        await mic.feed(loud)
+        #expect(await eventually { await session.sent.count == 1 })
+        await ears.stopListening(flush: false)
+        #expect(await session.closed)
+        withExtendedLifetime(events) {}
     }
 
     @Test func fatalErrorsAreRecognised() {
