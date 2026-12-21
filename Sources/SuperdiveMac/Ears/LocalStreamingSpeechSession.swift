@@ -1,14 +1,78 @@
 import Accelerate
 import Foundation
 import SherpaOnnx
+import SherpaOnnxC
 import SuperdiveCore
 import Synchronization
 
-/// Process-wide cache of loaded `SherpaOnnxRecognizer` instances so loading a 70–155 MB Zipformer
-/// model (~0.8 s) happens once and subsequent utterances start in 0 ms.
+/// A loaded model and the stream it decodes, over sherpa-onnx's C API.
 ///
-/// Every call into `SherpaOnnxRecognizer` executes exclusively on `queue`, isolating the
-/// non-Sendable C++ wrapper cleanly under Swift 6 strict concurrency.
+/// Its own Swift wrapper can only `reset()` a stream, which keeps the audio not decoded yet: words the user dropped
+/// (Stop), or the end of the last sentence, then came out at the start of the next one, maybe in another app.
+/// `startFresh()` replaces the stream, so nothing said before it can be heard after it.
+final class LocalStreamingRecognizer {
+    private let recognizer: OpaquePointer
+    private var stream: OpaquePointer
+
+    /// Nil when sherpa-onnx can't load the model.
+    init?(config: UnsafePointer<SherpaOnnxOnlineRecognizerConfig>) {
+        guard let recognizer = SherpaOnnxCreateOnlineRecognizer(config) else { return nil }
+        guard let stream = SherpaOnnxCreateOnlineStream(recognizer) else {
+            SherpaOnnxDestroyOnlineRecognizer(recognizer)
+            return nil
+        }
+        self.recognizer = recognizer
+        self.stream = stream
+    }
+
+    deinit {
+        SherpaOnnxDestroyOnlineStream(stream)
+        SherpaOnnxDestroyOnlineRecognizer(recognizer)
+    }
+
+    /// Forgets all audio and decoder state. Also needed after `finishInput()`, which takes no more audio.
+    func startFresh() {
+        guard let fresh = SherpaOnnxCreateOnlineStream(recognizer) else { return }
+        SherpaOnnxDestroyOnlineStream(stream)
+        stream = fresh
+    }
+
+    /// Starts the next sentence of the same stream, keeping audio that already belongs to it.
+    func nextSentence() {
+        SherpaOnnxOnlineStreamReset(recognizer, stream)
+    }
+
+    func accept(_ samples: [Float]) {
+        SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(ScribeConfig.sampleRate), samples, Int32(samples.count))
+    }
+
+    func finishInput() {
+        SherpaOnnxOnlineStreamInputFinished(stream)
+    }
+
+    func decodeReady() {
+        while SherpaOnnxIsOnlineStreamReady(recognizer, stream) != 0 {
+            SherpaOnnxDecodeOnlineStream(recognizer, stream)
+        }
+    }
+
+    var text: String {
+        guard let result = SherpaOnnxGetOnlineStreamResult(recognizer, stream) else { return "" }
+        defer { SherpaOnnxDestroyOnlineRecognizerResult(result) }
+        guard let text = result.pointee.text else { return "" }
+        return String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isEndpoint: Bool {
+        SherpaOnnxOnlineStreamIsEndpoint(recognizer, stream) != 0
+    }
+}
+
+/// Process-wide cache of loaded recognizers so loading a 70–155 MB Zipformer model (~0.8 s) happens once and
+/// subsequent utterances start in 0 ms.
+///
+/// Every call into `LocalStreamingRecognizer` executes exclusively on `queue`, isolating the non-Sendable C++ object
+/// cleanly under Swift 6 strict concurrency.
 final class LocalStreamingRecognizerCache: @unchecked Sendable {
     static let shared = LocalStreamingRecognizerCache()
 
@@ -24,9 +88,9 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
     /// Exclusively leased recognizer handle. Must only be accessed on `LocalStreamingRecognizerCache.queue`.
     final class Lease: @unchecked Sendable {
         let key: Key
-        let recognizer: SherpaOnnxRecognizer
+        let recognizer: LocalStreamingRecognizer
 
-        init(key: Key, recognizer: SherpaOnnxRecognizer) {
+        init(key: Key, recognizer: LocalStreamingRecognizer) {
             self.key = key
             self.recognizer = recognizer
         }
@@ -35,7 +99,7 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
     let queue = DispatchQueue(label: "com.superdive.local-asr", qos: .userInitiated)
     // Confined strictly to `queue`.
     private var idleKey: Key?
-    private var idleRecognizer: SherpaOnnxRecognizer?
+    private var idleRecognizer: LocalStreamingRecognizer?
 
     func checkout(model: InstalledLocalSpeechModel, endpointSilenceSeconds: Float) async throws -> Lease {
         let key = Key(
@@ -51,7 +115,7 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
                 if idleKey == key, let existing = idleRecognizer {
                     idleKey = nil
                     idleRecognizer = nil
-                    existing.reset()
+                    existing.startFresh()
                     continuation.resume(returning: Lease(key: key, recognizer: existing))
                     return
                 }
@@ -65,8 +129,10 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
                     return
                 }
 
-                let recognizer = Self.makeRecognizer(model: model, endpointSilenceSeconds: endpointSilenceSeconds)
-                recognizer.reset()
+                guard let recognizer = Self.makeRecognizer(model: model, endpointSilenceSeconds: endpointSilenceSeconds) else {
+                    continuation.resume(throwing: SuperdiveError.scribe("Could not load local speech model \(model.id)."))
+                    return
+                }
                 continuation.resume(returning: Lease(key: key, recognizer: recognizer))
             }
         }
@@ -74,7 +140,8 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
 
     func release(_ lease: Lease) {
         queue.async { [self] in
-            lease.recognizer.reset()
+            // At once, not only at the next checkout: the audio of the last utterance isn't kept in memory.
+            lease.recognizer.startFresh()
             idleKey = lease.key
             idleRecognizer = lease.recognizer
         }
@@ -93,7 +160,7 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
     private static func makeRecognizer(
         model: InstalledLocalSpeechModel,
         endpointSilenceSeconds: Float
-    ) -> SherpaOnnxRecognizer {
+    ) -> LocalStreamingRecognizer? {
         autoreleasepool {
             let transducer = sherpaOnnxOnlineTransducerModelConfig(
                 encoder: model.encoder.path,
@@ -115,7 +182,7 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
                 rule3MinUtteranceLength: 30,
                 decodingMethod: "greedy_search"
             )
-            return SherpaOnnxRecognizer(config: &config)
+            return LocalStreamingRecognizer(config: &config)
         }
     }
 }
@@ -128,8 +195,10 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
 public actor LocalStreamingSpeechSession: SpeechSession {
     private enum Phase { case idle, opening, open, closed }
 
-    /// 1.2 seconds of silence at 16 kHz appended during `commit()` so the Zipformer right context settles.
-    static let commitTailPaddingSamples = 19_200
+    /// Silence (1.8 s at 16 kHz) appended during `commit()`. sherpa-onnx only decodes whole chunks, and the Kroko models'
+    /// are 141 frames (1.41 s): with less silence than that, the last word was lost whenever it fell in the last chunk
+    /// (1.2 s lost it in 8 of 32 sentences, 1.5 s in none; `LocalSpeechRealAudioTests`).
+    static let commitTailPaddingSamples = 28_800
 
     public nonisolated let events: AsyncStream<TranscriptEvent>
     private let continuation: AsyncStream<TranscriptEvent>.Continuation
@@ -178,14 +247,12 @@ public actor LocalStreamingSpeechSession: SpeechSession {
 
         let decoded: (text: String, isEndpoint: Bool) = await withCheckedContinuation { done in
             cache.queue.async {
-                lease.recognizer.acceptWaveform(samples: samples, sampleRate: ScribeConfig.sampleRate)
-                while lease.recognizer.isReady() {
-                    lease.recognizer.decode()
-                }
-                let text = Self.clean(lease.recognizer.getResult().text)
-                let endpoint = lease.recognizer.isEndpoint()
+                lease.recognizer.accept(samples)
+                lease.recognizer.decodeReady()
+                let text = lease.recognizer.text
+                let endpoint = lease.recognizer.isEndpoint
                 if endpoint {
-                    lease.recognizer.reset()
+                    lease.recognizer.nextSentence()
                 }
                 done.resume(returning: (text, endpoint))
             }
@@ -217,14 +284,11 @@ public actor LocalStreamingSpeechSession: SpeechSession {
         guard phase == .open, let lease else { return }
         let finalText: String = await withCheckedContinuation { done in
             cache.queue.async {
-                let tailPadding = [Float](repeating: 0, count: Self.commitTailPaddingSamples)
-                lease.recognizer.acceptWaveform(samples: tailPadding, sampleRate: ScribeConfig.sampleRate)
-                lease.recognizer.inputFinished()
-                while lease.recognizer.isReady() {
-                    lease.recognizer.decode()
-                }
-                let text = Self.clean(lease.recognizer.getResult().text)
-                lease.recognizer.reset()
+                lease.recognizer.accept([Float](repeating: 0, count: Self.commitTailPaddingSamples))
+                lease.recognizer.finishInput()
+                lease.recognizer.decodeReady()
+                let text = lease.recognizer.text
+                lease.recognizer.startFresh()
                 done.resume(returning: text)
             }
         }
@@ -281,9 +345,5 @@ public actor LocalStreamingSpeechSession: SpeechSession {
             vDSP_vsmul(base, 1, &scale, base, 1, length)
         }
         return floats
-    }
-
-    private static func clean(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
