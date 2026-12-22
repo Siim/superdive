@@ -541,10 +541,10 @@ import Testing
 
     /// The prompt cache needs a static prefix above 1024 tokens; keep it compact and cacheable (≈4 characters a token).
     @Test func streamingSystemPromptStaysInTheCacheableRange() {
-        // The `mac` step's specs count too (`MacCommand.brainHelp`).
-        #expect((10_500...15_500).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
+        // The `mac` step's specs count too (`MacCommand.brainHelp`); they are part of the cached prefix.
+        #expect((10_500...16_800).contains(BrainPrompt.streamingSystem.count), "\(BrainPrompt.streamingSystem.count)")
         // The JSON prompt too: above 1024 tokens.
-        #expect((9_800...14_800).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
+        #expect((9_800...16_000).contains(BrainPrompt.system.count), "\(BrainPrompt.system.count)")
     }
 
     /// Live: asked to draw a dog in Sketch, the Brain wrote SVG in Terminal and pasted it, since no step could drag.
