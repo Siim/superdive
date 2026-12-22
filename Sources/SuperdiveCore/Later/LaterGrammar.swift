@@ -208,10 +208,9 @@ public enum LaterGrammar {
         "do", "open", "launch", "start", "run", "play", "pause", "stop", "close", "quit", "restart", "relaunch", "refresh", "reload",
         "turn", "switch", "mute", "unmute", "lock", "join", "download", "upload", "export", "back", "empty", "send", "print", "save",
         "sync", "update", "publish", "archive", "put", "generate", "build", "deploy", "push", "resume", "hide", "clean", "press", "click", "tap",
-        "shut", "eject", "dim",
+        "shut", "eject", "dim", "vajuta", "kliki", "klõpsa", "puuduta",
         "tee", "ava", "käivita", "alusta", "sulge", "mängi", "peata", "pane", "lülita", "keera", "vaigista", "lukusta", "taaskäivita",
         "värskenda", "laadi", "ekspordi", "salvesta", "prindi", "saada", "uuenda", "sünkrooni", "tühjenda", "varunda", "liitu", "avalda",
-        "vajuta", "kliki", "klõpsa", "puuduta",
     ]
     private static let clickVerbs: Set<String> = ["click", "tap", "press", "vajuta", "kliki", "klõpsa", "puuduta"]
     /// "Check the build in 20 minutes" says when; "check the trains tomorrow at 8" doesn't.
