@@ -66,6 +66,7 @@ import Testing
     @Test(arguments: [
         ("scroll again", nil), ("scroll further", nil), ("scroll more", nil), ("scroll a bit more", nil), ("scroll a little more", nil), ("scroll another page", 1.0), ("scroll two more pages", 2),
         ("Superdive, scroll a bit more please", nil),
+        ("scroll once more", nil), ("scroll some more", nil), ("keri veel kord", nil), ("keri veel korra", nil),
         ("keri veel", nil), ("keri uuesti", nil), ("keri natuke veel", nil), ("keri veel natuke", nil), ("keri edasi", nil), ("keri veel üks leht", 1), ("skrolli edasi", nil), ("palun keri veel", nil),
     ] as [(String, Double?)])
     func moreIsDown(said: String, pages: Double?) {

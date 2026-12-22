@@ -85,7 +85,7 @@ public enum ScrollAmount {
                     guard direction == nil else { return nil }
                     direction = way
                     words.removeFirst()
-                } else if dropped.contains(word) {
+                } else if dropped.contains(word) || word == "some" && words.dropFirst().first.map(more.contains) == true {
                     words.removeFirst()
                 } else if backwards.contains(word) {
                     isBack = true
@@ -130,7 +130,7 @@ public enum ScrollAmount {
     private static let directions: [Substring: ScrollDirection] = [
         "up": .up, "down": .down, "üles": .up, "ülespoole": .up, "alla": .down, "allapoole": .down,
     ]
-    private static let dropped: Set<Substring> = ["a", "an", "the", "by", "just", "whole", "full", "terve", "võrra", "of"]
+    private static let dropped: Set<Substring> = ["a", "an", "the", "by", "just", "whole", "full", "once", "terve", "võrra", "of", "kord", "korra"]
     private static let backwards: Set<Substring> = ["back", "tagasi"]
     private static let bits: Set<Substring> = ["bit", "little", "slightly", "tad", "natuke", "natukene", "veidi", "veidike", "pisut"]
     private static let more: Set<Substring> = ["again", "more", "further", "another", "veel", "uuesti", "edasi"]

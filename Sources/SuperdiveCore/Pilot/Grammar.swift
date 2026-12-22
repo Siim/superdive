@@ -374,7 +374,7 @@ public enum Grammar {
     }
 
     private static let clickVerbs: Set<Substring> = [
-        "click", "tap", "press", "hit", "push", "select", "choose", "pick", "double-click", "right-click", "double", "right",
+        "click", "tap", "press", "hit", "push", "select", "choose", "pick", "double-click", "right-click", "double", "right", "control", "try",
         "vajuta", "kliki", "klõpsa", "puuduta", "vali", "topeltkliki", "topeltklõpsa", "paremkliki", "paremklõpsa",
     ]
 
@@ -3198,7 +3198,9 @@ public enum Grammar {
         let lowered = words.map { $0.lowercased().trimmingCharacters(in: estonianClauseMarks)[...] }
         let moves = lowered.contains(where: movingVerbs.contains)
         func said(_ range: Range<Int>) -> String { words[range].joined(separator: " ").trimmingCharacters(in: nameMarks) }
-        for index in words.indices where lowered[index] == "from" || moves && ["to", "into", "in", "inside"].contains(lowered[index]) {
+        for index in words.indices where moves && ["from", "to", "into", "in", "inside"].contains(lowered[index])
+            // "The email from Slack" is who sent it, wherever it is read.
+            || lowered[index] == "from" && !(index > 0 && sentThings.contains(lowered[index - 1])) {
             let start = index + 1 < words.count && lowered[index + 1] == "the" ? index + 2 : index + 1
             for count in stride(from: min(4, words.count - start), to: 0, by: -1) {
                 let name = said(start..<start + count)
@@ -3208,9 +3210,11 @@ public enum Grammar {
             }
         }
         guard speaksEstonian(lowered) else { return false }
+        // "Kopeeri Safari aadress": what is taken is there. In "lisa Spotify lugude nimekiri" it is only what it is about.
+        let takes = lowered.contains(where: takingVerbs.contains)
         for index in words.indices {
             for count in stride(from: min(4, index + 1), to: 0, by: -1) {
-                guard let other = AppMatcher.mentionedInEstonian(said(index + 1 - count..<index + 1).lowercased(), moves: moves, entries: entries) else { continue }
+                guard let other = AppMatcher.mentionedInEstonian(said(index + 1 - count..<index + 1).lowercased(), moves: moves, next: takes ? nil : index + 1 < lowered.count ? lowered[index + 1] : "", entries: entries) else { continue }
                 if other != app { return true }
                 break
             }
@@ -3218,6 +3222,11 @@ public enum Grammar {
         return false
     }
 
+    private static let takingVerbs: Set<Substring> = ["kopeeri", "võta", "lõika", "tõsta", "liiguta", "vii", "too", "kanna", "impordi", "ekspordi"]
+    private static let sentThings: Set<Substring> = [
+        "email", "emails", "e-mail", "mail", "mails", "message", "messages", "newsletter", "newsletters", "notification", "notifications", "invoice", "invoices", "receipt", "receipts",
+        "letter", "letters", "invite", "invitation", "reply", "bill", "bills", "code", "alert", "alerts",
+    ]
     private static let nameMarks = CharacterSet(charactersIn: ",;:.!?\"“”„«»()")
     private static let estonianClauseMarks = CharacterSet(charactersIn: ",;:")
 
@@ -4231,11 +4240,14 @@ public enum AppMatcher {
 
     /// The app `said` names in an Estonian sentence in any case, for telling whether it names two. `moves`: the sentence takes
     /// something from or to somewhere, so "märkmetest" and "kalendrisse" are the apps and not what it is about.
-    static func mentionedInEstonian(_ said: String, moves: Bool, entries: [LightEntry]) -> String? {
+    /// `next`: the word after it. A name with no ending of its own is a place only by that word ("Safari lehelt"), and
+    /// otherwise what it is about ("Spotify lugude nimekiri", "Safari kohta"). Nil takes either.
+    static func mentionedInEstonian(_ said: String, moves: Bool, next: Substring? = nil, entries: [LightEntry]) -> String? {
         for role in [EstonianRole.place, .destination, .other, .object] {
             guard let app = matchEstonian(said, as: role, entries: entries) else { continue }
             // "Maili aadress" is an email address.
             if role == .object, estonianNames.contains(where: said.hasPrefix) || said.hasPrefix("mail") { continue }
+            if role == .object, let next, !next.hasSuffix("lt"), !next.hasSuffix("st") { continue }
             if !moves, estonianNames.contains(where: said.hasPrefix) { continue }
             return app
         }
@@ -4258,24 +4270,40 @@ public enum AppMatcher {
         "messages", "notes", "mail", "music", "photos", "maps", "calendar", "contacts", "reminders", "books", "news", "home", "pages", "numbers", "stocks",
         "weather", "clock", "shortcuts", "preview", "settings", "preferences", "system settings", "system preferences", "podcasts", "tv", "files", "word", "teams",
         "games", "journal", "passwords", "tips", "dictionary", "phone", "translate", "things", "drafts", "linear", "bear", "craft", "signal", "arc", "spark",
-        "sketch", "warp", "cursor", "zoom", "notion", "compass", "stickies", "console", "voice memos", "tasks", "documents",
+        "sketch", "warp", "cursor", "zoom", "notion", "compass", "stickies", "console", "terminal", "voice memos", "tasks", "documents",
     ])
+    /// Those that people have in several apps and on several sites: "open Messages in Slack", "open Calendar in Google". A
+    /// capital letter says nothing there.
+    private static let contentWords: Set<String> = [
+        "messages", "mail", "music", "photos", "maps", "calendar", "contacts", "reminders", "books", "news", "files", "documents", "tasks", "settings", "preferences", "podcasts",
+    ]
+
+    static func isContentWord(_ said: String) -> Bool { contentWords.contains(clean(said)) }
 
     static func isEverydayWord(_ said: String) -> Bool { everydayWords.contains(clean(said)) }
 
     /// Everyday in an Estonian sentence, where the English names are only names.
-    static func isEverydayEstonian(_ said: String) -> Bool { estonianNames.contains(clean(said)) }
+    static func isEverydayEstonian(_ said: String) -> Bool { estonianNames.contains(clean(said)) || said == "mail" }
 
     /// The app `said` is the whole name of: exactly, without its edition, or by a curated alias.
     static func matchNamed(_ said: String, entries: [LightEntry]) -> String? {
         matchEstonian(said, as: .bare, entries: entries)
     }
 
-    /// "Affinity Designer" of "Affinity Designer 2": nobody says the number.
-    static func isWithoutItsNumber(_ said: String, of app: String) -> Bool {
-        let whole = clean(app), start = clean(said) + " "
-        return whole.hasPrefix(start) && whole.dropFirst(start.count).allSatisfy(\.isNumber)
+    /// What people call an app without its maker, its number and the word that only says what kind it is: "Photoshop" of
+    /// "Adobe Photoshop 2026", "QuickTime" of "QuickTime Player". Not when another app's name begins like that too.
+    static func isShortName(_ said: String, of app: String, entries: [LightEntry]) -> Bool {
+        func words(_ name: String) -> ArraySlice<Substring> {
+            let words = clean(name).split(separator: " ")
+            return words.count > 1 && makers.contains(words[0]) ? words.dropFirst() : words[...]
+        }
+        let said = clean(said).split(separator: " "), whole = words(app)
+        guard !said.isEmpty, whole.starts(with: said), whole.dropFirst(said.count).allSatisfy({ kinds.contains($0) || $0.allSatisfy(\.isNumber) }) else { return false }
+        return !entries.contains { $0.original != app && words($0.original).starts(with: said) }
     }
+
+    private static let makers: Set<Substring> = ["adobe", "microsoft", "apple", "google"]
+    private static let kinds: Set<Substring> = ["pro", "player", "desktop", "text", "resolve", "studio", "classic", "cc", "x", "browser"]
 
     /// Whether another app's name goes on after `said`: "Safari | Technology Preview".
     static func goesOn(after said: String, than app: String, entries: [LightEntry]) -> Bool {

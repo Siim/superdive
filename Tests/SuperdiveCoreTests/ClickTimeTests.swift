@@ -17,6 +17,12 @@ import Testing
         "send tomorrow at nine", "publish in ten minutes", "send at noon", "publish when the upload is done", "the publish button when the upload is done", "send after lunch",
         "submit once it has loaded", "send every Friday at four", "the Send button on Monday", "delete as soon as it is ready", "send in half an hour", "publish at 9:30",
         "send on the 5th of January", "start later today", "send before the meeting", "approve if Anna agrees", "publish this weekend", "publish 5 minutes before noon",
+        // Seconds, rough times, and a time that ends in "of the day".
+        "stop in 30 seconds", "start in five", "start in 10 more seconds", "send in a sec", "send in a couple of hours", "publish at the end of the day", "submit by end of day", "submit by the end of the week",
+        "post at the start of the month", "send during lunch", "send next time Anna writes", "send every time I say go", "send the moment it's ready", "publish mid January", "publish 24.12",
+        "publish from tomorrow", "publish from next Friday", "publish for tomorrow", "book for Friday",
+        // A name that is an appointment too, but a button here.
+        "the booking button next Friday at nine", "event details next Friday", "the alarm button on Friday at midnight",
         // "Send Later" may be a button: the Brain sees whether it is there.
         "send later",
     ]
@@ -24,6 +30,7 @@ import Testing
         "saada poole tunni pärast", "osta homme kell kaksteist", "avalda reedel kell kümme", "avalda kui üleslaadimine on valmis", "saada homme", "avalda järgmisel reedel kell üheksa",
         "saada kell viis", "saada nuppu kell viis", "osta täna õhtul kell neli", "homme kell üheksa saada", "avalda kümne minuti pärast", "saada igal reedel kell neli",
         "avalda pärast lõunat", "saada enne koosolekut", "kinnita esmaspäeval", "saada niipea kui see on valmis", "avalda järgmise nädala esmaspäeval",
+        "saada viie minuti järel", "saada 30 sekundi pärast", "avalda lõunaks", "avalda südaööl", "avalda järgmisel korral", "avalda koosoleku ajal", "avalda 24.12", "avalda päeva lõpus",
     ]
 
     @Test(arguments: ["click", "press", "hit", "tap", "push", "select", "choose", "double-click", "right-click", "click on", "tap on"])
@@ -50,18 +57,26 @@ import Testing
         "click the 10:30 slot", "click the after effects icon", "click the link at the end", "click day view", "click the weekly report", "click the first link", "click the third row",
         "click March", "click on the 5 minutes option", "click save", "click the Save button", "tap OK", "press play", "click the button to continue", "click save for later", "click page 2",
         "click the Saturday morning option", "click sign in", "click log in with Google", "click new tab", "click may 5", "select all day", "click the second tab", "click once more",
+        "click allow while using the app", "click not today", "click remind me in an hour", "tap remind me in 15 minutes", "tap every day", "click the post from 2 hours ago", "click all in one",
+        "click view in two columns", "click the icon in 3D", "click the item at the end of the list", "click the team meeting at nine", "click the lunch with Anna on Friday", "click the flight at 10:45",
+        "click the alarm at seven", "click the reservation for Friday at nine", "click version 24.12", "click start free for 30 days", "click post from drafts", "click capture the moment", "click schedule for tomorrow",
     ])
     func aControlsOwnNameIsStillClicked(request: String) {
         #expect(Self.clicks(request), "\(request)")
+        // Schedules are asked first.
+        #expect(LaterFixture.parse(request) == nil, "\(request)")
     }
 
     @Test(arguments: [
         "vajuta homme nuppu", "vajuta järgmine", "vajuta järgmine nädal", "vajuta täna", "vajuta esmaspäeva veergu", "kliki reede vahelehele", "vajuta osta kohe", "vajuta saada kohe", "vajuta mitte praegu",
         "vajuta meenuta hiljem", "vajuta vaata hiljem", "kliki koosolekule kell üheksa", "vajuta linki lehe lõpus", "kliki teisele reale", "vajuta saada", "vajuta saada nuppu", "vajuta salvesta",
         "klõpsa esimesel lingil", "vajuta järgmine kuu", "vajuta nädala vaade", "vajuta tellimuse kinnitamise nuppu", "vajuta esita", "kliki leheküljel 2", "vajuta eelmine nädal", "vali kõik päevad",
+        "klõpsa järgmisel lingil", "klõpsa järgmisel videol", "vajuta järgmisel nupul", "vajuta iga päev", "vajuta mitte täna", "vajuta proovi hiljem uuesti", "vajuta tuleta meelde tunni pärast",
+        "vajuta tuleta mulle homme meelde", "vajuta luba rakenduse kasutamise ajal", "kliki koosolekul kell üheksa", "kliki lennule reedel", "vajuta rongile kell üheksa", "vajuta lõpus olevat linki",
     ])
     func andInEstonian(request: String) {
         #expect(Self.clicks(request), "\(request)")
+        #expect(LaterFixture.parse(request) == nil, "\(request)")
     }
 
     /// With one time and no more, it is a schedule, in both languages alike.
@@ -108,7 +123,7 @@ import Testing
             let frame = Frame(sequence: 1, capturedAt: .now, image: Data([0xFF, 0xD8]), format: .jpeg, pixelSize: CGSize(width: 1000, height: 1000), displayFrame: testDisplay)
             return LocalFastPlannerPolicy.isEligible(request: BrainRequest(task: task, observation: Observation(frame: frame, app: testApp)), settings: settings)
         }
-        for task in ["click publish next Friday at nine", "Please tap send on Monday.", "vajuta avalda järgmisel reedel kell üheksa"] {
+        for task in ["click publish next Friday at nine", "Please tap send on Monday.", "vajuta avalda järgmisel reedel kell üheksa", "try clicking publish next Friday at nine", "control click it next Friday"] {
             #expect(Grammar.clicksLater(task) && !isEligible(task), "\(task)")
         }
         for task in ["click the Friday tab", "vajuta homme nuppu", "publish it", "reply to Anna on Monday", "click"] {

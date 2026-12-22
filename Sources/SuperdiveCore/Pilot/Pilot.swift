@@ -378,6 +378,8 @@ public actor Pilot {
     private var sessionDialogMayBeUp = false
     /// macOS has its answer: what the plan still does about it is done.
     private var sessionEnded = false
+    /// Takes a question off the screen that comes up only after the user's no (`withdrawSessionDialog`).
+    private var withdrawal: Task<Void, Never>?
     /// What the last run's task was allowed to see, for a correction of that task.
     private var lastAllowed: (task: Int, apps: [HiddenApp])?
     /// Set by `resume()`, cleared once checked: a fast pause/resume still notices a background target brought forward.
@@ -3452,6 +3454,7 @@ public actor Pilot {
     /// Drains any live steering corrections queued via `steer(_:)` at a step boundary, re-planning with the original
     /// request, the correction(s) and completed steps without entering `.paused` or spending `maxReplans`.
     private func applyPendingSteers(originalTask: String, current: TurnFeed) async throws -> (task: String, turn: TurnFeed) {
+        await withdrawSessionDialog()
         let queued = pendingSteers
         pendingSteers.removeAll()
         cancelledForSteer = false
@@ -4139,16 +4142,31 @@ public actor Pilot {
         return result
     }
 
+    /// Fires what restarts, shuts down or logs out, which the user has said yes to. The press may be cut off, by Stop too, with
+    /// macOS's question on its way already, so from here on a no takes that off the screen.
+    private func fire(_ action: Action, ending end: SessionEnd?, pauseMark: Int, begun: Bool = false, cursorHint: CGRect? = nil) async throws {
+        guard let end else { return try await fire(action, pauseMark: pauseMark, begun: begun, cursorHint: cursorHint) }
+        let before = (approvedEnd, sessionDialogMayBeUp)
+        withdrawal?.cancel()
+        (approvedEnd, sessionDialogMayBeUp) = (end, true)
+        do {
+            try await fire(action, pauseMark: pauseMark, begun: begun, cursorHint: cursorHint)
+        } catch {
+            let isUnpressed = error is Interrupted || error is StepChanged || error is StepDropped || error is TurnDied || error is NeedsForeground || error is HiddenAppInTheWay
+            if isUnpressed { (approvedEnd, sessionDialogMayBeUp) = before }
+            throw error
+        }
+    }
+
     /// The step the user said yes to restarts, shuts down or logs out, and it has been done: macOS asks once more, and that
     /// is part of the same step. True once the question has its answer; false when none came, and then nothing is known.
     private func confirmSessionDialog(_ end: SessionEnd) async throws -> Bool {
-        approvedEnd = end
         guard let dialog = ports.sessionDialog else { return false }
-        sessionDialogMayBeUp = true
         let deadline = spentTime + settings.verifyTimeout
         repeat {
-            // A takeover or a correction meanwhile is the user having second thoughts.
+            // A takeover or a correction meanwhile is the user having second thoughts, and what they type now may be one.
             try await waitIfPaused()
+            try await letUserFinishTyping()
             if !pendingSteers.isEmpty { throw Steered() }
             if await dialog.asks() == end, await dialog.answer(true) {
                 sessionDialogMayBeUp = false
@@ -4170,12 +4188,21 @@ public actor Pilot {
         return true
     }
 
-    /// Cancels macOS's question when it may be on screen, for a user who said no after all.
+    /// Cancels macOS's question when it may be on screen, for a user who said no after all. A no right after the press comes
+    /// before the question does: then it is looked for a while longer, and the task doesn't wait for that.
     private func withdrawSessionDialog() async {
         guard sessionDialogMayBeUp, let dialog = ports.sessionDialog else { return }
         sessionDialogMayBeUp = false
         approvedEnd = nil
-        if await dialog.answer(false) { emit(.note("Cancelled macOS's question")) }
+        if await dialog.answer(false) { return emit(.note("Cancelled macOS's question")) }
+        withdrawal?.cancel()
+        withdrawal = Task {
+            let deadline = ContinuousClock.now + SessionEnd.lateQuestion
+            while ContinuousClock.now < deadline {
+                do { try await Task.sleep(for: SessionEnd.lookInterval) } catch { return }
+                if await dialog.answer(false) { return }
+            }
+        }
     }
 
     /// Asks `guardian.allowForeground` when a background step needs its app in front.
@@ -4763,13 +4790,19 @@ public actor Pilot {
             // Logging out by key, or the Return that answers macOS's question about it.
             var end = SessionEnd.of(chord)
             var isAnswer = false
-            if end == nil, SessionEnd.answers(chord), [front?.bundleID, focus].contains(SessionEnd.asker) {
-                end = await ports.sessionDialog?.asks()
-                isAnswer = true
-                sessionDialogMayBeUp = true
+            if end == nil, SessionEnd.answers(chord) {
+                if [front?.bundleID, focus].contains(SessionEnd.asker) {
+                    end = await ports.sessionDialog?.asks()
+                    isAnswer = true
+                    sessionDialogMayBeUp = true
+                } else if let focused, focused.role == "AXButton" {
+                    end = SessionEnd.of(label: focused.label, target: nil, onPage: focused.inWebArea, owners: [focus])
+                } else if front?.bundleID == SessionEnd.installer {
+                    end = await accessibility.summary(limit: 60).lazy.filter { $0.role == "AXButton" }.compactMap { SessionEnd.of(label: $0.label, target: nil) }.first
+                }
             }
             let isApproved = isAnswer && end != nil && end == approvedEnd
-            let flagged = step.risky && !isApproved || sends || wipes || payment || isAnswer && !isApproved
+            let flagged = step.risky && !isApproved || sends || wipes || payment || (end != nil || isAnswer) && !isApproved
                 || [front?.bundleID, focus].contains { SafetyRules.isRisky(chord, app: $0) }
             let many = deletes && !SafetyRules.editsText(focused)
                 ? await manyItemsSelected(in: front, unreadMayBeMany: flagged) : nil
@@ -4813,7 +4846,7 @@ public actor Pilot {
             sendInFlight = sendRecord
             unclassifiedRiskyInFlight = (risky && sendRecord == nil && !deletes) ? step.summary : nil
             do {
-                try await fire(.keys(chord), pauseMark: mark, cursorHint: focused?.frame)
+                try await fire(.keys(chord), ending: end, pauseMark: mark, cursorHint: focused?.frame)
             } catch is Interrupted {
                 // Paused or held before the key went down: wait out any HUD focus hold, check the screen again
                 // (the same app still in front, the focus where it was), then judge the chord again.
@@ -4980,7 +5013,7 @@ public actor Pilot {
                                          userDirected: userDirected)
             // Restarting, shutting down and logging out always wait for an answer. macOS's own question about what the user
             // has said yes to just now is part of the same thing.
-            let end = SessionEnd.of(label: label, target: target, onPage: located.element?.inWebArea ?? SendApps.isBrowser(app?.name))
+            let end = SessionEnd.of(label: label, target: target, onPage: located.element?.inWebArea ?? SendApps.isBrowser(app?.name), owners: owners)
             let isAnswer = end != nil && apps.contains(SessionEnd.asker)
             if isAnswer { sessionDialogMayBeUp = true }
             let isApproved = isAnswer && end == approvedEnd
@@ -5126,7 +5159,7 @@ public actor Pilot {
             sendInFlight = sendRecord
             unclassifiedRiskyInFlight = (riskyInFlight && sendRecord == nil && !deletes) ? step.summary : nil
             do {
-                try await fire(action, pauseMark: located.pauseMark)
+                try await fire(action, ending: end, pauseMark: located.pauseMark)
             } catch is Interrupted {
                 continue
             }
@@ -5494,7 +5527,7 @@ public actor Pilot {
                 let deletes = SafetyRules.deletesSelection(label: label, target: item.target)
                 let many = deletes ? await manyItemsSelected(in: currentApp ?? app, unreadMayBeMany: true) : nil
                 let payment = SafetyRules.isPaymentControl(label: label, target: item.target)
-                let end = SessionEnd.of(label: label, target: item.target, onPage: item.located.element?.inWebArea ?? SendApps.isBrowser(app?.name))
+                let end = SessionEnd.of(label: label, target: item.target, onPage: item.located.element?.inWebArea ?? SendApps.isBrowser(app?.name), owners: liveOwners)
                 let isAnswer = end != nil && liveApps.contains(SessionEnd.asker)
                 if isAnswer { sessionDialogMayBeUp = true }
                 let risky = flagged || many != nil || payment || end != nil
@@ -5555,7 +5588,7 @@ public actor Pilot {
                     : Self.backgroundClickAction(point: item.located.point, element: item.located.element)
                 riskyInFlight = risky || Self.sends(item.target)
                 do {
-                    try await fire(action, pauseMark: mark, begun: !clicked.isEmpty, cursorHint: rect)
+                    try await fire(action, ending: end, pauseMark: mark, begun: !clicked.isEmpty, cursorHint: rect)
                 } catch is Interrupted {
                     if clicked.isEmpty {
                         retryWholeBatch = true

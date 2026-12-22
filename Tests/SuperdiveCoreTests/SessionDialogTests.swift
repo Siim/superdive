@@ -143,6 +143,67 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
         }
     }
 
+    /// The no comes first and the question a moment later, when the task is over: it is still taken off the screen, as it would
+    /// go ahead by itself.
+    @Test func aQuestionThatComesUpAfterTheNoIsCancelledToo() async {
+        for corrects in [true, false] {
+            let rig = EndRig([click("Restart… in the Apple menu"), Step(kind: .wait, text: "the Mac restarts")], label: "Restart…",
+                             further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = .seconds(20) }
+            let task = Task { await rig.run("restart my Mac") }
+            #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
+            if corrects { #expect(await rig.pilot.steer("no, don't", origin: .typed)) } else { await rig.pilot.stop() }
+            _ = await task.value
+            #expect(rig.dialog.answers.get().isEmpty)
+            rig.dialog.open.set(.restart)
+            #expect(await Starved.eventually { rig.dialog.answers.get() == [false] }, "corrects: \(corrects)")
+        }
+    }
+
+    /// Stop cuts the press itself off, with the menu's command already on its way.
+    @Test func aStopDuringThePressCancelsItToo() async {
+        let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…")
+        rig.hands.cuts.set([ActionInterrupted(partial: true)])
+        rig.hands.onPerform.set { [pilot = rig.pilot] _ in Task { await pilot.stop() } }
+        _ = await rig.run("restart my Mac")
+        #expect(rig.hands.actions.get().count == 1)
+        rig.dialog.open.set(.restart)
+        #expect(await Starved.eventually { rig.dialog.answers.get() == [false] })
+    }
+
+    /// Asked for again right after a Stop, the new question is one the user wants.
+    @Test func aNewRestartIsNotCancelledForTheLastNo() async {
+        let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", further: [Plan(steps: [click("Restart… in the Apple menu")])]) { $0.verifyTimeout = .seconds(20) }
+        let first = Task { await rig.run("restart my Mac") }
+        #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
+        await rig.pilot.stop()
+        _ = await first.value
+        let looks = rig.dialog.looks.get()
+        let second = Task { await rig.run("restart my Mac now") }
+        #expect(await Starved.eventually { rig.dialog.looks.get() > looks })
+        rig.dialog.open.set(.restart)
+        _ = await second.value
+        #expect(rig.dialog.answers.get() == [true])
+    }
+
+    /// The user types to Superdive while the question is on its way: that may be "no, wait", so it isn't answered before they
+    /// are done.
+    @Test func typingToSuperdiveHoldsTheAnswer() async {
+        for corrects in [true, false] {
+            let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = .seconds(20) }
+            let task = Task { await rig.run("restart my Mac") }
+            #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
+            await rig.pilot.setHUDFocused(true)
+            try? await Task.sleep(for: .milliseconds(150))
+            rig.dialog.open.set(.restart)
+            try? await Task.sleep(for: .milliseconds(150))
+            #expect(rig.dialog.answers.get().isEmpty)
+            if corrects { #expect(await rig.pilot.steer("no, wait", origin: .typed)) }
+            await rig.pilot.setHUDFocused(false)
+            _ = await task.value
+            #expect(rig.dialog.answers.get() == [!corrects])
+        }
+    }
+
     /// While the user has the controls Superdive answers nothing for them.
     @Test func aTakeoverLeavesTheQuestionToTheUser() async {
         let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…") { $0.verifyTimeout = .seconds(20) }
@@ -170,13 +231,19 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
         ("Restart", nil, SessionEnd.restart), ("Restart…", "Restart… in the Apple menu", .restart), ("Shut Down…", nil, .shutDown), ("Log Out Jane Appleseed…", nil, .logOut), ("Restart Now", nil, .restart),
         ("Install and Restart", nil, .restart), ("Restart Your Computer", nil, .restart), ("Reboot", nil, .restart), (nil, "Apple > Restart…", .restart), (nil, "the Shut Down button in the dialog", .shutDown),
         ("Neustart…", "Restart… in the Apple menu", .restart), ("Update and Restart", "the Install button", .restart),
+        // However the button puts it, and however the plan describes it.
+        ("Quit & Restart", nil, .restart), ("Save and Restart", nil, .restart), ("Restart Anyway", nil, .restart), ("Restart Without Saving", nil, .restart), ("Continue Without Restart", nil, nil),
+        ("Restart in 59 seconds", nil, .restart), ("Download and Restart", nil, .restart), ("Restart to install macOS 26.3", nil, .restart), ("Restart Tonight", nil, nil), ("Restart Game", nil, nil),
+        (nil, "the blue Restart button", .restart), (nil, "the Update and Restart button in Software Update", .restart), (nil, "the default Restart button", .restart),
         ("Taaskäivita", nil, .restart), ("Installi ja taaskäivita", nil, .restart), ("Taaskäivita hiljem", nil, nil), ("Taaskäivita mäng", nil, nil),
         ("Restart Later", "the Restart button", nil), ("Don't Restart", nil, nil), ("Restart Kernel", "Kernel > Restart Kernel", nil), ("Continue", "the Continue button to restart", nil),
         ("Scroll Down", nil, nil), ("Log In", nil, nil), ("Shut Down Virtual Machine", nil, nil), ("Zoom Out", nil, nil), ("Delete", "the Delete button", nil), (nil, nil, nil), ("Restarted 5 minutes ago", nil, nil),
     ] as [(String?, String?, SessionEnd?)])
     func whatEndsTheSession(label: String?, target: String?, end: SessionEnd?) {
         #expect(SessionEnd.of(label: label, target: target) == end)
-        #expect(SessionEnd.of(label: label, target: target, onPage: true) == nil)
+        // The Apple menu is on no page, whatever is behind it.
+        let isInAppleMenu = target?.contains("Apple") == true
+        #expect(SessionEnd.of(label: label, target: target, onPage: true) == (isInAppleMenu ? end : nil))
     }
 
     @Test func theKeysThatLogOut() {

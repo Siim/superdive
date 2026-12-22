@@ -7,7 +7,8 @@ import Testing
 /// "ava sõnumid" goes on "Slackis", "open messages" "in Slack". The finished sentence opens it as ever.
 @Suite struct HalfSaidAppTests {
     private static let apps = ["Notes", "Numbers", "Safari", "Safari Technology Preview", "Mail", "Messages", "Music", "Photos", "Maps", "Calendar", "Contacts", "Reminders",
-                               "Calculator", "Google Chrome", "Google Docs", "Slack", "Affinity Designer 2", "Finder", "System Settings", "Terminal"]
+                               "Calculator", "Google Chrome", "Google Docs", "Slack", "Affinity Designer 2", "Finder", "System Settings", "Terminal",
+                               "Adobe Photoshop 2026", "Microsoft Outlook", "QuickTime Player"]
 
     private struct Rig {
         let hands = RecordingHands()
@@ -45,16 +46,20 @@ import Testing
     @Test(arguments: [
         "ava sõnumid", "ava muusika", "ava fotod", "ava kalender", "ava märkmed", "ava kaardid", "ava kontaktid", "ava meeldetuletused", "käivita muusika", "ava Muusika",
         "open messages", "open music", "open photos", "open calendar", "open notes", "open maps", "open the calendar", "open contacts", "launch music",
-        "open Google", "open Safari",
+        "open Google", "open Safari", "open terminal", "ava mail",
+        // Several apps and sites have these, so a capital letter doesn't make them this Mac's app.
+        "open Messages", "open Calendar", "open Mail", "switch to Music",
     ])
     func wordsThatMayGoOnOpenNothing(partial: String) async {
         #expect(await Rig().openedAhead(partial).isEmpty)
     }
 
     @Test(arguments: [
-        ("open Numbers", "Numbers"), ("open Notes", "Notes"), ("open Messages", "Messages"), ("ava Notes", "Notes"), ("ava Kalkulaator", "Calculator"), ("ava kalkulaator", "Calculator"),
+        ("open Numbers", "Numbers"), ("open Notes", "Notes"), ("open Terminal", "Terminal"), ("ava Notes", "Notes"), ("ava Kalkulaator", "Calculator"), ("ava kalkulaator", "Calculator"),
         ("open calculator", "Calculator"), ("open Google Chrome", "Google Chrome"), ("open Slack", "Slack"), ("open slack", "Slack"), ("open Affinity Designer", "Affinity Designer 2"),
         ("open Safari Technology Preview", "Safari Technology Preview"),
+        // What people call them, without the maker, the year and the kind.
+        ("open photoshop", "Adobe Photoshop 2026"), ("open outlook", "Microsoft Outlook"), ("open quicktime", "QuickTime Player"), ("ava photoshop", "Adobe Photoshop 2026"),
     ])
     func aNameOpensAhead(partial: String, app: String) async {
         #expect(await Rig().openedAhead(partial) == [app])

@@ -257,6 +257,21 @@ private final class CapturedEvents: EventPoster, Sendable {
         #expect(says.heard.withLock { $0.count } == 1, "listened to once")
     }
 
+    /// Paused by hand a moment ago, a player still has its output open. Superdive has listened since it started, so the first
+    /// "pause" doesn't start it, and "play" does at once.
+    @Test func whatTheUserPausedByHandIsNotStarted() async throws {
+        let events = CapturedEvents(), says = Announcer(), memory = PlayMemory()
+        memory.listen(says.announcements)
+        says.say("com.apple.music", plays: true)
+        says.say("com.apple.music", plays: false)
+        let control = control(outputs: Answers([[OpenOutput(pid: 1, bundleID: "com.apple.Music")]]), events: events, memory: memory, says: says.announcements)
+        #expect(try await control.perform(.media(.pause)).said == SoundControl.isPaused)
+        #expect(events.keys.withLock { $0.isEmpty })
+        #expect(try await control.perform(.media(.play)) == MacOutcome())
+        #expect(events.keys.withLock { $0.count } == 2)
+        #expect(says.heard.withLock { $0.count } == 1, "listened to once")
+    }
+
     /// A video in a browser says nothing of itself. Asked again after the pause has had its time, it is the user who hears it.
     @Test func aPlayerThatSaysNothingIsPausedWhenAskedAgain() async throws {
         let events = CapturedEvents(), clock = Clock()

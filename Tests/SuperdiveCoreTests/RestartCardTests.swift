@@ -51,6 +51,38 @@ private func control(_ label: String, owner: String = "com.apple.installer", id:
         }
     }
 
+    /// The Installer's last page restarts by its default button, and any app's button that has the focus is pressed by Space.
+    @Test func soDoesTheKeyThatPressesTheButton() async {
+        for focused in [true, false] {
+            let rig = rig(Step(kind: .key, keys: focused ? "space" : "return"), label: "Restart")
+            if focused {
+                rig.ax.front.set(testApp)
+                rig.eyes.app.set(testApp)
+                rig.ax.focused.set(control("Restart", owner: "com.example.test"))
+            }
+            rig.guardian.answer.set(false)
+            _ = await rig.run("install the printer driver")
+            #expect(rig.guardian.modes.get() == [.explicit], "focused: \(focused)")
+            #expect(rig.guardian.steps.get().first?.sessionEnd == .restart)
+            #expect(rig.hands.actions.get().isEmpty)
+        }
+        // Return on its other pages goes ahead as before.
+        let next = rig(Step(kind: .key, keys: "return"), label: "Continue")
+        _ = await next.run("install the printer driver")
+        #expect(next.guardian.modes.get().isEmpty && next.hands.actions.get().count == 1)
+    }
+
+    /// In a browser, with nothing of the Apple menu to read: it is still the Mac.
+    @Test func theAppleMenuOverABrowserIsNoPage() async {
+        let rig = rig(Step(kind: .click, target: "Restart… in the Apple menu"))
+        let safari = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 9)
+        rig.ax.front.set(safari)
+        rig.eyes.app.set(safari)
+        rig.guardian.answer.set(false)
+        _ = await rig.run("restart my Mac")
+        #expect(rig.guardian.modes.get() == [.explicit])
+    }
+
     /// Several in one go are no way round it.
     @Test func soDoesOneOfSeveralClicks() async {
         let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [Step(kind: .click, target: "the Continue button"), Step(kind: .click, target: "the Restart button")])])
@@ -84,7 +116,11 @@ private func control(_ label: String, owner: String = "com.apple.installer", id:
             #expect(!rig.guardian.modes.get().contains(.explicit), "\(label)")
             #expect(rig.hands.actions.get().count == 1, "\(label)")
         }
-        // A site's Log Out closes nothing.
+        // An app's own Log Out leaves that app, and a site's closes nothing.
+        let app = rig(Step(kind: .click, target: "the Log Out button"), label: "Log Out", owner: "net.whatsapp.WhatsApp")
+        _ = await app.run("log out of WhatsApp")
+        #expect(app.guardian.modes.get() == [.countdown(.seconds(5))])
+        #expect(app.guardian.steps.get().first?.sessionEnd == nil)
         let site = rig(Step(kind: .click, target: "the Log Out link"), label: "Log Out", web: true)
         _ = await site.run("log out of my account")
         #expect(site.guardian.modes.get() == [.countdown(.seconds(5))])

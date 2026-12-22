@@ -213,6 +213,7 @@ public enum LaterGrammar {
         "värskenda", "laadi", "ekspordi", "salvesta", "prindi", "saada", "uuenda", "sünkrooni", "tühjenda", "varunda", "liitu", "avalda",
         "vajuta", "kliki", "klõpsa", "puuduta",
     ]
+    private static let clickVerbs: Set<String> = ["click", "tap", "press", "vajuta", "kliki", "klõpsa", "puuduta"]
     /// "Check the build in 20 minutes" says when; "check the trains tomorrow at 8" doesn't.
     private static let delayedVerbs: Set<String> = ["check", "read", "kontrolli", "vaata", "loe"]
     /// With "every …" at the end, only these are about something else: "search for yoga every Friday at six".
@@ -277,6 +278,8 @@ public enum LaterGrammar {
         let start = skipFillers(timed.rest, from: 0)
         if start > 0 { timed.rest = LaterWords(timed.rest.text(from: start)) }
         guard let verb = timed.rest.keys.first, verbs.contains(verb), !notToDo.contains(where: { timed.rest.has($0, at: 0) }) else { return nil }
+        // "Tap every day", "vajuta tuleta meelde tunni pärast", "kliki koosolekule kell üheksa": the time is in what is clicked.
+        if clickVerbs.contains(verb), timed.rest.count == 1 || SpokenTime.remindButtons.contains(timed.rest.keys[1]) || leading == nil && timed.rest.keys.last.map(SpokenTime.appointments.contains) == true { return nil }
         let isLeading = leading != nil
         if isLeading, hasAnotherTime(timed.rest, now: now, calendar: calendar) { return nil }
         if case .every = timed.when, hasALimit(timed.rest) || isAboutStopping(timed.rest) { return nil }

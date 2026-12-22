@@ -503,7 +503,7 @@ public enum SpeculationPrefix: Sendable {
 
     /// Whether `app` may open while `partial` is still being said: only when the partial names it, and the rest can't make
     /// those words mean something else. "Open messages" may go on "in Slack", "ava muusika" "kaust", and "open Google"
-    /// "Docs". So everyday words wait for the whole sentence, except written as a name ("open Messages") or with the next thing
+    /// "Docs". So everyday words wait for the whole sentence, except written as a name ("open Notes") or with the next thing
     /// to do after them ("open notes and write …", "ava muusika ja mängi …").
     public static func mayOpen(_ app: String, ahead partial: String, apps: [String]) -> Bool {
         let words = partial.split(whereSeparator: \.isWhitespace)
@@ -515,9 +515,10 @@ public enum SpeculationPrefix: Sendable {
                 let name = String(said)
                 let found = AppMatcher.matchNamed(name, entries: entries)
                     ?? (speaksEstonian ? AppMatcher.mentionedInEstonian(name.lowercased(), moves: false, entries: entries) : nil)
-                guard found == app || AppMatcher.isWithoutItsNumber(name, of: app) else { continue }
+                guard found == app || AppMatcher.isShortName(name, of: app, entries: entries) else { continue }
                 if AppMatcher.goesOn(after: name, than: app, entries: entries) { return false }
-                let isEveryday = speaksEstonian ? AppMatcher.isEverydayEstonian(name) : AppMatcher.isEverydayWord(name) && name.first?.isUppercase != true
+                let isEveryday = speaksEstonian ? AppMatcher.isEverydayEstonian(name)
+                    : AppMatcher.isContentWord(name) || AppMatcher.isEverydayWord(name) && name.first?.isUppercase != true
                 return !isEveryday || isFollowedByAVerb(words, from: start + count)
             }
         }

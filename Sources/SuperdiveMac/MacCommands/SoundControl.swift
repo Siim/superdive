@@ -309,7 +309,7 @@ final class PlayMemory: Sendable {
 
     init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) { self.now = now }
 
-    /// Hears what players say of themselves, from the first music command on.
+    /// Hears what players say of themselves, once: from when the Pilot is made (`Services.pilot`).
     func listen(_ announcements: PlayerAnnouncements) {
         let isFirst = isListening.withLock { isListening in
             defer { isListening = true }
