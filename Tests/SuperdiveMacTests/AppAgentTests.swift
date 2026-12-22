@@ -197,6 +197,27 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
         }
     }
 
+    /// A text field left open and empty is nobody typing: it closes for the agent's task. One with words in it stays.
+    @Test func aFieldLeftOpenGivesWayToAnAgent() async throws {
+        try await withDefaults { defaults in
+            let settings = SettingsStore(defaults: defaults)
+            let session = session(defaults, settings: settings), hud = HUDModel(session: session, settings: settings)
+            session.hud = hud
+            let host = AgentTasks(session: session, settings: settings) { hud.fieldIsInUse }
+            hud.beginComposing()
+            #expect(host.userActivity()?.contains("typing") == true, "just opened")
+            hud.fieldIsLeftAfter = .zero
+            hud.draft = "half a thought"
+            #expect(await host.run(AgentTask(words: "x"), in: nil, from: "Codex", onEvent: { _ in }) == .busy)
+            #expect(hud.isComposing && session.tasksStarted == 0)
+            hud.draft = ""
+            #expect(host.userActivity() == nil && hud.isComposing, "asking alone closes nothing")
+            let end = await host.run(AgentTask(words: "click Save"), in: nil, from: "Codex", onEvent: { _ in })
+            guard case .ended(.failed) = end else { Issue.record("\(end)"); return }
+            #expect(!hud.isComposing && session.tasksStarted == 1)
+        }
+    }
+
     @Test func statusNamesAMissingVisionEngine() async throws {
         try await withDefaults { defaults in
             let settings = SettingsStore(defaults: defaults)

@@ -26,6 +26,7 @@ final class HUDTestSession: SessionController {
     @ObservationIgnored let events: AsyncStream<PilotEvent> = AsyncStream { _ in }
     var request: String?
     var asker: String?
+    var isAskedElsewhere = false
     var confirmMode: ConfirmMode = .explicit
     var micLevel: Double = 0
     var partialTranscript = ""
@@ -34,6 +35,7 @@ final class HUDTestSession: SessionController {
     var micStreaming = false
     /// Words carried in from the text field.
     var carried = ""
+    var carriedDraft: String { carried }
     var screenObserved = false
     var computerAudioOn = false
     var scribeSeconds: Double = 0
@@ -130,6 +132,7 @@ final class HUDTestSession: SessionController {
     func pause() { calls.append("pause") }
     func stop() { calls.append("stop") }
     func resume() { calls.append("resume") }
+    func fieldGaveWay() { calls.append("fieldGaveWay") }
     func answerConfirm(_ approved: Bool) {
         foregroundRequest = nil
         calls.append("answer \(approved)")

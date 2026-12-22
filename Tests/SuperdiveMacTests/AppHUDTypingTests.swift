@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 import enum SuperdiveCore.DictationInsertion
 import struct SuperdiveCore.DictatedPiece
@@ -8,6 +9,7 @@ import struct SuperdiveCore.DictationSpot
 import enum SuperdiveCore.DictationStanding
 import protocol SuperdiveCore.DictationTyping
 import enum SuperdiveCore.KeepFocusMode
+import class SuperdiveCore.Pilot
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.RemoteControlAction
 import struct SuperdiveCore.RemoteControlRequest
@@ -181,6 +183,166 @@ import struct SuperdiveCore.Step
         #expect(await isUntouched())
         hud.submitDraft()
         #expect(await Starved.eventually { session.calls.last == "submit and send it to" })
+    }
+
+    /// Words went missing or on the clipboard: it says so under the field until they go on, however short the notice is
+    /// anywhere else.
+    @Test(arguments: [{ $0.disarmEscape() }, { $0.closeField() }, { $0.cancelComposing() }, { $0.dictate() }, { $0.submitDraft() }]
+          as [@MainActor @Sendable (HUDModel) -> Void])
+    func whatBecameOfTheirWordsStaysUnderTheField(goesOn: @MainActor @Sendable (HUDModel) -> Void) {
+        hud.beginComposing()
+        hud.draft = "Tell Anna"
+        hud.dictate()
+        session.notice = VoiceRouting.dictationCutNotice
+        #expect(hud.noticeUnderField == nil && hud.listeningLine.isNotice, "said on the line that shows the words meanwhile")
+        session.isDictating = false
+        hud.dictationIsOver(whole: false, notice: session.notice)
+        session.notice = nil
+        #expect(hud.phase == .composing && hud.noticeUnderField == VoiceRouting.dictationCutNotice)
+        goesOn(hud)
+        #expect(hud.noticeUnderField == nil)
+    }
+
+    /// Any notice is seen by someone who looks at the field: under it, unless the strip above has it.
+    @Test func aNoticeShowsWhereTheUserLooks() {
+        session.notice = "Typed as spoken: the translation didn't come."
+        #expect(hud.noticeUnderField == nil, "no field, and the strip has it")
+        hud.beginComposing()
+        #expect(hud.phase == .composing && hud.stripText.isEmpty && hud.noticeUnderField == session.notice)
+        hud.cancelComposing()
+        typeOverATask()
+        #expect(hud.stripText == session.notice && hud.noticeUnderField == nil)
+        session.reviewRequest = 1
+        apply(.confirm(send), .state(.confirming))
+        #expect(hud.phase == .waiting && hud.stripText != session.notice && hud.noticeUnderField == session.notice)
+    }
+
+    @Test func theFieldGrowsForItsNotice() {
+        hud.beginComposing()
+        func height() -> CGFloat {
+            let host = NSHostingView(rootView: ComposeStrip(model: hud).frame(width: HUDMetrics.stripWidth))
+            return host.fittingSize.height
+        }
+        let bare = height()
+        session.notice = VoiceRouting.dictationCutNotice
+        #expect(height() > bare + 10)
+    }
+
+    /// The key is still down as the last words come: only letting it go ends what is said now.
+    @Test func talkHeldUntilTheDictatedWordsAreInHoldsOn() {
+        hud.settings.app.voiceMode = .pushToTalk
+        hud.beginComposing()
+        hud.draft = "Tell Anna"
+        hud.dictate()
+        hud.dictate()
+        session.isFinishingDictation = true
+        let start = ContinuousClock.now
+        hud.talkPressed(at: start)
+        #expect(!session.calls.contains("startListening"))
+        session.isFinishingDictation = false
+        session.holds = []
+        hud.dictationIsOver(whole: true)
+        #expect(session.calls.last == "startListening" && session.holds == [true])
+        hud.talkReleased(at: start + .seconds(2))
+        #expect(session.calls.last == "stopListening")
+    }
+
+    /// A step waits for them to finish: the strip over the field says so, and not what it would be doing.
+    @Test func theStripSaysThatTheTaskWaitsForTheField() {
+        typeOverATask()
+        apply(.note(Pilot.heldForTypingNote))
+        #expect(hud.stripText == HUDCopy.waitsForTyping && hud.fieldHoldsTask)
+        apply(.note(Pilot.typingOverNote))
+        #expect(hud.stripText != HUDCopy.waitsForTyping && !hud.fieldHoldsTask)
+    }
+
+    /// Resume from the phone closes a field that pauses the task (Keep focus off), also while that pause is on its way: the
+    /// phone has heard that the task waits for it. A field that only holds the keyboard stays until whoever is there closes it.
+    @Test(arguments: KeepFocusMode.allCases) func resumeOnThePhoneClosesAFieldThatPausesTheTask(keep: KeepFocusMode) async throws {
+        hud.settings.pilot.keepFocus = keep
+        typeOverATask()
+        apply(.note(Pilot.heldForTypingNote))
+        #expect(hud.fieldHoldsTask && hud.phase == .acting)
+        try hud.control(fromPhone: RemoteControlRequest(action: .resume))
+        #expect(hud.isComposing == (keep == .automatic) && hud.draft == "and send it to")
+        #expect(await Starved.eventually { session.calls.contains("resume") })
+    }
+
+    /// Only an empty field that nobody has touched for a while was left open.
+    @Test func aFieldInUseGivesWayToNobody() {
+        #expect(!hud.fieldIsInUse && !hud.giveWay(), "there is none")
+        hud.beginComposing()
+        #expect(hud.fieldIsInUse && !hud.giveWay(), "just opened")
+        hud.fieldIsLeftAfter = .zero
+        hud.draft = "half"
+        #expect(hud.fieldIsInUse && !hud.giveWay())
+        hud.draft = " "
+        session.isDictating = true
+        #expect(hud.fieldIsInUse && !hud.giveWay())
+        session.isDictating = false
+        #expect(!hud.fieldIsInUse && hud.giveWay() && !hud.isComposing)
+    }
+
+    /// Dictating into it is using it, also when none of the words came: the ten seconds begin as that ends, or what became
+    /// of the words would go with the field before anyone has read it.
+    @Test func aFieldJustDictatedIntoWasNotLeft() {
+        let clock = Locked(ContinuousClock.now)
+        let hud = HUDModel(session: session, settings: hud.settings, now: { clock.get() })
+        hud.beginComposing()
+        hud.dictate()
+        clock.mutate { $0 += .seconds(30) }
+        session.isDictating = false
+        hud.dictationIsOver(whole: false, notice: VoiceRouting.dictationCutNotice)
+        #expect(hud.fieldIsInUse && !hud.giveWay())
+        clock.mutate { $0 += .seconds(9) }
+        #expect(!hud.giveWay() && hud.noticeUnderField == VoiceRouting.dictationCutNotice)
+        clock.mutate { $0 += .seconds(2) }
+        #expect(hud.giveWay() && !hud.isComposing)
+    }
+
+    /// Left between the session asking for a task and the HUD hearing of it, the field has paused that task already (Keep focus
+    /// off). It goes on as the field closes: nobody may be there to press Resume.
+    @Test func aFieldLeftAsTheTaskStartsLetsItGoOn() async {
+        let clock = Locked(ContinuousClock.now)
+        let hud = HUDModel(session: session, settings: hud.settings, now: { clock.get() })
+        hud.settings.pilot.keepFocus = .off
+        hud.beginComposing()
+        clock.mutate { $0 += .seconds(9) }
+        session.isAskedElsewhere = true
+        session.hasTask = true
+        session.tasksStarted = 1
+        hud.startedUnderField()
+        #expect(hud.isComposing && session.calls == ["pause"])
+        clock.mutate { $0 += .seconds(2) }
+        hud.apply(.state(.routing))
+        #expect(!hud.isComposing)
+        #expect(await Starved.eventually { session.calls == ["pause", "fieldGaveWay"] })
+        #expect(await Starved.eventually { session.hudFocusHistory.last == false })
+    }
+
+    /// Opened over a coding agent's task and left, it closes for that too, which was never paused for it.
+    @Test(arguments: KeepFocusMode.allCases) func aFieldLeftOverAnAgentsTaskCloses(keep: KeepFocusMode) async {
+        hud.settings.pilot.keepFocus = keep
+        hud.fieldIsLeftAfter = .zero
+        session.asker = "Codex"
+        session.isAskedElsewhere = true
+        session.hasTask = true
+        session.tasksStarted = 1
+        apply(.state(.routing), .state(.acting))
+        hud.beginComposing()
+        #expect(await Starved.eventually { session.hudFocusHistory == [true, false] })
+        #expect(!hud.isComposing && session.calls.isEmpty)
+    }
+
+    /// Corrected while a step was held, the task runs anew, and the old run no longer says that its wait is over.
+    @Test func aCorrectedTaskNoLongerWaitsForTheField() {
+        typeOverATask()
+        apply(.note(Pilot.heldForTypingNote), .state(.paused))
+        #expect(hud.fieldHoldsTask)
+        hud.submitDraft()
+        apply(.state(.planning), .state(.acting))
+        hud.beginComposing()
+        #expect(hud.stripText != HUDCopy.waitsForTyping && !hud.fieldHoldsTask)
     }
 
     /// A dictation into the field failed, which leaves no request to run again: it is dictated again. The microphone of a

@@ -646,6 +646,11 @@ struct ComposeStrip: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
             }
+            if let notice = model.noticeUnderField {
+                FieldNotice(text: notice)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
         }
     }
 
@@ -674,6 +679,20 @@ struct ComposeStrip: View {
         .padding(.trailing, 8)
         .padding(.vertical, 8)
         .frame(minHeight: HUDMetrics.stripHeight)
+    }
+}
+
+/// Under the text field: what the user has to know while they look there, such as that dictated words went on the clipboard.
+struct FieldNotice: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(HUDColor.warn)
+            .lineLimit(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -759,6 +778,7 @@ struct PlanCard: View {
             }
             CorrectionBar(model: model)
             if model.showsDictationUnderField { DictationLine(model: model) }
+            if let notice = model.noticeUnderField { FieldNotice(text: notice) }
         }
     }
 }

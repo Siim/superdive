@@ -696,7 +696,9 @@ private struct NoSecrets: SecretStore {
     /// From a phone or `--run`, it is only the setting: nobody at the Mac asked it to listen.
     @Test func onlySomeoneAtTheMacStartsDictatingWithARequest() async throws {
         try await run { controller, settings, box in
-            controller.submit("Dictate in English.", origin: .cli)
+            // As the app holds it: where the words came from mustn't get lost on the way.
+            let session: any SessionController = controller
+            session.submit("Dictate in English.", origin: .cli)
             #expect(settings.app.dictationLanguage == "en")
             try await Task.sleep(for: .milliseconds(80))
             let live = controller.micLive, starts = await box.mic.starts

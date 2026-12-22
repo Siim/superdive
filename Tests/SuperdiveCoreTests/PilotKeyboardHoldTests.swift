@@ -62,6 +62,22 @@ import Testing
         #expect(rig.mac.specs.count == 1)
     }
 
+    /// Whoever asked for it may be at their phone: they are told that it waits, and that it goes on.
+    @Test(arguments: [(KeepFocusMode.automatic, RequestOrigin.typed), (.automatic, .cli), (.off, .cli), (.off, .later)])
+    func aTaskOfTheUsersOwnSaysThatItWaits(keep: KeepFocusMode, origin: RequestOrigin) async {
+        let rig = WebRig { $0.keepFocus = keep }
+        let events = rig.pilot.events, seen = Locked<[PilotEvent]>([])
+        let reading = Task { for await event in events { seen.mutate { $0.append(event) } } }
+        defer { reading.cancel() }
+        await rig.pilot.setHUDFocused(true)
+        let task = Task { await rig.pilot.run("open youtube", origin: origin) }
+        #expect(await Starved.eventually { seen.get().contains(.note(Pilot.heldForTypingNote)) })
+        #expect(!seen.get().contains(.note(Pilot.typingOverNote)) && rig.mac.specs.isEmpty)
+        await rig.pilot.setHUDFocused(false)
+        #expect(await task.value == .done(nil))
+        #expect(await Starved.eventually { seen.get().contains(.note(Pilot.typingOverNote)) })
+    }
+
     /// Taken over while it waited: the pause holds it from there.
     @Test func aPauseThatComesMeanwhileHoldsItOn() async {
         let rig = rig("open https://www.youtube.com/")

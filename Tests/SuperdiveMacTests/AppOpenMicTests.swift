@@ -633,6 +633,21 @@ private func until(_ condition: () -> Bool) async {
         #expect(hud.draft == "reply to Anna that I'll be 10 minutes late", "nothing the user typed is lost")
     }
 
+    /// The card shows what to say until something is said: words typed before aren't.
+    @Test func whatWasTypedDoesNotHideWhatToSayToACard() {
+        session.reviewRequest = 1
+        let send = Step(kind: .key, keys: "return", risky: true)
+        for event in [PilotEvent.state(.routing), .state(.acting), .confirm(send), .state(.confirming)] { hud.apply(event) }
+        session.micLive = true
+        let hint = hud.reviewVoiceLine
+        #expect(hint?.contains("Say") == true)
+        session.carried = "and then tell Anna"
+        session.partialTranscript = "and then tell Anna"
+        #expect(hud.reviewVoiceLine == hint)
+        session.partialTranscript = "and then tell Anna send"
+        #expect(hud.reviewVoiceLine == "“and then tell Anna send”")
+    }
+
     @Test func commandDDoesNothingWhenNeitherTypingNorListening() {
         hud.toggleVoiceAndTyping()
         #expect(session.calls.isEmpty)

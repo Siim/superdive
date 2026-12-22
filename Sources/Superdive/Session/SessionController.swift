@@ -14,6 +14,9 @@ protocol SessionController: AnyObject {
     var request: String? { get }
     /// Who asked for `request` when it wasn't the user: a coding agent's name ("Claude Code"), cleaned. Nil otherwise.
     var asker: String? { get }
+    /// The task wasn't asked for at this Mac just now, but from the user's phone, by a schedule or by a coding agent: nobody
+    /// may be here.
+    var isAskedElsewhere: Bool { get }
     /// How the pending `.confirm` must be answered. Read when `.confirm` arrives.
     var confirmMode: ConfirmMode { get }
 
@@ -76,8 +79,10 @@ protocol SessionController: AnyObject {
     func takeSpokenDraft() -> String
     /// Typing to voice: `draft` goes in front of the next spoken sentence, and shows with the live transcript.
     func carryDraftIntoVoice(_ draft: String)
-    /// A draft carried into voice that the voice session didn't use, as it ended on its own (it failed, or closed for
-    /// silence), comes back here for the text field. Set by the HUD.
+    /// That draft, while it waits for its sentence.
+    var carriedDraft: String { get }
+    /// A draft carried into voice that its sentence didn't take (an answer to a card, "wait"), or for which none came (the
+    /// session failed, or closed for silence), comes back here for the text field. Set by the HUD.
     var onDraftReturned: ((String) -> Void)? { get set }
     /// Called when the session stops (for instance, Escape twice from the event tap while composing). Set by the HUD.
     var onStop: (() -> Void)? { get set }
@@ -136,6 +141,8 @@ protocol SessionController: AnyObject {
     /// Notifies the session when the HUD text field takes or yields keyboard focus so `TakeoverMonitor`, `TaskHands`,
     /// and `Pilot` keep keystrokes from crossing between the HUD and the target app.
     func setHUDFocused(_ focused: Bool)
+    /// The text field closed by itself for a task that was paused only while it was open: that goes on.
+    func fieldGaveWay()
     /// A shortcut was pressed: open the Jev connection and warm the Brain's spare on first use, so the first decision
     /// doesn't pay for them.
     func prewarm()
@@ -159,6 +166,7 @@ extension SessionController {
     var checkingSentences: Bool { false }
 
     var asker: String? { nil }
+    var isAskedElsewhere: Bool { false }
     var reviewPlace: ReviewPlace? { nil }
     var foregroundRequest: ForegroundRequest? { nil }
     var reviewRequest: Int? { nil }
@@ -192,6 +200,7 @@ extension SessionController {
     }
 
     func carryDraftIntoVoice(_ draft: String) {}
+    var carriedDraft: String { "" }
     var onDraftReturned: ((String) -> Void)? {
         get { nil }
         set {}
@@ -215,6 +224,7 @@ extension SessionController {
     func untilActionsFinish() async {}
     func untilKeyboardActionsFinish() async {}
     func setHUDFocused(_ focused: Bool) {}
+    func fieldGaveWay() {}
     func prewarm() {}
     func forgetRecentTasks(confirm: Bool) {}
     func forgetRecentTasks() { forgetRecentTasks(confirm: false) }

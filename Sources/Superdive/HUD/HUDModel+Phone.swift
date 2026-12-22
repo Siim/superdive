@@ -51,8 +51,29 @@ extension HUDModel {
 
     /// The Mac's status for the phone.
     func phoneStatus(machineName: String, frontmostApp: String?, t3CodeConnected: Bool) -> RemoteMacStatus {
-        fullPhoneStatus(machineName: machineName, frontmostApp: frontmostApp, t3CodeConnected: t3CodeConnected)
+        var status = fullPhoneStatus(machineName: machineName, frontmostApp: frontmostApp, t3CodeConnected: t3CodeConnected)
             .leavingOut(settings.app.hiddenApps, showedHiddenApp: showsHiddenAppsAnswer)
+        if fieldHoldsTask {
+            // Only closing the field, here, or Stop ends that: the phone has to know.
+            status.state = "waiting"
+            status.lastReply = HUDCopy.fieldHoldsTask
+        }
+        return status
+    }
+
+    /// A request from the phone. Returns what the phone is told: that it was sent, or, with the text field open here, that
+    /// the task waits for it. A field that was left open and empty closes instead, now or once it has been.
+    func take(fromPhone words: String, machineName: String) async -> String {
+        await giveWayToTask()
+        session.submit(words, origin: .cli)
+        if isComposing, session.hasTask { giveWayOnceLeft() }
+        // Whether the task needs the keyboard shows in a moment, unless it is planned first.
+        let deadline = ContinuousClock.now + phonePatience
+        while isComposing, session.hasTask, !fieldHoldsTask {
+            guard ContinuousClock.now < deadline else { return HUDCopy.sentUnderField(to: machineName) }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return fieldHoldsTask ? HUDCopy.fieldHoldsTask : "Sent to \(machineName)."
     }
 
     /// The reply or the error shown now may come from a hidden app: from the last task this HUD took up (`tasksSeen`) or one
@@ -79,8 +100,9 @@ extension HUDModel {
         switch request.action {
         case .stop: session.stop()
         case .pause: session.pause()
-        // Paused, an open correction field closes first, as with Resume on the Mac.
-        case .resume: if phase == .paused { resume() } else { session.resume() }
+        // Paused, an open correction field closes first, as with Resume on the Mac. So it does while the pause it asked for
+        // is still on its way: the phone has heard already that the task waits for it.
+        case .resume: if phase == .paused || fieldHoldsTask && !keepsFocusWithoutPausing { resume() } else { session.resume() }
         case .approve, .decline:
             let approved = request.action == .approve
             switch PhoneAnswer.of(approved: approved, named: request.review, spoken: request.spoken ?? false, waiting: waitingCard) {

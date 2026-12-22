@@ -8908,15 +8908,17 @@ public actor Pilot {
         for waiter in pending { waiter.resume() }
     }
 
-    /// The user goes first: a coding agent's task holds everything while they type to Superdive, whatever Keep focus is.
+    /// The user goes first: a coding agent's task holds everything while they type to Superdive, whatever Keep focus is. So
+    /// does one from their phone or a schedule hold what takes the keyboard: with Keep focus off it is paused too, but it
+    /// may start with the field open already, and its first step can be faster than the pause.
     private var shouldHoldKeyboardFocus: Bool {
-        hudFocused && (settings.keepFocus == .automatic || agentScope != nil)
+        hudFocused && (settings.keepFocus == .automatic || agentScope != nil || runOrigin == .cli || runOrigin.isLater)
     }
 
-    /// Said as an agent's task begins to wait for the user to finish typing to Superdive, and as it goes on: whoever
-    /// waits for the task counts the time (`AgentRunLog`), as the task's own doesn't run.
-    static let heldForTypingNote = "Waiting while the user types to Superdive"
-    static let typingOverNote = "Going on: the user is done typing to Superdive"
+    /// Said as a task begins to wait for the user to finish typing to Superdive, and as it goes on: whoever waits for the
+    /// task is told (the HUD, the user's phone) or counts the time (`AgentRunLog`), as the task's own doesn't run.
+    public static let heldForTypingNote = "Waiting while the user types to Superdive"
+    public static let typingOverNote = "Going on: the user is done typing to Superdive"
 
     /// Before anything of a coding agent's task that the user would notice (a step, a card, an app coming forward): it
     /// waits while they type to Superdive. The user's own task never waits here.
@@ -8974,14 +8976,14 @@ public actor Pilot {
         if !wasWaiting {
             waitingForHUDFocus = true
             freezeTime()
-            if agentScope != nil { emit(.note(Self.heldForTypingNote)) }
+            emit(.note(Self.heldForTypingNote))
         }
         let heldSince = now()
         defer {
             if !wasWaiting {
                 waitingForHUDFocus = false
                 unfreezeTime()
-                if agentScope != nil { emit(.note(Self.typingOverNote)) }
+                emit(.note(Self.typingOverNote))
                 diagnosticsRun?.recordHold(.keyboardFocus, duration: heldSince.duration(to: now()),
                                            stepIndex: currentStepIndex)
             }

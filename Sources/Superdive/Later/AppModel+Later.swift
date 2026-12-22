@@ -24,6 +24,7 @@ extension AppModel {
                 || !live.partialTranscript.isEmpty || (live.micLive && !live.micStaysOpen) { return .talking }
             return hud.isComposing || Presence.secondsSinceKey < Presence.typingPause ? .typing : nil
         }
+        ports.giveWay = { hud.giveWay() }
         ports.isAway = { Presence.isLocked || Presence.secondsSinceInput >= Presence.awayAfter }
         ports.isLocked = { Presence.isLocked }
         ports.submit = { [weak live] in live?.submit($0, origin: .later) }
