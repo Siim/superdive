@@ -64,6 +64,7 @@ import Testing
         Reader("SuperdiveMac/System/InstalledApps.swift", 4, .asks([
             "return withoutHidden(snapshot)?.names ?? snapshot.names", "!hidden.hides(pid: app.processIdentifier)",
         ])),
+        Reader("SuperdiveMac/System/SessionDialog.swift", 2, .local("the buttons of macOS's own question before a restart, in loginwindow and nowhere else")),
         Reader("SuperdiveMac/Later/WatchWindow.swift", 1, .asks([
             "hidden.hides(app.bundleID) || hidden.hides(pid: app.pid) { return .failure(.hidden) }", "if isHidden() { throw WatchBlind.appHidden }",
         ])),
