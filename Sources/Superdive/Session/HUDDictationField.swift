@@ -84,6 +84,8 @@ final class HUDDictationField: DictationTyping {
     }
 
     @MainActor private static func append(_ text: String, to hud: HUDModel) -> DictationInsertion {
+        // The user closed the field and dropped what was in it: these were a part of that.
+        guard hud.lateWords != .dropped else { return .empty }
         let place = DictationPlace(pid: pid, field: field, location: hud.draft.utf16.count)
         hud.draft += text
         return .inserted(DictatedPiece(text: text, place: place), appName: nil)

@@ -108,7 +108,7 @@ ElevenLabs turns your speech into text unless you choose **On-Device** in **Sett
 
 Press Type, write the request and press Return. Shift-Return adds a line. Escape clears what you typed, and Escape twice closes the field. Before Superdive acts, the app you were using comes back to the front.
 
-Nothing else takes your words or the keyboard while you type. When a task ends, its answer shows under the field, and what you send then is a new request. A review card waits until you close the field or press **Show review**; typing "no" and Return declines it. Press Type again, or **Resume**, and the field closes but keeps your words for the next time.
+Nothing else takes your words or the keyboard while you type. When a task ends, its answer shows under the field, and what you send then is a new request. A review card waits until you close the field or press **Show review**; typing "no" and Return declines it, and typing "yes" only shows it. Press Type again, or **Resume**, and the field closes but keeps your words for the next time.
 
 Typing turns the microphone off, and what you were just saying moves into the field. To go back to talking, press Talk or ⌘D: what you typed is kept. After you send or close the field, the microphone stays off until you press Talk.
 
@@ -281,7 +281,7 @@ Results of a watch come as a macOS notification. So do results of a schedule whe
 
 ## Dictating
 
-Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it, press Type or Stop, or lock the Mac before that. Superdive never dictates into password fields. With the HUD's text field open, your words go in there after what you typed, and Return ends the dictation; Return again sends it.
+Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it, press Type or Stop, or lock the Mac before that. Superdive never dictates into password fields. With the HUD's text field open, your words go in there after what you typed, and Return ends the dictation; Return again sends it, once your last words are in.
 
 Your words go in only where you said them. They go on the clipboard instead, in place of what was there, and the HUD says so, when:
 
@@ -365,7 +365,7 @@ By default a card counts down (3 to 30 seconds, 5 by default). It says "Sending 
 
 - **Touch the mouse, or press Type or Dictate,** and the countdown ends. The card stays and waits for your answer. One that comes while you type in the HUD waits until you are done.
 - **While the microphone hears someone talk**, the countdown stands still. After that you get at least 2 more seconds. This works while **Answering by voice** is on.
-- **Click, scroll or type somewhere else** and the task pauses and the card goes away. Saying "wait", locking the Mac and pausing from your phone do the same. Nothing approves the card while it is away, neither your voice nor your phone. "No" still declines it, and so does Escape if you have done nothing else since. Press **Show review** and it comes back, with the window and recipient read again, and waits for your answer.
+- **Click, scroll or type somewhere else** and the task pauses and the card goes away. Saying "wait", locking the Mac and pausing from your phone do the same. Nothing approves the card while it is away, neither your voice nor your phone. "No" still declines it, and so does Escape if you have done nothing else since and the Mac wasn't locked. Press **Show review** and it comes back, with the window and recipient read again, and waits for your answer.
 - **Dictate into the app the task works in** and the card goes away too. It comes back by itself once your words are in, unless you clicked or typed something meanwhile: then press **Show review**.
 
 A card never counts down, but waits for your answer:
@@ -403,7 +403,7 @@ Turn it off in **Settings › Answering by voice**. See [Safety](safety.md#answe
 - **Talking, typing or dictating to Superdive can pause a task for a moment**: Talk with push to talk, Type with [Keep focus](#corrections) off, and Dictate when the task works in the app you dictate into. The task goes on by itself once you have dictated, or when what you said or typed wasn't about it ("louder"), but never while you are talking or typing to Superdive again. It waits for **Resume** if you pressed Talk and said nothing, closed the field without sending, or clicked or typed elsewhere meanwhile.
 - **A bumped mouse doesn't stop the work.** After a small or brief move, Superdive lets go of the pointer, waits until the mouse is still, looks at the screen again and goes on. Keep moving, or move further, and it pauses. While it is still thinking, before it acts, moving the mouse doesn't pause it.
 - **Stop** on the HUD ends the task at any moment, also while Superdive is listening. The open mic stays on, and what you were saying is dropped.
-- **Escape twice** (within 1.0 seconds) stops from anywhere, also while Superdive is listening or while you type in the HUD. The one exception is a task of your own that works behind your windows (see [Background mode](#background-mode)). A coding agent's task stops whatever app you are in. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a draft in the HUD's field. A stop from elsewhere, such as your phone, leaves what you typed there.
+- **Escape twice** (within 1.0 seconds) stops from anywhere, also while Superdive is listening or while you type in the HUD. The one exception is a task of your own that works behind your windows (see [Background mode](#background-mode)). A coding agent's task stops whatever app you are in. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a draft in the HUD's field. A stop from elsewhere, such as your phone, leaves what you typed there. What you typed before you went on by voice is back in the field after a stop.
 - **Talk and Type never stop anything.**
 
 Superdive also pauses when the screen locks and while a password field has the keyboard. It never types into a password field.

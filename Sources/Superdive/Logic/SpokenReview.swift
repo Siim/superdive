@@ -310,9 +310,9 @@ struct SpokenReview: Equatable, Sendable {
     ]
     private static let nearlies: Set<String> = [
         "yes", "yeah", "yep", "yup", "sure", "right", "fine", "do it", "yes do it", "go", "go ahead", "go on", "go for it",
-        "yes go ahead", "continue", "proceed", "confirm", "confirm it", "accept", "allow", "approve it", "approved",
+        "yes go ahead", "continue", "proceed", "confirm", "confirm it", "accept", "allow", "allow it", "approve it", "approved",
         "yes send it", "yes post it", "yes delete it", "yes approve", "sounds good", "looks good", "looks good send it",
-        "jah", "jaa", "jep", "tee ära", "tee seda", "jätka", "lase käia", "mine edasi", "luba", "nõus", "olen nõus", "sobib",
+        "jah", "jaa", "jep", "tee ära", "tee seda", "jätka", "lase käia", "mine edasi", "luba", "luba see", "nõus", "olen nõus", "sobib",
         "olgu", "hästi", "jah saada", "jah saada ära", "jah kustuta", "jah kinnita", "kinnitan",
     ]
 

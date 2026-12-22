@@ -42,22 +42,29 @@ enum SpokenReviewAnswer: Equatable, Sendable {
         "please", "now", "thanks", "superdive", "superdrive",
         "palun", "kohe", "aitäh",
     ]
-    private static let approvals: Set<String> = [
-        "approve", "yes approve", "approve it", "approve that", "approve step", "approve review",
-        "kinnita", "jah kinnita", "kinnita see", "kinnita ära",
-    ]
+    /// "Approve" and "kinnita", with a yes in front or what is approved after them. Anything more is another sentence.
+    private static let approvals: Set<String> = {
+        let english = ["", "it", "that", "this", "this one", "step", "the step", "review", "the review", "card", "the card"]
+        let estonian = ["", "see", "seda", "ära", "see ära", "samm", "kaart"]
+        func phrases(_ yeses: [String], _ verb: String, _ ends: [String]) -> [String] {
+            yeses.flatMap { yes in ends.map { [yes, verb, $0].filter { !$0.isEmpty }.joined(separator: " ") } }
+        }
+        return Set(phrases(["", "yes", "yeah"], "approve", english) + phrases(["", "jah", "jaa"], "kinnita", estonian))
+    }()
     private static let declines: Set<String> = [
         "decline", "no decline", "decline it", "decline that", "decline step", "decline review", "reject", "reject it", "deny",
         "don't approve", "dont approve", "do not approve", "don't approve it", "dont approve it", "do not approve it",
         "keeldu", "ei kinnita", "ära kinnita", "ära kinnita seda",
     ]
     private static let noes: Set<String> = [
-        "cancel", "no", "no no", "nope", "don't", "dont", "do not",
-        "ei", "ei ei", "tühista", "ära tee", "ära luba",
+        "cancel", "no", "no no", "nope", "don't", "dont", "do not", "no don't", "no dont", "don't do it", "dont do it",
+        "not", "not yet", "no thank you", "no way",
+        "ei", "ei ei", "tühista", "ära tee", "ära luba", "ei taha", "mitte praegu", "mitte veel", "pole vaja", "jäta ära",
     ]
     private static let yeses: Set<String> = [
         "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "confirm it", "allow", "allow it", "go ahead",
         "yes go ahead", "do it", "yes do it", "proceed", "accept", "approved",
+        "kiida heaks", "jah kiida heaks",
         "jah", "jaa", "jep", "okei", "luba", "jah luba", "nõus", "olen nõus", "sobib", "jah sobib", "olgu", "tee ära", "kinnitan",
     ]
 }

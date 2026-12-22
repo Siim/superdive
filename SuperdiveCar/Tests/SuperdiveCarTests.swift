@@ -706,6 +706,19 @@ struct SuperdiveCarTests {
         #expect(rig.controller.macStatus?.pendingReview?.id == "a-1", "the card still waits")
     }
 
+    /// A command that names no thread is for the one it was said to, not for the default or the busiest one.
+    @Test func aCommandToAThreadIsForThatThread() async throws {
+        let rig = try await PairedRig()
+        defer { rig.end() }
+        await rig.controller.submitCommand("Tell T3 Code to run the tests", targetThreadID: "idle", forceTarget: .t3Code)
+        await rig.controller.submitCommand("Stop T3 Code", targetThreadID: "idle", forceTarget: .t3Code)
+        #expect(rig.threads == ["idle: run the tests", "stop: idle"])
+        // One that names a thread goes there, from wherever it is said.
+        await rig.controller.submitCommand("Stop T3 thread Audio", targetThreadID: "idle", forceTarget: .t3Code)
+        #expect(rig.threads.last == "stop: busy")
+        #expect(rig.macAnswers.isEmpty && rig.macCommands.isEmpty)
+    }
+
     /// "Stop" to a thread stops that one, not the Mac's task nor another thread.
     @Test func stopToAThreadStopsThatThread() async throws {
         let rig = try await PairedRig()
@@ -731,6 +744,8 @@ struct SuperdiveCarTests {
     }
 
     @Test(arguments: [("approve", RemoteControlAction.approve), ("Superdive, approve it please", .approve), ("Kinnita.", .approve),
+                      ("Yes, approve it.", .approve), ("approve this one", .approve), ("Jah, kinnita see ära!", .approve),
+                      ("not now", .decline), ("No, don't.", .decline), ("ei, aitäh", .decline), ("mitte praegu", .decline),
                       ("palun kinnita", .approve), ("no", .decline), ("don't approve", .decline), ("ära kinnita", .decline), ("Ei!", .decline)])
     func wordsWithNoTargetAnswerTheCard(words: String, action: RemoteControlAction) async throws {
         let rig = try await PairedRig()
@@ -741,7 +756,7 @@ struct SuperdiveCarTests {
     }
 
     /// A yes that isn't "approve" does nothing, on the Mac or anywhere, and the phone says what does.
-    @Test(arguments: ["yes", "Go ahead.", "ok", "allow", "proceed", "confirm", "approve?", "jah", "luba", "nõus", "sobib"])
+    @Test(arguments: ["yes", "Go ahead.", "ok", "allow", "proceed", "confirm", "approve?", "jah", "luba", "nõus", "sobib", "kiida heaks"])
     func yesApprovesNothing(words: String) async throws {
         let rig = try await PairedRig()
         defer { rig.end() }

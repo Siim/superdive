@@ -435,7 +435,11 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var drivesPilot = false
     private var canPause: Bool { runner != nil && !stopping && drivesPilot }
     /// Paused only while the user says or types what should change (`pauseToCorrect`).
-    @ObservationIgnored private var pausedToCorrect = false
+    @ObservationIgnored private var pausedToCorrect = false {
+        didSet { if !pausedToCorrect, carriesOnOnceQuiet { carriesOnOnceQuiet = false } }
+    }
+    /// It was to go on just as the open mic heard someone: it does once that has turned out not to be for Superdive.
+    private var carriesOnOnceQuiet = false
     /// Since when. What the user does elsewhere after that makes the pause theirs (`carryOn`).
     @ObservationIgnored private var pausedToCorrectAt = ContinuousClock.now
     /// What committed sentences do to the task (`SpokenRouter`): the addressee checks, typing carried into voice (G16),
@@ -700,7 +704,7 @@ final class LiveSessionController: SessionController {
                 return self.finishDictationRun(problem: nil)
             }
             // A draft carried into voice that no sentence took goes back to the text field (Stop, mute and the screen
-            // locking have dropped it already), and so does a request that wasn't heard to its end: half of it mustn't run.
+            // locking have given it back already), and so does a request that wasn't heard to its end: half of it mustn't run.
             let draft = VoiceRouting.join(self.voice.sessionEnded() ?? "", unsent)
             if !draft.isEmpty { self.onDraftReturned?(draft) }
             // The task a dictation held up goes on once its words are in (`finishDictationRun`).
@@ -742,6 +746,11 @@ final class LiveSessionController: SessionController {
         trackUserApp()
         wireSpeakerCallback()
         observeSubtitleAndVoicePreferences()
+        observeChanges { [weak self] in
+            // The first is asked first: only then does each word heard matter here.
+            guard let self, self.carriesOnOnceQuiet, !self.openMicHearsUser else { return }
+            self.carryOn()
+        }
     }
 
     /// Wires takeover to the HUD (and active overlay dismiss button) and follows the computer-audio toggle. Warming Jev,
@@ -835,7 +844,7 @@ final class LiveSessionController: SessionController {
         }
         if handleHiddenApps(text, saidAloud: voiceServiceHeard(origin)) { return carryOn() }
         if takeLater(text, origin: origin) { return carryOn() }
-        if declinesUnseenCard(text, origin: origin) { return }
+        if answersUnseenCard(text, origin: origin) { return }
         if let t3Command = T3CodeVoiceCommand.parse(text) {
             if runner == nil || stopping {
                 handleT3CodeCommand(t3Command, requested: text, origin: origin)
@@ -1058,6 +1067,15 @@ final class LiveSessionController: SessionController {
         startTask(command, corrections: [], origin: .openMic, replacing: nil, sessionKind: .appVoice)
     }
 
+    enum MissedCorrection: Equatable { case restart, newRequest, drop }
+
+    /// What becomes of a correction the run didn't take. The task may have ended just as the user sent it: what they wrote
+    /// is a request of its own then, and not lost. After Stop, or once a newer task runs, nothing comes of it.
+    nonisolated static func missedCorrection(sameRun: Bool, taskIsOver: Bool, stoppedSince: Bool) -> MissedCorrection {
+        if sameRun { return .restart }
+        return taskIsOver && !stoppedSince ? .newRequest : .drop
+    }
+
     /// Applies `text` as a live steering correction at the next step boundary without pausing the task or restarting
     /// the runner. Falls back to `correct(text, origin: origin, staysPaused: false)` if `Pilot.steer` returns false
     /// (e.g. task still in `prepare()`, paused, or waiting on a review card). `checksRepeat` false: a nudge, whose text
@@ -1067,7 +1085,7 @@ final class LiveSessionController: SessionController {
         guard let engine, canPause, request != nil else {
             return correct(text, origin: origin, staysPaused: false, checksRepeat: checksRepeat)
         }
-        let currentRunner = runner
+        let currentRunner = runner, task = tasksStarted, said = ContinuousClock.now
         let pilot = engine.pilot
         let index = corrections.count
         corrections.append(text)
@@ -1079,7 +1097,14 @@ final class LiveSessionController: SessionController {
             await prior?.value
             let steered = await pilot.steer(text, origin: origin)
             guard !steered else { return }
-            guard self.runner == currentRunner, !self.stopping else { return }
+            // A nudge is Superdive's own words: with no task left there is nothing to nudge.
+            switch Self.missedCorrection(sameRun: self.runner == currentRunner && !self.stopping,
+                                         taskIsOver: checksRepeat && self.runner == nil && self.tasksStarted == task,
+                                         stoppedSince: self.lastStopAt.map { $0 >= said } ?? false) {
+            case .restart: break
+            case .newRequest: return self.submit(text, origin: origin)
+            case .drop: return
+            }
             if self.corrections.count > index, self.corrections[index] == text {
                 self.corrections.remove(at: index)
             }
@@ -1259,7 +1284,7 @@ final class LiveSessionController: SessionController {
         voice.carry(draft)
     }
 
-    /// The microphone goes before anything was said to go with what the user had typed: that is the text field's again.
+    /// The voice session goes before anything was said to go with what the user had typed: that is the text field's again.
     private func giveBackTyping() {
         let typed = voice.takeDraft()
         if !typed.isEmpty { onDraftReturned?(typed) }
@@ -1317,7 +1342,8 @@ final class LiveSessionController: SessionController {
         syncStopWatch()
         if !composing, let open = opensOnceTyped {
             opensOnceTyped = nil
-            open()
+            // Not over what they have just sent, which needs their app in front: missing the same, it says so itself.
+            if runner == nil { open() }
         }
     }
 
@@ -1335,7 +1361,9 @@ final class LiveSessionController: SessionController {
         stopSpeaking()
         clearListeningSubtitle()
         // The open mic stays open through Stop when there is a task to stop: Stop is for the task. What was being said
-        // goes either way, and so do sentences still being checked: nothing said before Stop acts after it.
+        // goes either way, and so do sentences still being checked: nothing said before Stop acts after it. What they had
+        // typed is the text field's again.
+        giveBackTyping()
         voice.stopPressed()
         let wasPlanningAhead = planningAhead
         dropUnusedPlanAhead()
@@ -3556,6 +3584,8 @@ final class LiveSessionController: SessionController {
             // After Stop there is nothing more to say, and a new dictation has the HUD.
             guard let self, self.dictationDrops == drops, !self.listener.dictating else { return }
             self.isFinishingDictation = false
+            // Last, once the HUD has what is said below: it may send what the words went into.
+            defer { self.hud?.dictationIsOver(whole: problem == nil && tally.notTaken.isEmpty) }
             // Asked only now: muting, talking or typing meanwhile has settled it.
             let owesOpenMic = self.dictationOwesOpenMic
             self.dictationOwesOpenMic = false
@@ -3604,6 +3634,7 @@ final class LiveSessionController: SessionController {
         dictationDrops += 1
         dictationOwesOpenMic = false
         isFinishingDictation = false
+        hud?.dictationDropped()
         dictationWorking = nil
         let dictation = dictation!
         dictationInsertTask = Task {
@@ -4134,7 +4165,11 @@ final class LiveSessionController: SessionController {
     /// Not while they are at it still or again (`userIsAtIt`): the pause is then for that, and ends with it. Nor once they
     /// have clicked or typed elsewhere meanwhile: the Mac is theirs then, until Resume.
     private func carryOn() {
-        guard pausedToCorrect, !userIsAtIt else { return }
+        guard pausedToCorrect else { return }
+        // Heard by the open mic, it may be for someone else: then nothing more comes of it that would let the task go on.
+        let hearsSomeone = openMicHearsUser
+        if carriesOnOnceQuiet != hearsSomeone { carriesOnOnceQuiet = hearsSomeone }
+        guard !userIsAtIt else { return }
         if let acted = monitor.actedElsewhereAt, acted > pausedToCorrectAt { return }
         resume(byUser: true, keepsNotice: true)
     }
@@ -4500,21 +4535,29 @@ extension LiveSessionController: SpokenRouterHost {
     private var cardIsAway: Bool { reviewHeld && review.map { gate.isPending(request: $0.number) } == true }
 
     /// Not for a task behind the user's windows, nor one that is carried out without the screen: what they do in their own
-    /// apps isn't watched then.
+    /// apps isn't watched then. Nor once the Mac was locked: they come back to something else.
     var escapeDeclinesAwayCard: Bool {
-        guard cardIsAway, !steppedAwayFromReview, !taskAppIsBehind, !monitor.escapeOnly else { return false }
+        guard cardIsAway, !steppedAwayFromReview, !pausedByLock, !taskAppIsBehind, !monitor.escapeOnly else { return false }
         return monitor.actedElsewhereAt.map { $0 <= reviewHeldAt } ?? true
     }
 
-    /// "No" while a card waits that isn't on screen: a pause has put it away, or it waited for the user to finish typing. It
-    /// declines the step, as it does on screen, and isn't a change of plan. By the open mic it gets here only once it was
-    /// taken as said to Superdive, as any sentence is. False for all other words, and with no such card.
-    private func declinesUnseenCard(_ words: String, origin: RequestOrigin) -> Bool {
-        guard !origin.alwaysAsks, let number = reviewRequest, gate.isPending(request: number), reviewHeld || origin == .typed,
-              SpokenControl.parse(words) == nil, SpokenReview.refuses(words) else { return false }
+    /// An answer to a card that waits without the user seeing it here: a pause has put it away, it waited for them to finish
+    /// typing, or they are at their phone. "No" declines the step, as it does on screen. A yes approves nothing. Neither is a
+    /// change of plan, which would take the card away. By the open mic it gets here only once it was taken as said to
+    /// Superdive, as any sentence is. False for all other words, and with no such card.
+    private func answersUnseenCard(_ words: String, origin: RequestOrigin) -> Bool {
+        guard !origin.alwaysAsks, let number = reviewRequest, gate.isPending(request: number),
+              reviewHeld || origin == .typed || origin == .cli, SpokenControl.parse(words) == nil else { return false }
+        switch SpokenReview.reading(of: words, verb: hud?.spokenReview?.verb ?? .other) {
+        case .refusal:
+            if let hud, hud.activeReview != nil { hud.answer(false) } else { answerConfirm(false) }
+        case .approval, .nearly:
+            show(reviewHeld ? HUDCopy.yesWhileAway : HUDCopy.typedYes)
+        case .against, .other:
+            return false
+        }
         dropUnusedPlanAhead()
         clearListeningSubtitle()
-        if let hud, hud.activeReview != nil { hud.answer(false) } else { answerConfirm(false) }
         return true
     }
 
@@ -4550,6 +4593,8 @@ extension LiveSessionController: SpokenRouterHost {
 
     func answerReview(_ approved: Bool, request: Int) {
         guard let hud, spokenReview?.request == request else { return }
+        // Behind the text field nobody has seen it yet.
+        if approved, hud.cardWaitsBehindField { return show(HUDCopy.yesWhileAway) }
         hud.answer(approved)
         // A card that came up while the task was paused for these very words.
         if approved { carryOn() }
@@ -4602,7 +4647,7 @@ extension LiveSessionController: SpokenRouterHost {
         if case .newTask = run {} else if takeLater(run.words, origin: origin) {
             if plannedAhead, runner == nil { abandonPlanAhead() }
             return carryOn(after: run)
-        } else if declinesUnseenCard(run.words, origin: origin) {
+        } else if answersUnseenCard(run.words, origin: origin) {
             return
         }
         switch run {

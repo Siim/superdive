@@ -150,6 +150,7 @@ private actor SilentScribe: SpeechSession {
     private let continuation: AsyncStream<TranscriptEvent>.Continuation
     init() { (events, continuation) = AsyncStream.makeStream(of: TranscriptEvent.self) }
     nonisolated func hear(_ sentence: String) { continuation.yield(.committed(sentence)) }
+    nonisolated func begin(_ words: String) { continuation.yield(.partial(words)) }
     func connect() async throws { continuation.yield(.started) }
     func send(pcm: Data) {}
     func commit() {}
@@ -643,6 +644,24 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(!rig.session.taskPaused)
     }
 
+    /// Someone in the room talks as the last words go in, and not to Superdive: the task waits only until that is clear.
+    @Test func aDictationThatEndsWhileOthersTalkLetsTheTaskGoOnAfterThem() async throws {
+        let rig = try await dictated()
+        defer { rig.end() }
+        rig.settings.app.voiceMode = .openMic
+        let before = rig.scribes.get().count
+        rig.session.startListening()
+        #expect(await Starved.eventually { rig.scribes.get().count > before })
+        try await Task.sleep(for: .milliseconds(40))
+        rig.scribes.get().last?.begin("so I told her")
+        #expect(await Starved.eventually { rig.session.partialTranscript == "so I told her" })
+        try await wordsAreIn(rig)
+        #expect(rig.session.taskPaused)
+        rig.scribes.get().last?.hear("So I told her that it was late.")
+        #expect(await Starved.eventually { !rig.session.taskPaused })
+        #expect(rig.session.request == folder && rig.session.micLive)
+    }
+
     /// Said while the words are on their way, what isn't about the task neither lets it go on nor takes its going on away.
     @Test func whatIsSaidMeanwhileWaitsForTheWordsToo() async throws {
         let rig = try await dictated()
@@ -762,7 +781,109 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(opened == 1)
     }
 
+    /// Nobody has seen the card yet, so nothing said approves it: the microphone can be on while the field is open.
+    @Test func aCardBehindTheFieldIsNotApprovedByVoice() async throws {
+        let rig = try CardRig()
+        defer { rig.end() }
+        rig.session.submit(folder)
+        rig.hud.beginComposing()
+        rig.hud.draft = "and then"
+        #expect(await Starved.eventually { rig.hud.isTaskActive })
+        rig.session.setHUDFocused(false)
+        #expect(await Starved.eventually { rig.hud.cardWaitsBehindField })
+        let card = try #require(rig.session.reviewRequest)
+        rig.session.answerReview(true, request: card)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(rig.session.reviewRequest == card && rig.mac.done.isEmpty && rig.hud.cardWaitsBehindField)
+        rig.hud.showWaitingReview()
+        await rig.expectBackAndApprove(card)
+    }
+
+    /// "Waiting for your answer", says the strip over the field. A yes typed there approves nothing, and isn't a change of
+    /// plan either: the card shows, and waits for the click.
+    @Test(arguments: ["yes", "jah", "Approve.", "allow it", "luba see", "ok"]) func aTypedYesShowsTheCard(words: String) async throws {
+        let rig = try CardRig()
+        defer { rig.end() }
+        rig.session.submit(folder)
+        rig.hud.beginComposing()
+        #expect(await Starved.eventually { rig.hud.isTaskActive })
+        rig.session.setHUDFocused(false)
+        #expect(await Starved.eventually { rig.hud.cardWaitsBehindField })
+        let card = try #require(rig.session.reviewRequest)
+        rig.hud.draft = words
+        rig.hud.submitDraft()
+        await rig.expectBackAndApprove(card)
+    }
+
+    /// Return as the task ends: the run no longer takes it for a correction, and it is a request of its own. Not after Stop,
+    /// and not once another task runs.
+    @Test func whatIsSentAsTheTaskEndsIsNotLost() {
+        typealias Session = LiveSessionController
+        #expect(Session.missedCorrection(sameRun: true, taskIsOver: false, stoppedSince: false) == .restart)
+        #expect(Session.missedCorrection(sameRun: false, taskIsOver: true, stoppedSince: false) == .newRequest)
+        #expect(Session.missedCorrection(sameRun: false, taskIsOver: true, stoppedSince: true) == .drop)
+        #expect(Session.missedCorrection(sameRun: false, taskIsOver: false, stoppedSince: false) == .drop)
+    }
+
+    /// Stop is for the task: what they typed and took along into voice is the field's again.
+    @Test func stopGivesTheTypedWordsBack() async throws {
+        let rig = try CardRig(hiding: [], keys: ["ELEVENLABS_API_KEY": "test-only"])
+        defer { rig.end() }
+        rig.settings.app.voiceMode = .pushToTalk
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && rig.hud.isTaskActive })
+        rig.hud.beginComposing()
+        rig.hud.draft = "no, the other"
+        rig.hud.talkPressed()
+        #expect(rig.session.micLive && rig.hud.draft.isEmpty)
+        try rig.hud.control(fromPhone: RemoteControlRequest(action: .stop))
+        #expect(rig.hud.draft == "no, the other" && !rig.session.micLive)
+    }
+
+    /// The window would take the front from the task they just asked for, which needs their app there.
+    @Test func noWindowOpensOverWhatTheySend() async throws {
+        let rig = try CardRig(hiding: [])
+        defer { rig.end() }
+        var opened = 0
+        rig.session.onNeedsSetup = { opened += 1 }
+        rig.hud.beginComposing()
+        rig.hud.draft = ownTask
+        rig.session.submit("click Save", origin: .cli)
+        #expect(await Starved.eventually { rig.hud.outcome != nil && !rig.session.hasTask })
+        rig.hud.submitDraft()
+        #expect(await Starved.eventually { rig.session.request == ownTask && !rig.session.hasTask })
+        #expect(opened == 0)
+    }
+
     // MARK: No to a card that is away
+
+    /// From the phone the card may be on screen here, and a no is a no however it is put.
+    @Test(arguments: ["not now", "no thank you", "ära ava", "mitte praegu"]) func noFromThePhoneDeclines(words: String) async throws {
+        let rig = try CardRig()
+        defer { rig.end() }
+        _ = try await rig.card()
+        rig.session.submit(words, origin: .cli)
+        #expect(await rig.declined())
+    }
+
+    /// A yes to a card that is away approves nothing, and leaves the card where it is.
+    @Test(arguments: ["yes", "Kinnita.", "approve it", "sure"]) func yesLeavesACardThatIsAway(words: String) async throws {
+        for origin in [RequestOrigin.pushToTalk, .typed, .cli] {
+            let rig = try CardRig()
+            defer { rig.end() }
+            let card = try await rig.card()
+            rig.session.pauseTask()
+            await rig.expectAway(card)
+            if origin == .pushToTalk {
+                rig.session.runSpoken(.correct(words), origin: origin)
+            } else {
+                rig.session.submit(words, origin: origin)
+            }
+            await rig.expectAway(card)
+            #expect(rig.session.request == folder, "\(origin)")
+        }
+    }
 
     @Test(arguments: ["No.", "Ei!", "not now", "no, don't", "mitte praegu", "Superdive, no", "don't do it"])
     func noDeclinesACardThatIsAway(sentence: String) async throws {
@@ -812,14 +933,15 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(await rig.declined())
     }
 
-    /// Once they have clicked or typed elsewhere, or when the task works behind their windows, Escape is that app's.
-    @Test(arguments: ["clicked", "typed", "behind"]) func escapeMeantForAnotherAppLeavesTheCard(why: String) async throws {
+    /// Once they have clicked or typed elsewhere, come back to a locked Mac, or when the task works behind their windows,
+    /// Escape is that app's.
+    @Test(arguments: ["clicked", "typed", "behind", "locked"]) func escapeMeantForAnotherAppLeavesTheCard(why: String) async throws {
         let rig = try CardRig()
         defer { rig.end() }
         let card = try await rig.card()
         rig.session.monitor.stop()
         if why == "behind" { await rig.session.forward(behind(try dock)) }
-        rig.session.pauseTask()
+        if why == "locked" { rig.session.screenLock.onLock() } else { rig.session.pauseTask() }
         await rig.expectAway(card)
         rig.session.monitor.escapeOnly = false
         switch why {

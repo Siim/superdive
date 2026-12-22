@@ -528,7 +528,11 @@ public final class CarAppController {
             }
         }
         if let command = T3CodeVoiceCommand.parse(text) {
-            return await handleT3VoiceCommand(command, prompt: text, source: source)
+            // "Tell T3 Code to run the tests" names no thread: it is for the new one here, or for `threadID`.
+            if inNewThread, case .sendToThread(nil, let message) = command {
+                return await createT3ThreadInternal(prompt: message, projectID: nil, source: source)
+            }
+            return await handleT3VoiceCommand(command, prompt: text, threadID: threadID, source: source)
         }
         if inNewThread {
             return await createT3ThreadInternal(prompt: text, projectID: nil, source: source)
@@ -1347,9 +1351,11 @@ public final class CarAppController {
         }
     }
 
+    /// `threadID`: the thread the user was talking to. A command that names no thread is for that one, not the default.
     private func handleT3VoiceCommand(
         _ command: T3CodeVoiceCommand,
         prompt: String,
+        threadID: String? = nil,
         source: String
     ) async -> String {
         guard let credentials = resolveT3Credentials() else {
@@ -1379,18 +1385,20 @@ public final class CarAppController {
             t3Connected = true
             t3Error = nil
 
+            func thread(_ target: String?, preferActive: Bool) -> T3CodeThread? {
+                if target == nil, let threadID, let addressed = snapshot.threads.first(where: { $0.id == threadID }) {
+                    return addressed
+                }
+                return Self.resolveT3Thread(named: target, in: snapshot, settings: settings.t3Code, preferActive: preferActive)
+            }
+
             let reply: String
             switch command {
             case .listThreads:
                 reply = Self.formatT3ThreadList(snapshot)
 
             case .sendToThread(let target, let message):
-                guard let thread = Self.resolveT3Thread(
-                    named: target,
-                    in: snapshot,
-                    settings: settings.t3Code,
-                    preferActive: false
-                ) else {
+                guard let thread = thread(target, preferActive: false) else {
                     if let target, !target.isEmpty {
                         reply = "Couldn't find a T3 Code thread matching \"\(target)\"."
                     } else {
@@ -1435,12 +1443,7 @@ public final class CarAppController {
                 reply = "Started a new T3 Code thread in \(project.name)."
 
             case .interruptThread(let target):
-                guard let thread = Self.resolveT3Thread(
-                    named: target,
-                    in: snapshot,
-                    settings: settings.t3Code,
-                    preferActive: true
-                ) else {
+                guard let thread = thread(target, preferActive: true) else {
                     if let target, !target.isEmpty {
                         reply = "Couldn't find a T3 Code thread matching \"\(target)\"."
                     } else {
@@ -1474,12 +1477,7 @@ public final class CarAppController {
                 reply = "Opened T3 Code thread \(thread.title)."
 
             case .threadStatus(let target):
-                guard let thread = Self.resolveT3Thread(
-                    named: target,
-                    in: snapshot,
-                    settings: settings.t3Code,
-                    preferActive: false
-                ) else {
+                guard let thread = thread(target, preferActive: false) else {
                     if let target, !target.isEmpty {
                         reply = "Couldn't find a T3 Code thread matching \"\(target)\"."
                     } else {

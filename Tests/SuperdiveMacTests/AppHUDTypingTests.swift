@@ -183,6 +183,61 @@ import struct SuperdiveCore.Step
         #expect(await Starved.eventually { session.calls.last == "submit and send it to" })
     }
 
+    /// A dictation into the field failed, which leaves no request to run again: it is dictated again. The microphone of a
+    /// request would open under the field, which push to talk hides while it still has the keyboard.
+    @Test func tryAgainUnderTheFieldDictatesAgain() async {
+        hud.settings.app.voiceMode = .pushToTalk
+        hud.beginComposing()
+        hud.draft = "and send it to"
+        apply(.state(.idle), .state(.failed), .outcome(.failed("ElevenLabs didn't answer, so nothing was typed. Try it again.")))
+        #expect(hud.card == .failure)
+        hud.tryAgain()
+        #expect(session.calls == ["startDictation"])
+        #expect(await isUntouched())
+    }
+
+    // MARK: The microphone and the card
+
+    /// Words the open mic hears show over a task, but not over the field: it would go from under the user's typing.
+    @Test func wordsHeardMeanwhileDoNotHideTheField() {
+        typeOverATask()
+        session.micLive = true
+        session.micStaysOpen = true
+        session.partialTranscript = "so I told her"
+        #expect(hud.phase == .acting && hud.card == .plan)
+        session.reviewRequest = 1
+        apply(.confirm(send), .state(.confirming))
+        #expect(hud.phase == .waiting && hud.cardWaitsBehindField)
+    }
+
+    /// The open mic's button beside the correction field is Talk then: the field closes and its words go along.
+    @Test func theMicrophoneButtonTakesTheFieldAlong() {
+        hud.settings.app.voiceMode = .openMic
+        typeOverATask()
+        hud.toggleMute()
+        #expect(!hud.isComposing && session.calls == ["carry and send it to", "startListening"])
+        hud.toggleMute()
+        hud.toggleMute()
+        #expect(session.calls.suffix(2) == ["mute", "unmute"])
+    }
+
+    /// The card is there though the strip shows a push to talk or a dictation: opened over it, the field would hide it.
+    @Test(arguments: [false, true]) func theFieldDoesNotOpenOverACardWhileTheMicrophoneIsOn(dictates: Bool) {
+        hud.settings.app.voiceReviews = false
+        session.hasTask = true
+        session.reviewRequest = 1
+        session.confirmMode = .countdown(.seconds(30))
+        apply(.state(.routing), .state(.acting), .confirm(send), .state(.confirming))
+        session.micLive = true
+        session.isDictating = dictates
+        #expect(hud.phase == .listening && hud.countdown != nil)
+        hud.beginComposing()
+        #expect(!hud.isComposing)
+        session.micLive = false
+        session.isDictating = false
+        #expect(hud.phase == .needsYou)
+    }
+
     // MARK: The caret
 
     /// The strip's field and the card's change places as a task ends under them.

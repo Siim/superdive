@@ -479,7 +479,7 @@ struct MuteButton: View {
         let live = model.session.micLive
         HUDIconButton(systemName: live ? "mic.fill" : "mic.slash", label: live ? "Mute the microphone" : "Unmute the microphone",
                       active: live) {
-            model.session.setMicMuted(live)
+            model.toggleMute()
         }
     }
 }

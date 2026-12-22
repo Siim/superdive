@@ -48,6 +48,7 @@ final class HUDTestSession: SessionController {
     var escapeDeclinesAwayCard = false
     var taskShownHiddenApp: Int?
     var isDictating = false
+    var isFinishingDictation = false
     var hearsSpeech = false
     var pauseReason: String?
     var frontApp: String?
