@@ -58,6 +58,7 @@ struct SettingsView: View {
             listeningSection
             voiceRepliesSection
             soundTriggersSection
+            WebSitesSettingsSection(sites: $settings.app.webSites)
             onScreenTextSection
             shortcutsSection
             appSection
