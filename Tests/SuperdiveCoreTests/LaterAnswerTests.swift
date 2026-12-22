@@ -15,7 +15,7 @@ import Testing
         "Ei, ära tee.", "ei ära tee", "ära tee seda", "ei, ära tee seda", "jäta täna vahele", "jäta see täna vahele", "mitte täna", "mitte seekord", "jäta ära", "ei tee", "ma ei taha", "ei taha", "tühista see",
         "ära käivita seda", "ei, mul on koosolek", "ära tee täna",
         "Don't! Stop!", "No, don't, stop.", "stop, not today", "don't start it, skip it", "don't start it skip it", "no, I'll do it myself", "ära, jäta vahele", "ära tee jäta vahele", "ära alusta, jäta ära",
-        "jäta täna ära", "ei täna", "täna ei", "ma ei jõua täna",
+        "jäta täna ära", "ei täna", "täna ei", "ma ei jõua täna", "tänan, ei ole vaja", "pole vaja, tänan", "täna pole vaja", "seda pole vaja", "not needed", "not needed today", "no need today", "no need for it", "no need for that", "peatu", "jäta järele",
     ])
     func skips(text: String) { #expect(answer(text) == .skip, "\(text): \(String(describing: answer(text)))") }
 
@@ -27,7 +27,7 @@ import Testing
         "oota", "oota hetk", "Superdive, oota", "ei praegu", "Mitte praegu", "praegu ei", "praegu mitte", "ära praegu tee", "ära tee praegu", "ära veel alusta", "mitte veel", "Hiljem.", "tee hiljem", "tee seda hiljem",
         "not now, I'll do it myself", "stop, not now", "wait a few minutes", "oota paar minutit", "I'm busy", "I can't right now", "not a good time", "hold off", "wait a bit", "wait a little longer", "give me a moment",
         "oota natuke", "oota veel natuke", "anna mulle natuke aega", "oota, mitte praegu", "jäta praegu vahele", "praegu ei saa", "ma ei saa praegu", "praegu ei sobi", "mul pole aega", "praegu pole aega", "teeme hiljem",
-        "veidi hiljem", "ei, hiljem", "mitte praegu, mul on koosolek", "lükka edasi", "lükka see edasi", "ma ei taha praegu", "võib-olla hiljem", "mitte nüüd", "ei, mitte praegu", "jäta hiljemaks",
+        "veidi hiljem", "ei, hiljem", "mitte praegu, mul on koosolek", "lükka edasi", "lükka see edasi", "ma ei taha praegu", "võib-olla hiljem", "mitte nüüd", "ei, mitte praegu", "jäta hiljemaks", "praegu pole vaja", "ei ole praegu vaja", "praegu ei ole vaja", "not needed now", "no need right now",
     ])
     func putsOff(text: String) { #expect(answer(text) == .later(until: nil), "\(text): \(String(describing: answer(text)))") }
 
@@ -49,7 +49,7 @@ import Testing
 
     /// "Don't skip it" is the opposite of "skip it".
     @Test(arguments: ["start now", "Do it now.", "go", "Superdive, start now", "alusta kohe", "tee kohe", "start it", "run it now", "käivita kohe",
-                      "don't skip it", "Don't stop.", "no, don't cancel it", "never skip", "don't wait", "ära jäta vahele", "ära tühista", "ära peata seda", "ära oota"])
+                      "don't skip it", "Don't stop.", "no, don't cancel it", "never skip", "don't wait", "ära jäta vahele", "ära tühista", "ära peata seda", "ära peatu", "ära oota"])
     func starts(text: String) { #expect(answer(text) == .start, "\(text)") }
 
     /// Anything more than an answer is a request.
@@ -61,8 +61,8 @@ import Testing
         "ära kustuta seda", "lõpeta jälgimine", "yes", "open Notes", "no one called", "what's scheduled", "not bad",
         "no, I want you to open Mail", "in an hour", "tomorrow", "homme", "not tomorrow", "in an hour open Mail", "not now, open Mail instead", "what's on right now", "not today's report", "edasi", "do it", "do that again",
         "don't I have a meeting now?", "remind me later to call mum", "tuleta hiljem meelde", "mitte see", "ei see", "ära unusta piima", "stop at five past nine and go", "today", "time", "just that one", "no, the other one", "ei, teine",
-        "don't stop the music", "wait for the page", "give me the weather", "I'm in a meeting", "jäta tuled põlema", "oota kuni valmis", "on tomorrow", "mitte homme",
-        "don't start the timer", "it's not now", "write it later in Notes", "jäta uks lahti", "ära ava Mail'i", "mis praegu on",
+        "don't stop the music", "wait for the page", "wait for me", "hold me", "oota mind", "give me the weather", "I'm in a meeting", "jäta tuled põlema", "oota kuni valmis", "on tomorrow", "mitte homme",
+        "don't start the timer", "it's not now", "write it later in Notes", "jäta uks lahti", "ära ava Mail'i", "mis praegu on", "mul on seda vaja", "vaja", "I need it now", "ei ole vaja piima", "need to go",
     ])
     func othersAreRequests(text: String) { #expect(answer(text) == nil, "\(text): \(String(describing: answer(text)))") }
 }

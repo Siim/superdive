@@ -30,13 +30,23 @@ public enum LaterAnswer: Sendable, Equatable {
         }
     }
 
+    /// "I'm busy", "pole aega": as likely said to somebody in the room. Without the name, whom it was meant for is asked first,
+    /// as for any sentence.
+    public static func mayBeForOthers(_ text: String) -> Bool {
+        busy.contains(LaterWords(text).keys.filter { !courtesies.contains($0) }.joined(separator: " "))
+    }
+
     private static func read(_ words: ArraySlice<String>, now: Date, calendar: Calendar) -> LaterAnswer? {
         guard words.count > 0, words.count <= 14 else { return nil }
         let said = words.joined(separator: " ")
         if starts.contains(said) { return .start }
         // "Wait ten minutes" says for how long; "wait a bit" and "anna mulle natuke aega" don't.
-        let isABit = words.contains(where: aBit.contains) && words.contains(where: ["give", "anna"].contains) || words.contains(where: ["wait", "hold", "hang", "oota", "hoia"].contains)
-        if busy.contains(said) || isABit && words.allSatisfy({ waits.contains($0) || aBit.contains($0) || ["a", "more", "longer", "aega", "praegu"].contains($0) }) { return .later(until: nil) }
+        // "Wait for me" is for somebody else.
+        let saysABit = words.contains(where: aBit.contains), waiting: Set<String> = ["wait", "hold", "hang", "oota", "hoia"], giving: Set<String> = ["for", "it", "give", "me", "anna", "mulle"]
+        let isToWait = words.contains(where: waiting.contains) || saysABit && words.contains(where: ["give", "anna"].contains)
+        if busy.contains(said) || isToWait && words.allSatisfy({ word in
+            waiting.contains(word) || aBit.contains(word) || ["on", "off", "a", "more", "longer", "veel", "aega", "praegu"].contains(word) || saysABit && giving.contains(word)
+        }) { return .later(until: nil) }
         // "I don't want it now", "ma ei taha"
         let isMine = words.count > 1 && ["i", "we", "ma", "me"].contains(words.first) && words.dropFirst().first.map { donts.contains($0) || $0 == "ei" } == true
         let words = withoutItsReason(isMine ? words.dropFirst() : words)
@@ -78,8 +88,11 @@ public enum LaterAnswer: Sendable, Equatable {
         let rest = words.drop(while: noes.contains)
         let saysNo = rest.count < words.count
         guard let first = rest.first else { return saysNo ? .skip : nil }
-        // "No need", "no way", "ei ole vaja", "ei taha"
-        if (saysNo ? needless : ["pole vaja", "pole tarvis"]).contains(rest.joined(separator: " ")) { return .skip }
+        // "No need", "no way", "ei ole vaja", "ei taha", and "praegu pole vaja", which is not never
+        let need = rest.filter { !nows.contains($0) && !todays.contains($0) && !["right", "for", "it", "that", "seda"].contains($0) }.joined(separator: " ")
+        if (saysNo ? needless : ["pole vaja", "pole tarvis", "ei ole vaja", "ei ole tarvis", "not needed", "not necessary"]).contains(need) {
+            return rest.contains(where: nows.contains) && !rest.contains(where: todays.contains) ? .later(until: nil) : .skip
+        }
         guard rest.allSatisfy(known.contains) else { return nil }
         // "Ei praegu", "ei tee seda". An English "no" ends before the rest ("no, start it now").
         let isNegative = rest.contains(where: nots.contains) || words.first == "ei" && (deeds.contains(first) || nows.contains(first) || todays.contains(first)) || rest.contains("ei")
@@ -159,9 +172,9 @@ public enum LaterAnswer: Sendable, Equatable {
     private static let noes: Set<String> = ["no", "nope", "nah", "ei"]
     private static let nots: Set<String> = ["not", "mitte", "don't", "dont", "can't", "cannot", "cant", "never", "ära", "ärge", "pole"]
     private static let donts: Set<String> = ["don't", "dont", "never", "ära", "ärge"]
-    private static let skips: Set<String> = ["skip", "stop", "cancel", "drop", "leave", "forget", "jäta", "tühista", "peata", "lõpeta", "katkesta", "loobu", "unusta"]
+    private static let skips: Set<String> = ["skip", "stop", "cancel", "drop", "leave", "forget", "jäta", "tühista", "peata", "lõpeta", "katkesta", "loobu", "unusta", "peatu"]
     private static let deeds: Set<String> = ["do", "start", "run", "begin", "launch", "want", "make", "tee", "teeme", "alusta", "käivita", "hakka", "jooksuta", "taha", "tehke", "saa", "jõua", "sobi"]
-    private static let objects: Set<String> = ["it", "that", "this", "them", "one", "thing", "to", "seda", "see", "selle", "asja", "vahele", "pihta", "peale"]
+    private static let objects: Set<String> = ["it", "that", "this", "them", "one", "thing", "to", "seda", "see", "selle", "asja", "vahele", "pihta", "peale", "järele"]
     /// "Not now" is not never.
     private static let nows: Set<String> = ["now", "yet", "moment", "praegu", "nüüd", "veel", "hetkel", "kohe"]
     /// "Not today" is.
@@ -170,7 +183,7 @@ public enum LaterAnswer: Sendable, Equatable {
     /// Said alone they are no "no", and still mean that this is no time for it.
     private static let busy: Set<String> = [
         "i'm busy", "i'm busy now", "i'm busy right now", "busy", "not a good time", "not a good moment", "this is not a good time", "it's not a good time", "bad time", "no time", "no time now", "i have no time",
-        "i don't have time", "i don't have time now", "i can't", "i can't now", "i can't right now", "hold off",
+        "i don't have time", "i don't have time now", "i can't", "i can't now", "i can't right now",
         "mul on kiire", "praegu on kiire", "mul on praegu kiire", "pole aega", "mul pole aega", "praegu pole aega", "mul pole praegu aega", "ei ole aega", "mul ei ole aega", "mul ei ole praegu aega",
         "ei ole hea aeg", "praegu ei ole hea aeg", "praegu pole hea aeg", "pole hea aeg", "halb aeg", "ma ei saa", "ma ei jõua",
     ]
@@ -190,6 +203,6 @@ public enum LaterAnswer: Sendable, Equatable {
     private static let reasons: Set<String> = ["i'm", "im", "i'll", "i've", "i", "we're", "we", "because", "ma", "mul", "mina", "me", "meil", "olen", "sest"]
     private static let wishes: Set<String> = ["want", "need", "meant", "mean", "said", "instead", "but", "then", "tahan", "tahtsin", "mõtlesin", "ütlesin", "hoopis", "aga", "siis"]
     private static let courtesies: Set<String> = [
-        "please", "sorry", "okay", "ok", "oh", "hey", "superdive", "thanks", "thank", "you", "well", "um", "uh", "hmm", "palun", "okei", "kuule", "aitäh", "noh", "oi", "vabandust",
+        "please", "sorry", "okay", "ok", "oh", "hey", "superdive", "thanks", "thank", "you", "well", "um", "uh", "hmm", "palun", "okei", "kuule", "aitäh", "tänan", "noh", "oi", "vabandust",
     ]
 }

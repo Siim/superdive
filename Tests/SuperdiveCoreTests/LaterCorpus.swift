@@ -522,6 +522,8 @@ import Testing
     find a train to Tartu tomorrow at 8 => brain
     ## English: when something happens
     when the files have finished downloading open the folder => watch the files have finished downloading | open the folder
+    when Anna writes open the chat => watch Anna writes | open the chat
+    when the status changes open the log => watch the status changes | open the log
     when Xcode finishes building open the log => watch Xcode finishes building | open the log
     tell me when the files have finished uploading => watch the files have finished uploading
     when Anna's message arrives open it => watch Anna's message arrives | open it
@@ -1017,6 +1019,11 @@ import Testing
     prindi leheküljed 5 kuni 10 => brain
     pane heli 20 peale => sound
     ## Estonian: when something happens
+    kui Anna kirjutab ava vestlus => watch Anna kirjutab | ava vestlus
+    kui kiri tuleb ava see => watch kiri tuleb | ava see
+    kui kõik on tehtud sulge aken => watch kõik on tehtud | sulge aken
+    kui fail on kopeeritud ava kaust => watch fail on kopeeritud | ava kaust
+    kui varukoopia on tehtud ütle mulle => watch varukoopia on tehtud
     kui koosolek lõpeb ava Notes => watch koosolek lõpeb | ava Notes
     kui film lõpeb, lülita tuled sisse => watch film lõpeb | lülita tuled sisse
     kui allalaadimised lõpevad ava kaust => watch allalaadimised lõpevad | ava kaust

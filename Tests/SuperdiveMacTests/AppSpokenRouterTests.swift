@@ -303,6 +303,20 @@ private func until(_ condition: () async -> Bool) async {
         #expect(!host.calls.contains("skipSchedule"), "nothing counts down any more")
     }
 
+    /// "I'm busy" may be for a colleague: whom it was meant for is asked first. With the name, or in push to talk, it is not.
+    @Test func whyNotNowIsCheckedFirst() async {
+        host.scheduleStarts = true
+        await say("I'm busy.")
+        #expect(!host.calls.contains { $0.hasPrefix("putOffSchedule") } && host.scheduleStarts)
+        #expect(await jev.asked.count == 1)
+        for (word, mode) in [("Superdive, I'm busy", VoiceMode.openMic), ("mul pole aega", .pushToTalk)] {
+            host.scheduleStarts = true
+            host.calls = []
+            await say(word, mode: mode)
+            #expect(host.calls.contains("putOffSchedule \(word)"), "\(word)")
+        }
+    }
+
     /// Everything else goes where it always goes, and the schedule waits for it by itself.
     @Test func otherWordsDuringACountdownAreNoAnswer() async {
         host.scheduleStarts = true

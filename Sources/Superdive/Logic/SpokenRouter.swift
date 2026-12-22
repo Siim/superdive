@@ -256,12 +256,13 @@ final class SpokenRouter {
     }
 
     /// "Stop", "wait" or "no" while a schedule is about to start and no task runs: it is skipped or put off, as "stop" ends a
-    /// task, at once and without the name or Jev. "No" and "skip" that may be the speakers' go on to the notice that says so.
+    /// task, at once and without the name or Jev. "No" and "skip" that may be the speakers' go on to the notice that says so,
+    /// and "I'm busy" to the check whether it was for Superdive.
     private func skipsSchedule(_ sentence: String, explicit: Bool, mode: VoiceMode) -> Bool {
         guard let host, !host.taskRunning, host.scheduleStarts, spoken.draft.isEmpty, let answer = LaterAnswer(sentence), answer != .start else { return false }
         let named = WakePhrase.request(in: sentence)
         let stops = SpokenControl.parse(named ?? sentence) != nil
-        if host.speakersMayEcho, !stops, named == nil, !explicit, mode != .pushToTalk { return false }
+        if host.speakersMayEcho || LaterAnswer.mayBeForOthers(sentence), !stops, named == nil, !explicit, mode != .pushToTalk { return false }
         // A sentence said just before it and still being checked doesn't run either, as without a schedule.
         if stops, spoken.checking { cancelChecks() }
         wordsLost()

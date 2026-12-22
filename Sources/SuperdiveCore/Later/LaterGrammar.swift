@@ -970,8 +970,8 @@ public enum LaterGrammar {
     /// What something does when it happens. An instruction has none of these.
     private static let happening: Set<String> = [
         "finishes", "completes", "fails", "succeeds", "passes", "replies", "answers", "responds", "crashes", "stops", "ends", "starts", "begins", "arrives",
-        "appears", "comes", "loads",
-        "lõpetab", "lõpetavad", "lõpetas", "lõpeb", "lõpevad", "lõppeb", "lõppevad", "lõppes", "lõppesid", "vastab", "vastavad", "vastas", "valmivad", "ebaõnnestuvad", "ebaõnnestub", "ebaõnnestus", "ebaõnnestusid", "õnnestub", "õnnestuvad", "õnnestus", "õnnestusid", "valmib", "peatub", "peatus",
+        "appears", "comes", "loads", "writes", "changes",
+        "kirjutab", "kirjutas", "tuleb", "tuli", "lõpetab", "lõpetavad", "lõpetas", "lõpeb", "lõpevad", "lõppeb", "lõppevad", "lõppes", "lõppesid", "vastab", "vastavad", "vastas", "valmivad", "ebaõnnestuvad", "ebaõnnestub", "ebaõnnestus", "ebaõnnestusid", "õnnestub", "õnnestuvad", "õnnestus", "õnnestusid", "valmib", "peatub", "peatus",
         "algab", "algas", "saabub", "saabus", "ilmub", "ilmus", "läbib", "läbis", "läbivad", "läbisid", "jookseb",
     ]
     private static let happened: Set<String> = [
@@ -990,7 +990,7 @@ public enum LaterGrammar {
         "lõpetavad", "lõpeb", "lõpevad", "lõppevad", "lõppesid", "õnnestuvad", "õnnestusid", "ebaõnnestusid", "läbinud", "allalaaditud", "allalaetud", "üleslaaditud", "üleslaetud", "vastavad", "valmivad", "ebaõnnestuvad", "läbib", "läbis", "läbivad", "läbisid",
         "valmis", "lõpetab", "lõpetas", "lõpetanud", "lõppeb", "lõppes", "lõppenud", "läbi", "vastab", "vastas", "vastanud", "ebaõnnestub",
         "ebaõnnestus", "õnnestub", "õnnestus", "laetud", "laaditud", "avaldatud", "kinnitatud", "valmib", "eksporditud", "installitud",
-        "paigaldatud", "renderdatud", "ehitatud", "roheline", "rohelised", "roheliseks", "punaseks", "peatub", "peatus", "kohal",
+        "paigaldatud", "renderdatud", "ehitatud", "roheline", "rohelised", "roheliseks", "punaseks", "peatub", "peatus", "kohal", "tehtud", "kopeeritud", "salvestatud", "saadetud",
     ]
     /// These may ask for a time instead ("tell me when the shop opens"), so with "tell me when" they need something that
     /// happens on a screen.
