@@ -235,38 +235,6 @@ public enum SpeculationPrefix: Sendable {
         return true
     }
 
-    /// Whether `app` may open while `partial` is still being said: only when the partial names it, and the rest can't make
-    /// those words mean something else. "Open messages" may go on "in Slack", "ava muusika" "kaust", and "open Google"
-    /// "Docs". So everyday words wait for the whole sentence, except written as a name ("open Messages") or with the next thing
-    /// to do after them ("open notes and write …", "ava muusika ja mängi …").
-    public static func mayOpen(_ app: String, ahead partial: String, apps: [String]) -> Bool {
-        let words = partial.split(whereSeparator: \.isWhitespace)
-        let entries = AppMatcher.buildEntries(for: apps)
-        let speaksEstonian = Grammar.speaksEstonian(words.map { trimEdgePunctuation($0.lowercased()[...]) })
-        for start in words.indices {
-            for count in stride(from: min(4, words.count - start), to: 0, by: -1) {
-                let said = trimEdgePunctuation(words[start..<start + count].joined(separator: " ")[...])
-                let name = String(said)
-                let found = AppMatcher.matchNamed(name, entries: entries)
-                    ?? (speaksEstonian ? AppMatcher.mentionedInEstonian(name.lowercased(), moves: false, entries: entries) : nil)
-                guard found == app || AppMatcher.isWithoutItsNumber(name, of: app) else { continue }
-                if AppMatcher.goesOn(after: name, than: app, entries: entries) { return false }
-                let isEveryday = speaksEstonian ? AppMatcher.isEverydayEstonian(name) : AppMatcher.isEverydayWord(name) && name.first?.isUppercase != true
-                return !isEveryday || isFollowedByAVerb(words, from: start + count)
-            }
-        }
-        return false
-    }
-
-    /// "Open notes | and write", "ava muusika, | mängi": the name is over, and something else is to be done.
-    private static func isFollowedByAVerb(_ words: [Substring], from index: Int) -> Bool {
-        var index = index
-        let hasComma = index > 0 && index <= words.count && [",", ";"].contains(words[index - 1].last)
-        while index < words.count, ["and", "then", "ja", "ning", "siis"].contains(words[index].lowercased()) { index += 1 }
-        guard index < words.count, hasComma || ["and", "then", "ja", "ning", "siis"].contains(words[index - 1].lowercased()) else { return false }
-        return LaterGrammar.verbs.contains(String(trimEdgePunctuation(words[index].lowercased()[...])))
-    }
-
     /// The contiguous leading steps of `steps` eligible to run before commit.
     /// Stops at the first ineligible step so nothing ever skips ahead past a click, type, key, scroll, drag, or
     /// risky step.
@@ -531,5 +499,37 @@ public enum SpeculationPrefix: Sendable {
             }
         }
         return false
+    }
+
+    /// Whether `app` may open while `partial` is still being said: only when the partial names it, and the rest can't make
+    /// those words mean something else. "Open messages" may go on "in Slack", "ava muusika" "kaust", and "open Google"
+    /// "Docs". So everyday words wait for the whole sentence, except written as a name ("open Messages") or with the next thing
+    /// to do after them ("open notes and write …", "ava muusika ja mängi …").
+    public static func mayOpen(_ app: String, ahead partial: String, apps: [String]) -> Bool {
+        let words = partial.split(whereSeparator: \.isWhitespace)
+        let entries = AppMatcher.buildEntries(for: apps)
+        let speaksEstonian = Grammar.speaksEstonian(words.map { trimEdgePunctuation($0.lowercased()[...]) })
+        for start in words.indices {
+            for count in stride(from: min(4, words.count - start), to: 0, by: -1) {
+                let said = trimEdgePunctuation(words[start..<start + count].joined(separator: " ")[...])
+                let name = String(said)
+                let found = AppMatcher.matchNamed(name, entries: entries)
+                    ?? (speaksEstonian ? AppMatcher.mentionedInEstonian(name.lowercased(), moves: false, entries: entries) : nil)
+                guard found == app || AppMatcher.isWithoutItsNumber(name, of: app) else { continue }
+                if AppMatcher.goesOn(after: name, than: app, entries: entries) { return false }
+                let isEveryday = speaksEstonian ? AppMatcher.isEverydayEstonian(name) : AppMatcher.isEverydayWord(name) && name.first?.isUppercase != true
+                return !isEveryday || isFollowedByAVerb(words, from: start + count)
+            }
+        }
+        return false
+    }
+
+    /// "Open notes | and write", "ava muusika, | mängi": the name is over, and something else is to be done.
+    private static func isFollowedByAVerb(_ words: [Substring], from index: Int) -> Bool {
+        var index = index
+        let hasComma = index > 0 && index <= words.count && [",", ";"].contains(words[index - 1].last)
+        while index < words.count, ["and", "then", "ja", "ning", "siis"].contains(words[index].lowercased()) { index += 1 }
+        guard index < words.count, hasComma || ["and", "then", "ja", "ning", "siis"].contains(words[index - 1].lowercased()) else { return false }
+        return LaterGrammar.verbs.contains(String(trimEdgePunctuation(words[index].lowercased()[...])))
     }
 }
