@@ -137,6 +137,9 @@ final class HUDModel {
     @ObservationIgnored let session: any SessionController
     @ObservationIgnored let settings: SettingsStore
 
+    /// Schedules and watches: their countdown shows here, also with no session open.
+    var later: LaterCenter?
+
     // Pilot-driven state
     private(set) var pilotState: PilotState = .idle
     /// The debounced state the HUD shows.
@@ -453,7 +456,7 @@ final class HUDModel {
 
     /// What the task's state shows, leaving the mic and the text field aside.
     private var taskPhase: HUDPhase {
-        let nothing: HUDPhase = (sessionOpen || session.notice != nil) ? .idle : .hidden
+        let nothing: HUDPhase = (sessionOpen || session.notice != nil || later?.banner != nil) ? .idle : .hidden
         guard !dismissed, let state = shownState else { return nothing }
         switch state {
         case .idle: return nothing
@@ -483,7 +486,7 @@ final class HUDModel {
         }
     }
 
-    var hasBanner: Bool { sessionReminder != nil || rateLimitNotice != nil }
+    var hasBanner: Bool { sessionReminder != nil || rateLimitNotice != nil || later?.banner != nil }
 
     private static let closeOrbActions: [OrbAction] = [.open, .close]
     private static let pausedOrbActions: [OrbAction] = [.open, .resume, .stop]
@@ -622,7 +625,7 @@ final class HUDModel {
         case .hidden, .composing:
             return ""
         case .idle:
-            return session.notice ?? HUDCopy.controlComputer
+            return session.notice ?? later?.watchingLine ?? HUDCopy.controlComputer
         case .listening:
             let words = session.partialTranscript
             if session.isDictating {
@@ -964,6 +967,13 @@ final class HUDModel {
             countdown = nil
         }
         Announcer.announce("Needs you. \(nextReview.title)")
+    }
+
+    /// Escape is heard wherever the keyboard is: it cancels a review, or skips what counts down.
+    var hearsEscape: Bool { phase == .needsYou || later?.escapeSkips == true }
+
+    func escaped() {
+        if activeReview != nil { answer(false) } else if later?.escapeSkips == true { later?.skip() }
     }
 
     /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard.

@@ -80,6 +80,8 @@ final class AppModel {
 
     /// Automatic updates. Nil in the demo and outside an app bundle.
     private(set) var updater: Updater?
+    /// Schedules and watches (`AppModel+Later`). Nil in the demo.
+    private(set) var later: LaterCenter?
 
     @ObservationIgnored let mlxManager = Services.sharedMLXManager
     @ObservationIgnored private(set) var hudController: HUDController?
@@ -147,6 +149,7 @@ final class AppModel {
             live.start(hudFrame: hudController.frameBox, overlayDismissFrame: overlayController.dismissFrameBox)
         }
         keys.onKeyChanged = { [weak self] _ in self?.session.keysChanged() }
+        later = makeLater()
 
         let events = session.events
         let trace = options.trace
@@ -163,6 +166,7 @@ final class AppModel {
                     self.settings.app.textStyle = style
                 }
                 self.feedbackLog.record(event)
+                self.later?.apply(event)
                 self.hud.apply(event)
                 self.overlay.apply(event)
                 self.agentPointer?.apply(event)
@@ -277,7 +281,7 @@ final class AppModel {
 
     private var updateMoment: UpdateMoment {
         UpdateMoment(
-            hasTask: session.hasTask || hud.isTaskActive,
+            hasTask: session.hasTask || hud.isTaskActive || later?.isBusy == true,
             hearing: session.isDictating || session.micStreaming || session.checkingSentences
                 || !session.partialTranscript.isEmpty || (session.micLive && !session.micStaysOpen),
             composing: hud.isComposing,
@@ -292,6 +296,7 @@ final class AppModel {
     /// Shuts down any live engine and warm Brain subprocesses as the app quits.
     func shutdown() {
         updater?.stop()
+        later?.shutdown()
         voiceTestTask?.cancel()
         voiceTestTask = nil
         visionBatchTask?.cancel()
@@ -1118,7 +1123,8 @@ final class AppModel {
                                     onDetectOllama: { [weak self] in self?.detectOllamaModels() },
                                     onOpenVisionDownloadAssistant: { [weak self] in self?.showVisionModelPrompt() },
                                     speechState: localSpeechState,
-                                    updater: updater)
+                                    updater: updater,
+                                    later: later)
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.
@@ -1129,6 +1135,7 @@ final class AppModel {
         }
         refreshLocalVisionState()
         refreshRemoteRelayUIState()
+        later?.refreshLogin()
         present(settingsWindow)
     }
 
