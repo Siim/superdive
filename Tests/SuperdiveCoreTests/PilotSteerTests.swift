@@ -211,7 +211,7 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
         let outcome = await runTask.value
         #expect(outcome == .done(nil))
         #expect(rig.guardian.modes.get() == [.explicit],
-                "post-steer plans are re-plans and never use countdown approval")
+                "once the user steered the run, nothing goes ahead by itself")
         #expect(pausedEvents(in: rig.events.get()).isEmpty)
     }
 

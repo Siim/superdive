@@ -225,8 +225,6 @@ final class LiveSessionController: SessionController {
     /// Provenance of the current/last task (`RequestOrigin`), downgraded to `.openMic` if any correction came from the
     /// open mic. Kept after the task ends for Try again and continuations.
     @ObservationIgnored private var taskOrigin: RequestOrigin = .typed
-    /// True when the current task started from an open-mic `.continueLast` follow-up (risky steps always explicit).
-    @ObservationIgnored private var isContinuationTask = false
     /// Paused, teach and point steps, and reviews to leave out.
     @ObservationIgnored private var watch = TaskWatch()
     /// The explicit review whose card the HUD shows (or will show again), while it waits.
@@ -1308,7 +1306,6 @@ final class LiveSessionController: SessionController {
         request = original
         self.corrections = corrections
         taskOrigin = origin
-        isContinuationTask = false
         tasksStarted += 1
         relay.taskStarted(done: done)
         begin(Correction.request(original: original, corrections: corrections, done: done),
@@ -1323,7 +1320,6 @@ final class LiveSessionController: SessionController {
         request = followUp
         corrections = []
         taskOrigin = taskOrigin.combined(with: origin)
-        isContinuationTask = true
         tasksStarted += 1
         relay.taskStarted()
         begin(followUp, asked: followUp, origin: taskOrigin, replacing: nil, correcting: false, pointOnly: false,
