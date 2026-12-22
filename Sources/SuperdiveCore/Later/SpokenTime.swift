@@ -175,7 +175,7 @@ public enum SpokenTime {
     static func startsEarlier(_ words: [String], before start: Int) -> Bool {
         guard start > 0 else { return false }
         let last = words[start - 1]
-        if ranges.contains(last), start > 1, isNumeric(words[start - 2]) { return true }
+        if ranges.contains(last), start > 1, isNumeric(words[start - 2]) || months.contains(words[start - 2]) { return true }
         guard Numbers.value(words[start]) != nil || Units.minutes[words[start]] != nil || Units.days[words[start]] != nil else { return false }
         // "1,5 | tunni pärast"
         return isNumeric(last) || roughly.contains(last)
