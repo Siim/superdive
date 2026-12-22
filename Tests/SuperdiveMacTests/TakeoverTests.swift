@@ -836,6 +836,33 @@ import Testing
                                     frontPID: userPID, hudFocused: true)) == .ignore)
     }
 
+    /// A coding agent's task: the user didn't put it behind their windows, and stops it from wherever they are.
+    @Test func escapeTwiceStopsAnAgentsTaskFromAnyApp() {
+        func press(_ filter: inout TakeoverFilter, _ key: Int64, at time: Double, repeats: Bool = false) -> TakeoverFilter.Decision {
+            filter.handle(.init(kind: .keyDown(keyCode: key, isRepeat: repeats), time: time, frontPID: userPID))
+        }
+        var filter = backgroundFilter()
+        filter.stopsAnywhere = true
+        #expect(press(&filter, escape, at: 1.0) == .ignore, "the first alone is the app's")
+        #expect(press(&filter, escape, at: 1.1, repeats: true) == .ignore, "held down isn't twice")
+        #expect(press(&filter, escape, at: 1.4) == .doubleEscape)
+        // Too far apart, or something done in between: Vim's own.
+        #expect(press(&filter, escape, at: 3.0) == .ignore)
+        #expect(press(&filter, escape, at: 4.5) == .ignore)
+        #expect(press(&filter, 0, at: 4.6) == .ignore)
+        #expect(press(&filter, escape, at: 4.7) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: .zero, time: 4.8, windowPID: userPID, frontPID: userPID)) == .ignore)
+        #expect(press(&filter, escape, at: 4.9) == .ignore)
+        #expect(press(&filter, escape, at: 5.0) == .doubleEscape)
+        // Working in the user's app is still no takeover.
+        #expect(press(&filter, 0, at: 6.0) == .ignore)
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 6.1, frontPID: userPID, flags: [.maskCommand])) == .ignore)
+        let monitor = TakeoverMonitor()
+        #expect(!monitor.stopsAnywhere, "a task of the user's own leaves Escape to the app they are in")
+        monitor.stopsAnywhere = true
+        #expect(monitor.stopsAnywhere)
+    }
+
     @Test func syntheticEventsAndHUDClicksStayIgnoredEvenOverTarget() {
         let hud = CGRect(x: 500, y: 20, width: 300, height: 80)
         var filter = backgroundFilter(excludedRects: [hud])

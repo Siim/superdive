@@ -139,6 +139,10 @@ public struct TakeoverFilter: Sendable {
     /// No task runs (the user is talking or typing a request in): only Escape twice counts, as a stop. Nothing is a takeover,
     /// and pointer moves don't break an Escape pair. Takes precedence over every other mode.
     public var escapeOnly = false
+    /// Escape twice stops in every app, also in background scope. For a task the user didn't start themselves (a coding
+    /// agent's), which works behind their windows without their having chosen that: they can't be expected to go to its
+    /// app first. Off, Escape in the user's own app is that app's (Vim) while a task works behind it.
+    public var stopsAnywhere = false
     /// The user is meant to act (a teach step): only Escape twice counts, as a stop. A click, scroll or key that would
     /// have been a takeover is remembered (`lastPassiveInput`), so an action the Pilot decided on before it can be held
     /// back.
@@ -370,12 +374,14 @@ public struct TakeoverFilter: Sendable {
                     return .ignore
                 }
                 if onTarget { return takeover(at: input.time, by: .key) }
-                // Typing in the focused HUD disarms a pending first Escape without taking over.
-                if input.hudFocused { firstEscapeAt = nil }
+                // Typing in the focused HUD disarms a pending first Escape without taking over, and so does typing
+                // anywhere an Escape counts.
+                if input.hudFocused || stopsAnywhere { firstEscapeAt = nil }
                 return .ignore
             }
-            // Background mode (BG8): Escape twice stops only while the target app is frontmost or the HUD has focus.
-            guard onTarget || input.hudFocused || hudFocused else {
+            // Background mode (BG8): Escape twice stops only while the target app is frontmost or the HUD has focus, or
+            // anywhere for a coding agent's task.
+            guard onTarget || input.hudFocused || hudFocused || stopsAnywhere else {
                 firstEscapeAt = nil
                 return .ignore
             }
@@ -572,7 +578,11 @@ public struct TakeoverFilter: Sendable {
         if input.isSynthetic || escapeOnly { return .ignore }
         if case .background(let targetPID, _) = scope {
             if isDrag || input.isExcluded { return .ignore }
-            guard targetPID > 0, input.windowPID == targetPID else { return .ignore }
+            guard targetPID > 0, input.windowPID == targetPID else {
+                // Something else was done between two Escapes: they aren't a pair.
+                if stopsAnywhere { firstEscapeAt = nil }
+                return .ignore
+            }
             if isInExcludedRects(input.location) { return .ignore }
             return takeover(at: input.time, by: cause)
         }

@@ -3,6 +3,7 @@ import SuperdiveMac
 import Synchronization
 import Testing
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
+import struct SuperdiveCore.AgentTask
 import struct SuperdiveCore.AppInfo
 import struct SuperdiveCore.DownloadedFile
 import protocol SuperdiveCore.DownloadsListing
@@ -458,6 +459,24 @@ private final class BusyWindow: WatchEyes {
         controller.runSpoken(.continueLast("and in 20 minutes check the build"), origin: .openMic)
         #expect(await rig.until { rig.center.book.schedules.count == 2 })
         #expect(!controller.hasTask)
+    }
+
+    @Test func askedForAfterACodingAgentsTaskItIsTheUsers() async throws {
+        let suite = "superdive.tests.later.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // With neither a key nor a model, no task gets as far as the screen.
+        let models = MLXModelManager(modelsRootURL: FileManager.default.temporaryDirectory.appending(path: "none-\(UUID())"))
+        let controller = LiveSessionController(settings: SettingsStore(defaults: defaults), keys: KeyStore(secrets: Secrets(), environment: [:], devFiles: []),
+                                               mlxManager: models, warmUpServices: { _ in }, diagnostics: nil)
+        let rig = LaterRig()
+        await rig.launch()
+        controller.later = rig.center
+        _ = await controller.runAgentTask(AgentTask(words: "click Save"), in: nil, from: "Codex", onEvent: { _ in })
+        #expect(controller.asker == "Codex")
+        controller.submit("every Friday at four, do my weekly report")
+        #expect(await rig.until { controller.request == "every Friday at four, do my weekly report" })
+        #expect(controller.asker == nil && controller.reviewHand == nil)
     }
 
     /// The countdown shows with no session open, over the orb too, and one Escape skips it.

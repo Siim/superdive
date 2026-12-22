@@ -46,6 +46,7 @@ private final class FakeHost: SpokenRouterHost {
     var noTask = true
     var taskPaused = false
     var reviewWaiting = false
+    var agentTaskRunning = false
     var speakersMayEcho = false
     var filtersSideTalk = true
     var inCall = false
@@ -390,6 +391,21 @@ private func until(_ condition: () async -> Bool) async {
         await say("actually make it about snow")
         #expect(host.runs.count == 3, "a sentence never answers or declines a review card")
         #expect(host.calls.contains("notice \(VoiceRouting.reviewWaitingNotice)"))
+    }
+
+    @Test func whatIsSaidDuringAnAgentsTaskIsARequestOfItsOwn() async {
+        host.taskRunning = true
+        host.noTask = false
+        host.agentTaskRunning = true
+        for (paused, waits) in [(false, false), (true, false), (false, true)] {
+            host.taskRunning = true
+            host.taskPaused = paused
+            host.reviewWaiting = waits
+            host.runs = []
+            await say("Open Notes.")
+            #expect(host.runs == [.newTask("Open Notes.")], "an agent's card doesn't hold it up either")
+        }
+        #expect(!host.calls.contains { $0.hasPrefix("notice") })
     }
 
     @Test func openNotesThenAPauseThenAndMakeANoteIsOneTask() async {
