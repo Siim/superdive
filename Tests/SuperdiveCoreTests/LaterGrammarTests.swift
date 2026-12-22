@@ -286,6 +286,8 @@ enum LaterFixture {
         "korda seda iga päev kell üheksa", "korda seda tunni pärast", "korda homme kell üheksa", "igal reedel kell neli tee seda", "homme kell üheksa korda seda", "tee homme kell üheksa seda uuesti",
         "do this every morning at nine from now on", "from now on do this every morning at nine", "every morning at nine I want you to do this", "every Friday at four can you do this", "do what you just did every morning at nine", "tee seda edaspidi igal hommikul kell üheksa",
         "käivita see iga päev kell kaheksa", "tee seda veel kord homme kell üheksa", "palun tee seda igal reedel", "sama homme kell üheksa",
+        "do this automatically every morning at nine", "start doing this every morning at nine", "every morning at nine start doing this", "keep doing this every morning at nine", "do all of this every morning at nine",
+        "do what you just did again tomorrow at nine", "tee see töö iga päev kell üheksa", "tee sama töö homme kell üheksa", "tee need asjad igal reedel", "tee seda automaatselt igal hommikul kell üheksa",
     ]
 
     @Test(arguments: pointing)
@@ -314,6 +316,27 @@ enum LaterFixture {
         #expect(LaterGrammar.parse(text) != nil, "nothing is planned ahead for it")
     }
 
+    /// The last task with something else about it. Those words mean nothing by then, and the last task isn't quite what was asked.
+    static let varied = [
+        "do the same for Anna every Friday", "do this for Anna every Friday at four", "every Friday do the same thing with the other file", "do the same in Numbers every Friday at nine", "every Friday do the same but send it to Mark",
+        "every Friday do the same, but for Mark", "do this for all my files every Friday", "every Friday do this again for Anna",
+        "tee sama Annale igal reedel", "igal reedel tee sama ka Karinile", "tee sama arvetega igal reedel", "tee sama teise failiga homme kell üheksa", "tee seda Annale igal reedel", "igal reedel tee sama, aga Karinile",
+    ]
+
+    @Test(arguments: varied)
+    func whatSaysMoreOfItIsNotScheduledAsItsWords(text: String) {
+        if case .schedule(let request, _, _)? = LaterFixture.parse(text) { Issue.record("\(text): “\(request)” means nothing by then") }
+        #expect(LaterFixture.parse(text) == .unclear(estonian: text.contains("tee")), "\(text): it says what to say instead")
+    }
+
+    /// "Ära tee seda igal reedel" asks for the opposite of a schedule.
+    @Test(arguments: ["ära tee seda igal reedel", "ära tee seda homme kell üheksa", "igal reedel ära tee seda", "ära korda seda homme kell üheksa", "ära seda igal reedel tee", "palun ära tee seda igal hommikul", "ära tee sama igal reedel",
+                      "don't do this every Friday", "don't do it tomorrow at nine", "never do that every morning at nine", "every Friday don't do this"])
+    func aNoInFrontOfItSchedulesNothing(text: String) {
+        #expect(LaterFixture.parse(text) == nil, "\(text): \(String(describing: LaterFixture.parse(text)))")
+        #expect(LaterFixture.parse(text, taskRunning: true) == nil, "\(text), during a task")
+    }
+
     /// Said now, for something else, or with a time that isn't read whole: as before.
     @Test(arguments: ["do the same for Monday", "do it for 20 minutes", "do it one more time", "do the last one", "the same tomorrow", "do this", "do it again", "repeat that", "tee seda", "korda seda", "same time tomorrow", "do it at the same time tomorrow", "do this every other Friday at four", "do it later", "is it the same tomorrow?",
                       "do it every day at nine and at five", "do this every morning at nine and every evening at six", "do it by Friday", "tee seda hiljem", "korda", "run", "again", "every Friday"])
@@ -337,6 +360,11 @@ enum LaterFixture {
         for request in ["send it to Anna", "do it again", "turn it off", "reply to it", "click that", "put this on the left", "saada see Annale", "sulge see", "loe seda", "tee seda uuesti", ""] {
             #expect(LaterGrammar.repeatable(request) == nil, "\(request)")
         }
+        // What was done before, or was asked, isn't in these either.
+        for request in ["do the same for Anna", "send the same to Mark", "reply the same to Karin", "do the same thing (then: in blue)", "tee sama Karinile", "saada sama Karinile", "yes", "the second one", "no, the other one", "again", "try again", "jah", "teine"] {
+            #expect(LaterGrammar.repeatable(request) == nil, "\(request)")
+        }
+        for request in ["open the same file", "do the same report", "louder", "next song", "open the last one from Anna", "tee sama aruanne"] { #expect(LaterGrammar.repeatable(request) == request) }
         #expect(LaterGrammar.repeatable("and open Notes", isContinuation: true) == "open Notes")
         #expect(LaterGrammar.repeatable("only the unread ones", isContinuation: true) == nil)
     }
@@ -346,7 +374,8 @@ enum LaterFixture {
                       ("do my weekly report every Friday", "do my weekly report"), ("run the backup every day at eight", "run the backup"), ("start the same playlist tomorrow at nine", "start the same playlist"),
                       ("run the tests again in an hour", "run the tests again"), ("play it again tomorrow at nine", "play it again"), ("tee nädala aruanne igal reedel", "tee nädala aruanne"),
                       ("saada see kiri homme kell üheksa", "saada see kiri"), ("tee see fail lahti homme kell üheksa", "tee see fail lahti"),
-                      ("every Friday do this: open Mail and reply to Anna", "do this: open Mail and reply to Anna"), ("tee see korda homme kell üheksa", "tee see korda")])
+                      ("every Friday do this: open Mail and reply to Anna", "do this: open Mail and reply to Anna"), ("tee see korda homme kell üheksa", "tee see korda"),
+                      ("do the same search every morning at nine", "do the same search"), ("send the same message every Friday", "send the same message"), ("tee sama aruanne igal reedel", "tee sama aruanne"), ("tee see lahti homme kell üheksa", "tee see lahti")])
     func whatItNamesStaysAsItWasSaid(text: String, request: String) {
         guard case .schedule(let found, _, _)? = LaterFixture.parse(text) else { Issue.record("not a schedule: \(text)"); return }
         #expect(found == request)
@@ -538,6 +567,8 @@ enum LaterFixture {
         "notify me when it finishes", "ping me once it's done", "tell me when it's all done", "let me know as soon as it's done", "tell me when you're done", "let me know when you're finished", "tell me when you've finished",
         "let me know when the task is done", "let me know when done", "let me know if it fails", "when it's done, tell me", "when it's done tell me", "when you're done, let me know", "once you're finished let me know",
         "ütle mulle, kui see on valmis", "ütle, kui valmis", "anna teada, kui see on tehtud", "anna teada, kui oled valmis", "ütle mulle kui sa oled lõpetanud", "teata, kui see lõppeb", "kui see on valmis, anna teada", "kui oled valmis, ütle mulle",
+        "tell me when it's done or failed", "tell me when your task is done", "anna teada, kui see läbi kukub", "anna teada, kui see on valmis või ebaõnnestus",
+        "let me know when it's done, I'll be in the kitchen", "tell me when it's done, okay?", "tell me when the task is done or if it fails", "ütle mulle, kui see valmis on, ma lähen kööki",
     ]
 
     @Test(arguments: aboutTheTask)
@@ -561,7 +592,7 @@ enum LaterFixture {
     }
 
     /// More to do once the task is done is a correction of it.
-    @Test(arguments: ["when it's done, close the window", "tell me when it's done and close the window", "let me know if it's done", "kui see on valmis, sulge aken", "when you're done, open Notes"])
+    @Test(arguments: ["when it's done, close the window", "tell me when it's done and close the window", "tell me when it's done and how it went", "tell me when you're done, close the window", "let me know if it's done", "kui see on valmis, sulge aken", "when you're done, open Notes"])
     func moreToDoIsACorrectionOfTheTask(text: String) { #expect(LaterFixture.parse(text, taskRunning: true) == nil, "\(text)") }
 }
 
@@ -614,6 +645,12 @@ enum LaterFixture {
     ])
     func whatComesBackIsCalledOffForGood(text: String, index: Int) {
         #expect(LaterFixture.parse(text, book: Self.book) == .cancel(schedules: [[Self.report, Self.calendarOpen][index].id], watches: [], estonian: text.contains("reporti")), "\(text): \(String(describing: LaterFixture.parse(text, book: Self.book)))")
+    }
+
+    /// "Weekly" is part of its name. Without "every" or "any more", and with "this week", it is about this time: nothing goes for good.
+    @Test(arguments: ["don't do my weekly report", "don't do the weekly report", "Don't do the weekly report now.", "ära tee weekly reporti", "stop doing the weekly report this week", "stop doing my weekly report for now", "stop doing the weekly report this Friday"])
+    func notDoingItByItsNameDeletesNothing(text: String) {
+        for taskRunning in [false, true] { #expect(LaterFixture.parse(text, book: Self.book, taskRunning: taskRunning) == nil, "\(text): \(String(describing: LaterFixture.parse(text, book: Self.book, taskRunning: taskRunning)))") }
     }
 
     @Test func callingOffWhatEveryFridayHasAsksWhich() {

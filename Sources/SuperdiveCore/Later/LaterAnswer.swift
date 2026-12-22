@@ -49,6 +49,8 @@ public enum LaterAnswer: Sendable, Equatable {
         // "Do the report", and all of what the schedule says: it is about to be done, and once is enough.
         if words.count == 2, let first = words.first, ["do", "tee"].contains(first), it.contains(words.last ?? ""), said.isWhole || request.first == first { return .answer(.start) }
         if LaterWords(text).keys.filter({ !courtesies.contains($0) }) == request { return .answer(.start) }
+        // "Start the build" while "check the build" counts down is something else. "Start the report now" isn't.
+        if words.count == 2, let first = words.first, starting.contains(first), it.contains(words.last ?? ""), request.first.map(starting.contains) != true { return nil }
         // "No report today". "No, the report" isn't clear.
         if all.count > 1, all[0] == "no", all[1] == "it", !whole.pauses[0], once(all).dropFirst(2).allSatisfy(todays.contains) { return .answer(.skip) }
         return LaterAnswer(said.text, now: now, calendar: calendar).map(Named.answer)
@@ -58,7 +60,10 @@ public enum LaterAnswer: Sendable, Equatable {
     public static func stops(_ text: String, _ schedule: Schedule, calendar: Calendar = .current) -> Bool {
         guard let said = LaterGrammar.withoutItsName(WakePhrase.request(in: text) ?? text, schedule, calendar: calendar) else { return false }
         let words = LaterWords(said.text).keys.filter { !courtesies.contains($0) }.drop(while: noes.contains)
-        return words.count == 2 && words.first.map(["stop", "skip", "peata", "lõpeta", "katkesta"].contains) == true && ["it", "seda"].contains(words.last)
+        guard words.count == 2, let first = words.first, ["stop", "skip", "peata", "lõpeta", "katkesta"].contains(first), ["it", "seda"].contains(words.last) else { return false }
+        // "Skip the tests", with the results still to be sent, corrects it.
+        let isOfSeveral = LaterWords(schedule.request).keys.contains(where: LaterGrammar.joiners.contains)
+        return first != "skip" || !isOfSeveral || said.isWhole || LaterWords(text).keys.contains("schedule")
     }
 
     /// "I'm busy", "pole aega": as likely said to somebody in the room. Without the name, whom it was meant for is asked first,
@@ -143,8 +148,8 @@ public enum LaterAnswer: Sendable, Equatable {
         let keys = said.keys.filter { !courtesies.contains($0) }
         var rest = keys.drop(while: yeses.contains)
         let saysYes = rest.count < keys.count
-        // "Ei, tee ära" speaks against waiting. "Ei tee ära" doesn't do it. "No tee ära" is "well, do it".
-        if isEnded, rest.first == "no" || rest.first == "ei" && said.keys.firstIndex(of: "ei").map({ said.pauses[$0] }) == true { rest = rest.dropFirst() }
+        // "Ei, tee ära" and "oota, tee ära" speak against something else. "Ei tee ära" doesn't do it. "No tee ära" is "well, do it".
+        if isEnded, let first = rest.first, ["no", "oota"].contains(first) || first == "ei" && said.keys.firstIndex(of: "ei").map({ said.pauses[$0] }) == true { rest = rest.dropFirst() }
         if saysYes, starts.contains(rest.joined(separator: " ")) { return true }
         guard rest.contains(where: starting.contains), rest.allSatisfy({ starting.contains($0) || pointing.contains($0) || straightAway.contains($0) || ["right", "just", "lihtsalt"].contains($0) || isEnded && ["täna", "seekord"].contains($0) }) else { return false }
         return isEnded || saysYes || rest.contains(where: straightAway.contains)
@@ -221,8 +226,8 @@ public enum LaterAnswer: Sendable, Equatable {
     /// Whether what stands before a time asks to do it then: "not now | in an hour", "do it | tomorrow", "wait | ten minutes".
     private static func putsOff(_ words: ArraySlice<String>) -> Bool {
         guard !words.isEmpty else { return false }
-        // "No, wait | ten minutes"
-        if let first = words.first, noes.contains(first), words.count > 1, putsOff(words.dropFirst()) { return true }
+        // "No, wait | ten minutes", "wait, do it | tomorrow"
+        if let first = words.first, noes.contains(first) || ["wait", "oota"].contains(first), words.count > 1, putsOff(words.dropFirst()) { return true }
         if words.allSatisfy(waits.contains) && !words.allSatisfy(["on", "off", "to", "it", "me", "for", "by", "back", "see", "seda", "mulle"].contains) || words.allSatisfy(noes.contains) || words.allSatisfy(rather.contains) { return true }
         // "Ask me again | in an hour", "not now, remind me | in an hour"
         for phrase in again where words.count >= phrase.count && Array(words.suffix(phrase.count)) == phrase {
@@ -242,9 +247,9 @@ public enum LaterAnswer: Sendable, Equatable {
         "start now", "start it now", "do it now", "start", "start it", "run it", "run it now", "go", "alusta", "alusta kohe", "alusta seda", "alusta nüüd", "käivita", "käivita kohe", "käivita see", "tee kohe",
     ]
     private static let starting: Set<String> = ["do", "start", "run", "begin", "launch", "tee", "teeme", "tehke", "alusta", "alustame", "käivita", "jooksuta"]
-    private static let straightAway: Set<String> = ["now", "already", "away", "immediately", "kohe", "nüüd", "praegu", "juba"]
-    private static let pointing: Set<String> = ["it", "that", "this", "them", "see", "seda", "selle", "asi", "asja"]
-    private static let yeses: Set<String> = ["yes", "yeah", "yep", "sure", "jah", "jaa", "jep"]
+    private static let straightAway: Set<String> = ["now", "already", "away", "immediately", "quickly", "kohe", "nüüd", "praegu", "juba", "ruttu", "kiiresti"]
+    private static let pointing: Set<String> = ["it", "that", "this", "them", "all", "see", "seda", "selle", "asi", "asja", "need", "neid", "töö", "kõik"]
+    private static let yeses: Set<String> = ["yes", "yeah", "yep", "sure", "jah", "jaa", "jep", "olgu", "muidugi", "kindlasti", "hästi"]
     private static let deletes: Set<String> = ["cancel", "delete", "remove", "tühista", "kustuta", "eemalda"]
     private static let noes: Set<String> = ["no", "nope", "nah", "ei"]
     private static let nots: Set<String> = ["not", "mitte", "don't", "dont", "can't", "cannot", "cant", "never", "ära", "ärge", "pole"]

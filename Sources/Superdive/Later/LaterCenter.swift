@@ -150,7 +150,8 @@ final class LaterCenter {
     }
 
     private struct Promised {
-        var reminder: String?
+        var reminders: [String]
+        var reminder: String? { reminders.isEmpty ? nil : reminders.joined(separator: ", ") }
         var estonian: Bool
         /// The session's count of tasks: a correction is still the same one.
         var task: Int
@@ -323,10 +324,9 @@ final class LaterCenter {
         }
         // "Stop the weekly report", which is being done: this one, and not those to come. "Don't send it to Anna" corrects it.
         if let running, taskRunning, LaterAnswer.stops(text, running.schedule, calendar: ports.calendar()) {
-            return { [ports] in
-                ports.stopTask()
-                return ""
-            }
+            // Now: a task that was paused for these words goes on once they are taken.
+            ports.stopTask()
+            return { "" }
         }
         var command = LaterGrammar.parse(text, book: book, taskRunning: taskRunning, now: ports.now(), calendar: ports.calendar())
         // "Cancel the report", with several that have one: the one on the HUD.
@@ -338,10 +338,14 @@ final class LaterCenter {
             return { refusal }
         }
         if case .tellOfTask(let reminder, let estonian) = command {
-            // Now, as the task may end before the reply is asked for.
-            promised = Promised(reminder: reminder, estonian: estonian, task: ports.tasksStarted())
+            // Now, as the task may end before the reply is asked for. What was to be told then already still is.
+            let task = ports.tasksStarted()
+            var reminders = promised?.task == task ? promised?.reminders ?? [] : []
+            if let reminder, !reminders.contains(reminder) { reminders.append(reminder) }
+            let asked = Promised(reminders: reminders, estonian: estonian, task: task)
+            promised = asked
             ports.askForNotifications()
-            let reply = copy(estonian).willTell(reminder: reminder)
+            let reply = copy(estonian).willTell(reminder: asked.reminder)
             return { reply }
         }
         guard !isElsewhere else {
@@ -388,13 +392,18 @@ final class LaterCenter {
         case .again(let more, let when, let estonian):
             guard let request = await lastRequest() else { return copy(estonian).sayItInFull }
             return await add(request + (more.map { " " + $0 } ?? ""), when, estonian: estonian)
+        case .unclear(let estonian):
+            return copy(estonian).sayItInFull
         case .tellOfTask(let reminder, let estonian):
             return copy(estonian).willTell(reminder: reminder)
         case .watch(var request):
             // "When the build is done, do the same thing": what that is, what was waited for doesn't say.
-            if let followUp = request.followUp, LaterGrammar.pointsBack(followUp), !LaterCopy.needsContext(followUp) {
-                guard let last = await lastRequest() else { return copy(request.estonian).sayItInFull }
-                request.followUp = last
+            if let followUp = request.followUp, !LaterCopy.needsContext(followUp) {
+                if LaterGrammar.variesWhatWasDone(followUp) { return copy(request.estonian).sayItInFull }
+                if LaterGrammar.pointsBack(followUp) {
+                    guard let last = await lastRequest() else { return copy(request.estonian).sayItInFull }
+                    request.followUp = last
+                }
             }
             return await startWatching(request)
         case .list(let estonian):
@@ -448,7 +457,9 @@ final class LaterCenter {
         let task = await ports.lastTask()
         // Said after another schedule was set, "do the same on Fridays" means that one.
         if let scheduled, case let ago = ports.now().timeIntervalSince(scheduled.at), ago <= Self.lastTaskCounts, task == nil || task?.ago.map({ ago <= $0 }) == true { return scheduled.request }
-        guard let task, task.ago ?? 0 <= Self.lastTaskCounts, !task.staysInTask, task.request != submittedInContext else { return nil }
+        guard let task, task.ago ?? 0 <= Self.lastTaskCounts, !task.staysInTask else { return nil }
+        // With its corrections it still begins with that context.
+        if let submittedInContext, task.request.hasPrefix(submittedInContext) { return nil }
         return LaterGrammar.repeatable(task.request, isContinuation: task.isContinuation)
     }
 

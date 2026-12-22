@@ -42,6 +42,7 @@ import Testing
         ("lükka homseks", 86400), ("oota homseni", 86400), ("teeme homme", 86400), ("pigem homme", 86400), ("oota kella viieni", 10780), ("oota viieni", 10780), ("lükka viieks", 10780),
         ("not now, tonight", 17980), ("mitte praegu, õhtul", 17980), ("no, wait ten minutes", 600), ("wait a couple of hours", 7200), ("oota paar tundi", 7200), ("oota tund aega", 3600),
         ("wait until five", 10780), ("start it at five", 10780), ("alusta kell viis", 10780), ("no, tomorrow at nine", 68380),
+        ("wait, do it tomorrow", 86400), ("oota, tee homme", 86400),
     ])
     func putsOffUntil(text: String, seconds: Double) {
         #expect(answer(text) == .later(until: LaterFixture.now + seconds), "\(text): \(String(describing: answer(text)))")
@@ -57,6 +58,7 @@ import Testing
         "tee ära", "Tee ära!", "tee see ära", "tee seda ära", "tee kohe ära", "tee see kohe ära", "tee ära kohe", "tee nüüd ära", "käivita kohe ära", "käivita see ära", "alusta kohe ära", "kohe tee ära",
         "jah, tee ära", "okei, tee ära", "palun tee see ära", "Superdive, tee ära", "tee täna ära", "ei, tee ära", "tee ära, ära oota", "tee kohe ära, palun", "teeme ära",
         "no tee ära", "tee see lihtsalt ära", "do it right now", "start it right now", "start right away", "just do it now", "now start it", "yes, start it", "yes, go", "yes, do it now", "alusta seda kohe", "käivita see kohe", "tee see kohe", "jah, alusta",
+        "oota, tee ära", "oota tee ära", "olgu, tee ära", "muidugi, tee ära", "tee kõik ära", "tee need ära", "tee see töö ära", "tee ruttu ära", "tee kiiresti ära",
     ])
     func aYesInAnyOrderStarts(text: String) { #expect(answer(text) == .start, "\(text): \(String(describing: answer(text)))") }
 
@@ -67,7 +69,7 @@ import Testing
     }
 
     /// Done, but at another time.
-    @Test(arguments: [("tee homme ära", 86400.0), ("tee tunni aja pärast ära", 3600), ("tee see tunni pärast ära", 3600), ("tee õhtul ära", 17980)])
+    @Test(arguments: [("tee homme ära", 86400.0), ("oota, tee ära homme", 86400), ("tee tunni aja pärast ära", 3600), ("tee see tunni pärast ära", 3600), ("tee õhtul ära", 17980)])
     func doneAtAnotherTimeIsPutOff(text: String, seconds: Double) {
         #expect(answer(text) == .later(until: LaterFixture.now + seconds), "\(text): \(String(describing: answer(text)))")
     }
@@ -106,8 +108,22 @@ import Testing
         ("send it to Mark", "send the report to Anna"), ("send it", "send the report to Anna"), ("send the report to Mark", "send the report to Anna"), ("don't send the invoice", "send the report to Anna"), ("what did you send", "send the report to Anna"), ("turn on the lights", "turn off the lights"),
         ("leave the lights on", "turn off the lights"), ("open the report", "do my weekly report"), ("skip the report and open Mail", "do my weekly report"), ("is the report done?", "do my weekly report"), ("no, the report", "do my weekly report"), ("skip the monthly budget", "do my weekly report"),
         ("stop doing the report every Friday", "do my weekly report"), ("delete the report from Finder", "do my weekly report"), ("don't do the report any more", "do my weekly report"), ("play some jazz", "play music"), ("ava aruanne", "tee nädala aruanne"), ("ära tee enam aruannet", "tee nädala aruanne"),
+        // Checking the build doesn't start it.
+        ("start the build", "check the build"), ("run the tests", "check the tests"), ("käivita ehitus", "kontrolli ehitust"),
     ])
     func moreThanItsNameIsARequest(text: String, request: String) { #expect(named(text, request, estonian: request.contains("aruanne")) == nil, "\(text): \(String(describing: named(text, request)))") }
+
+    @Test(arguments: [("start the weekly report", "do my weekly report"), ("run the tests", "run the tests and send me the results"), ("start the report now", "send the report to Anna")])
+    func startedByItsName(text: String, request: String) { #expect(named(text, request) == .answer(.start), "\(text): \(String(describing: named(text, request)))") }
+
+    /// While it runs, "skip" with the name of one thing of several leaves out that one, which is a correction.
+    @Test func skippingOneOfSeveralThingsStopsNothing() {
+        func stops(_ text: String, _ request: String) -> Bool {
+            LaterAnswer.stops(text, Schedule(request: request, when: .every(.daily(hour: 9, minute: 0)), estonian: request.contains("aruanne"), createdAt: LaterFixture.now), calendar: LaterFixture.calendar)
+        }
+        #expect(!stops("skip the tests", "run the tests and send me the results") && !stops("skip Mail", "open Mail and reply to Anna"))
+        #expect(stops("stop the tests", "run the tests and send me the results") && stops("skip the report", "do my weekly report") && stops("skip the schedule", "open Mail and reply to Anna") && stops("peata aruanne", "saada aruanne Annale ja ava Mail"))
+    }
 
     /// The word has more after or before it that makes it a request.
     @Test(arguments: ["tee kohv ära", "saada kiri ära", "tee mul arvuti korda ära", "tee aken lahti ja ära sulge", "do it", "yes", "jah", "tee seda", "yes, open Mail", "jah, ava Mail"])

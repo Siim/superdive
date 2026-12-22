@@ -576,6 +576,10 @@ import Testing
     when Anna calls back, open Notes => watch Anna calls back | open Notes
     when Anna is back, open the chat => watch Anna is back | open the chat
     when the server is back up tell me => watch the server is back up
+    when the server starts back up, tell me => watch the server starts back up
+    when the server starts back up open the log => watch the server starts back up | open the log
+    when the server boots back up, tell me => watch the server boots back up
+    when the timer starts back up the project => watch the timer starts | back up the project
     when the price comes close to 100, tell me => watch the price comes close to 100
     let me know when Anna writes back => watch Anna writes back
     let me know when the internet is back => watch the internet is back

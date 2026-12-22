@@ -909,7 +909,7 @@ private final class BusyWindow: WatchEyes {
 
     /// While the report is being done, "stop" with its name is for this one. The next ones come.
     @Test func stoppedByItsNameWhileItRunsItComesUpAgain() async {
-        for (sentence, stops) in [("stop the weekly report", 1), ("skip the report", 1), ("stop", 0), ("don't send it to Anna", 0), ("don't use the weekly report from Anna", 0)] {
+        for (sentence, stops) in [("stop the weekly report", 1), ("skip the report", 1), ("stop", 0), ("don't send it to Anna", 0), ("don't use the weekly report from Anna", 0), ("don't do the weekly report", 0)] {
             let rig = LaterRig()
             await rig.launch()
             _ = await rig.ask("every Friday at four, do my weekly report")
@@ -919,6 +919,29 @@ private final class BusyWindow: WatchEyes {
             #expect(await rig.ask(sentence) == (stops == 1 ? "" : nil), "\(sentence)")
             #expect(rig.stops == stops && rig.center.book.schedules.count == 1, "\(sentence)")
         }
+    }
+
+    /// The task may have been paused for these words, and goes on once they are taken: it is stopped before that.
+    @Test func stoppedByItsNameItStopsAtOnce() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every Friday at four, do my weekly report")
+        rig.set(Self.at(25, 16))
+        await rig.pass(11)
+        #expect(await rig.until { rig.submitted.count == 1 })
+        let answer = rig.center.take("stop the weekly report", origin: .typed, taskRunning: true)
+        #expect(rig.stops == 1)
+        #expect(await answer?() == "" && rig.stops == 1)
+    }
+
+    /// With nothing counting down either, only "cancel" and "every Friday" take it away.
+    @Test(arguments: ["don't do my weekly report", "don't do the weekly report", "skip the weekly report"])
+    func notDoingItLeavesItInTheBook(sentence: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every Friday at four, do my weekly report")
+        #expect(await rig.ask(sentence) == nil, "\(sentence)")
+        #expect(rig.center.book.schedules.count == 1)
     }
 
     /// Cancelled just as it starts, it doesn't start, also a one-time one that has left the book already.
@@ -971,6 +994,26 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.center.book.isEmpty && rig.askedForNotifications == 0)
     }
 
+    /// The last task with something else about it: those words mean nothing by then, and it isn't quite the last task.
+    @Test(arguments: ["do the same for Anna every Friday", "every Friday do the same but send it to Mark", "do this for all my files every morning at nine", "when Anna replies, do the same for her"])
+    func whatSaysMoreOfItIsNotScheduled(asked: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        rig.last = LastTask(request: "open Numbers and update the sales sheet", ago: 5)
+        #expect(await rig.ask(asked)?.hasPrefix("Superdive can't tell what to do then: say it in full") == true)
+        #expect(await rig.ask("tee sama Karinile igal reedel")?.hasPrefix("Superdive ei tea, mida siis teha") == true)
+        #expect(rig.center.book.isEmpty)
+    }
+
+    /// "Don't do this every Friday" is the opposite of a schedule.
+    @Test func aNoInFrontOfItSchedulesNothing() async {
+        let rig = LaterRig()
+        await rig.launch()
+        rig.last = LastTask(request: "open Numbers", ago: 5)
+        #expect(await rig.ask("ära tee seda igal reedel") == nil)
+        #expect(rig.center.book.isEmpty)
+    }
+
     /// "Do the same on Fridays" after another schedule is that one again, until a newer task.
     @Test func afterAnotherScheduleItIsThatOne() async {
         let rig = LaterRig()
@@ -999,9 +1042,11 @@ private final class BusyWindow: WatchEyes {
         #expect(await rig.until { !rig.posted.isEmpty })
         await rig.pass(12)
         #expect(await rig.until { rig.submitted.count == 1 })
-        rig.last = LastTask(request: rig.submitted[0], ago: 5)
-        #expect(await rig.ask("do this every morning at nine")?.hasPrefix("Superdive can't tell") == true)
-        #expect(rig.center.book.schedules.isEmpty)
+        for request in [rig.submitted[0], rig.submitted[0] + " (then: in QuickTime)"] {
+            rig.last = LastTask(request: request, ago: 5)
+            #expect(await rig.ask("do this every morning at nine")?.hasPrefix("Superdive can't tell") == true, "\(request)")
+            #expect(rig.center.book.schedules.isEmpty)
+        }
     }
 
     @Test func whatFollowsAWatchCanBeTheLastTask() async {
@@ -1072,6 +1117,22 @@ private final class BusyWindow: WatchEyes {
         rig.finish(.done("Sent."))
         #expect(await rig.until { rig.posted.map(\.text) == ["Sent. Reminder: call your mum."] }, "also to a user who is there")
         #expect(rig.saidOfEnds == ["Sent. Reminder: call your mum."])
+    }
+
+    /// Asked once more, or for something else too, what was to be told is still told.
+    @Test func askedAgainNoReminderIsLost() async {
+        let rig = LaterRig()
+        await rig.launch()
+        (rig.tasks, rig.hasTask) = (1, true)
+        _ = await rig.ask("when it's done, remind me to call Anna")
+        #expect(await rig.ask("tell me when it's done") == "I'll tell you when it's done. Reminder: call Anna.")
+        #expect(await rig.ask("remind me when it's done to buy milk") == "I'll tell you when it's done. Reminder: call Anna, buy milk.")
+        #expect(await rig.ask("remind me when it's done to buy milk") == "I'll tell you when it's done. Reminder: call Anna, buy milk.")
+        rig.finish(.done("Sent."))
+        #expect(rig.saidOfEnds == ["Sent. Reminder: call Anna, buy milk."])
+        // The next task has none of it.
+        (rig.tasks, rig.hasTask) = (2, true)
+        #expect(await rig.ask("tell me when it's done") == "I'll tell you when it's done.")
     }
 
     /// Another task took its place: that one's end isn't what was asked about.
