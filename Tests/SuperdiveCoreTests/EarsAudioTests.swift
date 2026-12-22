@@ -7,6 +7,18 @@ import Testing
         samples.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
+    /// The phone app sends what didn't fill a chunk as the last of a sentence. Nothing on the Mac calls it.
+    @Test func flushingGivesTheEndThatFillsNoChunk() {
+        var chunker = PCMChunker()
+        #expect(chunker.flush() == nil)
+        let audio = Data((0..<PCMChunker.bytesPerChunk + 300).map { UInt8(truncatingIfNeeded: $0) })
+        #expect(chunker.append(audio) == [audio.prefix(PCMChunker.bytesPerChunk)])
+        #expect(chunker.flush() == audio.suffix(300))
+        #expect(chunker.flush() == nil)
+        #expect(chunker.append(audio.suffix(20)).isEmpty)
+        #expect(chunker.flush() == audio.suffix(20))
+    }
+
     @Test func chunkerEmitsExact40msChunks() {
         #expect(PCMChunker.samplesPerChunk == 640)
         #expect(PCMChunker.bytesPerChunk == 1280)

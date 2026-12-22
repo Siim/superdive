@@ -36,8 +36,10 @@ jobs:
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
           xcodebuild -version
+          brew install --quiet xcodegen
       - name: Test
         run: |
+          (cd SuperdiveCar && xcodegen generate --quiet)
           phone=$(xcrun simctl list devices available | grep -oE 'iPhone [^(]*\([0-9A-F-]{36}\)' | tail -1 | grep -oE '[0-9A-F-]{36}')
           xcodebuild test -project SuperdiveCar/SuperdiveCar.xcodeproj -scheme SuperdiveCar \
             -destination "platform=iOS Simulator,id=$phone" -quiet

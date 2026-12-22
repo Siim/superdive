@@ -271,8 +271,8 @@ public actor CarScribeClient {
     private func handleServerEvent(_ event: TranscriptEvent, generation gen: UInt64) {
         guard let session = active, session.generation == gen else { return }
         switch event {
-        // `.echo` is the Mac's own check, never sent by Scribe.
-        case .started, .warning, .committedWords, .echo:
+        // The last three are the Mac's own, never sent by Scribe.
+        case .started, .warning, .committedWords, .echo, .committedPart, .missed:
             break
 
         case .partial(let text):

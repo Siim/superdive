@@ -38,6 +38,12 @@ public struct PCMChunker: Sendable {
         stage(raw[offset...])
     }
 
+    /// The end of the audio that didn't fill a chunk, if any. The phone app sends it as the last of a sentence.
+    public mutating func flush() -> Data? {
+        defer { reset(releaseStorage: true) }
+        return stagingCount > 0 ? Data(staging[..<stagingCount]) : nil
+    }
+
     /// Drops what waits for the next chunk.
     public mutating func reset(releaseStorage: Bool = false) {
         stagingCount = 0
