@@ -62,7 +62,7 @@ private let canLook: Bool = {
         await #expect(processExitsWith: .exitCode(0)) {
             guard let model = englishModel else { exit(9) }
             Task.detached { try await LocalStreamingSpeechSession(model: model).connect() }
-            await ProcessEndTests.aMoment(within: 0.05...1.2)
+            await ProcessEndTests.aMoment(within: 0...1.2)
             await ProcessEndTests.quit()
         }
     }

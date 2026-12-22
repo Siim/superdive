@@ -23,6 +23,9 @@ public enum ProcessEnd {
     /// For a process that somebody else ends with `exit(0)`, as AppKit does after `applicationWillTerminate`. Asked for last:
     /// macOS runs these in reverse order, so no library's own handler comes before it.
     public static func skipLibraries() {
+        // onnxruntime goes on asking for its own while a model first loads, and those would come before ours: that load may
+        // end first, which takes about a second and happens once after a start.
+        LocalStreamingRecognizerCache.endCalls(within: 1)
         atexit {
             // Settings go to their service in the background. AppKit and Sparkle may have saved some after the app was done.
             UserDefaults.standard.synchronize()

@@ -129,11 +129,13 @@ final class LocalStreamingRecognizerCache: @unchecked Sendable {
     /// the tests' does: the app and the command line end before the library takes itself apart (`ProcessEnd`). Asked for
     /// after a model has loaded, as macOS runs these in reverse order and the library must still be whole.
     private static let closesAtExit: Void = {
-        atexit {
-            LocalStreamingRecognizer.processEnds.store(true, ordering: .releasing)
-            LocalStreamingRecognizerCache.shared.close(within: 3)
-        }
+        atexit { LocalStreamingRecognizerCache.endCalls(within: 3) }
     }()
+
+    static func endCalls(within limit: Double) {
+        LocalStreamingRecognizer.processEnds.store(true, ordering: .releasing)
+        shared.close(within: limit)
+    }
 
     /// No call into the library starts after this returns. `limit`, in seconds: a call that hangs doesn't keep the app from
     /// quitting.
