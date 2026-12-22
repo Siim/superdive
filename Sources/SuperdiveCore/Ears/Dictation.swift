@@ -4,6 +4,10 @@ import Foundation
 public protocol DictationTyping: Sendable {
     /// Whether typing would go into a password field.
     func isSecure() async -> Bool
+    /// Where the user is typing now, nil when nothing is known.
+    func spot() async -> DictationSpot?
+    /// Puts text that went into no field on the clipboard, for the user to paste.
+    func keep(_ text: String) async
     /// Types `text` where the caret is. `continues`: it follows a sentence of the same dictation.
     func type(_ text: String, continues: Bool) async -> DictationInsertion
     /// Types a line break or two, never a Return key, which sends in a chat.
@@ -44,6 +48,8 @@ public enum DictationResult: Sendable, Equatable {
     /// `asSpoken`: it should have been translated, and why it wasn't.
     case typed(appName: String?, asSpoken: DictationMiss?)
     case notTaken(text: String)
+    /// The user has gone elsewhere since they said it, so it wasn't typed there. Empty for a line break.
+    case elsewhere(text: String)
     case secure
     /// Removed these words.
     case tookBack(String)
@@ -66,6 +72,7 @@ public enum DictationResult: Sendable, Equatable {
         case .typed(_, .tooSlow?): "Typed as spoken: the translation took too long."
         case .typed(_, .failed?): "Typed as spoken: the translation didn't come."
         case .notTaken(let text): text.isEmpty ? "No text field took that." : nil
+        case .elsewhere(let text): text.isEmpty ? "You went elsewhere, so no new line was typed." : nil
         case .typed(_, nil), .nothing: nil
         case .secure, .refused(.secure): "Didn't dictate into password field"
         case .tookBack(let words): Self.removed(words)
@@ -98,6 +105,8 @@ public enum DictationMiss: Sendable, Equatable {
 /// - One sentence at a time, in order: the caller waits for one before giving the next.
 /// - With "Type in" off, a sentence goes straight in and no model hears of it. With it on, each is translated first, and
 ///   the spoken words go in instead when that fails or isn't done `Limits.typeIn` after they were heard.
+/// - A sentence goes in only where it was said (`said`). Once the user has gone to another app or field, or selected
+///   something, it isn't typed there but kept for them to paste; one that had to wait, also when only the caret moved.
 /// - An edit touches only text typed here, only while it stands right before the caret, exactly (`DictationTyping`). That
 ///   is looked at before a model is asked, and again right before anything is replaced. Otherwise nothing changes.
 /// - What was typed is remembered (in memory only) for `memory` after the last dictation, so "scratch that" also works
@@ -142,6 +151,10 @@ public actor Dictation {
     /// Bumped by Stop: an answer that comes after it changes nothing.
     private var generation = 0
     private var forgetting: Task<Void, Never>?
+    /// Where the last thing typed or changed here left the caret: the next sentence may well have been said before that.
+    private var left: DictationSpot?
+    /// A sentence older than this as its turn comes had to wait for the one before it.
+    private static let waited: Duration = .milliseconds(500)
 
     public init(field: any DictationTyping, limits: Limits = Limits(),
                 rewriter: @escaping @Sendable () async -> (any DictationRewriting)?) {
@@ -190,17 +203,25 @@ public actor Dictation {
     /// How many pieces it could still take back.
     var remembered: Int { ledger.items.count }
 
+    /// Where the user is typing now, to be told again as `said` with the sentence they are saying.
+    public func spot() async -> DictationSpot? { await field.spot() }
+
+    /// Text that went into no field: on the clipboard, for the user to paste.
+    public func keep(_ text: String) async { await field.keep(text) }
+
     // MARK: One sentence
 
-    /// `heardAt`: when it was said, which the time for its translation counts from. `working`: what to show while a model
-    /// is asked, nil when that is over.
+    /// `heardAt`: when it was said, which the time for its translation counts from. `said`: where, nil when that isn't
+    /// known. `working`: what to show while a model is asked, nil when that is over.
     public func take(_ command: DictationCommand, heardAt: ContinuousClock.Instant = .now, options: Options,
+                     said: DictationSpot? = nil,
                      working: @Sendable (String?) async -> Void = { _ in }) async -> DictationResult {
         switch command {
         case .words(let words):
-            return await type(words, heardAt: heardAt, options: options, working: working)
+            return await type(words, heardAt: heardAt, options: options, said: said, working: working)
         case .lineBreak(let paragraph):
-            return record(await field.breakLine(paragraph ? "\n\n" : "\n"), asSpoken: nil)
+            if await isElsewhere(than: said, heardAt: heardAt) { return .elsewhere(text: "") }
+            return await record(await field.breakLine(paragraph ? "\n\n" : "\n"), asSpoken: nil)
         case .takeBack:
             return await takeBack()
         case .rewrite(let change):
@@ -210,12 +231,13 @@ public actor Dictation {
         }
     }
 
-    private func type(_ words: String, heardAt: ContinuousClock.Instant, options: Options,
+    private func type(_ words: String, heardAt: ContinuousClock.Instant, options: Options, said: DictationSpot?,
                       working: @Sendable (String?) async -> Void) async -> DictationResult {
+        // What is said into a password field goes nowhere else: not to another field, the clipboard or a model.
+        if said?.isSecure == true { return .secure }
         guard let language = options.typeIn else {
-            return record(await field.type(words, continues: ledger.continues), asSpoken: nil)
+            return await put(words, said: said, heardAt: heardAt)
         }
-        // What is said into a password field goes to no model either.
         if await field.isSecure() { return .secure }
         let started = generation
         let change = DictationRewrite.Change.typeIn(language)
@@ -227,16 +249,39 @@ public actor Dictation {
         guard started == generation else { return .nothing }
         switch answer {
         case .text(let text):
-            return record(await field.type(options.vocabulary.fix(text), continues: ledger.continues), asSpoken: nil)
+            return await put(options.vocabulary.fix(text), said: said, heardAt: heardAt, translated: true)
         case .missed(let why):
-            return record(await field.type(words, continues: ledger.continues), asSpoken: why)
+            return await put(words, said: said, heardAt: heardAt, translated: true, asSpoken: why)
         }
     }
 
-    private func record(_ insertion: DictationInsertion, asSpoken: DictationMiss?) -> DictationResult {
+    /// Types `text`, unless the user has gone elsewhere since they said it.
+    private func put(_ text: String, said: DictationSpot?, heardAt: ContinuousClock.Instant, translated: Bool = false,
+                     asSpoken: DictationMiss? = nil) async -> DictationResult {
+        if await isElsewhere(than: said, heardAt: heardAt, waited: translated) { return .elsewhere(text: text) }
+        // The first words in another field follow nothing there.
+        let now = await field.spot(), left = left
+        let follows = now.flatMap { now in left.map(now.isSameField(as:)) } ?? true
+        return await record(await field.type(text, continues: ledger.continues && follows), asSpoken: asSpoken)
+    }
+
+    /// Whether the user isn't where they said it any more. `waited`: a model had it in between, as after a sentence before
+    /// it that took long; then the caret counts too, but for where typing here has put it. Said a moment ago, a caret that
+    /// moved is only the user's next keys.
+    private func isElsewhere(than said: DictationSpot?, heardAt: ContinuousClock.Instant, waited: Bool = false) async -> Bool {
+        guard let said, let now = await field.spot() else { return false }
+        if now.isElsewhere(than: said) { return true }
+        guard waited || heardAt.duration(to: .now) > Self.waited, let caret = now.caret, let before = said.caret else { return false }
+        if caret == before { return false }
+        if let end = ledger.last?.piece.end, end.pid == now.pid, end.field == now.field, end.location == caret { return false }
+        return left.map { !$0.isSameField(as: now) || $0.caret != caret } ?? true
+    }
+
+    private func record(_ insertion: DictationInsertion, asSpoken: DictationMiss?) async -> DictationResult {
         switch insertion {
         case .inserted(let piece, let appName):
             ledger.typed(piece)
+            left = await field.spot()
             return .typed(appName: appName, asSpoken: asSpoken)
         case .notTaken(let text): return .notTaken(text: text)
         case .blockedSecureInput: return .secure
@@ -251,6 +296,7 @@ public actor Dictation {
         case .refused(let why): return .refused(why)
         case .replaced:
             ledger.tookBack()
+            left = await field.spot()
             return last.was.isEmpty ? .tookBack(last.piece.text) : .putBack
         }
     }
@@ -280,6 +326,7 @@ public actor Dictation {
             case .refused(let why): return .refused(why)
             case .replaced(let new):
                 ledger.rewrote(count, as: new)
+                left = await field.spot()
                 return .rewrote(undoable: new.place != nil)
             }
         }

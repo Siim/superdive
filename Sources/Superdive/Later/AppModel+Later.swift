@@ -19,8 +19,8 @@ extension AppModel {
             guard let live else { return .locked }
             if Presence.isLocked { return .locked }
             if live.hasTask || hud.isTaskActive { return .task }
-            if live.isDictating || live.checkingSentences || live.isSpeakingReply || !live.partialTranscript.isEmpty
-                || (live.micLive && !live.micStaysOpen) { return .talking }
+            if live.isDictating || live.isFinishingDictation || live.checkingSentences || live.isSpeakingReply
+                || !live.partialTranscript.isEmpty || (live.micLive && !live.micStaysOpen) { return .talking }
             return hud.isComposing || Presence.secondsSinceKey < Presence.typingPause ? .typing : nil
         }
         ports.isAway = { Presence.isLocked || Presence.secondsSinceInput >= Presence.awayAfter }

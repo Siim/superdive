@@ -20,6 +20,13 @@ private final class FakeFieldApp: Accessibility {
         var deletes = 0
         var pastes: [String] = []
         var deselected = 0
+        /// The app isn't named, as one the user hides.
+        var hidden = false
+        /// What Accessibility on this Mac knows of the app all the same.
+        var isTerminal = false
+        var pid: Int32 = 9
+        var copied: String?
+        var looks = 0
     }
 
     let state = Mutex(State())
@@ -44,7 +51,7 @@ private final class FakeFieldApp: Accessibility {
                 }
                 Self.put("", in: &state)
             }
-        })
+        }, copy: { [self] text in state.withLock { $0.copied = text } })
     }
 
     private static func put(_ text: String, in state: inout State) {
@@ -52,9 +59,17 @@ private final class FakeFieldApp: Accessibility {
         state.selection = NSRange(location: state.selection.location + text.utf16.count, length: 0)
     }
 
-    private static func place(_ state: State) -> DictationPlace { DictationPlace(pid: 9, field: 4, location: state.selection.location) }
+    private static func place(_ state: State) -> DictationPlace { DictationPlace(pid: state.pid, field: 4, location: state.selection.location) }
 
-    func frontmostApp() async -> AppInfo? { AppInfo(name: "Notes", bundleID: now.bundleID) }
+    func frontmostApp() async -> AppInfo? { now.hidden ? .hiddenApp(pid: 9) : AppInfo(name: "Notes", bundleID: now.bundleID) }
+    func dictationSpot() async -> DictationSpot? {
+        let state = state.withLock { state in
+            state.looks += 1
+            return state
+        }
+        return DictationSpot(pid: state.pid, field: 4, caret: state.selection.location, selects: state.selection.length > 0,
+                             isSecure: state.secureInput)
+    }
     func actionableElement(at point: CGPoint) async -> UIElement? { nil }
     func lookalikes(of element: UIElement) async -> [UIElement] { [] }
     func focusedElement() async -> UIElement? { nil }
@@ -64,9 +79,9 @@ private final class FakeFieldApp: Accessibility {
 
     func dictationTarget() async -> DictationTarget? {
         let state = now
-        guard state.readable else { return DictationTarget(isSecure: false, caret: .unknown) }
+        guard state.readable else { return DictationTarget(isSecure: false, caret: .unknown, isTerminal: state.isTerminal) }
         return DictationTarget(isSecure: false, caret: DictationTarget.caret(in: state.text, at: state.selection.location),
-                               place: Self.place(state))
+                               place: Self.place(state), isTerminal: state.isTerminal)
     }
 
     func dictatedStanding(of piece: DictatedPiece) async -> DictationStanding {
@@ -179,6 +194,48 @@ private final class FakeFieldApp: Accessibility {
         #expect(await field.isSecure())
     }
 
+    /// A terminal shows its line as text that can be selected, but Delete and Paste go to the shell: "scratch that" would
+    /// take one letter, and a change would come after what it changes.
+    @Test func textInATerminalIsNeverChanged() async throws {
+        let terminals: [@Sendable (inout FakeFieldApp.State) -> Void] = DictatingField.terminals.sorted().map { id in { $0.bundleID = id } } + [
+            { $0.hidden = true; $0.isTerminal = true }, { $0.bundleID = "com.microsoft.VSCode"; $0.isTerminal = true },
+        ]
+        for terminal in terminals {
+            let (app, field) = make()
+            app.change(terminal)
+            let piece = try await typed("git status", into: field)
+            #expect(await field.standing(of: piece) == .unreadable, "said before a model is asked")
+            #expect(await field.replace(piece, with: "") == .refused(.unreadable))
+            #expect(await field.replace(piece, with: "git diff") == .refused(.unreadable))
+            #expect(app.text == "git status")
+            #expect(app.now.deletes == 0 && app.now.pastes == ["git status"] && app.now.selection.length == 0)
+            let dictation = Dictation(field: field) { nil }
+            await dictation.begin()
+            _ = await dictation.take(.words("again"), options: .init())
+            let answer = await dictation.take(.takeBack, options: .init())
+            #expect(answer == .refused(.unreadable) && answer.notice?.isEmpty == false, "with a reason")
+        }
+    }
+
+    @Test func aHiddenTerminalGetsNoLineBreakAndAHiddenAppIsNotNamed() async throws {
+        let (app, field) = make("ls")
+        app.change { $0.hidden = true; $0.isTerminal = true }
+        #expect(await field.breakLine("\n") == .noLineBreaks)
+        #expect(app.text == "ls" && app.now.pastes.isEmpty)
+        app.change { $0.isTerminal = false }
+        guard case .inserted(_, let name) = await field.breakLine("\n") else { Issue.record("not typed"); return }
+        #expect(name == nil)
+    }
+
+    @Test func whichAppsAreTerminals() {
+        #expect(AXAccessibility.isTerminal(owner: "com.googlecode.iterm2", label: nil))
+        #expect(AXAccessibility.isTerminal(owner: "com.apple.Terminal", label: "shell"))
+        #expect(AXAccessibility.isTerminal(owner: "com.microsoft.VSCode", label: "Terminal 1, zsh"))
+        #expect(!AXAccessibility.isTerminal(owner: "com.microsoft.VSCode", label: "main.swift"))
+        #expect(!AXAccessibility.isTerminal(owner: "com.apple.Notes", label: "Terminal"), "a note about one")
+        #expect(!AXAccessibility.isTerminal(owner: nil, label: "Terminal"))
+    }
+
     @Test func aWholeDictationWithEditsLeavesTheClipboardAndTheUsersTextAlone() async {
         let (app, field) = make("Note:")
         let dictation = Dictation(field: field) { nil }
@@ -196,9 +253,11 @@ private final class FakeFieldApp: Accessibility {
 
 private actor SilentMic: AudioCaptureSource {
     private var chunks: AsyncStream<Data>.Continuation?
+    private(set) var starts = 0
 
     func start() async throws -> AudioCapture {
         stop()
+        starts += 1
         let (stream, chunks) = AsyncStream.makeStream(of: Data.self)
         let (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
         levelSink.finish()
@@ -235,6 +294,7 @@ private final class ScriptedRecogniser: SpeechSession {
         continuation.yield(.partial(sentence))
         continuation.yield(.committed(sentence))
     }
+    func hear(_ event: TranscriptEvent) { continuation.yield(event) }
     /// Said right before Dictate is let go: committed as the mic closes.
     func sayLast(_ sentence: String) {
         last.withLock { $0 = sentence }
@@ -250,20 +310,26 @@ private final class ScriptedBrain: Brain {
             brain.tasks.withLock { $0.append(request.task) }
             let reply = brain.reply.withLock { $0 }
             return AsyncThrowingStream { stream in
-                if let reply {
-                    stream.yield(.end(reply: reply, more: false))
-                    stream.finish()
-                } else {
-                    stream.finish(throwing: SuperdiveError.brain("offline"))
+                Task {
+                    while brain.thinks.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(5)) }
+                    if let reply {
+                        stream.yield(.end(reply: reply, more: false))
+                        stream.finish()
+                    } else {
+                        stream.finish(throwing: SuperdiveError.brain("offline"))
+                    }
                 }
             }
         }
-        func close() async {}
+        func close() async { brain.closed.withLock { $0 += 1 } }
     }
 
     let tasks = Mutex<[String]>([])
     let reply = Mutex<String?>(nil)
     let opened = Mutex(0)
+    let closed = Mutex(0)
+    /// Its answers wait until this is off.
+    let thinks = Mutex(false)
     var supportsStreaming: Bool { get async { true } }
     func plan(_ request: BrainRequest) async throws -> Plan { throw SuperdiveError.brain("no plans here") }
     func open(effort: String?) async -> any BrainSession {
@@ -286,6 +352,7 @@ private struct NoSecrets: SecretStore {
         let brains = Mutex(0)
         let mic = SilentMic()
         let recognisers = Mutex<[ScriptedRecogniser]>([])
+        let locked = Mutex(false)
         var recogniser: ScriptedRecogniser? { recognisers.withLock { $0.last } }
     }
 
@@ -317,7 +384,9 @@ private struct NoSecrets: SecretStore {
         }
         let controller = LiveSessionController(
             settings: settings, keys: KeyStore(secrets: NoSecrets(), environment: ["ELEVENLABS_API_KEY": "test-key"], devFiles: []),
-            makeBrain: { _ in box.brains.withLock { $0 += 1 }; return box.brain }, diagnostics: nil, ears: ears,
+            makeBrain: { _ in box.brains.withLock { $0 += 1 }; return box.brain }, diagnostics: nil,
+            // In memory: a failed expectation prints the session, and the real store would ask for the Keychain.
+            t3CodeTokens: .inMemory(), screenIsLocked: { box.locked.withLock { $0 } }, ears: ears,
             dictationField: DictatingField(accessibility: box.app, keys: box.app.keys))
         try await body(controller, settings, box)
         controller.stop()
@@ -423,6 +492,183 @@ private struct NoSecrets: SecretStore {
             #expect(await waitUntil { controller.isDictating }, "and dictation starts")
             #expect(controller.dictationLead == "Dictating in English…")
             #expect(controller.tasksStarted == 0)
+        }
+    }
+
+    // MARK: What happens around it
+
+    /// A translation may take seconds after Dictate is let go. What the user does about the mic meanwhile stands.
+    @Test func theOpenMicComesBackOnlyWhenNothingWasDoneAboutItMeanwhile() async throws {
+        let ways: [(name: String, act: (HUDModel, LiveSessionController) -> Void, comesBack: Bool)] = [
+            ("nothing", { _, _ in }, true),
+            ("dictated again", { hud, _ in hud.dictate(); hud.dictate() }, true),
+            ("muted while dictating again", { hud, session in hud.dictate(); session.setMicMuted(true) }, false),
+            ("Talk on and off", { hud, _ in hud.toggleListening(); hud.toggleListening() }, false),
+            ("Type", { hud, _ in hud.beginComposing() }, false),
+            ("closed from the orb", { hud, _ in hud.closeSession() }, false),
+        ]
+        for way in ways {
+            try await run { $0.app.voiceMode = .openMic; $0.app.dictationLanguage = "en" } _: { controller, settings, box in
+                let hud = HUDModel(session: controller, settings: settings)
+                controller.hud = hud
+                hud.toggleListening()
+                #expect(await waitUntil { await box.mic.starts == 1 })
+                box.brain.reply.withLock { $0 = "Hello." }
+                box.brain.thinks.withLock { $0 = true }
+                let recogniser = try await dictate(controller, box)
+                recogniser.say("Tere.")
+                #expect(await waitUntil { box.brain.tasks.withLock { $0.count } == 1 })
+                hud.dictate()
+                #expect(await waitUntil { controller.isFinishingDictation && !controller.micLive })
+                way.act(hud, controller)
+                box.brain.thinks.withLock { $0 = false }
+                #expect(await waitUntil { !controller.isFinishingDictation && !controller.isDictating })
+                #expect(await waitUntil { box.app.text == "Hello." })
+                let opens = way.comesBack
+                #expect(await waitUntil { controller.micLive == opens }, "\(way.name)")
+                try await Task.sleep(for: .milliseconds(50))
+                let live = controller.micLive
+                #expect(live == opens, "\(way.name)")
+            }
+        }
+    }
+
+    /// Typing to Superdive closes the mic without the end the mic otherwise tells.
+    @Test func typingToSuperdiveEndsTheDictationToo() async throws {
+        try await run { $0.app.dictationLanguage = "en" } _: { controller, settings, box in
+            let hud = HUDModel(session: controller, settings: settings)
+            controller.hud = hud
+            box.brain.reply.withLock { $0 = "Hello." }
+            let recogniser = try await dictate(controller, box)
+            recogniser.say("Tere.")
+            #expect(await waitUntil { box.app.text == "Hello." })
+            recogniser.hear(.partial("ja veel"))
+            #expect(await waitUntil { controller.partialTranscript == "ja veel" })
+            hud.beginComposing()
+            #expect(hud.draft == "ja veel")
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            #expect(await waitUntil { box.brain.closed.withLock { $0 } == box.brain.opened.withLock { $0 } }, "the model is let go")
+            hud.cancelComposing()
+            #expect(box.app.text == "Hello.")
+        }
+    }
+
+    /// A task in front types and clicks where the dictated words go; one behind the user's windows doesn't.
+    @Test func dictationHoldsUpOnlyATaskInTheSameApp() {
+        let mail = Venue.background(TargetWindow(app: AppInfo(name: "Mail", pid: 7), windowID: 1))
+        #expect(VoiceRouting.dictationGoesIntoTask(at: .foreground, front: 9))
+        #expect(!VoiceRouting.dictationGoesIntoTask(at: mail, front: 9))
+        #expect(VoiceRouting.dictationGoesIntoTask(at: mail, front: 7))
+    }
+
+    /// A phone or a script can't open the microphone of a Mac nobody may be at.
+    @Test func onlySomeoneAtTheMacOpensTheMicrophoneWithARequest() {
+        for origin in [RequestOrigin.typed, .pushToTalk, .openMic] { #expect(LiveSessionController.opensMic(for: origin)) }
+        for origin in [RequestOrigin.cli, .agent, .later] { #expect(!LiveSessionController.opensMic(for: origin)) }
+    }
+
+    /// From a phone or `--run`, it is only the setting: nobody at the Mac asked it to listen.
+    @Test func onlySomeoneAtTheMacStartsDictatingWithARequest() async throws {
+        try await run { controller, settings, box in
+            controller.submit("Dictate in English.", origin: .cli)
+            #expect(settings.app.dictationLanguage == "en")
+            try await Task.sleep(for: .milliseconds(80))
+            let live = controller.micLive, starts = await box.mic.starts
+            #expect(!live && starts == 0)
+            controller.submit("Dictate in English.")
+            #expect(await waitUntil { controller.isDictating })
+        }
+    }
+
+    @Test func nothingOpensTheMicrophoneOfALockedMac() async throws {
+        for mode in VoiceMode.allCases {
+            try await run { $0.app.voiceMode = mode } _: { controller, _, box in
+                box.locked.withLock { $0 = true }
+                controller.submit("Dictate in English.", origin: .openMic)
+                controller.startDictation()
+                controller.startListening()
+                controller.setMicMuted(false)
+                try await Task.sleep(for: .milliseconds(80))
+                let live = controller.micLive || controller.isDictating, starts = await box.mic.starts
+                #expect(!live && starts == 0)
+            }
+        }
+    }
+
+    // MARK: Where the words go
+
+    /// The translation took a moment, and by then the user is in another app, or has selected something.
+    @Test func aSentenceIsTypedOnlyWhereItWasSaid() async throws {
+        let moves: [@Sendable (inout FakeFieldApp.State) -> Void] = [
+            { $0.pid = 10 }, { $0.selection = NSRange(location: 0, length: 4) }, { $0.selection = NSRange(location: 2, length: 0) },
+        ]
+        for move in moves {
+            try await run { $0.app.dictationLanguage = "en" } _: { controller, settings, box in
+                box.app.change { $0.text = "Mine"; $0.selection = NSRange(location: 4, length: 0) }
+                box.brain.reply.withLock { $0 = "Hello." }
+                box.brain.thinks.withLock { $0 = true }
+                let recogniser = try await dictate(controller, box)
+                #expect(await waitUntil { box.app.now.looks > 0 })
+                recogniser.say("Tere.")
+                #expect(await waitUntil { box.brain.tasks.withLock { $0.count } == 1 })
+                controller.stopDictation()
+                #expect(await waitUntil { controller.isFinishingDictation })
+                #expect(AgentTasks(session: controller, settings: settings) { false }.userActivity() != nil,
+                        "a coding agent doesn't start among the words")
+                box.app.change(move)
+                box.brain.thinks.withLock { $0 = false }
+                #expect(await waitUntil { box.app.now.copied == "Hello." })
+                #expect(await waitUntil { controller.notice == VoiceRouting.dictationMovedNotice })
+                #expect(box.app.text == "Mine" && box.app.now.pastes.isEmpty)
+            }
+        }
+    }
+
+    /// Scribe ends a sentence a second or more after its last word: long enough to click into another window.
+    @Test func leavingBeforeTheSentenceIsInKeepsItFromTheNextApp() async throws {
+        try await run { controller, _, box in
+            let recogniser = try await dictate(controller, box)
+            recogniser.say("First.")
+            #expect(await waitUntil { box.app.text == "First." })
+            let looks = box.app.now.looks
+            recogniser.hear(.partial("my secret"))
+            #expect(await waitUntil { box.app.now.looks > looks })
+            #expect(await waitUntil { controller.partialTranscript == "my secret" })
+            try await Task.sleep(for: .milliseconds(30))
+            box.app.change { $0.pid = 10; $0.text = ""; $0.selection = NSRange(location: 0, length: 0) }
+            recogniser.hear(.committed("My secret."))
+            #expect(await waitUntil { box.app.now.copied == "My secret." })
+            #expect(await waitUntil { controller.notice == VoiceRouting.dictationMovedNotice })
+            #expect(box.app.text.isEmpty)
+            // What is said there goes there.
+            recogniser.say("Hello Anna.")
+            #expect(await waitUntil { box.app.text == "Hello Anna." })
+        }
+    }
+
+    @Test func aSentenceTakenForAnEchoIsKeptAndSaid() async throws {
+        try await run { controller, _, box in
+            let recogniser = try await dictate(controller, box)
+            recogniser.hear(.echo("Can we meet on Thursday?"))
+            #expect(await waitUntil { box.app.now.copied == "Can we meet on Thursday?" })
+            #expect(await waitUntil { controller.notice == VoiceRouting.dictationEchoNotice })
+            #expect(box.app.text.isEmpty)
+            recogniser.say("Yes.")
+            #expect(await waitUntil { box.app.text == "Yes." })
+        }
+    }
+
+    /// The words showed, and no final text ever came for them.
+    @Test func whatWasNotHeardToItsEndIsKeptAndSaid() async throws {
+        try await run { controller, _, box in
+            let recogniser = try await dictate(controller, box)
+            recogniser.say("Hello.")
+            recogniser.hear(.partial("see you on"))
+            #expect(await waitUntil { controller.partialTranscript == "see you on" && box.app.text == "Hello." })
+            controller.stopDictation()
+            #expect(await waitUntil { controller.notice == VoiceRouting.dictationCutNotice })
+            #expect(await waitUntil { box.app.now.copied == "see you on" })
+            #expect(box.app.text == "Hello.")
         }
     }
 

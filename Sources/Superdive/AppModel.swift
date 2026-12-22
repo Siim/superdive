@@ -291,7 +291,7 @@ final class AppModel {
     private var updateMoment: UpdateMoment {
         UpdateMoment(
             hasTask: session.hasTask || hud.isTaskActive || later?.isBusy == true,
-            hearing: session.isDictating || session.micStreaming || session.checkingSentences
+            hearing: session.isDictating || session.isFinishingDictation || session.micStreaming || session.checkingSentences
                 || !session.partialTranscript.isEmpty || (session.micLive && !session.micStaysOpen),
             composing: hud.isComposing,
             speaking: session.isSpeakingReply,
