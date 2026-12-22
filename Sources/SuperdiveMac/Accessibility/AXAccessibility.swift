@@ -28,6 +28,9 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         "com.operasoftware.Opera", "ai.perplexity.comet", "company.thebrowser.dia",
     ]
 
+    /// The apps the user hides from Superdive. Nothing of theirs is read: not their focused element and window
+    /// (`focusedAppElement`), not what is under a point (`elementAtPosition`), not their status items (`readExtras`).
+    let hidden: HiddenApps
     public let messagingTimeout: Float
     /// Wall-clock budget for `summary` and `lookalikes` walks.
     public let walkDeadline: Duration
@@ -111,7 +114,9 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         case skip
     }
 
-    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(80)) {
+    public init(messagingTimeout: Float = 0.12, registrySnapshots: Int = 64, walkDeadline: Duration = .milliseconds(80),
+                hidden: HiddenApps = .shared) {
+        self.hidden = hidden
         self.messagingTimeout = messagingTimeout
         self.walkDeadline = walkDeadline
         registry = ElementRegistry(capacity: registrySnapshots)
@@ -154,9 +159,12 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
     }
 
     /// `focusedElement` leaves password fields out, so it can't tell one from no focus at all: this can.
+    ///
+    /// The one read in a hidden app: the user dictates into it themselves, and what this says (a password field or not,
+    /// the character before the caret) only decides here, on this Mac, how their words are put in.
     public func dictationTarget() async -> DictationTarget? {
         await onQueue {
-            guard let focused = self.focusedAXElement(), !AX.isOwnProcess(focused) else { return nil }
+            guard let focused = self.focusedAXElement(forDictation: true), !AX.isOwnProcess(focused) else { return nil }
             guard Self.isSecure(focused) != true else { return DictationTarget(isSecure: true, caret: .unknown) }
             guard let text = AX.string(AX.attribute(focused, AX.value)),
                   let selection = AX.range(AX.attribute(focused, AX.selectedTextRange)) else {
@@ -218,6 +226,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return await onQueue { self.walkFocusedWindow(limit: limit) }
     }
 
+    /// Also a hidden app's: it is what the Pilot and Hands ask `HiddenApps` about before they act there.
     public func windowOwner(at point: CGPoint) async -> String? {
         guard point.x.isFinite, point.y.isFinite else { return nil }
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) else {
@@ -464,10 +473,11 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return false
     }
 
-    func focusedAppElement() -> AXUIElement? {
+    /// The app the keyboard is in, for reading it. Nil for a hidden one, but `forDictation`.
+    func focusedAppElement(forDictation: Bool = false) -> AXUIElement? {
         if let app = AX.element(AX.attribute(systemWide, AX.cfFocusedApplication)), let pid = AX.pid(app),
            pid != AX.ownPID {
-            if isCircuitOpen(for: pid) { return nil }
+            if isCircuitOpen(for: pid) || (!forDictation && hidden.hides(pid: pid)) { return nil }
             prepare(pid)
             AXUIElementSetMessagingTimeout(app, messagingTimeout)
             return app
@@ -477,15 +487,15 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         // target app. Fall through to the frontmost app (still returning nil if Superdive itself is frontmost).
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               pid != AX.ownPID else { return nil }
-        if isCircuitOpen(for: pid) { return nil }
+        if isCircuitOpen(for: pid) || (!forDictation && hidden.hides(pid: pid)) { return nil }
         prepare(pid)
         return appElement(pid)
     }
 
     /// The focused element, asked of the focused app (never Superdive): the system-wide focused element would be
     /// Superdive's own when its panel took the keyboard meanwhile, read off the main thread.
-    private func focusedAXElement() -> AXUIElement? {
-        guard let app = focusedAppElement(),
+    private func focusedAXElement(forDictation: Bool = false) -> AXUIElement? {
+        guard let app = focusedAppElement(forDictation: forDictation),
               let focused = AX.element(AX.attribute(app, AX.focusedUIElement)),
               !AX.isOwnProcess(focused) else { return nil }
         return focused
@@ -499,6 +509,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         }
         let running = pid.flatMap { NSRunningApplication(processIdentifier: $0) } ?? NSWorkspace.shared.frontmostApplication
         guard let running else { return nil }
+        if hidden.hides(pid: running.processIdentifier) { return .hiddenApp(pid: running.processIdentifier) }
         let name = running.localizedName ?? running.bundleURL?.deletingPathExtension().lastPathComponent ?? "App"
         return AppInfo(name: name, bundleID: running.bundleIdentifier, pid: running.processIdentifier,
                        ownerBundleID: ownerBundleID(pid: running.processIdentifier))
@@ -714,6 +725,21 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         return displays.prefix(Int(count)).map(CGDisplayBounds)
     }
 
+    /// Whether `element` is a hidden app's.
+    func isHidden(_ element: AXUIElement) -> Bool {
+        guard hidden.isActive, let pid = AX.pid(element) else { return false }
+        return hidden.hides(pid: pid)
+    }
+
+    /// The processes keys go to: the app in front, and the one whose panel took the keyboard without coming to the front
+    /// (a password manager's quick search).
+    func keyboardPIDs() async -> Set<pid_t> {
+        await onQueue {
+            let focused = AX.element(AX.attribute(self.systemWide, AX.cfFocusedApplication)).flatMap(AX.pid)
+            return Set([focused, NSWorkspace.shared.frontmostApplication?.processIdentifier].compactMap { $0 })
+        }
+    }
+
     private func elementAtPosition(_ point: CGPoint) -> AXUIElement? {
         guard point.x.isFinite, point.y.isFinite else { return nil }
         // The displays first, so the window list is read as close to the hit-test as can be. Without it, whether
@@ -726,14 +752,14 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
         case .systemWide:
             root = systemWide
         case .application(let pid):
-            guard pid > 0, pid != AX.ownPID, !isCircuitOpen(for: pid) else { return nil }
+            guard pid > 0, pid != AX.ownPID, !isCircuitOpen(for: pid), !hidden.hides(pid: pid) else { return nil }
             root = appElement(pid)
         case .skip:
             return nil
         }
         var raw: AXUIElement?
         guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &raw) == .success,
-              let hit = raw, !AX.isOwnProcess(hit), !isCircuitOpen(for: hit) else { return nil }
+              let hit = raw, !AX.isOwnProcess(hit), !isCircuitOpen(for: hit), !isHidden(hit) else { return nil }
         return hit
     }
 
@@ -1203,7 +1229,7 @@ public final class AXAccessibility: Accessibility, @unchecked Sendable {
                   let known = registry.value(snapshot: found.snapshot, id: found.id) else { return [] }
             live = known
         }
-        guard ContinuousClock.now < deadline, !isCircuitOpen(for: live) else { return [] }
+        guard ContinuousClock.now < deadline, !isCircuitOpen(for: live), !isHidden(live) else { return [] }
 
         // Ancestors up to the window: start near the element (siblings, cousins) and widen to the window if time allows.
         var ancestors: [AXUIElement] = []

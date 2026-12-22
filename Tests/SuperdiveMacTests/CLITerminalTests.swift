@@ -248,6 +248,26 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
         #expect(!monitor.passive)
     }
 
+    /// A hidden app is asked about like that too, and its name stays out of redirected output.
+    @Test func terminalGuardAsksBeforeATaskSeesAHiddenApp() async throws {
+        let signal = HiddenApp(bundleID: "org.whispersystems.signal-desktop", name: "Signal")
+        let terminal = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: true)
+        let redirected = TerminalGuard(lines: TerminalLines(), monitor: TakeoverMonitor(), interactive: false)
+        #expect(terminal.hiddenQuestion(HiddenAppInTheWay(app: signal, wanted: true))
+                == "\n  ⚠︎ Signal is hidden from Superdive.\n    Allow it for this task? [y/N] ")
+        #expect(terminal.hiddenQuestion(HiddenAppInTheWay(app: signal))
+                == "\n  ⚠︎ Signal is in the way, and it is hidden from Superdive.\n    Allow it for this task? [y/N] ")
+        #expect(!redirected.hiddenQuestion(HiddenAppInTheWay(app: signal)).contains("Signal"))
+
+        let monitor = TakeoverMonitor()
+        let guardian = TerminalGuard(lines: TerminalLines(), monitor: monitor)
+        let asking = Task { await guardian.allowHidden(Step(kind: .openApp, app: "Signal"), HiddenAppInTheWay(app: signal)) }
+        #expect(await eventually { monitor.passive })
+        asking.cancel()
+        #expect(await asking.value == false)
+        #expect(!monitor.passive)
+    }
+
     @Test func traceCLIAndTerminalGuardNeverLeakRawSensitiveData() {
         let rawCard = "4111 1111 1111 1111"
         let rawKey = ["sk-", "ant-", "api03-1234567890abcdef1234567890"].joined()

@@ -1359,6 +1359,35 @@ extension Array where Element: Sendable {
         try await ears.overhear(enabled: false)
     }
 
+    /// The user hides an app that may have been the one talking.
+    @Test func whatWasOverheardIsForgottenAndListeningGoesOn() async throws {
+        let computer = FakeAudioSource()
+        let factory = SessionFactory()
+        let ears = makeEars(factory, computer: computer)
+        try await ears.overhear(enabled: true)
+        await computer.feed(loud)
+        let first = try #require(await eventually { factory.sessions.count == 1 } ? factory.sessions[0] : nil)
+        #expect(await eventually { await first.sent.count == 1 })
+        await first.emit(.committed("The code is zebra."))
+        await first.emit(.partial("and the other"))
+        #expect(await eventually { await ears.recentTranscript()?.contains("zebra") == true })
+
+        await ears.forgetOverheard()
+        #expect(await ears.recentTranscript()?.contains("zebra") != true)
+        #expect(await first.closed)
+        #expect(await ears.isOverhearing)
+        // What the closed session still says isn't taken; the next sound opens a new one.
+        await first.emit(.committed("and the other one is lion."))
+        await computer.feed(loud)
+        #expect(await eventually { factory.sessions.count == 2 })
+        let second = factory.sessions[1]
+        #expect(await eventually { await second.sent.count >= 1 })
+        await second.emit(.committed("Snow is expected."))
+        #expect(await eventually { await ears.recentTranscript()?.contains("Snow") == true })
+        #expect(await ears.recentTranscript()?.contains("lion") != true)
+        try await ears.overhear(enabled: false)
+    }
+
     @Test func authErrorTurnsOverhearingOff() async throws {
         let computer = FakeAudioSource()
         let factory = SessionFactory()

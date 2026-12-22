@@ -199,13 +199,29 @@ public protocol WindowServerReads: Sendable {
     func isRunning(_ pid: Int32) -> Bool
 }
 
+/// Windows of apps the user hides from Superdive are listed too, since they cover others, but without title and name.
 public struct LiveWindowServer: WindowServerReads {
+    private let hidden: HiddenApps
+
     enum OccluderScanResult {
         case fullyCovered
         case occluders([CGRect])
     }
 
-    public init() {}
+    public init(hidden: HiddenApps = .shared) {
+        self.hidden = hidden
+    }
+
+    private func withoutHiddenNames(_ records: [WindowRecord]) -> [WindowRecord] {
+        guard hidden.isActive else { return records }
+        return records.map { record in
+            guard hidden.hides(pid: record.pid) else { return record }
+            var unnamed = record
+            unnamed.name = ""
+            unnamed.ownerName = ""
+            return unnamed
+        }
+    }
 
     public func window(_ id: UInt32) -> WindowRecord? {
         autoreleasepool {
@@ -215,7 +231,7 @@ public struct LiveWindowServer: WindowServerReads {
                 guard let dict = WindowRecord.dictionary(at: index, in: list),
                       WindowRecord.cfUInt32(dict, key: kCGWindowNumber) == id else { continue }
                 if let record = WindowRecord.parseCFDictionary(dict, knownID: id) {
-                    return record
+                    return withoutHiddenNames([record]).first
                 }
             }
             return nil
@@ -246,7 +262,7 @@ public struct LiveWindowServer: WindowServerReads {
                                                         CGWindowID(id)) else {
                 return []
             }
-            return WindowRecord.parseCFArray(list, excludingID: id)
+            return withoutHiddenNames(WindowRecord.parseCFArray(list, excludingID: id))
         }
     }
 
@@ -256,7 +272,7 @@ public struct LiveWindowServer: WindowServerReads {
                                                         kCGNullWindowID) else {
                 return []
             }
-            return WindowRecord.parseCFArray(list, excludingID: nil)
+            return withoutHiddenNames(WindowRecord.parseCFArray(list, excludingID: nil))
         }
     }
 

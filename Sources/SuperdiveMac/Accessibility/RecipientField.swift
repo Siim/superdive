@@ -1,5 +1,6 @@
 import ApplicationServices
 import Foundation
+import SuperdiveCore
 
 /// Where a step that sends acts, read through Accessibility when its review is asked: the focused window's title, and
 /// the value of the recipient field (a text or token field labelled To or Recipients) of the draft that holds the focus.
@@ -161,10 +162,10 @@ public enum RecipientField {
 
     /// The front window of the app with `pid`: its title, and the value of the recipient field of the draft that holds
     /// the app's focus, read live with a short Accessibility timeout per call and `budget` for the whole search. Runs off
-    /// the main thread.
-    public static func read(pid: pid_t, timeout: Float = 0.25,
-                            budget: Duration = .milliseconds(300)) -> (window: String?, recipient: String?) {
-        guard pid > 0, pid != AX.ownPID else { return (nil, nil) }
+    /// the main thread. Nothing for a hidden app.
+    public static func read(pid: pid_t, timeout: Float = 0.25, budget: Duration = .milliseconds(300),
+                            hidden: HiddenApps = .shared) -> (window: String?, recipient: String?) {
+        guard pid > 0, pid != AX.ownPID, !hidden.hides(pid: pid) else { return (nil, nil) }
         return autoreleasepool {
             let application = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(application, timeout)

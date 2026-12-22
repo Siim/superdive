@@ -16,6 +16,11 @@ import Synchronization
 /// behind the user's own input. A brake throws `ActionInterrupted` (saying whether anything with an effect landed
 /// first); a stop throws `CancellationError`, or `ActionInterrupted(partial: true)` once something with an effect
 /// landed (the Return that sent a message's first line), so the Pilot never reports that nothing was sent.
+///
+/// Never into an app the user hides from Superdive (`HiddenApps`), which the pictures leave out: right before a press,
+/// a drag or a scroll it checks the window on top there, before keys who has the keyboard, and before opening an app
+/// which one it is. Then it throws `HiddenAppInTheWay` and the Pilot asks the user. With nothing hidden, none of that
+/// is read.
 public final class CGEventHands: Hands, @unchecked Sendable {
     // @unchecked: `source` is only used to create events (thread-safe in CoreGraphics); `actionSpeedSetting` is behind a Mutex.
 
@@ -43,6 +48,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private let ownPID: Int32
     private let activatePID: (@Sendable (Int32) async throws -> Void)?
     private let activationNotificationCenter: NotificationCenter
+    private let hidden: HiddenApps
+    private let keyboardOwners: (@Sendable () async -> Set<Int32>)?
     private let lastPost = Mutex<ContinuousClock.Instant?>(nil)
 
     /// How often `type(_:into:)` polls Accessibility for focus to settle after clicking a field, and its cap.
@@ -136,7 +143,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// `focusedElement` what has keyboard focus (nil: ask Accessibility), `now`/`sleep` drive post-click focus and
     /// scroll-end polling, `onSyntheticPointer` reports synthetic pointer coordinates before posting, and
     /// `clickWindowServer`/`ownPID`/`activatePID` activate non-frontmost normal-layer windows before clicking (nil in
-    /// tests so fake posters never touch live WindowServer state).
+    /// tests so fake posters never touch live WindowServer state). `keyboardOwners` says which processes keys go to, asked
+    /// only while an app is `hidden`.
     init(accessibility: AXAccessibility, apps: any AppCatalog, actionSpeed: ActionSpeed, brake: ActionBrake?,
          poster: any EventPoster, pointer: @escaping @Sendable () -> CGPoint,
          reduceMotion: @escaping @Sendable () -> Bool = { false },
@@ -152,7 +160,10 @@ public final class CGEventHands: Hands, @unchecked Sendable {
          clickWindowServer: (any WindowServerReads)? = nil,
          ownPID: Int32 = ProcessInfo.processInfo.processIdentifier,
          activatePID: (@Sendable (Int32) async throws -> Void)? = nil,
-         activationNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+         activationNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         hidden: HiddenApps = .shared, keyboardOwners: (@Sendable () async -> Set<Int32>)? = nil) {
+        self.hidden = hidden
+        self.keyboardOwners = keyboardOwners
         self.accessibility = accessibility
         self.apps = apps
         self.brake = brake
@@ -235,6 +246,38 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     private func checkpoint(_ stroke: Stroke) throws {
         if Task.isCancelled { throw CancellationError() }
         if brake?.isEngaged == true { throw ActionInterrupted(partial: stroke.landed) }
+    }
+
+    // MARK: Hidden apps
+
+    /// The hidden app whose window takes a press at `point`, in `windows` front to back. Superdive's own windows, and
+    /// whatever clicks pass through (`VisibleArea.isOccluder`), are looked through; a hidden app's own window never is.
+    static func hiddenAppOnTop(at point: CGPoint, in windows: [WindowRecord], ownPID: Int32, screens: [CGRect],
+                               hidden: HiddenApps) -> HiddenApp? {
+        for window in windows where window.isOnScreen && window.pid != ownPID && window.alpha > 0 && window.bounds.contains(point) {
+            if let app = hidden.app(owning: window.pid) { return app }
+            if VisibleArea.isOccluder(window, ownPID: ownPID, screens: screens) { return nil }
+        }
+        return nil
+    }
+
+    private func refuseHidden(at point: CGPoint) throws {
+        guard hidden.isActive else { return }
+        let server = clickWindowServer ?? LiveWindowServer(hidden: hidden)
+        if let app = Self.hiddenAppOnTop(at: point, in: server.onScreenWindows(), ownPID: ownPID, screens: server.screens(),
+                                         hidden: hidden) {
+            throw HiddenAppInTheWay(app: app)
+        }
+    }
+
+    /// Before keys. `begun`: some of them are in already, so typing them again would repeat them; the user (or the app)
+    /// moved the keyboard meanwhile, and the task is theirs until Resume, as after any takeover.
+    private func refuseHiddenKeyboard(begun: Bool = false) async throws {
+        guard hidden.isActive else { return }
+        let owners = if let keyboardOwners { await keyboardOwners() } else { await accessibility.keyboardPIDs() }
+        guard let app = owners.lazy.compactMap({ self.hidden.app(owning: $0) }).first else { return }
+        if begun { throw ActionInterrupted(partial: true) }
+        throw HiddenAppInTheWay(app: app)
     }
 
     // MARK: Pointer
@@ -343,6 +386,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     private func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1, stroke: Stroke) async throws {
         try validate(point)
+        try refuseHidden(at: point)
         try await activateWindowIfNeeded(at: point, stroke: stroke)
         let pacing = self.pacing
         let here = pointer()
@@ -357,6 +401,8 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = button == .right
             ? (.rightMouseDown, .rightMouseUp, .right)
             : (.leftMouseDown, .leftMouseUp, .left)
+        // Again right before the press: one may have opened there during the glide.
+        try refuseHidden(at: point)
         let clicks = min(3, max(1, count))
         for clickState in 1...clicks {
             if clickState > 1 { try await sleep(for: pacing.multiClickGap) }
@@ -386,6 +432,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             try await move(to: first, stroke: stroke)
         }
         try checkpoint(stroke)
+        for end in [first, points[points.count - 1]] { try refuseHidden(at: end) }
         try post(mouse: .leftMouseDown, at: first, button: .left)
         stroke.landed = true
         var last = first
@@ -473,6 +520,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
 
     private func press(_ element: UIElement, clickIfFails: Bool, stroke: Stroke) async throws {
         try checkpoint(stroke)
+        if let app = hidden.app(for: element.ownerBundleID) { throw HiddenAppInTheWay(app: app) }
         switch await accessibility.press(element) {
         case .pressed, .timedOut:
             return
@@ -583,6 +631,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         var deadline = clock.now
         for (index, piece) in pieces.enumerated() {
             try checkpoint(stroke)
+            try await refuseHiddenKeyboard(begun: index > 0)
             switch piece {
             case .returnKey:
                 try await tap(key: KeyCodes.returnKey, flags: [], pacing: pacing, stroke: stroke)
@@ -633,6 +682,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
         guard let (code, flags) = KeyCodes.resolve(chord) else {
             throw SuperdiveError.invalidOutput("unknown key \(chord.key)")
         }
+        try await refuseHiddenKeyboard()
         let pacing = self.pacing
         // Modifier keys go down first and up last, like fingers on a keyboard. Cut off part-way, the ones down go up:
         // a modifier left down would change every key the user presses next.
@@ -763,6 +813,7 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     /// One wheel gesture at `location`: `steps` ticks of `delta` pixels spaced by `interval` (no sleep after the final
     /// tick). A gesture that began ends, also when it is cut off: an app left mid-gesture may keep scrolling.
     private func wheel(_ delta: Int32, steps: Int, interval: Duration, at location: CGPoint, stroke: Stroke) async throws {
+        try refuseHidden(at: location)
         let tickCount = max(1, steps)
         var began = false
         do {
@@ -819,7 +870,14 @@ public final class CGEventHands: Hands, @unchecked Sendable {
     // MARK: Apps
 
     public func openApp(_ name: String) async throws {
+        if name == AppInfo.hiddenAppName {
+            // The Brain's name for the app in front: nothing to open, only to ask about while it is hidden.
+            guard let front = (clickWindowServer ?? LiveWindowServer(hidden: hidden)).frontmostPID(),
+                  let app = hidden.app(owning: front) else { return }
+            throw HiddenAppInTheWay(app: app, wanted: true)
+        }
         guard let url = await resolveApp(name) else { throw SuperdiveError.refused("No app named \(name)") }
+        if let app = Self.hiddenApp(at: url, hidden: hidden) { throw HiddenAppInTheWay(app: app, wanted: true) }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         let app: NSRunningApplication
@@ -829,6 +887,12 @@ public final class CGEventHands: Hands, @unchecked Sendable {
             throw SuperdiveError.refused("Couldn't open \(url.deletingPathExtension().lastPathComponent).")
         }
         try await waitUntilFrontmost(pid: app.processIdentifier, timeout: .seconds(3))
+    }
+
+    /// The hidden app in the bundle at `url`.
+    static func hiddenApp(at url: URL, hidden: HiddenApps) -> HiddenApp? {
+        guard hidden.isActive else { return nil }
+        return hidden.app(for: Bundle(url: url)?.bundleIdentifier)
     }
 
     struct RunningAppRecord: Sendable {

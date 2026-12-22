@@ -1018,6 +1018,7 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         if Task.isCancelled { throw CancellationError() }
         if brake?.isEngaged == true { throw ActionInterrupted(partial: false) }
         let bundleID = Bundle(url: bundleURL)?.bundleIdentifier
+        if let app = accessibility.hidden.app(for: bundleID) { throw HiddenAppInTheWay(app: app, wanted: true) }
         if let ownBundleID, let bundleID, bundleID == ownBundleID {
             throw NeedsForeground(reason: "Superdive never launches itself in the background")
         }
@@ -1057,6 +1058,10 @@ public final class BackgroundHands: Hands, @unchecked Sendable {
         }
         if target.app.pid <= 0 || target.app.pid == ownPID {
             throw NeedsForeground(reason: "Superdive never acts on itself in the background")
+        }
+        // Hidden from Superdive since the task began. Part-way, what landed is said first; the next step asks.
+        if let app = accessibility.hiddenTarget {
+            throw partial ? ActionInterrupted(partial: true) : HiddenAppInTheWay(app: app, wanted: true)
         }
         if let appClass, let reason = Self.frontOnlyReason(for: appClass) {
             throw NeedsForeground(reason: reason)
