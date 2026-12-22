@@ -339,7 +339,12 @@ struct HUDStrip: View {
                         model.planExpanded.toggle()
                     }
                 }
-                if model.phase != .planning, !model.openMic {
+                if model.cardWaitsBehindField {
+                    HUDPillButton(title: HUDCopy.showReview, tone: .primary,
+                                  help: "Close the text field, keeping what you typed, and show the waiting review") {
+                        model.showWaitingReview()
+                    }
+                } else if model.phase != .planning, !model.openMic {
                     HUDIconButton(systemName: "mic", label: "Correct by voice. Pauses the task.") { model.correctByVoice() }
                 }
             case .paused:
@@ -474,7 +479,7 @@ struct MuteButton: View {
         let live = model.session.micLive
         HUDIconButton(systemName: live ? "mic.fill" : "mic.slash", label: live ? "Mute the microphone" : "Unmute the microphone",
                       active: live) {
-            model.session.setMicMuted(live)
+            model.toggleMute()
         }
     }
 }
@@ -634,6 +639,17 @@ struct ComposeStrip: View {
     let model: HUDModel
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            strip
+            if model.showsDictationUnderField {
+                DictationLine(model: model)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private var strip: some View {
         HStack(alignment: .center, spacing: 9) {
             Image(systemName: "text.cursor")
                 .font(.system(size: 12, weight: .semibold))
@@ -658,6 +674,31 @@ struct ComposeStrip: View {
         .padding(.trailing, 8)
         .padding(.vertical, 8)
         .frame(minHeight: HUDMetrics.stripHeight)
+    }
+}
+
+/// Under the text field while the user dictates: the words being said, before they go in. A click finishes, as Dictate does.
+struct DictationLine: View {
+    let model: HUDModel
+
+    var body: some View {
+        let line = model.listeningLine
+        Button { model.stopListeningAndSend() } label: {
+            HStack(spacing: 8) {
+                MicMeter(level: model.session.micLevel, streaming: true)
+                Text(line.words.isEmpty ? line.lead : line.words)
+                    .font(.system(size: 12))
+                    .foregroundStyle(line.isNotice ? HUDColor.warn : HUDColor.muted)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Finish dictation")
+        .accessibilityLabel("Finish dictation")
+        .accessibilityValue(line.words.isEmpty ? line.lead : line.words)
     }
 }
 
@@ -717,6 +758,7 @@ struct PlanCard: View {
                     .foregroundStyle(model.hasHeldReview ? HUDColor.warn : HUDColor.muted)
             }
             CorrectionBar(model: model)
+            if model.showsDictationUnderField { DictationLine(model: model) }
         }
     }
 }

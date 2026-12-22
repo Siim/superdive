@@ -70,7 +70,7 @@ All but the microphone are required before Superdive acts.
 |---|---|---|
 | Talk | ⌥Space | With the open mic (the default voice mode) or the wake phrase, mutes or unmutes the microphone; muting drops what you were still saying. With push to talk, starts listening, and a second press sends what you said at once. Talk never stops a running task. |
 | Type | ⌥⇧Space | Opens a text field in the HUD, Superdive's small panel. During a task, the field is for a [correction](#corrections). While a review card waits, answer the card first: Type doesn't open the field then. While a [coding agent's](#coding-agents) task runs, the field always opens, and is for a request of your own. |
-| Dictate | ⌥D | Types what you say into the text field you are in (see [Dictating](#dictating)). No command runs and no screenshot is taken. Hold it while you speak and let go, or tap to start and tap again to finish. |
+| Dictate | ⌥D | Types what you say into the text field you are in, the HUD's own too (see [Dictating](#dictating)). No command runs and no screenshot is taken. Hold it while you speak and let go, or tap to start and tap again to finish. |
 
 All three work from any app and are also in the menu-bar menu. Change them in Setup or in **Settings › Shortcuts**. To stop a task, press Escape twice or **Stop** (see [Taking over and stopping](#taking-over-and-stopping)).
 
@@ -107,6 +107,8 @@ ElevenLabs turns your speech into text unless you choose **On-Device** in **Sett
 ### Typing
 
 Press Type, write the request and press Return. Shift-Return adds a line. Escape clears what you typed, and Escape twice closes the field. Before Superdive acts, the app you were using comes back to the front.
+
+Nothing else takes your words or the keyboard while you type. When a task ends, its answer shows under the field, and what you send then is a new request. A review card waits until you close the field or press **Show review**; typing "no" and Return declines it, and typing "yes" only shows it. Press Type again, or **Resume**, and the field closes but keeps your words for the next time.
 
 Typing turns the microphone off, and what you were just saying moves into the field. To go back to talking, press Talk or ⌘D: what you typed is kept. After you send or close the field, the microphone stays off until you press Talk.
 
@@ -279,7 +281,7 @@ Results of a watch come as a macOS notification. So do results of a schedule whe
 
 ## Dictating
 
-Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it, press Type or Stop, or lock the Mac before that. Superdive never dictates into password fields.
+Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it, press Type or Stop, or lock the Mac before that. Superdive never dictates into password fields. With the HUD's text field open, your words go in there after what you typed, and Return ends the dictation; Return again sends it, once your last words are in.
 
 Your words go in only where you said them. They go on the clipboard instead, in place of what was there, and the HUD says so, when:
 
@@ -361,9 +363,9 @@ Escape or **Cancel** declines, and the task stops there. Return never approves. 
 
 By default a card counts down (3 to 30 seconds, 5 by default). It says "Sending in 5s" and goes ahead at the end unless you cancel. Click the action button to go ahead at once.
 
-- **Touch the mouse, or press Type or Dictate,** and the countdown ends. The card stays and waits for your answer.
+- **Touch the mouse, or press Type or Dictate,** and the countdown ends. The card stays and waits for your answer. One that comes while you type in the HUD waits until you are done.
 - **While the microphone hears someone talk**, the countdown stands still. After that you get at least 2 more seconds. This works while **Answering by voice** is on.
-- **Click, scroll or type somewhere else** and the task pauses and the card goes away. Saying "wait", locking the Mac and pausing from your phone do the same. Nothing approves the card while it is away, neither your voice nor your phone. Press **Show review** and it comes back, with the window and recipient read again, and waits for your answer.
+- **Click, scroll or type somewhere else** and the task pauses and the card goes away. Saying "wait", locking the Mac and pausing from your phone do the same. Nothing approves the card while it is away, neither your voice nor your phone. "No" still declines it, and so does Escape if you have done nothing else since and the Mac wasn't locked. Press **Show review** and it comes back, with the window and recipient read again, and waits for your answer.
 - **Dictate into the app the task works in** and the card goes away too. It comes back by itself once your words are in, unless you clicked or typed something meanwhile: then press **Show review**.
 
 A card never counts down, but waits for your answer:
@@ -399,10 +401,10 @@ Turn it off in **Settings › Answering by voice**. See [Safety](safety.md#answe
 ## Taking over and stopping
 
 - **Take the mouse, click, scroll or press a key** (any key but a single Escape) and Superdive pauses at once. The HUD says why: "Paused: you clicked in Mail". Clicking or typing in the HUD doesn't count, and neither do your Talk, Type and Dictate shortcuts.
-- **Talking, typing or dictating to Superdive can pause a task for a moment**: Talk with push to talk, Type with [Keep focus](#corrections) off, and Dictate when the task works in the app you dictate into. The task goes on by itself once you have dictated, or when what you said or typed wasn't about it ("louder"). It waits for **Resume** if you pressed Talk and said nothing, closed the field without sending, or clicked or typed elsewhere meanwhile.
+- **Talking, typing or dictating to Superdive can pause a task for a moment**: Talk with push to talk, Type with [Keep focus](#corrections) off, and Dictate when the task works in the app you dictate into. The task goes on by itself once you have dictated, or when what you said or typed wasn't about it ("louder"), but never while you are talking or typing to Superdive again. It waits for **Resume** if you pressed Talk and said nothing, closed the field without sending, or clicked or typed elsewhere meanwhile.
 - **A bumped mouse doesn't stop the work.** After a small or brief move, Superdive lets go of the pointer, waits until the mouse is still, looks at the screen again and goes on. Keep moving, or move further, and it pauses. While it is still thinking, before it acts, moving the mouse doesn't pause it.
 - **Stop** on the HUD ends the task at any moment, also while Superdive is listening. The open mic stays on, and what you were saying is dropped.
-- **Escape twice** (within 1.0 seconds) stops from anywhere, also while Superdive is listening or while you type in the HUD. The one exception is a task of your own that works behind your windows (see [Background mode](#background-mode)). A coding agent's task stops whatever app you are in. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a draft in the HUD's field.
+- **Escape twice** (within 1.0 seconds) stops from anywhere, also while Superdive is listening or while you type in the HUD. The one exception is a task of your own that works behind your windows (see [Background mode](#background-mode)). A coding agent's task stops whatever app you are in. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a draft in the HUD's field. A stop from elsewhere, such as your phone, leaves what you typed there. What you typed before you went on by voice is back in the field after a stop.
 - **Talk and Type never stop anything.**
 
 Superdive also pauses when the screen locks and while a password field has the keyboard. It never types into a password field.
@@ -418,7 +420,7 @@ A paused task goes on when you:
 - repeat the request or type a correction
 - say a correction to the open mic while the task's app is still in front. If you moved to another app, the task takes the correction and waits for **Resume**
 
-Superdive looks at the screen again first, and brings back the app it was working in.
+Superdive looks at the screen again first, and brings back the app it was working in. A task behind your windows goes on there.
 
 To have it go on without asking, turn on **Go on by itself after I let go of the mouse** in **Settings › Staying in control** (off by default). Once you let go of the mouse and keyboard, the HUD counts down 3 seconds (you can choose 1 to 30) and the task goes on. A click, scroll or key cancels that, and moving the mouse or talking starts it over. It goes on by itself only if the task's app is still in front, and never after you said "wait", after the screen was locked, or while a review waits.
 
@@ -442,7 +444,7 @@ With **Settings › Background mode › Work in the background when possible** (
 
 **With the wake phrase**, say "Superdive" and then the correction.
 
-**With push to talk**, click the HUD's microphone or press Talk: the task pauses while you say the correction. If you say something else, such as "louder" or "what's scheduled", the task goes on afterwards. Pressing Talk while you are saying it sends it at once: it doesn't stop the task. To stop the task, press Stop or Escape twice.
+**With push to talk**, click the HUD's microphone or press Talk, also from the open text field: the task pauses while you say the correction. If you say something else, such as "louder" or "what's scheduled", the task goes on afterwards. Pressing Talk while you are saying it sends it at once: it doesn't stop the task. To stop the task, press Stop or Escape twice.
 
 After a correction, the task's review cards always wait for your answer.
 
@@ -529,7 +531,7 @@ With [Superdive Car](../SuperdiveCar/README.md) on your iPhone, you can start, p
 2. Scan the QR code it shows with the phone. A code works once, for 10 minutes.
 
 - A paired phone sees your Mac's name, the app in front, the current request, the last reply or error, and what a waiting review card asks. It isn't told the name of an app you hide, unless the request itself has it, nor the answer of a task that you let see one.
-- The phone can always decline the review card it shows. It can approve it only after you turn on **Allow approving review cards from the phone** (off by default). Cards about a hidden app, or about bringing an app forward, are answered at the Mac. With **Never ask**, the phone's tasks run without a card.
+- The phone can always decline the review card it shows. It can approve it only after you turn on **Allow approving review cards from the phone** (off by default): with a tap, or by saying "approve" or "kinnita" for what doesn't need a click on the Mac. "Yes" isn't enough. The card says which coding agent asked. What you say or type to a T3 Code thread goes to that thread, also while a card waits. Cards about a hidden app, or about bringing an app forward, are answered at the Mac. With **Never ask**, the phone's tasks run without a card.
 - While this is on, Superdive listens on port 3842 (you can change it) on every network your Mac is on, without encryption. Use it on a network you trust, or over Tailscale.
 
 A paired phone keeps its access until you click **Revoke Paired Devices**.

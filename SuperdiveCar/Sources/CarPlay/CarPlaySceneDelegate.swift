@@ -612,7 +612,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             variants.append("\(app): \(review.summary)")
         }
         variants.append(review.summary)
-        variants.append("Approve Mac action?")
+        // The shortest, for a narrow screen: still with the name of the agent that asks.
+        variants.append(review.askedBy.map { "\($0): approve Mac action?" } ?? "Approve Mac action?")
 
         let approveAction = CPAlertAction(title: "Approve", style: .default) { [weak self] _ in
             Task { @MainActor [weak self] in

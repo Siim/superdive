@@ -163,7 +163,8 @@ public struct TakeoverFilter: Sendable {
     public var countingDown = false
     /// The HUD text field holds keyboard focus during a running task (`KeepFocusMode.automatic`): typing and modifier
     /// keys in the HUD are ignored instead of triggering takeover, while Escape twice still stops and mouse input
-    /// outside the HUD still triggers takeover. Ignored while `reviewing`.
+    /// outside the HUD still triggers takeover. While `reviewing`, the card waits until the user has finished typing, and
+    /// their keys are no step away from it.
     public var hudFocused = false
     /// The Talk shortcut while a review card can be answered by voice. Pressed while the card counts down, it leaves the
     /// countdown to the talking, which holds it; any other of `ignoredShortcuts` stops it (`.stoppedCountdown`).
@@ -377,7 +378,7 @@ public struct TakeoverFilter: Sendable {
         if case .background(let targetPID, _) = scope {
             let onTarget = targetPID > 0 && input.frontPID == targetPID
             guard keyCode == Self.escapeKeyCode else {
-                if !escapeOnly, !reviewing, hudFocused || input.hudFocused {
+                if !escapeOnly, hudFocused || input.hudFocused {
                     firstEscapeAt = nil
                     return .ignore
                 }
@@ -396,7 +397,7 @@ public struct TakeoverFilter: Sendable {
             return handleEscape(at: input.time, isRepeat: isRepeat)
         }
         guard keyCode == Self.escapeKeyCode else {
-            if !escapeOnly, !reviewing, hudFocused {
+            if !escapeOnly, hudFocused {
                 firstEscapeAt = nil
                 return .ignore
             }

@@ -571,6 +571,119 @@ private struct NoSecrets: SecretStore {
         }
     }
 
+    /// Dictate with the HUD's text field open: the words go into it, after what is typed there.
+    @Test func dictatedWordsGoIntoTheOpenField() async throws {
+        try await run { controller, settings, box in
+            let hud = HUDModel(session: controller, settings: settings)
+            controller.hud = hud
+            hud.beginComposing()
+            hud.draft = "Tell Anna"
+            hud.dictate()
+            #expect(controller.isDictating && hud.isComposing && hud.draft == "Tell Anna")
+            #expect(await waitUntil { box.recogniser != nil })
+            await box.mic.feed()
+            let recogniser = try #require(box.recogniser)
+            recogniser.say("I'm running late.")
+            #expect(await waitUntil { hud.draft == "Tell Anna I'm running late." })
+            recogniser.say("See you at six.")
+            #expect(await waitUntil { hud.draft == "Tell Anna I'm running late. See you at six." })
+            recogniser.say("Scratch that.")
+            #expect(await waitUntil { hud.draft == "Tell Anna I'm running late." })
+            hud.dictate()
+            #expect(await waitUntil { !controller.isDictating && !controller.isFinishingDictation })
+            #expect(hud.isComposing && hud.draft == "Tell Anna I'm running late.")
+            #expect(box.app.text.isEmpty && box.app.now.pastes.isEmpty)
+            hud.cancelComposing()
+        }
+    }
+
+    /// The HUD's text field with "Tell Anna" in it, and "Tere." dictated into it, whose translation is on its way.
+    private func dictatedIntoTheField(_ body: (HUDModel, LiveSessionController, Box) async throws -> Void) async throws {
+        try await run { $0.app.dictationLanguage = "en" } _: { controller, settings, box in
+            let hud = HUDModel(session: controller, settings: settings)
+            hud.endTyping = { _ in }
+            controller.hud = hud
+            box.brain.reply.withLock { $0 = "Hello." }
+            box.brain.thinks.withLock { $0 = true }
+            hud.beginComposing()
+            hud.draft = "Tell Anna"
+            hud.dictate()
+            #expect(await waitUntil { box.recogniser != nil })
+            await box.mic.feed()
+            try #require(box.recogniser).say("Tere.")
+            #expect(await waitUntil { box.brain.tasks.withLock { $0.count } == 1 })
+            hud.dictate()
+            #expect(await waitUntil { controller.isFinishingDictation && !controller.isDictating })
+            #expect(hud.draft == "Tell Anna")
+            try await body(hud, controller, box)
+            #expect(box.app.text.isEmpty && box.app.now.copied == nil, "nothing goes to the app behind or on the clipboard")
+        }
+    }
+
+    private func wordsAreIn(_ controller: LiveSessionController, _ box: Box) async throws {
+        box.brain.thinks.withLock { $0 = false }
+        #expect(await waitUntil { !controller.isFinishingDictation })
+        try await Task.sleep(for: .milliseconds(40))
+    }
+
+    /// Return, before the last words are in: half of what they said mustn't run, and the rest mustn't be lost.
+    @Test func whatIsSentWaitsForTheLastDictatedWords() async throws {
+        try await dictatedIntoTheField { hud, controller, box in
+            hud.submitDraft()
+            #expect(hud.isComposing && controller.request == nil && controller.tasksStarted == 0)
+            try await wordsAreIn(controller, box)
+            #expect(await waitUntil { controller.request == "Tell Anna Hello." })
+            #expect(!hud.isComposing && hud.draft.isEmpty)
+        }
+    }
+
+    /// Typing on after that Return takes it back, and so does Escape.
+    @Test(arguments: [false, true]) func typingOnTakesTheReturnBack(escapes: Bool) async throws {
+        try await dictatedIntoTheField { hud, controller, box in
+            hud.submitDraft()
+            if escapes { hud.escapeComposing() } else { hud.disarmEscape(); hud.draft += " and Mart" }
+            try await wordsAreIn(controller, box)
+            #expect(hud.isComposing && controller.tasksStarted == 0)
+            #expect(hud.draft == (escapes ? "Hello." : "Tell Anna and Mart Hello."))
+        }
+    }
+
+    /// Closed before the last words are in, the field keeps them with the rest. Its Close button drops them too.
+    @Test(arguments: ["Type", "Resume", "Close"]) func theFieldKeepsWordsThatComeAfterItCloses(way: String) async throws {
+        try await dictatedIntoTheField { hud, controller, box in
+            switch way {
+            case "Type": hud.closeField()
+            case "Resume": hud.resume()
+            default: hud.cancelComposing()
+            }
+            #expect(!hud.isComposing)
+            try await wordsAreIn(controller, box)
+            #expect(hud.draft == (way == "Close" ? "" : "Tell Anna Hello."))
+        }
+    }
+
+    /// Talk goes on from all of it, once it is in.
+    @Test func talkFromTheFieldTakesTheLastDictatedWordsAlong() async throws {
+        try await dictatedIntoTheField { hud, controller, box in
+            hud.settings.app.voiceMode = .pushToTalk
+            hud.talkPressed()
+            try await wordsAreIn(controller, box)
+            #expect(await waitUntil { controller.micLive && !controller.isDictating })
+            #expect(!hud.isComposing && hud.draft.isEmpty && controller.takeSpokenDraft() == "Tell Anna Hello.")
+        }
+    }
+
+    /// Stop and the Mac locking drop what was being dictated, and send nothing.
+    @Test(arguments: [false, true]) func aDroppedDictationSendsNothing(locks: Bool) async throws {
+        try await dictatedIntoTheField { hud, controller, box in
+            hud.submitDraft()
+            if locks { controller.screenLock.onLock() } else { controller.stop() }
+            box.brain.thinks.withLock { $0 = false }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(controller.tasksStarted == 0 && hud.isComposing && hud.draft == "Tell Anna")
+        }
+    }
+
     /// A task in front types and clicks where the dictated words go; one behind the user's windows doesn't.
     @Test func dictationHoldsUpOnlyATaskInTheSameApp() {
         let mail = Venue.background(TargetWindow(app: AppInfo(name: "Mail", pid: 7), windowID: 1))

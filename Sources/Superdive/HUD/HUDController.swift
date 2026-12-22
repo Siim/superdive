@@ -148,6 +148,7 @@ final class HUDController {
 
         model.beginTyping = { [weak self] in self?.beginTyping() }
         model.endTyping = { [weak self] restore in await self?.endTyping(restore: restore) }
+        model.fieldHasKeyboard = { [weak self] in self?.panel.isKeyWindow ?? false }
         observeChanges { [weak self] in self?.sync() }
     }
 
@@ -474,14 +475,14 @@ final class HUDController {
         let escape: UInt16 = 53
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard event.keyCode == escape else { return }
-            MainActor.assumeIsolated { self?.model.escaped() }
+            MainActor.assumeIsolated { _ = self?.model.escaped() }
         }) {
             escapeMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard event.keyCode == escape else { return event }
-            MainActor.assumeIsolated { self?.model.escaped() }
-            return nil
+            // One that is for nothing here is the window's own: Settings, or the text field.
+            return MainActor.assumeIsolated { self?.model.escaped() ?? false } ? nil : event
         }) {
             escapeMonitors.append(local)
         }

@@ -1,10 +1,12 @@
 import Foundation
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.RemoteControlRequest
+import struct SuperdiveCore.RemoteMacStatus
 import struct SuperdiveCore.RemotePendingReview
 import enum SuperdiveCore.SuperdiveError
 
-/// The paired phone's side of the HUD: the card it may show, and its buttons.
+/// The paired phone's side of the HUD: what it is told, the card it may show, and its buttons.
 extension HUDModel {
     /// Requests are numbered from 1 in every run of the app: a phone that still shows a card from before a relaunch must
     /// not answer the one with the same number now.
@@ -12,19 +14,63 @@ extension HUDModel {
 
     private var waitingCard: PhoneAnswer.Card? {
         guard activeReview != nil, let number = session.reviewRequest else { return nil }
+        // What the card itself shows adds to what the Pilot knows of it: a payment, sensitive data, a call.
+        let spoken = spokenReview.flatMap { $0.request == number ? $0 : nil }
         return PhoneAnswer.Card(id: "\(Self.launch)-\(number)", onScreen: !hasHeldReview && !session.reviewIsAway,
-                                hand: session.reviewHand)
+                                hand: session.reviewHand ?? spoken?.hand,
+                                takesVoice: settings.app.voiceReviews && spoken != nil)
     }
+
+    /// What the Mac tells the phone, before anything of the user's hidden apps is taken out of it: always send
+    /// `phoneStatus`, never this.
+    private func fullPhoneStatus(machineName: String, frontmostApp: String?, t3CodeConnected: Bool) -> RemoteMacStatus {
+        let state = switch pilotState {
+        case .idle: "idle"
+        case .routing, .planning: "planning"
+        case .acting: "acting"
+        case .waiting: "waiting"
+        case .confirming: "confirming"
+        case .paused: "paused"
+        case .done: "done"
+        case .failed: "failed"
+        case .stopped: "stopped"
+        }
+        let lastError: String? = if case .failed(let message) = outcome { message } else { nil }
+        return RemoteMacStatus(
+            machineName: machineName,
+            state: state,
+            frontmostApp: frontmostApp,
+            activeRequest: session.hasTask ? session.request.map(byAsker) : nil,
+            lastReply: reply,
+            lastError: lastError,
+            pendingReview: phoneReview,
+            updatedAt: Date(),
+            t3CodeConnected: t3CodeConnected
+        )
+    }
+
+    /// The Mac's status for the phone.
+    func phoneStatus(machineName: String, frontmostApp: String?, t3CodeConnected: Bool) -> RemoteMacStatus {
+        fullPhoneStatus(machineName: machineName, frontmostApp: frontmostApp, t3CodeConnected: t3CodeConnected)
+            .leavingOut(settings.app.hiddenApps, showedHiddenApp: showsHiddenAppsAnswer)
+    }
+
+    /// The reply or the error shown now may come from a hidden app: from the last task this HUD took up (`tasksSeen`) or one
+    /// after it. The newest task the session has started says nothing about them: they stay until the HUD hears of that one,
+    /// and the phone's own next command is answered before it does.
+    private var showsHiddenAppsAnswer: Bool { session.taskShownHiddenApp.map { $0 >= tasksSeen } ?? false }
 
     /// The step to review, while its card is on screen. Questions about an app are asked on the Mac only.
     var phoneReview: RemotePendingReview? {
         guard let review, let card = waitingCard, card.onScreen else { return nil }
         return RemotePendingReview(
             id: card.id,
-            summary: review.title,
+            // An agent's card says whose it is, as it does on the Mac.
+            summary: byAsker(review.title),
             app: review.rows.first(where: { $0.label == "In" })?.value ?? session.reviewPlace?.app,
             warning: review.rows.first(where: { $0.emphasized })?.value,
-            isExplicit: session.confirmMode == .explicit
+            isExplicit: session.confirmMode == .explicit,
+            askedBy: session.asker
         )
     }
 
@@ -37,7 +83,7 @@ extension HUDModel {
         case .resume: if phase == .paused { resume() } else { session.resume() }
         case .approve, .decline:
             let approved = request.action == .approve
-            switch PhoneAnswer.of(approved: approved, named: request.review, waiting: waitingCard) {
+            switch PhoneAnswer.of(approved: approved, named: request.review, spoken: request.spoken ?? false, waiting: waitingCard) {
             case .counts: answer(approved)
             case .refused(let why): throw SuperdiveError.refused(why)
             }

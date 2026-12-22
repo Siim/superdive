@@ -87,7 +87,7 @@ import Testing
         // The app
         Reader("Superdive/AppModel.swift", 1, .asks([
             "HiddenApps.shared.outsideTask.shownName(of: NSWorkspace.shared.frontmostApplication)",
-            ".leavingOut(settings.app.hiddenApps, showedHiddenApp: session.showedHiddenApp)",
+            "return hud.phoneStatus(",
         ])),
         Reader("Superdive/Session/LiveSessionController.swift", 9, .asks([
             "hiddenApps.outsideTask.shownName(of: userApp)", "hiddenApps.outsideTask.shownName(of: front) == nil",

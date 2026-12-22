@@ -45,6 +45,10 @@ final class HUDTestSession: SessionController {
     var reviewRequest: Int?
     var reviewHand: ReviewHand?
     var reviewIsAway = false
+    var escapeDeclinesAwayCard = false
+    var taskShownHiddenApp: Int?
+    var isDictating = false
+    var isFinishingDictation = false
     var hearsSpeech = false
     var pauseReason: String?
     var frontApp: String?
@@ -115,6 +119,14 @@ final class HUDTestSession: SessionController {
     /// Whether Talk was said to be held, and let go after a tap (kept out of `calls`).
     @ObservationIgnored var holds: [Bool] = []
     func holdTalk(_ held: Bool) { holds.append(held) }
+    func startDictation() {
+        calls.append("startDictation")
+        isDictating = true
+    }
+    func stopDictation() {
+        calls.append("stopDictation")
+        isDictating = false
+    }
     func pause() { calls.append("pause") }
     func stop() { calls.append("stop") }
     func resume() { calls.append("resume") }
@@ -176,7 +188,7 @@ private func until(_ condition: () -> Bool) async {
         #expect(hud.phase == .paused)
         hud.resume()
         #expect(!hud.isComposing)
-        #expect(hud.draft.isEmpty)
+        #expect(hud.draft == "actually make it", "there again as they open the field")
         await until { session.calls.contains("resume") }
         #expect(session.calls == ["pause", "endTyping true", "resume"],
                 "the keyboard goes back to the user's app before the Pilot can type")
@@ -590,14 +602,20 @@ private func until(_ condition: () -> Bool) async {
         #expect(session.timeline == ["hudFocused true", "endTyping true", "hudFocused false"])
     }
 
-    @Test func reviewCardAppearingDuringLiveComposingReleasesFocusAndKeepsDraft() async {
+    /// The next letter must not go to the app behind, nor be taken for an answer.
+    @Test func aReviewCardWaitsBehindTheFieldUntilItCloses() async {
         let send = Step(kind: .click, target: "the Send button", risky: true)
         apply(.state(.routing), .state(.acting))
         hud.beginComposing()
         hud.draft = "half written correction"
         apply(.confirm(send), .state(.confirming))
-        #expect(!hud.isComposing)
-        #expect(hud.phase == .needsYou)
+        #expect(hud.isComposing && hud.draft == "half written correction")
+        #expect(hud.phase == .waiting && hud.cardWaitsBehindField)
+        #expect(hud.stripText == HUDCopy.waitingForAnswer(hud.activeReview?.title ?? ""))
+        #expect(!hud.hearsEscape, "Escape is the field's")
+        #expect(session.timeline == ["hudFocused true"])
+        hud.showWaitingReview()
+        #expect(!hud.isComposing && hud.phase == .needsYou)
         #expect(hud.draft == "half written correction", "draft stays ready when the user returns to the field")
         await until { session.hudFocusHistory == [true, false] }
         #expect(session.timeline == ["hudFocused true", "endTyping true", "hudFocused false"])
@@ -870,13 +888,18 @@ private func until(_ condition: () -> Bool) async {
         #expect(session.calls.contains("endTyping true"))
     }
 
-    @Test func globalDoubleEscapeFromSessionClosesUnfocusedComposing() async {
+    /// Escape twice in another app stops the task: an empty field goes with it, and one with words in it stays.
+    @Test func globalDoubleEscapeFromSessionClosesAnEmptyFieldOnly() async {
         hud.beginComposing()
         hud.draft = "draft while another app has focus"
         #expect(hud.isComposing)
         #expect(session.composing)
 
         // Mimics TakeoverMonitor.onDoubleEscape -> LiveSessionController.stop() -> onStop().
+        session.onStop?()
+        #expect(hud.isComposing && hud.draft == "draft while another app has focus" && session.composing)
+
+        hud.draft = " "
         session.onStop?()
         #expect(!hud.isComposing)
         #expect(hud.draft.isEmpty)

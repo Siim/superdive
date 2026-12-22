@@ -551,7 +551,8 @@ struct SuperdiveCarTests {
 
         // Each answer names the card that was on the phone.
         #expect(recordedControls.withLock { $0 } == [
-            RemoteControlRequest(action: .approve, review: "a-1"), RemoteControlRequest(action: .decline, review: "a-2"),
+            RemoteControlRequest(action: .approve, review: "a-1", spoken: true),
+            RemoteControlRequest(action: .decline, review: "a-2", spoken: true),
         ])
         #expect(t3HTTP.requests.isEmpty)
         #expect(t3WS.attempts.isEmpty)
@@ -598,9 +599,178 @@ struct SuperdiveCarTests {
             said = controller.subtitleText
         }
         #expect(said.contains(no))
-        #expect(answers.withLock { $0 } == [RemoteControlRequest(action: .approve, review: "a-1")])
+        // The Mac hears which it was: a tap may approve more than words.
+        #expect(answers.withLock { $0 } == [RemoteControlRequest(action: .approve, review: "a-1", spoken: aloud ? true : nil)])
         #expect(controller.macConnected)
         #expect(controller.macStatus?.pendingReview?.id == "a-2")
+    }
+
+    // MARK: 4b. Words for a thread, and words for the Mac's card
+
+    /// A phone paired with a Mac on which a card waits and with a T3 Code that works on one of its two threads.
+    @MainActor
+    private final class PairedRig {
+        let controller: CarAppController
+        private let suiteName: String
+        private let sent = Shared<[String]>([])
+        private let answers = Shared<[RemoteControlRequest]>([])
+        private let commands = Shared<[String]>([])
+
+        private final class Shared<Value: Sendable>: Sendable {
+            private let value: Mutex<Value>
+            init(_ value: Value) { self.value = Mutex(value) }
+            func get() -> Value { value.withLock { $0 } }
+            func change(_ body: (inout Value) -> Void) { value.withLock { body(&$0) } }
+        }
+
+        /// "thread: words", "new: words" and "stop: thread".
+        var threads: [String] { sent.get() }
+        var macAnswers: [RemoteControlRequest] { answers.get() }
+        var macCommands: [String] { commands.get() }
+
+        init(review: RemotePendingReview? = RemotePendingReview(id: "a-1", summary: "Delete 3 files", app: "Finder")) async throws {
+            let (settings, suiteName) = makeIsolatedSettings()
+            self.suiteName = suiteName
+            let sent = sent, answers = answers, commands = commands
+            let mac = RecordingHTTPTransport { request in
+                let status = RemoteMacStatus(machineName: "Mac", state: "confirming", activeRequest: "clean up", pendingReview: review)
+                switch request.url?.path {
+                case "/api/pair": return (200, try encodeISO8601JSON(RemotePairResponse(bearerToken: "m", machineName: "Mac")))
+                case "/api/status": return (200, try encodeISO8601JSON(status))
+                case "/api/command":
+                    let command = try decodeISO8601JSON(RemoteCommandRequest.self, from: request.httpBody)
+                    commands.change { $0.append(command.text) }
+                    return (200, try encodeISO8601JSON(RemoteCommandResponse(accepted: true, reply: "Sent.", status: status)))
+                case "/api/control":
+                    let answer = try decodeISO8601JSON(RemoteControlRequest.self, from: request.httpBody)
+                    answers.change { $0.append(answer) }
+                    return (200, try encodeISO8601JSON(status))
+                default: return (404, Data("{}".utf8))
+                }
+            }
+            let t3 = RecordingHTTPTransport { request in
+                switch request.url?.path {
+                case "/oauth/token": return (200, Data(#"{"access_token":"t","token_type":"Bearer","expires_in":3600,"scope":"orchestration:read orchestration:operate"}"#.utf8))
+                case "/api/orchestration/shell": return (200, Data("""
+                    {"projects": [{"id": "p", "title": "Superdive", "workspaceRoot": "/dev"}], "threads": [
+                      {"id": "idle", "projectId": "p", "title": "Migration", "status": "idle", "updatedAt": "2026-12-16T10:00:00Z"},
+                      {"id": "busy", "projectId": "p", "title": "Audio", "status": "running", "updatedAt": "2026-12-16T12:00:00Z"}]}
+                    """.utf8))
+                case "/api/auth/websocket-ticket/rpc": return (200, Data(#"{"ticket":"w"}"#.utf8))
+                default: return (404, Data("{}".utf8))
+                }
+            }
+            let socket = RecordingT3WebSocketTransport { _, _, frame in
+                let request = try parseJSONObject(frame)
+                let id = try #require(request["id"] as? String)
+                let payload = request["payload"] as? [String: Any] ?? [:]
+                let text = payload["text"] as? String ?? (payload["message"] as? [String: Any])?["text"] as? String
+                let thread = payload["threadId"] as? String ?? "?"
+                sent.change {
+                    if (payload["type"] as? String)?.contains("stop") == true {
+                        $0.append("stop: \(thread)")
+                    } else if let text {
+                        $0.append("\(["idle", "busy"].contains(thread) ? thread : "new"): \(text)")
+                    }
+                }
+                return [#"{"_tag":"Exit","requestId":"\#(id)","exit":{"_tag":"Success","value":{"sequence":1}}}"#]
+            }
+            controller = CarAppController(
+                settings: settings, keychain: .inMemory(), t3Client: T3CodeClient(http: t3, webSocket: socket),
+                remoteClient: RemoteRelayClient(transport: mac)
+            )
+            _ = try await controller.pairMacRemote(raw: "superdive://pair?url=http%3A%2F%2F100.64.0.10%3A3842&token=tok").get()
+            _ = try await controller.pairT3Code(raw: "http://100.64.0.15:3773/pair#token=t3_pair_code_12345").get()
+            #expect(controller.macStatus?.pendingReview == review && controller.t3Snapshot.threads.count == 2)
+        }
+
+        func end() { removeIsolatedDefaults(suiteName: suiteName) }
+    }
+
+    /// Everything that would answer the card, or control the Mac or the phone, if it weren't said to a thread.
+    nonisolated static let answersToAThread = [
+        "yes", "go ahead", "proceed", "approve", "jah", "sobib", "kinnita", "no", "cancel", "don't", "ei", "decline", "pause", "continue",
+        "mute", "make the text bigger",
+    ]
+
+    @Test(arguments: answersToAThread) func wordsForAThreadGoToThatThread(words: String) async throws {
+        let rig = try await PairedRig()
+        defer { rig.end() }
+        await rig.controller.submitCommand(words, targetThreadID: "idle", forceTarget: .t3Code, source: "thread_sheet")
+        #expect(rig.threads == ["idle: \(words)"])
+        // The Siri intent, which names no thread when none is there yet.
+        await rig.controller.submitCommand(words, forceTarget: .t3Code, source: "siri")
+        // "Cancel" is "stop", which a thread at work takes as that.
+        #expect(rig.threads.count == 2 && rig.threads.last == (words == "cancel" ? "stop: busy" : "busy: \(words)"))
+        #expect(rig.macAnswers.isEmpty && rig.macCommands.isEmpty)
+        #expect(rig.controller.macStatus?.pendingReview?.id == "a-1", "the card still waits")
+    }
+
+    /// A command that names no thread is for the one it was said to, not for the default or the busiest one.
+    @Test func aCommandToAThreadIsForThatThread() async throws {
+        let rig = try await PairedRig()
+        defer { rig.end() }
+        await rig.controller.submitCommand("Tell T3 Code to run the tests", targetThreadID: "idle", forceTarget: .t3Code)
+        await rig.controller.submitCommand("Stop T3 Code", targetThreadID: "idle", forceTarget: .t3Code)
+        #expect(rig.threads == ["idle: run the tests", "stop: idle"])
+        // One that names a thread goes there, from wherever it is said.
+        await rig.controller.submitCommand("Stop T3 thread Audio", targetThreadID: "idle", forceTarget: .t3Code)
+        #expect(rig.threads.last == "stop: busy")
+        #expect(rig.macAnswers.isEmpty && rig.macCommands.isEmpty)
+    }
+
+    /// "Stop" to a thread stops that one, not the Mac's task nor another thread.
+    @Test func stopToAThreadStopsThatThread() async throws {
+        let rig = try await PairedRig()
+        defer { rig.end() }
+        await rig.controller.submitCommand("stop", targetThreadID: "busy", forceTarget: .t3Code, source: "thread_sheet")
+        #expect(rig.threads == ["stop: busy"])
+        await rig.controller.submitCommand("stop", targetThreadID: "idle", forceTarget: .t3Code, source: "thread_sheet")
+        #expect(rig.threads == ["stop: busy", "idle: stop"])
+        #expect(rig.macAnswers.isEmpty)
+    }
+
+    /// With T3 Code as the usual target, "yes" and "no" are for the thread, and only words about a card are for the card.
+    @Test func withT3CodeAsTheTargetOnlyTheCardsOwnWordsAnswerIt() async throws {
+        let rig = try await PairedRig()
+        defer { rig.end() }
+        rig.controller.settings.routingMode = .t3Code
+        for words in ["yes", "no", "jah", "ei"] { await rig.controller.submitCommand(words) }
+        #expect(rig.threads.count == 4 && rig.macAnswers.isEmpty)
+        await rig.controller.submitCommand("Approve.")
+        await rig.controller.submitCommand("don't approve")
+        #expect(rig.threads.count == 4)
+        #expect(rig.macAnswers.map(\.action) == [.approve, .decline])
+    }
+
+    @Test(arguments: [("approve", RemoteControlAction.approve), ("Superdive, approve it please", .approve), ("Kinnita.", .approve),
+                      ("Yes, approve it.", .approve), ("approve this one", .approve), ("Jah, kinnita see ära!", .approve),
+                      ("not now", .decline), ("No, don't.", .decline), ("ei, aitäh", .decline), ("mitte praegu", .decline),
+                      ("palun kinnita", .approve), ("no", .decline), ("don't approve", .decline), ("ära kinnita", .decline), ("Ei!", .decline)])
+    func wordsWithNoTargetAnswerTheCard(words: String, action: RemoteControlAction) async throws {
+        let rig = try await PairedRig()
+        defer { rig.end() }
+        await rig.controller.submitCommand(words, source: "carplay")
+        #expect(rig.macAnswers == [RemoteControlRequest(action: action, review: "a-1", spoken: true)])
+        #expect(rig.macCommands.isEmpty && rig.threads.isEmpty)
+    }
+
+    /// A yes that isn't "approve" does nothing, on the Mac or anywhere, and the phone says what does.
+    @Test(arguments: ["yes", "Go ahead.", "ok", "allow", "proceed", "confirm", "approve?", "jah", "luba", "nõus", "sobib", "kiida heaks"])
+    func yesApprovesNothing(words: String) async throws {
+        let rig = try await PairedRig()
+        defer { rig.end() }
+        let reply = await rig.controller.submitCommand(words, source: "carplay")
+        #expect(reply.contains("approve") || reply.contains("kinnita"))
+        #expect(rig.macAnswers.isEmpty && rig.macCommands.isEmpty && rig.threads.isEmpty)
+    }
+
+    /// With no card, they are words like any others.
+    @Test func withNoCardYesIsARequest() async throws {
+        let rig = try await PairedRig(review: nil)
+        defer { rig.end() }
+        await rig.controller.submitCommand("yes")
+        #expect(rig.macCommands == ["yes"] && rig.macAnswers.isEmpty)
     }
 
     // MARK: 5. Deep Link Handling (`superdive://pair?...` and `t3code://pair?...`)

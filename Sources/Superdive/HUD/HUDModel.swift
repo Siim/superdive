@@ -86,12 +86,16 @@ struct PointerFollow {
     /// the open mic dropped (side talk) leave the next request that comes whole to be followed.
     private var followed = false
     private var tasksStarted = 0
+    private var typed = false
 
     mutating func follows(_ model: HUDModel) -> Bool {
+        // The field stays where it is while they type, also when the task it was opened over ends.
+        let typesOn = typed && model.isComposing
+        typed = model.isComposing
         let takes = model.takesNewRequest
         let gives = takes && (model.phase == .composing || !model.session.partialTranscript.isEmpty)
         let started = model.session.tasksStarted
-        let follow = takes && !took || gives && !gave || started != tasksStarted && !followed
+        let follow = !typesOn && (takes && !took || gives && !gave || started != tasksStarted && !followed)
         took = takes
         gave = gives
         // Committed and being checked (the open mic), or typed and on its way to the session.
@@ -330,6 +334,8 @@ final class HUDModel {
     /// Set by the HUD controller: make the panel key / give the keyboard back and restore the previous app.
     @ObservationIgnored var beginTyping: () -> Void = {}
     @ObservationIgnored var endTyping: (_ restore: Bool) async -> Void = { _ in }
+    /// Set by the HUD controller: whether the open text field has the keyboard, not an app the user went to meanwhile.
+    @ObservationIgnored var fieldHasKeyboard: () -> Bool = { true }
     /// Set by the app: the HUD was dismissed or a new task started, so stale transient annotations go.
     @ObservationIgnored var onReset: () -> Void = {}
     /// Set by the app: the session ended (orb Close), so persistent overlay drawings go too.
@@ -357,9 +363,19 @@ final class HUDModel {
     @ObservationIgnored private var talkHold = TalkHold()
     /// Hold to dictate (`dictatePressed`, `dictateReleased`).
     @ObservationIgnored private var dictateHold = TalkHold()
+    /// The dictation was begun in the text field, and its words go there.
+    @ObservationIgnored private var dictatesIntoField = false
+    /// Its end was asked for: its last words are on their way.
+    @ObservationIgnored private var dictationEnds = false
+    /// What to do once they are in. Any key in the field takes it back.
+    @ObservationIgnored private var onceDictated: OnceDictated?
+    private enum OnceDictated { case send, talk }
+    /// The field closed before they were in: they go with what is kept of it, or with what was dropped.
+    @ObservationIgnored private(set) var lateWords: LateWords?
+    enum LateWords { case kept, dropped }
     /// The session's `tasksStarted` when this HUD last saw a new task's first state. While the session is ahead of it,
     /// a request is on its way to the Pilot and the HUD shows Planning.
-    private var tasksSeen = 0
+    private(set) var tasksSeen = 0
     @ObservationIgnored private var _submitting = false
     /// A typed request is on its way: the user's app comes back first, then it goes to the session.
     private var submitting: Bool {
@@ -438,18 +454,24 @@ final class HUDModel {
     var isDictating: Bool { session.isDictating }
 
     var phase: HUDPhase {
-        if session.isDictating { return .listening }
-        // Push to talk during a review is the answer to the card, which stays up to be answered.
-        if session.micLive, !session.micStaysOpen, !(answersByVoice && taskPhase == .needsYou) { return .listening }
+        if session.isDictating {
+            // With the text field open it is the field that shows, and the words under it (`showsDictationUnderField`).
+            if !isComposing { return .listening }
+        } else if session.micLive, !session.micStaysOpen, !(answersByVoice && taskPhase == .needsYou) {
+            // Push to talk during a review is the answer to the card, which stays up to be answered.
+            return .listening
+        }
         // While an agent's task runs the field takes a new request, whatever that task does meanwhile.
         if isComposing, !isTaskActive || isAgentsTask { return .composing }
         // From the mic closing (or the text field) to the task's first state: Planning, not a blink of nothing.
         if isStartingTask { return .planning }
         let task = taskPhase
-        if session.micLive, session.micStaysOpen {
+        // The user's own card waits until they are done typing.
+        if isComposing, task == .needsYou { return .waiting }
+        if session.micLive, session.micStaysOpen, !isComposing {
             // The open mic: with nothing else to show the HUD says it is listening, and words being said show over the
-            // task (never over a review card, an unread answer, or a failure card, so stray room speech never collapses
-            // the card or jumps the panel width). Checking idle/hidden first avoids subscribing `phase` to partial
+            // task (never over a review card, an unread answer, a failure card or the text field, so stray room speech never
+            // collapses the card or jumps the panel width). Checking idle/hidden first avoids subscribing `phase` to partial
             // transcript updates while listening at rest.
             if task == .hidden || task == .idle { return .listening }
             let preservesCard = task == .needsYou || task == .failed || (task == .done && reply != nil)
@@ -458,9 +480,22 @@ final class HUDModel {
         return task
     }
 
-    /// The task on the HUD is a coding agent's, or the last one was. Nothing it does touches the text field: what the
-    /// user types there is a request of their own.
+    /// The task on the HUD is a coding agent's, or the last one was. What the user types meanwhile is a request of their
+    /// own.
     var isAgentsTask: Bool { session.asker != nil }
+
+    /// A card came up while the user types. It doesn't take the field or the keyboard from them: the strip says that it
+    /// waits, and it shows as the field closes, or when they press Show review.
+    var cardWaitsBehindField: Bool { isComposing && taskPhase == .needsYou }
+
+    /// Dictated words go into the text field: it is open and has the keyboard, or it closed before the last ones were in.
+    var takesDictation: Bool { lateWords != nil || isComposing && fieldHasKeyboard() }
+
+    /// Words said into the text field aren't in it yet.
+    private var awaitsDictatedWords: Bool { dictatesIntoField && (session.isDictating || session.isFinishingDictation) }
+
+    /// The user dictates while the text field is open: the words being said show under it, until the last ones are in.
+    var showsDictationUnderField: Bool { isComposing && (session.isDictating || awaitsDictatedWords) }
 
     /// The open mic is the voice mode, whether or not it is live now.
     var openMic: Bool { session.micLive ? session.micStaysOpen : settings.app.voiceMode.staysOpen }
@@ -498,8 +533,20 @@ final class HUDModel {
             return planExpanded || isComposing ? .plan : nil
         case .listening:
             return !session.isDictating && isTaskActive && planExpanded ? .plan : nil
-        case .hidden, .idle, .composing, .stopped:
+        case .composing:
+            return resultUnderField
+        case .hidden, .idle, .stopped:
             return nil
+        }
+    }
+
+    /// What a task of the user's own came to while they typed on: under the field, as their next request takes it away.
+    private var resultUnderField: HUDCard? {
+        guard !isAgentsTask else { return nil }
+        switch taskPhase {
+        case .done: return reply != nil ? .answer : nil
+        case .failed: return .failure
+        default: return nil
         }
     }
 
@@ -584,7 +631,8 @@ final class HUDModel {
         if showsOrb { return HUDMetrics.orbSize }
         if hasBanner { return HUDMetrics.taskWidth }
         switch phase {
-        case .composing, .hidden, .idle: return HUDMetrics.stripWidth
+        case .composing: return card == nil ? HUDMetrics.stripWidth : HUDMetrics.taskWidth
+        case .hidden, .idle: return HUDMetrics.stripWidth
         case .listening where isDictating:
             return HUDMetrics.stripWidth
         case .listening where !isTaskActive && taskPhase != .done && taskPhase != .failed && taskPhase != .stopped:
@@ -651,7 +699,8 @@ final class HUDModel {
     /// What the task is for, with who asked when it was a coding agent: "Claude Code: click the Save button".
     var request: String? { (session.request ?? lastRequest).map(byAsker) }
 
-    private func byAsker(_ text: String) -> String { session.asker.map { HUDCopy.asked(by: $0, text) } ?? text }
+    /// `text` with the name of the coding agent in front, when one asked for the task.
+    func byAsker(_ text: String) -> String { session.asker.map { HUDCopy.asked(by: $0, text) } ?? text }
 
     /// The line on the strip.
     var stripText: String { stripText(for: phase) }
@@ -690,6 +739,7 @@ final class HUDModel {
             if let app = backgroundTarget?.app.name { return HUDCopy.workingInBackground(app: app) }
             return currentStep?.summary ?? "Acting"
         case .waiting:
+            if cardWaitsBehindField, let title = activeReview?.title { return HUDCopy.waitingForAnswer(title) }
             return HUDCopy.waiting(app: backgroundTarget?.app.name ?? appName ?? session.frontApp)
         case .needsYou:
             return activeReview?.title ?? "Needs you"
@@ -716,7 +766,7 @@ final class HUDModel {
     /// `isNotice`: the lead is a notice.
     var listeningLine: (lead: String, words: String, isNotice: Bool) {
         let words = session.partialTranscript
-        if session.isDictating {
+        if session.isDictating || awaitsDictatedWords {
             if words.isEmpty, let notice = session.notice {
                 return (notice, words, true)
             }
@@ -844,6 +894,8 @@ final class HUDModel {
             if hasHeldReview { hasHeldReview = false }
             clearReview()
             scheduleAutoHide()
+            // The field goes on showing, so the end isn't announced with it (`announcePhase`).
+            if isComposing, !isAgentsTask { Announcer.announce(reply.map { "Done. \($0)" } ?? outcomeText) }
         }
         // After the switch: a new task's first state has reset the stats by now, so they start with it.
         applyStats(event)
@@ -910,6 +962,7 @@ final class HUDModel {
             let started = session.tasksStarted
             if tasksSeen != started { tasksSeen = started }
             resetTask()
+            if !stateIsTerminal { startedUnderField() }
             flushTask?.cancel()
             flushTask = nil
             flushDeadline = nil
@@ -922,7 +975,6 @@ final class HUDModel {
             if shownState != nil { shownState = nil }
         }
         if stateIsTerminal, runningReminder != nil { runningReminder = nil }
-        if stateIsTerminal, isComposing, !isAgentsTask { cancelComposing() }
         if state == .paused {
             putReviewAway()
         } else if hasHeldReview {
@@ -930,7 +982,6 @@ final class HUDModel {
         }
         if state != .confirming, review != nil || spokenReview != nil, state != .paused { clearReview() }
         if state == .confirming, review == nil, let request = session.foregroundRequest {
-            closeFieldForReview()
             showSpokenReview(ReviewSummary.question(request), step: request.step, bringsForward: request.kind == .bringForward)
         }
         // Idle after a finished task keeps the outcome on screen until dismissed.
@@ -993,22 +1044,7 @@ final class HUDModel {
 
     // MARK: Review
 
-    /// A review card replaces the correction field: hand focus back without discarding the user's draft.
-    private func closeFieldForReview() {
-        guard isComposing, !isAgentsTask else { return }
-        isComposing = false
-        composeGeneration += 1
-        let generation = composeGeneration
-        let releaseFocus = sessionKnowsHUDFocus
-        sessionKnowsHUDFocus = false
-        Task {
-            await endTyping(true)
-            if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
-        }
-    }
-
     private func showReview(for step: Step) {
-        closeFieldForReview()
         // Kept until answered, stopped or the step finishes, so a review re-shown after a pause keeps its warning.
         if hasHeldReview { hasHeldReview = false }
         let nextReview = ReviewSummary.make(step: step, plan: plan, index: currentIndex,
@@ -1019,8 +1055,9 @@ final class HUDModel {
         countdownTask?.cancel()
         countdownTask = nil
         if countdownStopped { countdownStopped = false }
-        // Background reviews and sensitive data findings always ask explicitly — never a countdown.
-        if backgroundTarget == nil, case .countdown(let duration) = session.confirmMode,
+        // Background reviews and sensitive data findings always ask explicitly — never a countdown. Nor does a card the
+        // user can't see yet, as they type.
+        if backgroundTarget == nil, !isComposing, case .countdown(let duration) = session.confirmMode,
            nextReview.sensitiveFindings.isEmpty {
             let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             countDown(seconds, of: seconds)
@@ -1093,12 +1130,30 @@ final class HUDModel {
         countdownLeft = nil
     }
 
-    /// Escape is heard wherever the keyboard is: it cancels a review, or skips what counts down.
-    var hearsEscape: Bool { phase == .needsYou || later?.escapeSkips == true }
+    /// The user would rather answer the card than type on: the field closes, keeping its words, and the card shows.
+    func showWaitingReview() {
+        guard cardWaitsBehindField else { return }
+        closeField()
+    }
 
-    func escaped() {
-        // A card that a pause put away isn't what the user looks at.
-        if activeReview != nil, !hasHeldReview { answer(false) } else if later?.escapeSkips == true { later?.skip() }
+    /// Escape is heard wherever the keyboard is: it cancels a review, or skips what counts down.
+    var hearsEscape: Bool { phase == .needsYou || later?.escapeSkips == true || hasHeldReview && !isComposing }
+
+    /// Returns whether it was for Superdive. The countdown goes first: a card that a pause put away isn't what the user
+    /// looks at then. With none, Escape declines that card too, as long as they have done nothing else since
+    /// (`SessionController.escapeDeclinesAwayCard`).
+    @discardableResult
+    func escaped() -> Bool {
+        if phase == .needsYou {
+            answer(false)
+        } else if later?.escapeSkips == true {
+            later?.skip()
+        } else if hasHeldReview, !isComposing, session.escapeDeclinesAwayCard {
+            answer(false)
+        } else {
+            return false
+        }
+        return true
     }
 
     /// Approve or cancel the risky step or bring-forward request. Escape and Cancel decline; nothing approves by keyboard,
@@ -1143,32 +1198,28 @@ final class HUDModel {
 
     // MARK: Buttons
 
-    /// Stop: ends the task, drops what is being dictated, or closes composing. Never submits anything.
+    /// Stop: ends the task, drops what is being dictated, or closes an empty text field. Never submits anything.
     func stop() {
         pendingOffScopeWarning = nil
         if hasHeldReview { hasHeldReview = false }
         clearReview()
         cancelSubmitting()
         dictateHold = TalkHold()
-        if isComposing { cancelComposing() }
+        closeEmptyField()
         session.stop()
     }
 
+    /// Stop is for the task, whoever it came from (Escape twice in another app, the paired phone): what is typed in the
+    /// field stays there. An empty one closes, which is how Escape twice in the field leaves it.
+    private func closeEmptyField() {
+        if draft.allSatisfy(\.isWhitespace) { cancelComposing() }
+    }
+
     /// Resume. An open correction field closes first and hands the keyboard back to the user's app, so nothing the
-    /// Pilot types next can land in it (and Return there can't submit it as a correction).
+    /// Pilot types next can land in it (and Return there can't submit it as a correction). Its words are kept.
     func resume() {
         guard isComposing else { return session.resume() }
-        isComposing = false
-        draft = ""
-        composeGeneration += 1
-        let generation = composeGeneration
-        let releaseFocus = sessionKnowsHUDFocus
-        sessionKnowsHUDFocus = false
-        Task {
-            await endTyping(true)
-            if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
-            session.resume()
-        }
+        closeField { $0.session.resume() }
     }
 
     /// Dismisses the long-running task reminder without pausing or interrupting the task.
@@ -1295,7 +1346,8 @@ final class HUDModel {
     func tryAgain() {
         guard let request = session.request, !request.isEmpty else {
             dismiss()
-            return session.startListening()
+            // With the text field open, it was a dictation into it.
+            return isComposing ? dictate() : session.startListening()
         }
         if dismissed { dismissed = false }
         session.retry()
@@ -1355,10 +1407,35 @@ final class HUDModel {
         session.stopSpeaking()
         if session.isDictating {
             dictateHold = TalkHold()
-            session.stopDictation()
+            endDictation()
         } else {
             startDictatingFromHUD()
         }
+    }
+
+    private func endDictation() {
+        dictationEnds = true
+        session.stopDictation()
+    }
+
+    /// The last dictated words are in, or won't come. `whole`: none of them went missing, so what was to be sent with them
+    /// is; half of what they said never is.
+    func dictationIsOver(whole: Bool) {
+        let next = onceDictated
+        dictationDropped()
+        guard isComposing else { return }
+        switch next {
+        case .send where whole: submitDraft()
+        case .talk: switchToVoice()
+        case .send, nil: break
+        }
+    }
+
+    /// Stop, or the Mac locking: no more words come, and nothing is done once they would have.
+    func dictationDropped() {
+        dictatesIntoField = false
+        onceDictated = nil
+        lateWords = nil
     }
 
     /// The Dictate shortcut went down at `now`: finishes active dictation and resets the hold, or starts dictation
@@ -1367,7 +1444,7 @@ final class HUDModel {
         session.stopSpeaking()
         if session.isDictating {
             dictateHold.pressed(at: now, holds: false)
-            session.stopDictation()
+            endDictation()
         } else {
             startDictatingFromHUD()
             dictateHold.pressed(at: now, holds: true)
@@ -1378,13 +1455,18 @@ final class HUDModel {
     /// Dictate is pressed again.
     func dictateReleased(at now: ContinuousClock.Instant = .now) {
         guard dictateHold.released(at: now), session.isDictating else { return }
-        session.stopDictation()
+        endDictation()
     }
 
+    /// An open text field stays as it is: while it has the keyboard the words go into it (`HUDDictationField`), and
+    /// otherwise into the app that has.
     private func startDictatingFromHUD() {
-        if isComposing { cancelComposing() }
-        if !isTaskActive, !dismissed { dismiss() }
+        if !isComposing, !isTaskActive, !dismissed { dismiss() }
         if !sessionOpen { sessionOpen = true }
+        onceDictated = nil
+        lateWords = nil
+        dictationEnds = false
+        dictatesIntoField = takesDictation
         session.startDictation()
     }
 
@@ -1431,7 +1513,7 @@ final class HUDModel {
     /// that comes later) still shows the panel until it's answered. A paused task waits in the orb, with Resume.
     func minimize() {
         guard sessionOpen || phase != .hidden else { return }
-        if isComposing { cancelComposing() }
+        if isComposing { closeField() }
         if runningReminder != nil { runningReminder = nil }
         if !sessionOpen { sessionOpen = true }
         if !minimized { minimized = true }
@@ -1535,21 +1617,26 @@ final class HUDModel {
     /// its first state (`session.hasTask`): it is paused as soon as its run exists. The open mic doesn't pause: a
     /// correction said while the task runs is applied as it goes.
     func correctByVoice() {
+        // From the text field, which goes along, as with Talk.
+        if isComposing { return switchToVoice() }
         if openMic {
             if !session.micLive { session.setMicMuted(false) }
             return
         }
-        if Self.isRunningUnpaused(pilotState) || (session.hasTask && !isTaskActive) {
-            session.pauseToCorrect()
-        }
+        pauseToListen()
         session.startListening()
+    }
+
+    /// Push to talk: a running task waits while the user says what should change.
+    private func pauseToListen() {
+        if !openMic, Self.isRunningUnpaused(pilotState) || (session.hasTask && !isTaskActive) { session.pauseToCorrect() }
     }
 
     /// The meter: stop listening, and send what was being said (or finish direct dictation).
     func stopListeningAndSend() {
         if session.isDictating {
             dictateHold = TalkHold()
-            session.stopDictation()
+            endDictation()
         } else {
             session.stopListening()
         }
@@ -1569,18 +1656,19 @@ final class HUDModel {
     /// and the mic opens. Nothing is sent until a spoken sentence is committed.
     func switchToVoice() {
         guard isComposing else { return }
+        // While they dictate, Talk ends that: the last words still go where they were said. Pressed as those are on their
+        // way, it waits for them: what is typed goes along whole.
+        if session.isDictating, !(awaitsDictatedWords && dictationEnds) { return stopListeningAndSend() }
+        if awaitsDictatedWords {
+            onceDictated = .talk
+            return
+        }
+        // Before the field lets go of the typing the task holds back for it.
+        pauseToListen()
         let carried = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         draft = ""
-        isComposing = false
-        composeGeneration += 1
-        let generation = composeGeneration
-        let releaseFocus = sessionKnowsHUDFocus
-        sessionKnowsHUDFocus = false
         session.carryDraftIntoVoice(carried)
-        Task {
-            await endTyping(true)
-            if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
-        }
+        closeField()
         if !session.micLive {
             if !isTaskActive, !dismissed { dismiss() }
             session.startListening()
@@ -1595,11 +1683,19 @@ final class HUDModel {
         draft = VoiceRouting.join(text, draft)
     }
 
+    /// The open mic's own button. With the text field open it is Talk, as the field's microphone is: what is typed goes
+    /// along. The two are never on together, or words nobody showed would answer a card that waits behind the field.
+    func toggleMute() {
+        if isComposing, !session.micLive { return switchToVoice() }
+        session.setMicMuted(session.micLive)
+    }
+
     /// Opens the text field: a new request when idle, "What should change?" during a task.
     func beginComposing() {
         // The review card has no text field: answer it first. Opening the keyboard here would take focus
-        // from the user's app with nothing to type into. An agent's card waits behind the field.
-        guard phase != .needsYou || isAgentsTask else {
+        // from the user's app with nothing to type into, and hide a card that may count down. Also while the strip shows the
+        // microphone instead of the card. An agent's card waits behind the field.
+        guard taskPhase != .needsYou || isAgentsTask else {
             Announcer.announce("Answer the review first: \(activeReview?.approve ?? "approve") or \(activeReview?.cancel ?? "Cancel").")
             return
         }
@@ -1655,9 +1751,11 @@ final class HUDModel {
         composeEscape.isArmed(at: now)
     }
 
-    /// Any non-Escape key in the HUD field breaks a pending Escape pair.
+    /// Any non-Escape key in the HUD field breaks a pending Escape pair, and takes back a Return that waits for dictated
+    /// words: the user types on.
     func disarmEscape() {
         composeEscape.disarm()
+        onceDictated = nil
     }
 
     /// Escape in the HUD's text field (G3, #22): a non-empty draft clears first and arms the 1.0 s double-Escape
@@ -1668,6 +1766,7 @@ final class HUDModel {
         guard isComposing else { return nil }
         let hadDraft = !draft.isEmpty
         if hadDraft { draft = "" }
+        onceDictated = nil
         let outcome = composeEscape.press(hasDraft: hadDraft, at: now)
         if outcome == .stop {
             if isTaskActive || session.hasTask || session.micLive || session.isDictating || session.checkingSentences {
@@ -1679,24 +1778,65 @@ final class HUDModel {
         return outcome
     }
 
+    /// The user closes the field and what is in it goes: Escape twice, or its Close button. Nothing else may take their
+    /// words, or the keyboard while they type: not a task, an answer, a card, a dictation or a notice, whoever's it is.
     func cancelComposing() {
         guard isComposing else { return }
-        isComposing = false
         draft = ""
+        closeField()
+        if lateWords != nil { lateWords = .dropped }
+    }
+
+    /// Closes the field and gives the keyboard back, then does `after`. What is typed there is kept, and shows again the next
+    /// time it opens. Only for something the user themselves did: it ends their typing.
+    func closeField(then after: ((HUDModel) -> Void)? = nil) {
+        guard isComposing else { return }
+        // Dictated into it: the rest would go to the app behind, or on the clipboard.
+        if awaitsDictatedWords, takesDictation {
+            if session.isDictating { stopListeningAndSend() }
+            lateWords = .kept
+        }
+        onceDictated = nil
+        isComposing = false
         composeGeneration += 1
         let generation = composeGeneration
         let releaseFocus = sessionKnowsHUDFocus
         sessionKnowsHUDFocus = false
+        cardCameOutFromBehindField()
         Task {
             await endTyping(true)
             if releaseFocus, generation == composeGeneration { session.setHUDFocused(false) }
+            after?(self)
         }
+    }
+
+    /// The card that waited for them to finish typing shows only now: an answer by voice counts from here.
+    private func cardCameOutFromBehindField() {
+        guard phase == .needsYou, let title = activeReview?.title else { return }
+        spokenReview = spokenReview.map { SpokenReview(request: $0.request, verb: $0.verb, hand: $0.hand, shownAt: now()) }
+        Announcer.announce("Needs you. \(title)")
+    }
+
+    /// A task of the user's own started while the field was open (asked for from their phone, or Try again): what would take
+    /// the keyboard waits for them, as in a task the field was opened over.
+    private func startedUnderField() {
+        guard isComposing, !isAgentsTask else { return }
+        sessionKnowsHUDFocus = true
+        session.setHUDFocused(true)
+        if !keepsFocusWithoutPausing { session.pauseToCorrect() }
     }
 
     /// Return in the field. For a new request or a paused task, the previous app comes back first, then the request
     /// goes to the controller. For a live steering correction under `KeepFocusMode.automatic`, the correction is
     /// queued while HUD focus still holds stale keyboard steps back, then focus returns to the user's app.
     func submitDraft() {
+        // The last words dictated into it aren't in yet: Return ends the dictation, and the next one sends it all, once they
+        // are.
+        if awaitsDictatedWords, takesDictation {
+            if session.isDictating, !dictationEnds { return stopListeningAndSend() }
+            onceDictated = .send
+            return
+        }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         // Over an agent's task it is a new request, which starts as any does.
@@ -1706,12 +1846,13 @@ final class HUDModel {
         lastRequest = isTaskActive && !isAgentsTask ? (request ?? text) : text
         submitGeneration += 1
         let submitGen = submitGeneration
+        // First, so that the session hears of no moment in between.
+        submitting = !active
         isComposing = false
         composeGeneration += 1
         let composeGen = composeGeneration
         let releaseFocus = sessionKnowsHUDFocus
         sessionKnowsHUDFocus = false
-        submitting = !active
         if liveSteer {
             session.submit(text)
             Task {
@@ -1738,11 +1879,11 @@ final class HUDModel {
         submitting = false
     }
 
-    /// The session stopped (e.g. Escape twice from the event tap): close an open compose field or pending submission.
+    /// The session stopped (e.g. Escape twice from the event tap): a pending submission goes, and an empty field closes.
     private func sessionStopped() {
         dictateHold = TalkHold()
         cancelSubmitting()
-        if isComposing { cancelComposing() }
+        closeEmptyField()
     }
 
     // MARK: Timers and announcements
@@ -1782,6 +1923,8 @@ final class HUDModel {
         lastAnnounced = phase
         switch phase {
         case .hidden, .idle, .composing, .needsYou: break
+        // `showReview` has said it.
+        case .waiting where cardWaitsBehindField: break
         case .listening: Announcer.announce(isDictating ? dictatingLead : (isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening))
         case .acting: Announcer.announce("Acting. \(stripText(for: phase))")
         case .teach: Announcer.announce(HUDCopy.teach(stripText(for: phase)))

@@ -125,8 +125,9 @@ enum SettingsCopy {
 
     static let codingAgents = "An agent's task shows on the HUD with its name. Sending, deleting, paying and posting wait for "
         + "your click. Stop ends the task, and so does Escape twice, whatever app you are in. What you ask for goes first. "
-        + "Agents never see terminals, password managers or System Settings. A picture of a window goes only to the agent that "
-        + "asked for it."
+        + "Agents can't use or look at terminals, password managers or System Settings, but while an agent's task works in "
+        + "front, the picture of the display can show such a window beside the app. A picture of a window goes only to the "
+        + "agent that asked for it."
 
     // MARK: Memory
 
@@ -142,7 +143,7 @@ enum SettingsCopy {
             "Superdive shows what it's about to do and waits for you. Return never approves."
         case .countdown:
             "Escape or Cancel declines the step. Touching the mouse stops the countdown, and the card waits for your answer. "
-                + "A click, scroll or key outside the card also pauses the task. Payments, new recipients, "
+                + "Your Type and Dictate shortcuts stop it too. A click, scroll or key outside the card also pauses the task. Payments, new recipients, "
                 + "sensitive data, off-scope actions, deleting several files, Terminal, password managers and System "
                 + "Settings always ask."
         case .automatic:

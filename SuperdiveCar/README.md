@@ -42,7 +42,8 @@ xcodebuild test \
 3. In **Superdive Car** on iPhone, scan the Mac pairing QR code (or open a `superdive://pair?...` link / paste the pairing URL).
 4. Once paired, you can:
    - Issue Mac voice commands (for example `"open Safari"`, `"summarize this screen"`) from iPhone or CarPlay.
-   - Check Mac status and decline a waiting review card hands-free (`"decline"`). `"approve"` works only after you turn on **Allow approving review cards from the phone** in the Mac's settings, and only for the card the phone shows. A card that would show Superdive a hidden app is approved on the Mac.
+   - Check Mac status and decline a waiting review card hands-free (`"decline"`). Approving works only after you turn on **Allow approving review cards from the phone** in the Mac's settings, and only for the card the phone shows. In words, only `"approve"` or `"kinnita"` approves, not `"yes"` or `"go ahead"`. A payment, a card a coding agent asked for, and anything else that needs a click on the Mac needs a tap on the phone. A card that would show Superdive a hidden app is approved on the Mac.
+   - What you say or type to a T3 Code thread goes to that thread, also while a card waits on the Mac.
    - Toggle spoken replies (`"turn off voice"`, `"hääl sisse"`) and adjust caption styling (`"yellow subtitles on black"`, `"suuremad subtiitrid"`) locally on the phone.
 
 ## 4. Pair Directly with T3 Code

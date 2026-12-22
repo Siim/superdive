@@ -41,6 +41,8 @@ struct CommandField: NSViewRepresentable {
         context.coordinator.parent = self
         if field.stringValue != text {
             field.stringValue = text
+            // Dictated in, or given back by voice: what is typed next goes after it.
+            GrowingTextField.placeCaretAtEnd(of: field)
             field.invalidateIntrinsicContentSize()
         }
         apply(field)
@@ -48,8 +50,7 @@ struct CommandField: NSViewRepresentable {
             context.coordinator.focusToken = focusToken
             DispatchQueue.main.async {
                 guard let window = field.window else { return }
-                window.makeFirstResponder(field)
-                GrowingTextField.placeCaretAtEnd(of: field)
+                GrowingTextField.takeOver(field, in: window)
             }
         }
     }
@@ -121,6 +122,8 @@ struct CommandField: NSViewRepresentable {
 /// A wrapping text field whose height follows its lines, also while it is being edited.
 final class GrowingTextField: NSTextField {
     private var lastWidth: CGFloat = 0
+    /// What was typed in the field that was last taken away while it had the keyboard, and the caret in it.
+    private static var leftBehind: (text: String, caret: NSRange)?
     /// Command-D while the field has focus. Only here, never a global key, so Finder's Duplicate keeps working.
     var onCommandD: (() -> Void)?
 
@@ -129,6 +132,31 @@ final class GrowingTextField: NSTextField {
     static func placeCaretAtEnd(of field: NSTextField) {
         guard let editor = field.currentEditor() else { return }
         editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+    }
+
+    /// `field` takes the keyboard. In place of the one the user was typing in (the strip's and the card's change places as a
+    /// task ends or starts under them), the caret stays where it was in the text.
+    static func takeOver(_ field: NSTextField, in window: NSWindow) {
+        if let typing = (window.firstResponder as? NSTextView)?.delegate as AnyObject? as? GrowingTextField { typing.leaveCaret() }
+        let caret = leftBehind.flatMap { $0.text == field.stringValue ? $0.caret : nil }
+        leftBehind = nil
+        window.makeFirstResponder(field)
+        if let caret { field.currentEditor()?.selectedRange = caret } else { placeCaretAtEnd(of: field) }
+    }
+
+    private func leaveCaret() {
+        guard let editor = currentEditor() else { return }
+        Self.leftBehind = (stringValue, editor.selectedRange)
+    }
+
+    override func viewWillMove(toSuperview view: NSView?) {
+        if view == nil { leaveCaret() }
+        super.viewWillMove(toSuperview: view)
+    }
+
+    override func textDidEndEditing(_ notification: Notification) {
+        if let editor = notification.object as? NSText { Self.leftBehind = (editor.string, editor.selectedRange) }
+        super.textDidEndEditing(notification)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

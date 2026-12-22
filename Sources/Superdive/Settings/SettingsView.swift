@@ -511,7 +511,7 @@ struct SettingsView: View {
                 ForEach(KeepFocusMode.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
-            .help("Automatic: type a correction while a task runs without pausing. Non-typing steps keep going while typing and key steps wait until you send or close the field. Off: opening the correction field pauses the task.")
+            .help("Automatic: type a correction while a task runs without pausing. Clicks and scrolls go on. Typing, key presses, and web pages, folders and window arrangements that would come to the front wait until you send or close the field. Off: opening the correction field pauses the task.")
             Toggle("Go on by itself after I let go of the mouse", isOn: $settings.app.autoResume)
                 .help(SettingsCopy.autoResumeHelp)
             if settings.app.autoResume {

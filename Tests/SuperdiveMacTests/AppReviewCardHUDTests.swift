@@ -42,9 +42,9 @@ import struct SuperdiveCore.Step
         #expect(!hud.hasHeldReview && hud.activeReview == nil)
     }
 
-    /// "Bring it forward?" and "It is hidden. Allow it?" come without a step to review, and close the field all the same:
-    /// left open under the card, it would keep the keyboard, and the task's typing would wait on it for good.
-    @Test func aQuestionAboutAnAppClosesTheCorrectionFieldAndKeepsItsDraft() async {
+    /// "Bring it forward?" and "It is hidden. Allow it?" come without a step to review, and wait for the user's typing all
+    /// the same. As the field closes, the task's typing goes on too.
+    @Test func aQuestionAboutAnAppWaitsBehindTheCorrectionField() async {
         apply(.state(.routing), .state(.acting))
         hud.beginComposing()
         hud.draft = "and add the"
@@ -52,6 +52,9 @@ import struct SuperdiveCore.Step
         session.reviewRequest = 1
         session.foregroundRequest = ForegroundRequest(step: send, app: "Preview", reason: "")
         apply(.state(.confirming))
+        #expect(hud.isComposing && hud.draft == "and add the" && hud.cardWaitsBehindField)
+        #expect(session.hudFocusHistory == [true])
+        hud.showWaitingReview()
         #expect(hud.phase == .needsYou)
         #expect(!hud.isComposing && hud.draft == "and add the")
         #expect(await Starved.eventually { session.hudFocusHistory == [true, false] })

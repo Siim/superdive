@@ -115,8 +115,11 @@ protocol SessionController: AnyObject {
     var pauseReason: String? { get }
     /// The app the task is working in, when known (for "Waiting for <app> to load…").
     var frontApp: String? { get }
-    /// The user let the task under way, or the last one, see an app they hide from Superdive.
-    var showedHiddenApp: Bool { get }
+    /// A lone Escape declines the card a pause has put away: the user has done nothing else since, so it can't be meant for
+    /// the app they are in.
+    var escapeDeclinesAwayCard: Bool { get }
+    /// The last task, by its number in `tasksStarted`, that the user let see an app they hide from Superdive.
+    var taskShownHiddenApp: Int? { get }
     /// A short message the paused HUD shows for a few seconds in place of "You're in control.": why a spoken correction
     /// went unheard, or why Resume couldn't go on. Nil otherwise.
     var notice: String? { get }
@@ -199,7 +202,8 @@ extension SessionController {
     }
     func setComposing(_ composing: Bool) {}
     var frontApp: String? { nil }
-    var showedHiddenApp: Bool { false }
+    var escapeDeclinesAwayCard: Bool { false }
+    var taskShownHiddenApp: Int? { nil }
     var notice: String? { nil }
 
     func retry() {

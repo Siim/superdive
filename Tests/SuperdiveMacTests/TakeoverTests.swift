@@ -480,9 +480,12 @@ import Testing
         #expect(filter.handle(move(112, 300, at: 2.55)) == .hold)
         #expect(filter.handle(key(escape, at: 2.7)) == .doubleEscape)
 
-        // A waiting review card takes precedence over hudFocused.
+        // A review card that waits until they have finished typing isn't left by it, only by going elsewhere.
         filter.reviewing = true
-        #expect(filter.handle(key(48, at: 3.0)) == .leftReview)
+        #expect(filter.handle(key(48, at: 3.0)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 100, y: 300), time: 3.1)) == .leftReview)
+        filter.hudFocused = false
+        #expect(filter.handle(key(48, at: 3.2)) == .leftReview)
     }
 
     @Test func ignoredTypeShortcutDoesNotTriggerTakeoverWhileOtherKeysStillDo() {

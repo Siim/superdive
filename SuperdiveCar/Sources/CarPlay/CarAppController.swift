@@ -444,6 +444,13 @@ public final class CarAppController {
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "" }
 
+        // 0. Words for a T3 Code thread are that thread's, whatever else they could mean: "yes" answers its question and not
+        //    the Mac's review card, "pause" doesn't pause the Mac, and "make the text bigger" is about its code.
+        let effectiveTargetThreadID = targetThreadID ?? pendingTargetThreadID
+        if effectiveTargetThreadID != nil || forceTarget == .t3Code || createNewThread {
+            return await sendToT3Code(cleaned, threadID: effectiveTargetThreadID, inNewThread: createNewThread, source: source)
+        }
+
         // 1. Voice reply toggle / mute commands (English + Estonian).
         if let voiceCommand = VoiceReplyCommand.parse(cleaned) {
             return handleVoiceReplyCommand(voiceCommand, utterance: cleaned, source: source)
@@ -454,9 +461,19 @@ public final class CarAppController {
             return handleStyleChange(styleChange, prompt: cleaned, source: source)
         }
 
-        // 3. Pending Mac safety review verbal approval / decline.
-        if let review = macStatus?.pendingReview, let reviewAction = Self.parseReviewDecision(cleaned) {
-            return await handleVerbalReviewDecision(reviewAction, review: review, prompt: cleaned, source: source)
+        // 3. Pending Mac safety review verbal approval / decline. With T3 Code as the default target, only words that can't
+        //    be an answer to the thread.
+        let goesToT3Code = forceTarget == nil && settings.routingMode == .t3Code
+        if let review = macStatus?.pendingReview, let answer = SpokenReviewAnswer.parse(cleaned),
+           !goesToT3Code || answer.namesTheCard {
+            switch answer {
+            case .approve:
+                return await handleVerbalReviewDecision(.approve, review: review, prompt: cleaned, source: source)
+            case .decline, .no:
+                return await handleVerbalReviewDecision(.decline, review: review, prompt: cleaned, source: source)
+            case .nearly:
+                return sayHowToApprove(prompt: cleaned, source: source)
+            }
         }
 
         // 4. Deterministic stop / pause / resume control commands.
@@ -469,22 +486,9 @@ public final class CarAppController {
             return await handleT3VoiceCommand(t3Command, prompt: cleaned, source: source)
         }
 
-        // 5b. Explicit CarPlay "+ New Thread by Voice" capture mode.
-        if createNewThread {
-            return await createT3ThreadInternal(prompt: cleaned, projectID: nil, source: source)
-        }
-
-        // 6. Explicit thread target, forced T3 Code target, or T3 Code default routing mode.
-        let effectiveTargetThreadID = targetThreadID ?? pendingTargetThreadID
-        let explicitT3Route = effectiveTargetThreadID != nil
-            || forceTarget == .t3Code
-            || (forceTarget == nil && settings.routingMode == .t3Code)
-        if explicitT3Route {
-            return await sendPromptToT3Code(
-                cleaned,
-                explicitThreadID: effectiveTargetThreadID,
-                source: source
-            )
+        // 6. T3 Code default routing mode.
+        if goesToT3Code {
+            return await sendPromptToT3Code(cleaned, explicitThreadID: nil, source: source)
         }
 
         // 7. Forced Mac Desktop target or Mac Desktop default routing mode.
@@ -510,6 +514,45 @@ public final class CarAppController {
             targetLabel: "Setup",
             subtitleKind: .status,
             speakReply: true
+        )
+    }
+
+    /// Words the user sent to T3 Code themselves: to `threadID`, a new thread, or the active one. "Stop" stops the thread
+    /// when it is working, and is a message to it when it isn't.
+    private func sendToT3Code(_ text: String, threadID: String?, inNewThread: Bool, source: String) async -> String {
+        if SpokenControl.parse(text) == .stop, !inNewThread {
+            let thread = threadID.flatMap { id in t3Snapshot.threads.first { $0.id == id } }
+                ?? (threadID == nil ? activeTargetThread : nil)
+            if let thread, Self.isActiveT3ThreadStatus(thread.status) {
+                return await interruptT3ThreadForCommand(thread, prompt: text, source: source)
+            }
+        }
+        if let command = T3CodeVoiceCommand.parse(text) {
+            // "Tell T3 Code to run the tests" names no thread: it is for the new one here, or for `threadID`.
+            if inNewThread, case .sendToThread(nil, let message) = command {
+                return await createT3ThreadInternal(prompt: message, projectID: nil, source: source)
+            }
+            return await handleT3VoiceCommand(command, prompt: text, threadID: threadID, source: source)
+        }
+        if inNewThread {
+            return await createT3ThreadInternal(prompt: text, projectID: nil, source: source)
+        }
+        return await sendPromptToT3Code(text, explicitThreadID: threadID, source: source)
+    }
+
+    /// "Yes" is said all the time, also to someone else in the car: it approves nothing, and isn't sent on as a request.
+    private func sayHowToApprove(prompt: String, source: String) -> String {
+        let estonian = Self.isEstonianUtterance(prompt)
+        return finalizeExchange(
+            prompt: prompt,
+            reply: estonian
+                ? "Kinnitamiseks ütle „kinnita“, keeldumiseks „ei“."
+                : "Say \u{201C}approve\u{201D} to approve it, or \u{201C}no\u{201D} to decline.",
+            source: source,
+            targetLabel: "Mac Review",
+            subtitleKind: .status,
+            speakReply: true,
+            languageOverride: estonian ? "et" : nil
         )
     }
 
@@ -1087,6 +1130,7 @@ public final class CarAppController {
             let status = try await remoteClient.sendControl(
                 action,
                 review: review.id,
+                spoken: true,
                 serverURL: credentials.serverURL,
                 bearerToken: credentials.token
             )
@@ -1307,9 +1351,11 @@ public final class CarAppController {
         }
     }
 
+    /// `threadID`: the thread the user was talking to. A command that names no thread is for that one, not the default.
     private func handleT3VoiceCommand(
         _ command: T3CodeVoiceCommand,
         prompt: String,
+        threadID: String? = nil,
         source: String
     ) async -> String {
         guard let credentials = resolveT3Credentials() else {
@@ -1339,18 +1385,20 @@ public final class CarAppController {
             t3Connected = true
             t3Error = nil
 
+            func thread(_ target: String?, preferActive: Bool) -> T3CodeThread? {
+                if target == nil, let threadID, let addressed = snapshot.threads.first(where: { $0.id == threadID }) {
+                    return addressed
+                }
+                return Self.resolveT3Thread(named: target, in: snapshot, settings: settings.t3Code, preferActive: preferActive)
+            }
+
             let reply: String
             switch command {
             case .listThreads:
                 reply = Self.formatT3ThreadList(snapshot)
 
             case .sendToThread(let target, let message):
-                guard let thread = Self.resolveT3Thread(
-                    named: target,
-                    in: snapshot,
-                    settings: settings.t3Code,
-                    preferActive: false
-                ) else {
+                guard let thread = thread(target, preferActive: false) else {
                     if let target, !target.isEmpty {
                         reply = "Couldn't find a T3 Code thread matching \"\(target)\"."
                     } else {
@@ -1395,12 +1443,7 @@ public final class CarAppController {
                 reply = "Started a new T3 Code thread in \(project.name)."
 
             case .interruptThread(let target):
-                guard let thread = Self.resolveT3Thread(
-                    named: target,
-                    in: snapshot,
-                    settings: settings.t3Code,
-                    preferActive: true
-                ) else {
+                guard let thread = thread(target, preferActive: true) else {
                     if let target, !target.isEmpty {
                         reply = "Couldn't find a T3 Code thread matching \"\(target)\"."
                     } else {
@@ -1434,12 +1477,7 @@ public final class CarAppController {
                 reply = "Opened T3 Code thread \(thread.title)."
 
             case .threadStatus(let target):
-                guard let thread = Self.resolveT3Thread(
-                    named: target,
-                    in: snapshot,
-                    settings: settings.t3Code,
-                    preferActive: false
-                ) else {
+                guard let thread = thread(target, preferActive: false) else {
                     if let target, !target.isEmpty {
                         reply = "Couldn't find a T3 Code thread matching \"\(target)\"."
                     } else {
@@ -1812,50 +1850,6 @@ public final class CarAppController {
         }
         return TextStyleChange.parse(text)
     }
-
-    private static func parseReviewDecision(_ utterance: String) -> RemoteControlAction? {
-        let tokens = utterance
-            .replacingOccurrences(of: "\u{2019}", with: "'")
-            .replacingOccurrences(of: "\u{2018}", with: "'")
-            .lowercased()
-            .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
-            .filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return nil }
-
-        var slice = tokens[...]
-        let leadingFillers: Set<String> = [
-            "hey", "hi", "ok", "okay", "superdive", "superdrive", "please", "now",
-            "palun", "okei", "kuule", "hei",
-        ]
-        let trailingFillers: Set<String> = [
-            "please", "now", "thanks", "superdive", "superdrive",
-            "palun", "kohe", "aitäh",
-        ]
-        while let first = slice.first, leadingFillers.contains(first), slice.count > 1 {
-            slice = slice.dropFirst()
-        }
-        while let last = slice.last, trailingFillers.contains(last), slice.count > 1 {
-            slice = slice.dropLast()
-        }
-
-        let phrase = slice.joined(separator: " ")
-        if approvePhrases.contains(phrase) { return .approve }
-        if declinePhrases.contains(phrase) { return .decline }
-        return nil
-    }
-
-    private static let approvePhrases: Set<String> = [
-        "approve", "yes approve", "approve it", "approve that", "approve step", "approve review",
-        "yes", "confirm", "allow", "go ahead", "ok approve", "okay approve", "proceed",
-        "kinnita", "jah", "jah kinnita", "kinnita see", "luba", "nõus", "sobib",
-    ]
-
-    private static let declinePhrases: Set<String> = [
-        "decline", "no decline", "decline it", "decline that", "decline step", "decline review",
-        "reject", "deny", "cancel", "no", "don't", "dont", "do not",
-        "keeldu", "ei", "ei kinnita", "tühista", "ära tee", "ära luba",
-    ]
 
     private static func isEstonianUtterance(_ text: String) -> Bool {
         let lower = text.lowercased()

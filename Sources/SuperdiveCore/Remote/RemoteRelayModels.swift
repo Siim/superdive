@@ -499,24 +499,29 @@ public struct RemotePendingReview: Codable, Equatable, Sendable {
     public var app: String?
     public var warning: String?
     public var isExplicit: Bool
+    /// The coding agent that asked for the task. `summary` begins with its name too, for phone apps that don't know this.
+    public var askedBy: String?
 
     public init(
         id: String? = nil,
         summary: String,
         app: String? = nil,
         warning: String? = nil,
-        isExplicit: Bool = true
+        isExplicit: Bool = true,
+        askedBy: String? = nil
     ) {
         self.id = id
         self.summary = summary
         self.app = app
         self.warning = warning
         self.isExplicit = isExplicit
+        self.askedBy = askedBy
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(String.self, forKey: .id)
+        askedBy = try container.decodeIfPresent(String.self, forKey: .askedBy)
         summary = try container.decode(String.self, forKey: .summary)
         app = try container.decodeIfPresent(String.self, forKey: .app)
         warning = try container.decodeIfPresent(String.self, forKey: .warning)
@@ -674,9 +679,13 @@ public struct RemoteControlRequest: Codable, Equatable, Sendable {
     /// The card `approve` or `decline` answers: the `RemotePendingReview.id` the phone showed. Without it the Mac takes
     /// only `decline`.
     public var review: String?
+    /// `approve` or `decline` was given in words, said or typed, and not by a tap on the card: the Mac holds it to its own
+    /// rules for answers by voice. Nil for a tap, and from a phone app that can't tell yet.
+    public var spoken: Bool?
 
-    public init(action: RemoteControlAction, review: String? = nil) {
+    public init(action: RemoteControlAction, review: String? = nil, spoken: Bool? = nil) {
         self.action = action
         self.review = review
+        self.spoken = spoken
     }
 }
