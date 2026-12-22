@@ -109,7 +109,8 @@ public actor Pilot {
     private var excludedSince: ContinuousClock.Instant?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     /// True while the HUD text field owns keyboard focus (`setHUDFocused`). Under `KeepFocusMode.automatic`,
-    /// `type` and `key` steps wait on `focusWaiters` rather than firing into the HUD or pausing the task.
+    /// `type` and `key` steps wait on `focusWaiters` rather than firing into the HUD or pausing the task. All of a
+    /// coding agent's steps do (`shouldHoldKeyboardFocus`).
     private var hudFocused = false
     private var focusWaiters: [CheckedContinuation<Void, Never>] = []
     private var waitingForHUDFocus = false
@@ -686,6 +687,7 @@ public actor Pilot {
     /// Non-keyboard steps (`observe`, `plan`, `open_app`, `click`, `scroll`, `wait`, `point`, `drag`, `say`)
     /// keep running without pausing. Once `steer(_:)` submits or `setHUDFocused(false)` releases focus, held
     /// keyboard steps either abort cleanly for the steering re-plan or wake and verify focus before flushing.
+    /// A coding agent's task holds every step and every card: what the user types meanwhile is their own.
     public func setHUDFocused(_ focused: Bool) {
         guard hudFocused != focused else { return }
         hudFocused = focused
@@ -2167,11 +2169,12 @@ public actor Pilot {
             let (task, deep) = Self.deepRequest(request)
             let normalized = Grammar.normalize(request)
             let scrolledBefore = scrollAgain(request)
-            lastScroll = nil
+            // "Again" is about the user's own scroll, whatever an agent did since.
+            if agentScope == nil { lastScroll = nil }
             taskInstalledApps = Self.prioritizedInstalledApps(for: task, from: apps)
             isRepeatedRequest = isCorrection || detectRepeatedRequest(task)
             if let agentScope {
-                if let problem = await placeAgentTask(agentScope) { return .failed(problem) }
+                if let problem = try await placeAgentTask(agentScope) { return .failed(problem) }
             } else if settings.backgroundMode, let stage = ports.stage {
                 await chooseInitialVenue(for: request, apps: apps, stage: stage)
             }
@@ -2241,7 +2244,9 @@ public actor Pilot {
                     case nil:
                         // Foreground compound open_app fast-path: launch/focus the named app BEFORE capturing Turn 1
                         // so the Brain sees the target app already frontmost, saving a full Brain round-trip.
-                        if !isCorrection, let leadingApp = Grammar.leadingOpenAppPrefix(task, apps: apps) {
+                        // Not for an agent: what it opens is checked as a step of its own (`keepAgentOut(opening:)`).
+                        if !isCorrection, agentScope == nil,
+                           let leadingApp = Grammar.leadingOpenAppPrefix(task, apps: apps) {
                             await preOpenLeadingAppInForeground(leadingApp)
                         }
                         first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
@@ -2593,9 +2598,10 @@ public actor Pilot {
 
     /// Whether Turn 1 may race concurrently with the Jev Router: requires a streaming Brain and either no parked
     /// warm session or one matching the current Brain/instructions that supports per-turn effort or is at default
-    /// (`low`) or `medium` effort.
+    /// (`low`) or `medium` effort. Never for an agent's task: the race sends the first look before it is checked, and
+    /// `startTurn` checks it (`keepAgentOut`).
     private func canRaceRouter() async -> Bool {
-        guard await ports.brain.supportsStreaming else { return false }
+        guard agentScope == nil, await ports.brain.supportsStreaming else { return false }
         if await !warmPool.hasSession { return true }
         guard let parked = await warmPool.matchingSession(brain: ports.brain.sessionFingerprint,
                                                           instructions: instructions) else { return false }
@@ -2672,16 +2678,16 @@ public actor Pilot {
 
     /// Where a coding agent's task runs: behind the user's windows when its app allows it, whatever the setting for the
     /// user's own tasks, else in front. Returns why it can't run, if it can't: never in a private app (`AgentAccess`).
-    private func placeAgentTask(_ scope: AgentScope) async -> String? {
+    private func placeAgentTask(_ scope: AgentScope) async throws -> String? {
         guard let app = scope.app else {
-            if let refusal = AgentAccess.refusal(for: taskApp, sensitiveApps: allSensitiveApps) {
+            if let refusal = agentRefusal(for: taskApp) {
                 return "\(refusal) It is in front now: say which app you mean with `app`."
             }
             if let stage = ports.stage { venuePorts = stage.ports(for: .foreground) }
             emit(.venue(.foreground))
             return nil
         }
-        if let refusal = AgentAccess.refusal(for: app, sensitiveApps: allSensitiveApps) { return refusal }
+        if let refusal = agentRefusal(for: app) { return refusal }
         guard let stage = ports.stage else { return nil }
         if let chosen = await resolveBackgroundVenue(app: app, stage: stage) {
             await enterBackground(chosen.target, appClass: chosen.appClass, stage: stage)
@@ -2690,7 +2696,9 @@ public actor Pilot {
         }
         venuePorts = stage.ports(for: .foreground)
         emit(.venue(.foreground))
-        guard await stage.bringForward(TargetWindow(app: app, windowID: 0)) else {
+        // It takes the keyboard with it.
+        try await letUserType()
+        guard await bringForward(TargetWindow(app: app, windowID: 0), on: stage) else {
             return "\(app.name) didn't come to the front."
         }
         await notePlace()
@@ -2698,13 +2706,68 @@ public actor Pilot {
         return nil
     }
 
+    /// An app is coming to the front for the task (its own, or the browser a page opens in), and the keyboard goes with
+    /// it: a text field that opens meanwhile waits for that before it takes the keyboard.
+    public private(set) var isBringingForward = false
+
+    private func bringForward(_ target: TargetWindow, on stage: any Stage) async -> Bool {
+        isBringingForward = true
+        defer { isBringingForward = false }
+        return await stage.bringForward(target)
+    }
+
+    /// Why an agent's task may not be in `app`, nor see or act on what `owners` own. Nil when it may.
+    private func agentRefusal(for app: AppInfo?, owners: [String?] = []) -> String? {
+        // Asked for here too: an app hidden a moment ago may still be known by name.
+        if ports.hiddenApps.app(among: [app?.bundleID, app?.ownerBundleID] + owners) != nil { return AgentAccess.hiddenRefusal }
+        return AgentAccess.refusal(for: app, owners: owners, sensitiveApps: allSensitiveApps)
+    }
+
     /// Ends a coding agent's task that finds itself in a private app: the agent gets the reply, so what is on that screen
     /// must never reach the Brain.
     private func keepAgentOut(of app: AppInfo?, owners: [String?] = []) throws {
-        guard agentScope != nil,
-              let refusal = AgentAccess.refusal(for: app, owners: owners, sensitiveApps: allSensitiveApps) else { return }
+        guard agentScope != nil, let refusal = agentRefusal(for: app, owners: owners) else { return }
         touchedSensitive = true
         throw LimitReached(message: refusal)
+    }
+
+    /// The gate every look of an agent's task goes through, right after the picture is taken and before the Brain or the
+    /// vision engine gets it (`observe`, `startTurn`, `refine`): whatever they answer goes back to the agent. `app` is
+    /// the one in front as the look shows it, and `place` where typing went then, when that was read. Neither says all
+    /// that is in a picture of the display: another app may be in front by now, and a panel on top may be another app's,
+    /// with the keyboard or without.
+    private func keepAgentOut(seeing app: AppInfo?, at place: Focus? = nil) async throws {
+        guard agentScope != nil else { return }
+        let now = await readPlace()
+        try keepAgentOut(of: app)
+        try keepAgentOut(of: now.app)
+        var owners = [place?.owner, place?.app, now.focus.owner, now.focus.app]
+        // A hidden app's panel is in no picture (`Eyes`), and one that always floats there would end every task in front.
+        if venue == .foreground { owners += await accessibility.ownersOnTop().filter { !ports.hiddenApps.hides($0) } }
+        // Superdive's own panel is in no picture, and the user may be typing in it.
+        owners.removeAll { $0.map(AgentAccess.isSuperdive) == true }
+        try keepAgentOut(of: nil, owners: owners)
+    }
+
+    /// The same for a look that can be taken again. Private or not, what the user goes to after taking over is theirs: the
+    /// task waits for them, as any does, and then (true) looks again. Without a pause it got there by itself, which ends it.
+    private func mustLookAgain(seeing app: AppInfo?, at place: Focus? = nil) async throws -> Bool {
+        do {
+            try await keepAgentOut(seeing: app, at: place)
+            return false
+        } catch is LimitReached where paused {
+            try await waitIfPaused()
+            return true
+        }
+    }
+
+    /// Never opens a private app for an agent. Asked of the app that would open: what the user adds to the list is a
+    /// bundle ID, and a name needn't look like one ("Messages" is com.apple.MobileSMS).
+    private func keepAgentOut(opening name: String) async throws {
+        guard agentScope != nil else { return }
+        try keepAgentOut(of: await ports.apps.app(toOpen: name))
+        guard ScopeGuard.sensitiveCanonical(forAppName: name, sensitiveApps: allSensitiveApps) != nil else { return }
+        throw LimitReached(message: "\(name) is a private app. Superdive never opens it for a coding agent.")
     }
 
     /// Resolves `appName` to an eligible background target window, or nil when the task must stay in front:
@@ -2779,7 +2842,7 @@ public actor Pilot {
         let ports = self.ports
         let lastAction = self.lastAction
         let historySnapshot = self.history
-        let instructionsSnapshot = self.instructions
+        let instructionsSnapshot = agentScope == nil ? self.instructions : nil
         let recentSnapshot = self.recentTasks()
         let memorySnapshot = await relevantMemory(for: task)
         let sensitiveSnapshot = self.allSensitiveApps
@@ -3224,7 +3287,7 @@ public actor Pilot {
         let memory = await memoryTask
         let openedSession = await openedSessionTask
 
-        let looked: (observation: Observation, place: Focus)?
+        var looked: (observation: Observation, place: Focus)?
         switch lookedResult {
         case .success(let value):
             looked = value
@@ -3240,14 +3303,21 @@ public actor Pilot {
             throw CancellationError()
         }
 
-        let observation = looked?.observation
         do {
-            try keepAgentOut(of: observation?.app, owners: [looked?.place.owner])
+            while try await mustLookAgain(seeing: looked?.observation.app, at: looked?.place) {
+                looked = try await Self.captureBrainObservationResult(
+                    eyes: eyes, accessibility: accessibility, after: after,
+                    detail: observationDetail, display: display,
+                    backgroundApp: backgroundApp, sensitiveApps: sensitiveSnapshot,
+                    hidden: ports.hiddenApps, propagateWindowClosed: propagateClosed
+                ).get()
+            }
         } catch {
             if let openedSession { await openedSession.close() }
             if let preAdopted { await preAdopted.close() }
             throw error
         }
+        let observation = looked?.observation
         if let observation { noteObserved(observation) }
         if let looked { plannedOn(looked.observation, place: looked.place, mark: mark) }
         if let open = session, await !open.isOpen {
@@ -3304,12 +3374,14 @@ public actor Pilot {
         let recent = recentTasks()
         let request = BrainRequest(task: task, observation: observation, history: history, replanReason: reason,
                                    screenUnchanged: unchanged, heard: heard, effort: effort,
-                                   instructions: instructions, recent: recent,
+                                   // The user's own, as are the names and terms in them: an agent could ask for them.
+                                   instructions: agentScope == nil ? instructions : nil, recent: recent,
                                    venue: venue, memory: memory, isFollowUpTask: followUpTask,
                                    routeContext: taskRouteContext,
                                    installedApps: taskInstalledApps,
                                    repeatedRequest: isRepeatedRequest,
-                                   sharpLook: wantsSharpLook)
+                                   sharpLook: wantsSharpLook,
+                                   forAgent: agentScope != nil)
         // Raised efforts (medium/high/xhigh/max) think before writing anything.
         let next = TurnFeed.streaming(conversation.turn(request), live: true, maxSteps: settings.maxSteps,
                                       patient: Self.isRaisedEffort(effort), carriedSession: sessionIsCarried, emit: emitter)
@@ -4049,12 +4121,13 @@ public actor Pilot {
         }
         emit(.note("Needs \(target.app.name) in front: \(reason)"))
         if neverAsks {
-            guard await stage.bringForward(target) else {
+            guard await bringForward(target, on: stage) else {
                 return .stop(.failed("\(target.app.name) didn't come to the front."))
             }
             switchToForeground(stage: stage)
             return .switchedToForeground
         }
+        try await letUserType()
         emit(.state(.confirming))
         confirming = true
         inReview = true
@@ -4071,7 +4144,8 @@ public actor Pilot {
         try Task.checkCancellation()
         emit(.state(.acting))
         if allowed {
-            guard await stage.bringForward(target) else {
+            try await letUserType()
+            guard await bringForward(target, on: stage) else {
                 return .stop(.failed("\(target.app.name) didn't come to the front."))
             }
             switchToForeground(stage: stage)
@@ -4206,6 +4280,9 @@ public actor Pilot {
     }
 
     private func perform(_ step: Step, nextStepIndex: Int?, userDirected: Bool, explicitOnly: Bool) async throws -> StepResult {
+        try await letUserType()
+        // Before the user is asked to bring anything to the front for it.
+        if step.kind == .openApp { try await keepAgentOut(opening: step.app ?? "") }
         if case .background(let target) = venue {
             switch step.kind {
             case .scroll, .drag, .rightClick, .doubleClick, .point, .draw:
@@ -4291,9 +4368,6 @@ public actor Pilot {
                 return .skipped
             }
             let targetSensitive = ScopeGuard.sensitiveCanonical(forAppName: app, sensitiveApps: allSensitiveApps) != nil
-            if targetSensitive, agentScope != nil {
-                throw LimitReached(message: "\(app) is a private app. Superdive never opens it for a coding agent.")
-            }
             guard try await approve(step, risky: step.risky, app: nil,
                                     sensitiveContext: targetSensitive && drift != nil,
                                     drift: drift, explicitOnly: explicitOnly) else {
@@ -4484,6 +4558,8 @@ public actor Pilot {
             guard case .web = command else { return .replan(Self.notForAgents) }
         }
         guard let mac = ports.mac else { return .replan("mac steps aren't available here. Use the screen instead.") }
+        // The browser may be one of the user's private apps.
+        if agentScope != nil { try keepAgentOut(of: await mac.opener(of: command)) }
         try await waitIfPaused()
         if let reason = ScopeGuard.refuseMac(command, scope: requestScope, userDirected: userDirected, origin: runOrigin) {
             return userDirected ? .failed(reason) : .replan(reason)
@@ -4505,6 +4581,8 @@ public actor Pilot {
         // Before it answers: a refusal may name their calendars too.
         if command.readsTheUsersOwn { readTheUsersOwn = true }
         do {
+            isBringingForward = true
+            defer { isBringingForward = false }
             macOutcome = try await mac.perform(command)
         } catch let error as SuperdiveError {
             // The user's own words asked for exactly this: say why it didn't work instead of trying it by hand.
@@ -7015,6 +7093,8 @@ public actor Pilot {
         let region = Grounding.refineRegion(around: box, display: observation.frame.displayFrame)
         let cropStart = ContinuousClock.now
         guard let crop = try? await eyes.crop(region) else { return nil }
+        // The user took over meanwhile: the step waits for them, and then starts from a new look.
+        do { try await keepAgentOut(seeing: observation.app) } catch is LimitReached where paused { return nil }
         let cropped = ContinuousClock.now
         let verdict = try await ports.reflexes.verdict(ReflexAsk(target: target, screen: false),
                                                        in: Observation(frame: crop, app: observation.app))
@@ -7510,6 +7590,7 @@ public actor Pilot {
                 throw TurnDied(reason: failure)
             }
         }
+        try await letUserType()
         if let drift { emit(.note(drift.warning)) }
         let mode = confirmMode(sensitive: sensitive || explicitly, explicitOnly: explicitOnly || offScope)
         let hand: ReviewHand? = hand
@@ -7847,7 +7928,8 @@ public actor Pilot {
     }
 
     private func fire(_ action: Action, pauseMark: Int, begun: Bool = false, cursorHint: CGRect? = nil) async throws {
-        let keyboard = Self.isKeyboardAction(action)
+        // A coding agent's click, scroll or app coming forward takes the keyboard from the user too.
+        let keyboard = Self.isKeyboardAction(action) || agentScope != nil
         repeat {
             if accessibility.isSecureInputActive(), !paused {
                 pause(cause: .passwordField)
@@ -7988,8 +8070,9 @@ public actor Pilot {
         speculativelyOpened.removeAll()
         // What "again" and "back a bit" are about, until something else is done.
         switch action {
-        case .scroll(let direction, _, let pages): lastScroll = (.scroll(direction, pages: pages), finished)
         case .move: break
+        case _ where agentScope != nil: break
+        case .scroll(let direction, _, let pages): lastScroll = (.scroll(direction, pages: pages), finished)
         default: lastScroll = nil
         }
         // Select-all makes the next delete delete everything selected; anything else but a scroll/move ends that.
@@ -8414,6 +8497,8 @@ public actor Pilot {
     private func settleAfterAction() async throws {
         if let lastAction { try await settle(after: lastAction, timeout: settings.settleTimeout, reason: .afterAction) }
         await notePlace()
+        // It may have opened one, and with nothing to check no look follows. Paused, the user may have gone there.
+        if !paused { try keepAgentOut(of: taskApp, owners: [focus?.owner]) }
     }
 
     private func settle(after instant: ContinuousClock.Instant, timeout: Duration,
@@ -8433,7 +8518,9 @@ public actor Pilot {
             if case .background(let target) = venue, observation.app == nil {
                 observation.app = target.app
             }
-            return ports.hiddenApps.masked(observation)
+            let seen = ports.hiddenApps.masked(observation)
+            guard try await mustLookAgain(seeing: seen.app) else { return seen }
+            return try await observe(after: after, detail: detail, display: display)
         } catch let error as SuperdiveError {
             if case .background(let target) = venue, case .refused(let message) = error,
                message.localizedCaseInsensitiveContains("minimized") {
@@ -8673,8 +8760,20 @@ public actor Pilot {
         for waiter in pending { waiter.resume() }
     }
 
+    /// The user goes first: a coding agent's task holds everything while they type to Superdive, whatever Keep focus is.
     private var shouldHoldKeyboardFocus: Bool {
-        settings.keepFocus == .automatic && hudFocused
+        hudFocused && (settings.keepFocus == .automatic || agentScope != nil)
+    }
+
+    /// Said as an agent's task begins to wait for the user to finish typing to Superdive, and as it goes on: whoever
+    /// waits for the task counts the time (`AgentRunLog`), as the task's own doesn't run.
+    static let heldForTypingNote = "Waiting while the user types to Superdive"
+    static let typingOverNote = "Going on: the user is done typing to Superdive"
+
+    /// Before anything of a coding agent's task that the user would notice (a step, a card, an app coming forward): it
+    /// waits while they type to Superdive. The user's own task never waits here.
+    private func letUserType() async throws {
+        if agentScope != nil { try await waitForKeyboardFocus() }
     }
 
     /// Holds `type`/`key` steps, and `mac` steps that bring an app to the front, while the HUD field owns keyboard focus
@@ -8690,12 +8789,14 @@ public actor Pilot {
         if !wasWaiting {
             waitingForHUDFocus = true
             freezeTime()
+            if agentScope != nil { emit(.note(Self.heldForTypingNote)) }
         }
         let heldSince = now()
         defer {
             if !wasWaiting {
                 waitingForHUDFocus = false
                 unfreezeTime()
+                if agentScope != nil { emit(.note(Self.typingOverNote)) }
                 diagnosticsRun?.recordHold(.keyboardFocus, duration: heldSince.duration(to: now()),
                                            stepIndex: currentStepIndex)
             }

@@ -20,7 +20,8 @@ import Synchronization
 /// when the topmost interactive window under the point belongs to `targetPID` (skipping Superdive's own windows, the
 /// pointer's cursor layer, and the Dock's / system full-screen transparent layers); keys and modifiers pause only while
 /// `targetPID` is frontmost; activating `targetPID` (`NSWorkspace.didActivateApplicationNotification`) pauses at once;
-/// and Escape twice stops only while `targetPID` is frontmost or the HUD has focus (`isHUDFocused`).
+/// and Escape twice stops only while `targetPID` is frontmost or the HUD has focus (`isHUDFocused`), or in any app for a
+/// coding agent's task (`stopsAnywhere`).
 ///
 /// A takeover engages `brake` right on the tap's thread, before `onTakeover`: the action in flight stops at its next
 /// event without waiting for any hop. Any input of the user's at all, over the HUD too, is timed (`userInputAt`).
@@ -136,6 +137,12 @@ public final class TakeoverMonitor: Sendable {
     public var isHUDFocused: (@Sendable () -> Bool)? {
         get { state.withLock { $0.isHUDFocused } }
         set { state.withLock { $0.isHUDFocused = newValue } }
+    }
+
+    /// Escape twice stops whatever app is in front (`TakeoverFilter.stopsAnywhere`): a coding agent's task.
+    public var stopsAnywhere: Bool {
+        get { state.withLock { $0.filter.stopsAnywhere } }
+        set { state.withLock { $0.filter.stopsAnywhere = newValue } }
     }
 
     /// No task runs: only Escape twice counts, as a stop (`TakeoverFilter.escapeOnly`).

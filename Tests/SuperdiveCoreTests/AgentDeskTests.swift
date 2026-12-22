@@ -231,7 +231,8 @@ import Testing
 
     @Test func aUserWhoWalkedAwayIsNotWaitedForForEver() async throws {
         for (event, words) in [(PilotEvent.confirm(Step(kind: .click, target: "Delete")), "Nobody answered the review card for this step in time: Click Delete"),
-                               (.state(.paused), "didn't press Resume in time")] {
+                               (.state(.paused), "didn't press Resume in time"),
+                               (.note(Pilot.heldForTypingNote), "text field open")] {
             host.onRun.set { _, send in
                 send(event)
                 while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(3)) }
@@ -257,7 +258,120 @@ import Testing
         #expect(await client.answer(to: 1) != nil)
     }
 
+    @Test func aUserWhoTypedForAWhileHasNotUsedUpTheTime() async throws {
+        host.onRun.set { _, send in
+            send(.note(Pilot.heldForTypingNote))
+            try? await Task.sleep(for: .milliseconds(20))
+            send(.note(Pilot.typingOverNote))
+            // Longer than a user is waited for.
+            for _ in 0..<100 where !Task.isCancelled { try? await Task.sleep(for: .milliseconds(3)) }
+            return Task.isCancelled ? .cancelled : .ended(.done(nil))
+        }
+        let client = await connect()
+        await client.call("do", ["task": "x"], id: 1)
+        #expect(await client.answer(to: 1)?.toolFields?["outcome"] == "done")
+    }
+
+    /// The field is still open after a pause that came and went: nobody waits for that for ever either.
+    @Test func aPauseWhileTheUserTypesDoesNotEndTheWait() {
+        var log = AgentRunLog()
+        #expect(log.note(.note(Pilot.heldForTypingNote)) != nil && log.waiting == .typing)
+        for event in [PilotEvent.state(.acting), .state(.planning), .confirmWithdrawn] {
+            _ = log.note(.state(.paused))
+            #expect(log.waiting == .paused)
+            #expect(log.note(event) == AgentRunLog.Waiting.typing.message && log.waiting == .typing, "\(event)")
+        }
+        // Done typing while it is paused: the pause goes on.
+        _ = log.note(.state(.paused))
+        _ = log.note(.note(Pilot.typingOverNote))
+        #expect(log.waiting == .paused)
+        _ = log.note(.state(.acting))
+        #expect(log.waiting == nil)
+    }
+
+    // MARK: What is missing
+
+    @Test func aMissingVisionEngineIsSaidBeforeAnythingStarts() async throws {
+        host.blind.set("Superdive has no vision engine yet. Add your Jev key in Setup first.")
+        let client = await connect()
+        await client.call("status", id: 1)
+        let status = try #require(await client.answer(to: 1))
+        #expect(status.toolFields?["state"] == "free" && status.toolFields?["problem"]?.string?.contains("Jev key") == true)
+        #expect(status.toolText.contains("can't act yet"))
+        await client.call("do", ["task": "x"], id: 2)
+        await client.call("steps", ["app": "MyApp", "steps": [["action": "key", "keys": "cmd+s"]]], id: 3)
+        await client.call("check", ["app": "MyApp", "statements": ["a"]], id: 4)
+        for id in 2...4 {
+            let answer = try #require(await client.answer(to: .int(Int64(id))))
+            #expect(answer.toolText.contains("Jev key") && answer["result"]?["isError"] == true)
+        }
+        #expect(host.runs.get().isEmpty && host.checks.get().isEmpty)
+        await client.call("see", ["app": "MyApp"], id: 5)
+        #expect(await client.answer(to: 5)?["result"]?["content"]?.array?.first?["type"] == "image", "a picture needs nobody to judge it")
+    }
+
     // MARK: The app at the other end
+
+    @Test func aConnectionLetGoOfIsOpenedAgainAndNothingIsLost() async throws {
+        let sessions = Locked<[AgentLinkSession]>([])
+        let desk = AgentDesk(host: host, timing: .quick)
+        let link = AgentLinkClient { _ in
+            let (app, agent) = joinedWires()
+            let session = AgentLinkSession(desk: desk, wire: app)
+            sessions.mutate { $0.append(session) }
+            Task { await session.serve() }
+            return .connected(agent)
+        }
+        host.runsUntilStopped()
+        async let working = link.call(.do, ["task": "x"], client: "Codex") { _ in }
+        #expect(await soon { host.runs.get().count == 1 })
+        let first = try #require(sessions.get().first)
+        #expect(await !first.letGo(), "not while something runs on it")
+        host.released.set(true)
+        #expect(await working.fields?["outcome"] == "done")
+        #expect(await soon { await first.letGo() })
+        #expect(await !first.letGo(), "only once")
+        #expect(await link.call(.status, [:], client: "Codex") { _ in }.fields?["state"] == "free")
+        #expect(sessions.get().count == 2)
+    }
+
+    @Test func aCallOnItsWayAsTheConnectionEndsGoesOutAgain() async throws {
+        let connections = Locked(0)
+        let desk = AgentDesk(host: host, timing: .quick)
+        let link = AgentLinkClient { _ in
+            let (app, agent) = joinedWires()
+            if connections.mutate({ $0 += 1; return $0 }) == 1 {
+                // It lets go just as the call comes in, unread.
+                Task {
+                    for await _ in app.lines { break }
+                    _ = app.send(AgentLinkMessage.bye(full: false).line)
+                    app.close()
+                }
+            } else {
+                let session = AgentLinkSession(desk: desk, wire: app)
+                Task { await session.serve() }
+            }
+            return .connected(agent)
+        }
+        #expect(await link.call(.do, ["task": "x"], client: "Codex") { _ in }.fields?["outcome"] == "done")
+        #expect(host.runs.get().count == 1 && connections.get() == 2)
+    }
+
+    @Test func noRoomIsSaidAsSuch() async throws {
+        let link = AgentLinkClient { _ in
+            let (app, agent) = joinedWires()
+            Task { await AgentLinkSession.turnAway(app) }
+            return .connected(agent)
+        }
+        for _ in 0..<2 {
+            let answer = await link.call(.check, ["app": "MyApp", "statements": ["a"]], client: "Codex") { _ in }
+            #expect(answer == AgentLinkClient.full && answer.fields?["outcome"] == "busy" && !answer.text.contains("quit or restarted"))
+        }
+        // One that doesn't know the word is hung up on all the same.
+        let (app, agent) = joinedWires()
+        await AgentLinkSession.turnAway(app, patience: .milliseconds(20))
+        #expect(!agent.send(Data("{}".utf8)))
+    }
 
     @Test func offSaysHowToTurnItOnAndToolsAreStillListed() async throws {
         let link = AgentLinkClient { _ in .unreachable(.off) }

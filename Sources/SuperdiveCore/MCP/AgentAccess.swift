@@ -13,9 +13,14 @@ public enum AgentAccess {
         }
         let sensitive = sensitiveApps + PilotSettings.builtInSensitiveApps
         guard ids.contains(where: { AppClass.isSensitive($0, in: sensitive) }) else { return nil }
+        let kinds = "(terminals, password managers and system settings are)"
+        // Not the app itself: "Safari is a private app" would be wrong with a password manager's panel over it.
+        guard [app?.bundleID, app?.ownerBundleID].contains(where: { AppClass.isSensitive($0 ?? "", in: sensitive) }) else {
+            return "A private app \(kinds) is on top or has the keyboard. "
+                + "Superdive never looks at it or works in it for a coding agent."
+        }
         let name = app.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? "That app"
-        return "\(name) is a private app (terminals, password managers and system settings are). "
-            + "Superdive never looks at it or works in it for a coding agent."
+        return "\(name) is a private app \(kinds). Superdive never looks at it or works in it for a coding agent."
     }
 
     /// For an app the user hides from Superdive (`HiddenApps`). Without its name: the agent isn't told what is hidden.

@@ -11,6 +11,8 @@ public struct TaskMac: MacControl {
         self.afterwards = afterwards
     }
 
+    public func opener(of command: MacCommand) async -> AppInfo? { await mac.opener(of: command) }
+
     public func perform(_ command: MacCommand) async throws -> MacOutcome {
         do {
             let outcome = try await mac.perform(command)

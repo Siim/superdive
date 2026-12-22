@@ -237,6 +237,11 @@ public enum BrainPrompt {
     already worked.
     """
 
+    /// The user's own websites by name. Never for a coding agent (`BrainRequest.forAgent`).
+    static func sitesLine(for request: BrainRequest, sites: WebSites = .current) -> String? {
+        request.forAgent ? nil : WebSites.brainLine(sites)
+    }
+
     /// The first message of a request. `screenshotAttached` says whether the harness sends the frame after it, and
     /// `imageSize` the pixel size of the image it sends.
     public static func user(for request: BrainRequest, screenshotAttached: Bool, format: Format = .json,
@@ -248,7 +253,7 @@ public enum BrainPrompt {
         result.append(untrustedLine(request.task, limit: maxTaskCharacters))
         // Trusted, from the user: right after the task and before any untrusted context, screen or audio data.
         _ = appendInstructionsSection(request.instructions, into: &result)
-        if let sites = WebSites.brainLine() {
+        if let sites = sitesLine(for: request) {
             appendSeparator(to: &result)
             result.append(defangSectionTags(sites))
         }

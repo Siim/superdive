@@ -67,6 +67,9 @@ public protocol Accessibility: Sendable {
     /// Accessibility: what a synthetic click there lands on, whichever app is in front and whether or not an element
     /// was found there. Superdive's own windows don't count. Nil when unknown. About 1 ms, no message to any app.
     func windowOwner(at point: CGPoint) async -> String?
+    /// The bundle IDs of the apps with a window over the frontmost app's own (a panel that floats there), whoever has
+    /// the keyboard: a picture of the display shows them too. Menu-bar items and Superdive's own windows don't count.
+    func ownersOnTop() async -> [String]
     /// The title of the frontmost app's focused window, nil when unknown. With `focusedElement`, where keys and typing
     /// go: two drafts or two conversations often differ only in it.
     func focusedWindowTitle() async -> String?
@@ -153,6 +156,7 @@ extension Accessibility {
     public func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { [] }
     public func menuCommand(path: [String]) async -> FoundMenuCommand? { nil }
     public func windowOwner(at point: CGPoint) async -> String? { nil }
+    public func ownersOnTop() async -> [String] { [] }
     public func focusedWindowTitle() async -> String? { nil }
     public func focusedWindowFrame() async -> CGRect? { nil }
     public func pointerLocation() async -> CGPoint? { nil }
@@ -248,12 +252,16 @@ public struct BrainRequest: Sendable, Equatable {
     public var repeatedRequest: Bool
     /// True when the Pilot explicitly requests a sharper screenshot (e.g., dense UI or small text) on a follow-up turn.
     public var sharpLook: Bool
+    /// For a coding agent's task. The reply goes back to the agent, which could ask for anything in the message: the names
+    /// of the user's own websites stay out of it, as their instructions, facts and earlier tasks do (`Pilot`).
+    public var forAgent: Bool
 
     public init(task: String, observation: Observation? = nil, history: [HistoryEntry] = [], replanReason: String? = nil,
                 screenUnchanged: Duration? = nil, heard: String? = nil, effort: String? = nil,
                 instructions: String? = nil, recent: [TaskRecap] = [], venue: Venue = .foreground,
                 memory: [String] = [], isFollowUpTask: Bool = false, routeContext: RouteContext? = nil,
-                installedApps: [String] = [], repeatedRequest: Bool = false, sharpLook: Bool = false) {
+                installedApps: [String] = [], repeatedRequest: Bool = false, sharpLook: Bool = false,
+                forAgent: Bool = false) {
         self.task = task
         self.observation = observation
         self.history = history
@@ -270,6 +278,7 @@ public struct BrainRequest: Sendable, Equatable {
         self.installedApps = installedApps
         self.repeatedRequest = repeatedRequest
         self.sharpLook = sharpLook
+        self.forAgent = forAgent
     }
 }
 
@@ -507,10 +516,14 @@ public protocol AppCatalog: Sendable {
     func appNames() async -> [String]
     /// Running app metadata (pid and bundle ID) for `name`, nil when not running or unknown.
     func runningApp(named name: String) async -> AppInfo?
+    /// The app that opening `name` would open, running or not (`pid` 0), with its bundle ID: what a name means is only
+    /// known from the app itself ("Messages" is com.apple.MobileSMS). Nil when there is none.
+    func app(toOpen name: String) async -> AppInfo?
 }
 
 extension AppCatalog {
     public func runningApp(named name: String) async -> AppInfo? { nil }
+    public func app(toOpen name: String) async -> AppInfo? { await runningApp(named: name) }
 }
 
 /// Recent computer audio, for the Brain.

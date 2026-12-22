@@ -41,6 +41,8 @@ protocol SpokenRouterHost: AnyObject {
     var taskPaused: Bool { get }
     /// An explicit review card waits for its answer.
     var reviewWaiting: Bool { get }
+    /// The task that runs is a coding agent's: what the user asks for is a task of their own, and goes first.
+    var agentTaskRunning: Bool { get }
     /// That card, when it can be answered by voice (Settings › Staying in control). Nil otherwise, and with no card.
     var spokenReview: SpokenReview? { get }
     /// Whether Superdive has been talking since `began`, or is now.
@@ -99,6 +101,7 @@ protocol SpokenRouterHost: AnyObject {
 }
 
 extension SpokenRouterHost {
+    var agentTaskRunning: Bool { false }
     var filtersSideTalk: Bool { true }
     var lastAnswer: VoiceRouting.ShownAnswer? { nil }
     var spokenReview: SpokenReview? { nil }
@@ -319,7 +322,7 @@ final class SpokenRouter {
         let candidate = VoiceRouting.join(spoken.draft, text)
         let repeatedLast = host.lastRequest.map { VoiceRouting.sameWords(candidate, $0) } ?? false
         let decision = VoiceRouting.spokenRequest(
-            taskRunning: host.taskRunning, paused: host.taskPaused, reviewWaiting: host.reviewWaiting,
+            taskRunning: host.taskRunning && !host.agentTaskRunning, paused: host.taskPaused, reviewWaiting: host.reviewWaiting,
             continues: host.noTask && host.lastRequest != nil && !repeatedLast
                 && spoken.continues(candidate, wasCorrection: wasCorrection, at: now()),
             heardOnItsOwn: heardOnItsOwn)
@@ -367,8 +370,9 @@ final class SpokenRouter {
                        addressee: @escaping @Sendable (AddressContext) async -> Double?) {
         guard let host else { return }
         let context = context(for: text)
-        // Said while a review card waited: never a request, also once the card has been answered meanwhile.
-        let duringReview = host.reviewWaiting
+        // Said while a review card waited: never a request, also once the card has been answered meanwhile. An agent's
+        // card doesn't hold up what the user wants.
+        let duringReview = host.reviewWaiting && !host.agentTaskRunning
         let savedAhead = addressAhead
         addressAhead = nil
         let exactAhead: Task<Double?, Never>?

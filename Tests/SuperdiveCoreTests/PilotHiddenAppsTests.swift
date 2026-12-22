@@ -150,6 +150,15 @@ private struct HiddenRig {
         #expect(covered.hands.actions.get().isEmpty)
     }
 
+    /// One that floats over the screen is in no picture, so while nothing needs it a coding agent's task goes on.
+    @Test func aHiddenAppsFloatingPanelDoesNotEndACodingAgentsTask() async {
+        let rig = HiddenRig(plans: [Plan(reply: "I read it", steps: [])])
+        rig.bringToFront(notesApp)
+        rig.ax.onTop.set([signal.bundleID])
+        #expect(await rig.pilot.run("press save and then read what is there", origin: .agent) == .done("I read it"))
+        #expect(!rig.sent.contains("Signal"))
+    }
+
     @Test func anOrdinaryAppInFrontSaysNothingOfHiddenOnes() async {
         let rig = HiddenRig(plans: [Plan(reply: "Nothing to do.", steps: [])])
         rig.bringToFront(notesApp)

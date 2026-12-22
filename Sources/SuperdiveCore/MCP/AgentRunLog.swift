@@ -35,17 +35,21 @@ struct AgentRunLog: Sendable {
     private var current: (index: Int, step: Step)?
     /// Every step of the exact list, for `steps`: what didn't run is said too.
     private let planned: [Step]
-    /// Waiting for the user since then: paused, or a review card is up.
+    /// Waiting for the user since then: paused, a review card is up, or they have Superdive's text field open.
     private(set) var waiting: Waiting?
+    /// They still have the text field open, whatever else came and went meanwhile (a pause they ended with Resume).
+    private var typing = false
 
     enum Waiting: Sendable, Equatable {
         case paused
         case review(String)
+        case typing
 
         var message: String {
             switch self {
             case .paused: "Paused: the user is using the Mac. It goes on when they press Resume."
             case .review(let step): "Waiting for the user's OK on this Mac: \(step)"
+            case .typing: "Waiting: the user is typing to Superdive. It goes on when they are done."
             }
         }
     }
@@ -73,6 +77,15 @@ struct AgentRunLog: Sendable {
                 current = nil
             }
             return "Planning again: \(note.dropFirst("Re-planning: ".count))"
+        case .note(Pilot.heldForTypingNote):
+            typing = true
+            waiting = .typing
+            return waiting?.message
+        case .note(Pilot.typingOverNote):
+            typing = false
+            // A pause that came meanwhile goes on.
+            if waiting == .typing { waiting = nil }
+            return nil
         case .confirm(let step):
             waiting = .review(step.summary)
             return waiting?.message
@@ -85,11 +98,11 @@ struct AgentRunLog: Sendable {
             waiting = .paused
             return waiting?.message
         case .state(.planning):
-            waiting = nil
-            return "Planning"
+            waiting = typing ? .typing : nil
+            return waiting?.message ?? "Planning"
         case .state(.acting), .state(.waiting), .state(.routing), .confirmWithdrawn:
-            waiting = nil
-            return nil
+            waiting = typing ? .typing : nil
+            return waiting?.message
         default:
             return nil
         }
@@ -155,6 +168,7 @@ struct AgentReport: Sendable, Equatable {
             reason = switch waitedOut {
             case .paused?: "The user took over the Mac and didn't press Resume in time, so Superdive stopped."
             case .review(let step)?: "Nobody answered the review card for this step in time: \(step). It wasn't done."
+            case .typing?: "The user had Superdive's text field open and didn't finish in time, so Superdive stopped."
             case nil: "Stopped, as you asked."
             }
         case .busy:

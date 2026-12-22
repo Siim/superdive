@@ -596,7 +596,8 @@ final class LiveSessionController: SessionController {
                 self.voice.wordsLost()
                 return
             }
-            if self.taskRunning, mode.staysOpen, !explicit, !self.isForCard(sentence),
+            // While an agent's task runs, words are a request of the user's own, as with no task at all.
+            if self.taskRunning, !self.agentTaskRunning, mode.staysOpen, !explicit, !self.isForCard(sentence),
                !Self.allowsActiveTaskOpenMicSentence(sentence, filterSideTalk: self.settings.app.filterSideTalk) {
                 self.recordVoiceGate(result: .droppedSideTalk, probability: nil, context: self.addressContext(sentence))
                 self.voice.wordsLost()
@@ -787,15 +788,16 @@ final class LiveSessionController: SessionController {
             if runT3CodeAlongside(t3Command) { return carryOn() }
         }
         if runner != nil, !stopping, runMacAlongside(text) { return carryOn() }
+        // Beside a coding agent's task too: a rule for sounds is no task to stop it for.
+        if runner == nil || agentTaskRunning, let ruleCommand = Grammar.parseStandingRule(text) {
+            handleStandingRule(ruleCommand, requested: text)
+            return carryOn()
+        }
         // The user's own words are never a correction of a coding agent's task: they are a task of their own, and it
         // goes first.
         if agentTaskRunning {
             takeOverFromAgent()
             startTask(text, corrections: [], origin: origin, replacing: runner, sessionKind: resolvedSessionKind)
-            return
-        }
-        if runner == nil, let ruleCommand = Grammar.parseStandingRule(text) {
-            handleStandingRule(ruleCommand, requested: text)
             return
         }
         if runner != nil, !stopping, request != nil {
@@ -825,13 +827,25 @@ final class LiveSessionController: SessionController {
             settings.soundTriggers = updated
         }
         listener.syncSoundTriggers()
-        finishAtOnce(requested, reply: reply)
+        guard runner != nil, !stopping else { return finishAtOnce(requested, reply: reply) }
+        show(reply)
+        presentReply(reply)
+    }
+
+    /// The user asked for something that takes no task of the Pilot's. What was asked before it, by them or by a coding
+    /// agent, is over with it: "Asked by" on the card, Try again and the next look at who is working are about this one.
+    private func takeRequest(_ words: String?, origin: RequestOrigin? = nil) {
+        request = words
+        corrections = []
+        agentJob = nil
+        asker = nil
+        // Not said how it came: never an agent's or a schedule's, and trusted no more than what the open mic hears.
+        if let origin { taskOrigin = origin } else if taskOrigin.alwaysAsks { taskOrigin = .openMic }
     }
 
     /// A request that is done as soon as it is asked: no screen capture, no Brain.
     private func finishAtOnce(_ requested: String, reply: String, spoken: Bool = true) {
-        request = requested
-        corrections = []
+        takeRequest(requested)
         tasksStarted += 1
         voice.taskEnded(.stopped(""), stopping: true)
         continuation.yield(.state(.routing))
@@ -908,8 +922,7 @@ final class LiveSessionController: SessionController {
         previous?.cancel()
         runnerID += 1
         let id = runnerID
-        request = requested
-        corrections = []
+        takeRequest(requested)
         tasksStarted += 1
         hasTask = true
         stopping = false
@@ -1364,7 +1377,14 @@ final class LiveSessionController: SessionController {
         // Ensure Pilot sees HUD focus before waiting so no new keyboard step starts while an in-flight burst finishes.
         if hudFocusHeld { await engine.pilot.setHUDFocused(true) }
         try? await Task.sleep(for: .milliseconds(20))
-        await engine.hands.idleKeyboard()
+        guard agentTaskRunning else {
+            await engine.hands.idleKeyboard()
+            return
+        }
+        // An agent's click in flight, or its app on the way to the front, would take the keyboard back from the field.
+        await engine.hands.idle()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await engine.pilot.isBringingForward, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
     func setHUDFocused(_ focused: Bool) {
@@ -1409,6 +1429,20 @@ final class LiveSessionController: SessionController {
             hasGroqKey: hasGroq
         )
     }
+
+    /// What the user has to do before the vision engine they chose can be asked. Nil when it can be now.
+    private func visionProblem(jevKey: String?, groqKey: String?) -> String? {
+        guard !isVisionReady(jevKey: jevKey, groqKey: groqKey) else { return nil }
+        return switch settings.service.localVision.backend {
+        case .localMLX: "Download the local vision model first, or add a Jev key in Setup."
+        case .ollama: "Set an Ollama server URL and model in Settings → Vision & Reflexes."
+        case .groq: "Add your Groq API key in Settings → Vision & Reflexes first."
+        case .jev: "Add your Jev key in Setup first."
+        }
+    }
+
+    /// The same with the keys as they are, for a coding agent that asks before it starts anything.
+    var visionProblem: String? { visionProblem(jevKey: keys.key(.jev), groqKey: keys.key(.groq)) }
 
     func prewarm() {
         let now = ContinuousClock.now
@@ -1565,6 +1599,9 @@ final class LiveSessionController: SessionController {
     /// Why a task didn't start: Superdive's Setup or Settings window stayed in front, where its keys and clicks would land.
     static let ownWindowFailure =
         "Superdive's own window stayed in front, so nothing was done. Click the app you want to use, then try again."
+    /// The same for a coding agent's task, which takes nobody out of that window.
+    static let ownWindowForAgents =
+        "One of Superdive's own windows is in front, so nothing was done. Say which app to work in with `app`."
     /// Why Resume didn't go on, for the same reason.
     static let ownWindowNotice = "Superdive's window is in front. Click your app, then Resume."
 
@@ -1621,7 +1658,8 @@ final class LiveSessionController: SessionController {
     private func begin(_ text: String, asked: String, origin: RequestOrigin, replacing previous: Task<Void, Never>?,
                        correcting: Bool, pointOnly: Bool, staysPaused: Bool = false, isContinuation: Bool = false,
                        sessionKind: DiagnosticSessionKind, preset: Plan? = nil) {
-        stopSpeaking()
+        // An agent's task doesn't cut off an answer the user is listening to.
+        if !agentTaskRunning { stopSpeaking() }
         // At once, not when the new runner first gets to run: a previous runner about to start its run sees it and
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
@@ -1699,8 +1737,8 @@ final class LiveSessionController: SessionController {
             localOnly = await Self.isMacCommand(text)
         }
         if id == runnerID { usesScreen = !localOnly }
-        // "Put them back" is about the windows only while nothing else has been done.
-        if !localOnly { WindowMemory.forget() }
+        // "Put them back" is about the windows only while the user has done nothing else. What an agent does isn't theirs.
+        if !localOnly, agent == nil { WindowMemory.forget() }
         let eyeFree: Bool
         if !correcting, !staysPaused, preset == nil, !localOnly, agent == nil {
             if await Self.isEyeFreeGrammarCommand(text) { eyeFree = true } else { eyeFree = await engine?.pilot.scrollAgain(text) != nil }
@@ -1718,6 +1756,8 @@ final class LiveSessionController: SessionController {
             // takeovers and Stop are measured on their own (`ActionBrake.measurements`).
             engine.services.brake.runStarted()
             let pilot = engine.pilot
+            // The field may have opened before there was a Pilot to tell: an agent's waits for it from the start.
+            if agent != nil, hudFocusHeld { await pilot.setHUDFocused(true) }
             // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
             let task = tasksStarted
             async let outcome = pilot.run(text, asked: asked, task: task, origin: origin,
@@ -1852,7 +1892,7 @@ final class LiveSessionController: SessionController {
     /// deterministic 1-step Grammar command (`.openApp`, `.keys`, `.scroll`) that starts capture non-blockingly via
     /// `beginEarly()` instead of blocking on `eyes.begin()`.
     /// `agent`: a coding agent's task. The Pilot itself puts its app where the task works, behind the user's windows when
-    /// it can, so nothing is brought to the front here.
+    /// it can, so nothing is brought to the front here, whether it names an app or not.
     private func prepare(continuing: Bool, staysPaused: Bool = false, localOnly: Bool = false,
                          eyeFree: Bool = false, agent: AgentScope? = nil) async -> Engine? {
         // Nothing acts on a locked Mac: say so, rather than fail later on blank frames.
@@ -1875,18 +1915,10 @@ final class LiveSessionController: SessionController {
         }
         let jevKey = keys.key(.jev)
         let groqKey = keys.key(.groq)
-        guard isVisionReady(jevKey: jevKey, groqKey: groqKey) else {
-            switch settings.service.localVision.backend {
-            case .localMLX:
-                fail("Download the local vision model first, or add a Jev key in Setup.", setup: false, fresh: !continuing)
-                if agent == nil { onNeedsVisionDownload() }
-            case .ollama:
-                fail("Set an Ollama server URL and model in Settings → Vision & Reflexes.", setup: false, fresh: !continuing)
-            case .groq:
-                fail("Add your Groq API key in Settings → Vision & Reflexes first.", setup: false, fresh: !continuing)
-            case .jev:
-                fail("Add your Jev key in Setup first.", setup: true, fresh: !continuing)
-            }
+        if let problem = visionProblem(jevKey: jevKey, groqKey: groqKey) {
+            let backend = settings.service.localVision.backend
+            fail(problem, setup: backend == .jev, fresh: !continuing)
+            if backend == .localMLX, agent == nil { onNeedsVisionDownload() }
             return nil
         }
         // Reuse the engine only when its config still matches; if Settings or keys changed (even while paused),
@@ -1907,8 +1939,16 @@ final class LiveSessionController: SessionController {
             return nil
         }
         let setup = Self.makePilotSetup(service: engine.config.service, pilot: settings.pilot, app: settings.app)
-        if let app = agent?.app { taskApp = NSRunningApplication(processIdentifier: app.pid) }
-        let needsBringBack = !(staysPaused && taskApp != nil) && agent?.app == nil
+        if let agent {
+            // With no app named it works in the one in front. One of Superdive's own windows there is the user's: they
+            // stay in it, and nothing is done.
+            guard agent.app != nil || AppReturn.inFront(target: nil, front: Self.frontPID(), own: ProcessInfo.processInfo.processIdentifier) else {
+                fail(Self.ownWindowForAgents, setup: false, fresh: !continuing)
+                return nil
+            }
+            taskApp = agent.app.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? frontmostUserApp()
+        }
+        let needsBringBack = agent == nil && !(staysPaused && taskApp != nil)
         let pilot = engine.pilot
         let eyes = engine.eyes
         async let setupDone: Void = setup.apply(to: pilot)
@@ -2103,7 +2143,7 @@ final class LiveSessionController: SessionController {
     /// user has a task. Cancelling the caller stops it. What it did is told through `onEvent`.
     func runAgentTask(_ task: AgentTask, in app: AppInfo?, from client: String,
                       onEvent: @escaping @Sendable (PilotEvent) -> Void) async -> AgentEnd {
-        guard runner == nil, !planningAhead else { return .busy }
+        guard runner == nil, !planningAhead, !composing else { return .busy }
         let job = AgentJob(client: client, scope: AgentScope(app: app, stepsOnly: task.plan != nil), onEvent: onEvent)
         startTask(task.words, corrections: [], origin: .agent, replacing: nil, sessionKind: .agent, preset: task.plan, agent: job)
         await withTaskCancellationHandler {
@@ -2139,7 +2179,8 @@ final class LiveSessionController: SessionController {
     }
 
     /// The user asked for something of their own while a coding agent's task runs. What that run still says no longer
-    /// reaches the HUD, which moves on to the user's task.
+    /// reaches the HUD, which moves on to the user's task: through idle, or it wouldn't see one task end and another begin,
+    /// and the agent's plan would stay.
     private func takeOverFromAgent() {
         agentJob?.end = agentJob?.end ?? .userTookOver
         makeWay()
@@ -2505,13 +2546,16 @@ final class LiveSessionController: SessionController {
         monitor.scope = TakeoverScope(venue: watch.venue)
         monitor.passive = watch.teaching
         monitor.pointerFree = watch.pointerFree || watch.thinking
-        monitor.reviewing = reviewing != nil
+        monitor.stopsAnywhere = agentTaskRunning
+        // Typing a request of their own while an agent's card waits, the user isn't stepping away from the card.
+        monitor.reviewing = reviewing != nil && !(hudFocusHeld && agentTaskRunning)
         monitor.countingDown = reviewing != nil && countdownReview != nil
         monitor.hudFocused = hudFocusHeld
         // Pressing Talk while a card waits is how push to talk (or a muted open mic) answers it, not a step away from it.
         monitor.answerShortcut = settings.app.voiceReviews ? Self.shortcutMatch(for: settings.app.talkShortcut) : nil
         var ignored: [TakeoverFilter.ShortcutMatch] = []
-        if settings.pilot.keepFocus == .automatic {
+        // An agent's task waits while they type, without a pause (`Pilot.setHUDFocused`).
+        if settings.pilot.keepFocus == .automatic || agentTaskRunning {
             ignored.append(Self.shortcutMatch(for: settings.app.typeShortcut))
         }
         if settings.app.voiceMode != .pushToTalk {
@@ -2541,8 +2585,9 @@ final class LiveSessionController: SessionController {
     /// before that input would be blind to it, so it is held back (false), and the Pilot looks at the screen again before
     /// it tries again (`ActionHeld`). That costs a look, not a pause: the user only did their turn. Under
     /// `KeepFocusMode.automatic`, any `.type`/`.keys` action arriving while the HUD field holds focus is also held back
-    /// after syncing `Pilot.setHUDFocused(true)` so keystrokes never cross into the HUD. Otherwise the HUD moves out of
-    /// the way and the action goes ahead.
+    /// after syncing `Pilot.setHUDFocused(true)` so keystrokes never cross into the HUD, and so is anything a coding
+    /// agent's task does then, as a click takes the keyboard from the HUD too. Otherwise the HUD moves out of the way and
+    /// the action goes ahead.
     private func beforeAction(_ action: Action) async -> Bool {
         if watch.thinking {
             await handAtRest()
@@ -2552,7 +2597,7 @@ final class LiveSessionController: SessionController {
         // Locked since the last look (the notification may come late): the brake stops the action before its first
         // event, and the task pauses.
         if ScreenLock.isLocked() { screenLocked() }
-        if hudFocusHeld, settings.pilot.keepFocus == .automatic, Self.isKeyboardAction(action) {
+        if hudFocusHeld, agentTaskRunning || (settings.pilot.keepFocus == .automatic && Self.isKeyboardAction(action)) {
             if let pilot = engine?.pilot { await pilot.setHUDFocused(true) }
             return false
         }
@@ -2586,7 +2631,7 @@ final class LiveSessionController: SessionController {
     /// The same after a `mac` command. The Pilot starts none that takes the keyboard while the field has it
     /// (`MacCommand.takesTheKeyboard`), but the user may open the field while the page is still on its way.
     private func giveKeyboardBack() {
-        guard hudFocusHeld, settings.pilot.keepFocus == .automatic else { return }
+        guard hudFocusHeld, settings.pilot.keepFocus == .automatic || agentTaskRunning else { return }
         keepHUDKey()
     }
 
@@ -2744,9 +2789,9 @@ final class LiveSessionController: SessionController {
     // MARK: Voice
 
     /// The task acts now: not paused, not waiting on a review card. Only then does it hold the open mic open past its
-    /// idle minute (`VoiceRouting.taskKeepsMicOpen`).
+    /// idle minute (`VoiceRouting.taskKeepsMicOpen`). A coding agent's never does: the user isn't talking to it.
     private var taskActing: Bool {
-        VoiceRouting.taskKeepsMicOpen(taskRunning: runner != nil && !stopping, paused: watch.paused || pausePending,
+        VoiceRouting.taskKeepsMicOpen(taskRunning: runner != nil && !stopping && !agentTaskRunning, paused: watch.paused || pausePending,
                                       reviewWaiting: reviewWaiting)
     }
 
@@ -2955,8 +3000,7 @@ final class LiveSessionController: SessionController {
             // The open mic carries on: a notice, not a failed task.
             show(problem.message)
         } else if runner == nil {
-            request = nil
-            corrections = []
+            takeRequest(nil)
             report(.failed(problem.message), fresh: true)
         } else {
             show(problem.message)
@@ -3176,9 +3220,8 @@ final class LiveSessionController: SessionController {
     /// never is); without, when anything but Superdive is.
     private func bringBack(_ app: NSRunningApplication? = nil) async -> Bool {
         let own = ProcessInfo.processInfo.processIdentifier
-        func front() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
         func ready() -> Bool {
-            AppReturn.inFront(target: app?.processIdentifier, targetQuit: app?.isTerminated ?? false, front: front(),
+            AppReturn.inFront(target: app?.processIdentifier, targetQuit: app?.isTerminated ?? false, front: Self.frontPID(),
                               own: own)
         }
         if ready() { return true }
@@ -3197,6 +3240,8 @@ final class LiveSessionController: SessionController {
         }
         return ready()
     }
+
+    private static func frontPID() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
 
     // MARK: Subtitles, spoken replies & T3 Code
 
@@ -3727,8 +3772,7 @@ final class LiveSessionController: SessionController {
                 show(reply)
                 return presentReply(reply)
             }
-            request = text
-            corrections = []
+            takeRequest(text, origin: origin)
             tasksStarted += 1
             // "And open Notes" said next is a request of its own, not the rest of this one.
             voice.taskEnded(.stopped(""), stopping: true)
@@ -3747,7 +3791,7 @@ final class LiveSessionController: SessionController {
     }
 
     /// Whether the vision engine the user chose, or Jev, can be asked now.
-    var canSee: Bool { isVisionReady(jevKey: keys.key(.jev), groqKey: keys.key(.groq)) }
+    var canSee: Bool { visionProblem == nil }
 
     /// The vision engine for a watch. During a task it is that task's: a new engine would take the place of its own.
     func watchReflexes() -> (any Reflexes)? {
@@ -3779,8 +3823,7 @@ final class LiveSessionController: SessionController {
         runnerID += 1
         shownAnswer = nil
         let id = runnerID
-        request = requested
-        corrections = []
+        takeRequest(requested, origin: origin)
         tasksStarted += 1
         hasTask = true
         stopping = false
@@ -4209,7 +4252,8 @@ extension LiveSessionController: SpokenRouterHost {
     var speakersMayEcho: Bool { listener.ears.mayHearSpeakers && !listener.computerAudioOn }
     var speakersUnprotected: Bool { listener.ears.mayHearSpeakers }
     var filtersSideTalk: Bool { settings.app.filterSideTalk }
-    var lastRequest: String? { request }
+    /// A coding agent's isn't one: the user's words never carry it on, and Jev isn't told it as theirs.
+    var lastRequest: String? { asker == nil ? request : nil }
     /// Read out, it counts from when the voice has finished.
     var lastAnswer: VoiceRouting.ShownAnswer? {
         guard let shownAnswer else { return nil }

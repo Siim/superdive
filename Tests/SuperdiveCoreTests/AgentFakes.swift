@@ -6,6 +6,8 @@ import Foundation
 final class FakeAgentHost: AgentHost, @unchecked Sendable {
     let activity = Locked<String?>(nil)
     let trouble = Locked<String?>(nil)
+    /// The vision engine's own trouble, which a plain look doesn't have.
+    let blind = Locked<String?>(nil)
     let apps = Locked<[RunningApp]>([
         RunningApp(name: "MyApp", bundleID: "com.example.myapp", path: "/Users/dev/myapp/build/Debug/MyApp.app", pid: 100,
                    launched: Date(timeIntervalSince1970: 100)),
@@ -22,7 +24,7 @@ final class FakeAgentHost: AgentHost, @unchecked Sendable {
     let lookFailure = Locked<(any Error)?>(nil)
 
     func userActivity() async -> String? { activity.get() }
-    func problem(acting: Bool) async -> String? { trouble.get() }
+    func problem(for need: AgentNeed) async -> String? { trouble.get() ?? (need == .look ? nil : blind.get()) }
     func runningApps() async -> [RunningApp] { apps.get() }
     func sensitiveApps() async -> [String] { privateApps.get() }
 

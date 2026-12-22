@@ -18,6 +18,13 @@ struct WebOpener {
         return try await open(page, in: browser, what: "the page")
     }
 
+    /// The app `command` would open in. Nil when it can't, which `perform` says.
+    func opener(of command: WebCommand) -> AppInfo? {
+        if command.folder != nil { return AppInfo(name: "Finder", bundleID: "com.apple.finder") }
+        guard command.page != nil, let browser = try? browser(named: command.browser) else { return nil }
+        return AppInfo(name: browser.name, bundleID: browser.bundleID)
+    }
+
     /// The browser the user named, else the one in front, else the default one.
     private func browser(named name: String?) throws -> WebDeskApp {
         if let name {

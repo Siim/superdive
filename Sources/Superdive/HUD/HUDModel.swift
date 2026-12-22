@@ -441,7 +441,8 @@ final class HUDModel {
         if session.isDictating { return .listening }
         // Push to talk during a review is the answer to the card, which stays up to be answered.
         if session.micLive, !session.micStaysOpen, !(answersByVoice && taskPhase == .needsYou) { return .listening }
-        if isComposing, !isTaskActive { return .composing }
+        // While an agent's task runs the field takes a new request, whatever that task does meanwhile.
+        if isComposing, !isTaskActive || isAgentsTask { return .composing }
         // From the mic closing (or the text field) to the task's first state: Planning, not a blink of nothing.
         if isStartingTask { return .planning }
         let task = taskPhase
@@ -457,13 +458,18 @@ final class HUDModel {
         return task
     }
 
+    /// The task on the HUD is a coding agent's, or the last one was. Nothing it does touches the text field: what the
+    /// user types there is a request of their own.
+    var isAgentsTask: Bool { session.asker != nil }
+
     /// The open mic is the voice mode, whether or not it is live now.
     var openMic: Bool { session.micLive ? session.micStaysOpen : settings.app.voiceMode.staysOpen }
 
     /// Under Settings › Keep focus in Superdive (Automatic), opening the correction field while a task runs keeps the
     /// task going without pausing (holding only `type`/`key` steps until submit or focus yield). Under Off, opening
-    /// the field pauses the task as before.
-    var keepsFocusWithoutPausing: Bool { settings.pilot.keepFocus == .automatic }
+    /// the field pauses the task as before. A coding agent's task always goes on by itself afterwards: it holds every
+    /// step meanwhile (`Pilot.setHUDFocused`).
+    var keepsFocusWithoutPausing: Bool { settings.pilot.keepFocus == .automatic || isAgentsTask }
 
     /// What the task's state shows, leaving the mic and the text field aside.
     private var taskPhase: HUDPhase {
@@ -916,7 +922,7 @@ final class HUDModel {
             if shownState != nil { shownState = nil }
         }
         if stateIsTerminal, runningReminder != nil { runningReminder = nil }
-        if stateIsTerminal, isComposing { cancelComposing() }
+        if stateIsTerminal, isComposing, !isAgentsTask { cancelComposing() }
         if state == .paused {
             putReviewAway()
         } else if hasHeldReview {
@@ -989,7 +995,7 @@ final class HUDModel {
 
     /// A review card replaces the correction field: hand focus back without discarding the user's draft.
     private func closeFieldForReview() {
-        guard isComposing else { return }
+        guard isComposing, !isAgentsTask else { return }
         isComposing = false
         composeGeneration += 1
         let generation = composeGeneration
@@ -1590,8 +1596,8 @@ final class HUDModel {
     /// Opens the text field: a new request when idle, "What should change?" during a task.
     func beginComposing() {
         // The review card has no text field: answer it first. Opening the keyboard here would take focus
-        // from the user's app with nothing to type into.
-        guard phase != .needsYou else {
+        // from the user's app with nothing to type into. An agent's card waits behind the field.
+        guard phase != .needsYou || isAgentsTask else {
             Announcer.announce("Answer the review first: \(activeReview?.approve ?? "approve") or \(activeReview?.cancel ?? "Cancel").")
             return
         }
@@ -1600,7 +1606,8 @@ final class HUDModel {
             draft = VoiceRouting.join(draft, session.takeSpokenDraft())
         }
         let runningUnpaused = Self.isRunningUnpaused(pilotState)
-        let liveSteer = keepsFocusWithoutPausing && (runningUnpaused || (session.hasTask && !isTaskActive))
+        let liveSteer = keepsFocusWithoutPausing
+            && (runningUnpaused || (session.hasTask && !isTaskActive) || (isAgentsTask && pilotState != .paused))
         if runningUnpaused, !keepsFocusWithoutPausing { session.pauseToCorrect() }
         if !isTaskActive, !dismissed { dismiss() }
         if !sessionOpen { sessionOpen = true }
@@ -1690,10 +1697,11 @@ final class HUDModel {
     func submitDraft() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        let active = isTaskActive || session.hasTask
+        // Over an agent's task it is a new request, which starts as any does.
+        let active = (isTaskActive || session.hasTask) && !isAgentsTask
         let liveSteer = keepsFocusWithoutPausing && active && pilotState != .paused
         draft = ""
-        lastRequest = isTaskActive ? (request ?? text) : text
+        lastRequest = isTaskActive && !isAgentsTask ? (request ?? text) : text
         submitGeneration += 1
         let submitGen = submitGeneration
         isComposing = false
