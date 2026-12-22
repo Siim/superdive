@@ -19,7 +19,7 @@ While a task works in the background, the Brain and Jev see only that app's wind
 All of these must hold. If one doesn't, the task runs in front.
 
 1. **Work in the background when possible** is on. A task from a coding agent that names an app doesn't need this setting.
-2. The request names an app: "in Calculator …", "… in Calculator", "open Calculator and …". In Estonian: "ava Kalkulaator ja …", "arvuta Kalkulaatoris …", "kasuta kalkulaatorit, et …". When these word rules find no app, the model that sorts requests (Jev, unless you chose another) may name one, but it isn't asked about a request in several parts. A bare "open Calculator" runs in front. So do a request with the word "this" ("see", "seda", "sellele"), and "show me …", "how do I …" or "where is …".
+2. The request names an app: "in Calculator …", "… in Calculator", "open Calculator and …". In Estonian: "ava Kalkulaator ja …", "arvuta Kalkulaatoris …", "kasuta kalkulaatorit, et …". When these word rules find no app, the model that sorts requests (Jev, unless you chose another) may name one, but it isn't asked about a request in several parts. A bare "open Calculator" runs in front. So do a request that takes something from one app to another ("copy the address from Safari to Notes", "kopeeri aadress Safarist Notesisse"), a request with the word "this" ("see", "seda", "sellele"), and "show me …", "how do I …" or "where is …".
 3. The app is running and has a window that isn't minimized. Superdive takes its main window if it can. It doesn't start an app or open a window in the background.
 4. You aren't in the app: it isn't in front, and it doesn't have your keyboard.
 5. The app isn't sensitive, isn't one you hid from Superdive, isn't in your **Always in front** list, and is of a kind that works in the background (see [What works, by app class](#what-works-by-app-class)).
@@ -39,7 +39,7 @@ The limits are the same as in front (see [Limits](safety.md#limits)).
 | Click on a control Accessibility can press | Accessibility presses it | it is a pop-up, a menu button or a menu item; it is a native control that also offers a menu; it is greyed out; or it closes, zooms or minimizes the window |
 | Click on a native control Accessibility can't press | a click sent only to that app, if you turned on **Use private event routing for clicks** | the setting is off, its self-test failed, or nothing changed within 100 ms |
 | Click on such an element in a web page | not possible | always |
-| A menu command named by its path ("View > RPN Mode") | Accessibility presses it once, without opening the menu. A mode that is on already is left on | see the list below. A risky one shows a review card, as a click on it would |
+| A menu command named by its path ("View > RPN Mode") | Accessibility presses it once, without opening the menu. A mode that is on already is left on | see the list below. A risky one shows a review card, as a click on it would. The command's own name counts, not the menu's: "Format > Checklist" doesn't ask |
 | A plain key (Return, Tab, arrows, letters) | sent only to that app | Superdive can't tell what has the focus there, or a password field, a menu button or a window button has it |
 | ⌘A and ⌘C | done through Accessibility. The copy stays with the task and never reaches your clipboard | nothing has the focus |
 | ⌘X and ⌘V | through Accessibility, in plain text fields | in a document or a web page |

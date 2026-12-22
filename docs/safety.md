@@ -9,7 +9,7 @@ See also the [user guide](user-guide.md) and the [privacy note](privacy.md).
 Superdive will:
 
 - Act on a finished request: a sentence you have finished saying, text you typed and sent, a command from your paired iPhone or CarPlay, a sound trigger you set up, or something you scheduled. With **Settings › Coding agents** on, also on what a coding agent asks for: see [Coding agents](#coding-agents).
-- Wait for the end of your sentence before it clicks, types or presses a key. To save time it may already open the app you named and move the pointer to a safe control you named while you are still talking. With background mode on it does neither.
+- Wait for the end of your sentence before it clicks, types or presses a key. To save time it may already open the app you named and move the pointer to a safe control you named while you are still talking. With background mode on it does neither. An app whose name is an everyday word too, such as "messages" or "muusika", opens only at the end of the sentence, or once you go on with the next thing to do.
 - Act in the app in front, with the visible pointer and keyboard, one action at a time. While it moves the pointer, you see Superdive's own pointer, and yours is back the moment you move the mouse. To see your own all the time, choose **Mac pointer** in Settings › Speed › Pointer. When a step says what should show, the screen is checked for it before the next one. A typing step that doesn't say what should show has the field's value checked for the text instead, where it can be read and either the text has no line break or it is typed into Apple Mail's compose body. The few actions it may try once more are under [Limits](#limits).
 - Pause the moment you take the mouse, click, scroll or press any key but a single Escape, and stay paused until you tell it to go on. While it is still thinking and hasn't begun to act, moving the mouse alone doesn't pause it. What counts, and what differs in the background, is under [Taking over and stopping](#taking-over-and-stopping).
 - Look at the screen again before it continues after a pause, and bring back the app the task was working in first.
@@ -73,6 +73,7 @@ A click, scroll or key anywhere else pauses the task, whether the card counts do
 
 A countdown is never used:
 
+- for restarting or shutting down the Mac, or logging out. The card says that unsaved work may be lost. Once you say yes, Superdive also confirms macOS's own question about it. If you decline, stop or correct the task before that, it cancels that question, which would go ahead by itself after a minute;
 - in a sensitive app or an editor's terminal;
 - for payments (buying, checking out, placing an order, or confirming on a payment page);
 - for sending to a new or unverified recipient, when Superdive can read who it goes to or typed it itself (when the app doesn't show who a message goes to, the card does count down);
@@ -85,7 +86,7 @@ A countdown is never used:
 - in a task a schedule or a watch started, or a coding agent asked for, as nobody may be looking;
 - after you took over (paused).
 
-**Never ask (fully automatic)** is the third choice in Settings › Staying in control. It is off unless you pick it. With it Superdive acts at once, without a review card, also for payments, new recipients, deleting many items, sensitive data, sensitive apps, editor terminals, steps outside what you asked for and bringing an app forward. Two kinds of card still show: the one that asks about a [hidden app](#hidden-apps), and every card in a task a schedule, a watch or a coding agent started. What still holds: the outright refusals under [What Superdive will and won't do](#what-superdive-will-and-wont-do), never touching password fields, pausing when you take over, and Stop or Escape twice. Use it only while you watch the screen.
+**Never ask (fully automatic)** is the third choice in Settings › Staying in control. It is off unless you pick it. With it Superdive acts at once, without a review card, also for payments, new recipients, deleting many items, sensitive data, sensitive apps, editor terminals, restarting the Mac, steps outside what you asked for and bringing an app forward. Two kinds of card still show: the one that asks about a [hidden app](#hidden-apps), and every card in a task a schedule, a watch or a coding agent started. What still holds: the outright refusals under [What Superdive will and won't do](#what-superdive-will-and-wont-do), never touching password fields, pausing when you take over, and Stop or Escape twice. Use it only while you watch the screen.
 
 A review card is capped to the screen: a long title (such as a whole script to type into Terminal) is shortened to three lines and each row to six, the rows scroll inside the card, and **Cancel** and the action button always stay visible.
 

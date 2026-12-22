@@ -72,9 +72,22 @@ private final class CapturedEvents: EventPoster, Sendable {
     }
 
     private func control(_ output: FakeOutput? = nil, outputs: Answers, events: CapturedEvents, mayPost: Bool = true,
-                         memory: PlayMemory = PlayMemory()) -> SoundControl {
-        SoundControl(output: { output }, outputs: { outputs.next() }, mayPost: { mayPost }, poster: events, playMemory: memory,
+                         memory: PlayMemory = PlayMemory(), says: PlayerAnnouncements = PlayerAnnouncements { _ in }) -> SoundControl {
+        SoundControl(output: { output }, outputs: { outputs.next() }, mayPost: { mayPost }, poster: events, playMemory: memory, announcements: says,
                      sleep: { _ in }, afterwards: { _ in })
+    }
+
+    /// What Music and Spotify tell every app, said here by the test. Listened to once per `PlayMemory`.
+    private final class Announcer: Sendable {
+        let heard = Mutex<[@Sendable (String, Bool) -> Void]>([])
+        var announcements: PlayerAnnouncements { PlayerAnnouncements { hear in self.heard.withLock { $0.append(hear) } } }
+        func say(_ player: String, plays: Bool) { for hear in heard.withLock({ $0 }) { hear(player, plays) } }
+    }
+
+    private final class Clock: Sendable {
+        let instant = Mutex(ContinuousClock.now)
+        func now() -> ContinuousClock.Instant { instant.withLock { $0 } }
+        func advance(_ duration: Duration) { instant.withLock { $0 += duration } }
     }
 
     /// Who has an output open: one answer after another, the last one for good.
@@ -224,6 +237,61 @@ private final class CapturedEvents: EventPoster, Sendable {
         open.set([Self.spotify])
         #expect(try await control.perform(.media(.pause)) == MacOutcome())
         #expect(events.keys.withLock { $0.count } == 4)
+    }
+
+    /// Started by hand before it closed its output, a player looks as it did right after the pause. Spotify and Music say so
+    /// themselves, so "pause" works at once; and when they say they are silent, it never starts them, however often it is said.
+    @Test func aPlayerThatSaysItPlaysIsPausedAgainAtOnce() async throws {
+        let events = CapturedEvents(), says = Announcer()
+        let control = control(outputs: Answers([[OpenOutput(pid: 1, bundleID: "com.spotify.client.helper")]]), events: events, says: says.announcements)
+        #expect(try await control.perform(.media(.pause)) == MacOutcome())
+        says.say("com.spotify.client", plays: false)
+        for _ in 0..<5 { #expect(try await control.perform(.media(.pause)).said == SoundControl.isPaused) }
+        #expect(events.keys.withLock { $0.count } == 2)
+        // The headphones' button.
+        says.say("com.spotify.client", plays: true)
+        #expect(try await control.perform(.media(.pause)) == MacOutcome())
+        #expect(events.keys.withLock { $0.count } == 4)
+        // Its answer to the key may be late. Until then it counts as paused.
+        #expect(try await control.perform(.media(.pause)).said == SoundControl.pausedAlready)
+        #expect(says.heard.withLock { $0.count } == 1, "listened to once")
+    }
+
+    /// A video in a browser says nothing of itself. Asked again after the pause has had its time, it is the user who hears it.
+    @Test func aPlayerThatSaysNothingIsPausedWhenAskedAgain() async throws {
+        let events = CapturedEvents(), clock = Clock()
+        let browser = Answers([[OpenOutput(pid: 2, bundleID: "com.google.Chrome.helper")]])
+        let control = control(outputs: browser, events: events, memory: PlayMemory(now: { clock.now() }))
+        #expect(try await control.perform(.media(.pause)) == MacOutcome())
+        // Said three times in a row at the start, it presses nothing: that would start the video.
+        for _ in 0..<3 {
+            clock.advance(.seconds(1))
+            #expect(try await control.perform(.media(.pause)).said == SoundControl.pausedAlready)
+        }
+        clock.advance(.seconds(60))
+        #expect(try await control.perform(.media(.pause)).said == SoundControl.pausedAlready, "a minute later that is a first time again")
+        clock.advance(.seconds(3))
+        #expect(try await control.perform(.media(.pause)) == MacOutcome())
+        #expect(events.keys.withLock { $0.count } == 4)
+        clock.advance(.seconds(1))
+        #expect(try await control.perform(.media(.pause)).said == SoundControl.pausedAlready, "and then it is paused")
+        #expect(events.keys.withLock { $0.count } == 4)
+    }
+
+    /// One plays and one is silent: the key goes to what plays, as before.
+    @Test func whatAPlayerSaysIsOnlyAboutItself() {
+        let memory = PlayMemory()
+        let apps: [Int32: String] = [1: "com.spotify.client", 2: "com.google.chrome.helper", 3: "com.spotify.clientele"]
+        memory.pressed(.pause, players: [1, 2, 3])
+        #expect(memory.playing(among: [1, 2, 3], apps: apps).isEmpty)
+        memory.announced("com.spotify.client", plays: true)
+        #expect(memory.playing(among: [1, 2, 3], apps: apps) == [1])
+        #expect(!memory.areSilent([1, 2], apps: apps))
+        memory.announced("com.spotify.client", plays: false)
+        #expect(memory.areSilent([1], apps: apps) && !memory.areSilent([1, 2], apps: apps))
+        // A new key: what was said before it is old.
+        memory.pressed(.play, players: [])
+        #expect(!memory.areSilent([1], apps: apps))
     }
 
     /// It stops looking: when a later key replaced the pause, and at last when the player never closes its output.

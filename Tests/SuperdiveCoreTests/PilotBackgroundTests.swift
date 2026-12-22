@@ -1339,6 +1339,30 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         #expect(rig.bgHands.actions.get() == [.press(found.element, clickIfFails: false)])
     }
 
+    /// The menu's own name says nothing of its commands. In front the same items never asked.
+    @Test(arguments: [("Format > Checklist", "in Notes turn the selected lines into a checklist"), ("Format > Make Plain Text", "in Mail make the text plain"),
+                      ("Share > Refresh", "in Notes refresh the list"), ("Message > Mark as Read", "in Mail mark it as read")])
+    func aMenuCalledFormatOrShareMakesNothingRisky(path: String, request: String) async {
+        let app = request.contains("Mail") ? mailApp : notesApp
+        let found = menuCommand(path, in: app)
+        let rig = menuRig(Step(kind: .click, target: path, doneWhen: "it is done"), in: app, found)
+        #expect(await rig.run(request) == .done("Done."))
+        #expect(rig.guardian.confirmSteps.get().isEmpty)
+        #expect(rig.bgHands.actions.get() == [.press(found.element, clickIfFails: false)])
+    }
+
+    /// What the command itself does still asks, whichever menu it is in.
+    @Test(arguments: ["Format > Delete Table", "Share > Send Copy", "Edit > Delete Note", "Format > Format Disk", "View > Publish", "Share > Share Note"])
+    func aRiskyCommandInSuchAMenuStillAsks(path: String) async {
+        let found = menuCommand(path, in: notesApp)
+        let rig = menuRig(Step(kind: .click, target: path, doneWhen: "it is done"), in: notesApp, found)
+        rig.guardian.confirmAnswer.set(false)
+        _ = await rig.run("in Notes tidy up the note")
+        #expect(rig.guardian.confirmSteps.get().count == 1, "\(path)")
+        #expect(rig.guardian.confirmModes.get() == [.explicit])
+        #expect(rig.bgHands.actions.get().isEmpty)
+    }
+
     /// Nobody asked for a delete: what a page or a note says isn't a reason to.
     @Test func aMenuCommandNobodyAskedForAsksEvenWithoutTheBrainCallingItRisky() async {
         for origin in [RequestOrigin.typed, .later, .agent] {

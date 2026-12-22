@@ -1,0 +1,94 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import SuperdiveCore
+
+/// "Click publish next Friday at nine" says when. Clicked now, a post goes out days early: whatever the verb and the language,
+/// such a rest is no control's name. What a schedule can't take (the time may be two) is for the Brain.
+@Suite struct ClickTimeTests {
+    static let apps = PhraseOwnershipTests.apps
+
+    static func clicks(_ request: String) -> Bool {
+        if case .click? = Grammar.parse(request, apps: apps) { true } else { false }
+    }
+
+    static let later = [
+        "publish next Friday at nine", "send next Thursday morning", "buy tonight at four", "publish on Friday at midnight", "archive next Friday at nine", "send tomorrow",
+        "send tomorrow at nine", "publish in ten minutes", "send at noon", "publish when the upload is done", "the publish button when the upload is done", "send after lunch",
+        "submit once it has loaded", "send every Friday at four", "the Send button on Monday", "delete as soon as it is ready", "send in half an hour", "publish at 9:30",
+        "send on the 5th of January", "start later today", "send before the meeting", "approve if Anna agrees", "publish this weekend", "publish 5 minutes before noon",
+    ]
+    static let laterInEstonian = [
+        "saada poole tunni pärast", "osta homme kell kaksteist", "avalda reedel kell kümme", "avalda kui üleslaadimine on valmis", "saada homme", "avalda järgmisel reedel kell üheksa",
+        "saada kell viis", "saada nuppu kell viis", "osta täna õhtul kell neli", "homme kell üheksa saada", "avalda kümne minuti pärast", "saada igal reedel kell neli",
+        "avalda pärast lõunat", "saada enne koosolekut", "kinnita esmaspäeval", "saada niipea kui see on valmis", "avalda järgmise nädala esmaspäeval",
+    ]
+
+    @Test(arguments: ["click", "press", "hit", "tap", "push", "select", "choose", "double-click", "right-click", "click on", "tap on"])
+    func aRestThatSaysWhenIsNoControl(verb: String) {
+        for rest in Self.later {
+            #expect(!Self.clicks("\(verb) \(rest)"), "\(verb) \(rest)")
+            #expect(!Self.clicks("Hey Superdive, please \(verb) \(rest)."), "\(verb) \(rest)")
+        }
+    }
+
+    @Test(arguments: ["vajuta", "kliki", "klõpsa", "vali", "topeltklõpsa", "paremklõpsa"])
+    func norInEstonian(verb: String) {
+        for rest in Self.laterInEstonian {
+            #expect(!Self.clicks("\(verb) \(rest)"), "\(verb) \(rest)")
+            #expect(!Self.clicks("Palun \(verb) \(rest)."), "\(verb) \(rest)")
+        }
+    }
+
+    /// Controls that have a day, an hour or a word like "after" in their own name, and a click that is for now.
+    @Test(arguments: [
+        "click the Friday tab", "press next week", "click next month", "click today", "click tomorrow", "click the Monday column", "click buy now", "click send now", "press the Today button",
+        "click next", "press next", "click the next button", "click previous", "click last week", "click this month", "click remind me later", "click remind me tomorrow", "press not now", "click watch later",
+        "click install later", "click \"Publish next Friday at nine\"", "click the report from last Friday", "click the plan for Friday", "click the meeting at nine", "click the event on Friday",
+        "click the 10:30 slot", "click the after effects icon", "click the link at the end", "click day view", "click the weekly report", "click the first link", "click the third row",
+        "click March", "click on the 5 minutes option", "click save", "click the Save button", "tap OK", "press play", "click the button to continue", "click save for later", "click page 2",
+        "click the Saturday morning option", "click sign in", "click log in with Google", "click new tab", "click may 5", "select all day", "click the second tab", "click once more",
+    ])
+    func aControlsOwnNameIsStillClicked(request: String) {
+        #expect(Self.clicks(request), "\(request)")
+    }
+
+    @Test(arguments: [
+        "vajuta homme nuppu", "vajuta järgmine", "vajuta järgmine nädal", "vajuta täna", "vajuta esmaspäeva veergu", "kliki reede vahelehele", "vajuta osta kohe", "vajuta saada kohe", "vajuta mitte praegu",
+        "vajuta meenuta hiljem", "vajuta vaata hiljem", "kliki koosolekule kell üheksa", "vajuta linki lehe lõpus", "kliki teisele reale", "vajuta saada", "vajuta saada nuppu", "vajuta salvesta",
+        "klõpsa esimesel lingil", "vajuta järgmine kuu", "vajuta nädala vaade", "vajuta tellimuse kinnitamise nuppu", "vajuta esita", "kliki leheküljel 2", "vajuta eelmine nädal", "vali kõik päevad",
+    ])
+    func andInEstonian(request: String) {
+        #expect(Self.clicks(request), "\(request)")
+    }
+
+    /// With one time and no more, it is a schedule, in both languages alike.
+    @Test(arguments: [
+        ("click send in half an hour", "click send"), ("tap send in half an hour", "tap send"), ("click publish tomorrow at nine", "click publish"), ("press send at five in the afternoon", "press send"),
+        ("vajuta saada poole tunni pärast", "vajuta saada"), ("kliki avalda homme kell üheksa", "kliki avalda"), ("klõpsa saada kell viis õhtul", "klõpsa saada"),
+        ("puuduta avalda kümne minuti pärast", "puuduta avalda"), ("homme kell üheksa vajuta saada", "vajuta saada"),
+    ])
+    func aTimeThatIsClearMakesItASchedule(request: String, does: String) {
+        guard case .schedule(let found, _, _)? = LaterFixture.parse(request) else { Issue.record("no schedule: \(request)"); return }
+        #expect(found == does)
+    }
+
+    @Test(arguments: ["click the Friday tab", "press next week", "vajuta homme nuppu", "vajuta järgmine nädal", "click remind me later", "vajuta osta kohe", "kliki reede vahelehele"])
+    func aControlsOwnNameIsNoSchedule(request: String) {
+        #expect(LaterFixture.parse(request) == nil)
+    }
+
+    /// The whole way, with the button on screen and Jev sure of it: nothing is clicked, no card comes up, and the Brain gets the words.
+    @Test(arguments: [("click publish next Friday at nine", "Publish"), ("click archive next Friday at nine", "Archive"), ("vajuta osta homme kell kaksteist", "Osta"),
+                      ("vajuta avalda kui üleslaadimine on valmis", "Avalda"), ("tap publish on Friday at midnight", "Publish")])
+    func nothingIsClickedNow(request: String, label: String) async {
+        for asks in [true, false] {
+            let rig = PilotRig(reflexes: ScriptedReflexes { ask, obs, _ in ask.target != nil ? .found(obs, x: 0.16, y: 0.12) : .done(obs) }) { $0.approval = asks ? .countdown(seconds: 5) : .automatic }
+            rig.ax.elements.set([button(1, label, CGRect(x: 110, y: 100, width: 100, height: 40))])
+            _ = await rig.run(request, origin: .typed)
+            #expect(rig.hands.actions.get().isEmpty)
+            #expect(rig.guardian.steps.get().isEmpty)
+            #expect(rig.brain.requests.get().count == 1)
+        }
+    }
+}

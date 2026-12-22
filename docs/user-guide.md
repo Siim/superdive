@@ -123,7 +123,7 @@ These skip the Brain. Nearly all of them work in English and Estonian:
 | "click Compose", "double-click the file", "right-click the photo" | Finds the control on screen and clicks it |
 | "type: see you at five" | Types exactly those words into the text field you are in |
 | "press command N", "hit return" | Presses the keys |
-| "scroll down", "scroll to the top", "scroll down half a page", "scroll up two pages", "keri pool lehte alla" | Scrolls the front window. A page keeps the last lines in view. For 15 seconds after a scroll, "again", "a bit more" and "back a bit" ("veel", "natuke tagasi") go on from there, also with "scroll" or "keri" in front. At other times "scroll back two pages" goes up |
+| "scroll down", "scroll to the top", "scroll down half a page", "scroll up two pages", "keri pool lehte alla" | Scrolls the front window. A page keeps the last lines in view. For 15 seconds after a scroll, "again", "a bit more" and "back a bit" ("veel", "natuke tagasi") go on from there, also with "scroll" or "keri" in front. At other times "scroll a bit more" and "keri veel" go down, and "scroll back two pages" goes up |
 | "where is Export?", "show me the Wi-Fi menu" | Circles it on screen with a label, without clicking |
 | "louder", "pause the music" | Changes the sound (see [Sound and music](#sound-and-music)) |
 | "Safari left, Notes right", "make it full size" | Arranges windows (see [Arranging windows](#arranging-windows)) |
@@ -185,7 +185,7 @@ macOS does these itself, so Superdive doesn't look at the screen or click anythi
 | "volume 30 percent", "half volume", "heli 30 protsenti" | Sets the volume |
 | "louder", "a bit quieter", "volume up 10 percent", "valjemaks", "natuke vaiksemaks" | Changes it by 10 points, by 5 with "a bit", by 25 with "much", or by as much as you say |
 | "mute the sound", "unmute the sound", "vaigista heli", "lülita heli sisse" | Turns the Mac's sound off and on |
-| "pause the music", "play the music", "pane muusika pausile" | Pauses or starts whatever plays: Music, Spotify, a video. When Superdive can't tell whether it is music, as with a browser that is also in a call, it doesn't pause it and says so |
+| "pause the music", "play the music", "pane muusika pausile" | Pauses or starts whatever plays: Music, Spotify, a video. When Superdive can't tell whether it is music, as with a browser that is also in a call, it doesn't pause it and says so. If you started a video again by hand and it says "Superdive paused it already", say it once more. With Music and Spotify once is enough |
 | "next song", "previous song", "järgmine lugu", "eelmine lugu" | Skips forward or back |
 
 Superdive reads the volume back and says where it ended up. Many displays and docks have no volume the Mac can change. Then it says so, and you use the buttons on the display. Say "the sound" or "the music": "mute" on its own is not about the Mac's sound, and "stop", "wait" and "keep going" are for the task.
@@ -368,6 +368,7 @@ By default a card counts down (3 to 30 seconds, 5 by default). It says "Sending 
 
 A card never counts down, but waits for your answer:
 
+- for restarting or shutting down the Mac and for logging out: the card says that unsaved work may be lost. Your yes also answers macOS's own question about it, and if you stop or correct the task on the way, Superdive cancels that question
 - in sensitive apps or an editor's terminal
 - for payments
 - for sending to a new or unverified recipient
@@ -435,7 +436,7 @@ With **Settings › Background mode › Work in the background when possible** (
 
 ## Corrections
 
-**By typing.** Press the Type shortcut, or open the plan with the chevron and click **Type a correction…**. The HUD asks "What should change?". Write it and press Return. The task keeps going meanwhile. Its typing and key presses wait until you send or close the field, and so do web pages, folders and windows it would bring to the front. Clicking, scrolling and opening an app don't wait. It then goes on from where it is, with your correction. If you'd rather have it pause while you type, set **Keep focus in Superdive** to **Off** in **Settings › Staying in control**.
+**By typing.** Press the Type shortcut, or open the plan with the chevron and click **Type a correction…**. The HUD asks "What should change?". Write it and press Return. The task keeps going meanwhile. Its typing and key presses wait until you send or close the field, and so does everything that would bring another app to the front: opening an app, a web page or a folder, placing another app's window, and a click in another app or on the Dock. Scrolling and clicks in the app in front don't wait. It then goes on from where it is, with your correction. If you'd rather have it pause while you type, set **Keep focus in Superdive** to **Off** in **Settings › Staying in control**.
 
 **With the open mic**, just say it. The task doesn't pause, and goes on with the correction. While a review waits for your explicit answer, spoken corrections are dropped by the open mic: answer the card first, then say the correction again.
 
