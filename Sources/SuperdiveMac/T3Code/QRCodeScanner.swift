@@ -82,7 +82,7 @@ public struct QRCodeScanner: Sendable {
     // MARK: - Live ScreenCaptureKit Capture
 
     /// Captures one screenshot per active display via `SCScreenshotManager.captureImage(contentFilter:configuration:)`,
-    /// excluding Superdive's own windows so Settings never obscures a QR code behind it.
+    /// excluding Superdive's own windows so Settings never obscures a QR code behind it, and hidden apps' as ever.
     public static func liveCaptureDisplays() async throws -> [CGImage] {
         guard CGPreflightScreenCaptureAccess() else {
             throw SuperdiveError.permission(Permission.screenRecording.title)
@@ -90,7 +90,7 @@ public struct QRCodeScanner: Sendable {
 
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            content = try await DisplayRouter.shareableContent()
         } catch {
             throw mapCaptureError(error)
         }

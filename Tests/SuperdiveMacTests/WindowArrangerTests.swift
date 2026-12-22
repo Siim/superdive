@@ -29,6 +29,8 @@ private final class FakeWindows: WindowSystem, Sendable {
     }
 
     let state = Mutex(State())
+    /// Signal, with pid 9. Hidden from Superdive when the arranger is given `hidden`.
+    let hidden = HiddenApps([HiddenApp(bundleID: "org.signal", name: "Signal")], ownersOf: { $0 == 9 ? ["org.signal"] : ["com.example.\($0)"] })
 
     static func window(_ app: String, pid: Int32, _ frame: CGRect, full: Bool = false, minimized: Bool = false, resizable: Bool = true,
                        smallest: CGSize = .zero, stuck: Bool = false, busySets: Int = 0) -> Window {
@@ -55,9 +57,11 @@ private final class FakeWindows: WindowSystem, Sendable {
                     state.opening.remove(name)
                 }
             }
-            return state.windows.first { $0.ref.app == name }?.ref
+            return state.windows.first { $0.ref.app == name && !hidden.hides(pid: $0.ref.pid) }?.ref
         }
     }
+
+    func hiddenApp(named name: String) async -> HiddenApp? { hidden.hiddenNow.first { $0.name == name } }
 
     func open(_ name: String, activate: Bool) async throws -> Bool {
         state.withLock { state in
@@ -105,6 +109,31 @@ private enum WindowLayoutFixtures {
 
     private func arranger(_ windows: FakeWindows, remembered: Mutex2 = Mutex2()) -> WindowArranger {
         WindowArranger(system: windows, remember: { remembered.set(true) }, forget: { remembered.set(false) }, sleep: { _ in })
+    }
+
+    /// Nothing moves, whether the app is named, is in front, is one of the two to swap, or was hidden after its window moved.
+    /// Once the user allows it, the same command works.
+    @Test func aHiddenAppsWindowStaysUntilTheUserSaysSo() async throws {
+        let signal = HiddenAppInTheWay(app: HiddenApp(bundleID: "org.signal", name: "Signal"), wanted: true)
+        for spec in ["arrange Signal left | Notes right", "arrange this left", "arrange swap", "arrange swap Notes | Signal"] {
+            let windows = FakeWindows(FakeWindows.window("Signal", pid: 9, Self.safari), FakeWindows.window("Notes", pid: 2, Self.notes))
+            let arranger = WindowArranger(system: windows, hidden: windows.hidden, remember: {}, forget: {}, sleep: { _ in })
+            let command = try #require(WindowCommand(spec: spec))
+            await #expect(throws: signal, "\(spec)") { _ = try await arranger.perform(command) }
+            #expect(windows.frame("Signal") == Self.safari && windows.frame("Notes") == Self.notes && windows.log.isEmpty, "\(spec)")
+            windows.hidden.allow(signal.app)
+            _ = try await arranger.perform(command)
+            #expect(windows.frame("Signal") != Self.safari, "\(spec)")
+            windows.hidden.endAllowances()
+            await #expect(throws: signal, "\(spec), put back") { _ = try await arranger.perform(.restore) }
+        }
+        // Not running: it isn't opened either.
+        let none = FakeWindows()
+        await #expect(throws: signal) {
+            _ = try await WindowArranger(system: none, hidden: none.hidden, remember: {}, forget: {}, sleep: { _ in })
+                .perform(#require(WindowCommand(spec: "arrange Signal left")))
+        }
+        #expect(none.log.isEmpty)
     }
 
     private final class Mutex2: Sendable {

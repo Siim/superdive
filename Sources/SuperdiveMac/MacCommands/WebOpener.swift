@@ -3,6 +3,7 @@ import Foundation
 import SuperdiveCore
 
 /// Carries out `WebCommand`s: a page in a browser, a folder in Finder. It believes only an app that took the address.
+/// An app the user hides (`HiddenApps`) opens nothing until they say so: `HiddenAppInTheWay` makes the Pilot ask.
 struct WebOpener {
     var desk: any WebDesk = SystemWebDesk()
     /// How long the app may take to open it: a browser that starts from nothing needs a few seconds.
@@ -20,6 +21,7 @@ struct WebOpener {
     /// The browser the user named, else the one in front, else the default one.
     private func browser(named name: String?) throws -> WebDeskApp {
         if let name {
+            if let hidden = desk.hiddenApp(named: name) { throw HiddenAppInTheWay(app: hidden, wanted: true) }
             // The nearest name may be another app's ("Arc", "Archive Utility").
             guard let app = desk.app(named: name), WebCommand.isBrowser(app.name) else {
                 throw SuperdiveError.refused("\(name) isn't on this Mac.")
@@ -30,11 +32,12 @@ struct WebOpener {
         // Many apps say they open web addresses (a database browser, a chat app): only one that is a browser by name
         // too, or the user's default one, is where they are browsing.
         let usual = desk.defaultBrowser()
-        if let front = desk.frontApp(), front.bundleID == usual?.bundleID || WebCommand.isBrowser(front.name),
+        if let front = desk.frontApp(), desk.hidden.app(for: front.bundleID) == nil, front.bundleID == usual?.bundleID || WebCommand.isBrowser(front.name),
            desk.opensPages(front) {
             return front
         }
         guard let usual else { throw SuperdiveError.refused("No app on this Mac opens web pages.") }
+        if let hidden = desk.hidden.app(for: usual.bundleID) { throw HiddenAppInTheWay(app: hidden, wanted: true) }
         return usual
     }
 
@@ -43,6 +46,7 @@ struct WebOpener {
         let name = path == "~" ? "your home folder" : "“\(url.lastPathComponent)”"
         switch desk.folder(at: url) {
         case .folder:
+            if let finder = desk.hidden.app(for: "com.apple.finder") { throw HiddenAppInTheWay(app: finder, wanted: true) }
             return try await open(url, in: nil, what: name)
         case .missing:
             throw SuperdiveError.refused("There's no folder \(path == "~" ? name : path).")
@@ -109,6 +113,10 @@ enum WebDeskItem: Sendable, Equatable {
 
 /// What `WebOpener` asks of macOS. Tests have their own, so none of them opens anything.
 protocol WebDesk: Sendable {
+    /// The apps the user hides from Superdive.
+    var hidden: HiddenApps { get }
+    /// The hidden app that `name` means. `app(named:)` doesn't find that one.
+    func hiddenApp(named name: String) -> HiddenApp?
     /// The app the user is in, Superdive aside.
     func frontApp() -> WebDeskApp?
     func isFront(_ app: WebDeskApp) -> Bool
@@ -123,6 +131,13 @@ protocol WebDesk: Sendable {
 
 struct SystemWebDesk: WebDesk {
     private static let page = URL(string: "https://example.com")
+
+    var hidden: HiddenApps { .shared }
+
+    func hiddenApp(named name: String) -> HiddenApp? {
+        guard hidden.isActive, let app = InstalledApps.shared.resolve(named: name) else { return nil }
+        return hidden.app(for: app.bundleID)
+    }
 
     func frontApp() -> WebDeskApp? {
         let own = ProcessInfo.processInfo.processIdentifier

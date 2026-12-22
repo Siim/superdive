@@ -77,6 +77,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
 
     public let target: TargetWindow
     private let settings: ServiceSettings
+    private let hidden: HiddenApps
     private let source: any WindowShotSource
     private let minimized: @Sendable () async -> Bool?
     private let skipAXMinimizedWhenOnScreen: Bool
@@ -106,8 +107,9 @@ public final class WindowEyes: CapturingEyes, Sendable {
          minimized: @escaping @Sendable () async -> Bool?, settle: SettleConfig = SettleConfig(),
          reuseWithin: Duration = .milliseconds(100), shotSpacing: Duration = .milliseconds(20),
          maxLongSide: Int = 2 * EyesLimits.maxImageSide, historyCapacity: Int = 8,
-         skipAXMinimizedWhenOnScreen: Bool = false) {
+         skipAXMinimizedWhenOnScreen: Bool = false, hidden: HiddenApps = .shared) {
         self.target = target
+        self.hidden = hidden
         self.settings = settings
         self.source = source
         self.minimized = minimized
@@ -141,6 +143,12 @@ public final class WindowEyes: CapturingEyes, Sendable {
     var minimizedUnknownError: SuperdiveError { .refused("Can't tell whether \(target.app.name)'s window is minimized.") }
     var closedError: SuperdiveError { .refused("\(target.app.name)'s window closed.") }
     static let notRunning = SuperdiveError.refused("Screen capture is not running. Call start() first.")
+
+    /// A target the user hid from Superdive since the task began is looked at no more, not even a picture from before.
+    private func refuseIfHidden() throws {
+        guard hidden.app(for: target.app) != nil else { return }
+        throw SuperdiveError.refused("The app this task works in is hidden from Superdive now.")
+    }
 
     // MARK: CapturingEyes
 
@@ -323,6 +331,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
 
     public func crop(_ region: CGRect) async throws -> Frame {
         let stored: Stored
+        try refuseIfHidden()
         if let latest = state.withLock({ $0.running ? $0.latest : nil }) {
             stored = latest
         } else {
@@ -431,6 +440,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
             try Task.checkCancellation()
             enum Next { case ready(Stored), wait(Task<Stored, any Error>), fail(SuperdiveError) }
             let now = ContinuousClock.now
+            try refuseIfHidden()
             let next: Next = state.withLock { state in
                 guard state.running else { return .fail(Self.notRunning) }
                 if reuseWithin > .zero, let latest = state.latest,
@@ -456,6 +466,7 @@ public final class WindowEyes: CapturingEyes, Sendable {
                 throw error
             case .wait(let task):
                 let stored = try await task.value
+                try refuseIfHidden()
                 if after.map({ stored.capturedAt > $0 }) ?? true { return stored }
                 // It began before what this look must postdate: take another.
             }

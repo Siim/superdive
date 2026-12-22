@@ -19,7 +19,11 @@ Superdive has no account, no analytics and no crash reports, and nothing you say
 
 To save time, Superdive starts planning while you are still talking: once your words hold still, screen capture starts and the Brain may get your words so far with what is on screen, even if you then stop. Capture stops again if no request follows.
 
-Anything visible on screen while a task runs can be in those screenshots. Superdive leaves its own windows out, and never reads what is in a password field. The [safety page](safety.md#what-is-sent-where) has the full table.
+Anything visible on screen while a task runs can be in those screenshots. Superdive leaves its own windows out, and never reads what is in a password field.
+
+**Hidden apps.** Keep an app out of all of this with "Hide Signal from Superdive" or Settings › Hidden apps. Its windows, text and name then go to none of these services, and Superdive asks macOS to leave its sound out of computer audio. A task that needs the app asks you first; if you allow it, that task sends what it sees there like any other. Limits: a website in a browser can't be hidden, only the whole browser; a hidden app's notifications, and its icons in the Dock and the menu bar, may still show; and what was sent before you hid the app isn't taken back. The words of your request go out as always, so a name you say yourself does too. The list is kept in Superdive's preferences on your Mac. [How it works](safety.md#hidden-apps).
+
+The [safety page](safety.md#what-is-sent-where) has the full table.
 
 ## Your accounts, your settings
 
@@ -42,7 +46,7 @@ Superdive doesn't run a model of its own and doesn't proxy any service. Each ser
 - Your calendar and reminders stay where they are, in macOS. Superdive reads them through Apple's EventKit when you ask, keeps no copy, and what it adds syncs through your own calendar account as if you had added it. Turn its access off in System Settings › Privacy & Security › Calendars and Reminders.
 - **Volume, music and windows.** These commands are carried out on your Mac: a finished one isn't sent to the Brain, and needs no screenshot. (Speech to text, the open mic's check whether a sentence was for Superdive, and planning ahead for a sentence you haven't finished work as they do for every sentence.) Superdive remembers where the windows it last moved were, in memory only, until it quits.
 - What you dictated is kept in memory only, until two minutes after you finish or the screen locks, so that "scratch that" can take it back. Your names and terms, and the language to type in, are in Superdive's preferences.
-- Your keys are wherever you put them (see below). Your settings, including the shortcuts and your own websites, are in Superdive's preferences.
+- Your keys are wherever you put them (see below). Your settings, including the shortcuts, your own websites and the hidden apps, are in Superdive's preferences.
 - Local vision models you download are kept in `~/Library/Application Support/Superdive/Models` until you delete them in Settings › Vision & Reflexes. Tier 0 Apple Vision OCR runs on your Mac and sends nothing.
 - Answering a review card by voice sends nothing more than listening does: the words are compared on your Mac with the ones the card shows, without Jev, and aren't kept.
 - Superdive writes a local diagnostic log to `~/Library/Logs/Superdive/superdive.log` (0600, rotated at 1 MB keeping 5 files, flushed at least once a second). It records numbers and enums only: time per state, Brain and Reflex times and token counts, verify polls, settle time, review waits, session kind and app class, what paused a task (you clicked, typed or moved the mouse, never where or what), and for each open-mic sentence whether it was taken and its addressee score, or that it answered a review card. It never records words, labels, titles, recipients, replies or keys.

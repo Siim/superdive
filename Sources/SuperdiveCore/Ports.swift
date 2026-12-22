@@ -444,6 +444,8 @@ public enum ReviewHand: Sendable, Equatable, CaseIterable {
     case call
     /// A coding agent or a schedule asked for the task (`RequestOrigin.alwaysAsks`).
     case askedForYou
+    /// Shows Superdive an app the user hides from it.
+    case hiddenApp
 }
 
 /// Review gate for risky steps. Returns true to go ahead.
@@ -454,12 +456,17 @@ public protocol ActionGuard: Sendable {
     /// A background step needs `app` in front (`reason` completes "This step needs <app> in front: …"). Only an
     /// explicit yes brings it forward: no countdown, and no answer means no. Defaults to false.
     func allowForeground(_ step: Step, app: String, reason: String) async -> Bool
+    /// `step` needs an app the user hides from Superdive (`HiddenApps`), or ran into it: may this task see it and act in
+    /// it? Only an explicit yes, also with "Never ask": no countdown, and no answer means no. Defaults to false.
+    func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool
 }
 
 extension ActionGuard {
     public func confirm(_ step: Step, mode: ConfirmMode, hand: ReviewHand?) async -> Bool {
         await confirm(step, mode: mode)
     }
+    /// A hidden app stays hidden unless the gate asks the user and they say yes.
+    public func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool { false }
 
     /// Never moves a background task to the front unless the gate asks the user and they say yes.
     public func allowForeground(_ step: Step, app: String, reason: String) async -> Bool { false }

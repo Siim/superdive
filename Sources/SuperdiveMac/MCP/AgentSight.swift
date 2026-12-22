@@ -43,7 +43,9 @@ public struct AgentSight: Sendable {
 
     @MainActor public static func runningApps() -> [RunningApp] {
         NSWorkspace.shared.runningApplications.compactMap { app in
-            guard !app.isTerminated, app.activationPolicy != .prohibited else { return nil }
+            // An agent isn't told of the apps the user hides.
+            guard !app.isTerminated, app.activationPolicy != .prohibited, !HiddenApps.shared.hides(pid: app.processIdentifier)
+            else { return nil }
             let place = app.bundleURL ?? app.executableURL
             return RunningApp(name: app.localizedName ?? place?.deletingPathExtension().lastPathComponent ?? "",
                               bundleID: app.bundleIdentifier, path: place?.resolvingSymlinksInPath().path,

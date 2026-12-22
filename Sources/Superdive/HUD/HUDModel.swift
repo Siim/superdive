@@ -599,9 +599,7 @@ final class HUDModel {
 
     /// The review card currently active: either a risky-step review or an explicit bring-forward request.
     var activeReview: ReviewSummary? {
-        guard var card = review ?? session.foregroundRequest.map({
-            ReviewSummary.bringForward(step: $0.step, app: $0.app, reason: $0.reason)
-        }) else { return nil }
+        guard var card = review ?? session.foregroundRequest.map(ReviewSummary.question) else { return nil }
         // Whose step it is weighs most in the answer.
         if let asker = session.asker { card.rows.insert(ReviewSummary.Row(label: "Asked by", value: asker), at: 0) }
         return card
@@ -918,8 +916,7 @@ final class HUDModel {
         }
         if state != .confirming, review != nil || spokenReview != nil, state != .paused { clearReview() }
         if state == .confirming, review == nil, let request = session.foregroundRequest {
-            let card = ReviewSummary.bringForward(step: request.step, app: request.app, reason: request.reason)
-            showSpokenReview(card, step: request.step, bringsForward: true)
+            showSpokenReview(ReviewSummary.question(request), step: request.step, bringsForward: request.kind == .bringForward)
         }
         // Idle after a finished task keeps the outcome on screen until dismissed.
         if state == .idle, outcome != nil { return }

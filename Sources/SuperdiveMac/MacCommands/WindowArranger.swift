@@ -2,11 +2,13 @@ import Foundation
 import SuperdiveCore
 
 /// Carries out `WindowCommand`s: finds the windows, works out their frames (`WindowLayout`), sets them through
-/// Accessibility and reads each one back. No pointer, no menus, and never a window in macOS full screen.
+/// Accessibility and reads each one back. No pointer, no menus, and never a window in macOS full screen. A window of an
+/// app the user hides (`HiddenApps`) moves only once they say so: `HiddenAppInTheWay` makes the Pilot ask.
 actor WindowArranger {
     static let shared = WindowArranger()
 
     private let system: any WindowSystem
+    private let hidden: HiddenApps
     private let remember: @Sendable () -> Void
     private let forget: @Sendable () -> Void
     private let sleep: @Sendable (Duration) async throws -> Void
@@ -17,10 +19,11 @@ actor WindowArranger {
     static let openWait: Duration = .seconds(10)
     static let openPoll: Duration = .milliseconds(100)
 
-    init(system: any WindowSystem = LiveWindowSystem(), remember: @escaping @Sendable () -> Void = { WindowMemory.arranged() },
+    init(system: any WindowSystem = LiveWindowSystem(), hidden: HiddenApps = .shared, remember: @escaping @Sendable () -> Void = { WindowMemory.arranged() },
          forget: @escaping @Sendable () -> Void = { WindowMemory.forget() },
          sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.system = system
+        self.hidden = hidden
         self.remember = remember
         self.forget = forget
         self.sleep = sleep
@@ -107,6 +110,9 @@ actor WindowArranger {
     // MARK: Finding
 
     private func check(_ windows: [DeskWindow], busy: Int32?) throws {
+        for window in windows {
+            if let app = hidden.app(owning: window.pid) { throw HiddenAppInTheWay(app: app, wanted: true) }
+        }
         guard let busy, let window = windows.first(where: { $0.pid == busy }) else { return }
         throw SuperdiveError.refused("Superdive is working in \(window.app), so its window stays until the task is done.")
     }
@@ -126,6 +132,10 @@ actor WindowArranger {
             }
         }
         try check(found.compactMap { $0 }, busy: busy)
+        for (index, name) in names.enumerated() {
+            guard case .app(let app) = name, found[index] == nil else { continue }
+            if let app = await system.hiddenApp(named: app) { throw HiddenAppInTheWay(app: app, wanted: true) }
+        }
         for (index, name) in names.enumerated() {
             guard case .app(let app) = name, found[index] == nil else { continue }
             // While a task works, nothing comes to the front of it.

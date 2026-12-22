@@ -97,6 +97,8 @@ public enum AXMenuRules {
 /// - `summary`, `lookalikes` and `labelled` stay inside the target window, plus its menu items read without pressing
 ///   (never the Apple menu).
 /// - `windowOwner(at:)` is the target: posted events go by window number, not by what is on top.
+/// - Nothing is read from a target the user hides from Superdive, also when they hide it in the middle of a task
+///   (`isTargetHidden`): not its window, its focused element or its menus.
 ///
 /// The system-wide element is read only for the AXFocusedApplication (`userPIDs`), and never hit-tested. Every call runs on one serial queue
 /// with the reader's short messaging timeout. Elements handed out are remembered by `(snapshot, id)` for the hands.
@@ -119,6 +121,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     let queue = DispatchQueue(label: "com.superdive.accessibility.scoped", qos: .userInteractive)
     let reader: any AXReader
     let server: any WindowServerReads
+    let hidden: HiddenApps
     private var registry = ElementRegistry<AXUIElement>(capacity: 64)
     private var snapshotCounter: UInt64 = 0
     private var cachedApp: AXUIElement?
@@ -131,14 +134,16 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// Top-level menus already checked for holding the help search field, by title.
     private var searchMenus: [String: Bool] = [:]
 
-    public convenience init(target: TargetWindow, messagingTimeout: Float = 0.12) {
-        self.init(target: target, reader: LiveAXReader(messagingTimeout: messagingTimeout), server: LiveWindowServer())
+    public convenience init(target: TargetWindow, messagingTimeout: Float = 0.12, hidden: HiddenApps = .shared) {
+        self.init(target: target, reader: LiveAXReader(messagingTimeout: messagingTimeout), server: LiveWindowServer(),
+                  hidden: hidden)
     }
 
     public init(target: TargetWindow, reader: any AXReader, server: any WindowServerReads, walkLimit: Int = 250,
                 walkDeadline: Duration = .milliseconds(60), lookupDeadline: Duration = .milliseconds(300), menuLimit: Int = 400,
-                menusInSummary: Bool = true) {
+                menusInSummary: Bool = true, hidden: HiddenApps = .shared) {
         self.target = target
+        self.hidden = hidden
         self.reader = reader
         self.server = server
         self.walkLimit = walkLimit
@@ -148,10 +153,15 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         self.menusInSummary = menusInSummary
     }
 
+    /// The target as a hidden app, once the user hides it.
+    var hiddenTarget: HiddenApp? { hidden.app(for: target.app) }
+    private var isTargetHidden: Bool { hiddenTarget != nil }
+
     // MARK: Accessibility
 
     public func frontmostApp() async -> AppInfo? {
-        server.isRunning(target.app.pid) ? target.app : nil
+        guard server.isRunning(target.app.pid) else { return nil }
+        return isTargetHidden ? .hiddenApp(pid: target.app.pid) : target.app
     }
 
     public func actionableElement(at point: CGPoint) async -> UIElement? {
@@ -379,7 +389,9 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
 
     /// How many windows the target app lists in AXWindows. A per-window stream would add a badge window here.
     public func windowCount() async -> Int? {
-        await onQueue { (self.reader.attribute(self.appElement(), AX.windows) as? [AnyObject])?.count }
+        await onQueue {
+            self.isTargetHidden ? nil : (self.reader.attribute(self.appElement(), AX.windows) as? [AnyObject])?.count
+        }
     }
 
     /// The part of the target window the user can see: its frame minus every on-screen window above it (Superdive's
@@ -408,7 +420,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// `superdive bgcheck` measures.
     public func appScopedElement(at point: CGPoint) async -> UIElement? {
         await onQueue {
-            guard let hit = self.reader.element(in: self.appElement(), at: point) else { return nil }
+            guard !self.isTargetHidden, let hit = self.reader.element(in: self.appElement(), at: point) else { return nil }
             return self.makeElement(hit, info: self.info(hit), snapshot: self.newSnapshot(), id: 0,
                                     inWebArea: self.isInWebArea(hit))
         }
@@ -577,7 +589,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     }
 
     private func appFocusedElement() -> AXUIElement? {
-        AX.element(reader.attribute(appElement(), AX.focusedUIElement))
+        isTargetHidden ? nil : AX.element(reader.attribute(appElement(), AX.focusedUIElement))
     }
 
     /// The app's own focused element, only when it is inside the target window.
@@ -634,6 +646,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// The target's AXWindow: by its window ID (private `_AXUIElementGetWindow`), else by matching the frame the window
     /// server has for that ID. Never by title.
     private func targetWindow() -> AXUIElement? {
+        guard !isTargetHidden else { return nil }
         // The cached window, once it showed another ID: never the target by frame, should its next read fail.
         var rejected: AXUIElement?
         if let cachedWindow {
@@ -1144,7 +1157,7 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
     /// The menu-bar items with their positions, without the Apple menu (position 0: Sleep, Restart, Lock Screen, Force
     /// Quit and "Log Out <the user's name>"), which background mode never reads, offers or presses.
     private func menuBarItems() -> [(index: Int, element: AXUIElement)] {
-        guard let bar = AX.element(reader.attribute(appElement(), AX.menuBar)) else { return [] }
+        guard !isTargetHidden, let bar = AX.element(reader.attribute(appElement(), AX.menuBar)) else { return [] }
         return reader.children(bar, limit: 64).enumerated().dropFirst().map { (index: $0.offset, element: $0.element) }
     }
 
@@ -1300,20 +1313,22 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
 }
 
 /// Finds background targets: the usable window of an app, and the user's pids. Implements the matching parts of
-/// `Stage`.
+/// `Stage`. An app the user hides from Superdive has none.
 public final class TargetFinder: @unchecked Sendable {
     // @unchecked: no mutable state; every AX call runs on `queue`.
     private let reader: any AXReader
     private let server: any WindowServerReads
+    private let hidden: HiddenApps
     private let queue = DispatchQueue(label: "com.superdive.accessibility.targets", qos: .userInteractive)
 
     public convenience init(messagingTimeout: Float = 0.12) {
         self.init(reader: LiveAXReader(messagingTimeout: messagingTimeout), server: LiveWindowServer())
     }
 
-    public init(reader: any AXReader, server: any WindowServerReads) {
+    public init(reader: any AXReader, server: any WindowServerReads, hidden: HiddenApps = .shared) {
         self.reader = reader
         self.server = server
+        self.hidden = hidden
     }
 
     /// Whether an AX frame and a window-server frame are the same window (within 2 pt).
@@ -1330,7 +1345,8 @@ public final class TargetFinder: @unchecked Sendable {
 
     /// Every window of `app` AXWindows lists, with its window ID, minimized or not.
     public func windows(of app: AppInfo) async -> [(window: TargetWindow, title: String?, minimized: Bool)] {
-        await withCheckedContinuation { continuation in
+        guard hidden.app(for: app) == nil else { return [] }
+        return await withCheckedContinuation { continuation in
             queue.async {
                 let element = self.reader.application(app.pid)
                 let windows = (self.reader.attribute(element, AX.windows) as? [AnyObject] ?? []).compactMap { AX.element($0) }
@@ -1354,6 +1370,7 @@ public final class TargetFinder: @unchecked Sendable {
     }
 
     private func findTarget(in app: AppInfo) -> TargetWindow? {
+        guard hidden.app(for: app) == nil else { return nil }
         let element = reader.application(app.pid)
         var candidates: [AXUIElement] = []
         if let main = AX.element(reader.attribute(element, AX.mainWindow)) { candidates.append(main) }

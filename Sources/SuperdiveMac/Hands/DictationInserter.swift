@@ -128,7 +128,8 @@ public enum DictationInserter: Sendable {
         // Asked last, right before the paste: secure event input also covers fields Accessibility can't read.
         guard target?.isSecure != true, !accessibility.isSecureInputActive() else { return .blockedSecureInput }
 
-        let appName = (await accessibility.frontmostApp())?.name
+        let app = await accessibility.frontmostApp()
+        let appName = app?.isHiddenApp == true ? nil : app?.name
         let text = spaced(trimmed, after: target?.caret ?? .unknown, continues: continues)
         guard await paste(text) else { return .notTaken(text: trimmed) }
         return .inserted(DictatedPiece(text: text, place: target?.place), appName: appName)

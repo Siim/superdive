@@ -61,6 +61,7 @@ struct SettingsView: View {
             jevSection
             controlSection
             VoiceReviewSettingsSection(settings: settings)
+            HiddenAppsSection(settings: settings)
             backgroundSection
             listeningSection
             WordsSettingsSection(settings: settings)

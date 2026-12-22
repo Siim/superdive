@@ -6,6 +6,7 @@ public enum AgentAccess {
     /// Why not, in words for the agent; nil when it may. `owners`: the bundle IDs of the apps that own what is looked at
     /// or acted on, when they may differ from `app` (a menu-bar item, a panel on top).
     public static func refusal(for app: AppInfo?, owners: [String?] = [], sensitiveApps: [String]) -> String? {
+        if app?.isHiddenApp == true { return hiddenRefusal }
         let ids = ([app?.bundleID, app?.ownerBundleID] + owners).compactMap { $0 }
         if ids.contains(where: { isSuperdive($0) }) {
             return "Superdive doesn't show or use its own windows for coding agents."
@@ -16,6 +17,10 @@ public enum AgentAccess {
         return "\(name) is a private app (terminals, password managers and system settings are). "
             + "Superdive never looks at it or works in it for a coding agent."
     }
+
+    /// For an app the user hides from Superdive (`HiddenApps`). Without its name: the agent isn't told what is hidden.
+    public static let hiddenRefusal = "The user hides an app from Superdive that this needs, or that is in the way. "
+        + "Superdive never looks at it or works in it for a coding agent."
 
     static func isSuperdive(_ bundleID: String) -> Bool {
         bundleID == superdiveBundleID || bundleID.hasPrefix(superdiveBundleID + ".")

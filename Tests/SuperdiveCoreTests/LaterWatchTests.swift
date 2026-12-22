@@ -157,6 +157,14 @@ private struct Rig {
         #expect(run.end == .closed)
     }
 
+    @Test func hidingItsAppEndsItWithoutNamingTheApp() async {
+        let run = await Rig().run { time in
+            if time > 30 { throw WatchBlind.appHidden }
+            return Scene()
+        } answer: { _ in (0.1, 0) }
+        #expect(run.end == .appHidden)
+    }
+
     /// Nothing is looked at while the screen is locked, and what happened meanwhile is seen right after.
     @Test func aLockedScreenIsNotLookedAt() async {
         let rig = Rig()

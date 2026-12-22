@@ -40,6 +40,16 @@ enum LaterFrames {
         #expect(await pick("the build is done", sensitive: ["com.apple.dt.Xcode"]) == .failure(.sensitive(app: "Xcode")))
     }
 
+    /// Refused without its name: what Superdive says may be read aloud by the voice service.
+    @Test func hiddenAppsAreNeverWatched() async {
+        let hidden = HiddenApps([HiddenApp(bundleID: "com.apple.dt.Xcode", name: "Xcode")], ownersOf: { _ in [] })
+        let picker = WatchWindowPicker(apps: { Self.apps }, windows: { _ in [(6, false, true)] }, maySeeScreen: { true }, hidden: hidden)
+        for (condition, front) in [("the build is done", Self.xcode), ("the Xcode build is done", Self.preview), ("it is done", AppInfo.hiddenApp(pid: 1))] {
+            #expect(await picker.pick(for: WatchRequest(condition: condition), front: front, sensitiveApps: []) == .failure(.hidden), "\(condition)")
+        }
+        #expect(!LaterCopy().refused(.hidden).contains("Xcode"))
+    }
+
     @Test func aWindowThatCannotBeSeenIsSaid() async {
         #expect(await pick("it is done", windows: [(5, true, true)]) == .failure(.minimized(app: "Xcode")))
         #expect(await pick("it is done", windows: []) == .failure(.noWindow(app: "Xcode")))
@@ -67,6 +77,18 @@ enum LaterFrames {
         let look = try await eyes.look()
         #expect(look.app == target.app && !look.frame.image.isEmpty)
         #expect(max(look.frame.pixelSize.width, look.frame.pixelSize.height) <= 1568)
+        await eyes.stop()
+    }
+
+    /// Hidden while it is watched: the next look is refused, and the watch ends.
+    @Test func hidingTheAppEndsTheWatch() async throws {
+        let source = FakeWindowSource(), hides = MinimizedFlag()
+        let window = WindowEyes(target: target, source: source, minimized: { false }, settle: SettleConfig())
+        let eyes = WindowWatchEyes(eyes: window, exists: { true }, isHidden: { hides.value.load(ordering: .relaxed) })
+        _ = try await eyes.glance()
+        hides.set(true)
+        await #expect(throws: WatchBlind.appHidden) { _ = try await eyes.glance() }
+        await #expect(throws: WatchBlind.appHidden) { _ = try await eyes.look() }
         await eyes.stop()
     }
 

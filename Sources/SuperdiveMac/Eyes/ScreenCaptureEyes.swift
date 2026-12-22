@@ -17,18 +17,59 @@ internal struct StartedDisplayStream: Sendable {
     var displayID: CGDirectDisplayID
     var displayFrame: CGRect
     var captureSize: PixelSize
+    var leftOut = LeftOutApps()
 }
 
 internal struct SwitchedDisplayStream: Sendable {
     var displayID: CGDirectDisplayID
     var displayFrame: CGRect
     var captureSize: PixelSize
+    var leftOut = LeftOutApps()
+}
+
+/// The hidden apps a stream's filter leaves out of the picture.
+///
+/// A filter keeps out whole apps, their windows to come included, but only apps that ran when it was made. So before a
+/// frame is handed out, the hidden apps running and the windows on screen are checked against it (`change`).
+internal struct LeftOutApps: Sendable, Equatable {
+    /// `HiddenApps.revision` when the filter was made.
+    var revision: UInt64 = 0
+    /// The hidden apps' processes it leaves out.
+    var pids: Set<Int32> = []
+    /// Hidden apps that ran when it was made but that ScreenCaptureKit didn't list, having no window yet.
+    var unlisted: Set<Int32> = []
+
+    enum Change: Equatable {
+        /// The filter fits what is hidden: its frames can be used.
+        case none
+        /// The list changed, but the filter still leaves out all it has to, and no more: only the revision is new.
+        case newRevision
+        /// A hidden app's window is in the picture or may soon be, or one is missing that may show now. It takes a new
+        /// stream: frames of this one made before a new filter may still be on their way, and one whose picture happens to
+        /// stay the same sends no other.
+        case newStream
+    }
+
+    /// What has to change with the list at `revision`, when the hidden apps' processes `running` run and those `onScreen`
+    /// have a window on screen. `isHidden` says whether a process left out still has to be; asked only when the list
+    /// changed.
+    func change(revision: UInt64, running: Set<Int32>, onScreen: Set<Int32>, isHidden: (Int32) -> Bool) -> Change {
+        if !onScreen.isSubset(of: pids) || !running.isSubset(of: pids.union(unlisted)) { return .newStream }
+        if self.revision == revision { return .none }
+        return pids.allSatisfy(isHidden) ? .newRevision : .newStream
+    }
 }
 
 /// Seam over macOS display discovery and ScreenCaptureKit stream switching so multi-display layout,
 /// per-step display switching, and Superdive own-window exclusion across displays can be tested deterministically.
 internal protocol DisplaySystem: Sendable {
     var ownPID: Int32 { get }
+    /// Which apps the user hides from Superdive.
+    var hidden: HiddenApps { get }
+    /// Whether process `pid` belongs to one of them.
+    func hides(pid: Int32) -> Bool
+    /// The hidden apps' processes running now.
+    func hiddenRunning() -> Set<Int32>
     func activeDisplays() -> [DisplayDescriptor]
     func frontmostApp() -> AppInfo?
     func onScreenWindows() -> [WindowDescriptor]
@@ -59,6 +100,17 @@ internal protocol DisplaySystem: Sendable {
     func stopStream(_ handle: any DisplayStreamHandle, outputBridge: StreamOutputBridge) async
 }
 
+extension DisplaySystem {
+    func hides(pid: Int32) -> Bool { hidden.hides(pid: pid) }
+    func hiddenRunning() -> Set<Int32> { DisplayRouter.runningHiddenPIDs(hidden) }
+
+    /// The hidden apps' processes with a window on screen, read only while something is hidden (about 1 ms).
+    func hiddenOnScreen() -> Set<Int32> {
+        guard hidden.isActive else { return [] }
+        return Set(onScreenWindows().map(\.ownerPID)).filter { hides(pid: $0) }
+    }
+}
+
 private final class LiveSCStreamHandle: DisplayStreamHandle, @unchecked Sendable {
     // @unchecked: `SCStream` is owned and mutated solely by the `StreamLifecycle` actor.
     let stream: SCStream
@@ -67,6 +119,7 @@ private final class LiveSCStreamHandle: DisplayStreamHandle, @unchecked Sendable
 
 private struct LiveDisplaySystem: DisplaySystem {
     var excludeOwnWindows: Bool = true
+    var hidden: HiddenApps
     var ownPID: Int32 { ProcessInfo.processInfo.processIdentifier }
 
     func activeDisplays() -> [DisplayDescriptor] {
@@ -74,7 +127,7 @@ private struct LiveDisplaySystem: DisplaySystem {
     }
 
     func frontmostApp() -> AppInfo? {
-        DisplayRouter.frontmostApp()
+        DisplayRouter.frontmostApp().map { hides(pid: $0.pid) ? .hiddenApp(pid: $0.pid) : $0 }
     }
 
     func onScreenWindows() -> [WindowDescriptor] {
@@ -97,12 +150,12 @@ private struct LiveDisplaySystem: DisplaySystem {
         captureQueue: DispatchQueue,
         beforeStart: @Sendable (CGDirectDisplayID, CGRect, PixelSize) -> Void
     ) async throws -> StartedDisplayStream {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let (content, leftOut) = try await shareableContent()
         guard let display = Self.selectSCDisplay(targetID: targetDisplayID, from: content.displays) else {
             throw SuperdiveError.refused("No active display available for screen capture.")
         }
         let filter = DisplayRouter.makeContentFilter(for: display, in: content, ownPID: ownPID,
-                                                     excludeOwnWindows: excludeOwnWindows)
+                                                     excludeOwnWindows: excludeOwnWindows, hidden: hidden)
         let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
         let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
 
@@ -116,8 +169,18 @@ private struct LiveDisplaySystem: DisplaySystem {
             handle: LiveSCStreamHandle(stream: newStream),
             displayID: display.displayID,
             displayFrame: displayFrame,
-            captureSize: captureSize
+            captureSize: captureSize,
+            leftOut: leftOut
         )
+    }
+
+    /// What can be captured now, and which hidden apps a filter made from it leaves out. The revision is read first: a
+    /// list that changes meanwhile makes the filter out of date, never the other way round.
+    private func shareableContent() async throws -> (SCShareableContent, LeftOutApps) {
+        let revision = hidden.revision
+        let content = try await DisplayRouter.shareableContent(hidden: hidden)
+        let pids = DisplayRouter.hiddenPIDs(in: content, hidden: hidden)
+        return (content, LeftOutApps(revision: revision, pids: pids, unlisted: hiddenRunning().subtracting(pids)))
     }
 
     func switchStream(
@@ -131,12 +194,12 @@ private struct LiveDisplaySystem: DisplaySystem {
         guard let live = handle as? LiveSCStreamHandle else {
             throw SuperdiveError.refused("Invalid screen capture stream handle.")
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let (content, leftOut) = try await shareableContent()
         guard let display = Self.selectSCDisplay(targetID: targetDisplayID, from: content.displays) else {
             throw SuperdiveError.refused("No active display available for screen capture.")
         }
         let filter = DisplayRouter.makeContentFilter(for: display, in: content, ownPID: ownPID,
-                                                     excludeOwnWindows: excludeOwnWindows)
+                                                     excludeOwnWindows: excludeOwnWindows, hidden: hidden)
         let (config, captureSize) = DisplayRouter.makeStreamConfiguration(for: display, settings: settings)
         let displayFrame = DisplayRouter.globalDisplayFrame(for: display)
 
@@ -148,7 +211,8 @@ private struct LiveDisplaySystem: DisplaySystem {
         return SwitchedDisplayStream(
             displayID: display.displayID,
             displayFrame: displayFrame,
-            captureSize: captureSize
+            captureSize: captureSize,
+            leftOut: leftOut
         )
     }
 
@@ -178,7 +242,8 @@ private struct LiveDisplaySystem: DisplaySystem {
 ///
 /// Key architectural choices:
 /// - `420f` bi-planar full-range capture at even dimensions ≤ 1568 px, `ServiceSettings.framesPerSecond`, `queueDepth = 4`, `showsCursor = false`.
-/// - Superdive's own windows excluded via `SCContentFilter` on every captured display.
+/// - Superdive's own windows excluded via `SCContentFilter` on every captured display, and those of the apps the user
+///   hides (`HiddenApps`): no frame is handed out while one that the stream doesn't leave out is on screen (`clearFrame`).
 /// - Follows the display holding the frontmost window automatically, or switches to an explicit per-step target display
 ///   (`observe(after:detail:display:)` / `switchDisplay(to:)`) via `updateContentFilter`.
 /// - Populates `Observation.displays` with the ordered multi-display layout (global CG points, backing scale, flags).
@@ -208,20 +273,28 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
     private let captureQueue: DispatchQueue
     private let outputBridge: StreamOutputBridge
     private let fastObserve: FastObserveBox
+    /// The hidden apps the running stream leaves out. Written by `lifecycle`.
+    private let leftOut: LeftOutBox
     private let encodedCache = Mutex<[EncodedFrameEntry]>([])
     private let lifecycle: StreamLifecycle
+
+    /// How often a look tries to get a hidden app out of the picture, and the pause between tries. An app being launched
+    /// shows a window a moment before ScreenCaptureKit lists it.
+    static let hidingAttempts = 6
+    static let hidingRetryDelay: Duration = .milliseconds(80)
 
     public convenience init(
         settings: ServiceSettings = ServiceSettings(),
         jpegQuality: Float = EyesLimits.defaultQuality,
         quietDuration: Duration? = nil,
-        excludeOwnWindows: Bool = true
+        excludeOwnWindows: Bool = true,
+        hidden: HiddenApps = .shared
     ) {
         self.init(
             settings: settings,
             jpegQuality: jpegQuality,
             quietDuration: quietDuration,
-            system: LiveDisplaySystem(excludeOwnWindows: excludeOwnWindows),
+            system: LiveDisplaySystem(excludeOwnWindows: excludeOwnWindows, hidden: hidden),
             installSystemObservers: true
         )
     }
@@ -248,6 +321,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
         )
         let outputBridge = StreamOutputBridge(store: store)
         let fastObserve = FastObserveBox()
+        let leftOut = LeftOutBox()
 
         self.store = store
         self.encoder = encoder
@@ -255,6 +329,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
         self.captureQueue = captureQueue
         self.outputBridge = outputBridge
         self.fastObserve = fastObserve
+        self.leftOut = leftOut
         self.lifecycle = StreamLifecycle(
             settings: settings,
             store: store,
@@ -262,6 +337,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             captureQueue: captureQueue,
             outputBridge: outputBridge,
             fastObserve: fastObserve,
+            leftOut: leftOut,
             system: system,
             installSystemObservers: installSystemObservers
         )
@@ -349,7 +425,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             snapshot = await lifecycle.prepareForObserve(targetSelection: targetSelection)
         }
 
-        let stored = try await store.waitForFrame(after: after)
+        let stored = try await clearFrame(after: after)
         let targetSize = EyesGeometry.encodeSize(
             sourcePixelSize: stored.bufferSize.cgSize,
             detail: detail,
@@ -413,6 +489,37 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
         )
     }
 
+    /// The newest frame after `after` with no hidden app in it. Every picture that leaves this type comes from here.
+    ///
+    /// The stream is checked once the frame is picked. When a hidden app it doesn't leave out runs (it was opened, or
+    /// hidden, since), the frame is dropped and the stream replaced; when its window stays in the picture, the look fails
+    /// rather than show it. With nothing hidden this compares two numbers.
+    private func clearFrame(after: ContinuousClock.Instant?) async throws -> StoredFrame {
+        for attempt in 0..<Self.hidingAttempts {
+            if attempt > 1 { try await Task.sleep(for: Self.hidingRetryDelay) }
+            var since = after
+            if system.hidden.isActive, !leftOut.value.unlisted.isEmpty, system.hiddenOnScreen().isEmpty {
+                // One runs that can't be left out yet, without a window now. It may have closed one a moment ago, which the
+                // newest frame still has: only one newer than this check will do.
+                since = max(after ?? .now, .now)
+            }
+            let stored = try await store.waitForFrame(after: since)
+            let left = leftOut.value, revision = system.hidden.revision
+            switch left.change(revision: revision, running: system.hiddenRunning(), onScreen: system.hiddenOnScreen(),
+                               isHidden: system.hides(pid:)) {
+            case .none:
+                return stored
+            case .newRevision:
+                leftOut.note(revision, in: left)
+                return stored
+            case .newStream:
+                try await lifecycle.replaceStream()
+                encodedCache.withLock { $0.removeAll(keepingCapacity: false) }
+            }
+        }
+        throw SuperdiveError.refused("Couldn't keep an app you hide out of the picture, so Superdive didn't look. Try again.")
+    }
+
     public func settle(after: ContinuousClock.Instant, timeout: Duration) async throws {
         guard isRunning else { return }
         try await store.waitForSettle(after: after, timeout: timeout)
@@ -433,13 +540,7 @@ public final class ScreenCaptureEyes: Eyes, Sendable {
             await lifecycle.switchDisplayIfNeeded(forRegion: standardized)
         }
 
-        let stored: StoredFrame
-        if let latest = store.latestFrame() {
-            stored = latest
-        } else {
-            stored = try await store.waitForFrame(after: nil)
-        }
-
+        let stored = try await clearFrame(after: nil)
         let plan = EyesGeometry.planCrop(
             region: region,
             displayFrame: stored.displayFrame,
@@ -747,6 +848,20 @@ internal final class FastObserveBox: Sendable {
     }
 }
 
+/// `LeftOutApps` of the running stream, read by every look.
+internal final class LeftOutBox: Sendable {
+    private let state = Mutex(LeftOutApps())
+    var value: LeftOutApps {
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
+    }
+
+    /// `checked` fits the list at `revision` too, unless the stream was replaced meanwhile.
+    func note(_ revision: UInt64, in checked: LeftOutApps) {
+        state.withLock { if $0 == checked { $0.revision = revision } }
+    }
+}
+
 // MARK: - Actor-serialized SCStream lifecycle & display switching (never on hot frame path)
 
 private actor StreamLifecycle {
@@ -762,8 +877,13 @@ private actor StreamLifecycle {
     private let captureQueue: DispatchQueue
     private let outputBridge: StreamOutputBridge
     private let fastObserve: FastObserveBox
+    private let leftOut: LeftOutBox
     private let system: any DisplaySystem
     private let installSystemObservers: Bool
+    /// The stream being replaced to leave out a hidden app (`replaceStream`); other looks wait for it.
+    private var replacing: Task<Void, any Error>?
+    /// Bumped by `stop`: a stream replaced meanwhile isn't started again.
+    private var stops = 0
 
     private var streamHandle: (any DisplayStreamHandle)?
     private var currentDisplayID: CGDirectDisplayID = 0
@@ -782,6 +902,7 @@ private actor StreamLifecycle {
         captureQueue: DispatchQueue,
         outputBridge: StreamOutputBridge,
         fastObserve: FastObserveBox,
+        leftOut: LeftOutBox,
         system: any DisplaySystem,
         installSystemObservers: Bool
     ) {
@@ -791,6 +912,7 @@ private actor StreamLifecycle {
         self.captureQueue = captureQueue
         self.outputBridge = outputBridge
         self.fastObserve = fastObserve
+        self.leftOut = leftOut
         self.system = system
         self.installSystemObservers = installSystemObservers
     }
@@ -878,10 +1000,7 @@ private actor StreamLifecycle {
         cachedDisplayNames = await namesTask.value
         cachedDisplays = decoratedDisplays(rawDisplays)
 
-        self.streamHandle = started.handle
-        self.currentDisplayID = started.displayID
-        self.currentDisplayFrame = started.displayFrame
-        self.currentCaptureSize = started.captureSize
+        adopt(started)
         updateFastObserveSnapshot()
         system.streamDidActivate(
             started.handle,
@@ -894,7 +1013,63 @@ private actor StreamLifecycle {
         }
     }
 
+    private func adopt(_ started: StartedDisplayStream) {
+        streamHandle = started.handle
+        currentDisplayID = started.displayID
+        currentDisplayFrame = started.displayFrame
+        currentCaptureSize = started.captureSize
+        leftOut.value = started.leftOut
+    }
+
+    /// Closes the stream and opens one, on `displayID` or the display it was on, that leaves out the hidden apps running
+    /// now. The old one's last frames are gone before the new one delivers: its output is removed, and the capture queue
+    /// drained.
+    func replaceStream(on displayID: CGDirectDisplayID? = nil) async throws {
+        if let replacing { return try await replacing.value }
+        let displayID = displayID ?? currentDisplayID
+        guard let old = streamHandle, store.isRunning else {
+            throw SuperdiveError.refused("Screen capture is not running. Call start() first.")
+        }
+        // Nothing else switches or restarts the old stream meanwhile.
+        streamHandle = nil
+        outputBridge.beginDisplaySwitch()
+        let stopsBefore = stops
+        let task = Task {
+            await system.stopStream(old, outputBridge: outputBridge)
+            await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+                captureQueue.async { drained.resume() }
+            }
+            guard stops == stopsBefore else { return }
+            let started = try await system.startStream(
+                targetDisplayID: displayID, ownPID: system.ownPID, settings: settings, outputBridge: outputBridge,
+                captureQueue: captureQueue,
+                beforeStart: { [store, outputBridge] displayID, displayFrame, _ in
+                    outputBridge.configure(displayID: displayID, displayFrame: displayFrame)
+                    store.markDisplaySwitched(displayID: displayID, displayFrame: displayFrame, at: .now)
+                }
+            )
+            guard stops == stopsBefore else {
+                await system.stopStream(started.handle, outputBridge: outputBridge)
+                return
+            }
+            adopt(started)
+            updateFastObserveSnapshot()
+            system.streamDidActivate(started.handle, displayID: started.displayID, displayFrame: started.displayFrame,
+                                     captureSize: started.captureSize)
+        }
+        replacing = task
+        defer { replacing = nil }
+        do {
+            try await task.value
+        } catch {
+            store.markStopped()
+            fastObserve.reset()
+            throw mapCaptureError(error)
+        }
+    }
+
     func stop() async {
+        stops += 1
         removeObservers()
         let activeHandle = streamHandle
         streamHandle = nil
@@ -903,6 +1078,7 @@ private actor StreamLifecycle {
         currentCaptureSize = nil
         pinnedDisplay = nil
         cachedDisplays = []
+        leftOut.value = LeftOutApps()
         fastObserve.reset()
 
         if let activeHandle {
@@ -1033,6 +1209,11 @@ private actor StreamLifecycle {
                     outputBridge.beginDisplaySwitch()
                 }
             )
+            // A hidden app this filter newly leaves out may still be in the old one's last frames.
+            if !switched.leftOut.pids.isSubset(of: leftOut.value.pids) {
+                return try await replaceStream(on: switched.displayID)
+            }
+            leftOut.value = switched.leftOut
             let sizeChanged = switched.captureSize != currentCaptureSize
             currentDisplayID = switched.displayID
             currentDisplayFrame = switched.displayFrame

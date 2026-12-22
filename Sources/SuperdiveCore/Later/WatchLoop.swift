@@ -6,6 +6,8 @@ public enum WatchBlind: Error, Sendable, Equatable {
     case minimized
     /// macOS doesn't let Superdive see it: Screen Recording, or the Downloads folder.
     case notAllowed
+    /// The user hides the app from Superdive now (`HiddenApps`).
+    case appHidden
     case failed
 }
 
@@ -37,6 +39,7 @@ public enum WatchEnd: Sendable, Equatable {
     case gaveUp
     case closed
     case notAllowed
+    case appHidden
     case expired
 }
 
@@ -160,6 +163,7 @@ public struct WatchLoop: Sendable {
                 switch blind {
                 case .closed: return .closed
                 case .notAllowed: return .notAllowed
+                case .appHidden: return .appHidden
                 case .minimized:
                     wait = Self.whileHidden
                     if !isHidden { await news(.hidden) }

@@ -10,6 +10,9 @@ struct CLI {
         let arguments = Array(CommandLine.arguments.dropFirst())
         guard let command = arguments.first else { usage() }
         let rest = Array(arguments.dropFirst())
+        // The apps hidden in the app's Settings are hidden here too, for every command that looks at the screen.
+        HiddenApps.shared.set(HiddenApps.saved(
+            in: UserDefaults(suiteName: "com.haugas.superdive")?.data(forKey: "superdive.appPreferences")))
         do {
             switch command {
             case "point": try await PointCommand.run(Options(rest))
@@ -310,6 +313,22 @@ final class TerminalGuard: ActionGuard, @unchecked Sendable {
         monitor.passive = true
         defer { monitor.passive = false }
         print(foregroundQuestion(app: app, reason: reason), terminator: "")
+        fflush(stdout)
+        let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
+        if Task.isCancelled { return false }
+        return answer == "y" || answer == "yes"
+    }
+
+    /// The question when a step needs an app the user hides from Superdive, or ran into its window.
+    func hiddenQuestion(_ hidden: HiddenAppInTheWay) -> String {
+        let app = interactive ? hidden.app.name : Step.redacted(hidden.app.name)
+        return "\n  ⚠︎ \(app) is \(hidden.wanted ? "" : "in the way, and it is ")hidden from Superdive.\n    Allow it for this task? [y/N] "
+    }
+
+    func allowHidden(_ step: Step, _ hidden: HiddenAppInTheWay) async -> Bool {
+        monitor.passive = true
+        defer { monitor.passive = false }
+        print(hiddenQuestion(hidden), terminator: "")
         fflush(stdout)
         let answer = await lines.next().trimmingCharacters(in: .whitespaces).lowercased()
         if Task.isCancelled { return false }

@@ -1,6 +1,9 @@
 import Foundation
 import Synchronization
 import Testing
+import struct SuperdiveCore.HiddenApp
+import struct SuperdiveCore.HiddenAppInTheWay
+import class SuperdiveCore.HiddenApps
 import struct SuperdiveCore.MacOutcome
 import enum SuperdiveCore.SuperdiveError
 import struct SuperdiveCore.WebCommand
@@ -33,6 +36,8 @@ private final class FakeDesk: WebDesk {
 
     var opened: [String] { state.withLock { $0.opened } }
 
+    let hidden = HiddenApps()
+    func hiddenApp(named name: String) -> HiddenApp? { hidden.apps.first { $0.name == name && hidden.hides($0.bundleID) } }
     func frontApp() -> WebDeskApp? { state.withLock { $0.front } }
     func isFront(_ app: WebDeskApp) -> Bool {
         state.withLock { state in
@@ -102,6 +107,26 @@ private final class FakeDesk: WebDesk {
         let desk = FakeDesk(front: FakeDesk.niche, usual: FakeDesk.niche)
         _ = try await open("open https://example.com", on: desk)
         #expect(desk.opened == ["Niche https://example.com"])
+    }
+
+    /// A hidden browser opens nothing by itself: another one does, or the user is asked.
+    @Test func aHiddenBrowserIsAskedAboutFirst() async throws {
+        let chrome = HiddenApp(bundleID: "com.google.Chrome", name: "Google Chrome")
+        let desk = FakeDesk(front: FakeDesk.chrome)
+        desk.hidden.set([chrome])
+        #expect(try await open("open https://example.com", on: desk) == MacOutcome())
+        #expect(desk.opened == ["Safari https://example.com"], "the one in front is hidden, so the default one takes it")
+        await #expect(throws: HiddenAppInTheWay(app: chrome, wanted: true)) {
+            _ = try await self.open("open https://example.com | in Google Chrome", on: desk)
+        }
+        let usual = FakeDesk(front: FakeDesk.notes, usual: FakeDesk.chrome)
+        usual.hidden.set([chrome, HiddenApp(bundleID: "com.apple.finder", name: "Finder")])
+        await #expect(throws: HiddenAppInTheWay(app: chrome, wanted: true)) { _ = try await self.open("open https://example.com", on: usual) }
+        await #expect(throws: HiddenAppInTheWay.self) { _ = try await self.open("open folder ~/Downloads", on: usual) }
+        #expect(usual.opened.isEmpty)
+        usual.hidden.allow(chrome)
+        _ = try await open("open https://example.com", on: usual)
+        #expect(usual.opened == ["Google Chrome https://example.com"])
     }
 
     @Test func itSaysWhyNothingOpened() async {

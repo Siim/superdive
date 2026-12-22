@@ -8,6 +8,7 @@ public struct WatchWindowPicker: Sendable {
     private let apps: @Sendable () async -> [AppInfo]
     private let windows: @Sendable (AppInfo) async -> [(id: UInt32, isMinimized: Bool, isMain: Bool)]
     private let maySeeScreen: @Sendable () -> Bool
+    private let hidden: HiddenApps
 
     public init() {
         let finder = TargetFinder()
@@ -19,17 +20,19 @@ public struct WatchWindowPicker: Sendable {
 
     init(apps: @escaping @Sendable () async -> [AppInfo],
          windows: @escaping @Sendable (AppInfo) async -> [(id: UInt32, isMinimized: Bool, isMain: Bool)],
-         maySeeScreen: @escaping @Sendable () -> Bool) {
+         maySeeScreen: @escaping @Sendable () -> Bool, hidden: HiddenApps = .shared) {
         self.apps = apps
         self.windows = windows
         self.maySeeScreen = maySeeScreen
+        self.hidden = hidden
     }
 
     /// The one place where a watch gets its window: the app the user named, or else the one in front (`front`: the last app
-    /// they were in), and there its main window. Never an app in `sensitiveApps`.
+    /// they were in), and there its main window. Never an app in `sensitiveApps`, nor one the user hides (`HiddenApps`).
     public func pick(for request: WatchRequest, front: AppInfo?, sensitiveApps: [String]) async -> Result<TargetWindow, WatchRefusal> {
         guard maySeeScreen() else { return .failure(.noScreenRecording) }
         guard let app = Self.named(in: request.condition, among: await apps()) ?? front else { return .failure(.noWindow(app: nil)) }
+        if app.isHiddenApp || hidden.hides(app.bundleID) || hidden.hides(pid: app.pid) { return .failure(.hidden) }
         if AppClass.isSensitive(app.bundleID, in: sensitiveApps + PilotSettings.builtInSensitiveApps) { return .failure(.sensitive(app: app.name)) }
         let found = await windows(app)
         guard let window = found.first(where: { $0.isMain && !$0.isMinimized }) ?? found.first(where: { !$0.isMinimized }) else {
@@ -77,16 +80,20 @@ public struct WatchWindowPicker: Sendable {
 public final class WindowWatchEyes: WatchEyes {
     private let eyes: WindowEyes
     private let exists: @Sendable () -> Bool
+    /// The user hides the app now. A watch looks for hours, so it is asked at every look.
+    private let isHidden: @Sendable () -> Bool
     /// Its own, as its cache tells pictures apart by their number in one window.
     private let ocr = AppleVisionOCR()
 
     public convenience init(target: TargetWindow, settings: ServiceSettings = ServiceSettings()) {
-        self.init(eyes: WindowEyes(target: target, settings: settings), exists: { WatchWindowPicker.isThere(windowID: target.windowID, pid: target.app.pid) })
+        self.init(eyes: WindowEyes(target: target, settings: settings), exists: { WatchWindowPicker.isThere(windowID: target.windowID, pid: target.app.pid) },
+                  isHidden: { HiddenApps.shared.hides(target.app.bundleID) || HiddenApps.shared.hides(pid: target.app.pid) })
     }
 
-    init(eyes: WindowEyes, exists: @escaping @Sendable () -> Bool) {
+    init(eyes: WindowEyes, exists: @escaping @Sendable () -> Bool, isHidden: @escaping @Sendable () -> Bool = { false }) {
         self.eyes = eyes
         self.exists = exists
+        self.isHidden = isHidden
     }
 
     public func glance() async throws -> LumaGrid {
@@ -110,6 +117,7 @@ public final class WindowWatchEyes: WatchEyes {
     public func stop() async { await eyes.stop() }
 
     private func told<Value>(_ body: () async throws -> Value) async throws -> Value {
+        if isHidden() { throw WatchBlind.appHidden }
         do { return try await body() } catch is CancellationError {
             throw CancellationError()
         } catch let error as SuperdiveError {

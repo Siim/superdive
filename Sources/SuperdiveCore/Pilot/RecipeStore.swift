@@ -85,7 +85,7 @@ public struct Recipe: Codable, Sendable, Equatable {
 
     /// The app a recipe belongs to: its bundle ID, or its name when it has none.
     public static func appKey(for app: AppInfo?) -> String? {
-        guard let app else { return nil }
+        guard let app, !app.isHiddenApp else { return nil }
         if let bundleID = app.bundleID, !bundleID.isEmpty { return bundleID }
         let name = app.name.trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty ? nil : name
@@ -118,6 +118,15 @@ public struct Recipe: Codable, Sendable, Equatable {
         return kept
     }
 
+    /// Whether it was asked in `app`, or one of its steps opens it.
+    func concerns(_ app: HiddenApp) -> Bool {
+        if app.covers(self.app) { return true }
+        return steps.contains { step in
+            guard let opened = step.app?.trimmingCharacters(in: .whitespaces) else { return false }
+            return opened.caseInsensitiveCompare(app.name) == .orderedSame || app.covers(opened)
+        }
+    }
+
     private static func withoutPlaces(_ step: Step) -> Step {
         var kept = step
         kept.at = nil
@@ -136,7 +145,13 @@ public protocol RecipeStoring: Sendable {
     func noteUse(key: String, app: String) async
     func remove(key: String, app: String) async
     func removeAll() async
+    /// Drops every recipe asked in one of `apps`, or that opens one: the user hides them from Superdive now.
+    func remove(about apps: [HiddenApp]) async
     func count() async -> Int
+}
+
+extension RecipeStoring {
+    public func remove(about apps: [HiddenApp]) async {}
 }
 
 /// Recipes in a JSON file only the user can read (0600), newest-used kept when there are more than `capacity`.
@@ -230,6 +245,15 @@ public actor RecipeStore: RecipeStoring {
     public func removeAll() async {
         loaded = true
         index.removeAll()
+        dirty = true
+        await flush()
+    }
+
+    public func remove(about apps: [HiddenApp]) async {
+        load()
+        let gone = index.filter { _, recipe in apps.contains { recipe.concerns($0) } }.map(\.key)
+        guard !gone.isEmpty else { return }
+        for key in gone { index.removeValue(forKey: key) }
         dirty = true
         await flush()
     }

@@ -4,6 +4,7 @@ import SuperdiveMac
 import SwiftUI
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.ConfirmMode
+import class SuperdiveCore.HiddenApps
 import enum SuperdiveCore.LocalMLXProfile
 import enum SuperdiveCore.LocalVisionDownloadPhase
 import struct SuperdiveCore.LocalVisionModelPreset
@@ -745,7 +746,7 @@ final class AppModel {
 
         let frontmostApp = session.frontApp
             ?? hud.appName
-            ?? NSWorkspace.shared.frontmostApplication?.localizedName
+            ?? HiddenApps.shared.shownName(of: NSWorkspace.shared.frontmostApplication)
 
         let lastError: String? = switch hud.outcome {
         case .failed(let message): message

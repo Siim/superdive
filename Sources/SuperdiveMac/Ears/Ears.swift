@@ -1049,6 +1049,16 @@ public actor Ears: Overhearing {
         return log.text(now: now())
     }
 
+    /// Forgets what the computer said so far, the sentence under way too: the user hides an app that may have said it.
+    public func forgetOverheard() async {
+        log.clear()
+        guard let session = overhearing?.session else { return }
+        // The next sound opens a new one; what this one still has to say isn't taken any more.
+        overhearing?.session = nil
+        overhearing?.sessionToken += 1
+        await session.close()
+    }
+
     private func stopOverhearing() async {
         guard let current = overhearing else { return }
         overhearing = nil
@@ -1100,7 +1110,7 @@ public actor Ears: Overhearing {
             overhearing?.connectedAt = now()
             Task {
                 for await event in session.events {
-                    await self.overheard(event, id: id)
+                    await self.overheard(event, id: id, token: token)
                 }
                 self.overhearSessionEnded(id: id, token: token)
             }
@@ -1117,8 +1127,8 @@ public actor Ears: Overhearing {
         }
     }
 
-    private func overheard(_ event: TranscriptEvent, id: Int) async {
-        guard overhearing?.id == id else { return }
+    private func overheard(_ event: TranscriptEvent, id: Int, token: Int) async {
+        guard overhearing?.id == id, overhearing?.sessionToken == token else { return }
         switch event {
         case .partial(let text):
             log.update(partial: text)

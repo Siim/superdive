@@ -4,6 +4,8 @@ import Foundation
 public enum WatchRefusal: Error, Sendable, Equatable {
     case tooMany
     case sensitive(app: String)
+    /// The user hides the app from Superdive. Never with its name: what is said may go to the voice service.
+    case hidden
     case minimized(app: String)
     case noWindow(app: String?)
     case noVision
@@ -279,6 +281,8 @@ public struct LaterCopy: Sendable {
                 ? pick("Stopped watching \(place): Superdive needs Screen Recording. Allow it in Setup.", "Jälgimine lõppes: Superdive vajab ekraani salvestamise luba. Anna see aknas Setup.")
                 : pick("macOS doesn't let Superdive see your Downloads folder. Allow it in System Settings › Privacy & Security › Files and Folders.",
                        "macOS ei luba Superdive'il allalaadimiste kausta näha. Luba see: System Settings › Privacy & Security › Files and Folders.")
+        case .appHidden:
+            return pick("Stopped watching: that app is hidden from Superdive now.", "Jälgimine lõppes: see rakendus on nüüd Superdive'i eest peidetud.")
         case .expired:
             let hours = max(1, Int((watch.until.timeIntervalSince(watch.startedAt) / 3600).rounded()))
             return pick("Stopped watching \(place) after \(self.hours(hours)). It hasn't happened: \(echoed(watch.condition)).",
@@ -307,6 +311,8 @@ public struct LaterCopy: Sendable {
         case .tooMany: pick("Superdive watches \(LaterBook.maxWatches) things at most. Say “stop watching”, or stop one in the menu bar.",
                             "Superdive jälgib korraga kuni \(LaterBook.maxWatches) asja. Ütle „lõpeta jälgimine“ või lõpeta mõni menüüribal.")
         case .sensitive(let app): pick("Superdive doesn't watch \(app): it is on the list of sensitive apps.", "Superdive ei jälgi rakendust \(app): see on tundlike rakenduste nimekirjas.")
+        case .hidden: pick("That app is hidden from Superdive, so it can't watch it. You can change that in Settings › Hidden apps.",
+                           "See rakendus on Superdive'i eest peidetud, seega ei saa seda jälgida. Muuda seda: Settings › Hidden apps.")
         case .minimized(let app): pick("\(app)'s window is minimized, so Superdive can't see it. Open it, then ask again.",
                                        "Aken (\(app)) on minimeeritud, seega Superdive ei näe seda. Ava see ja küsi uuesti.")
         case .noWindow(let app?): pick("\(app) has no window to watch.", "Rakendusel \(app) pole akent, mida jälgida.")

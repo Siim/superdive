@@ -31,6 +31,8 @@ protocol WindowSystem: Sendable {
     func frontWindows(_ count: Int) async -> [DeskWindow]
     /// The window of a running app that "Safari" means: its main one. Nil when it isn't running or has none here.
     func window(ofAppNamed name: String) async -> DeskWindow?
+    /// The app `name` means when the user hides it from Superdive: `window(ofAppNamed:)` doesn't find that one.
+    func hiddenApp(named name: String) async -> HiddenApp?
     /// Opens the app, or brings a window of the running one here, as a click in the Dock does. False: no such app.
     func open(_ name: String, activate: Bool) async throws -> Bool
     /// Nil once the window is gone.
@@ -96,6 +98,11 @@ final class LiveWindowSystem: WindowSystem, Sendable {
             let window = (main + all).first { AX.bool(reader.attribute($0, AX.minimized)) != true } ?? all.first
             return window.map { DeskWindow(element: $0, pid: app.pid, app: app.name) }
         }
+    }
+
+    func hiddenApp(named name: String) async -> HiddenApp? {
+        guard HiddenApps.shared.isActive, let app = apps.resolve(named: name) else { return nil }
+        return HiddenApps.shared.app(for: app.bundleID)
     }
 
     /// The app's real windows: no sheets, palettes or dialogs. An app that draws its own may not say what they are.

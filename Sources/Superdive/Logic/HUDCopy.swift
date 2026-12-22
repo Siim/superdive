@@ -75,6 +75,7 @@ enum HUDCopy {
         case .secret: "This holds sensitive data, so it needs a click."
         case .call: "Calling someone needs a click."
         case .askedForYou: "This task wasn't started by you just now, so it needs a click."
+        case .hiddenApp: "Showing Superdive a hidden app needs a click."
         }
     }
 
@@ -137,6 +138,16 @@ enum HUDCopy {
     static func showApp(_ app: String) -> String {
         "Show \(app)"
     }
+
+    /// Card question when a task needs an app the user hides from Superdive (`ActionGuard.allowHidden`).
+    static func allowHiddenTitle(app: String, inTheWay: Bool) -> String {
+        inTheWay ? "\(app) is in the way, and it is hidden from Superdive. Allow it for this task?"
+            : "\(app) is hidden from Superdive. Allow it for this task?"
+    }
+
+    /// Card question for "stop hiding Signal".
+    static func showAgainTitle(app: String) -> String { "Show \(app) to Superdive again?" }
+    static func showAgainDetail(app: String) -> String { "Superdive can see \(app) and act in it, in every task." }
 
     /// Bring-forward card question (`ActionGuard.allowForeground`).
     static func bringForwardTitle(app: String, reason: String) -> String {
