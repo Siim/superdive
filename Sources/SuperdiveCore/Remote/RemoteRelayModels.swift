@@ -13,20 +13,39 @@ public struct RemoteRelaySettings: Codable, Equatable, Sendable {
     public var port: UInt16 = Self.defaultPort
     public var serverURL: String = ""
     public var label: String = ""
-    public var allowRemoteApproval: Bool = true
+    /// Whether a paired phone may press a review card's approve button. Off until the user turns it on: the phone sees one
+    /// line of the card, not the screen.
+    public var allowRemoteApproval: Bool = false
 
     public init(
         enabled: Bool = false,
         port: UInt16 = Self.defaultPort,
         serverURL: String = "",
         label: String = "",
-        allowRemoteApproval: Bool = true
+        allowRemoteApproval: Bool = false
     ) {
         self.enabled = enabled
         self.port = port
         self.serverURL = serverURL
         self.label = label
         self.allowRemoteApproval = allowRemoteApproval
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, port, serverURL, label, allowRemoteApproval
+        /// Written since approval is off by default. Without it, a saved `true` is the old default, which was written with
+        /// every other setting whether or not the user ever looked at it, so it doesn't count as their choice.
+        case approvalIsAChoice
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var saved = encoder.container(keyedBy: CodingKeys.self)
+        try saved.encode(enabled, forKey: .enabled)
+        try saved.encode(port, forKey: .port)
+        try saved.encode(serverURL, forKey: .serverURL)
+        try saved.encode(label, forKey: .label)
+        try saved.encode(allowRemoteApproval, forKey: .allowRemoteApproval)
+        try saved.encode(true, forKey: .approvalIsAChoice)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -45,7 +64,7 @@ public struct RemoteRelaySettings: Codable, Equatable, Sendable {
             label = value
         }
         if let value = try saved.decodeIfPresent(Bool.self, forKey: .allowRemoteApproval) {
-            allowRemoteApproval = value
+            allowRemoteApproval = try value && saved.decodeIfPresent(Bool.self, forKey: .approvalIsAChoice) == true
         }
     }
 

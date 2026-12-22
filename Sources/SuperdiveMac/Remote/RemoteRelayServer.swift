@@ -348,7 +348,7 @@ public struct RemoteRelayHandlers: Sendable {
         status: @escaping @Sendable () async -> RemoteMacStatus,
         command: @escaping @Sendable (RemoteCommandRequest) async -> RemoteCommandResponse,
         control: @escaping @Sendable (RemoteControlAction) async -> RemoteMacStatus,
-        allowRemoteApproval: @escaping @Sendable () async -> Bool = { true }
+        allowRemoteApproval: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.status = status
         self.command = command
@@ -743,7 +743,7 @@ public actor RemoteRelayServer {
         if controlRequest.action == .approve {
             let allowed = await handlers.allowRemoteApproval()
             if !allowed {
-                return .error("Remote approval is disabled in Mac Settings.", statusCode: 403)
+                return .error("Approving from the phone is off. Turn it on in Superdive's Settings on your Mac, under CarPlay & iPhone Remote.", statusCode: 403)
             }
         }
         let status = await handlers.control(controlRequest.action)
