@@ -5,8 +5,9 @@ import SuperdiveCore
 import Synchronization
 
 /// What the computer plays (every app but Superdive and the ones the user hides), captured with ScreenCaptureKit, as
-/// 16 kHz mono Int16 40 ms chunks. Needs Screen Recording permission. The video side is a 2×2 px, 1 fps stream that is
-/// ignored.
+/// 16 kHz mono Int16 40 ms chunks. What is heard goes to every task of the next minutes, so an app that the user lets one
+/// task see still isn't heard (`HiddenApps.outsideTask`). Needs Screen Recording permission. The video side is a 2×2 px,
+/// 1 fps stream that is ignored.
 public actor SystemAudioSource: AudioCaptureSource {
     private var stream: SCStream?
     private var output: SystemAudioOutput?
@@ -17,7 +18,7 @@ public actor SystemAudioSource: AudioCaptureSource {
 
     public init(excludesOwnAudio: Bool = true, hidden: HiddenApps = .shared) {
         self.excludesOwnAudio = excludesOwnAudio
-        self.hidden = hidden
+        self.hidden = hidden.outsideTask
     }
 
     public func start() async throws -> AudioCapture {
@@ -114,7 +115,7 @@ final class SystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate, Senda
 
     init(pipeline: AudioPipeline, hidden: HiddenApps, leftOut: LeftOutApps, refilter: @escaping @Sendable () -> Void) {
         self.pipeline = pipeline
-        self.hidden = hidden
+        self.hidden = hidden.outsideTask
         self.refilter = refilter
         gate = Mutex(HiddenSoundGate(leftOut: leftOut))
     }

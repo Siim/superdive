@@ -93,17 +93,38 @@ public final class InstalledApps: AppCatalog, Sendable {
         return withoutHidden(snapshot)?.names ?? snapshot.names
     }
 
+    /// The names for whatever isn't the running task, such as the voice service's hints, which stay with an open
+    /// microphone after it: also without an app that only that task may see (`HiddenApps.outsideTask`).
+    public var outsideTask: any AppCatalog { OutsideTask(apps: self) }
+
+    private struct OutsideTask: AppCatalog {
+        let apps: InstalledApps
+
+        func appNames() async -> [String] {
+            let names = await apps.appNames()
+            // Nothing is allowed, which is most of the time.
+            guard apps.hidden.hiddenNow != apps.hidden.apps else { return names }
+            let left = InstalledApps.names(hiddenBy: apps.hidden.outsideTask)
+            return names.filter { !left.contains($0.lowercased()) }
+        }
+    }
+
     /// `snapshot` without the hidden apps, made once for each scan and each change of the list. Nil with nothing hidden.
     private func withoutHidden(_ snapshot: Cache) -> Shown? {
         guard hidden.isActive else { return nil }
         let revision = hidden.revision
         if let kept = shown.withLock({ $0 }), kept.at == snapshot.at, kept.revision == revision { return kept }
-        let running = Self.runningRegularApps().filter { hidden.hides(pid: $0.processIdentifier) }.compactMap(\.localizedName)
-        let left = Set((hidden.hiddenNow.flatMap(Self.names(of:)) + running).map { $0.lowercased() })
+        let left = Self.names(hiddenBy: hidden)
         let names = snapshot.names.filter { !left.contains($0.lowercased()) }
         let made = Shown(at: snapshot.at, revision: revision, names: names, searchIndex: AppSearchIndex(names: names))
         shown.withLock { $0 = made }
         return made
+    }
+
+    /// Every name, in lower case, that an app in `hidden` may be listed by.
+    private static func names(hiddenBy hidden: HiddenApps) -> Set<String> {
+        let running = runningRegularApps().filter { hidden.hides(pid: $0.processIdentifier) }.compactMap(\.localizedName)
+        return Set((hidden.hiddenNow.flatMap(names(of:)) + running).map { $0.lowercased() })
     }
 
     /// What `app` may be listed as while it doesn't run: the name it was hidden by, and its file's.

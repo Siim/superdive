@@ -65,6 +65,29 @@ private let onePassword = HiddenApp(bundleID: "com.1password.1password", name: "
         #expect(hidden.hides(signal.bundleID))
     }
 
+    /// A yes is for one task. What goes on beside it or after it (computer audio, watches, agents, the phone) goes by the
+    /// user's list alone, and notices nothing.
+    @Test func anAllowanceIsForTheTaskOnly() {
+        let hidden = HiddenApps([signal], ownersOf: { $0 == 7 ? [signal.bundleID] : [] })
+        let outside = hidden.outsideTask
+        let revision = outside.revision
+        hidden.allow(signal)
+        #expect(!hidden.isActive && !hidden.hides(signal.bundleID))
+        #expect(outside.isActive && outside.hides(signal.bundleID))
+        #expect(outside.hiddenNow == [signal])
+        #expect(outside.ownersOf?(7) == [signal.bundleID])
+        #expect(outside.revision == revision, "no new sound filter for it")
+        hidden.endAllowances()
+        #expect(outside.revision == revision)
+        // It follows the list itself.
+        hidden.set([signal, onePassword])
+        #expect(outside.apps == [signal, onePassword])
+        hidden.set([])
+        #expect(!outside.isActive)
+        #expect(outside.outsideTask === outside)
+        #expect(HiddenApps([signal]).outsideTask.hides(signal.bundleID))
+    }
+
     @Test func aHiddenAppInFrontHasNoName() {
         let hidden = HiddenApps([signal])
         let front = AppInfo(name: "Signal", bundleID: signal.bundleID, pid: 7)

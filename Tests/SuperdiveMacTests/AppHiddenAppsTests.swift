@@ -9,6 +9,8 @@ import struct SuperdiveCore.HiddenAppInTheWay
 import class SuperdiveCore.HiddenApps
 import enum SuperdiveCore.HiddenAppsCommand
 import enum SuperdiveCore.PilotEvent
+import struct SuperdiveCore.RemoteMacStatus
+import struct SuperdiveCore.RemotePendingReview
 import struct SuperdiveCore.PilotSettings
 import struct SuperdiveCore.Step
 
@@ -65,10 +67,74 @@ private let onePassword = HiddenApp(bundleID: "com.1password.1password", name: "
         #expect(answer("which apps are hidden from Superdive") == .reply("No apps are hidden from Superdive."))
     }
 
+    /// Read aloud, an answer goes to the voice service. That has heard the names in a spoken sentence, and no others.
+    @Test func aNameIsReadAloudOnlyWhenItWasSaid() throws {
+        for (sentence, whenSaid) in [("hide Signal from Superdive", true), ("peida Signal Superdive'i eest", true),
+                                     ("stop hiding Signal", true), ("lõpeta Signali peitmine", true),
+                                     ("hide this app from Superdive", false), ("peida see rakendus Superdive'i eest", false)] {
+            let command = try #require(HiddenAppsCommand.parse(sentence), "\(sentence)")
+            #expect(command.mayReadAnswerAloud(saidAloud: true) == whenSaid, "\(sentence)")
+            #expect(!command.mayReadAnswerAloud(saidAloud: false), "\(sentence)")
+        }
+    }
+
     @Test func superdiveItselfIsNotOnTheList() {
         let itself = HiddenApp(bundleID: "com.haugas.superdive", name: "Superdive")
         #expect(answer("hide this app from Superdive", front: itself)
             == .reply("Superdive already leaves its own windows out of what it looks at."))
+    }
+}
+
+/// What the paired phone gets over the local network.
+@Suite struct HiddenAppsOnThePhoneTests {
+    private func sent(_ status: RemoteMacStatus, hiding hidden: [HiddenApp] = [signal, whatsApp], showed: Bool = false) -> RemoteMacStatus {
+        status.leavingOut(hidden, showedHiddenApp: showed)
+    }
+
+    @Test func theAppInFrontHasNoNameWhenItIsHidden() {
+        #expect(sent(RemoteMacStatus(frontmostApp: "Signal")).frontmostApp == nil)
+        #expect(sent(RemoteMacStatus(frontmostApp: "\u{200E}WhatsApp")).frontmostApp == nil, "it starts its name with an invisible mark")
+        #expect(sent(RemoteMacStatus(frontmostApp: "Notes")).frontmostApp == "Notes")
+        #expect(sent(RemoteMacStatus(frontmostApp: "Signal"), hiding: []).frontmostApp == "Signal")
+    }
+
+    /// Superdive's own sentences name hidden apps to the user at the Mac.
+    @Test(arguments: [
+        ("Signal is in the way, and it is hidden from Superdive.", "A hidden app is in the way, and it is hidden from Superdive."),
+        ("Hidden from Superdive: Signal, WhatsApp.", "Hidden from Superdive: a hidden app, a hidden app."),
+        ("Superdive ei näe Signalit.", "Superdive ei näe a hidden app."),
+        ("Your call has no signal, and Signals is a book.", "Your call has no signal, and a hidden app is a book."),
+        ("MySignal is another app.", "MySignal is another app."),
+        ("Done.", "Done."),
+    ])
+    func noSentenceNamesOne(text: String, expected: String) {
+        let status = RemoteMacStatus(activeRequest: "open Signal", lastReply: text, lastError: text,
+                                     pendingReview: RemotePendingReview(summary: text, app: "Signal", warning: text))
+        let phone = sent(status)
+        #expect(phone.lastReply == expected)
+        #expect(phone.lastError == expected)
+        #expect(phone.pendingReview?.summary == expected)
+        #expect(phone.pendingReview?.warning == expected)
+        #expect(phone.pendingReview?.app == nil)
+        #expect(phone.activeRequest == "open Signal", "the user's own words")
+        #expect(sent(status, hiding: []) == status)
+    }
+
+    /// An answer read out of a hidden app has more in it than a name.
+    @Test func theAnswerOfATaskLetSeeOneStaysOnTheMac() {
+        let phone = sent(RemoteMacStatus(lastReply: "Anna: see you at six", lastError: nil), showed: true)
+        #expect(phone.lastReply == RemoteMacStatus.answerStays)
+        #expect(phone.lastError == nil)
+        #expect(sent(RemoteMacStatus(lastError: "No message from Anna"), showed: true).lastError == RemoteMacStatus.answerStays)
+        #expect(sent(RemoteMacStatus(), showed: true).lastReply == nil, "nothing to say yet")
+    }
+
+    @Test func theStatusIsMadeWithoutTheAppALastStepOpened() throws {
+        let model = try AppSource("Sources/Superdive/AppModel.swift")
+        let body = try #require(model.body(of: "func buildRemoteMacStatus() -> RemoteMacStatus"))
+        let code = body.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+        #expect(!code.contains("hud.appName"))
+        #expect(code.contains("leavingOut(settings.app.hiddenApps, showedHiddenApp: session.showedHiddenApp)"))
     }
 }
 
@@ -248,6 +314,13 @@ private struct NoSecrets: SecretStore {
         rig.controller.submit("Peida Calculator Superdive'i eest")
         #expect(await Starved.eventually { rig.events.replies.last == "Calculator on juba Superdive'i eest peidetud." })
         #expect(rig.settings.app.hiddenApps.count == 1)
+    }
+
+    /// The hints an open microphone gave the voice service have the name in them, and go out again with each connection.
+    @Test func hidingAnAppRenewsTheVoiceServicesHints() throws {
+        let session = try AppSource("Sources/Superdive/Session/LiveSessionController.swift")
+        let body = try #require(session.body(of: "func syncHiddenApps()"))
+        #expect(body.contains("listener.wordsChanged()"))
     }
 
     @Test func aCorrectionDuringATaskAndTheOpenMicTakeThem() {
