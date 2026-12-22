@@ -119,6 +119,30 @@ private struct Rig {
         #expect(recap?.outcome == Pilot.doneReading)
     }
 
+    /// For "do this every morning": whose words may go into a schedule. A task it doesn't know is never one of them.
+    @Test func itSaysWhichTasksKeepToThemselves() async {
+        let rig = Rig([[.end(reply: "Bold.")]]) { _ in MacOutcome(said: Self.agenda) }
+        #expect(await rig.pilot.keepsToItself(1) == nil)
+        _ = await rig.pilot.run("set the volume to 30 percent", task: 1, origin: .typed)
+        #expect(await rig.pilot.keepsToItself(1) == false)
+        _ = await rig.pilot.run("what's on my calendar today", task: 2, origin: .typed)
+        #expect(await rig.pilot.keepsToItself(2) == true)
+        #expect(await rig.pilot.keepsToItself(1) == nil, "only the last one")
+        // A coding agent's isn't the user's, and leaves theirs as it was.
+        _ = await rig.pilot.run("set the volume to 30 percent", task: 3, origin: .agent)
+        #expect(await rig.pilot.keepsToItself(3) == nil)
+        #expect(await rig.pilot.keepsToItself(2) == true)
+        rig.front(AppInfo(name: "1Password", bundleID: passwords, pid: 11))
+        _ = await rig.pilot.run("select everything and then bold it", task: 4, origin: .typed)
+        #expect(await rig.pilot.keepsToItself(4) == true)
+        rig.front(notesApp)
+        _ = await rig.pilot.run("remember that I work on Fridays", task: 5, origin: .typed)
+        #expect(await rig.pilot.keepsToItself(5) == nil, "what Superdive remembers is nothing to do again")
+        _ = await rig.pilot.run("set the volume to 30 percent", task: 6, origin: .typed)
+        await rig.pilot.forgetRecentTasks()
+        #expect(await rig.pilot.keepsToItself(6) == nil)
+    }
+
     /// The Brain read it for its own task: its session, which knows it, ends with that task, and no steps are saved.
     @Test func whatTheBrainReadInTheCalendarEndsWithItsSession() async {
         let rig = Rig([

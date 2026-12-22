@@ -63,6 +63,11 @@ private final class LaterRig {
     var told: [String] = []
     /// What went to the voice.
     var said: [String] = []
+    /// What was said of how a task ended.
+    var saidOfEnds: [String] = []
+    var stops = 0
+    /// What the session knows of the user's last task.
+    var last: LastTask?
     let isLocked = Mutex(false)
     let folder = Folder()
     let blind = Blind()
@@ -100,6 +105,9 @@ private final class LaterRig {
         }
         ports.hasTask = { [self] in hasTask }
         ports.tasksStarted = { [self] in tasks }
+        ports.stopTask = { [self] in stops += 1 }
+        ports.lastTask = { [self] in last }
+        ports.sayEnd = { [self] in saidOfEnds.append($0) }
         ports.tell = { [self] in told.append($0) }
         ports.say = { [self] in said.append($0) }
         ports.isLocked = { [weak self] in self?.isLocked.withLock { $0 } ?? false }
@@ -303,6 +311,103 @@ private final class BusyWindow: WatchEyes {
         rig.set(start + 86400)
         await rig.pass(30)
         #expect(rig.submitted.isEmpty)
+    }
+
+    /// "Tee ära" asks for it to be done.
+    @Test(arguments: ["tee ära", "Tee see ära!", "tee kohe ära", "käivita kohe ära", "tee aruanne ära"])
+    func getItDoneStartsIt(word: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("20 minuti pärast saada aruanne Karinile")
+        rig.set(start + 1200)
+        rig.center.tick()
+        #expect(await rig.ask(word) == "")
+        #expect(await rig.until { rig.submitted == ["saada aruanne Karinile"] }, "\(rig.told)")
+        #expect(rig.told.isEmpty)
+    }
+
+    /// Called by its name, it is still only this time that is left out.
+    @Test(arguments: ["skip the weekly report", "skip the report", "Don't do the report.", "don't do my weekly report", "stop the weekly report", "stop the Friday report", "no, skip the report", "skip the report this time", "skip today's report", "not today, skip the weekly report",
+                      "cancel the report for today", "Superdive, skip the weekly report", "skip the schedule", "stop doing the report"])
+    func skippedByItsNameItComesUpAgain(sentence: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every Friday at four, do my weekly report")
+        rig.set(Self.at(25, 16))
+        rig.center.tick()
+        #expect(await rig.ask(sentence) == "", "\(sentence)")
+        #expect(rig.told == ["Skipped. Next: Friday, 1 January at 16:00."] && rig.said == rig.told, "\(sentence): \(rig.told)")
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && rig.center.book.schedules.count == 1)
+    }
+
+    @Test(arguments: ["jäta nädalaaruanne vahele", "ära tee nädala aruannet", "jäta aruanne ära", "ära seda aruannet tee", "aruannet pole vaja", "peata aruanne", "jäta reedene aruanne vahele"])
+    func skippedByItsEstonianNameToo(sentence: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("igal reedel kell neli tee nädala aruanne")
+        rig.set(Self.at(25, 16))
+        rig.center.tick()
+        #expect(await rig.ask(sentence) == "", "\(sentence)")
+        #expect(rig.told == ["Jäi vahele. Järgmine: reedel, 1. jaanuaril kell 16:00."], "\(sentence): \(rig.told)")
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && rig.center.book.schedules.count == 1)
+    }
+
+    /// "Later" and "now" with its name.
+    @Test func putOffAndStartedByItsName() async {
+        for (sentence, told, started) in [("do the report later", ["Put off until 14:30."], false), ("send the report in an hour", ["Put off until 15:20."], false),
+                                          ("start the report now", [], true), ("send the report now", [], true), ("don't send the report now", ["Put off until 14:30."], false)] {
+            let rig = LaterRig()
+            await rig.launch()
+            _ = await rig.ask("in 20 minutes send the report")
+            rig.set(start + 1200)
+            rig.center.tick()
+            #expect(await rig.ask(sentence) == "", "\(sentence)")
+            #expect(rig.told == told, "\(sentence): \(rig.told)")
+            #expect(started ? await rig.until { rig.submitted == ["send the report"] } : rig.center.book.schedules.count == 1, "\(sentence)")
+        }
+    }
+
+    /// Only these take it away for good, and it says that they do.
+    @Test(arguments: ["cancel the weekly report", "delete the weekly report", "remove the Friday report", "delete the report", "cancel this schedule", "stop doing my weekly report every Friday", "don't do the report every Friday any more"])
+    func deletedByItsNameItIsGone(sentence: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every Friday at four, do my weekly report")
+        rig.set(Self.at(25, 16))
+        rig.center.tick()
+        #expect(await rig.ask(sentence) == "Cancelled: Weekly report.", "\(sentence)")
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && rig.center.book.schedules.isEmpty && !rig.center.isAboutToStart)
+    }
+
+    /// What names something else is a request of its own, and the countdown comes back after it.
+    @Test(arguments: ["skip this song", "skip the intro", "open Mail", "read me the report from Anna", "skip the monthly budget", "stop the music", "don't send the invoice", "what's in the report", "is the report ready?", "delete the report from Finder"])
+    func anotherNameIsNoAnswer(sentence: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("every Friday at four, do my weekly report")
+        rig.set(Self.at(25, 16))
+        rig.center.tick()
+        #expect(await rig.ask(sentence) == nil, "\(sentence)")
+        #expect(rig.told.isEmpty && rig.center.isAboutToStart && rig.center.book.schedules.count == 1)
+    }
+
+    /// The verb of the schedule is no answer by itself: "don't stop the music" is a no to one that would stop it. "Stop the
+    /// music" wants what it is about to do: now, and once.
+    @Test func theVerbOfTheScheduleIsPartOfItsName() async {
+        for (sentence, told, submitted) in [("don't stop the music", ["Skipped. Next: tomorrow at 22:00."], []), ("stop the music", [], ["stop the music"])] {
+            let rig = LaterRig()
+            await rig.launch()
+            _ = await rig.ask("every night at ten stop the music")
+            rig.set(Self.at(22, 22))
+            rig.center.tick()
+            #expect(await rig.ask(sentence) == "", "\(sentence)")
+            #expect(rig.told == told, "\(sentence): \(rig.told)")
+            #expect(await rig.until { !rig.center.isAboutToStart })
+            #expect(rig.submitted == submitted, "\(sentence)")
+        }
     }
 
     /// "Wait" and "not now" are later, and not never: it counts down again in ten minutes, once.
@@ -800,6 +905,217 @@ private final class BusyWindow: WatchEyes {
         #expect(await rig.ask("start all schedules") == "All 2 schedules are on.")
         #expect(await rig.ask("cancel the Friday report") == "Cancelled: Weekly report.")
         #expect(rig.center.book.schedules.map(\.request) == ["ava Kalender"])
+    }
+
+    /// While the report is being done, "stop" with its name is for this one. The next ones come.
+    @Test func stoppedByItsNameWhileItRunsItComesUpAgain() async {
+        for (sentence, stops) in [("stop the weekly report", 1), ("skip the report", 1), ("stop", 0), ("don't send it to Anna", 0), ("don't use the weekly report from Anna", 0)] {
+            let rig = LaterRig()
+            await rig.launch()
+            _ = await rig.ask("every Friday at four, do my weekly report")
+            rig.set(Self.at(25, 16))
+            await rig.pass(11)
+            #expect(await rig.until { rig.submitted.count == 1 })
+            #expect(await rig.ask(sentence) == (stops == 1 ? "" : nil), "\(sentence)")
+            #expect(rig.stops == stops && rig.center.book.schedules.count == 1, "\(sentence)")
+        }
+    }
+
+    /// Cancelled just as it starts, it doesn't start, also a one-time one that has left the book already.
+    @Test(arguments: ["every weekday at 9 do the report", "tomorrow at 9 do the report"])
+    func cancelledJustAsItStartsItDoesNotStart(asked: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask(asked)
+        rig.set(Self.at(23, 9))
+        rig.center.tick()
+        rig.center.startNow()
+        let answer = rig.center.take("cancel the report", origin: .typed, taskRunning: false)
+        #expect(await answer?() == "Cancelled: Report.")
+        #expect(await rig.until { !rig.center.isAboutToStart })
+        await rig.pass(30)
+        #expect(rig.submitted.isEmpty && rig.center.book.schedules.isEmpty && rig.center.book.started == nil)
+    }
+
+    // MARK: What was done before
+
+    /// Said back, so the user hears what was understood, and done in its own words.
+    @Test(arguments: [
+        ("do this every day at nine", "Every day at 09:00: open Numbers and update the sales sheet. Next: tomorrow at 09:00.", "open Numbers and update the sales sheet"),
+        ("do it again in an hour", "Today at 15:00: open Numbers and update the sales sheet.", "open Numbers and update the sales sheet"),
+        ("do the same thing every Friday and send it to Anna", "Every Friday at 09:00: open Numbers and update the sales sheet and send it to Anna. Next: Friday, 25 December at 09:00.", "open Numbers and update the sales sheet and send it to Anna"),
+        ("tee sama homme kell üheksa", "Homme kell 09:00: open Numbers and update the sales sheet.", "open Numbers and update the sales sheet"),
+    ])
+    func theLastTaskIsWhatIsDoneAgain(asked: String, reply: String, request: String) async {
+        // It ended a while ago, still runs, or came with a "please".
+        for last in [LastTask(request: "open Numbers and update the sales sheet", ago: 590), LastTask(request: "open Numbers and update the sales sheet"), LastTask(request: "Please open Numbers and update the sales sheet.", ago: 3),
+                     LastTask(request: "and open Numbers and update the sales sheet", isContinuation: true, ago: 3)] {
+            let rig = LaterRig()
+            await rig.launch()
+            rig.last = last
+            #expect(await rig.ask(asked) == reply, "\(last)")
+            #expect(rig.center.book.schedules.map(\.request) == [request])
+        }
+    }
+
+    /// Too long ago, nothing yet, private, or no sentence of its own: it says what to say, and schedules nothing.
+    @Test(arguments: [nil, LastTask(request: "open Mail", ago: 601), LastTask(request: "what's on my calendar", ago: 5, staysInTask: true), LastTask(request: "open Signal", staysInTask: true), LastTask(request: "send it to Anna", ago: 5),
+                      LastTask(request: "only the unread ones", isContinuation: true, ago: 5), LastTask(request: "", ago: 5)])
+    func whatItCannotTellIsNotScheduled(last: LastTask?) async {
+        let rig = LaterRig()
+        await rig.launch()
+        rig.last = last
+        #expect(await rig.ask("do this every morning at nine") == "Superdive can't tell what to do then: say it in full, like “every weekday at 9 open Calendar”.")
+        #expect(await rig.ask("tee seda iga päev") == "Superdive ei tea, mida siis teha: ütle see välja, näiteks „igal tööpäeval kell 9 ava Kalender“.")
+        #expect(await rig.ask("when the build is done, do the same thing")?.hasPrefix("Superdive can't tell") == true)
+        #expect(rig.center.book.isEmpty && rig.askedForNotifications == 0)
+    }
+
+    /// "Do the same on Fridays" after another schedule is that one again, until a newer task.
+    @Test func afterAnotherScheduleItIsThatOne() async {
+        let rig = LaterRig()
+        await rig.launch()
+        rig.last = LastTask(request: "open Numbers", ago: 60)
+        _ = await rig.ask("every weekday at 9 open Calendar")
+        rig.set(rig.now + 30)
+        rig.last?.ago = 90
+        #expect(await rig.ask("do the same every Saturday at ten")?.hasPrefix("Every Saturday at 10:00: open Calendar.") == true)
+        rig.set(rig.now + 30)
+        rig.last?.ago = 5
+        #expect(await rig.ask("do the same every Sunday at ten")?.hasPrefix("Every Sunday at 10:00: open Numbers.") == true)
+        rig.last?.ago = nil
+        #expect(await rig.ask("do the same every Monday at ten")?.hasPrefix("Every Monday at 10:00: open Numbers.") == true)
+    }
+
+    /// What followed a watch had its "it" from what happened then.
+    @Test func whatFollowedAWatchIsNotRepeated() async {
+        let rig = LaterRig()
+        rig.front = AppInfo(name: "Safari", bundleID: "com.apple.Safari", pid: 8)
+        rig.folder.list.withLock { $0 = [Self.file("film.mp4.crdownload", at: start)] }
+        await rig.launch()
+        _ = await rig.ask("when the download finishes, open it")
+        #expect(await rig.until { rig.folder.looks.withLock { $0 } > 2 })
+        rig.folder.list.withLock { $0 = [Self.file("film.mp4", at: start)] }
+        #expect(await rig.until { !rig.posted.isEmpty })
+        await rig.pass(12)
+        #expect(await rig.until { rig.submitted.count == 1 })
+        rig.last = LastTask(request: rig.submitted[0], ago: 5)
+        #expect(await rig.ask("do this every morning at nine")?.hasPrefix("Superdive can't tell") == true)
+        #expect(rig.center.book.schedules.isEmpty)
+    }
+
+    @Test func whatFollowsAWatchCanBeTheLastTask() async {
+        let rig = LaterRig()
+        await rig.launch()
+        rig.last = LastTask(request: "open the log", ago: 5)
+        #expect(await rig.ask("when the build is done, do the same thing") == "Watching Xcode until the build is done, for 2 hours at most. Then: open the log.")
+        #expect(await rig.ask("when the export is done, send it to Anna")?.hasSuffix("Then: send it to Anna.") == true, "that is the export")
+    }
+
+    // MARK: When its own task is done
+
+    /// No window is watched for it: the task's own end is told, once.
+    @Test(arguments: [("tell me when it's done", "I'll tell you when it's done.", "Done."), ("let me know when you're finished", "I'll tell you when it's done.", "Done."), ("ütle mulle, kui see on valmis", "Ütlen sulle, kui see on valmis.", "Tehtud.")])
+    func theEndOfTheTaskIsTold(asked: String, reply: String, told: String) async {
+        let rig = LaterRig()
+        await rig.launch()
+        (rig.tasks, rig.hasTask) = (1, true)
+        #expect(await rig.ask(asked) == reply)
+        #expect(rig.center.book.isEmpty && !rig.center.looksAtScreen && rig.askedForNotifications == 1)
+        rig.isAway = true
+        rig.center.apply(.state(.acting))
+        #expect(rig.posted.isEmpty && rig.saidOfEnds.isEmpty)
+        rig.finish(.done(nil))
+        #expect(rig.saidOfEnds == [told])
+        #expect(await rig.until { rig.posted.map(\.text) == [told] })
+        (rig.tasks, rig.hasTask) = (2, true)
+        rig.finish(.done(nil))
+        await rig.pass(1)
+        #expect(rig.posted.count == 1 && rig.saidOfEnds.count == 1 && rig.center.book.records.isEmpty)
+    }
+
+    /// The HUD shows it to a user who is there. An end without a reply has words all the same, but not after the user's own Stop,
+    /// and not to a locked Mac.
+    @Test func howItIsToldFollowsHowItEnded() async {
+        for (outcome, isAway, isLocked, posted, said) in [
+            (Outcome.done("Sent to Anna."), false, false, [String](), ["Sent to Anna."]), (.failed("Couldn't find the file."), false, false, [], ["Couldn't find the file."]),
+            (.failed("Couldn't find the file."), true, false, ["Couldn't find the file."], ["Couldn't find the file."]), (.stopped("Stopped."), false, false, [], []), (.done("Sent to Anna."), true, true, ["Sent to Anna."], []),
+        ] {
+            let rig = LaterRig()
+            await rig.launch()
+            (rig.tasks, rig.hasTask) = (1, true)
+            _ = await rig.ask("tell me when it's done")
+            rig.isAway = isAway
+            rig.isLocked.withLock { $0 = isLocked }
+            rig.finish(outcome)
+            #expect(await rig.until { rig.posted.map(\.text) == posted }, "\(outcome)")
+            #expect(rig.saidOfEnds == said, "\(outcome)")
+        }
+    }
+
+    @Test func withoutNotificationsTheHUDSaysThatItIsDone() async {
+        let rig = LaterRig()
+        rig.takesNotifications = false
+        await rig.launch()
+        (rig.tasks, rig.hasTask) = (1, true)
+        _ = await rig.ask("tell me when it's done")
+        rig.isAway = true
+        rig.finish(.done("All sorted."))
+        #expect(await rig.until { rig.told == ["All sorted."] })
+    }
+
+    @Test func aReminderForTheEndOfTheTaskIsToldWithIt() async {
+        let rig = LaterRig()
+        await rig.launch()
+        (rig.tasks, rig.hasTask) = (1, true)
+        #expect(await rig.ask("remind me when it's done to call my mum") == "I'll tell you when it's done. Reminder: call your mum.")
+        rig.finish(.done("Sent."))
+        #expect(await rig.until { rig.posted.map(\.text) == ["Sent. Reminder: call your mum."] }, "also to a user who is there")
+        #expect(rig.saidOfEnds == ["Sent. Reminder: call your mum."])
+    }
+
+    /// Another task took its place: that one's end isn't what was asked about.
+    @Test func theEndOfAnotherTaskIsNotTold() async {
+        let rig = LaterRig()
+        await rig.launch()
+        (rig.tasks, rig.hasTask) = (1, true)
+        _ = await rig.ask("tell me when it's done")
+        rig.isAway = true
+        rig.tasks = 2
+        rig.finish(.done("Something else."))
+        await rig.pass(1)
+        #expect(rig.posted.isEmpty && rig.saidOfEnds.isEmpty)
+    }
+
+    /// A schedule's own task tells a user who is away anyway: not twice.
+    @Test func theEndOfAScheduledTaskIsToldOnce() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.set(start + 1200)
+        await rig.pass(11)
+        #expect(await rig.until { rig.submitted.count == 1 })
+        #expect(await rig.ask("let me know when it's done") == "I'll tell you when it's done.")
+        rig.isAway = true
+        rig.finish(.done("It passed."))
+        #expect(await rig.until { !rig.posted.isEmpty })
+        await rig.pass(1)
+        #expect(rig.posted.map(\.text) == ["It passed."] && rig.saidOfEnds == ["It passed."])
+    }
+
+    /// The copy of Superdive without the schedules still tells of its own task. A coding agent can't ask for it.
+    @Test func anyCopyTellsOfItsOwnTask() async {
+        let rig = LaterRig()
+        rig.center.standBy()
+        (rig.tasks, rig.hasTask) = (1, true)
+        #expect(await rig.ask("tell me when it's done") == "I'll tell you when it's done.")
+        rig.finish(.done(nil))
+        #expect(rig.saidOfEnds == ["Done."])
+        #expect(await rig.ask("do this every morning at nine")?.hasPrefix("Another copy of Superdive") == true)
+        (rig.tasks, rig.hasTask) = (2, true)
+        #expect(await rig.ask("tell me when it's done", origin: .agent) == "Only you can schedule something.")
+        rig.finish(.done(nil))
+        #expect(rig.saidOfEnds.count == 1)
     }
 
     // MARK: Watches

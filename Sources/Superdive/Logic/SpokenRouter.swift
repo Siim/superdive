@@ -81,6 +81,8 @@ protocol SpokenRouterHost: AnyObject {
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin)
     /// A schedule counts down to its start, or is just being started: there is no task to stop yet.
     var scheduleStarts: Bool { get }
+    /// What `words` answer to it, also when they call it by its name ("skip the weekly report"). Nil for anything else.
+    func answerToSchedule(_ words: String) -> LaterAnswer?
     /// Skips that schedule, and says so.
     func skipSchedule()
     /// Puts it off as `words` ask ("wait", "not now, in an hour"), and says so.
@@ -110,6 +112,7 @@ extension SpokenRouterHost {
     var spokenReview: SpokenReview? { nil }
     var speakersUnprotected: Bool { speakersMayEcho }
     var scheduleStarts: Bool { false }
+    func answerToSchedule(_ words: String) -> LaterAnswer? { LaterAnswer(words) }
     func skipSchedule() {}
     func putOffSchedule(_ words: String) {}
     func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool { false }
@@ -261,7 +264,7 @@ final class SpokenRouter {
     /// task, at once and without the name or Jev. "No" and "skip" that may be the speakers' go on to the notice that says so,
     /// and "I'm busy" to the check whether it was for Superdive.
     private func skipsSchedule(_ sentence: String, explicit: Bool, mode: VoiceMode) -> Bool {
-        guard let host, !host.taskRunning, host.scheduleStarts, spoken.draft.isEmpty, let answer = LaterAnswer(sentence), answer != .start else { return false }
+        guard let host, !host.taskRunning, host.scheduleStarts, spoken.draft.isEmpty, let answer = host.answerToSchedule(sentence), answer != .start else { return false }
         let named = WakePhrase.request(in: sentence)
         let stops = SpokenControl.parse(named ?? sentence) != nil
         if host.speakersMayEcho || LaterAnswer.mayBeForOthers(sentence), !stops, named == nil, !explicit, mode != .pushToTalk { return false }

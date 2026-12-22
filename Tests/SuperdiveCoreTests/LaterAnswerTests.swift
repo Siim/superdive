@@ -52,6 +52,33 @@ import Testing
                       "don't skip it", "Don't stop.", "no, don't cancel it", "never skip", "don't wait", "ära jäta vahele", "ära tühista", "ära peata seda", "ära peatu", "ära oota"])
     func starts(text: String) { #expect(answer(text) == .start, "\(text)") }
 
+    /// "Tee ära" is "get it done", and "ära tee" is "don't": the word refuses only in front of what it refuses.
+    @Test(arguments: [
+        "tee ära", "Tee ära!", "tee see ära", "tee seda ära", "tee kohe ära", "tee see kohe ära", "tee ära kohe", "tee nüüd ära", "käivita kohe ära", "käivita see ära", "alusta kohe ära", "kohe tee ära",
+        "jah, tee ära", "okei, tee ära", "palun tee see ära", "Superdive, tee ära", "tee täna ära", "ei, tee ära", "tee ära, ära oota", "tee kohe ära, palun", "teeme ära",
+        "do it right now", "start it right now", "now start it", "yes, start it", "yes, do it now", "alusta seda kohe", "käivita see kohe", "tee see kohe", "jah, alusta",
+    ])
+    func aYesInAnyOrderStarts(text: String) { #expect(answer(text) == .start, "\(text): \(String(describing: answer(text)))") }
+
+    @Test(arguments: ["ära tee", "ära tee seda", "ära tee seda ära", "jäta ära", "jäta see ära", "ei, ära tee", "ei tee ära", "ära käivita", "ära kohe tee", "täna ära tee", "ära tee täna ära", "Ära!"])
+    func inFrontItStillRefuses(text: String) {
+        let answer = answer(text)
+        #expect(answer != .start && answer != nil, "\(text): \(String(describing: answer))")
+    }
+
+    /// Done, but at another time.
+    @Test(arguments: [("tee homme ära", 86400.0), ("tee tunni aja pärast ära", 3600), ("tee see tunni pärast ära", 3600), ("tee õhtul ära", 17980)])
+    func doneAtAnotherTimeIsPutOff(text: String, seconds: Double) {
+        #expect(answer(text) == .later(until: LaterFixture.now + seconds), "\(text): \(String(describing: answer(text)))")
+    }
+
+    @Test(arguments: ["tee hiljem ära", "tee see hiljem ära"])
+    func doneLaterIsPutOff(text: String) { #expect(answer(text) == .later(until: nil), "\(text)") }
+
+    /// The word has more after or before it that makes it a request.
+    @Test(arguments: ["tee kohv ära", "saada kiri ära", "tee mul arvuti korda ära", "tee aken lahti ja ära sulge", "do it", "yes", "jah", "tee seda", "yes, open Mail", "jah, ava Mail"])
+    func aRequestWithThatWordIsNoAnswer(text: String) { #expect(answer(text) == nil, "\(text): \(String(describing: answer(text)))") }
+
     /// Anything more than an answer is a request.
     @Test(arguments: [
         "", "no, open Mail", "no problem", "stop the music", "stop watching", "stop all schedules", "cancel the meeting", "cancel the Friday report", "wait for the page to load",

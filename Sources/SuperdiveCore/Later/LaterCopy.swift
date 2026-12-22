@@ -132,6 +132,13 @@ public struct LaterCopy: Sendable {
         return line + next(schedule.next(after: now, calendar: calendar), now: now)
     }
 
+    /// "Do this every morning", and nobody can tell any more what "this" was, or it stays in its task (a sensitive app, the
+    /// calendar).
+    public var sayItInFull: String {
+        pick("Superdive can't tell what to do then: say it in full, like “every weekday at 9 open Calendar”.",
+             "Superdive ei tea, mida siis teha: ütle see välja, näiteks „igal tööpäeval kell 9 ava Kalender“.")
+    }
+
     public var tooOften: String { pick("Superdive can do something every 5 minutes at most.", "Superdive saab midagi teha kõige rohkem iga 5 minuti järel.") }
     public var tooMany: String {
         pick("There are \(LaterBook.maxSchedules) schedules already. Delete one in Settings › Later first.",
@@ -265,8 +272,15 @@ public struct LaterCopy: Sendable {
     }
 
     /// Told as a reminder, so nobody takes it for something Superdive does.
-    private func reminder(of watch: Watch) -> String {
-        watch.reminder.map { pick(" Reminder: ", " Meeldetuletus: ") + echoed($0) + "." } ?? ""
+    private func reminder(of watch: Watch) -> String { reminder(watch.reminder) }
+
+    public func reminder(_ words: String?) -> String {
+        words.map { pick(" Reminder: ", " Meeldetuletus: ") + echoed($0) + "." } ?? ""
+    }
+
+    /// "Tell me when it's done" about Superdive's own task: no window is watched for that.
+    public func willTell(reminder words: String?) -> String {
+        pick("I'll tell you when it's done.", "Ütlen sulle, kui see on valmis.") + reminder(words)
     }
 
     /// The line in the menu and on the HUD: "Watching Final Cut Pro, 12 min".
@@ -279,8 +293,8 @@ public struct LaterCopy: Sendable {
     /// What became true, said as a fact: "the export finishes" is "The export has finished."
     public func fact(_ condition: String) -> String {
         let words = LaterWords(condition)
-        let now = ["replies": "has replied", "answers": "has answered", "responds": "has responded", "writes": "has written", "get": "got", "comes": "has come",
-                   "vastab": "vastas", "kirjutab": "kirjutas", "lõpetab": "lõpetas", "lõpeb": "lõppes", "lõpevad": "lõppesid", "lõppeb": "lõppes", "saabub": "saabus", "ilmub": "ilmus", "tuleb": "tuli",
+        let now = ["replies": "has replied", "answers": "has answered", "responds": "has responded", "writes": "has written", "get": "got", "comes": "has come", "goes": "has gone", "calls": "has called",
+                   "vastab": "vastas", "kirjutab": "kirjutas", "lõpetab": "lõpetas", "lõpeb": "lõppes", "lõpevad": "lõppesid", "lõppeb": "lõppes", "saabub": "saabus", "ilmub": "ilmus", "tuleb": "tuli", "helistab": "helistas",
                    "muutub": "muutus", "ebaõnnestub": "ebaõnnestus", "õnnestub": "õnnestus", "peatub": "peatus", "algab": "algas", "valmib": "sai valmis",
                    "avaneb": "avanes", "sulgub": "sulgus", "jõuab": "jõudis"]
         var said = echoed(condition)
@@ -294,11 +308,16 @@ public struct LaterCopy: Sendable {
 
     /// What to tell with a follow-up that needs it: "send it to Anna" says nothing without the export it is about.
     public func context(for watch: Watch) -> String? {
-        let pointing: Set<String> = ["it", "this", "that", "them", "its", "see", "seda", "selle", "sellele", "need", "neid", "nende", "ta"]
-        guard let followUp = watch.followUp, LaterWords(followUp).keys.contains(where: pointing.contains) else { return nil }
+        guard let followUp = watch.followUp, Self.needsContext(followUp) else { return nil }
         let fact = fact(watch.condition)
         guard case .window(let app, _, _, _) = watch.place else { return fact }
         return fact.dropLast() + " (\(app))."
+    }
+
+    /// "Send it to Anna", and not "do the same thing", which is about something else.
+    public static func needsContext(_ followUp: String) -> Bool {
+        let pointing: Set<String> = ["it", "this", "that", "them", "its", "see", "seda", "selle", "sellele", "need", "neid", "nende", "ta"]
+        return LaterWords(followUp).keys.contains(where: pointing.contains)
     }
 
     /// The request as it is submitted: with its context in front, when it has one.

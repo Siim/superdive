@@ -48,6 +48,7 @@ import protocol SuperdiveCore.DictationTyping
 import struct SuperdiveCore.DictationWhereabouts
 import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
+import enum SuperdiveCore.LaterAnswer
 import enum SuperdiveCore.LaterGrammar
 import enum SuperdiveCore.MacCommand
 import protocol SuperdiveCore.MacControl
@@ -263,6 +264,22 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private var stopping = false
     /// The task's corrections, newest last. Kept after the task ends, so Try again reruns it as it last ran.
     @ObservationIgnored private var corrections: [String] = []
+    /// The user's last task as they asked for it, for "do this every morning at nine" (`lastTask`). In memory only, and
+    /// forgotten with the recent tasks.
+    private struct OwnTask {
+        /// Empty for one that is nothing to do again ("hide Signal from Superdive", "remember that …").
+        var words: String
+        /// It carried on the one before: "and open Notes".
+        var isContinuation = false
+        /// Its number (`tasksStarted`) for the Pilot, which knows whether it stays in its task. Nil: the Pilot had no part in it,
+        /// or didn't get to start.
+        var task: Int?
+        var endedAt = ContinuousClock.now
+    }
+    @ObservationIgnored private var lastOwnTask: OwnTask?
+    /// The task under way carries on the one before (`continueTask`), and the Pilot has started on it.
+    @ObservationIgnored private var isContinuing = false
+    @ObservationIgnored private var hasRun = false
     /// When the current run last showed something new (`VoiceRouting.showsProgress`): asking again after
     /// `VoiceRouting.stalledAfter` without any nudges it.
     @ObservationIgnored private var lastProgressAt: ContinuousClock.Instant?
@@ -916,6 +933,7 @@ final class LiveSessionController: SessionController {
 
     /// A request that is done as soon as it is asked: no screen capture, no Brain.
     private func finishAtOnce(_ requested: String, reply: String, spoken: Bool = true) {
+        lastOwnTask = OwnTask(words: "")
         takeRequest(requested)
         tasksStarted += 1
         voice.taskEnded(.stopped(""), stopping: true)
@@ -993,6 +1011,7 @@ final class LiveSessionController: SessionController {
         previous?.cancel()
         runnerID += 1
         let id = runnerID
+        lastOwnTask = OwnTask(words: "")
         takeRequest(requested)
         tasksStarted += 1
         hasTask = true
@@ -1743,6 +1762,7 @@ final class LiveSessionController: SessionController {
 
     /// Clears the Pilot's recent-task memory, any unused plan made ahead from it, and open-mic continuation state.
     private func clearRecentTasks() {
+        lastOwnTask = nil
         voice.forgetRecentTasks()
         if planningAhead, runner == nil {
             planningAhead = false
@@ -1800,6 +1820,7 @@ final class LiveSessionController: SessionController {
         agentJob = agent
         asker = agent?.client
         self.corrections = corrections
+        (isContinuing, hasRun) = (false, false)
         forgetPauses()
         taskOrigin = origin
         tasksStarted += 1
@@ -1817,6 +1838,7 @@ final class LiveSessionController: SessionController {
         agentJob = nil
         asker = nil
         corrections = []
+        (isContinuing, hasRun) = (true, false)
         forgetPauses()
         taskOrigin = taskOrigin.combined(with: origin)
         tasksStarted += 1
@@ -1923,6 +1945,7 @@ final class LiveSessionController: SessionController {
             relay.runStarted()
             agent?.runs.insert(relay.runs)
             ran = true
+            hasRun = true
             engine.hands.refusal = pointOnly ? Self.pointOnlyRefusal : nil
             // A takeover before the run is the run's pause (`pausePending`), not a brake on its first action. The run's
             // takeovers and Stop are measured on their own (`ActionBrake.measurements`).
@@ -2206,6 +2229,7 @@ final class LiveSessionController: SessionController {
     /// The task is over (or never started), with the run's `outcome` when it ran: capture, takeover and any review end
     /// with it. Its request and corrections stay, for Try again.
     private func finish(_ outcome: Outcome? = nil) {
+        if let ownTask { lastOwnTask = ownTask }
         // Only a task that ended by itself can be carried on by a sentence said just after (not one stopped or declined).
         voice.taskEnded(outcome, stopping: stopping || agentTaskRunning)
         if let agentJob, !agentJob.over {
@@ -4052,6 +4076,26 @@ final class LiveSessionController: SessionController {
         return true
     }
 
+    /// The user's task that runs, or is still being stopped.
+    private var ownTask: OwnTask? {
+        guard drivesPilot, asker == nil, let request else { return nil }
+        // A nudge is Superdive's own words.
+        let asked = Correction.asked(original: request, corrections: corrections.filter { $0 != VoiceRouting.nudgeCorrection })
+        // "Do it again" is the one before.
+        let words = Grammar.memoryCommand(request) != nil ? "" : LaterGrammar.pointsBack(asked) ? lastOwnTask?.words ?? asked : asked
+        return OwnTask(words: words, isContinuation: isContinuing, task: hasRun ? tasksStarted : nil)
+    }
+
+    /// What "this" is in "do this every morning at nine": the user's own task that runs, or ran last. Never a coding agent's.
+    func lastTask() async -> LastTask? {
+        let running = ownTask
+        guard let own = running ?? lastOwnTask else { return nil }
+        var staysInTask = false
+        if let task = own.task { staysInTask = await engine?.pilot.keepsToItself(task) ?? true }
+        let ago = own.endedAt.duration(to: .now)
+        return LastTask(request: own.words, isContinuation: own.isContinuation, ago: running == nil ? Double(ago.components.seconds) : nil, staysInTask: staysInTask)
+    }
+
     /// The app a watch means by "it": the one in front, or the user's last one when Superdive is.
     var frontAppInfo: AppInfo? {
         frontmostUserApp().flatMap { app in app.localizedName.map { AppInfo(name: $0, bundleID: app.bundleIdentifier, pid: app.processIdentifier) } }
@@ -4073,6 +4117,12 @@ final class LiveSessionController: SessionController {
         presentReply(text)
     }
 
+    /// How the task ended that the user asked to be told about. A reply it has said itself isn't said twice.
+    func sayEnd(_ text: String) {
+        guard shouldSpeakReplies else { return }
+        presentReply(text, deduplicateInRun: true)
+    }
+
     // MARK: Direct T3 Code Voice Control
 
     /// What a T3 Code server command comes to: a reply to show and say, or a thread to show in T3 Code itself.
@@ -4091,6 +4141,7 @@ final class LiveSessionController: SessionController {
         shownAnswer = nil
         let id = runnerID
         takeRequest(requested, origin: origin)
+        lastOwnTask = OwnTask(words: requested)
         tasksStarted += 1
         hasTask = true
         stopping = false
@@ -4621,6 +4672,8 @@ extension LiveSessionController: SpokenRouterHost {
     }
 
     var scheduleStarts: Bool { later?.isAboutToStart ?? false }
+
+    func answerToSchedule(_ words: String) -> LaterAnswer? { later?.answer(in: words) }
 
     func skipSchedule() {
         stopSpeaking()

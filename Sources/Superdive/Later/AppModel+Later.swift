@@ -28,9 +28,12 @@ extension AppModel {
         ports.isLocked = { Presence.isLocked }
         ports.submit = { [weak live] in live?.submit($0, origin: .later) }
         ports.hasTask = { [weak live] in live?.hasTask ?? false }
+        ports.stopTask = { [weak live] in live?.stop() }
+        ports.lastTask = { [weak live] in await live?.lastTask() }
         ports.tasksStarted = { [weak live] in live?.tasksStarted ?? 0 }
         ports.tell = { [weak live] in live?.tell($0) }
         ports.say = { [weak live] in live?.sayAside($0) }
+        ports.sayEnd = { [weak live] in live?.sayEnd($0) }
         ports.post = { title, text, app in
             await notifier.post(title: title, text: text, app: app, showTitle: app.map { HUDCopy.showApp($0.name) } ?? "")
         }

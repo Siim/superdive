@@ -1,0 +1,249 @@
+import Foundation
+import Synchronization
+import Testing
+import SuperdiveCore
+@testable import SuperdiveMac
+
+// "Do this every morning at nine" and "tell me when it's done" in the app's own session, with the real Pilot and the real
+// center. What macOS does by itself needs no screen, no permission and no model, and here it does nothing.
+
+/// Says yes to everything and does nothing. While it holds, the task is at work.
+private final class QuietMac: MacControl {
+    private let state = Mutex((begun: 0, done: 0, holds: false))
+    var begun: Int { state.withLock { $0.begun } }
+    var done: Int { state.withLock { $0.done } }
+    var holds: Bool {
+        get { state.withLock { $0.holds } }
+        set { state.withLock { $0.holds = newValue } }
+    }
+
+    func perform(_ command: MacCommand) async throws -> MacOutcome {
+        state.withLock { $0.begun += 1 }
+        while holds { try await Task.sleep(for: .milliseconds(5)) }
+        state.withLock { $0.done += 1 }
+        if case .calendar = command { return MacOutcome(said: "One thing tomorrow: Oncology at 9:00.") }
+        return MacOutcome()
+    }
+}
+
+private struct NoSecrets: SecretStore {
+    func read(account: String) throws -> String? { nil }
+    func write(_ secret: String, account: String) throws {}
+    func delete(account: String) throws {}
+}
+
+private struct NothingToSee: WatchEyes {
+    func glance() async throws -> LumaGrid { throw WatchBlind.notAllowed }
+    func look() async throws -> WatchedObservation { throw WatchBlind.notAllowed }
+    func text(in observation: WatchedObservation) async -> [String] { [] }
+    func stop() async {}
+}
+
+private struct NoDownloads: DownloadsListing {
+    func files() async throws -> [DownloadedFile] { [] }
+}
+
+private let folder = "open the Downloads folder"
+private let everyMorning = "Do this every morning at nine"
+
+@MainActor
+private final class LastTaskRig {
+    let session: LiveSessionController
+    let settings: SettingsStore
+    let hud: HUDModel
+    let center: LaterCenter
+    let mac = QuietMac()
+    let overlay = OverlayModel()
+    private final class Heard {
+        var posted: [String] = []
+        var ends: [String] = []
+        var isAway = false
+    }
+
+    private let heard = Heard()
+    var posted: [String] { heard.posted }
+    var ends: [String] { heard.ends }
+    var isAway: Bool {
+        get { heard.isAway }
+        set { heard.isAway = newValue }
+    }
+    var requests: [String] { center.book.schedules.map(\.request) }
+    private var reading: Task<Void, Never>?
+
+    init() async throws {
+        let suite = "superdive.tests.last.\(UUID().uuidString)"
+        let defaults = try #require(MemoryDefaults(suiteName: suite))
+        settings = SettingsStore(defaults: defaults, memoryStore: MemoryStore(fileURL: FileManager.default.temporaryDirectory.appending(path: "\(suite).json")))
+        settings.app.voiceReply.enabled = false
+        // With neither a key nor a model, no other task gets as far as the screen.
+        let models = MLXModelManager(modelsRootURL: FileManager.default.temporaryDirectory.appending(path: "none-\(UUID())"))
+        session = LiveSessionController(settings: settings, keys: KeyStore(secrets: NoSecrets(), environment: [:], devFiles: []), brain: .off, mlxManager: models, warmUpServices: { _ in },
+                                        diagnostics: nil, t3CodeTokens: .inMemory(), hiddenApps: HiddenApps(), forgetSavedSteps: { _ in }, screenIsLocked: { false }, makeMac: { [mac] _ in mac },
+                                        activate: { _ in }, signals: .quiet)
+        var ports = LaterPorts(eyes: { _ in NothingToSee() }, ask: { _, _ in (0, 0) }, downloads: NoDownloads())
+        ports.twelveHours = false
+        // As `AppModel.makeLater` has them.
+        ports.hasTask = { [weak session] in session?.hasTask ?? false }
+        ports.tasksStarted = { [weak session] in session?.tasksStarted ?? 0 }
+        ports.lastTask = { [weak session] in await session?.lastTask() }
+        ports.isAway = { [heard] in heard.isAway }
+        ports.post = { [heard] _, text, _ in
+            heard.posted.append(text)
+            return true
+        }
+        ports.sayEnd = { [heard, weak session] in
+            heard.ends.append($0)
+            session?.sayEnd($0)
+        }
+        center = LaterCenter(ports: ports, store: LaterStore(fileURL: nil))
+        hud = HUDModel(session: session, settings: settings)
+        hud.autoHides = false
+        session.hud = hud
+        session.later = center
+        session.overlay = overlay
+        hud.later = center
+        let events = session.events
+        reading = Task { [hud, center] in
+            for await event in events {
+                center.apply(event)
+                hud.apply(event)
+            }
+        }
+        center.start()
+        await center.untilLoaded()
+    }
+
+    func end() {
+        session.stop()
+        session.monitor.stop()
+        center.shutdown()
+        reading?.cancel()
+    }
+
+    func until(_ condition: () -> Bool) async -> Bool { await Starved.eventually(condition) }
+
+    /// Runs a task to its end.
+    func does(_ request: String, sourceLocation: SourceLocation = #_sourceLocation) async {
+        let before = mac.done
+        session.submit(request)
+        #expect(await until { mac.done == before + 1 && !session.hasTask }, "\(request)", sourceLocation: sourceLocation)
+    }
+}
+
+private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
+    var isRecursive: Bool { true }
+    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
+        try await ScreenLock.$assumed.withValue(false) { try await function() }
+    }
+}
+
+@MainActor
+@Suite(Unlocked()) struct LaterLastTaskTests {
+    /// Also with questions about later in between, for a second schedule, and in Estonian.
+    @Test func whatWasJustDoneIsScheduledInItsOwnWords() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        await rig.does(folder)
+        rig.session.submit("what's scheduled")
+        #expect(await rig.until { rig.hud.reply?.hasPrefix("Nothing is scheduled.") == true })
+        rig.session.submit(everyMorning)
+        #expect(await rig.until { rig.requests == [folder] })
+        #expect(await rig.until { rig.hud.reply?.hasPrefix("Every day at 09:00: open the Downloads folder. Next: ") == true }, "\(rig.hud.reply ?? "")")
+        rig.session.submit("tee sama igal reedel kell neli")
+        #expect(await rig.until { rig.requests == [folder, folder] })
+        // A newer task is what "this" is from then on.
+        await rig.does("louder")
+        rig.session.submit("do it again in an hour")
+        #expect(await rig.until { rig.requests == [folder, folder, "louder"] })
+        #expect(rig.mac.done == 2, "scheduled, and not done now")
+    }
+
+    /// The task that runs is the last one too, and the one that was just stopped, whether or not it got to do anything.
+    @Test func itMayStillRunOrHaveBeenStopped() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await rig.until { rig.mac.begun == 1 })
+        rig.session.submit(everyMorning)
+        #expect(await rig.until { rig.requests == [folder] })
+        #expect(rig.session.taskRunning && rig.session.request == folder, "the task goes on")
+        rig.session.stop()
+        rig.session.submit("do it again in an hour")
+        #expect(await rig.until { rig.requests == [folder, folder] })
+        #expect(await rig.until { rig.session.noTask })
+        rig.session.submit("open the Documents folder")
+        rig.session.stop()
+        #expect(await rig.until { rig.session.noTask })
+        rig.session.submit("do it tomorrow at nine")
+        #expect(await rig.until { rig.requests.count == 3 })
+        #expect(rig.requests.last == "open the Documents folder" && rig.mac.done == 0)
+    }
+
+    /// Nothing done yet, what read the calendar, what was forgotten, and what is nothing to do again.
+    @Test func whatItCannotTellItSays() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        let refusal = LaterCopy().sayItInFull
+        rig.session.submit(everyMorning)
+        #expect(await rig.until { rig.hud.reply == refusal }, "nothing was done yet")
+
+        for name in ["the calendar", "forgotten", "hiding an app", "what it remembers"] {
+            await rig.does(name == "the calendar" ? "what's on my calendar tomorrow" : folder)
+            switch name {
+            case "forgotten": rig.session.forgetRecentTasks(confirm: false)
+            case "hiding an app": rig.session.submit("Hide Calculator from Superdive")
+            case "what it remembers":
+                rig.session.submit("remember that I take my tea black")
+                #expect(await rig.until { rig.session.request != folder && !rig.session.hasTask })
+            default: break
+            }
+            #expect(await rig.until { !rig.session.hasTask }, "\(name)")
+            let started = rig.session.tasksStarted
+            rig.session.submit(everyMorning)
+            #expect(await rig.until { rig.session.tasksStarted == started + 1 && rig.hud.reply == refusal }, "\(name): \(rig.hud.reply ?? "")")
+            #expect(rig.requests.isEmpty, "\(name)")
+        }
+    }
+
+    /// A coding agent's task is none of the user's: theirs is still the last.
+    @Test func aCodingAgentsTaskIsNotTheirs() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        await rig.does(folder)
+        _ = await rig.session.runAgentTask(AgentTask(words: "click Save"), in: nil, from: "Codex", onEvent: { _ in })
+        rig.session.submit(everyMorning)
+        #expect(await rig.until { rig.requests == [folder] })
+    }
+
+    /// "Tell me when it's done" neither watches a window nor corrects the task.
+    @Test func theEndOfTheRunningTaskIsTold() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await rig.until { rig.session.taskRunning })
+        rig.session.submit("let me know when it's done")
+        #expect(await rig.until { rig.session.notice == "I'll tell you when it's done." })
+        #expect(rig.center.book.watches.isEmpty && !rig.center.looksAtScreen && rig.session.request == folder)
+        rig.isAway = true
+        rig.mac.holds = false
+        #expect(await rig.until { rig.posted == ["Done."] && rig.ends == ["Done."] })
+        #expect(rig.mac.done == 1, "it went on, and wasn't begun again")
+    }
+
+    /// With spoken replies on, an end without a reply has words too. One that the session has said isn't said again.
+    @Test func theEndIsSaidOnceWithRepliesOn() async throws {
+        let rig = try await LastTaskRig()
+        defer { rig.end() }
+        rig.session.sayEnd("Done.")
+        #expect(rig.overlay.subtitle == nil, "replies are off")
+        // No key for the voice: what would be said shows as a subtitle.
+        rig.settings.app.voiceReply.enabled = true
+        rig.session.sayEnd("Done.")
+        #expect(rig.overlay.subtitle?.text == "Done.")
+        rig.overlay.clearSubtitle()
+        rig.session.sayEnd("Done.")
+        #expect(rig.overlay.subtitle == nil)
+    }
+}
