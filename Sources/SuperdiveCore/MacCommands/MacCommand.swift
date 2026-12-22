@@ -81,6 +81,17 @@ extension MacCommand {
         return false
     }
 
+    /// Whether an app comes to the front with it and takes the keyboard: the browser or Finder, or the first app an
+    /// arrangement names. Never while the user types in the HUD (`Pilot.macStep`).
+    var takesTheKeyboard: Bool {
+        switch self {
+        case .web: true
+        case .windows(.arrange(let placements)): placements.contains { $0.window != .front }
+        case .windows(.swap(let names)): !names.isEmpty
+        case .windows(.restore), .sound, .calendar: false
+        }
+    }
+
     /// Read without the installed apps' names, for hearing that a spoken command is complete: "louder", "swap these".
     static func isWhole(_ request: String) -> Bool {
         SoundCommand.phrase(request) != nil || WindowCommand.phrase(request, apps: []) != nil

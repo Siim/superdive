@@ -4449,6 +4449,11 @@ public actor Pilot {
             return .declined
         }
         try await waitIfPaused()
+        // The user is typing in the HUD: what comes to the front would get the rest of their words, and the Return that was
+        // to send them. A correction among those words means it never comes (`Steered`).
+        if command.takesTheKeyboard {
+            while try await waitForKeyboardFocus() { try await waitIfPaused() }
+        }
         do {
             macOutcome = try await mac.perform(command)
         } catch let error as SuperdiveError {
@@ -8541,7 +8546,8 @@ public actor Pilot {
         settings.keepFocus == .automatic && hudFocused
     }
 
-    /// Holds `type`/`key` steps while the HUD field owns keyboard focus under `KeepFocusMode.automatic`.
+    /// Holds `type`/`key` steps, and `mac` steps that bring an app to the front, while the HUD field owns keyboard focus
+    /// under `KeepFocusMode.automatic`.
     /// Returns true if the step waited on focus, throws `Steered` if a steering correction arrived while held
     /// (so stale keyboard steps never fire), or `CancellationError` if stopped. Never enters `.paused`.
     @discardableResult
