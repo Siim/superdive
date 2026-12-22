@@ -472,4 +472,13 @@ private struct NoSecrets: SecretStore {
         #expect(LiveSessionController.makePilotSetup(service: ServiceSettings(), pilot: PilotSettings(), app: app).instructions
                 == app.brainPreferences)
     }
+
+    @Test @MainActor func neitherLongInstructionsNorManyWordsAreCutForTheOther() throws {
+        var app = AppPreferences()
+        app.customInstructions = String(repeating: "x", count: AppPreferences.customInstructionsLimit)
+        app.vocabulary.text = (1...200).map { "Haugas\($0)" }.joined(separator: "\n")
+        let sent = try #require(app.brainPreferences)
+        #expect(sent.hasSuffix("."))
+        #expect(sent.count <= BrainPrompt.maxInstructionsCharacters)
+    }
 }
