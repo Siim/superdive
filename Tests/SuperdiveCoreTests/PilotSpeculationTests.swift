@@ -551,7 +551,7 @@ import Testing
         wireOpenApp(rig)
 
         // Mid-sentence compound partial launches Safari immediately BEFORE Brain streams a single step.
-        await rig.pilot.prepare("open Safari and search for flights")
+        await rig.pilot.prepare("open Safari and compare flights")
         #expect(rig.hands.actions.get() == [.openApp("Safari")])
         #expect(brain.requests.get().first?.observation?.app?.name == "Safari")
         #expect(brain.requests.get().first?.history.map(\.text) == ["Done: Open Safari"])
@@ -560,7 +560,7 @@ import Testing
         await brain.sessions.get().last?.turnFinished.wait()
         await rig.pilot.waitForSpeculativeActions()
 
-        let outcome = await rig.run("open Safari and search for flights")
+        let outcome = await rig.run("open Safari and compare flights")
         #expect(outcome == .done(nil))
         #expect(rig.hands.actions.get().filter { $0 == .openApp("Safari") }.count == 1,
                 "duplicate open_app from Brain turn is skipped once Safari is already in front")
@@ -577,7 +577,7 @@ import Testing
         wireOpenApp(rig)
 
         // Direct run without `prepare`: foreground `plan()` pre-opens Safari before capturing Turn 1 screenshot.
-        let outcome = await rig.run("open Safari and search for Swift")
+        let outcome = await rig.run("open Safari and compare Swift books")
         #expect(outcome == .done(nil))
         #expect(brain.requests.get().count == 1)
         #expect(brain.requests.get().first?.observation?.app?.name == "Safari")

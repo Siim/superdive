@@ -287,13 +287,13 @@ import Testing
         await rig.pilot.waitForSpeculativeActions()
         #expect(rig.hands.actions.get() == [.openApp("Google Chrome")], "Chrome launched before sentence even committed")
 
-        await rig.pilot.prepare("open Google Chrome and go to youtube")
+        await rig.pilot.prepare("open Google Chrome and play something on youtube")
         await rig.pilot.waitForSpeculativeActions()
         #expect(brain.requests.get().first?.observation?.app?.name == "Google Chrome")
         #expect(brain.requests.get().first?.history.first?.text == "Done: Open Google Chrome")
 
         // Sentence commits: adopts speculative Turn 1 cleanly without re-opening Chrome.
-        let outcome = await rig.run("open Google Chrome and go to youtube")
+        let outcome = await rig.run("open Google Chrome and play something on youtube")
         #expect(outcome == .done(nil))
         #expect(rig.hands.actions.get().filter { $0 == .openApp("Google Chrome") }.count == 1)
     }

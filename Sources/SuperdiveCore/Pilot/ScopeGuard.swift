@@ -332,9 +332,20 @@ public enum ScopeGuard {
         }
     }
 
-    /// Checks a `mac` step against `scope` (a website the user didn't name). Returns nil when in scope.
-    public static func checkMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false) -> ScopeDrift? {
-        nil
+    /// Checks a `mac` step against `scope` (a website the user didn't name, `webRisk`). Returns nil when in scope.
+    public static func checkMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false,
+                                origin: RequestOrigin = .typed) -> ScopeDrift? {
+        guard case .web(let web) = command,
+              case .ask(let drift) = webRisk(web, scope: scope, userDirected: userDirected, origin: origin) else { return nil }
+        return drift
+    }
+
+    /// Why a `mac` step may never run, also with Never ask: an address that could carry data out. Nil when it may.
+    public static func refuseMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false,
+                                 origin: RequestOrigin = .typed) -> String? {
+        guard case .web(let web) = command,
+              case .refuse(let reason) = webRisk(web, scope: scope, userDirected: userDirected, origin: origin) else { return nil }
+        return reason
     }
 
     /// Checks a `key` step against `scope`. Returns nil when in scope.
@@ -699,7 +710,7 @@ public enum ScopeGuard {
     }
 
     /// True when `destination` was named directly (`youtube.com`) or by its spoken site name (`"open youtube"` -> `youtube.com`).
-    private static func isMentionedDestination(_ destination: String, in scope: RequestScope) -> Bool {
+    static func isMentionedDestination(_ destination: String, in scope: RequestScope) -> Bool {
         if scope.mentionedDestinations.contains(destination) { return true }
         guard !destination.utf8.contains(0x40) else { return false }
         guard let lastDot = destination.lastIndex(of: "."), lastDot > destination.startIndex else { return false }
@@ -712,13 +723,13 @@ public enum ScopeGuard {
         return tokens.contains(primary)
     }
 
-    private static let exfiltrationQueryMarkers = [
+    static let exfiltrationQueryMarkers = [
         "?data=", "&data=", "?secret=", "&secret=", "?token=", "&token=", "?key=", "&key=",
         "?password=", "&password=", "?pass=", "&pass=", "?cookie=", "&cookie=", "?dump=", "&dump=",
         "?exfil=", "&exfil=", "?clipboard=", "&clipboard=", "?creds=", "&creds=", "?body=", "&body=",
     ]
 
-    private static let exfiltrationHostMarkers = [
+    static let exfiltrationHostMarkers = [
         "webhook", "exfil", "pastebin", "requestbin", "pipedream", "ngrok", "burpcollaborator",
     ]
 
