@@ -8046,8 +8046,8 @@ public actor Pilot {
     /// looks again after Resume; cut off part-way, it throws `PartlyDone` and the step re-plans. Stopped meanwhile, the
     /// task ends: it never pauses then.
     ///
-    /// `begun`: the action continues one under way (slow typing's next character), which a Brain turn that died since
-    /// doesn't cut off: only the steps after it are dropped.
+    /// `begun`: the action continues one under way (slow typing's next character, the next click of a series), which a Brain
+    /// turn that died since doesn't cut off: only the steps after it are dropped.
     private static func isKeyboardAction(_ action: Action) -> Bool {
         switch action {
         case .type, .keys: true
@@ -8067,8 +8067,9 @@ public actor Pilot {
             try await waitIfPaused()
             if !keyboard, shouldHoldKeyboardFocus { keyboard = await takesTheKeyboard(action) }
             if keyboard, try await waitForKeyboardFocus() {
-                // HUD held keyboard focus and released it without a steering correction; re-verify before firing.
-                if !begun {
+                // HUD held keyboard focus and released it without a steering correction; re-verify before firing. Slow
+                // typing goes on where it was, but the next click of a series was checked on the screen from before the wait.
+                if !begun || !Self.isKeyboardAction(action) {
                     markStale()
                     throw Interrupted()
                 }
@@ -8933,9 +8934,18 @@ public actor Pilot {
         let front = await accessibility.frontmostApp()
         let own = [front?.bundleID, front?.ownerBundleID].compactMap { $0 }
         guard !own.isEmpty else { return false }
-        let owners = [element?.ownerBundleID, await accessibility.windowOwner(at: point), await accessibility.actionableElement(at: point)?.ownerBundleID]
-        return owners.contains { owner in owner.map { !own.contains($0) } ?? false }
+        let window = await accessibility.windowOwner(at: point)
+        let owners = [element?.ownerBundleID, window, await accessibility.actionableElement(at: point)?.ownerBundleID]
+        let isOwnWindow = window.map(own.contains) == true || own.contains(where: AppClass.webKitBundleIDs.contains)
+        return owners.contains { owner in
+            guard let owner, !own.contains(owner) else { return false }
+            return !(isOwnWindow && Self.shownInsideOthers.contains { AppClass.isBundleID(owner, within: $0) })
+        }
     }
+
+    /// Processes of macOS's whose controls stand in other apps' windows: a web page's (WebKit's own, in Safari and wherever a
+    /// page is shown) and an Open or Save panel's. They are the front app's when the window is.
+    private static let shownInsideOthers = ["com.apple.WebKit", "com.apple.appkit.xpc"]
 
     /// Holds `type`/`key` steps, and steps that bring an app to the front, while the HUD field owns keyboard focus under
     /// `KeepFocusMode.automatic`.
