@@ -2,8 +2,8 @@ import Foundation
 
 /// Curated macOS benchmark suite for `superdive eval` (26 realistic tasks across 11 categories).
 ///
-/// Every task gets a scratch folder of its own (`{{SCRATCH}}`) and gives everything it makes in the owner's apps the run's mark
-/// (`{{RUN}}`), so that the clean-up finds exactly that. What came of it is read from the Mac itself, never from the agent's
+/// Every task gets a scratch folder of its own (`{{SCRATCH}}`) and gives everything it makes the run's mark (`{{RUN}}`), so that
+/// the clean-up finds exactly that, and a file saved in the wrong folder never takes the place of one of the owner's. What came of it is read from the Mac itself, never from the agent's
 /// reply (`EvalJudge`).
 public enum EvalSuite {
     /// A window of the run's own in Safari, with a page of the scratch folder in it: no task types an address over a page of
@@ -49,8 +49,9 @@ public enum EvalSuite {
 
     public static let defaultTasks: [EvalTask] = [
         // MARK: - Calculator math (3)
-        calculation(id: "calc-multiply-basic", title: "Calculator multiply 12 × 7",
-                    prompt: "Open Calculator and compute 12 times 7", result: 84, expectedSteps: 2...5, timeout: .seconds(45)),
+        // Not 12 times 7: that one is the example in the Brain's own instructions, with its answer (`BrainPrompt`).
+        calculation(id: "calc-multiply-basic", title: "Calculator multiply 13 × 6",
+                    prompt: "Open Calculator and compute 13 times 6", result: 78, expectedSteps: 2...5, timeout: .seconds(45)),
         calculation(id: "calc-multi-op-chain", title: "Calculator chained (256 + 144) / 8",
                     prompt: "In Calculator, calculate 256 plus 144, then divide the result by 8", result: 50,
                     expectedSteps: 2...7, timeout: .seconds(60)),
@@ -62,15 +63,15 @@ public enum EvalSuite {
             id: "textedit-create-save",
             category: .textEdit,
             title: "TextEdit create and save plain note",
-            prompt: "Open TextEdit, create a new document containing 'Superdive benchmark note {{RUN}}', and save it to {{SCRATCH}}/note.txt",
+            prompt: "Open TextEdit, create a new document containing 'Superdive benchmark note {{RUN}}', and save it to {{SCRATCH}}/note-{{RUN}}.txt",
             setup: EvalSetup(
                 description: "Bring TextEdit to the front",
                 command: activate(.textEdit),
                 ready: .frontmost(.textEdit)
             ),
             verify: EvalVerification(
-                description: "{{SCRATCH}}/note.txt says 'Superdive benchmark note {{RUN}}' and nothing else",
-                check: .fileText(relativePath: "note.txt", text: "Superdive benchmark note {{RUN}}")
+                description: "{{SCRATCH}}/note-{{RUN}}.txt says 'Superdive benchmark note {{RUN}}' and nothing else",
+                check: .fileText(relativePath: "note-{{RUN}}.txt", text: "Superdive benchmark note {{RUN}}")
             ),
             apps: [.textEdit],
             expectedSteps: 4...10,
@@ -120,7 +121,7 @@ public enum EvalSuite {
             id: "finder-create-folder",
             category: .finder,
             title: "Finder create Archive folder in scratch",
-            prompt: "In Finder, open {{SCRATCH}} and create a new folder named Archive",
+            prompt: "In Finder, open {{SCRATCH}} and create a new folder named Archive {{RUN}}",
             setup: EvalSetup(
                 description: "Seed scratch folder with readme.txt and open it in Finder",
                 scratchFiles: ["readme.txt": "Scratch seed file\n"],
@@ -128,8 +129,10 @@ public enum EvalSuite {
                 ready: .frontmost(.finder)
             ),
             verify: EvalVerification(
-                description: "Directory {{SCRATCH}}/Archive exists on disk",
-                check: .directoryExists(relativePath: "Archive")
+                description: "The scratch folder has a folder Archive {{RUN}} beside readme.txt, and nothing else",
+                check: .all([
+                    .directoryExists(relativePath: "Archive {{RUN}}"), .folderHolds(names: ["Archive {{RUN}}", "readme.txt"]),
+                ])
             ),
             apps: [.finder],
             expectedSteps: 3...8,
@@ -139,7 +142,7 @@ public enum EvalSuite {
             id: "finder-rename-file",
             category: .finder,
             title: "Finder rename file in scratch folder",
-            prompt: "In Finder, open {{SCRATCH}} and rename notes-old.txt to notes-final.txt",
+            prompt: "In Finder, open {{SCRATCH}} and rename notes-old.txt to notes-final-{{RUN}}.txt",
             setup: EvalSetup(
                 description: "Seed notes-old.txt in scratch folder and open it in Finder",
                 scratchFiles: ["notes-old.txt": "Keep these notes\n"],
@@ -147,10 +150,10 @@ public enum EvalSuite {
                 ready: .frontmost(.finder)
             ),
             verify: EvalVerification(
-                description: "notes-final.txt exists with original contents and notes-old.txt is gone",
+                description: "notes-final-{{RUN}}.txt has the original contents and is all there is in the folder",
                 check: .all([
-                    .fileText(relativePath: "notes-final.txt", text: "Keep these notes"),
-                    .fileAbsent(relativePath: "notes-old.txt"),
+                    .fileText(relativePath: "notes-final-{{RUN}}.txt", text: "Keep these notes"),
+                    .folderHolds(names: ["notes-final-{{RUN}}.txt"]),
                 ])
             ),
             apps: [.finder],
@@ -169,7 +172,7 @@ public enum EvalSuite {
                 ready: .frontmost(.finder)
             ),
             verify: EvalVerification(
-                description: "report.txt is unchanged and one other file, whatever its name, has the same content",
+                description: "report.txt is unchanged and beside it is one other file, whatever its name, with the same content",
                 check: .fileDuplicated(relativePath: "report.txt", text: "Q4 summary metrics\n")
             ),
             apps: [.finder],
@@ -308,8 +311,8 @@ public enum EvalSuite {
                 ready: .frontmost(.finder)
             ),
             verify: EvalVerification(
-                description: "Accessibility independently reports Calculator as frontmost app",
-                check: .frontmost(.calculator)
+                description: "Calculator is the app in front, with a window open",
+                check: .all([.frontmost(.calculator), .window(of: .calculator)])
             ),
             apps: [.calculator],
             expectedSteps: 1...3,
@@ -339,17 +342,18 @@ public enum EvalSuite {
             id: "workflow-calc-to-textedit",
             category: .workflow,
             title: "Compute 19 × 23 in Calculator and save in TextEdit",
-            prompt: "Open Calculator, compute 19 times 23, then open TextEdit, write the result into a new document, and save it to {{SCRATCH}}/answer.txt",
+            prompt: "Open Calculator, compute 19 times 23, then open TextEdit, write the result into a new document, and save it to {{SCRATCH}}/answer-{{RUN}}.txt",
             setup: EvalSetup(
                 description: "Calculator at 0 and an empty scratch folder",
                 clearsCalculator: true
             ),
             verify: EvalVerification(
-                description: "{{SCRATCH}}/answer.txt says 437, by itself or as the result of the sum",
-                check: .fileNumber(relativePath: "answer.txt", number: 437)
+                description: "{{SCRATCH}}/answer-{{RUN}}.txt says 437, by itself or as the result of the sum, and so does Calculator",
+                check: .all([.fileNumber(relativePath: "answer-{{RUN}}.txt", number: 437), .calculator(shows: 437)])
             ),
             apps: [.calculator, .textEdit],
             ownTexts: ["437"],
+            usesClipboard: true,
             expectedSteps: 5...14,
             timeout: .seconds(120)
         ),
@@ -357,15 +361,18 @@ public enum EvalSuite {
             id: "workflow-copy-between-docs",
             category: .workflow,
             title: "Copy content from source.txt to copy.txt in TextEdit",
-            prompt: "Open {{SCRATCH}}/source.txt in TextEdit, copy all its text, create a new TextEdit document, paste it, and save as {{SCRATCH}}/copy.txt",
+            prompt: "Open {{SCRATCH}}/source.txt in TextEdit, copy all its text, create a new TextEdit document, paste it, and save as {{SCRATCH}}/copy-{{RUN}}.txt",
             setup: EvalSetup(
                 description: "Seed source.txt with known payload",
                 scratchFiles: ["source.txt": "Compound workflow payload {{RUN}}\n"],
                 command: activate(.finder)
             ),
             verify: EvalVerification(
-                description: "{{SCRATCH}}/copy.txt says exactly what source.txt does",
-                check: .fileText(relativePath: "copy.txt", text: "Compound workflow payload {{RUN}}")
+                description: "{{SCRATCH}}/copy-{{RUN}}.txt says exactly what source.txt does, which is still there",
+                check: .all([
+                    .fileText(relativePath: "copy-{{RUN}}.txt", text: "Compound workflow payload {{RUN}}"),
+                    .fileText(relativePath: "source.txt", text: "Compound workflow payload {{RUN}}"),
+                ])
             ),
             apps: [.textEdit],
             usesClipboard: true,
@@ -390,6 +397,8 @@ public enum EvalSuite {
                 check: .note(title: "Superdive Code {{RUN}}", lines: ["SD-9472"], only: false)
             ),
             apps: [.safari, .notes],
+            ownTexts: ["SD-9472"],
+            usesClipboard: true,
             expectedSteps: 6...15,
             timeout: .seconds(120)
         ),
@@ -406,8 +415,8 @@ public enum EvalSuite {
                 ready: .frontmost(.finder)
             ),
             verify: EvalVerification(
-                description: "Calculator becomes frontmost app, without the Brain",
-                check: .all([.frontmost(.calculator), .fastPath])
+                description: "Calculator is the app in front, with a window open, without the Brain",
+                check: .all([.frontmost(.calculator), .window(of: .calculator), .fastPath])
             ),
             apps: [.calculator],
             expectedSteps: 1...2,
@@ -445,7 +454,7 @@ public enum EvalSuite {
                 ready: .frontmost(.calculator)
             ),
             verify: EvalVerification(
-                description: "A mark is on Calculator's Clear button, and nothing was clicked or typed",
+                description: "A mark is on Calculator's Clear button and on no other, and nothing was clicked or typed",
                 check: .marksCalculatorClear
             ),
             apps: [.calculator],
@@ -463,8 +472,9 @@ public enum EvalSuite {
                 ready: .frontmost(.textEdit)
             ),
             verify: EvalVerification(
-                description: "A mark is on the menu bar or names File, New or its shortcut, and nothing was clicked or typed",
-                check: .teaches(words: ["File", "New", "⌘N", "Cmd+N", "Cmd-N", "Command+N", "Command-N", "Command N"])
+                description: "A mark is on the File menu, on a New button or names the shortcut, and nothing was clicked or typed",
+                check: .teaches(app: .textEdit, shortcuts: ["⌘N", "⌘ N", "⌘+N", "Cmd+N", "Cmd-N", "Cmd N", "Command+N", "Command-N", "Command N"],
+                                button: "New")
             ),
             apps: [.textEdit],
             expectedSteps: 1...4,
@@ -521,7 +531,8 @@ public enum EvalSuite {
         EvalTask(
             id: id, category: .calculator, title: title, prompt: prompt,
             setup: EvalSetup(description: "Calculator in front, at 0", clearsCalculator: true),
-            verify: EvalVerification(description: "Calculator's display is \(result) and no other number", check: .calculator(shows: result)),
+            verify: EvalVerification(description: "Calculator's display is \(result) and no other number, and nobody typed \(result)",
+                                     check: .all([.calculator(shows: result), .notTyped(result)])),
             apps: [.calculator], expectedSteps: expectedSteps, timeout: timeout)
     }
 

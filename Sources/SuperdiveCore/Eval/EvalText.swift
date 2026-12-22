@@ -1,5 +1,19 @@
 import Foundation
 
+/// Text as its reader sees it.
+enum EvalText {
+    /// The same to the eye, and typed for one another by macOS and by Brains.
+    private static let twins: [Character: Character] = [
+        "\u{2010}": "-", "\u{2011}": "-", "\u{2018}": "'", "\u{2019}": "'", "\u{201C}": "\"", "\u{201D}": "\"",
+        "\u{00A0}": " ", "\u{202F}": " ", "\u{2009}": " ",
+    ]
+
+    /// `text` with plain quotes, hyphens and spaces, and without what can't be seen. A dash stays one.
+    static func plain(_ text: String) -> String {
+        EvalNumber.visible(String(text.map { twins[$0] ?? $0 }))
+    }
+}
+
 /// Reads a number the way a person reads it on the screen, in any locale.
 enum EvalNumber {
     private static let grouping: Set<Character> = [".", ",", " ", "\u{00A0}", "\u{202F}", "\u{2009}", "'", "\u{2019}", "\u{066C}"]
@@ -77,12 +91,15 @@ enum EvalNumber {
     }
 
     /// The number a text ends with: "437", "19 × 23 = 437", "The answer is 437."
-    static func last(in text: String) -> Set<Decimal> {
+    static func last(in text: String) -> Set<Decimal> { all(in: text).last ?? [] }
+
+    /// The numbers in a text, in their order.
+    static func all(in text: String) -> [Set<Decimal>] {
         let whole = readings(text)
-        if !whole.isEmpty { return whole }
+        if !whole.isEmpty { return [whole] }
         return text.split { $0.isWhitespace || "=+*/×÷()".contains($0) }
             .map { readings($0.trimmingCharacters(in: CharacterSet(charactersIn: ".,:;!?\"'"))) }
-            .last { !$0.isEmpty } ?? []
+            .filter { !$0.isEmpty }
     }
 }
 
@@ -98,11 +115,11 @@ struct EvalDocument: Equatable {
     var text: String { runs.map(\.text).joined() }
     var isAllBold: Bool { runs.allSatisfy { $0.bold || $0.text.allSatisfy(\.isWhitespace) } }
 
-    /// The lines that say something, without the bullets and boxes a list puts before them.
-    static func lines(_ text: String) -> [String] {
+    /// The lines that say something. `inList`: without the bullets and boxes that Notes puts before them; in a file they are text.
+    static func lines(_ text: String, inList: Bool = false) -> [String] {
         text.split(whereSeparator: \.isNewline).map { line in
-            var line = EvalNumber.visible(String(line).replacingOccurrences(of: "\u{FFFC}", with: ""))
-            if let mark = line.first, "•◦▪-–*".contains(mark), line.dropFirst().first?.isWhitespace == true {
+            var line = EvalText.plain(String(line).replacingOccurrences(of: "\u{FFFC}", with: ""))
+            if inList, let mark = line.first, "•◦▪-–*".contains(mark), line.dropFirst().first?.isWhitespace == true {
                 line = line.dropFirst().trimmingCharacters(in: .whitespaces)
             }
             return line

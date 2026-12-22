@@ -58,15 +58,48 @@ public final class MacEvalScreen: EvalScreen {
 
     public func calculatorClearButton() async -> CGRect? {
         await inWindow(of: EvalApp.calculator.bundleID) { window in
-            guard let button = self.clearButton(in: window) else { return nil }
-            let values = self.reader.values(button, [AX.position, AX.size])
-            return AX.frame(origin: values[0], extent: values[1])
+            self.clearButton(in: window).flatMap { self.frame(of: $0) }
         }
     }
 
     /// The one button is "Clear" while there is a number to take away, and "All Clear" after that.
     private func clearButton(in window: AXUIElement) -> AXUIElement? {
         first(in: window) { $0.role == "AXButton" && ["AllClear", "Clear"].contains($0.identifier) }
+    }
+
+    // MARK: Windows, menus, buttons
+
+    public func hasWindow(_ bundleID: String) async -> Bool? {
+        await inApp(bundleID) { app in
+            (self.reader.attribute(app, AX.windows) as? [AnyObject]).map { windows in
+                windows.compactMap(AX.element).contains { AX.bool(self.reader.attribute($0, AX.minimized)) != true }
+            }
+        }
+    }
+
+    /// The third on every menu bar: after the Apple menu and the app's own.
+    public func fileMenu(of bundleID: String) async -> CGRect? {
+        await inApp(bundleID) { app in
+            guard let bar = AX.element(self.reader.attribute(app, AX.menuBar)) else { return nil }
+            let menus = self.reader.children(bar, limit: 3)
+            return menus.count == 3 ? self.frame(of: menus[2]) : nil
+        }
+    }
+
+    public func buttons(of bundleID: String) async -> [CGRect] {
+        await inWindow(of: bundleID) { window in
+            var frames: [CGRect] = []
+            self.walk(window) { node in
+                if node.role == "AXButton", let frame = self.frame(of: node.element) { frames.append(frame) }
+                return true
+            }
+            return frames
+        } ?? []
+    }
+
+    private func frame(of element: AXUIElement) -> CGRect? {
+        let values = reader.values(element, [AX.position, AX.size])
+        return AX.frame(origin: values[0], extent: values[1])
     }
 
     // MARK: Text fields
@@ -98,7 +131,7 @@ public final class MacEvalScreen: EvalScreen {
         kept.withLock { $0 = items }
     }
 
-    public func giveBackClipboard(ifItHolds mark: String) async {
+    public func giveBackClipboard(ifItHolds texts: [String]) async {
         let items = kept.withLock { kept -> [[String: Data]]? in
             defer { kept = nil }
             return kept
@@ -106,7 +139,7 @@ public final class MacEvalScreen: EvalScreen {
         guard let items else { return }
         await MainActor.run { [pasteboard] in
             let board = NSPasteboard(name: pasteboard)
-            guard board.string(forType: .string)?.contains(mark) == true else { return }
+            guard let copied = board.string(forType: .string), texts.contains(where: copied.contains) else { return }
             board.clearContents()
             board.writeObjects(items.filter { !$0.isEmpty }.map { saved in
                 let item = NSPasteboardItem()
@@ -126,14 +159,17 @@ public final class MacEvalScreen: EvalScreen {
     }
 
     private func inWindow<Result: Sendable>(of bundleID: String, _ read: @escaping @Sendable (AXUIElement) -> Result?) async -> Result? {
+        await inApp(bundleID) { [reader] app in
+            let window = AX.element(reader.attribute(app, AX.focusedWindow)) ?? AX.element(reader.attribute(app, AX.mainWindow))
+                ?? (reader.attribute(app, AX.windows) as? [AnyObject])?.lazy.compactMap(AX.element).first
+            return window.flatMap(read)
+        }
+    }
+
+    private func inApp<Result: Sendable>(_ bundleID: String, _ read: @escaping @Sendable (AXUIElement) -> Result?) async -> Result? {
         guard hidden.app(for: bundleID) == nil, let pid = running(bundleID) else { return nil }
         return await withCheckedContinuation { continuation in
-            queue.async { [reader] in
-                let app = reader.application(pid)
-                let window = AX.element(reader.attribute(app, AX.focusedWindow)) ?? AX.element(reader.attribute(app, AX.mainWindow))
-                    ?? (reader.attribute(app, AX.windows) as? [AnyObject])?.lazy.compactMap(AX.element).first
-                continuation.resume(returning: window.flatMap(read))
-            }
+            queue.async { [reader] in continuation.resume(returning: read(reader.application(pid))) }
         }
     }
 

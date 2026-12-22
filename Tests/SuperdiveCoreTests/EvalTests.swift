@@ -61,8 +61,8 @@ import Testing
 
     @Test func scratchPlaceholderResolvesInPromptAndShellCommands() {
         let task = EvalSuite.defaultTasks.first { $0.id == "textedit-create-save" }!
-        let resolved = task.resolvedPrompt(scratchPath: "/tmp/eval-scratch-1")
-        #expect(resolved.contains("/tmp/eval-scratch-1/note.txt"))
+        let resolved = task.resolvedPrompt(scratchPath: "/tmp/eval-scratch-1", mark: "R7KQ2")
+        #expect(resolved.contains("/tmp/eval-scratch-1/note-R7KQ2.txt"))
         #expect(!resolved.contains(EvalTask.scratchPlaceholder))
 
         let cmd = EvalShellCommand.sh(#"ls "{{SCRATCH}}/report.txt""#).resolving(scratchPath: "/tmp/eval-scratch-1")

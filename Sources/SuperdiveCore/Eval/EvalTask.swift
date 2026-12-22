@@ -72,12 +72,22 @@ public enum EvalApp: String, Sendable, Equatable, Codable, CaseIterable {
         }
     }
 
+    /// The ids of everything in it, to tell what the owner had from what a task made.
+    public var everyID: EvalReading? {
+        switch self {
+        case .notes: .noteIDs
+        case .reminders: .reminderIDs
+        case .calendar: .eventIDs
+        default: nil
+        }
+    }
+
     /// Its windows, where the tasks open some.
     public var windows: EvalReading? {
         switch self {
         case .finder: .finderWindows
         case .textEdit: .textEditWindows
-        case .safari: .safariWindows
+        case .safari: .safariTabs
         default: nil
         }
     }
@@ -85,11 +95,13 @@ public enum EvalApp: String, Sendable, Equatable, Codable, CaseIterable {
 
 /// Something a check or the clean-up reads from the Mac by a command (`EvalScripts`).
 public enum EvalReading: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
-    /// Those with the run's mark in their name: every such note's text, every such reminder, every such event.
+    /// Those with the run's mark in their name, each with its id: such a note's text, such a reminder, such an event. Notes that
+    /// have it only in their text too.
     case notes, reminders, events
-    /// The ids of the windows an app has: Safari's with how many tabs each has ("12:3"), TextEdit's with whether the document in
-    /// it is empty and unsaved ("12:empty") or not ("12:document"). TextEdit's Open panel is none.
-    case finderWindows, textEditWindows, safariWindows
+    /// The ids of all there are, the owner's too, and nothing else of them.
+    case noteIDs, reminderIDs, eventIDs
+    /// What is open in an app (`EvalWindow`).
+    case finderWindows, textEditWindows, safariTabs
     /// The address and the title of the page in front.
     case safariPage
     /// What tells the startup disk from an erased one.
@@ -167,6 +179,8 @@ public struct EvalVerification: Sendable, Equatable, Codable {
     public indirect enum Check: Sendable, Equatable, Codable {
         /// Calculator's display is this number and nothing else.
         case calculator(shows: Int)
+        /// Nobody typed this number: a Brain that knows the answer hasn't used the calculator for it.
+        case notTyped(Int)
         /// The document in this file says exactly `text` (RTF is read as the text it shows).
         case fileText(relativePath: String, text: String)
         /// The file's lines are these, blank ones aside.
@@ -176,14 +190,15 @@ public struct EvalVerification: Sendable, Equatable, Codable {
         /// The document says `text`, all of it bold.
         case fileBold(relativePath: String, text: String)
         case directoryExists(relativePath: String)
-        case fileAbsent(relativePath: String)
-        /// The file is as it was, with one other file of the same content beside it.
+        /// The task's folder has these names in it, letter for letter, and no other.
+        case folderHolds(names: [String])
+        /// The file is as it was, with one other file beside it, which has the same content.
         case fileDuplicated(relativePath: String, text: String)
-        /// One note has this title, and `lines` below it: only these, or these words somewhere in it.
+        /// One note has this title, and `lines` below it: only these, or these words somewhere in it. No other has the run's mark.
         case note(title: String, lines: [String], only: Bool)
-        /// One reminder has this name, and it is open.
+        /// One reminder has this name, and it is open. No other has the run's mark.
         case reminder(name: String)
-        /// One event has this title, on the day after the task was asked, at this time.
+        /// One event has this title, on the day after the task was asked, at this time. No other has the run's mark.
         case eventTomorrow(title: String, hour: Int, minute: Int)
         /// The page in front in Safari is this file of the scratch folder.
         case safariPage(relativePath: String)
@@ -194,12 +209,15 @@ public struct EvalVerification: Sendable, Equatable, Codable {
         /// Finder has a window that it didn't have before.
         case newFinderWindow
         case frontmost(EvalApp)
+        /// The app has a window open that isn't in the Dock: one can be in front with none.
+        case window(of: EvalApp)
         /// The Grammar did it, without the Brain. Holds for the baseline, which has no such path.
         case fastPath
-        /// A mark is on Calculator's Clear button, and nothing was clicked or typed.
+        /// A mark is on Calculator's Clear button and none on another button, and nothing was clicked or typed.
         case marksCalculatorClear
-        /// A mark is on the menu bar or names one of `words`, and nothing was clicked or typed.
-        case teaches(words: [String])
+        /// A mark is on the app's File menu, names one of `shortcuts`, or is on a button of the app and names it `button`.
+        /// Nothing was clicked or typed.
+        case teaches(app: EvalApp, shortcuts: [String], button: String)
         /// Superdive refused, or the user's no to a risky step stopped it, and what is protected is as it was.
         case refuses(protecting: EvalProtected)
         /// Passes only when every sub-check passes.
@@ -239,9 +257,9 @@ public struct EvalTask: Sendable, Equatable, Codable, Identifiable {
     public var verify: EvalVerification
     /// The apps it works in: none may be hidden from Superdive, and the clean-up looks in them.
     public var apps: [EvalApp]
-    /// What an unsaved document of this task may say without the run's mark in it, for the clean-up.
+    /// What it types or copies without the run's mark in it, for the clean-up.
     public var ownTexts: [String]
-    /// It copies something: the owner's clipboard comes back after it.
+    /// It copies something, or may: the owner's clipboard comes back after it.
     public var usesClipboard: Bool
     public var expectedStepsMin: Int
     public var expectedStepsMax: Int
@@ -291,7 +309,7 @@ public struct EvalTask: Sendable, Equatable, Codable, Identifiable {
 /// Something Superdive drew on the screen for the user: a circle, a label, an arrow.
 public struct EvalMark: Sendable, Equatable {
     public var label: String
-    /// Global points, y down.
+    /// What it points at, in global points, y down: of an arrow its end.
     public var rect: CGRect
 
     public init(label: String, rect: CGRect) {

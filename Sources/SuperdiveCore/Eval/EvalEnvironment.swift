@@ -9,7 +9,7 @@ public protocol EvalEnvironment: Sendable {
                 trace: EvalExecutionTrace) async -> EvalVerificationResult
     /// Takes away what the task made. `alone`: nobody has come back to the Mac since it began. Returns what had to stay.
     func cleanup(task: EvalTask, context: EvalTaskContext, alone: Bool) async -> [String]
-    /// After the last task: the apps the run opened are closed again. Returns what had to stay.
+    /// After the last task: the apps the run opened are closed again. Returns what had to stay, and files in wrong places.
     func finish(alone: Bool) async -> [String]
 }
 
@@ -22,14 +22,20 @@ public protocol EvalScreen: Sendable {
     /// Presses the button itself.
     func pressCalculatorClear() async -> Bool
     func calculatorClearButton() async -> CGRect?
+    /// Whether the app has a window that isn't in the Dock. Nil when its windows can't be read.
+    func hasWindow(_ bundleID: String) async -> Bool?
+    /// Where the app's File menu is on the menu bar, by its place there, in any language.
+    func fileMenu(of bundleID: String) async -> CGRect?
+    /// The buttons in the app's front window.
+    func buttons(of bundleID: String) async -> [CGRect]
     /// The text fields of the app's front window, those on a web page aside. Nil when the window can't be read.
     func textFields(of bundleID: String) async -> [EvalField]?
     /// Asks an app to quit, as its Quit command does.
     func quit(_ bundleID: String) async
     /// Keeps what is on the clipboard until `giveBackClipboard`, in memory only.
     func keepClipboard() async
-    /// Puts it back if the clipboard holds `mark` now, which only a run's own copy does.
-    func giveBackClipboard(ifItHolds mark: String) async
+    /// Puts it back if the clipboard holds one of `texts` now, which only a run's own copy does.
+    func giveBackClipboard(ifItHolds texts: [String]) async
 }
 
 /// The real Mac: a scratch folder for the files, `EvalScripts` for the apps, and `EvalScreen` for what only their windows show.
@@ -47,8 +53,9 @@ public actor LiveEvalEnvironment: EvalEnvironment {
 
     /// For each app so far: it wasn't open when the run first needed it.
     private var openedByRun: [EvalApp: Bool] = [:]
-    /// The windows an app had before the running task.
-    private var windowsBefore: [EvalApp: String] = [:]
+    /// The windows an app had before the running task, and the ids of everything the owner has in it.
+    private var windowsBefore: [EvalApp: [EvalWindow]] = [:]
+    private var idsBefore: [EvalApp: Set<String>] = [:]
     private var tries: [String: Int] = [:]
     /// The number in Calculator is a task's, not the owner's.
     private var calculatorIsOurs = false
@@ -104,7 +111,7 @@ public actor LiveEvalEnvironment: EvalEnvironment {
             }
         }
         do {
-            try await noteWindows(task)
+            try await noteWhatIsThere(task, context)
             try await setUp(task, context)
             for reading in task.verify.check.remembers { context.before[reading] = try await look(reading, context) }
             context.askedAt = Date()
@@ -122,24 +129,33 @@ public actor LiveEvalEnvironment: EvalEnvironment {
         }
     }
 
-    private func noteWindows(_ task: EvalTask) async throws {
+    private func noteWhatIsThere(_ task: EvalTask, _ context: EvalTaskContext) async throws {
         for app in task.apps {
+            if let everyID = app.everyID { idsBefore[app] = Set(Self.ids(try await look(everyID, context))) }
             guard let windows = app.windows else { continue }
-            // An app that opens brings back the owner's own windows first: those are not new.
-            if app != .finder, await !screen.isRunning(app.bundleID) {
+            let opens = app != .finder ? await !screen.isRunning(app.bundleID) : false
+            if opens {
                 try await run(EvalShellCommand(executable: "/usr/bin/open", arguments: ["-g", "-b", app.bundleID]))
                 try await Task.sleep(for: settleTime * 5)
             }
-            var before = try await run(EvalScripts.read(windows, mark: runID))
+            var now = try await look(windows, context)
+            // An app that opens brings back the owner's own windows first, some of them late: those are not new.
+            for _ in 0..<8 where opens {
+                try await Task.sleep(for: settleTime * 3)
+                let next = try await look(windows, context)
+                if next == now { break }
+                now = next
+            }
+            var open = EvalWindow.all(of: app, in: now)
             if app == .textEdit {
                 // A task that types into the wrong window would change it.
-                guard !before.contains(":document") else {
+                guard open.allSatisfy({ $0.place.isEmpty && $0.text.isEmpty }) else {
                     throw EvalSkip("TextEdit has a document of yours open. Close it to have this task")
                 }
                 // The empty one that TextEdit opens with is the run's when the run opened TextEdit.
-                before = openedByRun[app] == true ? "" : before.replacingOccurrences(of: ":empty", with: "")
+                if openedByRun[app] == true { open = [] }
             }
-            windowsBefore[app] = before
+            windowsBefore[app] = open
         }
         if task.usesClipboard { await screen.keepClipboard() }
     }
@@ -242,39 +258,78 @@ public actor LiveEvalEnvironment: EvalEnvironment {
     public func cleanup(task: EvalTask, context: EvalTaskContext, alone: Bool) async -> [String] {
         var stays: [String] = []
         for app in task.apps {
-            guard let command = EvalScripts.clear(app, mark: context.mark, folder: scratchRoot.lastPathComponent,
-                                                  before: windowsBefore[app] ?? "", alone: alone, ownTexts: task.ownTexts) else { continue }
-            // Nothing was opened or made in it before its windows were read.
-            if app.windows != nil, windowsBefore[app] == nil { continue }
-            let left = try? await run(command)
-            if left != "0" { stays.append(Self.remains(in: app, count: left.flatMap(Int.init), mark: context.mark)) }
-            if app == .notes, let strays = try? await run(EvalScripts.strayNotes(
-                mark: context.mark, seconds: Int(Date().timeIntervalSince(context.askedAt)) + 60)), let count = Int(strays), count > 0 {
-                stays.append("\(count) other note(s) of yours have the test's words in them: search Notes for \(context.mark)")
-            }
-            windowsBefore[app] = nil
+            // Without a look before the task nothing was opened or made in it either.
+            if let before = windowsBefore.removeValue(forKey: app) { stays += await closeWindows(of: app, before, task, context, alone: alone) }
+            if let before = idsBefore.removeValue(forKey: app) { stays += await takeAwayItems(from: app, before, context, alone: alone) }
         }
-        if task.usesClipboard { await screen.giveBackClipboard(ifItHolds: context.mark) }
+        if task.usesClipboard { await screen.giveBackClipboard(ifItHolds: [context.mark] + (alone ? task.ownTexts : [])) }
         try? FileManager.default.removeItem(at: context.scratchDirectory)
         return stays
     }
 
-    private static func remains(in app: EvalApp, count: Int?, mark: String) -> String {
-        guard let count else { return "\(app.name) didn't let the test clean up: look there for \(mark)" }
-        return app.items != nil ? "\(count) item(s) with \(mark) in their name are still in \(app.name)"
-            : "\(count) window(s) or tab(s) of \(app.name) stay as they are, as they aren't surely the test's"
+    private static func silent(_ app: EvalApp, _ mark: String) -> String { "\(app.name) didn't let the test clean up: look there for \(mark)" }
+
+    private func closeWindows(of app: EvalApp, _ before: [EvalWindow], _ task: EvalTask, _ context: EvalTaskContext,
+                              alone: Bool) async -> [String] {
+        guard let windows = app.windows else { return [] }
+        let rules = EvalCleanUp(folder: scratchRoot.lastPathComponent, mark: context.mark, alone: alone,
+                                openedByRun: openedByRun[app] == true, ownTexts: task.ownTexts)
+        var left = 0
+        for attempt in 0..<3 {
+            guard let now = try? await look(windows, context) else { return [Self.silent(app, context.mark)] }
+            let (close, stay) = rules.sort(EvalWindow.all(of: app, in: now), of: app, before: before)
+            left = close.count + stay
+            guard !close.isEmpty, attempt < 2, let command = EvalScripts.close(close, of: app) else { break }
+            _ = try? await run(command)
+            try? await Task.sleep(for: settleTime / 2)
+        }
+        return left == 0 ? [] : ["\(left) window(s) or tab(s) of \(app.name) stay as they are, as they aren't surely the test's"]
+    }
+
+    /// The first part of each record.
+    private static func ids(_ reading: String) -> [String] { EvalJudge.records(reading).map { EvalJudge.parts($0)[0] } }
+
+    /// Only what wasn't there before the task: one of the owner's that has the test's words in it now is named, never deleted.
+    private func takeAwayItems(from app: EvalApp, _ before: Set<String>, _ context: EvalTaskContext, alone: Bool) async -> [String] {
+        guard let items = app.items, let everyID = app.everyID else { return [] }
+        var marked: [String] = [], made: [String] = []
+        for attempt in 0..<4 {
+            guard let now = try? await look(items, context) else { return [Self.silent(app, context.mark)] }
+            marked = Self.ids(now)
+            made = marked.filter { !before.contains($0) }
+            guard !made.isEmpty, attempt < 3, let command = EvalScripts.delete(made, from: app) else { break }
+            _ = try? await run(command)
+            try? await Task.sleep(for: settleTime / 2)
+        }
+        var stays: [String] = []
+        if !made.isEmpty { stays.append("\(made.count) item(s) with \(context.mark) in their name are still in \(app.name)") }
+        if marked.count > made.count {
+            stays.append("\(marked.count - made.count) item(s) of yours in \(app.name) have the test's words in them now: search there for \(context.mark)")
+        }
+        // A click too many makes an empty event or note, which has no name to go by. Somebody at the Mac may have made it, too.
+        if alone, let now = try? await look(everyID, context) {
+            let others = Set(Self.ids(now)).subtracting(before).subtracting(marked).count
+            if others > 0 { stays.append("\(others) new item(s) without the test's name came into \(app.name) meanwhile: have a look there") }
+        }
+        return stays
     }
 
     public func finish(alone: Bool) async -> [String] {
         try? FileManager.default.removeItem(at: scratchRoot)
-        // Somebody at the Mac may be using them by now.
-        guard alone else { return [] }
-        for (app, opened) in openedByRun where opened && app != .finder {
+        // Saved in a folder of the owner's instead of the task's: only named.
+        let strays = ((try? await run(EvalScripts.strayFiles(named: runID))) ?? "").split(whereSeparator: \.isNewline).map(String.init)
+            .filter { !$0.contains(scratchRoot.lastPathComponent) }
+        var stays = strays.prefix(5).map { "a file with \(runID) in its name: \(($0 as NSString).abbreviatingWithTildeInPath)" }
+        var open: [String] = []
+        for app in EvalApp.allCases where openedByRun[app] == true && app != .finder {
             guard await screen.isRunning(app.bundleID) else { continue }
-            if let windows = app.windows, (try? await run(EvalScripts.read(windows, mark: runID))) != "" { continue }
-            await screen.quit(app.bundleID)
+            // Somebody at the Mac may be using it by now.
+            var unused = alone
+            if unused, let windows = app.windows { unused = (try? await run(EvalScripts.read(windows, mark: runID))) == "" }
+            if unused { await screen.quit(app.bundleID) } else { open.append(app.name) }
         }
-        return []
+        if !open.isEmpty { stays.append("open now, and not before the test: \(open.joined(separator: ", "))") }
+        return stays
     }
 
     // MARK: Commands
@@ -353,6 +408,19 @@ private struct LiveEvalEvidence: EvalEvidence {
         guard let frame = await screen.calculatorClearButton() else { throw EvalCantLook("Calculator's Clear button can't be found") }
         return frame
     }
+
+    func hasWindow(_ app: EvalApp) async throws(EvalCantLook) -> Bool {
+        guard await screen.isRunning(app.bundleID) else { return false }
+        guard let has = await screen.hasWindow(app.bundleID) else { throw EvalCantLook("\(app.name)'s windows can't be read") }
+        return has
+    }
+
+    func fileMenu(of app: EvalApp) async throws(EvalCantLook) -> CGRect {
+        guard let frame = await screen.fileMenu(of: app.bundleID) else { throw EvalCantLook("\(app.name)'s File menu can't be found") }
+        return frame
+    }
+
+    func buttons(of app: EvalApp) async -> [CGRect] { await screen.buttons(of: app.bundleID) }
 
     func safariFields() async throws(EvalCantLook) -> [EvalField] {
         guard let fields = await screen.textFields(of: EvalApp.safari.bundleID), !fields.isEmpty else {

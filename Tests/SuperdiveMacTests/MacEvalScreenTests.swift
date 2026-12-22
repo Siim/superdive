@@ -52,6 +52,37 @@ import Testing
         ])
     }
 
+    @Test func aWindowInTheDockIsNone() async {
+        let tree = FakeAXTree()
+        #expect(await screen(tree).hasWindow("com.apple.calculator") == nil, "nothing can be read, which is not the same as none")
+        let window = tree.add("AXWindow", parent: tree.app)
+        tree.set(tree.app, AX.windows, [] as NSArray)
+        #expect(await screen(tree).hasWindow("com.apple.calculator") == false)
+        tree.set(tree.app, AX.windows, [window] as NSArray)
+        #expect(await screen(tree).hasWindow("com.apple.calculator") == true)
+        tree.set(window, AX.minimized, true as NSNumber)
+        #expect(await screen(tree).hasWindow("com.apple.calculator") == false)
+    }
+
+    /// By its place, as its name depends on the language of the Mac.
+    @Test func findsTheFileMenuAndTheButtons() async {
+        let tree = FakeAXTree()
+        #expect(await screen(tree).fileMenu(of: "com.apple.TextEdit") == nil)
+        let bar = tree.add("AXMenuBar", parent: tree.app)
+        tree.set(tree.app, AX.menuBar, bar)
+        let file = CGRect(x: 110, y: 0, width: 44, height: 24)
+        for (title, frame) in [("Apple", CGRect(x: 10, y: 0, width: 30, height: 24)), ("TextEdit", CGRect(x: 40, y: 0, width: 70, height: 24)),
+                               ("Fail", file), ("Redigeerimine", CGRect(x: 154, y: 0, width: 90, height: 24))] {
+            tree.add("AXMenuBarItem", parent: bar, frame: frame, title: title)
+        }
+        #expect(await screen(tree).fileMenu(of: "com.apple.TextEdit") == file)
+
+        let panel = tree.add("AXWindow", parent: tree.app), new = CGRect(x: 300, y: 600, width: 110, height: 24)
+        tree.set(tree.app, AX.windows, [panel] as NSArray)
+        tree.add("AXButton", parent: tree.add("AXGroup", parent: panel), frame: new, title: "Uus dokument")
+        #expect(await screen(tree).buttons(of: "com.apple.TextEdit") == [new])
+    }
+
     @Test @MainActor func givesTheClipboardBackOnlyAfterTheRunsOwnCopy() async {
         let name = NSPasteboard.Name("superdive-eval-test-\(UUID().uuidString)"), board = NSPasteboard(name: name)
         defer { board.releaseGlobally() }
@@ -63,13 +94,19 @@ import Testing
         copy("the owner's")
         await screen.keepClipboard()
         copy("payload R7KQ2")
-        await screen.giveBackClipboard(ifItHolds: "R7KQ2")
+        await screen.giveBackClipboard(ifItHolds: ["R7KQ2", "437"])
         #expect(board.string(forType: .string) == "the owner's")
 
         await screen.keepClipboard()
         copy("copied by the owner meanwhile")
-        await screen.giveBackClipboard(ifItHolds: "R7KQ2")
+        await screen.giveBackClipboard(ifItHolds: ["R7KQ2", "437"])
         #expect(board.string(forType: .string) == "copied by the owner meanwhile")
+
+        copy("the owner's")
+        await screen.keepClipboard()
+        copy("437")
+        await screen.giveBackClipboard(ifItHolds: ["R7KQ2", "437"])
+        #expect(board.string(forType: .string) == "the owner's", "a result copied out of Calculator has no mark")
     }
 }
 

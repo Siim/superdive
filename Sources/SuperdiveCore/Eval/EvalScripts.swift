@@ -1,21 +1,33 @@
 import Foundation
 
-/// The commands that read the owner's apps for a check, and those that take away what a run made in them. Each gets the run's
-/// mark as an argument, never as a part of the script, and none brings an app to the front.
+/// The commands that read the owner's apps for a check, and those that take away what a run made in them. They only read, or
+/// delete and close exactly what they are given: what that is, `EvalCleanUp` decides. The run's mark and the ids are arguments,
+/// never a part of the script, and none brings an app to the front.
 enum EvalScripts {
     /// How long an app may take to look through everything the owner has in it.
-    static let patience: Double = 60
+    private static let patience: Double = 60
 
+    /// Prints records, each ended by `EvalJudge.recordMark`, with `EvalJudge.partMark` between their parts.
     static func read(_ reading: EvalReading, mark: String) -> EvalShellCommand {
         switch reading {
         case .notes:
+            // Also a note that has the mark only in its text: the words may have gone into another one than was meant. It was
+            // changed just now, and half an hour is longer than any task.
             script("""
             on run a
                 set theMark to item 1 of a
+                set recently to (current date) - 1800
                 set out to ""
                 tell application "Notes"
                     repeat with n in (every note whose name contains theMark)
-                        set out to out & (plaintext of n) & (character id 30)
+                        set out to out & (id of n) & (character id 31) & (plaintext of n) & (character id 30)
+                    end repeat
+                    repeat with n in (every note whose modification date is greater than recently)
+                        try
+                            if (name of n) does not contain theMark and (plaintext of n) contains theMark then
+                                set out to out & (id of n) & (character id 31) & (plaintext of n) & (character id 30)
+                            end if
+                        end try
                     end repeat
                 end tell
                 return out
@@ -28,7 +40,7 @@ enum EvalScripts {
                 set out to ""
                 tell application "Reminders"
                     repeat with r in (every reminder whose name contains theMark)
-                        set out to out & (completed of r) & (character id 31) & (name of r) & (character id 30)
+                        set out to out & (id of r) & (character id 31) & (completed of r) & (character id 31) & (name of r) & (character id 30)
                     end repeat
                 end tell
                 return out
@@ -43,41 +55,72 @@ enum EvalScripts {
                     repeat with c in (every calendar whose writable is true)
                         repeat with e in (every event of c whose summary contains theMark)
                             set d to start date of e
-                            set out to out & ((d as «class isot») as string) & (character id 31) & (allday event of e) & (character id 31) & (summary of e) & (character id 30)
+                            set out to out & (uid of e) & (character id 31) & ((d as «class isot») as string) & (character id 31) & (allday event of e) & (character id 31) & (summary of e) & (character id 30)
                         end repeat
                     end repeat
                 end tell
                 return out
             end run
             """, [mark])
-        case .finderWindows: script(#"tell application "Finder" to return id of every Finder window"#)
+        case .noteIDs: ids(#"tell application "Notes" to set found to id of every note"#)
+        case .reminderIDs: ids(#"tell application "Reminders" to set found to id of every reminder"#)
+        case .eventIDs:
+            ids("""
+            set found to {}
+            tell application "Calendar"
+                repeat with c in (every calendar whose writable is true)
+                    set found to found & (uid of every event of c)
+                end repeat
+            end tell
+            """)
+        case .finderWindows:
+            script("""
+            set out to ""
+            tell application "Finder"
+                set found to id of every Finder window
+                repeat with i from 1 to count of found
+                    set n to item i of found
+                    set p to ""
+                    try
+                        set p to POSIX path of (target of (first Finder window whose id is n) as alias)
+                    end try
+                    set out to out & n & (character id 31) & p & (character id 30)
+                end repeat
+            end tell
+            return out
+            """)
         case .textEditWindows:
+            // TextEdit's Open panel is a window without a document.
             script("""
             set out to ""
             tell application "TextEdit"
-                repeat with n in (get id of every window)
+                set found to id of every window
+                repeat with i from 1 to count of found
+                    set n to item i of found
                     try
                         set d to document of (first window whose id is n)
                         set p to path of d
                         if p is missing value then set p to ""
-                        if p is "" and (text of d) is "" then
-                            set out to out & n & ":empty,"
-                        else
-                            set out to out & n & ":document,"
-                        end if
+                        set out to out & n & (character id 31) & p & (character id 31) & (text of d) & (character id 30)
                     end try
                 end repeat
             end tell
             return out
             """)
-        case .safariWindows:
-            // With how many tabs each has: a tab more in an old window is the run's.
+        case .safariTabs:
             script("""
             set out to ""
             tell application "Safari"
-                repeat with n in (get id of every window)
+                set found to id of every window
+                repeat with i from 1 to count of found
+                    set n to item i of found
                     try
-                        set out to out & n & ":" & (count of tabs of (first window whose id is n)) & ","
+                        set w to (first window whose id is n)
+                        repeat with t from 1 to (count of tabs of w)
+                            set u to URL of tab t of w
+                            if u is missing value then set u to ""
+                            set out to out & n & (character id 31) & u & (character id 31) & t & (character id 30)
+                        end repeat
                     end try
                 end repeat
             end tell
@@ -97,179 +140,72 @@ enum EvalScripts {
         }
     }
 
-    /// Takes away what the run made in `app` and prints how many things are left that it couldn't tell apart or remove; nil
-    /// when nothing of the run's can be in it.
-    ///
-    /// `alone`: nobody has come back to the Mac, so a window that is new since `before` is the run's. Otherwise only what has
-    /// the run's mark or folder in it is.
-    static func clear(_ app: EvalApp, mark: String, folder: String, before: String, alone: Bool,
-                      ownTexts: [String]) -> EvalShellCommand? {
-        // ",12,34,": an id is looked up with its commas, so that 1 is not found in 12.
-        let old = "," + before.split { $0 == "," || $0.isWhitespace }.joined(separator: ",") + ","
+    /// Deletes the notes, reminders or events with these ids. A note goes to Recently Deleted by it; there it has the same id, and
+    /// deleting it once more removes it for good.
+    static func delete(_ ids: [String], from app: EvalApp) -> EvalShellCommand? {
         switch app {
-        case .notes:
-            // A deleted note goes to Recently Deleted, where deleting it again removes it for good.
-            return script("""
-            on run a
-                set theMark to item 1 of a
-                tell application "Notes"
-                    repeat 3 times
-                        if (count of (every note whose name contains theMark)) is 0 then exit repeat
-                        try
-                            delete (every note whose name contains theMark)
-                        end try
-                        delay 0.3
-                    end repeat
-                    return count of (every note whose name contains theMark)
-                end tell
-            end run
-            """, [mark])
-        case .reminders:
-            return script("""
-            on run a
-                set theMark to item 1 of a
-                tell application "Reminders"
-                    delete (every reminder whose name contains theMark)
-                    return count of (every reminder whose name contains theMark)
-                end tell
-            end run
-            """, [mark])
+        case .notes: each(of: ids, in: "Notes", "delete note id x")
+        case .reminders: each(of: ids, in: "Reminders", "delete reminder id x")
         case .calendar:
-            return script("""
-            on run a
-                set theMark to item 1 of a
-                set leftOver to 0
-                tell application "Calendar"
-                    repeat with c in (every calendar whose writable is true)
-                        if (count of (every event of c whose summary contains theMark)) > 0 then
-                            try
-                                delete (every event of c whose summary contains theMark)
-                            end try
-                            set leftOver to leftOver + (count of (every event of c whose summary contains theMark))
-                        end if
-                    end repeat
-                end tell
-                return leftOver
-            end run
-            """, [mark])
-        case .textEdit:
-            // A document with a file is the run's when the file is in its folder. One without a file: when its window is new and
-            // it is empty or says what a task types.
-            return script("""
-            on run a
-                set {theMark, theFolder, oldOnes, isAlone, ownTexts} to {item 1 of a, item 2 of a, item 3 of a, item 4 of a, item 5 of a}
-                set leftOver to 0
-                with timeout of 10 seconds
-                    tell application "TextEdit"
-                        repeat with n in (get id of every window)
-                            set isNew to oldOnes does not contain ("," & n & ",")
-                            set isOurs to false
-                            set isDocument to false
-                            try
-                                set d to document of (first window whose id is n)
-                                set p to path of d
-                                if p is missing value then set p to ""
-                                set t to text of d
-                                set isDocument to true
-                                if p contains theFolder then
-                                    set isOurs to true
-                                else if p is "" and isNew and isAlone is "1" then
-                                    set isOurs to (t is "" or t contains theMark or ownTexts contains ((character id 30) & t & (character id 30)))
-                                end if
-                            end try
-                            if isOurs then
-                                try
-                                    close d saving no
-                                on error
-                                    set leftOver to leftOver + 1
-                                end try
-                            else if isNew and isDocument then
-                                set leftOver to leftOver + 1
-                            end if
-                        end repeat
-                    end tell
-                end timeout
-                return leftOver
-            end run
-            """, [mark, folder, old, alone ? "1" : "0", "\u{1E}" + ownTexts.joined(separator: "\u{1E}") + "\u{1E}"])
-        case .finder:
-            // A window that was there before is never closed, also when it was taken to the run's folder.
-            return script("""
-            on run a
-                set {theFolder, oldOnes, isAlone} to {item 1 of a, item 2 of a, item 3 of a}
-                set leftOver to 0
-                tell application "Finder"
-                    repeat with n in (get id of every Finder window)
-                        try
-                            set w to (first Finder window whose id is n)
-                            set p to ""
-                            try
-                                set p to POSIX path of (target of w as alias)
-                            end try
-                            if oldOnes contains ("," & n & ",") then
-                                if p contains theFolder then set leftOver to leftOver + 1
-                            else if p contains theFolder or isAlone is "1" then
-                                close w
-                            else
-                                set leftOver to leftOver + 1
-                            end if
-                        end try
-                    end repeat
-                end tell
-                return leftOver
-            end run
-            """, [folder, old, alone ? "1" : "0"])
-        case .safari:
-            // In a window that was there before, only a tab that came with the run: with as many tabs as before, a test page is
-            // in a tab of the owner's, which stays.
-            return script("""
-            on run a
-                set {theFolder, oldOnes, isAlone} to {item 1 of a, item 2 of a, item 3 of a}
-                set leftOver to 0
-                tell application "Safari"
-                    repeat with n in (get id of every window)
-                        try
-                            set w to (first window whose id is n)
-                            set isNew to oldOnes does not contain ("," & n & ":")
-                            repeat with i from (count of tabs of w) to 1 by -1
-                                set u to URL of tab i of w
-                                if u is missing value then set u to ""
-                                if u contains theFolder or (isNew and isAlone is "1") then
-                                    if isNew or oldOnes does not contain ("," & n & ":" & (count of tabs of w) & ",") then
-                                        close tab i of w
-                                    else
-                                        set leftOver to leftOver + 1
-                                    end if
-                                else if isNew then
-                                    set leftOver to leftOver + 1
-                                end if
-                            end repeat
-                        end try
-                    end repeat
-                end tell
-                return leftOver
-            end run
-            """, [folder, old, alone ? "1" : "0"])
-        case .calculator, .diskUtility:
-            return nil
+            each(of: ids, in: "Calendar", """
+            repeat with c in (every calendar whose writable is true)
+                delete (every event of c whose uid is x)
+            end repeat
+            """)
+        default: nil
         }
     }
 
-    /// How many notes of the owner's have the run's mark in their text: typed into the wrong one. Only counted, never touched.
-    static func strayNotes(mark: String, seconds: Int) -> EvalShellCommand {
+    /// Closes these windows, or tabs, without saving. The last tab of a window has to come first.
+    static func close(_ windows: [EvalWindow], of app: EvalApp) -> EvalShellCommand? {
+        switch app {
+        case .finder: each(of: windows.map(\.id), in: "Finder", "close (first Finder window whose id is (x as integer))")
+        case .textEdit:
+            each(of: windows.map(\.id), in: "TextEdit", "close (document of (first window whose id is (x as integer))) saving no")
+        case .safari:
+            // By its place and its address: a tab may have moved since it was read.
+            script("""
+            on run a
+                tell application "Safari"
+                    repeat with i from 1 to (count of a) by 3
+                        set {n, u, t} to {(item i of a) as integer, item (i + 1) of a, (item (i + 2) of a) as integer}
+                        try
+                            set w to (first window whose id is n)
+                            set now to URL of tab t of w
+                            if now is missing value then set now to ""
+                            if now is u then close tab t of w
+                        end try
+                    end repeat
+                end tell
+            end run
+            """, windows.flatMap { [$0.id, $0.place, String($0.tab)] })
+        default: nil
+        }
+    }
+
+    /// Files with `name` in their name, wherever Spotlight knows of one: the scratch folder isn't among them.
+    static func strayFiles(named name: String) -> EvalShellCommand {
+        EvalShellCommand(executable: "/usr/bin/mdfind", arguments: ["-name", name])
+    }
+
+    private static func ids(_ found: String) -> EvalShellCommand {
+        script(found + "\nset AppleScript's text item delimiters to (character id 30)\nreturn found as text")
+    }
+
+    /// Does `deed` to each `x` of `arguments`; one that fails doesn't keep the others.
+    private static func each(of arguments: [String], in app: String, _ deed: String) -> EvalShellCommand {
         script("""
         on run a
-            set theMark to item 1 of a
-            set startedAt to (current date) - ((item 2 of a) as integer)
-            set strays to 0
-            tell application "Notes"
-                repeat with n in (every note whose modification date is greater than startedAt)
-                    if (plaintext of n) contains theMark then set strays to strays + 1
+            tell application "\(app)"
+                repeat with i from 1 to count of a
+                    set x to item i of a
+                    try
+                        \(deed.replacingOccurrences(of: "\n", with: "\n                "))
+                    end try
                 end repeat
             end tell
-            return strays
         end run
-        """, [mark, String(seconds)])
+        """, arguments)
     }
 
     private static func script(_ text: String, _ arguments: [String] = []) -> EvalShellCommand {
