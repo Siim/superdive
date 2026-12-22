@@ -106,6 +106,7 @@ Simple commands skip the Brain and finish in about one Jev round trip:
 | "remember my work email is …", "forget my work email", "clear memory" | Saves, removes or resets facts in local memory (opt-in in Settings › Memory) |
 | "make the text bigger", "make the text yellow on black", "subtiitrid suuremaks", "taasta subtiitrid" | Adjusts floating subtitle and reply text size or colours (English or Estonian) |
 | "turn on voice replies", "turn off voice replies", "be quiet", "lülita häälvastused sisse" | Toggles ElevenLabs v4 spoken replies or silences current speech (English or Estonian) |
+| "what's on my calendar tomorrow?", "am I free on Friday at three?", "remind me to call mum tomorrow at nine", "add dentist on Friday at 10 to my calendar" | Reads or adds to your calendar and reminders without opening an app (English or Estonian; see [Calendar and reminders](#calendar-and-reminders)) |
 | "list t3 threads", "tell t3 code …", "new t3 thread: …", "open t3 thread …", "stop t3 thread …", "what did t3 say?" | Controls a paired T3 Code server's threads directly (English or Estonian) |
 
 Anything else goes to the Brain, which plans the steps: "reply to Anna that I'm running late", "open Calculator and compute 12 times 7". The Brain writes all the text Superdive types. Questions it can answer ("what does this error mean?") get an answer in the HUD with a **Copy** button (spoken too when spoken replies are on).
@@ -115,6 +116,30 @@ Superdive keeps the steps that finished a task the Brain planned. Ask for the sa
 When a step opens a menu, profile switcher, dropdown or dialog ("switch my profile to anna@example.com"), Superdive looks again and picks the target inside it, instead of stopping once the menu is open.
 
 Start a request with "think hard" or "carefully" to have the Brain think longer about it. For everyday tasks, keep the Brain's effort at low or medium with a Fast or Ultrafast tier: high and extra-high effort make each Brain turn take several seconds, and they turn off the Instant Fast Planner.
+
+### Calendar and reminders
+
+Superdive reads and adds to the calendar and reminders on your Mac directly. No app opens, nothing is clicked, and it works whatever is on screen.
+
+| Say or type | In Estonian |
+|---|---|
+| "what's on my calendar today", "what do I have this week", "what do I have on Friday afternoon" | "mis mul täna kalendris on", "mis mul sel nädalal kalendris on" |
+| "am I free tomorrow at three" | "kas ma olen homme kell kolm vaba" |
+| "when is my next meeting" | "millal on mul järgmine koosolek" |
+| "what are my reminders for today" | "mis meeldetuletused mul täna on" |
+| "remind me to call mum tomorrow at nine", "remind me in 20 minutes to check the oven", "remind me every Friday at four to send the report" | "tuleta mulle homme kell üheksa meelde emale helistada" |
+| "add dentist on Friday at 10 to my calendar", "add standup every weekday at 9:30 to my calendar" | "lisa kalendrisse hambaarst reedel kell 10" |
+
+- The answer is short: "Two things tomorrow: Standup at 9:30 and Dentist at 15:00." Asked during the day, it leaves out what is over. Events that repeat are included; ones you declined are not.
+- After adding, Superdive looks the event or reminder up again before it says "Added", and says the time back. Say "at four" and you hear "at 16:00": from one to six it takes the afternoon, from seven to eleven the morning. It also says what a new event overlaps.
+- An event lasts an hour unless you say otherwise. A day without a time makes it all day.
+- New ones go to your default calendar and reminders list. Name another ("in my Work calendar") and the Brain puts it there.
+- Anything it can't read with certainty ("remind me about this email when I'm back on Monday") goes to the Brain, which can set places, notes, alerts and repeats too.
+- It only reads and adds this way. To change, move or delete an event, or to invite someone, ask as usual: Superdive does that in the app, on screen.
+
+The first time you ask, macOS asks whether Superdive may use your calendar, and separately your reminders. It asks for full access because Superdive reads back what it added. With **Add Only Access** it can still add events, but says "Saved" instead of "Added", since it can't look, and can't say what they overlap or choose a calendar. If you refuse, Superdive tells you where to change it, and tasks the Brain plans use the Calendar and Reminders apps on screen instead.
+
+To turn it off, switch Superdive off in System Settings › Privacy & Security › **Calendars** and **Reminders**.
 
 ### Teach mode
 
@@ -292,6 +317,8 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "… is a macOS shortcut." when picking a shortcut | Pick other keys, or turn that shortcut off in System Settings › Keyboard › Keyboard Shortcuts. |
 | "… is a menu shortcut in apps." when picking a shortcut | Add ⌃ or ⌥ to it, so it doesn't take a menu command such as paste from every app. |
 | "Couldn't find …" | Describe the control as it looks on screen, for example "the blue Send button". |
+| "Superdive isn't allowed to use your calendar." (or reminders) | Turn Superdive on in System Settings › Privacy & Security › Calendars (or Reminders), then ask again. |
+| "Superdive may only add to your calendar, not read it." | Choose **Full Access** for Superdive in System Settings › Privacy & Security › Calendars. |
 | "Stopped after 100 steps." or "Took longer than the time limit." | Split the task, or raise the step budget or time limit in Advanced thresholds. Time spent paused or on a review card doesn't count. |
 | "Download the local vision model first, or add a Jev key in Setup." | The engine is Built-in Local (MLX) and its model isn't downloaded. Download it in **Settings… › Vision & Reflexes**, or switch the engine to Jev. |
 | "Add your Groq API key in Settings → Vision & Reflexes first." | Paste a Groq key there, or switch the engine back to Jev. |
