@@ -4,42 +4,123 @@ import Foundation
 import SuperdiveCore
 import Synchronization
 
+/// The focused text field of the app in front, for `Dictation`: types into it, and replaces what was typed there while it
+/// still stands right before the caret.
+public struct DictatingField: DictationTyping {
+    /// How text gets in and out. Tests give their own, so they touch neither the real clipboard nor the keyboard.
+    struct Keys: Sendable {
+        /// Pastes, and returns whether an app took it. `keep`: text no app took stays on the clipboard.
+        var paste: @Sendable (_ text: String, _ keep: Bool) async -> Bool
+        /// Presses Delete, which takes the selection away.
+        var delete: @Sendable () async -> Void
+
+        static let real = Keys(paste: { text, keep in
+            await DictationInserter.paste(text, on: .general, keep: keep, press: DictationInserter.postCommandV)
+        }, delete: { DictationInserter.postDelete() })
+    }
+
+    private let accessibility: any Accessibility
+    private let keys: Keys
+
+    public init(accessibility: any Accessibility = AXAccessibility.shared) {
+        self.init(accessibility: accessibility, keys: .real)
+    }
+
+    init(accessibility: any Accessibility, keys: Keys) {
+        self.accessibility = accessibility
+        self.keys = keys
+    }
+
+    public func isSecure() async -> Bool {
+        if accessibility.isSecureInputActive() { return true }
+        return await accessibility.dictationTarget()?.isSecure == true
+    }
+
+    public func type(_ text: String, continues: Bool) async -> DictationInsertion {
+        await DictationInserter.insert(text, accessibility: accessibility, continues: continues) { await keys.paste($0, true) }
+    }
+
+    public func breakLine(_ text: String) async -> DictationInsertion {
+        if await isTerminal() { return .noLineBreaks }
+        let target = await accessibility.dictationTarget()
+        guard target?.isSecure != true, !accessibility.isSecureInputActive() else { return .blockedSecureInput }
+        let appName = (await accessibility.frontmostApp())?.name
+        // Pasted, not a Return key: that sends the message in a chat.
+        guard await keys.paste(text, false) else { return .notTaken(text: "") }
+        return .inserted(DictatedPiece(text: text, place: target?.place), appName: appName)
+    }
+
+    public func standing(of piece: DictatedPiece) async -> DictationStanding {
+        await accessibility.dictatedStanding(of: piece)
+    }
+
+    public func replace(_ piece: DictatedPiece, with text: String) async -> DictationReplacement {
+        await replace(piece, with: text, settle: .milliseconds(600))
+    }
+
+    func replace(_ piece: DictatedPiece, with text: String, settle: Duration) async -> DictationReplacement {
+        if text.contains(where: \.isNewline), await isTerminal() { return .refused(.unreadable) }
+        let selected = await accessibility.selectDictated(piece)
+        guard selected == .stands else { return .refused(selected) }
+        // Asked last, right before the key, as for typing.
+        guard !accessibility.isSecureInputActive() else {
+            await accessibility.deselectDictated(piece)
+            return .refused(.secure)
+        }
+        if text.isEmpty {
+            await keys.delete()
+        } else if !(await keys.paste(text, false)) {
+            await accessibility.deselectDictated(piece)
+            return .refused(.unreadable)
+        }
+        // Read back, so the next edit starts from what really stands there.
+        let new = DictatedPiece(text: text, place: piece.place)
+        let start = ContinuousClock.now
+        repeat {
+            if await accessibility.dictatedStanding(of: new) == .stands { return .replaced(new) }
+            try? await Task.sleep(for: .milliseconds(20))
+        } while start.duration(to: .now) < settle
+        if text.isEmpty {
+            await accessibility.deselectDictated(piece)
+            return .refused(.unreadable)
+        }
+        // The app took it, but shows it its own way (an editor that made bullets of the dashes).
+        return .replaced(DictatedPiece(text: text, place: nil))
+    }
+
+    // MARK: Terminals
+
+    static let terminals: Set<String> = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable", "net.kovidgoyal.kitty",
+        "org.alacritty", "com.github.wez.wezterm", "co.zeit.hyper", "org.tabby",
+    ]
+
+    /// A pasted line break can run the line there, as Return does.
+    private func isTerminal() async -> Bool {
+        let app = await accessibility.frontmostApp()
+        if let bundleID = app?.bundleID, Self.terminals.contains(bundleID) { return true }
+        return SafetyRules.isEditorTerminal(await accessibility.focusedElement(), owner: app?.bundleID)
+    }
+}
+
 /// Inserts dictated text into the focused text field of the app in front with a `⌘V` that leaves the clipboard as it was.
 ///
 /// Never inserts into a password field or while secure event input is on. The synthetic `⌘V` carries `SuperdiveEventTag`,
 /// so `TakeoverMonitor` doesn't take it for the user.
 public enum DictationInserter: Sendable {
-    public enum Outcome: Sendable, Equatable {
-        case inserted(characterCount: Int, appName: String?)
-        /// No app read the text (no text field had the focus): it is on the clipboard, so it isn't lost.
-        case notTaken(text: String)
-        case blockedSecureInput
-        case empty
-    }
-
     private static let openingCharacters: Set<Character> = ["(", "[", "{", "\"", "'", "\u{201C}"]
     private static let attachedLeadingPunctuation: Set<Character> = [".", ",", "!", "?", ";", ":", ")", "]", "}"]
     private static let vKeyCode: CGKeyCode = 9 // kVK_ANSI_V
+    private static let deleteKeyCode: CGKeyCode = 51 // kVK_Delete
 
-    /// Inserts `rawText` where the caret is. `continues`: it follows a sentence inserted in the same dictation.
-    public static func insert(
-        _ rawText: String,
-        accessibility: any Accessibility = AXAccessibility.shared,
-        continues: Bool = false
-    ) async -> Outcome {
-        await insert(rawText, accessibility: accessibility, continues: continues) { text in
-            await paste(text, on: .general, press: postCommandV)
-        }
-    }
-
-    /// The same with the paste given, so tests touch neither the real clipboard nor the keyboard. `paste` returns
-    /// whether an app took the text.
+    /// Inserts `rawText` where the caret is. `continues`: it follows a sentence inserted in the same dictation. `paste`
+    /// returns whether an app took the text.
     static func insert(
         _ rawText: String,
         accessibility: any Accessibility,
         continues: Bool = false,
         paste: @Sendable (String) async -> Bool
-    ) async -> Outcome {
+    ) async -> DictationInsertion {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
 
@@ -50,7 +131,7 @@ public enum DictationInserter: Sendable {
         let appName = (await accessibility.frontmostApp())?.name
         let text = spaced(trimmed, after: target?.caret ?? .unknown, continues: continues)
         guard await paste(text) else { return .notTaken(text: trimmed) }
-        return .inserted(characterCount: text.count, appName: appName)
+        return .inserted(DictatedPiece(text: text, place: target?.place), appName: appName)
     }
 
     /// `text` with a space in front when it would otherwise stick to the word or sentence before the caret.
@@ -94,9 +175,9 @@ public enum DictationInserter: Sendable {
 
     /// Puts `text` on `pasteboard`, presses `⌘V` and gives the clipboard back once an app has read it. A fixed wait
     /// pasted the user's old clipboard into apps slower than it. Returns false, with the text left on the clipboard,
-    /// when none has read it within `limit`.
+    /// when none has read it within `limit` (with `keep` false, the clipboard comes back then too).
     @MainActor
-    static func paste(_ text: String, on pasteboard: NSPasteboard, limit: Duration = .seconds(1),
+    static func paste(_ text: String, on pasteboard: NSPasteboard, limit: Duration = .seconds(1), keep: Bool = true,
                       press: () -> Void) async -> Bool {
         let saved = snapshotPasteboard(pasteboard)
         let promise = PromisedText(text)
@@ -118,7 +199,7 @@ public enum DictationInserter: Sendable {
         if taken { try? await Task.sleep(for: max(.milliseconds(60), .milliseconds(140) - start.duration(to: .now))) }
         // Something else was copied meanwhile: that stays.
         guard pasteboard.changeCount == written else { return taken }
-        if taken { restorePasteboard(saved, to: pasteboard) } else { copy(text, to: pasteboard) }
+        if taken || !keep { restorePasteboard(saved, to: pasteboard) } else { copy(text, to: pasteboard) }
         return taken
     }
 
@@ -155,18 +236,20 @@ public enum DictationInserter: Sendable {
         pasteboard.writeObjects(items)
     }
 
-    private static func postCommandV() {
+    static func postCommandV() { post(vKeyCode, flags: .maskCommand) }
+
+    static func postDelete() { post(deleteKeyCode, flags: []) }
+
+    private static func post(_ key: CGKeyCode, flags: CGEventFlags) {
         let source = CGEventSource(stateID: .hidSystemState)
         source?.userData = SuperdiveEventTag
-        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false) else {
-            return
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return }
+        for event in [keyDown, keyUp] {
+            // Exactly these, whatever is held: ⌥ is down while the user holds ⌥D, and ⌥Delete takes a whole word.
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag)
+            event.post(tap: .cghidEventTap)
         }
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        keyDown.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag)
-        keyUp.setIntegerValueField(.eventSourceUserData, value: SuperdiveEventTag)
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
     }
 }

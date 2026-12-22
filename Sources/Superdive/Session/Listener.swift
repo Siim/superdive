@@ -46,7 +46,8 @@ final class Listener {
     private(set) var scribeSeconds: Double = 0
 
     var micLive: Bool { state.micLive }
-    var partialTranscript: String { state.partial }
+    /// The words being said, with the user's names and terms put right (Settings › Words), as they will be when committed.
+    var partialTranscript: String { settings.app.vocabulary.fix(state.partial) }
     /// The live session is the open mic (never true during dedicated Dictate mode).
     var staysOpen: Bool { state.micLive && state.staysOpen && !dictating }
     /// The voice mode the next Talk opens, or the live session's.
@@ -60,6 +61,8 @@ final class Listener {
     /// A committed dictation segment to insert directly into the focused text field (never routed as an agent command).
     /// `isFinal` is `true` when this commit also ends the dictation session (user released/toggled Dictate).
     @ObservationIgnored var onDictation: (_ text: String, _ isFinal: Bool) -> Void = { _, _ in }
+    /// Words being dictated, not committed yet.
+    @ObservationIgnored var onDictationPartial: (String) -> Void = { _ in }
     /// The open mic's words showing went without a commit (echo, a lost socket): nothing will run for them.
     @ObservationIgnored var onWordsLost: () -> Void = {}
     /// The first words of this Talk arrived (the first partial with text).
@@ -348,7 +351,7 @@ final class Listener {
                 secondarySetting: settings.app.secondaryVoiceLanguage
             )
             await ears.setListenConfig(config)
-            let keyterms = isDictation ? [] : ScribeCodec.speechKeyterms(apps: await apps.appNames())
+            let keyterms = await nameHints(isDictation: isDictation)
             // Stopped or replaced meanwhile: a late `listen` would replace the newer session in Ears.
             guard state.session == id, state.micLive else { return }
             stream = try await ears.listen(keyterms: keyterms, preconnect: true)
@@ -363,7 +366,8 @@ final class Listener {
         }
         for await event in stream {
             let heard = state.take(event, from: id)
-            if case .sentence(let sentence, let explicit) = heard {
+            if case .sentence(let spoken, let explicit) = heard {
+                let sentence = settings.app.vocabulary.fix(spoken)
                 cancelSteadyCheck()
                 if isDictation {
                     let isFinal = !(state.session == id && state.micLive)
@@ -419,12 +423,32 @@ final class Listener {
                         onSpeculationContradicted()
                     }
                     scheduleSteadyCheck()
+                } else if !state.partial.isEmpty {
+                    onDictationPartial(state.partial)
                 }
             }
         }
         // Ears ended it for a reason Scribe didn't report (the key was removed meanwhile): that is how it ended.
         let failure = await ears.listenFailure
         end(state.ended(id, error: failure))
+    }
+
+    /// What helps Scribe hear names right: the user's own words, and for requests the installed apps. Dictated text is
+    /// rarely about apps, so there they would only mislead.
+    private func nameHints(isDictation: Bool) async -> [String] {
+        let words = settings.app.vocabulary.words
+        return isDictation ? ScribeCodec.keyterms(words) : ScribeCodec.speechKeyterms(apps: await apps.appNames(), words: words)
+    }
+
+    /// The user's words changed while the mic is live: they count from the next sentence.
+    func wordsChanged() {
+        guard state.micLive else { return }
+        let id = state.session, isDictation = dictating
+        Task {
+            let terms = await nameHints(isDictation: isDictation)
+            guard state.session == id, state.micLive else { return }
+            await ears.updateKeyterms(terms)
+        }
     }
 
     private func end(_ ending: ListenState.Ending?) {
@@ -501,7 +525,9 @@ final class Listener {
             try? await Task.sleep(until: deadline, clock: .continuous)
             guard !Task.isCancelled, let self else { return }
             self.steadyDeadline = nil
-            if let partial = self.timer.fire(at: .now, busy: self.isBusy()) { self.onSteady(partial) }
+            if let partial = self.timer.fire(at: .now, busy: self.isBusy()) {
+                self.onSteady(self.settings.app.vocabulary.fix(partial))
+            }
         }
     }
 

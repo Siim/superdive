@@ -18,6 +18,7 @@ import enum SuperdiveCore.SpeedPreset
 import struct SuperdiveCore.T3CodeSettings
 import enum SuperdiveCore.VoiceMode
 import struct SuperdiveCore.VoiceReplySettings
+import struct SuperdiveCore.Vocabulary
 import enum SuperdiveMac.CursorSpeed
 
 /// App-level choices that aren't part of the Pilot or service settings.
@@ -48,6 +49,10 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var speechEngine: SpeechEngine = .elevenLabs
     /// Preferred on-device speech model identifier: "" auto-matches primary/secondary voice language.
     var localSpeechModelID: String = ""
+    /// The language dictation types in (`DictationLanguage.code`), translating what is said; "" types what is said.
+    var dictationLanguage = ""
+    /// The user's own names and terms, as typed in Settings › Words.
+    var vocabulary = Vocabulary()
     /// Standing preferences sent to the Brain with every new request ("Use Apple Mail for email"). At most
     /// `customInstructionsLimit` characters.
     var customInstructions = "" {
@@ -81,7 +86,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         case cursorSpeed
         case listenToComputerAudio, talkShortcut, typeShortcut, dictateShortcut, showDebugStrip
         case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
-        case speechEngine, localSpeechModelID
+        case speechEngine, localSpeechModelID, dictationLanguage, vocabulary
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
         case voiceReply, subtitlesEnabled, t3Code, remoteRelay
     }
@@ -118,6 +123,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         speechEngine = (try? container.decodeIfPresent(SpeechEngine.self, forKey: .speechEngine)) ?? defaults.speechEngine
         localSpeechModelID = (try? container.decodeIfPresent(String.self, forKey: .localSpeechModelID))
             ?? defaults.localSpeechModelID
+        dictationLanguage = (try? container.decodeIfPresent(String.self, forKey: .dictationLanguage)) ?? defaults.dictationLanguage
+        vocabulary = (try? container.decodeIfPresent(Vocabulary.self, forKey: .vocabulary)) ?? defaults.vocabulary
         customInstructions = Self.clampInstructions(
             try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions)
         showInDock = try container.decodeIfPresent(Bool.self, forKey: .showInDock) ?? defaults.showInDock
@@ -150,6 +157,8 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(secondaryVoiceLanguage, forKey: .secondaryVoiceLanguage)
         try container.encode(speechEngine, forKey: .speechEngine)
         try container.encode(localSpeechModelID, forKey: .localSpeechModelID)
+        try container.encode(dictationLanguage, forKey: .dictationLanguage)
+        try container.encode(vocabulary, forKey: .vocabulary)
         try container.encode(customInstructions, forKey: .customInstructions)
         try container.encode(showInDock, forKey: .showInDock)
         try container.encode(panelAnchor, forKey: .panelAnchor)
@@ -173,6 +182,12 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var brainInstructions: String? {
         let trimmed = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// The custom instructions, then how to spell the user's names and terms: what the Brain gets.
+    var brainPreferences: String? {
+        let parts = [brainInstructions, vocabulary.spellingNote].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     static func clampInstructions(_ text: String) -> String {
@@ -389,9 +404,14 @@ extension PilotSettingsTarget {
 extension Pilot: PilotSettingsTarget {}
 
 extension SettingsStore {
+    /// Who translates and changes dictated text (`LiveSessionController.makeDictationRewriter`), for Settings.
+    var dictationModelName: String {
+        service.localVision.backend == .groq ? "Groq, or \(service.brain.label) when Groq can't," : service.brain.label
+    }
+
     var pilotSetup: PilotSetup {
         PilotSetup(settings: service.effectivePilotSettings(from: pilot),
-                   instructions: app.brainInstructions, textStyle: app.textStyle)
+                   instructions: app.brainPreferences, textStyle: app.textStyle)
     }
 }
 

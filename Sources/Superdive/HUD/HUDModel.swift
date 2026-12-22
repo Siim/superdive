@@ -626,7 +626,7 @@ final class HUDModel {
         case .listening:
             let words = session.partialTranscript
             if session.isDictating {
-                return words.isEmpty ? (session.notice ?? "Dictating…") : words
+                return words.isEmpty ? (session.notice ?? dictatingLead) : words
             }
             if isTaskActive { return words.isEmpty ? HUDCopy.correctionPrompt : words }
             // The open mic's notice (no network for a moment) shows until words come.
@@ -659,6 +659,8 @@ final class HUDModel {
         }
     }
 
+    private var dictatingLead: String { session.dictationLead ?? "Dictating…" }
+
     /// What the listening strip shows: its lead ("Dictating…" during direct dictation, the correction prompt during a
     /// task, otherwise "Listening…", or a notice until words come, as on `stripText`) and the words being said.
     /// `isNotice`: the lead is a notice.
@@ -668,7 +670,7 @@ final class HUDModel {
             if words.isEmpty, let notice = session.notice {
                 return (notice, words, true)
             }
-            return ("Dictating…", words, false)
+            return (dictatingLead, words, false)
         }
         if isTaskActive { return (HUDCopy.correctionPrompt, words, false) }
         if words.isEmpty, let notice = session.notice {
@@ -1638,7 +1640,7 @@ final class HUDModel {
         lastAnnounced = phase
         switch phase {
         case .hidden, .idle, .composing, .needsYou: break
-        case .listening: Announcer.announce(isDictating ? "Dictating…" : (isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening))
+        case .listening: Announcer.announce(isDictating ? dictatingLead : (isTaskActive ? HUDCopy.correctionPrompt : HUDCopy.listening))
         case .acting: Announcer.announce("Acting. \(stripText(for: phase))")
         case .teach: Announcer.announce(HUDCopy.teach(stripText(for: phase)))
         case .paused: Announcer.announce("Paused. \(hasHeldReview ? HUDCopy.pausedReviewWaiting : HUDCopy.paused)")

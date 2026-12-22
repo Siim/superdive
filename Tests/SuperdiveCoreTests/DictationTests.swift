@@ -1,0 +1,401 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import SuperdiveCore
+
+/// A text field as dictation sees it: what is in it, where the caret is, and what the app says about them.
+private final class FakeTextField: DictationTyping {
+    struct State {
+        var text = ""
+        var caret = 0
+        var field: UInt = 1
+        var secure = false
+        /// The app doesn't say what is in the field.
+        var unreadable = false
+        var takes = true
+        var terminal = false
+        var typed: [String] = []
+        var looks = 0
+    }
+
+    let state = Mutex(State())
+
+    var text: String { state.withLock { $0.text } }
+    var typed: [String] { state.withLock { $0.typed } }
+    func change(_ body: @Sendable (inout State) -> Void) { state.withLock { body(&$0) } }
+
+    /// The user types `text` at the end.
+    func userTypes(_ text: String) {
+        state.withLock { $0.text += text; $0.caret = $0.text.utf16.count }
+    }
+
+    func isSecure() async -> Bool { state.withLock { $0.secure } }
+
+    func type(_ text: String, continues: Bool) async -> DictationInsertion {
+        state.withLock { state in
+            guard !state.secure else { return .blockedSecureInput }
+            guard state.takes else { return .notTaken(text: text) }
+            let piece = (continues ? " " : "") + text
+            let place = Self.put(piece, over: NSRange(location: state.caret, length: 0), in: &state)
+            state.typed.append(piece)
+            return .inserted(DictatedPiece(text: piece, place: place), appName: "Notes")
+        }
+    }
+
+    func breakLine(_ text: String) async -> DictationInsertion {
+        state.withLock { state in
+            guard !state.terminal else { return .noLineBreaks }
+            return .inserted(DictatedPiece(text: text, place: Self.put(text, over: NSRange(location: state.caret, length: 0), in: &state)),
+                             appName: "Notes")
+        }
+    }
+
+    func standing(of piece: DictatedPiece) async -> DictationStanding {
+        state.withLock { state in
+            state.looks += 1
+            return Self.standing(of: piece, in: state)
+        }
+    }
+
+    func replace(_ piece: DictatedPiece, with text: String) async -> DictationReplacement {
+        state.withLock { state in
+            let standing = Self.standing(of: piece, in: state)
+            guard standing == .stands, let start = piece.place?.location else { return .refused(standing) }
+            let place = Self.put(text, over: NSRange(location: start, length: piece.text.utf16.count), in: &state)
+            return .replaced(DictatedPiece(text: text, place: place))
+        }
+    }
+
+    private static func standing(of piece: DictatedPiece, in state: State) -> DictationStanding {
+        if state.secure { return .secure }
+        if state.unreadable || piece.place == nil { return .unreadable }
+        return piece.stands(in: state.text, caret: DictationPlace(pid: 7, field: state.field, location: state.caret)) ? .stands : .changed
+    }
+
+    private static func put(_ text: String, over range: NSRange, in state: inout State) -> DictationPlace? {
+        state.text = (state.text as NSString).replacingCharacters(in: range, with: text)
+        state.caret = range.location + text.utf16.count
+        return state.unreadable ? nil : DictationPlace(pid: 7, field: state.field, location: range.location)
+    }
+}
+
+/// A model that answers from a script.
+private final class FakeRewriter: DictationRewriting {
+    struct Failure: Error {}
+    struct State {
+        var requests: [DictationRewrite] = []
+        var warmUps = 0
+        var closes = 0
+    }
+
+    let state = Mutex(State())
+    private let answer: @Sendable (DictationRewrite) async throws -> String
+
+    init(_ answer: @escaping @Sendable (DictationRewrite) async throws -> String) { self.answer = answer }
+
+    var requests: [DictationRewrite] { state.withLock { $0.requests } }
+    var closes: Int { state.withLock { $0.closes } }
+
+    func warmUp() async { state.withLock { $0.warmUps += 1 } }
+    func rewrite(_ request: DictationRewrite) async throws -> String {
+        state.withLock { $0.requests.append(request) }
+        return try await answer(request)
+    }
+    func close() async { state.withLock { $0.closes += 1 } }
+}
+
+@Suite struct DictationTests {
+    private let english = Dictation.Options(typeIn: "en")
+    private let asSpoken = Dictation.Options()
+
+    private func make(limits: Dictation.Limits = .init(typeIn: .seconds(30), edit: .seconds(30)),
+                      answer: @escaping @Sendable (DictationRewrite) async throws -> String = { _ in throw FakeRewriter.Failure() })
+        async -> (dictation: Dictation, field: FakeTextField, model: FakeRewriter) {
+        let field = FakeTextField(), model = FakeRewriter(answer)
+        let dictation = Dictation(field: field, limits: limits) { model }
+        await dictation.begin()
+        return (dictation, field, model)
+    }
+
+    // MARK: Typing
+
+    @Test func sentencesGoInAsTheyAreSaidAndNoModelHearsOfThem() async {
+        let (dictation, field, model) = await make()
+        #expect(await dictation.take(.words("Hello."), options: asSpoken) == .typed(appName: "Notes", asSpoken: nil))
+        _ = await dictation.take(.words("How are you?"), options: asSpoken)
+        #expect(field.text == "Hello. How are you?")
+        await dictation.finish()
+        #expect(model.requests.isEmpty)
+        #expect(model.closes == 0, "no model was even made ready")
+        #expect(field.state.withLock { $0.looks } == 0, "nothing more is asked of the app than before")
+    }
+
+    @Test func lineBreaksNeedNoModelAndNoSpaceFollowsThem() async {
+        let (dictation, field, model) = await make()
+        _ = await dictation.take(.words("Dear Anna,"), options: asSpoken)
+        _ = await dictation.take(.lineBreak(paragraph: true), options: asSpoken)
+        _ = await dictation.take(.words("See you."), options: asSpoken)
+        #expect(field.text == "Dear Anna,\n\nSee you.")
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .tookBack("See you."))
+        #expect(await dictation.take(.takeBack, options: asSpoken).notice == "Removed the new line.")
+        #expect(field.text == "Dear Anna,")
+        #expect(model.requests.isEmpty)
+        field.change { $0.terminal = true }
+        #expect(await dictation.take(.lineBreak(paragraph: false), options: asSpoken) == .noLineBreaks)
+    }
+
+    // MARK: Taking back
+
+    @Test func scratchThatRemovesTheLastPieceThenTheOneBefore() async {
+        let (dictation, field, _) = await make()
+        field.userTypes("Mine: ")
+        for words in ["One.", "Two.", "Three."] { _ = await dictation.take(.words(words), options: asSpoken) }
+        #expect(field.text == "Mine: One. Two. Three.")
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .tookBack(" Three."))
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .tookBack(" Two."))
+        _ = await dictation.take(.words("Four."), options: asSpoken)
+        #expect(field.text == "Mine: One. Four.")
+        _ = await dictation.take(.takeBack, options: asSpoken)
+        _ = await dictation.take(.takeBack, options: asSpoken)
+        #expect(field.text == "Mine: ", "the user's own text is never touched")
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .nothingToChange)
+        #expect(field.text == "Mine: ")
+    }
+
+    @Test func nothingChangesOnceTheUserTypedClickedOrWentElsewhere() async {
+        let changes: [@Sendable (inout FakeTextField.State) -> Void] = [
+            { $0.text += "!"; $0.caret += 1 }, // typed on
+            { $0.caret = 2 }, // clicked elsewhere
+            { $0.field = 2 }, // another field that holds the same text
+            { $0.text = "Yes. Yes. Yes."; $0.caret = 14 }, // the same words, but not the ones dictated
+        ]
+        for change in changes {
+            let (dictation, field, model) = await make { _ in "No." }
+            _ = await dictation.take(.words("Yes."), options: asSpoken)
+            field.change(change)
+            let before = field.text
+            #expect(await dictation.take(.takeBack, options: asSpoken) == .refused(.changed))
+            #expect(await dictation.take(.rewrite(.shorter), options: asSpoken) == .refused(.changed))
+            #expect(field.text == before)
+            #expect(model.requests.isEmpty, "and no model gets the text")
+        }
+    }
+
+    @Test func anAppThatHidesItsTextIsLeftAloneAndSaidSo() async {
+        let (dictation, field, model) = await make { _ in "Hi." }
+        field.change { $0.unreadable = true }
+        _ = await dictation.take(.words("Hello."), options: asSpoken)
+        let result = await dictation.take(.takeBack, options: asSpoken)
+        #expect(result == .refused(.unreadable))
+        #expect(result.notice?.contains("nothing changed") == true)
+        #expect(await dictation.take(.rewrite(.shorter), options: asSpoken) == .refused(.unreadable))
+        #expect(field.text == "Hello.")
+        #expect(model.requests.isEmpty)
+    }
+
+    /// Hold ⌥D, say it, let go; hold it again and say "scratch that".
+    @Test func pressingDictateAgainStillTakesBackTheLastWords() async {
+        let (dictation, field, _) = await make()
+        _ = await dictation.take(.words("One."), options: asSpoken)
+        await dictation.finish()
+        await dictation.begin()
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .tookBack("One."))
+        #expect(field.text == "")
+    }
+
+    @Test func whatWasTypedIsForgottenAfterAWhile() async {
+        let (dictation, field, _) = await make(limits: .init(memory: .milliseconds(20)))
+        _ = await dictation.take(.words("One."), options: asSpoken)
+        #expect(await dictation.remembered == 1)
+        await dictation.finish()
+        let deadline = ContinuousClock.now + Starved.patience
+        while await dictation.remembered > 0, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+        await dictation.begin()
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .nothingToChange)
+        #expect(field.text == "One.")
+    }
+
+    // MARK: Changing
+
+    @Test func aChangeIsForEverythingDictatedThatStandsTogether() async {
+        let (dictation, field, model) = await make { _ in "All of it." }
+        field.userTypes("Mine:")
+        for words in ["One.", "Two."] { _ = await dictation.take(.words(words), options: asSpoken) }
+        // `continues` is false for the first one, so it stands right after the user's own text.
+        #expect(field.text == "Mine:One. Two.")
+        let shown = Mutex<[String?]>([])
+        let result = await dictation.take(.rewrite(.shorter), options: asSpoken) { working in shown.withLock { $0.append(working) } }
+        #expect(result == .rewrote(undoable: true))
+        #expect(shown.withLock { $0 } == ["Making it shorter…", nil])
+        #expect(model.requests.map(\.text) == ["One. Two."])
+        #expect(field.text == "Mine:All of it.")
+        // Another change starts from there; taking back undoes one change at a time, then the pieces.
+        _ = await dictation.take(.rewrite(.friendlier), options: asSpoken)
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .putBack)
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .putBack)
+        #expect(field.text == "Mine:One. Two.")
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .tookBack(" Two."))
+        #expect(field.text == "Mine:One.")
+    }
+
+    @Test func aChangeKeepsTheSpaceInFrontAndTheNamesRight() async {
+        let (dictation, field, model) = await make { _ in "Ask super scribe." }
+        field.userTypes("So")
+        field.change { $0.typed = [] }
+        let options = Dictation.Options(vocabulary: Vocabulary("Superscribe"))
+        _ = await dictation.take(.lineBreak(paragraph: false), options: options)
+        _ = await dictation.take(.words("Please ask Superscribe."), options: options)
+        _ = await dictation.take(.lineBreak(paragraph: false), options: options)
+        _ = await dictation.take(.rewrite(.shorter), options: options)
+        #expect(field.text == "So\nAsk Superscribe.\n")
+        #expect(model.requests.first?.spelling == ["Superscribe"])
+    }
+
+    @Test func aChangeInANewDictationWithNothingSaidIsForTheLastOne() async {
+        let (dictation, field, model) = await make { "\($0.text.count)" }
+        _ = await dictation.take(.words("First dictation."), options: asSpoken)
+        await dictation.begin()
+        _ = await dictation.take(.words("Second."), options: asSpoken)
+        await dictation.begin()
+        _ = await dictation.take(.rewrite(.shorter), options: asSpoken)
+        #expect(model.requests.map(\.text) == ["Second."])
+        #expect(field.text == "First dictation.7")
+    }
+
+    @Test func aFailedSlowOrStrangeAnswerLeavesTheTextAsItWas() async {
+        let failing = await make()
+        let slow = await make(limits: .init(edit: .milliseconds(50))) { _ in
+            try await Task.sleep(for: .seconds(60))
+            return "late"
+        }
+        for (run, result) in [(failing, DictationResult.missed(.failed)), (slow, .missed(.tooSlow))] {
+            _ = await run.dictation.take(.words("Keep me."), options: asSpoken)
+            #expect(await run.dictation.take(.rewrite(.shorter), options: asSpoken) == result)
+            #expect(run.field.text == "Keep me.")
+            #expect(await run.dictation.take(.takeBack, options: asSpoken) == .tookBack("Keep me."), "and it can still be taken back")
+        }
+    }
+
+    /// The user types while the model thinks: the answer finds other text before the caret and goes nowhere.
+    @Test func typingWhileTheModelThinksKeepsBoth() async {
+        let field = FakeTextField()
+        let model = FakeRewriter { _ in field.userTypes(" me too"); return "Short." }
+        let dictation = Dictation(field: field) { model }
+        await dictation.begin()
+        _ = await dictation.take(.words("A long sentence."), options: asSpoken)
+        #expect(await dictation.take(.rewrite(.shorter), options: asSpoken) == .refused(.changed))
+        #expect(field.text == "A long sentence. me too")
+    }
+
+    @Test func stopDropsAChangeUnderWay() async {
+        let started = AsyncStream.makeStream(of: Void.self), stopped = AsyncStream.makeStream(of: Void.self)
+        let (dictation, field, _) = await make { _ in
+            started.continuation.finish()
+            for await _ in stopped.stream {}
+            return "Changed."
+        }
+        _ = await dictation.take(.words("As it was."), options: asSpoken)
+        async let result = dictation.take(.rewrite(.shorter), options: asSpoken)
+        for await _ in started.stream {}
+        await dictation.stop()
+        stopped.continuation.finish()
+        #expect(await result == .nothing)
+        #expect(field.text == "As it was.")
+    }
+
+    @Test func tooMuchTextIsLeftAlone() async {
+        let (dictation, field, model) = await make { _ in "Short." }
+        let long = String(repeating: "word ", count: 600) + "end."
+        _ = await dictation.take(.words(long), options: asSpoken)
+        #expect(await dictation.take(.rewrite(.shorter), options: asSpoken) == .tooLong)
+        #expect(field.text == long)
+        #expect(model.requests.isEmpty)
+    }
+
+    // MARK: Type in
+
+    @Test func eachSentenceIsTranslatedInOrderWithWhatCameBefore() async {
+        let (dictation, field, model) = await make { request in
+            // The first is the slowest: the order still holds.
+            if request.text == "Tere." { try await Task.sleep(for: .milliseconds(60)) }
+            return ["Tere.": "Hello.", "Ta tuleb homme.": "She is coming tomorrow."][request.text] ?? "?"
+        }
+        #expect(await dictation.take(.words("Tere."), options: english) == .typed(appName: "Notes", asSpoken: nil))
+        _ = await dictation.take(.words("Ta tuleb homme."), options: english)
+        #expect(field.text == "Hello. She is coming tomorrow.")
+        #expect(model.requests.map(\.change) == [.typeIn("en"), .typeIn("en")])
+        #expect(model.requests.map(\.before) == ["", "Hello."])
+        await dictation.finish()
+        #expect(model.closes == 1)
+    }
+
+    @Test func theSpokenWordsGoInWhenTheTranslationFailsOrIsLate() async {
+        let failing = await make()
+        #expect(await failing.dictation.take(.words("Tere."), options: english) == .typed(appName: "Notes", asSpoken: .failed))
+        #expect(failing.field.text == "Tere.")
+
+        let slow = await make(limits: .init(typeIn: .milliseconds(50))) { _ in
+            try await Task.sleep(for: .seconds(60))
+            return "late"
+        }
+        #expect(await slow.dictation.take(.words("Tere."), options: english) == .typed(appName: "Notes", asSpoken: .tooSlow))
+        // The next has waited its time out already: it goes in at once.
+        #expect(await slow.dictation.take(.words("Nägemist."), heardAt: .now - .seconds(5), options: english)
+                == .typed(appName: "Notes", asSpoken: .tooSlow))
+        #expect(slow.field.text == "Tere. Nägemist.")
+        #expect(slow.model.requests.count <= 1)
+        #expect(Dictation.Limits().typeIn == .seconds(3))
+    }
+
+    @Test func whatIsSaidIntoAPasswordFieldGoesToNoModel() async {
+        let (dictation, field, model) = await make { _ in "secret" }
+        field.change { $0.secure = true }
+        #expect(await dictation.take(.words("salajane"), options: english) == .secure)
+        #expect(await dictation.take(.takeBack, options: english) == .nothingToChange)
+        #expect(field.text == "")
+        #expect(model.requests.isEmpty)
+    }
+
+    @Test func aFieldThatTurnedIntoAPasswordFieldIsLeftAlone() async {
+        let (dictation, field, model) = await make { _ in "x" }
+        _ = await dictation.take(.words("Hello."), options: asSpoken)
+        field.change { $0.secure = true }
+        #expect(await dictation.take(.takeBack, options: asSpoken) == .refused(.secure))
+        #expect(await dictation.take(.rewrite(.shorter), options: asSpoken) == .refused(.secure))
+        #expect(field.text == "Hello.")
+        #expect(model.requests.isEmpty)
+    }
+}
+
+@Suite struct DictationLedgerTests {
+    private func piece(_ text: String, at location: Int?, field: UInt = 1) -> DictatedPiece {
+        DictatedPiece(text: text, place: location.map { DictationPlace(pid: 1, field: field, location: $0) })
+    }
+
+    @Test func itIsWhatStandsTogether() {
+        var ledger = DictationLedger()
+        ledger.begin()
+        #expect(ledger.it == nil)
+        ledger.typed(piece("One.", at: 0))
+        ledger.typed(piece(" Two.", at: 4))
+        ledger.typed(piece("Elsewhere.", at: 50))
+        ledger.typed(piece(" 👋🏽 Too.", at: 60))
+        #expect(ledger.it?.piece == piece("Elsewhere. 👋🏽 Too.", at: 50))
+        ledger.typed(piece(" In another field.", at: 70, field: 2))
+        #expect(ledger.it?.count == 1)
+        ledger.typed(piece("Unknown.", at: nil))
+        #expect(ledger.it?.piece == piece("Unknown.", at: nil))
+    }
+
+    @Test func aPieceStandsOnlyWhereItWasTypedAndAsItWas() {
+        let tere = piece("Tere 👋🏽", at: 3)
+        let caret = tere.end!
+        #expect(caret.location == 3 + "Tere 👋🏽".utf16.count)
+        #expect(tere.stands(in: "Oh Tere 👋🏽 ja", caret: caret))
+        #expect(!tere.stands(in: "Oh tere 👋🏽 ja", caret: caret))
+        #expect(!tere.stands(in: "Oh Tere", caret: caret), "shorter than it was")
+        #expect(!piece("Tere", at: nil).stands(in: "Tere", caret: caret))
+        // Editors swap kinds of space and line break.
+        #expect(piece(" a\nb", at: 0).stands(in: "\u{A0}a\u{2028}b", caret: DictationPlace(pid: 1, field: 1, location: 4)))
+    }
+}

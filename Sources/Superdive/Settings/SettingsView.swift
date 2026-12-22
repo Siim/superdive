@@ -56,6 +56,7 @@ struct SettingsView: View {
             controlSection
             backgroundSection
             listeningSection
+            WordsSettingsSection(settings: settings)
             voiceRepliesSection
             soundTriggersSection
             onScreenTextSection

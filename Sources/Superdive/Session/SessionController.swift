@@ -27,6 +27,8 @@ protocol SessionController: AnyObject {
     var micStreaming: Bool { get }
     /// Direct dictation into the active text field is live (`startDictation` / `stopDictation`).
     var isDictating: Bool { get }
+    /// What the HUD says instead of "Dictating…": the language it is typed in, or the change being made. Nil otherwise.
+    var dictationLead: String? { get }
     var screenObserved: Bool { get }
     var computerAudioOn: Bool { get }
     /// Total transmitted Scribe audio seconds (microphone + computer audio) in this session.
@@ -133,6 +135,7 @@ extension SessionController {
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
     var isDictating: Bool { false }
+    var dictationLead: String? { nil }
     var scribeSeconds: Double { 0 }
     var isSpeakingReply: Bool { false }
 
