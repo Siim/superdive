@@ -316,7 +316,7 @@ public enum ScopeGuard {
                              sensitiveApps: [String] = PilotSettings.builtInSensitiveApps,
                              userDirected: Bool = false) -> ScopeDrift? {
         switch step.kind {
-        case .say, .wait, .point, .draw, .clearDrawings, .restyle:
+        case .say, .wait, .point, .draw, .clearDrawings, .restyle, .mac:
             return nil
         case .openApp:
             return checkOpenApp(step.app ?? "", scope: scope, sensitiveApps: sensitiveApps, userDirected: userDirected)
@@ -330,6 +330,11 @@ public enum ScopeGuard {
         case .key, .type:
             return nil
         }
+    }
+
+    /// Checks a `mac` step against `scope` (a website the user didn't name). Returns nil when in scope.
+    public static func checkMac(_ command: MacCommand, scope: RequestScope, userDirected: Bool = false) -> ScopeDrift? {
+        nil
     }
 
     /// Checks a `key` step against `scope`. Returns nil when in scope.

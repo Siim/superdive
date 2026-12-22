@@ -247,6 +247,7 @@ struct ReviewSummary: Equatable, Sendable {
             case .drag: "Drag"
             case .draw: "Draw"
             case .clearDrawings: "Clear drawings"
+            case .mac: step.summary
             default: "Click"
             }
             return Verb(approve: verb, progressive: "Going ahead", takesRecipient: false, isGeneric: true)

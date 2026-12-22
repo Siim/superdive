@@ -13,6 +13,7 @@ public enum Command: Sendable, Equatable {
     case remember(String)
     case forget(String)
     case resetMemory
+    case mac(MacCommand)
 
     /// The memory command represented by this command, when it is one.
     public var memoryCommand: MemoryCommand? {
@@ -38,13 +39,21 @@ public enum Command: Sendable, Equatable {
         case .remember: Step(kind: .say, text: "Saved to memory.")
         case .forget: Step(kind: .say, text: "Updated memory.")
         case .resetMemory: Step(kind: .say, text: "Memory cleared.")
+        case .mac(let command): Step(kind: .mac, text: command.spec)
         }
     }
 }
 
 /// Deterministic parser for one-action commands. Anything it can't read with certainty goes to the Router or the Brain.
 public enum Grammar {
+    /// The command `request` is, if it is exactly one. `apps`: the installed apps' names; an app wins over a website.
     public static func parse(_ request: String, apps: [String]) -> Command? {
+        if typedText(request) == nil, let command = MacCommand.phrase(request, apps: apps) { return .mac(command) }
+        return parseOnScreen(request, apps: apps) ?? MacCommand.openPhrase(request, apps: apps).map(Command.mac)
+    }
+
+    /// The commands that act on the screen or on Superdive itself.
+    private static func parseOnScreen(_ request: String, apps: [String]) -> Command? {
         let originalSub = trimWhitespaceAndNewlines(request)
         guard !originalSub.isEmpty else { return nil }
         // Typed text keeps its case, so read it from the original before normalising.

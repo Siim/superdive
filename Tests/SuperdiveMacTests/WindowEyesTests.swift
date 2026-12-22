@@ -318,7 +318,8 @@ final class MinimizedAnswers: Sendable {
     @Test func settleGivesUpAtItsTimeoutWithoutThrowing() async throws {
         let source = FakeWindowSource()
         source.set { $0.beforeShot = { index, script in script.luma = index % 2 == 0 ? 40 : 200 } }
-        let eyes = eyes(source, quiet: .milliseconds(40))
+        // Quiet for longer than a starved runner can hold up the captures, so only the timeout can end it.
+        let eyes = eyes(source, quiet: Starved.lag)
         try await eyes.start()
         let start = ContinuousClock.now
         try await eyes.settle(after: start, timeout: .milliseconds(150))

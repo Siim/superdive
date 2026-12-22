@@ -231,6 +231,7 @@ extension PlanError {
         case .badCoordinates(_, let field): .badCoordinates(step: index, field: field)
         case .noScreenshot: .noScreenshot(step: index)
         case .badStyle(_, let style): .badStyle(step: index, style: style)
+        case .badMacCommand(_, let text): .badMacCommand(step: index, text: text)
         case .tooManyTargets(_, let count): .tooManyTargets(step: index, count: count)
         }
     }

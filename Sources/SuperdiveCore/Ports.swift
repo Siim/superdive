@@ -256,19 +256,28 @@ public enum RequestOrigin: String, Sendable, Equatable {
     case pushToTalk
     case openMic
     case cli
+    /// A coding agent's words (the MCP server).
+    case agent
+    /// The user's own words from before, run by a schedule or a watch.
+    case later
 
     /// True when the user directly initiated and supplied the request words (typed, push-to-talk, or CLI).
     public var isTrusted: Bool {
         switch self {
-        case .typed, .pushToTalk, .cli: true
-        case .openMic: false
+        case .typed, .pushToTalk, .cli, .later: true
+        case .openMic, .agent: false
         }
     }
+
+    /// True when nobody may be watching, or when the words aren't the user's: what sends, deletes, pays or posts waits
+    /// for the user even with Settings › Never ask.
+    public var alwaysAsks: Bool { self == .agent || self == .later }
 
     /// Provenance of a task combined with a correction or continuation: if either part came from the open mic, the
     /// combined text may hold overheard audio and stays untrusted.
     public func combined(with other: RequestOrigin) -> RequestOrigin {
-        isTrusted && other.isTrusted ? self : .openMic
+        if self == .agent || other == .agent { return .agent }
+        return isTrusted && other.isTrusted ? self : .openMic
     }
 }
 

@@ -20,6 +20,8 @@ public enum StepKind: String, Codable, Sendable, CaseIterable {
     case say
     /// Changes Superdive's own on-screen text style (colors, size, or reset) without clicking anything.
     case restyle
+    /// Something macOS does itself (`MacCommand`): `text` says what.
+    case mac
 
     /// Steps that need an on-screen target found by a Jev box.
     public var needsTarget: Bool { [.click, .doubleClick, .rightClick, .point, .drag].contains(self) }
@@ -183,6 +185,7 @@ public struct Step: Codable, Sendable, Equatable {
         case .restyle:
             if let text, let change = TextStyleChange.parse(text) { change.summary }
             else { "Restyle text\(text.map { ": \($0)" } ?? "")" }
+        case .mac: text.flatMap(MacCommand.init(spec:))?.summary ?? "Mac command"
         }
         guard !sensitiveFindings.isEmpty else { return base }
         return "\(base) [Sensitive: \(SensitiveDataScanner.summary(of: sensitiveFindings))]"
@@ -340,6 +343,8 @@ public enum PlanError: Error, Equatable, Sendable {
     case noScreenshot(step: Int)
     /// A `restyle` step's `text` didn't parse as a valid style change.
     case badStyle(step: Int, style: String)
+    /// A `mac` step's `text` isn't a command Superdive knows.
+    case badMacCommand(step: Int, text: String)
     /// A batched click's `targets` exceeded `Step.maxBatchTargets`.
     case tooManyTargets(step: Int, count: Int)
 }
@@ -388,6 +393,10 @@ extension Plan {
             case .restyle:
                 guard let style = step.text else { throw PlanError.missingField(step: index, field: "text") }
                 guard TextStyleChange.parse(style) != nil else { throw PlanError.badStyle(step: index, style: style) }
+            case .mac:
+                guard let text = step.text else { throw PlanError.missingField(step: index, field: "text") }
+                guard let command = MacCommand(spec: text) else { throw PlanError.badMacCommand(step: index, text: text) }
+                step.text = command.spec
             case .openApp where step.app == nil: throw PlanError.missingField(step: index, field: "app")
             case .scroll where step.direction == nil: step.direction = .down
             case .key:

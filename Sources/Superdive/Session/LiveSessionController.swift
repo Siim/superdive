@@ -1395,7 +1395,14 @@ final class LiveSessionController: SessionController {
         }
         var ran = false
         var ended: Outcome?
-        let localOnly = !correcting && !staysPaused && (Grammar.isRestyle(text) || Grammar.parse(text, apps: []) == .clearDrawings)
+        let localOnly: Bool
+        if correcting || staysPaused || preset != nil {
+            localOnly = false
+        } else if Grammar.isRestyle(text) || Grammar.parse(text, apps: []) == .clearDrawings {
+            localOnly = true
+        } else {
+            localOnly = await Self.isMacCommand(text)
+        }
         let eyeFree: Bool
         if !correcting, !staysPaused, preset == nil, !localOnly {
             eyeFree = await Self.isEyeFreeGrammarCommand(text)
@@ -1430,6 +1437,15 @@ final class LiveSessionController: SessionController {
             report(.stopped(correcting ? "Stopped." : SessionRelay.nothingSent), fresh: !correcting)
         }
         finish(ended)
+    }
+
+    /// True for a command macOS carries out itself (`MacCommand`): no screen, no permissions, no key and no app in front.
+    /// Read with the installed apps' names, as an app wins over a website of the same name.
+    static func isMacCommand(_ text: String, apps: [String]? = nil) async -> Bool {
+        guard case .mac? = Grammar.parse(text, apps: []) else { return false }
+        let catalog: [String] = if let apps { apps } else { await InstalledApps.shared.appNames() }
+        if case .mac? = Grammar.parse(text, apps: catalog) { return true }
+        return false
     }
 
     /// True for 1-step deterministic Grammar commands (`.openApp`, `.keys`, `.scroll`) that act without waiting on a
@@ -1522,8 +1538,9 @@ final class LiveSessionController: SessionController {
     /// Everything a run needs: the permissions, the Jev key, an engine for the current settings, screen capture,
     /// takeover and the user's app in front. Says why and returns nil when the task can't run. `staysPaused`: the run
     /// starts paused (`correct`), so nothing is brought to the front now and the app the task acts in stays the one
-    /// Resume brings back. `localOnly`: a pure on-screen restyle or clear-drawings command that changes only
-    /// Superdive's own UI and needs no screen capture, permissions, Jev key or external app in front. `eyeFree`: a
+    /// Resume brings back. `localOnly`: a restyle or clear-drawings command, which changes only
+    /// Superdive's own UI, or one macOS carries out itself (`isMacCommand`): it needs no screen capture, permissions, Jev
+    /// key or external app in front. `eyeFree`: a
     /// deterministic 1-step Grammar command (`.openApp`, `.keys`, `.scroll`) that starts capture non-blockingly via
     /// `beginEarly()` instead of blocking on `eyes.begin()`.
     private func prepare(continuing: Bool, staysPaused: Bool = false, localOnly: Bool = false,

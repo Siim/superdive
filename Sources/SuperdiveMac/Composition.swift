@@ -222,12 +222,12 @@ public final class Services: Sendable {
                       overhearing: (any Overhearing)? = nil, memory: (any MemoryStoring)? = nil,
                       eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
                       diagnostics: (any DiagnosticSink)? = nil, stage: (any Stage)? = nil,
-                      recipes: (any RecipeStoring)? = nil,
+                      recipes: (any RecipeStoring)? = nil, mac: (any MacControl)? = MacController(),
                       canMovePointerSpeculatively: (@Sendable () -> Bool)? = nil) -> Pilot {
         Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
-                                ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes,
+                                ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes, mac: mac,
                                 canMovePointerSpeculatively: canMovePointerSpeculatively),
               settings: service.effectivePilotSettings(from: settings))
     }

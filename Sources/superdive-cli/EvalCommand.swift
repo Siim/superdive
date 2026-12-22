@@ -283,7 +283,8 @@ enum EvalCommand {
                     brain: brain,
                     hands: services.hands,
                     guardian: EvalActionGuard.forTask(task),
-                    apps: services.apps
+                    apps: services.apps,
+                    mac: MacController()
                 )
             },
             reactionPorts: reactionPorts

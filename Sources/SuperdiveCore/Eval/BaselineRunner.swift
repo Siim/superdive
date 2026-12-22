@@ -270,7 +270,7 @@ public enum BaselineRunner {
             trace.annotations.append(step.label ?? step.text ?? step.target ?? step.shape?.rawValue ?? "drawing")
             return .executed(acted: false)
 
-        case .clearDrawings, .restyle:
+        case .clearDrawings, .restyle, .mac:
             return .executed(acted: false)
 
         case .click, .doubleClick, .rightClick:
