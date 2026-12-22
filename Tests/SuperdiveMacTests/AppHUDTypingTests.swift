@@ -283,6 +283,68 @@ import struct SuperdiveCore.Step
         #expect(!hud.fieldIsInUse && hud.giveWay() && !hud.isComposing)
     }
 
+    /// Dictating into it is using it, also when none of the words came: the ten seconds begin as that ends, or what became
+    /// of the words would go with the field before anyone has read it.
+    @Test func aFieldJustDictatedIntoWasNotLeft() {
+        let clock = Locked(ContinuousClock.now)
+        let hud = HUDModel(session: session, settings: hud.settings, now: { clock.get() })
+        hud.beginComposing()
+        hud.dictate()
+        clock.mutate { $0 += .seconds(30) }
+        session.isDictating = false
+        hud.dictationIsOver(whole: false, notice: VoiceRouting.dictationCutNotice)
+        #expect(hud.fieldIsInUse && !hud.giveWay())
+        clock.mutate { $0 += .seconds(9) }
+        #expect(!hud.giveWay() && hud.noticeUnderField == VoiceRouting.dictationCutNotice)
+        clock.mutate { $0 += .seconds(2) }
+        #expect(hud.giveWay() && !hud.isComposing)
+    }
+
+    /// Left between the session asking for a task and the HUD hearing of it, the field has paused that task already (Keep focus
+    /// off). It goes on as the field closes: nobody may be there to press Resume.
+    @Test func aFieldLeftAsTheTaskStartsLetsItGoOn() async {
+        let clock = Locked(ContinuousClock.now)
+        let hud = HUDModel(session: session, settings: hud.settings, now: { clock.get() })
+        hud.settings.pilot.keepFocus = .off
+        hud.beginComposing()
+        clock.mutate { $0 += .seconds(9) }
+        session.isAskedElsewhere = true
+        session.hasTask = true
+        session.tasksStarted = 1
+        hud.startedUnderField()
+        #expect(hud.isComposing && session.calls == ["pause"])
+        clock.mutate { $0 += .seconds(2) }
+        hud.apply(.state(.routing))
+        #expect(!hud.isComposing)
+        #expect(await Starved.eventually { session.calls == ["pause", "fieldGaveWay"] })
+        #expect(await Starved.eventually { session.hudFocusHistory.last == false })
+    }
+
+    /// Opened over a coding agent's task and left, it closes for that too, which was never paused for it.
+    @Test(arguments: KeepFocusMode.allCases) func aFieldLeftOverAnAgentsTaskCloses(keep: KeepFocusMode) async {
+        hud.settings.pilot.keepFocus = keep
+        hud.fieldIsLeftAfter = .zero
+        session.asker = "Codex"
+        session.isAskedElsewhere = true
+        session.hasTask = true
+        session.tasksStarted = 1
+        apply(.state(.routing), .state(.acting))
+        hud.beginComposing()
+        #expect(await Starved.eventually { session.hudFocusHistory == [true, false] })
+        #expect(!hud.isComposing && session.calls.isEmpty)
+    }
+
+    /// Corrected while a step was held, the task runs anew, and the old run no longer says that its wait is over.
+    @Test func aCorrectedTaskNoLongerWaitsForTheField() {
+        typeOverATask()
+        apply(.note(Pilot.heldForTypingNote), .state(.paused))
+        #expect(hud.fieldHoldsTask)
+        hud.submitDraft()
+        apply(.state(.planning), .state(.acting))
+        hud.beginComposing()
+        #expect(hud.stripText != HUDCopy.waitsForTyping && !hud.fieldHoldsTask)
+    }
+
     /// A dictation into the field failed, which leaves no request to run again: it is dictated again. The microphone of a
     /// request would open under the field, which push to talk hides while it still has the keyboard.
     @Test func tryAgainUnderTheFieldDictatesAgain() async {

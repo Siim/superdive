@@ -1139,6 +1139,26 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(await Starved.eventually { !rig.hud.isComposing })
     }
 
+    /// The field is opened over a task of the phone's that is only being prepared, and left: that pause was for the field too.
+    @Test func aTaskPausedAsItStartsGoesOnOnceTheFieldIsLeft() async throws {
+        let rig = try CardRig(hiding: [])
+        defer { rig.end() }
+        rig.settings.pilot.keepFocus = .off
+        // The first task makes the Pilot: from the second on, opening the field pauses one that hasn't shown yet.
+        rig.session.submit(folder, origin: .cli)
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && !rig.session.hasTask })
+        #expect(await rig.shows(.done))
+        var typing = false
+        rig.hud.beginTyping = { typing = true }
+        rig.session.submit(folder, origin: .cli)
+        rig.hud.beginComposing()
+        #expect(await rig.shows(.paused))
+        #expect(await Starved.eventually { typing }, "every pause it asked for is in")
+        rig.hud.fieldIsLeftAfter = .zero
+        #expect(rig.hud.giveWay())
+        #expect(await Starved.eventually { rig.mac.done.count == 2 && !rig.session.hasTask })
+    }
+
     /// The window would take the front from the task they just asked for, which needs their app there.
     @Test func noWindowOpensOverWhatTheySend() async throws {
         let rig = try CardRig(hiding: [])

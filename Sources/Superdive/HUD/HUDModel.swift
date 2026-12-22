@@ -993,6 +993,8 @@ final class HUDModel {
         // Only the pause it was minimized in waits in the orb: the next one (a takeover while it runs) shows the panel.
         if state != .paused, pausedInOrb { pausedInOrb = false }
         if (state == .planning || state == .routing), plan != nil { newTurn = true }
+        // It plans, so no step of it waits: a run that a correction replaced no longer says that its wait is over.
+        if (state == .planning || state == .routing), heldByField { heldByField = false }
         // The steps didn't fit this time: the Brain plans from here.
         if state == .planning, reusesSteps { reusesSteps = false }
         // Anything but idle after idle (or after a finished task) is a new task, even one that fails at once.
@@ -1068,7 +1070,6 @@ final class HUDModel {
         if teachLabel != nil { teachLabel = nil }
         if reusesSteps { reusesSteps = false }
         if heldByField { heldByField = false }
-        pausedForField = false
         resetStats()
         dismissRateLimitNotice()
         if planExpanded != expandsPlanByDefault { planExpanded = expandsPlanByDefault }
@@ -1475,6 +1476,8 @@ final class HUDModel {
         let next = onceDictated
         dictationDropped()
         guard isComposing else { return }
+        // Dictating is using it, also when none of the words came: what is said of them stays to be read.
+        fieldTouchedAt = now()
         guard whole else {
             fieldNotice = notice
             return
@@ -1766,7 +1769,8 @@ final class HUDModel {
         let runningUnpaused = Self.isRunningUnpaused(pilotState)
         let liveSteer = keepsFocusWithoutPausing
             && (runningUnpaused || (session.hasTask && !isTaskActive) || (isAgentsTask && pilotState != .paused))
-        let pauses = runningUnpaused && !keepsFocusWithoutPausing
+        // Also one that is only being prepared, as with Talk: it is paused as soon as it runs.
+        let pauses = !keepsFocusWithoutPausing && (runningUnpaused || session.hasTask && !isTaskActive)
         if pauses { session.pauseToCorrect() }
         if !isTaskActive, !dismissed { dismiss() }
         if !sessionOpen { sessionOpen = true }
@@ -1890,11 +1894,10 @@ final class HUDModel {
         guard isComposing, !isAgentsTask else { return }
         sessionKnowsHUDFocus = true
         session.setHUDFocused(true)
+        // Left since the session asked, the field has paused it already: it goes on as the field closes.
         if session.isAskedElsewhere, giveWay() { return }
-        if !keepsFocusWithoutPausing {
-            session.pauseToCorrect()
-            pausedForField = true
-        }
+        pausedForField = !keepsFocusWithoutPausing
+        if pausedForField { session.pauseToCorrect() }
         if session.isAskedElsewhere { giveWayOnceLeft() }
     }
 
