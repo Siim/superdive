@@ -139,7 +139,8 @@ struct SpokenReview: Equatable, Sendable {
         var speakersMayEcho = false
         /// A call is on: a whole "send it" is as likely said to someone else.
         var inCall = false
-        /// Sentences said before it are still being checked, or typing was carried into it: it isn't all that was said.
+        /// Sentences said before it are still being checked, or what was typed in front of it says no or wait: it isn't
+        /// all that was said.
         var hasMore = false
 
         /// Talk was pressed for it, so nobody else's words came in by themselves.

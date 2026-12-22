@@ -105,23 +105,32 @@ private struct NoSecrets: SecretStore {
     func delete(account: String) throws {}
 }
 
-/// A microphone that hears nothing.
+/// A microphone that hears nothing but the voice a test has it hear.
 private actor SilentMicrophone: AudioCaptureSource {
     private var chunks: AsyncStream<Data>.Continuation?
+    private var voice: AsyncStream<VoiceActivity>.Continuation?
+    var isOn: Bool { voice != nil }
 
     func start() async throws -> AudioCapture {
         stop()
         let (stream, chunks) = AsyncStream.makeStream(of: Data.self)
         let (levels, sink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+        let (activity, voice) = AsyncStream.makeStream(of: VoiceActivity.self)
         sink.finish()
         self.chunks = chunks
-        return AudioCapture(chunks: stream, levels: levels)
+        self.voice = voice
+        return AudioCapture(chunks: stream, levels: levels, voice: activity)
     }
 
     func stop() {
         chunks?.finish()
         chunks = nil
+        voice?.finish()
+        voice = nil
     }
+
+    /// Someone begins to speak.
+    func speak(at start: ContinuousClock.Instant) { voice?.yield(.speechStarted(at: start)) }
 }
 
 /// The field dictated words go into. While it holds, they are on their way: the dictation is over and not yet done.
@@ -134,7 +143,11 @@ private final class SlowField: DictationTyping {
 
     func isSecure() async -> Bool { false }
     func spot() async -> DictationSpot? { nil }
-    func keep(_ text: String) async {}
+    private let clipboard = Mutex("")
+    /// What was put on the clipboard for the user to paste.
+    var kept: String { clipboard.withLock { $0 } }
+
+    func keep(_ text: String) async { clipboard.withLock { $0 += text } }
     func type(_ text: String, continues: Bool) async -> DictationInsertion {
         while holds, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
         return .inserted(DictatedPiece(text: text, place: nil), appName: "Notes")
@@ -168,6 +181,8 @@ private final class CardRig {
     let t3 = SlowT3()
     let field = SlowField()
     let scribes = Locked<[SilentScribe]>([])
+    private let microphone = SilentMicrophone()
+    private let ears: Ears
     private final class Forward {
         var apps: [pid_t] = []
         var typingEnded = 0
@@ -189,17 +204,18 @@ private final class CardRig {
         settings.app.voiceReply.enabled = false
         settings.app.t3Code.serverURL = "http://127.0.0.1:3773"
         mac = CardMac(hidden: hidden)
+        ears = Ears(microphone: microphone, computer: SilentMicrophone()) { [scribes] _ in
+            let scribe = SilentScribe()
+            scribes.mutate { $0.append(scribe) }
+            return scribe
+        }
         session = LiveSessionController(
             settings: settings, keys: KeyStore(secrets: NoSecrets(), environment: keys, devFiles: []), brain: .off,
             jevTransport: NoNetwork(), warmUpServices: { _ in }, diagnostics: nil,
             t3CodeClient: T3CodeClient(http: t3, webSocket: t3), t3CodeTokens: .inMemory(initialToken: "test-only"),
             hiddenApps: hidden, forgetSavedSteps: { _ in }, capture: capture, makeMac: { [mac] _ in mac },
             activate: { [forward] in forward.apps.append($0.processIdentifier) },
-            ears: Ears(microphone: SilentMicrophone(), computer: SilentMicrophone()) { [scribes] _ in
-                let scribe = SilentScribe()
-                scribes.mutate { $0.append(scribe) }
-                return scribe
-            },
+            ears: ears,
             dictationField: field, signals: .quiet)
         hud = HUDModel(session: session, settings: settings)
         hud.autoHides = false
@@ -216,6 +232,26 @@ private final class CardRig {
     }
 
     func shows(_ phase: HUDPhase) async -> Bool { await Starved.eventually { hud.phase == phase } }
+
+    /// Does what opens the microphone, and waits until it hears.
+    func listens(after open: () -> Void) async {
+        let before = scribes.get().count
+        open()
+        #expect(session.micLive)
+        #expect(await Starved.eventually { await microphone.isOn && scribes.get().count > before })
+    }
+
+    /// The user says `sentence`, well after whatever shows now came up.
+    func say(_ sentence: String) async {
+        let start = ContinuousClock.now + .seconds(2)
+        #expect(await Starved.eventually {
+            await microphone.speak(at: start)
+            return await ears.hearsVoice
+        })
+        scribes.get().last?.hear(sentence)
+    }
+
+    func phoneStatus() -> RemoteMacStatus { hud.phoneStatus(machineName: "Mac", frontmostApp: nil, t3CodeConnected: false) }
 
     /// A task that asks for its card, and the card's number.
     func card() async throws -> Int {
@@ -837,6 +873,260 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         #expect(rig.session.micLive && rig.hud.draft.isEmpty)
         try rig.hud.control(fromPhone: RemoteControlRequest(action: .stop))
         #expect(rig.hud.draft == "no, the other" && !rig.session.micLive)
+    }
+
+    // MARK: What was typed before Talk
+
+    /// Talk brings the card out from behind the field, and what is said is its answer. What was typed isn't lost, doesn't
+    /// hide what to say, and isn't put in front of what they say next.
+    @Test(arguments: ["No.", "Ei."]) func theCardsAnswerLeavesTheTypedWordsInTheField(no: String) async throws {
+        let rig = try CardRig(keys: ["ELEVENLABS_API_KEY": "test-only"])
+        defer { rig.end() }
+        rig.settings.app.voiceMode = .pushToTalk
+        rig.session.submit(folder)
+        rig.hud.beginComposing()
+        rig.hud.draft = "and then tell Anna"
+        #expect(await Starved.eventually { rig.hud.isTaskActive })
+        rig.session.setHUDFocused(false)
+        #expect(await Starved.eventually { rig.hud.cardWaitsBehindField })
+        await rig.listens { rig.hud.talk() }
+        #expect(rig.hud.phase == .needsYou && rig.hud.draft.isEmpty)
+        #expect(rig.hud.reviewVoiceLine?.contains("“no”") == true, "\(rig.hud.reviewVoiceLine ?? "nothing")")
+        await rig.say(no)
+        #expect(await rig.declined())
+        #expect(!rig.session.micLive && rig.session.partialTranscript.isEmpty, "schedules and updates don't wait for it")
+        #expect(rig.hud.draft == "and then tell Anna")
+        await rig.listens { rig.hud.talk() }
+        await rig.say(ownTask)
+        #expect(await Starved.eventually { rig.session.request == ownTask })
+        #expect(rig.hud.draft == "and then tell Anna")
+    }
+
+    /// "Wait" and "resume" are for the task, whatever was typed before them.
+    @Test(arguments: [("Wait.", true), ("Oota.", true), ("Resume.", false), ("Jätka.", false)])
+    func whatIsForTheTaskLeavesTheTypedWordsInTheField(sentence: String, paused: Bool) async throws {
+        let rig = try CardRig(hiding: [], keys: ["ELEVENLABS_API_KEY": "test-only"])
+        defer { rig.end() }
+        rig.settings.app.voiceMode = .pushToTalk
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && rig.hud.isTaskActive })
+        rig.hud.beginComposing()
+        rig.hud.draft = "no, the other"
+        await rig.listens { rig.hud.talk() }
+        await rig.say(sentence)
+        #expect(await Starved.eventually { rig.hud.draft == "no, the other" })
+        #expect(rig.session.partialTranscript.isEmpty && !rig.session.micLive && rig.session.request == folder)
+        #expect(rig.session.taskPaused == paused)
+        #expect(rig.session.notice == VoiceRouting.typingKeptNotice)
+    }
+
+    /// What they typed or said to change the task is still unsent when Dictate cuts it off: the task doesn't go on without it.
+    @Test(arguments: [("", "no, don't send it to"), ("no, the other", ""), ("no, the other", "folder"), ("", "")])
+    func aCorrectionCutOffByDictateLeavesTheTaskPaused(typed: String, said: String) async throws {
+        let rig = try CardRig(hiding: [], keys: ["ELEVENLABS_API_KEY": "test-only"])
+        defer { rig.end() }
+        rig.settings.app.voiceMode = .pushToTalk
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && rig.hud.isTaskActive })
+        if !typed.isEmpty {
+            rig.hud.beginComposing()
+            rig.hud.draft = typed
+        }
+        await rig.listens { rig.hud.talk() }
+        #expect(await rig.shows(.listening) && rig.session.taskPaused)
+        if !said.isEmpty {
+            rig.scribes.get().last?.begin(said)
+            #expect(await Starved.eventually { rig.session.partialTranscript.hasSuffix(said) })
+        }
+        await rig.listens { rig.hud.dictate() }
+        #expect(rig.session.isDictating)
+        rig.scribes.get().last?.hear("Hello.")
+        rig.hud.dictate()
+        #expect(await Starved.eventually { !rig.session.isDictating && !rig.session.isFinishingDictation })
+        let unsent = VoiceRouting.join(typed, said)
+        #expect(rig.hud.draft == unsent)
+        #expect(rig.session.taskPaused == !unsent.isEmpty, "with nothing to send it goes on, as after any dictation")
+        rig.hud.resume()
+        #expect(await Starved.eventually { !rig.session.taskPaused })
+    }
+
+    /// The same with the open mic, which doesn't pause the task itself: the field did.
+    @Test func theOpenMicsCorrectionCutOffByDictateIsKeptToo() async throws {
+        let rig = try CardRig(hiding: [], keys: ["ELEVENLABS_API_KEY": "test-only"])
+        defer { rig.end() }
+        rig.settings.app.voiceMode = .openMic
+        rig.settings.pilot.keepFocus = .off
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && rig.hud.isTaskActive })
+        rig.hud.beginComposing()
+        rig.hud.draft = "no, the other"
+        #expect(await Starved.eventually { rig.session.taskPaused })
+        await rig.listens { rig.hud.talk() }
+        await rig.listens { rig.hud.dictate() }
+        #expect(rig.hud.draft == "no, the other", "it doesn't wait in front of what is said after the dictation")
+        rig.hud.dictate()
+        #expect(await Starved.eventually { !rig.session.isDictating && !rig.session.isFinishingDictation })
+        #expect(rig.session.taskPaused && rig.session.carriedDraft.isEmpty)
+    }
+
+    /// Dictated into the correction field, which closes before it is sent.
+    @Test func aDictatedCorrectionLeftInTheClosedFieldLeavesTheTaskPaused() async throws {
+        let rig = try CardRig(hiding: [], keys: ["ELEVENLABS_API_KEY": "test-only"])
+        defer { rig.end() }
+        rig.settings.app.voiceMode = .pushToTalk
+        rig.settings.pilot.keepFocus = .off
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && rig.hud.isTaskActive })
+        rig.hud.beginComposing()
+        #expect(await rig.shows(.paused))
+        await rig.listens { rig.hud.dictate() }
+        rig.scribes.get().last?.begin("no, the other")
+        #expect(await Starved.eventually { rig.session.partialTranscript == "no, the other" })
+        rig.hud.closeField()
+        // The session has let go of the field, and only then do the words come.
+        #expect(await Starved.eventually { !rig.session.monitor.hudFocused })
+        rig.scribes.get().last?.hear("No, the other.")
+        #expect(await Starved.eventually { !rig.session.isDictating && !rig.session.isFinishingDictation })
+        #expect(rig.hud.draft == "No, the other.")
+        #expect(rig.session.taskPaused)
+    }
+
+    // MARK: Dictated into the field
+
+    /// "Tell Anna", and words dictated after it that Scribe hasn't ended: the dictation is over, and they are on their way.
+    private func dictatedAfterTellAnna(_ words: String) async throws -> CardRig {
+        let rig = try CardRig(hiding: [], keys: ["ELEVENLABS_API_KEY": "test-only"])
+        rig.settings.app.voiceMode = .pushToTalk
+        rig.hud.beginComposing()
+        rig.hud.draft = "Tell Anna"
+        await rig.listens { rig.hud.dictate() }
+        if words != "that I'm late" {
+            rig.scribes.get().last?.hear("that I'm late.")
+            #expect(await Starved.eventually { rig.hud.draft == "Tell Anna that I'm late." })
+        }
+        rig.scribes.get().last?.begin(words)
+        #expect(await Starved.eventually { rig.session.partialTranscript == words })
+        rig.hud.dictate()
+        return rig
+    }
+
+    /// The last sentence never came, and what showed of it is on the clipboard: the open field says so, and nothing is done
+    /// with the rest, neither by Return nor by Talk.
+    @Test(arguments: [false, true]) func theFieldSaysThatWordsAreMissing(talks: Bool) async throws {
+        let rig = try await dictatedAfterTellAnna("but don't tell her why")
+        defer { rig.end() }
+        if talks { rig.hud.talkPressed() } else { rig.hud.submitDraft() }
+        #expect(await Starved.eventually { !rig.session.isDictating && !rig.session.isFinishingDictation })
+        #expect(rig.field.kept == "but don't tell her why")
+        #expect(rig.hud.noticeUnderField == VoiceRouting.dictationCutNotice)
+        #expect(rig.hud.isComposing && rig.hud.draft == "Tell Anna that I'm late." && rig.session.request == nil && !rig.session.micLive)
+    }
+
+    /// Talk held and let go before the words are in: nobody holds the key any more as they come, so nobody is heard.
+    @Test func talkLetGoBeforeTheDictatedWordsAreInOpensNoMicrophone() async throws {
+        let rig = try await dictatedAfterTellAnna("that I'm late")
+        defer { rig.end() }
+        let start = ContinuousClock.now, opened = rig.scribes.get().count
+        rig.hud.talkPressed(at: start)
+        rig.hud.talkReleased(at: start + .milliseconds(600))
+        rig.scribes.get().last?.hear("that I'm late.")
+        #expect(await Starved.eventually { !rig.session.isDictating && !rig.session.isFinishingDictation })
+        #expect(!rig.session.micLive && rig.scribes.get().count == opened)
+        #expect(rig.hud.isComposing && rig.hud.draft == "Tell Anna that I'm late.")
+    }
+
+    /// Held on, or only tapped, it opens once they are.
+    @Test(arguments: [false, true]) func talkGoesOnOnceTheDictatedWordsAreIn(taps: Bool) async throws {
+        let rig = try await dictatedAfterTellAnna("that I'm late")
+        defer { rig.end() }
+        let start = ContinuousClock.now
+        rig.hud.talkPressed(at: start)
+        if taps { rig.hud.talkReleased(at: start + .milliseconds(100)) }
+        rig.scribes.get().last?.hear("that I'm late.")
+        #expect(await Starved.eventually { rig.session.micLive && !rig.session.isDictating })
+        #expect(!rig.hud.isComposing && rig.session.partialTranscript == "Tell Anna that I'm late.")
+    }
+
+    // MARK: A field left open
+
+    /// Nobody is there to close it: what the phone asked for is done, whether the field was left long ago or is only now.
+    @Test(arguments: [KeepFocusMode.automatic, .off], [Duration.zero, .milliseconds(400)])
+    func anEmptyFieldGivesWayToThePhone(keep: KeepFocusMode, after: Duration) async throws {
+        let rig = try CardRig(hiding: [])
+        defer { rig.end() }
+        rig.settings.pilot.keepFocus = keep
+        rig.hud.fieldIsLeftAfter = after
+        rig.hud.beginComposing()
+        let told = await rig.hud.take(fromPhone: folder, machineName: "Mac")
+        #expect(after > .zero || told == "Sent to Mac.", "\(told)")
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && !rig.session.hasTask })
+        #expect(!rig.hud.isComposing && rig.typingEnded == 1)
+        #expect(await rig.shows(.done))
+    }
+
+    /// With words in it the field stays, and the task waits: the phone hears why, at once and as long as it does, and Stop
+    /// there ends it.
+    @Test(arguments: KeepFocusMode.allCases) func thePhoneHearsThatTheFieldHoldsItsTask(keep: KeepFocusMode) async throws {
+        let rig = try CardRig(hiding: [])
+        defer { rig.end() }
+        rig.settings.pilot.keepFocus = keep
+        rig.hud.fieldIsLeftAfter = .zero
+        rig.hud.phonePatience = Starved.patience
+        rig.hud.beginComposing()
+        rig.hud.draft = "half a thought"
+        for _ in 0..<2 {
+            #expect(await rig.hud.take(fromPhone: folder, machineName: "Mac") == HUDCopy.fieldHoldsTask)
+            #expect(rig.phoneStatus().state == "waiting" && rig.phoneStatus().lastReply == HUDCopy.fieldHoldsTask)
+            #expect(rig.mac.done.isEmpty && rig.hud.isComposing && rig.hud.draft == "half a thought")
+            try rig.hud.control(fromPhone: RemoteControlRequest(action: .stop))
+            #expect(await Starved.eventually { !rig.session.hasTask && rig.phoneStatus().state == "stopped" })
+            #expect(rig.phoneStatus().lastReply == nil)
+        }
+        #expect(await rig.hud.take(fromPhone: folder, machineName: "Mac") == HUDCopy.fieldHoldsTask)
+        // Resume on the phone closes it for a task that was paused; otherwise whoever is at the Mac does.
+        if keep == .off { try rig.hud.control(fromPhone: RemoteControlRequest(action: .resume)) } else { rig.hud.closeField() }
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && !rig.session.hasTask })
+        #expect(rig.hud.draft == "half a thought")
+    }
+
+    /// Whether it has to wait isn't clear for a while: the phone hears that it may. What needs no keyboard is just sent.
+    @Test func thePhoneHearsThatItMayHaveToWait() async throws {
+        let rig = try CardRig(hiding: [])
+        defer { rig.end() }
+        rig.hud.beginComposing()
+        rig.hud.draft = "half a thought"
+        rig.hud.phonePatience = Starved.patience
+        #expect(await rig.hud.take(fromPhone: "volume 30 percent", machineName: "Mac") == "Sent to Mac.")
+        rig.settings.app.t3Code.enabled = true
+        rig.hud.phonePatience = .milliseconds(20)
+        #expect(await rig.hud.take(fromPhone: "list t3 code threads", machineName: "Mac") == HUDCopy.sentUnderField(to: "Mac"))
+        rig.t3.giveUp()
+        #expect(await Starved.eventually { !rig.session.hasTask })
+        #expect(rig.hud.isComposing && rig.hud.draft == "half a thought")
+    }
+
+    /// Their own task, at their own Mac: the field stays open however long they think.
+    @Test func anEmptyFieldStaysOverTheirOwnTask() async throws {
+        let rig = try CardRig(hiding: [])
+        defer { rig.end() }
+        rig.hud.fieldIsLeftAfter = .zero
+        rig.mac.holds = true
+        rig.session.submit(folder)
+        #expect(await Starved.eventually { rig.mac.done.count == 1 && rig.hud.isTaskActive })
+        rig.hud.beginComposing()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(rig.hud.isComposing && rig.typingEnded == 0)
+        // Opened over one from their phone and left, it closes.
+        rig.session.stop()
+        #expect(await Starved.eventually { !rig.session.hasTask })
+        rig.session.submit(folder, origin: .cli)
+        #expect(await Starved.eventually { rig.mac.done.count == 2 && rig.hud.isTaskActive })
+        rig.hud.beginComposing()
+        #expect(await Starved.eventually { !rig.hud.isComposing })
     }
 
     /// The window would take the front from the task they just asked for, which needs their app there.

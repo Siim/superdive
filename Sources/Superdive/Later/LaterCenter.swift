@@ -40,6 +40,8 @@ struct LaterPorts {
     var twelveHours = LaterCopy.macUsesTwelveHours
     /// What keeps something due from starting now.
     var hold: () -> LaterHold? = { nil }
+    /// Closes the HUD's text field when it was left open and empty. Returns whether it did.
+    var giveWay: () -> Bool = { false }
     /// Nobody touched the Mac for a while, or it is locked: the HUD would say it to an empty chair.
     var isAway: () -> Bool = { false }
     var isLocked: @Sendable () -> Bool = { false }
@@ -373,7 +375,10 @@ final class LaterCenter {
         tellOfCard()
         if book.countFromNow(ifAheadOf: now, calendar: calendar) { Task { await save() } }
         let due = book.due(now: now, calendar: calendar).map { LaterQueue.Item(id: $0.schedule.id, due: $0.at) }
-        switch queue.tick(now: now, due: due, hold: running != nil ? .task : ports.hold()) {
+        var hold = running != nil ? .task : ports.hold()
+        // Nobody is typing in it, and nobody may be there to close it: something due doesn't wait for that.
+        if hold == .typing, !due.isEmpty, ports.giveWay() { hold = ports.hold() }
+        switch queue.tick(now: now, due: due, hold: hold) {
         case .nothing:
             break
         case .start(let item):

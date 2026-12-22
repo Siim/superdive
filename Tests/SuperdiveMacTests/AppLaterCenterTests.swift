@@ -56,6 +56,9 @@ private final class Folder: DownloadsListing {
 private final class LaterRig {
     let clock = Mutex(start)
     var hold: LaterHold?
+    /// The HUD's text field is open, empty and left: it closes when it is asked to.
+    var fieldIsLeft = false
+    var askedToGiveWay = 0
     var isAway = false
     var hasTask = false
     var tasks = 0
@@ -92,6 +95,12 @@ private final class LaterRig {
         ports.calendar = { calendar }
         ports.twelveHours = false
         ports.hold = { [self] in hold ?? (hasTask ? .task : nil) }
+        ports.giveWay = { [self] in
+            askedToGiveWay += 1
+            guard fieldIsLeft else { return false }
+            hold = nil
+            return true
+        }
         ports.isAway = { [self] in isAway }
         ports.submit = { [self] request in
             submitted.append(request)
@@ -693,6 +702,25 @@ private final class BusyWindow: WatchEyes {
         await rig.pass(120)
         #expect(rig.center.banner == nil && rig.submitted.isEmpty)
         rig.hold = nil
+        await rig.pass(12)
+        #expect(await rig.until { rig.submitted == ["check the build"] })
+    }
+
+    /// A text field left open and empty doesn't hold up what is due, and isn't touched before something is.
+    @Test func aFieldLeftOpenGivesWayToWhatIsDue() async {
+        let rig = LaterRig()
+        await rig.launch()
+        _ = await rig.ask("in 20 minutes check the build")
+        rig.center.dismissLoginOffer()
+        rig.hold = .typing
+        rig.fieldIsLeft = true
+        await rig.pass(5)
+        #expect(rig.askedToGiveWay == 0 && rig.hold == .typing)
+        rig.fieldIsLeft = false
+        rig.set(start + 1200)
+        await rig.pass(5)
+        #expect(rig.askedToGiveWay > 0 && rig.center.banner == nil && rig.submitted.isEmpty, "someone still types")
+        rig.fieldIsLeft = true
         await rig.pass(12)
         #expect(await rig.until { rig.submitted == ["check the build"] })
     }

@@ -108,9 +108,9 @@ ElevenLabs turns your speech into text unless you choose **On-Device** in **Sett
 
 Press Type, write the request and press Return. Shift-Return adds a line. Escape clears what you typed, and Escape twice closes the field. Before Superdive acts, the app you were using comes back to the front.
 
-Nothing else takes your words or the keyboard while you type. When a task ends, its answer shows under the field, and what you send then is a new request. A review card waits until you close the field or press **Show review**; typing "no" and Return declines it, and typing "yes" only shows it. Press Type again, or **Resume**, and the field closes but keeps your words for the next time.
+Nothing else takes your words or the keyboard while you type. When a task ends, its answer shows under the field, and what you send then is a new request. A review card waits until you close the field or press **Show review**; typing "no" and Return declines it, and typing "yes" only shows it. Press Type again, or **Resume**, and the field closes but keeps your words for the next time. Only a field left open and empty closes by itself: when your phone, a schedule or a coding agent asks for something and nobody has typed in it for 10 seconds.
 
-Typing turns the microphone off, and what you were just saying moves into the field. To go back to talking, press Talk or ⌘D: what you typed is kept. After you send or close the field, the microphone stays off until you press Talk.
+Typing turns the microphone off, and what you were just saying moves into the field. To go back to talking, press Talk or ⌘D: what you typed goes in front of the next sentence you say. If that sentence answers a review card, is for the task ("wait") or isn't taken, what you typed is back in the field instead. After you send or close the field, the microphone stays off until you press Talk.
 
 ## What you can ask
 
@@ -284,7 +284,7 @@ Results of a watch come as a macOS notification. So do results of a schedule whe
 
 ## Dictating
 
-Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it, press Type or Stop, or lock the Mac before that. Superdive never dictates into password fields. With the HUD's text field open, your words go in there after what you typed, and Return ends the dictation; Return again sends it, once your last words are in.
+Press Dictate (⌥D) and your words go into the text field you are in, sentence by sentence. It waits through pauses to think and ends by itself after 20 seconds of silence. An open mic pauses meanwhile and comes back afterwards, unless you mute it, press Type or Stop, or lock the Mac before that. Superdive never dictates into password fields. With the HUD's text field open, your words go in there after what you typed, and Return ends the dictation; Return again sends it, once your last words are in. If some of them are missing, it isn't sent, and the HUD says so under the field until you type on, send it or close the field.
 
 Your words go in only where you said them. They go on the clipboard instead, in place of what was there, and the HUD says so, when:
 
@@ -333,7 +333,7 @@ The HUD is a small panel at the top of the screen. Drag it where you like. It mo
 |---|---|
 | Listening… | The microphone is on. Your words show as you speak. |
 | Planning | "Planning your request…": the request is being read or the Brain is planning. |
-| Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain planned again. "Reusing last time's steps" means it does a [task you asked before](#repeated-tasks) with its saved steps. |
+| Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain planned again. "Reusing last time's steps" means it does a [task you asked before](#repeated-tasks) with its saved steps. "Waiting until you finish typing" means the step waits until you send or close the text field. |
 | Waiting | "Waiting for Safari to load…": the screen is still loading. "Waiting for your answer: …": a review card waits until you have finished typing. |
 | Needs you | A [review card](#review-cards). |
 | Paused | What paused it, such as "Paused: you clicked in Mail", or "You're in control." See [going on after a pause](#going-on-after-a-pause). |
@@ -495,7 +495,7 @@ The same section shows which agents are connected now. If Superdive isn't runnin
 What to expect:
 
 - **You see who asks.** The HUD shows the agent's name with what it does ("Claude Code: Click the Save button"), and so does a review card.
-- **You go first.** While your own task runs, or while you talk or type to Superdive, an agent waits, and after 30 seconds it is told that Superdive is busy. Press Type while an agent's task runs, and it waits with its review card until you close the field. What you typed stays, whatever becomes of that task. When you send it, or ask for something by voice, the agent's task stops and yours starts. Quick things, such as the volume, hiding an app or a sound rule, are done beside it.
+- **You go first.** While your own task runs, or while you talk or type to Superdive, an agent waits, and after 30 seconds it is told that Superdive is busy. Press Type while an agent's task runs, and it waits with its review card until you close the field. An empty field closes by itself when nobody has typed in it for 10 seconds. What you typed stays, whatever becomes of that task. When you send it, or ask for something by voice, the agent's task stops and yours starts. Quick things, such as the volume, hiding an app or a sound rule, are done beside it.
 - **Your work stays in front** when the agent names the app and that app can be used from behind your windows. Other apps, such as Chrome and Electron apps, come to the front.
 - **Sending, deleting, paying and posting wait for your click**, whatever you chose for your own tasks. An agent's task that waits for you for 5 minutes, on a card, paused or because your text field is open, stops.
 - **You can stop it** with Stop or Escape twice, whatever app you are in, and the agent is told that you did.
@@ -533,7 +533,8 @@ With [Superdive Car](../SuperdiveCar/README.md) on your iPhone, you can start, p
 1. Turn on **Settings › CarPlay & iPhone Remote › Allow CarPlay & iPhone remote control**.
 2. Scan the QR code it shows with the phone. A code works once, for 10 minutes.
 
-- A paired phone sees your Mac's name, the app in front, the current request, the last reply or error, and what a waiting review card asks. It isn't told the name of an app you hide, unless the request itself has it, nor the answer of a task that you let see one.
+- While Superdive's text field is open on your Mac with something typed in it, a task from the phone waits before it types or opens anything. The phone says so: "Superdive waits: its text field is open on your Mac." Stop on the phone ends the task, and what you typed stays. An empty field closes by itself when nobody has typed in it for 10 seconds.
+- A paired phone sees your Mac's name, the app in front, whether a task runs or waits (also for that text field), the current request, the last reply or error, and what a waiting review card asks. It isn't told the name of an app you hide, unless the request itself has it, nor the answer of a task that you let see one.
 - The phone can always decline the review card it shows. It can approve it only after you turn on **Allow approving review cards from the phone** (off by default): with a tap, or by saying "approve" or "kinnita" for what doesn't need a click on the Mac. "Yes" isn't enough. The card says which coding agent asked. Cards about a hidden app, or about bringing an app forward, are answered at the Mac. With **Never ask**, the phone's tasks run without a card.
 - What you say or type to a T3 Code thread goes to that thread, also while a card waits. With **T3 Code** as the phone's target and no thread chosen, "approve", "kinnita" and "decline" still answer the card.
 - While this is on, Superdive listens on port 3842 (you can change it) on every network your Mac is on, without encryption. Use it on a network you trust, or over Tailscale.

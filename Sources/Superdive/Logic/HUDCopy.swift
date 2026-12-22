@@ -97,6 +97,14 @@ enum HUDCopy {
     static let showReview = "Show review"
     /// The strip, while the user types and the task's card waits for them to finish.
     static func waitingForAnswer(_ title: String) -> String { "Waiting for your answer: \(title)" }
+    /// The strip, while a step of the task waits until the text field closes.
+    static let waitsForTyping = "Waiting until you finish typing"
+    /// The same for the phone: whoever holds it may not be at the Mac.
+    static let fieldHoldsTask = "Superdive waits: its text field is open on your Mac."
+    /// The phone, while it isn't clear yet whether the task has to wait.
+    static func sentUnderField(to machine: String) -> String {
+        "Sent to \(machine). Its text field is open there, so Superdive may have to wait."
+    }
     /// Why a yes typed here, or sent from the phone, approves nothing.
     static let typedYes = "Typing doesn't approve a step. Click the card."
     /// Why a yes said while a pause has put the card away approves nothing.

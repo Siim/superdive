@@ -160,9 +160,9 @@ import enum SuperdiveCore.WindowMemory
 ///   commits runs without the check. Talk mutes and unmutes, and Stop stops the task but leaves the mic open, dropping
 ///   what was being said. Stop, mute, the screen locking and switching to typing cancel the checks under way, so
 ///   nothing said before them acts after them (`SpokenInput`). Command-D moves what was said into the text field, or
-///   the field's draft in front of what is said next (G16); a draft carried into voice that the voice session didn't
-///   use goes back to the field when the session ends on its own (it failed, or closed for silence), and is dropped by
-///   Stop, mute and the screen locking. The open mic's idle minute runs while a task is paused or waits on a review.
+///   the field's draft in front of what is said next (G16). A draft carried into voice belongs to that one sentence: when it
+///   isn't used (the sentence answers a card, or isn't taken; the mic closes, by itself or by Stop, mute, Dictate or the
+///   screen locking), it goes back to the field. The open mic's idle minute runs while a task is paused or waits on a review.
 @MainActor
 @Observable
 final class LiveSessionController: SessionController {
@@ -176,6 +176,8 @@ final class LiveSessionController: SessionController {
     private(set) var hasTask = false
     private(set) var tasksStarted = 0
     var checkingSentences: Bool { voice.checking }
+    var isAskedElsewhere: Bool { hasTask && !Self.opensMic(for: taskOrigin) }
+    var carriedDraft: String { voice.draft }
     var micLevel: Double { listener.micLevel }
     var partialTranscript: String {
         listener.dictating ? listener.partialTranscript : VoiceRouting.join(voice.draft, listener.partialTranscript)
@@ -212,7 +214,7 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored var onNeedsSetup: () -> Void = {}
     /// Opens the on-device Vision Model download assistant when Local MLX is active but models aren't downloaded yet.
     @ObservationIgnored var onNeedsVisionDownload: () -> Void = {}
-    /// Typing carried into voice that a voice session ending on its own didn't use: back to the text field (G16).
+    /// Typing carried into voice that no sentence took: back to the text field (G16).
     @ObservationIgnored var onDraftReturned: ((String) -> Void)?
     /// Called when the session stops, so an open compose field closes even when it doesn't hold focus.
     @ObservationIgnored var onStop: (() -> Void)?
@@ -1222,7 +1224,8 @@ final class LiveSessionController: SessionController {
         guard !listener.dictating, !screenIsLocked() else { return }
         cancelAutoResume()
         clearNotice()
-        let interrupted = listener.micLive && !listener.staysOpen ? listener.partialTranscript : nil
+        // The open mic drops what was being said, but not what was typed for it.
+        let interrupted = listener.staysOpen ? (voice.draft.isEmpty ? nil : "") : listener.micLive ? listener.partialTranscript : nil
         resumeOpenMicAfterDictation = listener.staysOpen || dictationOwesOpenMic
         dictationOwesOpenMic = false
         dictationRunActive = true
@@ -1238,7 +1241,9 @@ final class LiveSessionController: SessionController {
             let kept = VoiceRouting.join(voice.sessionEnded() ?? "", interrupted)
             if !kept.isEmpty {
                 onDraftReturned?(kept)
-                show(VoiceRouting.requestKeptNotice)
+                // It hasn't been sent: the task it is to correct doesn't go on without it once the dictation is over.
+                correctionOver()
+                show(interrupted.isEmpty ? VoiceRouting.typingKeptNotice : VoiceRouting.requestKeptNotice)
             }
         }
         pauseToDictate()
@@ -1573,18 +1578,25 @@ final class LiveSessionController: SessionController {
             // Wait for any just-submitted live steer to land on Pilot before releasing keyboard focus hold, so held
             // stale `type`/`key` steps abort for the steering re-plan instead of firing before it arrives.
             let steer = pendingSteerTask
-            let pilot = engine?.pilot
             Task {
                 await steer?.value
                 guard generation == self.hudFocusGeneration else { return }
                 self.hudFocusHeld = false
                 self.correcting = false
-                // From typing to voice (Command-D), the user is still at it.
-                if !self.listener.micLive { self.correctionOver() }
+                // From typing to voice (Command-D), the user is still at it. Closing the field on what they are dictating
+                // into it, they aren't: it stays there, unsent.
+                if !self.listener.micLive || self.hud?.lateWords != nil { self.correctionOver() }
                 self.updateMonitor()
-                if let pilot { await pilot.setHUDFocused(false) }
+                // Asked for only now: a Pilot made since was told that the field is open, and would wait for good.
+                if let pilot = self.engine?.pilot { await pilot.setHUDFocused(false) }
             }
         }
+    }
+
+    func fieldGaveWay() {
+        // Still being prepared for the first time: there is nothing to resume yet, only a pause to call off.
+        if engine == nil, pausedToCorrect { return forgetPauses() }
+        carryOn()
     }
 
     private func isVisionReady(jevKey: String?, groqKey: String? = nil) -> Bool {
@@ -1850,6 +1862,8 @@ final class LiveSessionController: SessionController {
                         pointOnly: pointOnly, staysPaused: staysPaused, isContinuation: isContinuation, id: id,
                         sessionKind: sessionKind, preset: preset)
         }
+        // The HUD hears of the task only with its first state, and by then a step may have taken the keyboard.
+        hud?.startedUnderField()
         // Escape twice stops it while it plans and capture starts, before `prepare` turns takeover on.
         syncStopWatch()
     }
@@ -2319,6 +2333,8 @@ final class LiveSessionController: SessionController {
     /// user has a task. Cancelling the caller stops it. What it did is told through `onEvent`.
     func runAgentTask(_ task: AgentTask, in app: AppInfo?, from client: String,
                       onEvent: @escaping @Sendable (PilotEvent) -> Void) async -> AgentEnd {
+        guard runner == nil, !planningAhead else { return .busy }
+        await hud?.giveWayToTask()
         guard runner == nil, !planningAhead, !composing else { return .busy }
         let job = AgentJob(client: client, scope: AgentScope(app: app, stepsOnly: task.plan != nil), onEvent: onEvent)
         startTask(task.words, corrections: [], origin: .agent, replacing: nil, sessionKind: .agent, preset: task.plan, agent: job)
@@ -3621,7 +3637,10 @@ final class LiveSessionController: SessionController {
             guard let self, self.dictationDrops == drops, !self.listener.dictating else { return }
             self.isFinishingDictation = false
             // Last, once the HUD has what is said below: it may send what the words went into.
-            defer { self.hud?.dictationIsOver(whole: problem == nil && !tally.isKept && tally.missed == nil) }
+            defer {
+                let whole = problem == nil && !tally.isKept && tally.missed == nil
+                self.hud?.dictationIsOver(whole: whole, notice: whole ? nil : self.notice)
+            }
             // Asked only now: muting, talking or typing meanwhile has settled it.
             let owesOpenMic = self.dictationOwesOpenMic
             self.dictationOwesOpenMic = false
@@ -4671,6 +4690,18 @@ extension LiveSessionController: SpokenRouterHost {
     func discardSpeech() { listener.discard() }
     func closeMic() { if listener.stop() { listeningEnded() } }
     func showNotice(_ message: String) { show(message) }
+
+    func giveBackTyping(_ typed: String) {
+        onDraftReturned?(typed)
+        // What became of the sentence says more, when something does.
+        if notice == nil { show(VoiceRouting.typingKeptNotice) }
+    }
+
+    func takeTypingAgain(_ typed: String) -> Bool {
+        guard let hud, !hud.isComposing, hud.draft == typed else { return false }
+        hud.draft = ""
+        return true
+    }
 
     /// A plan made ahead stays with the Pilot, whose `run` adopts it when the words match; nothing to run after all
     /// (only spaces) drops it and its capture.

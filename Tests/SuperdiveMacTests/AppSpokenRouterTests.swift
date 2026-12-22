@@ -102,6 +102,18 @@ private final class FakeHost: SpokenRouterHost {
     func prepareAhead(_ words: String) { calls.append("prepare \(words)") }
     func dropUnusedPlanAhead() { calls.append("dropPlan") }
     func showNotice(_ message: String) { calls.append("notice \(message)") }
+    /// The closed text field, and everything that came back to it.
+    var field = ""
+    var returned: [String] = []
+    func giveBackTyping(_ typed: String) {
+        field = typed
+        returned.append(typed)
+    }
+    func takeTypingAgain(_ typed: String) -> Bool {
+        guard field == typed else { return false }
+        field = ""
+        return true
+    }
 
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         runs.append(run)
@@ -667,6 +679,85 @@ private func until(_ condition: () async -> Bool) async {
         await jev.release()
         await router.settled()
         #expect(host.runs.isEmpty, "not the words without the draft that went back to the field")
+    }
+
+    /// What was typed before Talk goes with the sentence after it. One that isn't taken, or is for something else, leaves it
+    /// to the text field, and the next one runs without it.
+    @Test func aDraftNeverGoesWithALaterSentence() async {
+        let cases: [(sentence: String, mode: VoiceMode, set: @MainActor (FakeHost) -> Void)] = [
+            ("What time is dinner?", .openMic, { _ in }), ("Press command W.", .openMic, { _ in }),
+            ("Something Jev never heard of.", .openMic, { _ in }), ("Open Notes.", .openMic, { $0.speakersMayEcho = true }),
+            ("that I'm late", .openMic, { $0.addressee = nil }), ("Stop.", .openMic, { _ in }),
+            ("that I'm late", .wakePhrase, { _ in }), ("Open Notes.", .openMic, { $0.taskRunning = true; $0.reviewWaiting = true }),
+            ("wait", .pushToTalk, { $0.taskRunning = true }), ("oota", .openMic, { $0.taskRunning = true }),
+            ("resume", .pushToTalk, { $0.taskRunning = true; $0.taskPaused = true }),
+            ("continue", .pushToTalk, { $0.taskRunning = true }), ("Stop.", .openMic, { $0.scheduleStarts = true }),
+        ]
+        for (sentence, mode, set) in cases {
+            let host = FakeHost(jev: jev), router = SpokenRouter(now: { [clock] in clock.now })
+            router.host = host
+            set(host)
+            router.carry("reply to Anna")
+            router.heard(sentence, explicit: false, mode: mode)
+            await router.settled()
+            #expect(host.runs.isEmpty && router.draft.isEmpty && host.returned == ["reply to Anna"], "\(sentence) in \(mode)")
+            host.taskDone()
+            host.taskPaused = false
+            host.reviewWaiting = false
+            router.heard("open Safari", explicit: true, mode: .pushToTalk)
+            await router.settled()
+            #expect(host.runs == [.newTask("open Safari")], "after \(sentence)")
+        }
+    }
+
+    /// While Jev is asked about the sentence it was typed for, the draft is still that one's: not the next one's, nor lost
+    /// with a check that is called off.
+    @Test func aDraftStaysWithTheSentenceBeingChecked() async {
+        for cancels in [false, true] {
+            let host = FakeHost(jev: jev), router = SpokenRouter(now: { [clock] in clock.now })
+            router.host = host
+            let before = await jev.asked.count
+            await jev.hold()
+            router.carry("reply to Anna")
+            router.heard("What time is dinner?", explicit: false, mode: .openMic)
+            await until { await jev.asked.count > before }
+            #expect(router.draft == "reply to Anna" && host.returned.isEmpty)
+            router.heard(cancels ? "stop" : "open Safari", explicit: true, mode: .openMic)
+            await jev.release()
+            await router.settled()
+            #expect(host.returned == ["reply to Anna"] && host.runs == (cancels ? [] : [.newTask("open Safari")]))
+        }
+    }
+
+    /// "Superdive" runs the sentence it had ignored as it was meant, with what was typed for it. Not once that has changed.
+    @Test func theNameRunsAnIgnoredSentenceWithItsDraft() async {
+        for changes in [false, true] {
+            let host = FakeHost(jev: jev), router = SpokenRouter(now: { [clock] in clock.now })
+            router.host = host
+            router.carry("reply to Anna")
+            router.heard("Press command W.", explicit: false, mode: .openMic)
+            await router.settled()
+            #expect(host.field == "reply to Anna")
+            if changes { host.field = "reply to Mart" }
+            router.heard("Superdive.", explicit: false, mode: .openMic)
+            await router.settled()
+            #expect(host.runs == [.newTask(changes ? "Press command W." : "reply to Anna Press command W.")])
+            #expect(host.field == (changes ? "reply to Mart" : ""), "gone with what was sent")
+        }
+    }
+
+    /// "No" and "I'm busy" can be the end of what was typed. "Stop" and "wait" never are.
+    @Test func aDraftTakesANoDuringACountdown() async {
+        for (words, runs, call) in [("no", true, ""), ("I'm busy", true, ""), ("stop", false, "skipSchedule"), ("oota", false, "putOffSchedule oota")] {
+            let host = FakeHost(jev: jev), router = SpokenRouter(now: { [clock] in clock.now })
+            router.host = host
+            host.scheduleStarts = true
+            router.carry("tell Anna")
+            router.heard(words, explicit: false, mode: .pushToTalk)
+            await router.settled()
+            #expect(host.runs == (runs ? [.newTask("tell Anna \(words)")] : []), "\(words)")
+            #expect(host.returned == (runs ? [] : ["tell Anna"]) && (call.isEmpty || host.calls.contains(call)), "\(words)")
+        }
     }
 
     @Test func aSentenceSaidWhileAReviewWaitedNeverRunsEvenOnceTheReviewIsDeclined() async {
@@ -1318,6 +1409,45 @@ private func until(_ condition: () async -> Bool) async {
         await say("Change the subject first.", mode: .pushToTalk)
         #expect(host.answers.count == 2)
         #expect(host.runs == [.correct("Change the subject first.")], "said with Talk, it corrects the task as it did before")
+    }
+
+    /// Typed before Talk, words don't stand between the user and the card: the answer counts the first time, and they are
+    /// the text field's again.
+    @Test func whatWasTypedDoesNotKeepAnAnswerBack() async {
+        for mode in [VoiceMode.pushToTalk, .openMic] {
+            for (sentence, answer) in [("Send it.", "true 7"), ("Saada ära.", "true 7"), ("No.", "false 7"), ("Ei.", "false 7")] {
+                show(7)
+                host.answers = []
+                host.returned = []
+                router.carry("and then tell Anna")
+                await say(sentence, mode: mode)
+                #expect(host.answers == [answer], "\(sentence) in \(mode)")
+                #expect(router.draft.isEmpty && host.returned == ["and then tell Anna"], "\(sentence) in \(mode)")
+            }
+        }
+        #expect(host.runs.isEmpty)
+    }
+
+    /// "Don't", typed, and then "send it": that is no yes. Said again on its own, it is.
+    @Test(arguments: ["don't", "no, wait and", "ära"]) func aNoTypedBeforeAYesKeepsItBackOnce(typed: String) async {
+        for mode in [VoiceMode.pushToTalk, .openMic] {
+            show(7)
+            host.answers = []
+            router.carry(typed)
+            await say("Send it.", mode: mode)
+            #expect(host.answers.isEmpty && host.returned.last == typed)
+            await say("Send it.", mode: mode)
+            #expect(host.answers == ["true 7"])
+        }
+    }
+
+    /// Anything else said with Talk is what was typed, gone on with: a correction.
+    @Test func otherWordsGoWithWhatWasTyped() async {
+        show()
+        router.carry("no, change the subject")
+        await say("to Hello.", mode: .pushToTalk)
+        #expect(host.answers.isEmpty && host.returned.isEmpty)
+        #expect(host.runs == [.correct("no, change the subject to Hello.")])
     }
 
     @Test func whatNeedsAClickIsOnlyDeclinedByVoice() async {

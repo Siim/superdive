@@ -101,6 +101,10 @@ protocol SpokenRouterHost: AnyObject {
     func dropUnusedPlanAhead()
     /// Shows `message` on the HUD for a few seconds.
     func showNotice(_ message: String)
+    /// What was typed and carried into voice is the text field's again: its sentence didn't take it.
+    func giveBackTyping(_ typed: String)
+    /// Takes what was given back out of the text field again. False when it is no longer there as it was.
+    func takeTypingAgain(_ typed: String) -> Bool
 }
 
 extension SpokenRouterHost {
@@ -116,6 +120,8 @@ extension SpokenRouterHost {
     func answerReview(_ approved: Bool, request: Int) {}
     func stopCountdown() {}
     func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {}
+    func giveBackTyping(_ typed: String) {}
+    func takeTypingAgain(_ typed: String) -> Bool { false }
 }
 
 /// The voice session's glue between committed sentences and the task, apart from the adapters: which sentence runs,
@@ -138,8 +144,9 @@ extension SpokenRouterHost {
 ///   Superdive (the open mic), so side talk never starts screen capture or a Brain call.
 /// - Stop drops sentences still being checked, and a sentence committed just after it (said before it). With a task to
 ///   stop, the open mic stays open; otherwise it closes. Mute and the screen locking drop the checks and the draft.
-/// - Typing carried into voice (G16) goes in front of the next sentence; a voice session that ends on its own without
-///   using it hands it back (`sessionEnded`).
+/// - Typing carried into voice (G16) goes in front of the next sentence, and of no later one: when that sentence is an
+///   answer to a card, "wait", or not taken, the typing goes back to the text field (`giveBackDraft`), and so it does when
+///   the voice session ends on its own without a sentence (`sessionEnded`).
 @MainActor
 @Observable
 final class SpokenRouter {
@@ -151,7 +158,8 @@ final class SpokenRouter {
     @ObservationIgnored private var addressAhead: (words: String, answer: Task<Double?, Never>)?
     @ObservationIgnored private var lastCommand: ContinuousClock.Instant?
     /// The last sentence dropped with a notice that says how to run it after all.
-    @ObservationIgnored private var ignored: (words: String, at: ContinuousClock.Instant)?
+    /// `typed`: what had been typed in front of it.
+    @ObservationIgnored private var ignored: (words: String, typed: String, at: ContinuousClock.Instant)?
     /// The recent tasks were cleared: Jev isn't told the last request either.
     @ObservationIgnored private var forgotten = false
     /// When the open mic last heard clear side talk (`AddressContext.amidSideTalk`).
@@ -181,14 +189,20 @@ final class SpokenRouter {
         guard let host else { return }
         // Committed right after Stop: said before it (Ears dropped what was still in flight; this was on its way).
         if spoken.saidBeforeStop(committedAt: now()) { return host.dropUnusedPlanAhead() }
+        // One still being checked may take what was typed yet: its check gives it back.
+        defer { if !spoken.checking { giveBackDraft() } }
         if answersReview(sentence, explicit: explicit, mode: mode, said: said) { return }
         if skipsSchedule(sentence, explicit: explicit, mode: mode) { return }
         let origin = VoiceRouting.origin(for: mode)
-        if mode == .openMic, WakePhrase.isNameAlone(sentence), let words = takeIgnored(), !host.speakersMayEcho {
+        if mode == .openMic, WakePhrase.isNameAlone(sentence), let (words, typed) = takeIgnored(), !host.speakersMayEcho {
             host.dropUnusedPlanAhead()
             if SpokenControl.parse(words) == .resume {
                 if host.taskRunning, host.taskPaused, !host.reviewWaiting { resumeTask() }
-            } else if spoken.checking {
+                return
+            }
+            // It runs as it was meant, with what was typed for it.
+            if !typed.isEmpty, spoken.draft.isEmpty, host.takeTypingAgain(typed) { spoken.carry(typed) }
+            if spoken.checking {
                 runInTurn(words, origin: origin, heardOnItsOwn: true)
             } else {
                 run(words, origin: origin, heardOnItsOwn: true)
@@ -259,11 +273,13 @@ final class SpokenRouter {
 
     /// "Stop", "wait" or "no" while a schedule is about to start and no task runs: it is skipped or put off, as "stop" ends a
     /// task, at once and without the name or Jev. "No" and "skip" that may be the speakers' go on to the notice that says so,
-    /// and "I'm busy" to the check whether it was for Superdive.
+    /// and "I'm busy" to the check whether it was for Superdive. After something typed, "no" and "I'm busy" are the rest of
+    /// that ("tell Anna" "no"); "stop" and "wait" never are.
     private func skipsSchedule(_ sentence: String, explicit: Bool, mode: VoiceMode) -> Bool {
-        guard let host, !host.taskRunning, host.scheduleStarts, spoken.draft.isEmpty, let answer = LaterAnswer(sentence), answer != .start else { return false }
+        guard let host, !host.taskRunning, host.scheduleStarts, let answer = LaterAnswer(sentence), answer != .start else { return false }
         let named = WakePhrase.request(in: sentence)
         let stops = SpokenControl.parse(named ?? sentence) != nil
+        guard stops || spoken.draft.isEmpty else { return false }
         if host.speakersMayEcho || LaterAnswer.mayBeForOthers(sentence), !stops, named == nil, !explicit, mode != .pushToTalk { return false }
         // A sentence said just before it and still being checked doesn't run either, as without a schedule.
         if stops, spoken.checking { cancelChecks() }
@@ -283,7 +299,8 @@ final class SpokenRouter {
             superdiveSpoke: said.began.map(host.superdiveSpoke(since:)) ?? false,
             speakersMayEcho: host.speakersUnprotected,
             inCall: context.inCall || AddressPolicy.isCallApp(context.frontmostBundleID),
-            hasMore: spoken.checking || !spoken.draft.isEmpty)
+            // "Don't" typed in front of "send it" makes it a no. Anything else typed waits in the field meanwhile.
+            hasMore: spoken.checking || SpokenReview.mayRefuse(spoken.draft))
         switch card.answer(to: sentence, heard: hearing) {
         case .approve:
             host.recordVoiceGate(result: .approvedReview, probability: nil, context: context)
@@ -348,11 +365,18 @@ final class SpokenRouter {
         }
     }
 
-    /// The sentence the user was just told was ignored, once, while they can still mean it.
-    private func takeIgnored() -> String? {
+    /// The sentence the user was just told was ignored, once, while they can still mean it, and what was typed for it.
+    private func takeIgnored() -> (words: String, typed: String)? {
         defer { ignored = nil }
         guard let ignored, ignored.at.duration(to: now()) <= VoiceRouting.ignoredSentenceWindow else { return nil }
-        return ignored.words
+        return (ignored.words, ignored.typed)
+    }
+
+    /// What was typed goes with one sentence. When that didn't take it, it is the text field's again: with a later
+    /// sentence it would make a request nobody asked for.
+    private func giveBackDraft() {
+        let typed = spoken.takeDraft()
+        if !typed.isEmpty { host?.giveBackTyping(typed) }
     }
 
     /// `text` runs once the sentences being checked before it have.
@@ -363,6 +387,7 @@ final class SpokenRouter {
             await previous?.value
             guard let self, self.spoken.checkFinished(generation) else { return }
             self.run(text, origin: origin, wasCorrection: wasCorrection, heardOnItsOwn: heardOnItsOwn)
+            self.giveBackDraft()
         }
     }
 
@@ -416,6 +441,7 @@ final class SpokenRouter {
             }
             if probability == nil, !Task.isCancelled { probability = await addressee(context) }
             guard let self, self.spoken.checkFinished(generation) else { return }
+            defer { self.giveBackDraft() }
             let runs = VoiceRouting.runsChecked(probability: probability, context: context)
             if runs, duringReview {
                 self.host?.recordVoiceGate(result: .droppedReview, probability: probability, context: context)
@@ -435,7 +461,7 @@ final class SpokenRouter {
     private func dropped(_ text: String, probability: Double?, context: AddressContext, duringReview: Bool) {
         guard let probability else {
             host?.recordVoiceGate(result: .droppedUnchecked, probability: nil, context: context)
-            if !duringReview { ignored = (text, now()) }
+            if !duringReview { ignored = (text, spoken.draft, now()) }
             host?.showNotice(VoiceRouting.uncheckedNotice)
             return
         }
@@ -444,7 +470,7 @@ final class SpokenRouter {
             sideTalkAt = now()
             guard context.resumesTask else { return }
         }
-        if !duringReview { ignored = (text, now()) }
+        if !duringReview { ignored = (text, spoken.draft, now()) }
         host?.showNotice(duringReview && host?.reviewWaiting == true
             ? host?.spokenReview.map(HUDCopy.answerFirst) ?? VoiceRouting.reviewWaitingNotice
             : VoiceRouting.notAddressedNotice)
@@ -473,8 +499,9 @@ final class SpokenRouter {
             // Asked already, but in its turn: a correction said before it goes in first.
             await previous?.value
             let probability = await answer.value
-            guard let self, self.spoken.checkFinished(generation), self.pauses == pausesThen,
-                  let host = self.host, host.taskRunning, host.taskPaused else { return }
+            guard let self, self.spoken.checkFinished(generation) else { return }
+            defer { self.giveBackDraft() }
+            guard self.pauses == pausesThen, let host = self.host, host.taskRunning, host.taskPaused else { return }
             // Never past a review card that came up meanwhile.
             if host.reviewWaiting { return }
             if VoiceRouting.runsChecked(probability: probability, context: context) {
@@ -497,7 +524,7 @@ final class SpokenRouter {
             host.dropUnusedPlanAhead()
             guard !toldNameNeeded else { return }
             toldNameNeeded = true
-            if !host.reviewWaiting { ignored = (text, now()) }
+            if !host.reviewWaiting { ignored = (text, spoken.draft, now()) }
             return host.showNotice(VoiceRouting.needsNameNotice)
         }
         host.recordVoiceGate(result: .accepted, probability: nil, context: context)
@@ -607,6 +634,8 @@ final class SpokenRouter {
     /// Sentences still being checked don't run, and the check asked ahead goes.
     func cancelChecks() {
         ignored = nil
+        // What was typed was for one of them.
+        if spoken.checking { giveBackDraft() }
         spoken.cancelChecks()
         chain?.cancel()
         chain = nil

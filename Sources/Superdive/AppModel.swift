@@ -379,7 +379,7 @@ final class AppModel {
             return
         }
         guard agentServer == nil else { return }
-        let host = AgentTasks(session: live, settings: settings) { [weak hud] in hud?.isComposing ?? false }
+        let host = AgentTasks(session: live, settings: settings) { [weak hud] in hud?.fieldIsInUse ?? false }
         let state = codingAgentsState
         let server = AgentServer(desk: AgentDesk(host: host)) { names in
             Task { @MainActor in state.clients = names }
@@ -701,7 +701,7 @@ final class AppModel {
                     guard let self else {
                         return RemoteCommandResponse(accepted: false, reply: "Superdive is unavailable.", status: RemoteMacStatus())
                     }
-                    return await MainActor.run { self.handleRemoteCommand(request) }
+                    return await self.handleRemoteCommand(request)
                 },
                 control: { [weak self] request in
                     guard let self else { return RemoteMacStatus() }
@@ -782,7 +782,7 @@ final class AppModel {
                                t3CodeConnected: (session as? LiveSessionController)?.t3CodeConnected ?? false)
     }
 
-    private func handleRemoteCommand(_ request: RemoteCommandRequest) -> RemoteCommandResponse {
+    private func handleRemoteCommand(_ request: RemoteCommandRequest) async -> RemoteCommandResponse {
         let trimmed = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return RemoteCommandResponse(
@@ -791,13 +791,9 @@ final class AppModel {
                 status: buildRemoteMacStatus()
             )
         }
-        session.submit(trimmed, origin: .cli)
         refreshRemoteRelayUIState()
-        return RemoteCommandResponse(
-            accepted: true,
-            reply: "Sent to \(buildRemoteMacStatus().machineName).",
-            status: buildRemoteMacStatus()
-        )
+        let reply = await hud.take(fromPhone: trimmed, machineName: buildRemoteMacStatus().machineName)
+        return RemoteCommandResponse(accepted: true, reply: reply, status: buildRemoteMacStatus())
     }
 
     private func handleRemoteControl(_ request: RemoteControlRequest) throws -> RemoteMacStatus {

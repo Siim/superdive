@@ -476,6 +476,8 @@ extension VoiceRouting {
     static let alsoCopied = " What was heard is copied: press ⌘V to paste."
     /// Said when Dictate was pressed in the middle of a request.
     static let requestKeptNotice = "What you were saying is in the text field: press Type."
+    /// Said when what was typed didn't go along with what was said after it.
+    static let typingKeptNotice = "What you typed is in the text field: press Type."
     /// Said when the open mic dropped a sentence because the speakers may have said it.
     static let speakersNotice =
         "The speakers are playing, so that may not have been you. Say it again with “Superdive” first, or use headphones."
@@ -605,7 +607,7 @@ extension VoiceRouting {
 /// and switching to typing cancel the checks under way (`cancelChecks`), so a sentence said before them never starts a
 /// task after them; the draft goes whenever the voice session ends without a sentence taking it.
 struct SpokenInput: Equatable {
-    /// Typing carried into voice: it goes in front of the next spoken sentence.
+    /// Typing carried into voice: it goes in front of the next spoken sentence, and of no later one.
     private(set) var draft = ""
     /// Bumped by `cancelChecks`: a check started before it doesn't run its sentence.
     private(set) var generation = 0
@@ -703,6 +705,9 @@ struct TalkHold: Equatable {
 
     /// When the latest press went down, if its release may send.
     private var armedAt: ContinuousClock.Instant?
+
+    /// Talk is down, by a press whose release may send.
+    var isDown: Bool { armedAt != nil }
 
     /// Talk went down at `now`. `holds`: the press opened push to talk's mic.
     mutating func pressed(at now: ContinuousClock.Instant, holds: Bool) {

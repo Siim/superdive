@@ -34,6 +34,7 @@ final class HUDTestSession: SessionController {
     var micStreaming = false
     /// Words carried in from the text field.
     var carried = ""
+    var carriedDraft: String { carried }
     var screenObserved = false
     var computerAudioOn = false
     var scribeSeconds: Double = 0
