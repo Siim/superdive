@@ -90,7 +90,7 @@ struct LabelledLiveTests {
     }
 
     @Test func appleMenu() async throws {
-        #expect(AXIsProcessTrusted(), "the terminal needs Accessibility permission")
+        guard AXIsProcessTrusted() else { try skipLive("Accessibility isn't granted to this process") }
         var times: [Duration] = []
         var first: UIElement?
         for _ in 0..<4 {

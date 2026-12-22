@@ -819,7 +819,8 @@ public actor Pilot {
     /// Starts planning `partial` before the user has finished speaking, and runs only side-effect-free leading steps
     /// (`open_app` / focusing an app window) once capture is active, so a matching or extending `run` can act sooner.
     ///
-    /// Callers own the stability window: call this only once a partial transcript has been unchanged for 250 ms.
+    /// Callers own the stability window: call this only once a partial transcript has been unchanged for a moment (160 ms
+    /// in the app).
     /// - Eligible partials (`SpeculationPrefix.isEligiblePartial`): 3+ words, or a 2-word app-opening prefix such as
     ///   "open Numbers".
     /// - Requires active screen capture (`brainObservation`): without a frame it plans nothing and never acts.
@@ -2188,7 +2189,7 @@ public actor Pilot {
                 await discardSpeculation()
                 notePath(.recipe)
                 recipeRun?.replayed = true
-                emit(.note("Reusing the steps that worked last time"))
+                emit(.note(Recipe.reusedNote))
                 first = TurnFeed.finished(recipe, emit: emitter)
                 userDirected = false
             } else if !deep, !isCorrection, agentScope == nil, !Grammar.isCompound(normalized),

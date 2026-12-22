@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 
 /// Settings › Updates: when a downloaded update may close Superdive, and how it comes back (`UpdateLogic`).
@@ -51,7 +53,7 @@ import Testing
         #expect(look11)
     }
 
-    @Test(arguments: [\UpdateMoment.hasTask, \.hearing, \.composing, \.speaking, \.downloading, \.windowOpen])
+    @Test(arguments: [\UpdateMoment.hasTask, \.hearing, \.composing, \.speaking, \.downloading, \.unsavedText])
     func neverInTheMiddleOfAnything(_ busy: WritableKeyPath<UpdateMoment, Bool> & Sendable) {
         for asked in [false, true] {
             var clock = UpdateClock(now: start)
@@ -60,6 +62,89 @@ import Testing
             let look12 = clock.mayInstall(moment, now: start.addingTimeInterval(86_400), asked: asked)
             #expect(!look12)
         }
+    }
+
+    /// The update button is in Settings: Settings being open must not hold back what it was pressed for.
+    @Test func openWindowsHoldBackOnlyAnUpdateNobodyAskedFor() {
+        for asked in [false, true] {
+            var clock = UpdateClock(now: start)
+            let goes = clock.mayInstall(quietMoment { $0.windowOpen = true }, now: start.addingTimeInterval(86_400), asked: asked)
+            #expect(goes == asked)
+        }
+        #expect(quietMoment { $0.windowOpen = true }.isBusy)
+    }
+
+    @Test func aHeldUpdateSaysWhatItWaitsFor() {
+        #expect(quietMoment().hold == nil)
+        #expect(quietMoment { $0.windowOpen = true }.hold == nil)
+        #expect(quietMoment { $0.hasTask = true }.hold == .busy)
+        #expect(quietMoment { $0.downloading = true; $0.hasTask = true }.hold == .downloading)
+        // What only the user can do something about comes first.
+        #expect(quietMoment { $0.unsavedText = true; $0.hasTask = true }.hold == .unsavedText)
+        #expect(UpdateCopy.waiting(.unsavedText).contains("Save or clear it"))
+        #expect(UpdateCopy.waiting(.downloading).contains("once the model has downloaded"))
+        #expect(UpdateCopy.waiting(.busy).contains("as soon as Superdive isn't busy"))
+        #expect(UpdateCopy.footer.contains("closes Settings and Setup for it"))
+    }
+
+    @Test func theWindowsCloseForItAndTheReasonShows() throws {
+        let app = try AppSource("Sources/Superdive/AppModel.swift")
+        let updates = try #require(app.body(of: "private func startUpdates(after note: UpdateHandoff?)"))
+        #expect(updates.contains("for window in [self.settingsWindow, self.setupWindow] { window?.close() }"))
+        #expect(try #require(app.body(of: "func checkForUpdates()")).contains("tell(UpdateCopy.waiting(hold))"))
+        let updater = try AppSource("Sources/Superdive/Support/Updater.swift")
+        // Sparkle's own "Install and Relaunch" asks for it too.
+        #expect(try #require(updater.body(of: "shouldPostponeRelaunchForUpdate item: SUAppcastItem")).contains("guard owner.holdsAsked else"))
+        let section = try #require(try AppSource("Sources/Superdive/Settings/SettingsView.swift").body(of: "struct UpdatesSection: View"))
+        #expect(section.contains("Text(UpdateCopy.waiting(hold))"))
+    }
+
+    // MARK: Text that isn't saved yet
+
+    @MainActor @Observable final class DraftModel {
+        var text = ""
+        var shown = true
+    }
+
+    private struct DraftView: View {
+        let form: DraftModel
+        var body: some View {
+            VStack { if form.shown { Text("Name").unsaved(form.text) } }
+        }
+    }
+
+    /// The window is never shown.
+    @MainActor @Test func aDraftCountsUntilItIsSavedClearedOrGone() async {
+        let drafts = UnsavedText(), form = DraftModel()
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 100), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: DraftView(form: form).environment(\.unsavedText, drafts))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        #expect(!drafts.exists)
+        form.text = "wiki"
+        #expect(await Starved.eventually { host.layoutSubtreeIfNeeded(); return drafts.exists })
+        form.text = "  "
+        #expect(await Starved.eventually { host.layoutSubtreeIfNeeded(); return !drafts.exists })
+        form.text = "wiki"
+        #expect(await Starved.eventually { host.layoutSubtreeIfNeeded(); return drafts.exists })
+        form.shown = false
+        #expect(await Starved.eventually { host.layoutSubtreeIfNeeded(); return !drafts.exists })
+    }
+
+    /// Every field in Settings and Setup that keeps its text to itself until a button is pressed is one an update waits for.
+    @Test func everyDraftFieldIsWatched() throws {
+        // Written back to the settings on every change.
+        let saved = ["slowTyping", "portText"]
+        var drafts = 0
+        for (path, text) in try AppSettingsCopyTests.sources(in: ["Settings", "Setup"]) {
+            let own = text.matches(of: /@State private var (\w+)(: String)? = ""/).map { String($0.output.1) }
+            for name in own where !saved.contains(name) && text.contains("text: $\(name)") {
+                drafts += 1
+                #expect(text.contains(try Regex("\\.unsaved\\([^)]*\\b\(name)\\b")), "\(path): \(name)")
+            }
+        }
+        #expect(drafts >= 7)
     }
 
     @Test func askedForItInstallsAsSoonAsNothingRuns() {

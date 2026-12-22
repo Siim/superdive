@@ -43,6 +43,7 @@ struct SystemLiveTests {
     }
 
     @Test func calculatorEndToEnd() async throws {
+        try await LiveMac.requireCalculatorIsNotOpen()
         let hands = self.hands
         let userPointer = CGEventHands.cursorLocation()
         defer {

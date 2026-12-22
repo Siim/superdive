@@ -400,10 +400,7 @@ struct G6LiveTypingAndGrammarTests {
 
     @MainActor @Test func g6_openNotesViaGrammarUnderOneSecondThreeRuns() async throws {
         _ = NSApplication.shared
-        let blocker = CheckEnvironment.screenBlocker()
-        #expect(blocker == nil, "Live checks require an unlocked screen (blocker: \(blocker ?? "none"))")
-        #expect(AXIsProcessTrusted(), "Live checks require Accessibility permission")
-        guard blocker == nil, AXIsProcessTrusted() else { return }
+        try LiveMac.require()
 
         let ax = AXAccessibility()
         let hands = CGEventHands(accessibility: ax, apps: InstalledApps.shared, actionSpeed: .fast)
@@ -568,17 +565,8 @@ struct G6LiveTypingAndGrammarTests {
     ) async throws {
         _ = NSApplication.shared
 
-        let blocker = CheckEnvironment.screenBlocker()
-        #expect(blocker == nil, "Live checks require an unlocked screen (blocker: \(blocker ?? "none"))")
-        #expect(AXIsProcessTrusted(), "Live checks require Accessibility permission")
-        #expect(Permissions.status(.screenRecording) == .granted, "Live session checks require Screen Recording permission")
-        #expect(Permissions.status(.inputMonitoring) == .granted, "Live session checks require Input Monitoring permission")
-        guard blocker == nil,
-              AXIsProcessTrusted(),
-              Permissions.status(.screenRecording) == .granted,
-              Permissions.status(.inputMonitoring) == .granted else {
-            return
-        }
+        try LiveMac.require(.screenRecording, .inputMonitoring)
+        try await LiveMac.requireCalculatorIsNotOpen()
 
         // Verify Option-Shift-Space default compose shortcut contract.
         #expect(Shortcut.type == Shortcut(
@@ -593,7 +581,6 @@ struct G6LiveTypingAndGrammarTests {
         let reader = LiveAXReader()
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let originalApp = NSWorkspace.shared.frontmostApplication
-        let calculatorWasRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: Self.calculatorBundleID).isEmpty
 
         let suiteName = "superdive.tests.g6.compose.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -719,10 +706,8 @@ struct G6LiveTypingAndGrammarTests {
             panel.close()
             defaults.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: tempDir)
-            if !calculatorWasRunning {
-                for app in NSRunningApplication.runningApplications(withBundleIdentifier: Self.calculatorBundleID) {
-                    app.terminate()
-                }
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: Self.calculatorBundleID) {
+                app.terminate()
             }
             if let originalApp, !originalApp.isTerminated {
                 originalApp.activate()

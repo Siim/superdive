@@ -440,9 +440,18 @@ public struct PilotSettings: Sendable, Equatable, Codable {
     /// The apps that are always sensitive.
     public static let builtInSensitiveApps: [String] = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
-        "com.apple.systempreferences", "com.apple.Passwords", "com.1password.1password", "com.agilebits.onepassword7",
-        "com.bitwarden.desktop", "com.apple.keychainaccess",
+        "com.apple.systempreferences",
         "com.apple.DiskUtility", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm",
+    ] + passwordManagers
+    /// The password managers Superdive knows: always sensitive, and offered to be hidden when they are on this Mac.
+    /// `ScopeGuard` knows each by name too.
+    public static let passwordManagers: [String] = [
+        "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password", "com.agilebits.onepassword7",
+        "com.bitwarden.desktop", "com.dashlane.dashlanephonefinal", "com.lastpass.LastPass", "com.lastpass.lastpassmacdesktop",
+        "me.proton.pass.electron", "me.proton.pass.catalyst", "org.keepassxc.keepassxc", "in.sinew.Enpass-Desktop",
+        "in.sinew.Enpass-Desktop.App", "com.callpod.keepermac.lite", "com.keepersecurity.passwordmanager",
+        "com.nordpass.macos.NordPass", "com.nordpass.macos", "com.markmcguill.strongbox.mac",
+        "com.markmcguill.strongbox.mac.pro", "com.roboform.roboform-mac",
     ]
     /// Bundle IDs of apps that drop characters typed at full speed: typing there goes one character at a time, 20 ms
     /// apart. Elsewhere, characters found missing after typing re-plan: nothing is selected and typed over by itself.

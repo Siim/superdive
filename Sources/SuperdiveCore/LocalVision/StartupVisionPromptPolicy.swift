@@ -30,7 +30,9 @@ public enum StartupVisionPromptPolicy: Sendable {
         return true
     }
 
-    /// Whether the currently configured vision/reflex backend is ready to serve requests.
+    /// Whether the currently configured vision/reflex backend is set up to serve requests. Whether an Ollama server runs
+    /// is asked before a task (`OllamaVisionEngine.problem`). Jev never stands in for it: a user who keeps the screenshots
+    /// on a server of their own didn't choose to send them to Jev when that server stops.
     public static func isVisionReady(
         settings: LocalVisionSettings,
         installedModelIDs: Set<String>,

@@ -314,7 +314,7 @@ The HUD is a small panel at the top of the screen. Drag it where you like. It mo
 |---|---|
 | Listening… | The microphone is on. Your words show as you speak. |
 | Planning | "Planning your request…": the request is being read or the Brain is planning. |
-| Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain planned again. |
+| Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain planned again. "Reusing last time's steps" means it does a [task you asked before](#repeated-tasks) with its saved steps. |
 | Waiting | "Waiting for Safari to load…": the screen is still loading. |
 | Needs you | A [review card](#review-cards). |
 | Paused | What paused it, such as "Paused: you clicked in Mail", or "You're in control." See [going on after a pause](#going-on-after-a-pause). |
@@ -412,7 +412,7 @@ With **Settings › Background mode › Work in the background when possible** (
 - Superdive draws its own pointer mark over the part of that window you can see, and leaves your pointer and keyboard alone.
 - The HUD shows "Working in Mail, behind your windows." and at the end "Done in Mail." with a **Show Mail** button. The app comes forward only when you click it.
 - Risky steps always wait for your answer, with a picture of the spot in the window.
-- Some steps need the app in front: right-clicks, drags, hovering, drawings, opening a menu or a window, and commands such as Save and Undo. Superdive asks first, with **Bring forward** and **Not now**.
+- Some steps need the app in front: scrolling, drags, right-clicks, drawings, opening a menu or a window, and commands such as Save and Undo. Superdive asks first, with **Bring forward** and **Not now**.
 - With **Never ask (fully automatic)**, your own tasks ask for neither.
 - Of what you do, only what you do in that app pauses the task. **Escape twice stops it only in that app or in the HUD. The HUD's Stop button always works.**
 - Sensitive apps, games, Screen Sharing and the apps you list under **Always in front** always work in front.
@@ -488,7 +488,7 @@ Superdive can work with the coding threads of a T3 Code server without you switc
 - Paste a pairing link or code into **Pairing link or code** and click **Pair**. The **Server URL** is `http://127.0.0.1:3773` unless you change it.
 - Show T3 Code's pairing QR code on your screen and click **Scan QR on Screen**.
 
-The token is kept in your Keychain. **Disconnect** ends the pairing.
+The token is kept in your Keychain. With **Enable T3 Code control** off, nothing goes to the server and the pairing stays. **Disconnect** ends the pairing.
 
 | Say or type | What happens |
 |---|---|
@@ -530,7 +530,7 @@ The Reflexes are the fast checks that find controls and see whether each step wo
 
 The times are from `superdive benchmark` on an M3 Max. Yours will differ.
 
-- **If the engine isn't ready.** With Groq and no Groq key, or with Built-in Local (MLX) and no model yet, the checks go to Jev when you have a Jev key. With Ollama they don't: its server has to be running.
+- **If the engine isn't ready.** With Groq and no Groq key, or with Built-in Local (MLX) and no model yet, the checks go to Jev when you have a Jev key. With Ollama they don't: its server has to be running, and a task doesn't start until it is.
 - **The Brain still gets a screenshot** when it plans, whichever engine you choose (except Antigravity [without `agy`](#what-you-need)).
 
 Two more switches sit in the same section, both on by default:
@@ -574,7 +574,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 
 Once a day, Superdive asks GitHub whether there is a new version. A new one downloads in the background and waits for a quiet moment: no task, nothing being said, typed, read aloud or downloaded, Settings and Setup closed, and nothing touched for five minutes. Then Superdive closes, installs it and opens again as you left it, with the HUD and the open mic as they were. A downloaded update also installs when you quit Superdive.
 
-- **Don't want to wait?** Choose **Update to … and Reopen** in the menu bar. It then waits only until Superdive isn't busy, and until Settings and Setup are closed.
+- **Don't want to wait?** Choose **Update to … and Reopen** in the menu bar. It then waits only until Superdive isn't busy. Settings and Setup close for it, unless you typed something there that isn't saved yet: then Superdive says so and waits.
 - **Prefer to be asked?** Turn off **Install them automatically** in **Settings › Updates**. The menu bar then says when a new version is available, and nothing is downloaded until you choose it.
 - **Prefer to do it yourself?** Turn off **Look for new versions**. **Check for Updates…** in the menu bar still works.
 
@@ -602,6 +602,9 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | "Download the local vision model first, or add a Jev key in Setup." | The engine is Built-in Local (MLX) and its model isn't downloaded. Download it in **Settings › Vision & Reflexes**, or switch the engine. |
 | "Add your Groq API key in Settings → Vision & Reflexes first." | Paste a Groq key there, or switch the engine. |
 | "Set an Ollama server URL and model in Settings → Vision & Reflexes." | Fill in **Server URL** and **Model** there. **Detect Local Models** lists what a running server has. |
+| "Ollama isn't answering at …" | Start Ollama, or switch the engine in **Settings › Vision & Reflexes**. |
+| "Ollama at … doesn't have the model …" | Run the `ollama pull` command it shows, in Terminal, or choose another model in **Settings › Vision & Reflexes**. |
+| "T3 Code control is off. …" | Turn on **Enable T3 Code control** in **Settings › T3 Code**. |
 | "Add your ElevenLabs key, or download an on-device speech model, in Setup to use voice." | Do either one in Setup. |
 | "ElevenLabs rejected your key. Replace it in Setup." | Paste a new key in Setup. |
 | `Start with "Superdive": without a Jev key I can't tell what's meant for me.` | Start with "Superdive", add a Jev key, or use push to talk. |

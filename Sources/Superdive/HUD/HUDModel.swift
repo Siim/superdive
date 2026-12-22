@@ -6,6 +6,7 @@ import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Plan
+import struct SuperdiveCore.Recipe
 import struct SuperdiveCore.Step
 import enum SuperdiveCore.StepKind
 import struct SuperdiveCore.TargetWindow
@@ -206,6 +207,8 @@ final class HUDModel {
         }
     }
     private(set) var planUpdated = false
+    /// The task runs the steps that finished it last time (`Recipe`), until the Brain plans it anew.
+    private(set) var reusesSteps = false
     private(set) var hasAnnotation = false
     /// Gentle reminder shown after a task has been actively running past the reminder threshold (e.g. 5 min).
     /// Dismissible without pausing or stopping the task; cleared when the task ends or a new task starts.
@@ -675,7 +678,7 @@ final class HUDModel {
         case .planning:
             if let notice = session.notice { return notice }
             if let app = backgroundTarget?.app.name { return HUDCopy.workingInBackground(app: app) }
-            return HUDCopy.planning
+            return reusesSteps ? HUDCopy.reusingSteps : HUDCopy.planning
         case .acting:
             if let notice = session.notice { return notice }
             if let app = backgroundTarget?.app.name { return HUDCopy.workingInBackground(app: app) }
@@ -727,6 +730,9 @@ final class HUDModel {
         guard let plan, plan.steps.count > 1, let currentIndex else { return nil }
         return HUDCopy.progress(index: currentIndex, count: plan.steps.count)
     }
+
+    /// Said on the strip in front of the first step only, and without announcing it.
+    var saysReusedSteps: Bool { reusesSteps && (currentIndex ?? 0) == 0 }
 
     // MARK: Events
 
@@ -803,6 +809,7 @@ final class HUDModel {
             clearReview()
         case .note(let text):
             if text.hasPrefix(ScopeGuard.warningPrefix) { pendingOffScopeWarning = text }
+            if text == Recipe.reusedNote, !reusesSteps { reusesSteps = true }
         case .timing, .usage, .brainUsage:
             break
         case .rateLimit(let status):
@@ -885,6 +892,8 @@ final class HUDModel {
         // Only the pause it was minimized in waits in the orb: the next one (a takeover while it runs) shows the panel.
         if state != .paused, pausedInOrb { pausedInOrb = false }
         if (state == .planning || state == .routing), plan != nil { newTurn = true }
+        // The steps didn't fit this time: the Brain plans from here.
+        if state == .planning, reusesSteps { reusesSteps = false }
         // Anything but idle after idle (or after a finished task) is a new task, even one that fails at once.
         let stateIsTerminal = Self.isTerminal(state)
         if !wasActive, state != .idle, !(Self.isTerminal(previous) && stateIsTerminal) {
@@ -957,6 +966,7 @@ final class HUDModel {
         if reply != nil { reply = nil }
         if outcome != nil { outcome = nil }
         if teachLabel != nil { teachLabel = nil }
+        if reusesSteps { reusesSteps = false }
         resetStats()
         dismissRateLimitNotice()
         if planExpanded != expandsPlanByDefault { planExpanded = expandsPlanByDefault }

@@ -15,5 +15,5 @@ struct VoiceReviewSettingsSection: View {
         }
     }
 
-    static let footer = "“No” cancels any card. Only the words on the card go ahead, never “yes” or “ok”. Payments, deleting several items, calls, sensitive data, Terminal, password managers, System Settings, steps you didn’t ask for, and what a coding agent or a schedule asked for always need a click. Superdive doesn’t know whose voice it hears."
+    static let footer = "“No” cancels any card. Only the words on the card go ahead, never “yes” or “ok”. Payments, deleting several items, calls, sensitive data, Terminal, password managers, System Settings, apps you hid, steps you didn’t ask for, and what a coding agent, a schedule or a watch asked for always need a click. Superdive doesn’t know whose voice it hears."
 }

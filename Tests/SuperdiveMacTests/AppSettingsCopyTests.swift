@@ -33,6 +33,11 @@ import Testing
         #expect(vision(.groq, groq: false).contains("until you add one, Jev does these checks"))
         #expect(!vision(.groq).contains("Jev"))
         #expect(!vision(.groq, jev: false, groq: false).contains("Jev"))
+        // An Ollama server that isn't running has no stand-in: the task doesn't start (`OllamaVisionEngine.problem`).
+        #expect(vision(.ollama).contains("The server has to be running"))
+        #expect(vision(.ollama).contains("Jev doesn't stand in for it"))
+        let prepare = try #require(try AppSource("Sources/Superdive/Session/LiveSessionController.swift").body(of: "private func prepare("))
+        #expect(AppSource.calls("ollamaVisionEngine.problem(with:", before: ["beginEarly()", "beginEyes(eyes)", "bringBack()"], in: prepare))
     }
 
     @Test func theListeningTextNamesTheEngineInUse() {
@@ -61,7 +66,11 @@ import Testing
             SettingsCopy.voice(.openMic, filtersSideTalk: filters, engine: .elevenLabs, hasJevKey: jev)
         }
         for text in [text(filters: true, jev: false), SettingsCopy.sideTalkHelp] {
-            #expect(text.contains("only sentences that start with “Superdive”, and direct follow-ups to what it showed, are acted on"))
+            #expect(text.contains("only sentences that start with “Superdive”, direct follow-ups to what it showed, and “stop”, "
+                + "“wait” or “resume” during a task are acted on"))
+        }
+        for (word, control) in Self.controls {
+            #expect(VoiceRouting.route(word, mode: .openMic, busy: true) == .control(control), "\(word)")
         }
         #expect(text(filters: true, jev: true).contains("Jev reads each sentence"))
         #expect(!text(filters: false, jev: true).contains("Jev"))
@@ -69,6 +78,28 @@ import Testing
         #expect(VoiceRouting.openMicIdle == .seconds(60))
         #expect(VoiceRouting.taskKeepsMicOpen(taskRunning: true, paused: false, reviewWaiting: false))
         #expect(text(filters: true, jev: true).contains("a minute after the last thing you said to Superdive (a running task"))
+    }
+
+    private static let controls: [(String, SpokenControl)] = [("stop", .stop), ("wait", .pause), ("resume", .resume)]
+
+    /// With the filter off the open mic takes every sentence but these (`SpokenRouter.heard` drops the speakers').
+    @Test func theOpenMicTextSaysWhatIsLeftOutWithTheFilterOff() {
+        let texts = [SettingsCopy.voice(.openMic, filtersSideTalk: false, engine: .local, hasJevKey: true), SettingsCopy.sideTalkHelp]
+        for text in texts {
+            #expect(text.contains("what may have come from the speakers and, during a task, single words other than “stop”, “wait” and “resume”"))
+        }
+        func taken(_ words: String) -> Bool { LiveSessionController.allowsActiveTaskOpenMicSentence(words, filterSideTalk: false) }
+        #expect(!taken("Chrome") && !taken("okay um"))
+        #expect(taken("use Chrome"))
+        for (word, _) in Self.controls { #expect(taken(word), "\(word)") }
+    }
+
+    /// The notice says what helps: the name in front goes through while the speakers play (`AppSpokenRouterTests`), and
+    /// names no button by its tooltip.
+    @Test func theSpeakersNoticeSaysWhatWorks() {
+        #expect(VoiceRouting.speakersNotice.contains("“Superdive” first"))
+        #expect(!VoiceRouting.speakersNotice.contains("Stop listening"))
+        #expect(VoiceRouting.route("Superdive, open Notes", mode: .openMic, busy: false) == .run("open Notes"))
     }
 
     @Test func theWakePhraseTextNamesWhatNeedsNoName() {
@@ -90,7 +121,111 @@ import Testing
             .body(of: "private func soundTriggered("))
         #expect(trigger.contains("origin: .openMic"))
         #expect(SettingsCopy.soundTriggers.contains("with Never ask, it runs without a card"))
-        #expect(SettingsCopy.approval(.automatic).contains("What a coding agent or a schedule asks for still waits for you"))
+        // A watch's next step runs as `.later` too.
+        #expect(SettingsCopy.approval(.automatic).contains("What a coding agent, a schedule or a watch asks for still waits for you"))
+    }
+
+    /// `Pilot.approve` lets the user's own tasks through with Never ask, in every app; `handleHiddenApp` asks all the same.
+    @Test func neverAskSaysWhichCardsStillShow() throws {
+        let text = SettingsCopy.approval(.automatic)
+        #expect(!text.contains("no review cards"))
+        #expect(text.contains("asks before a task may see an app you hid"))
+        #expect(HiddenAppsList.footer.contains("With Never ask (fully automatic), your own tasks don't wait."))
+        #expect(SettingsCopy.backgroundMode.contains("with Never ask (fully automatic), your own tasks don't ask"))
+        #expect(try !AppSource("Sources/Superdive/Settings/HiddenAppsSection.swift").text.contains("always asks"))
+        // "Still refused", also with Never ask.
+        #expect(SafetyRules.refusal(typing: "sudo rm -rf /") != nil)
+        #expect(text.contains("delete folders, wipe a disk or run as an administrator are still refused"))
+    }
+
+    /// The texts promise "password managers", not a few of them.
+    @Test func everyPasswordManagerSuperdiveKnowsIsPrivate() {
+        #expect(HiddenAppsList.passwordManagers == PilotSettings.passwordManagers)
+        for bundleID in HiddenAppsList.passwordManagers {
+            #expect(AgentAccess.refusal(for: AppInfo(name: "X", bundleID: bundleID), sensitiveApps: [])?.contains("password managers") == true, "\(bundleID)")
+            let app = HiddenApp(bundleID: bundleID, name: "X")
+            let row = HiddenAppsList.rows(hidden: [], sensitive: [], added: [app], installed: [:]).first
+            #expect(row?.asksAnyway == true, "\(bundleID)")
+        }
+        for text in [SettingsCopy.approval(.countdown(seconds: 5)), SettingsCopy.codingAgents, VoiceReviewSettingsSection.footer] {
+            #expect(text.contains("password managers"))
+        }
+    }
+
+    // MARK: Tasks
+
+    /// Grammar's commands never reach the Brain, which is what gets the instructions.
+    @Test func theInstructionsTextLeavesOutSimpleCommands() {
+        #expect(!SettingsCopy.customInstructions.contains("every new task"))
+        #expect(SettingsCopy.customInstructions.contains("that the Brain plans"))
+        #expect(SettingsCopy.customInstructions.contains("“open Notes”"))
+        #expect(Grammar.parse("open Notes", apps: ["Notes"]) == .openApp("Notes"))
+    }
+
+    @Test func theRepeatedTasksTextsSayWhatIsKeptAndWhere() {
+        let kept = SettingsCopy.repeatedTasks
+        #expect(SettingsCopy.repeatedTasksHelp.contains("If the steps don't begin with opening an app, you have to be in the same app"))
+        let ownWords = "type hello world"
+        // One line of the list for each thing that is never kept.
+        #expect(Recipe.replayable(Step(kind: .click, target: "Send", risky: true), request: ownWords) == nil)
+        #expect(kept.contains("send, delete, pay or post"))
+        #expect(Recipe.replayable(Step(kind: .type, text: "Dear Anna"), request: ownWords) == nil)
+        #expect(Recipe.replayable(Step(kind: .type, text: "hello world"), request: ownWords) != nil)
+        #expect(kept.contains("text that wasn't in your own words"))
+        #expect(Recipe.replayable(Step(kind: .drag, target: "a", toTarget: "b"), request: ownWords) == nil)
+        #expect(Recipe.replayable(Step(kind: .draw, target: "a"), request: ownWords) == nil)
+        #expect(kept.contains("drags and drawings"))
+        #expect(Recipe.asksForAnAnswer("what's my next meeting"))
+        #expect(kept.contains("questions"))
+        #expect(kept.contains("more than \(Recipe.maxSteps) steps"))
+        for part in ["hidden apps", "in the background", "plan again", "corrected, stopped or declined"] { #expect(kept.contains(part), "\(part)") }
+    }
+
+    /// `T3CodeVoiceCommand` is answered before anything a schedule starts reaches a review card.
+    @Test func theSchedulesTextNamesTheOneThingThatGoesWithoutACard() throws {
+        #expect(SettingsCopy.later.contains("except a message to T3 Code, which goes at once"))
+        #expect(T3CodeVoiceCommand.parse("tell T3 Code to run the tests") != nil)
+        #expect(try AppSource("Sources/Superdive/Settings/LaterSettingsSection.swift").text.contains("Text(SettingsCopy.later)"))
+    }
+
+    /// Each kind of step the text names asks for the front, and the text names no step there isn't.
+    @Test func theBackgroundTextNamesStepsThatNeedTheFront() {
+        for kind in [StepKind.scroll, .drag, .rightClick] {
+            guard case .foreground = BackgroundPolicy.decide(.init(kind: kind, appClass: .appKit, keyWindow: true)) else {
+                Issue.record("\(kind) works in the background")
+                continue
+            }
+        }
+        for key in ["s", "z"] {
+            let chord = KeyChord(modifiers: [.command], key: key)
+            guard case .foreground = BackgroundPolicy.decide(.init(kind: .key, appClass: .appKit, keys: chord, keyWindow: true)) else {
+                Issue.record("⌘\(key) works in the background")
+                continue
+            }
+        }
+        for text in [SettingsCopy.backgroundMode, SetupCopy.backgroundNote] {
+            #expect(!text.lowercased().contains("hover"))
+            #expect(text.contains("scrolling, dragging") && text.contains("right-click") && text.contains("opening a menu"))
+            #expect(text.contains("Save") && text.contains("Undo"))
+        }
+    }
+
+    /// Everything that looks at the screen (`docs/privacy.md` has the same list).
+    @Test func setupSaysWhenTheScreenIsCaptured() {
+        for part in ["only while a task runs or Superdive starts planning as you talk", "that stops when the task pauses or ends",
+                     "One window is captured while Superdive watches", "a coding agent you let in asks for one", "T3 Code's QR code"] {
+            #expect(SetupCopy.diskPrivacy.contains(part), "\(part)")
+        }
+    }
+
+    @Test func theWaitingReviewNamesTheButtonBesideIt() {
+        #expect(HUDCopy.pausedReviewWaiting == "Review waiting. Press Show review.")
+        #expect(HUDCopy.pausedReviewWaiting.contains(HUDCopy.showReview))
+    }
+
+    @Test func theCodingAgentsTextSaysEscapeTwiceStopsAnywhere() throws {
+        #expect(SettingsCopy.codingAgents.contains("so does Escape twice, whatever app you are in"))
+        #expect(try AppSource("Sources/Superdive/Settings/CodingAgentsSettingsSection.swift").text.contains("Text(SettingsCopy.codingAgents)"))
     }
 
     /// `TakeoverFilter` while a card counts down: a move stops the countdown, a click outside leaves the card.

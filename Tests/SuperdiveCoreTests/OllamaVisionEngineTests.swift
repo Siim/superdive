@@ -460,6 +460,52 @@ private func decodeJSONObject(_ data: Data?) throws -> [String: Any] {
         #expect(await serverErrorEngine.isModelReady("qwen2.5vl:7b") == false)
     }
 
+    // MARK: - Before a task
+
+    /// A server that isn't running is noticed before the task, not at its first check, and asked again the next time: the
+    /// user has just started it.
+    @Test func aServerThatIsNotRunningIsAProblemUntilItAnswers() async {
+        let transport = MockOllamaTransport([
+            .fail(URLError(.cannotConnectToHost)),
+            .fail(URLError(.timedOut)),
+            .reply(body: #"{"models":[{"name":"qwen3-vl:4b"}]}"#),
+        ])
+        let engine = OllamaVisionEngine(transport: transport)
+        let notRunning = "Ollama isn't answering at 127.0.0.1:11434. Start it, or choose another engine in Settings → Vision & Reflexes."
+        #expect(await engine.problem(with: "qwen3-vl:4b") == notRunning)
+        #expect(await engine.problem(with: "qwen3-vl:4b") == notRunning)
+        #expect(await engine.problem(with: "qwen3-vl:4b") == nil)
+        #expect(transport.requests.map(\.url?.path) == ["/api/tags", "/api/tags", "/api/tags"])
+        // A task waits for it, so not the 15 s of a real request.
+        #expect(transport.requests.allSatisfy { $0.timeoutInterval == OllamaVisionEngine.problemTimeout })
+        // Seen ready: the next task costs no request.
+        #expect(await engine.problem(with: "Qwen3-VL:4b") == nil)
+        #expect(transport.requests.count == 3)
+    }
+
+    @Test func aModelOllamaDoesNotHaveIsAProblem() async throws {
+        let engine = OllamaVisionEngine(transport: MockOllamaTransport(body: #"{"models":[{"name":"llava:latest"}]}"#))
+        let problem = try #require(await engine.problem(with: "qwen3-vl:4b"))
+        #expect(problem.contains("ollama pull qwen3-vl:4b"))
+        let pulled = OllamaVisionEngine(transport: MockOllamaTransport(body: #"{"models":[{"name":"llava:latest"}]}"#))
+        #expect(await pulled.problem(with: "llava") == nil)
+    }
+
+    /// Only what is certain stops a task: a server that lists models another way, or answers with an error, is tried.
+    @Test func whatOnlyARealRequestWouldTellIsNoProblem() async {
+        let openAI = OllamaVisionEngine(transport: MockOllamaTransport([
+            .reply(status: 404, body: ""), .reply(body: #"{"object":"list","data":[]}"#),
+        ]))
+        #expect(await openAI.problem(with: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit") == nil)
+        let failing = OllamaVisionEngine(transport: MockOllamaTransport(status: 500, body: #"{"error":"busy"}"#))
+        #expect(await failing.problem(with: "qwen3-vl:4b") == nil)
+        let cancelled = OllamaVisionEngine(transport: MockOllamaTransport([.fail(URLError(.cancelled))]))
+        #expect(await cancelled.problem(with: "qwen3-vl:4b") == nil)
+        let blank = MockOllamaTransport(body: "{}")
+        #expect(await OllamaVisionEngine(transport: blank).problem(with: " ") == nil)
+        #expect(blank.requests.isEmpty)
+    }
+
     // MARK: - Error Mapping
 
     @Test func timeoutMapsToLocalVisionTimeoutError() async {
@@ -487,7 +533,7 @@ private func decodeJSONObject(_ data: Data?) throws -> [String: Any] {
         let defaultTransport = MockOllamaTransport([.fail(URLError(.cannotConnectToHost))])
         let defaultEngine = OllamaVisionEngine(transport: defaultTransport)
         let expectedDefault = SuperdiveError.refused(
-            "Couldn't reach local server at 127.0.0.1:11434. Start Ollama or switch to Built-in Local (MLX) in Settings."
+            "Ollama isn't answering at 127.0.0.1:11434. Start it, or choose another engine in Settings → Vision & Reflexes."
         )
         await #expect(throws: expectedDefault) {
             _ = try await defaultEngine.complete(
@@ -503,7 +549,7 @@ private func decodeJSONObject(_ data: Data?) throws -> [String: Any] {
         let customTransport = MockOllamaTransport([.fail(URLError(.cannotConnectToHost))])
         let customEngine = OllamaVisionEngine(baseURL: URL(string: "http://localhost:1234")!, transport: customTransport)
         let expectedCustom = SuperdiveError.refused(
-            "Couldn't reach local server at localhost:1234. Start Ollama or switch to Built-in Local (MLX) in Settings."
+            "Ollama isn't answering at localhost:1234. Start it, or choose another engine in Settings → Vision & Reflexes."
         )
         await #expect(throws: expectedCustom) {
             _ = try await customEngine.listModels()

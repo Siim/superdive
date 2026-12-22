@@ -11,6 +11,7 @@ import enum SuperdiveCore.KeepFocusMode
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Plan
+import struct SuperdiveCore.Recipe
 import enum SuperdiveCore.ReviewHand
 import enum SuperdiveCore.ScopeGuard
 import struct SuperdiveCore.Step
@@ -1052,6 +1053,34 @@ private func until(_ condition: () -> Bool) async {
         let appModel = try AppSource("Sources/Superdive/AppModel.swift")
         let start = try #require(appModel.body(of: "func start()"))
         #expect(start.contains("hud.onOpenSettings = { [weak self] in self?.showSettings() }"))
+    }
+
+    /// `Pilot.plan` runs a kept recipe: the strip says so in front of the first step and the plan while it lasts, with no
+    /// announcement and no notice.
+    @Test func aRepeatedTaskSaysQuietlyThatItReusesItsSteps() async {
+        let kept = Plan(steps: [Step(kind: .openApp, app: "Notes"), Step(kind: .click, target: "New Note")])
+        apply(.state(.routing))
+        #expect(!hud.reusesSteps)
+        apply(.note(Recipe.reusedNote))
+        // The strip takes a new state after a moment, so nothing blinks.
+        #expect(await Starved.eventually { hud.phase == .planning && hud.stripText == "Reusing last time's steps" })
+        apply(.plan(kept), .state(.acting), .step(index: 0, kept.steps[0]))
+        #expect(hud.saysReusedSteps && hud.reusesSteps)
+        #expect(session.notice == nil)
+        apply(.stepFinished(index: 0), .step(index: 1, kept.steps[1]))
+        #expect(!hud.saysReusedSteps && hud.reusesSteps)
+        #expect(hud.progressText == "2 of 2")
+        // A step didn't fit: from here it is the Brain's plan.
+        apply(.state(.planning))
+        #expect(!hud.reusesSteps)
+        #expect(await Starved.eventually { hud.stripText == HUDCopy.planning })
+        apply(.state(.done), .outcome(.done(nil)))
+        // The next task is its own.
+        apply(.state(.routing), .note(Recipe.reusedNote), .state(.done), .outcome(.done(nil)), .state(.routing))
+        #expect(!hud.reusesSteps)
+        // Other notes stay off the HUD.
+        apply(.note("Looking again"))
+        #expect(await Starved.eventually { hud.stripText == HUDCopy.planning })
     }
 
     @Test func reviewCardShowsSessionNoticeAndHeldReviewShowsClearPausedCopy() throws {

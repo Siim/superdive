@@ -1837,6 +1837,14 @@ final class LiveSessionController: SessionController {
         } else {
             engine = currentEngine(jevKey: jevKey, groqKey: groqKey)
         }
+        // Ollama is a server the user starts. Without it the task would begin and stop at its first check, so it is asked
+        // first. What acts without a look (`eyeFree`) needs no answer.
+        let local = engine.config.service.localVision
+        if !eyeFree, local.backend == .ollama,
+           let problem = await engine.services.ollamaVisionEngine.problem(with: local.ollamaModel), !Task.isCancelled {
+            fail(problem, setup: false, fresh: !continuing)
+            return nil
+        }
         let setup = Self.makePilotSetup(service: engine.config.service, pilot: settings.pilot, app: settings.app)
         if let app = agent?.app { taskApp = NSRunningApplication(processIdentifier: app.pid) }
         let needsBringBack = !(staysPaused && taskApp != nil) && agent?.app == nil
@@ -3691,9 +3699,11 @@ final class LiveSessionController: SessionController {
         syncStopWatch()
     }
 
-    /// The paired server's URL and the Keychain token, or nil when T3 Code isn't paired.
+    /// The paired server's URL and the Keychain token. Nil when T3 Code isn't paired or its switch is off: then nothing is
+    /// sent, asked for or connected (`t3CodeUnavailable` says which).
     private func t3CodeConnection() -> (serverURL: URL, token: String, settings: T3CodeSettings)? {
         let t3Settings = settings.app.t3Code
+        guard t3Settings.enabled else { return nil }
         let trimmedURL = t3Settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedURL: URL? = t3Settings.normalizedServerURL ?? {
             guard let candidate = URL(string: trimmedURL),
@@ -3708,7 +3718,15 @@ final class LiveSessionController: SessionController {
         return (serverURL, token, t3Settings)
     }
 
-    private static let t3CodeNotPaired = "T3 Code isn't connected yet. Pair it in Settings → T3 Code."
+    /// Whether a T3 Code command would go to the server now. The phone's status says the same.
+    var t3CodeConnected: Bool { t3CodeConnection() != nil }
+
+    /// What to do when there is no `t3CodeConnection`. Pairing turns the switch on too.
+    private var t3CodeUnavailable: String {
+        !settings.app.t3Code.enabled && t3CodeTokens.hasToken
+            ? "T3 Code control is off. Turn it on in Settings → T3 Code."
+            : "T3 Code isn't connected yet. Pair it in Settings → T3 Code."
+    }
 
     /// Runs a T3 Code server command while a task uses the screen, leaving the task alone: its reply shows as a notice
     /// and is said. False for one that needs the screen (`leavesScreenAlone`), which goes to the task as before.
@@ -3716,7 +3734,7 @@ final class LiveSessionController: SessionController {
         guard command.leavesScreenAlone else { return false }
         clearListeningSubtitle()
         guard let connection = t3CodeConnection() else {
-            show(Self.t3CodeNotPaired)
+            show(t3CodeUnavailable)
             return true
         }
         show("Asking T3 Code…")
@@ -3822,7 +3840,7 @@ final class LiveSessionController: SessionController {
         }
 
         guard let connection = t3CodeConnection() else {
-            deliverT3CodeReply(Self.t3CodeNotPaired, id: id)
+            deliverT3CodeReply(t3CodeUnavailable, id: id)
             return
         }
 

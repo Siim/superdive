@@ -57,7 +57,7 @@ struct LaterSettingsSection: View {
         } header: {
             Text("Later")
         } footer: {
-            Text("Schedules run while Superdive is open and the Mac is awake and unlocked, up to an hour late. Anything that sends, deletes or pays waits for your OK. “Tell me when the export finishes” watches one window until it has happened.")
+            Text(SettingsCopy.later)
         }
     }
 }

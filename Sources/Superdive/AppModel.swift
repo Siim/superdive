@@ -94,6 +94,9 @@ final class AppModel {
     @ObservationIgnored private var setupWindow: NSWindow?
     @ObservationIgnored private var settingsWindow: NSWindow?
     @ObservationIgnored private var visionPromptWindow: NSWindow?
+    /// Typed in Setup and in Settings, and not saved yet: an update waits for it.
+    @ObservationIgnored private let setupDrafts = UnsavedText()
+    @ObservationIgnored private let settingsDrafts = UnsavedText()
     @ObservationIgnored private var visionDownloadTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var visionBatchTask: Task<Void, Never>?
     @ObservationIgnored private var visionWarmTask: Task<Void, Never>?
@@ -283,10 +286,20 @@ final class AppModel {
             self?.updateMoment ?? UpdateMoment()
         } willRelaunch: { [weak self] version in
             guard let self else { return }
+            for window in [self.settingsWindow, self.setupWindow] { window?.close() }
             UpdateHandoff(version: version, sessionOpen: self.hud.sessionOpen, minimized: self.hud.minimized,
                           micOpen: self.session.micStaysOpen && self.session.micLive, savedAt: .now).save(to: .standard)
         }
     }
+
+    /// The menu's update item. It has no place of its own to say why the update waits.
+    func checkForUpdates() {
+        guard let updater else { return }
+        updater.checkOrInstall()
+        if let hold = updater.waiting { (session as? LiveSessionController)?.tell(UpdateCopy.waiting(hold)) }
+    }
+
+    private static func isOpen(_ window: NSWindow?) -> Bool { window?.isVisible == true || window?.isMiniaturized == true }
 
     private var updateMoment: UpdateMoment {
         UpdateMoment(
@@ -296,7 +309,8 @@ final class AppModel {
             composing: hud.isComposing,
             speaking: session.isSpeakingReply,
             downloading: visionBatchTask != nil || !localVisionState.activeDownloadOrder.isEmpty || localSpeechState.isDownloadingAny,
-            windowOpen: settingsWindow?.isVisible == true || setupWindow?.isVisible == true,
+            windowOpen: Self.isOpen(settingsWindow) || Self.isOpen(setupWindow),
+            unsavedText: (Self.isOpen(settingsWindow) && settingsDrafts.exists) || (Self.isOpen(setupWindow) && setupDrafts.exists),
             tasksStarted: session.tasksStarted,
             idleSeconds: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!)
         )
@@ -777,7 +791,7 @@ final class AppModel {
             lastError: lastError,
             pendingReview: pendingReview,
             updatedAt: Date(),
-            t3CodeConnected: settings.app.t3Code.enabled && T3CodeTokenStore().hasToken
+            t3CodeConnected: (session as? LiveSessionController)?.t3CodeConnected ?? false
         )
     }
 
@@ -1118,6 +1132,7 @@ final class AppModel {
                                  taskRunning: { [weak self] in self?.session.hasTask ?? false }) { [weak self] in
                 self?.tryFirstTask()
             }
+            .environment(\.unsavedText, setupDrafts)
             setupWindow = makeWindow(title: "Set up Superdive", content: view, size: CGSize(width: 480, height: 700),
                                      autosave: "SuperdiveSetup")
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: setupWindow,
@@ -1160,6 +1175,7 @@ final class AppModel {
                                     speechState: localSpeechState,
                                     updater: updater,
                                     later: later, codingAgentsState: codingAgentsState)
+                .environment(\.unsavedText, settingsDrafts)
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.

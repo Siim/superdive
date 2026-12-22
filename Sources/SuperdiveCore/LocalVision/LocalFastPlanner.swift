@@ -82,7 +82,8 @@ public enum LocalFastPlannerPolicy: Sendable {
         if complexKeywords.contains(where: { loweredTask.contains($0) }) {
             return false
         }
-        if isSensitiveApp(observation.app, sensitiveApps: sensitiveApps) {
+        // The saved list may be from before an app was built in.
+        if isSensitiveApp(observation.app, sensitiveApps: sensitiveApps + PilotSettings.builtInSensitiveApps) {
             return false
         }
         return true

@@ -1532,29 +1532,15 @@ private struct Harness: @unchecked Sendable {
 /// Run with: `SUPERDIVE_LIVE=1 swift test --filter BackgroundHandsLiveTests`.
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["SUPERDIVE_LIVE"] == "1"))
 struct BackgroundHandsLiveTests {
-    private static func requireAMacToTestOn() throws {
-        if let blocker = CheckEnvironment.screenBlocker() { try skipLive(blocker) }
-        guard AXIsProcessTrusted() else { try skipLive("Accessibility isn't granted to this process") }
-    }
-
     @Test func calculator12Times7InCurrentModeWithoutActivating() async throws {
-        try Self.requireAMacToTestOn()
+        try LiveMac.require()
         let bundleID = "com.apple.calculator"
-        let alreadyRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
-        let running: NSRunningApplication
-        let launchedByTest: Bool
-        if let existing = alreadyRunning {
-            running = existing
-            launchedByTest = false
-        } else {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { try skipLive("Calculator isn't installed") }
-            let launched = try await LiveBackgroundAppLauncher().launch(at: url, opening: [])
-            let app = try #require(NSRunningApplication(processIdentifier: launched.pid), "the launched Calculator is gone")
-            running = app
-            launchedByTest = true
-        }
+        try await LiveMac.requireCalculatorIsNotOpen()
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { try skipLive("Calculator isn't installed") }
+        let launched = try await LiveBackgroundAppLauncher().launch(at: url, opening: [])
+        let running = try #require(NSRunningApplication(processIdentifier: launched.pid), "the launched Calculator is gone")
         defer {
-            if launchedByTest && !running.isActive { running.terminate() }
+            if !running.isActive { running.terminate() }
         }
 
         let finder = TargetFinder()
@@ -1606,7 +1592,7 @@ struct BackgroundHandsLiveTests {
         } ?? ""
         #expect(display.contains("84"), "Expected 84 in Calculator display (\(isRPN ? "RPN" : "Basic")), saw: \(display)")
 
-        // Restore display to 0.
+        // The test's own sum doesn't stay behind in it.
         let clear = if let allClear = await scoped.element(identifier: "AllClear") {
             allClear
         } else {
@@ -1624,7 +1610,7 @@ struct BackgroundHandsLiveTests {
     }
 
     @MainActor @Test func fixtureKeyWindowTypingAndNonKeyWindowRefusal() async throws {
-        try Self.requireAMacToTestOn()
+        try LiveMac.require()
         let buildDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/debug/BackgroundFixture")
@@ -1661,7 +1647,7 @@ struct BackgroundHandsLiveTests {
     }
 
     @MainActor @Test func fixtureFocusSentinelCatchesStolenMenuWithin50ms() async throws {
-        try Self.requireAMacToTestOn()
+        try LiveMac.require()
         let buildDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/debug/BackgroundFixture")

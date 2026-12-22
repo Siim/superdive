@@ -153,7 +153,7 @@ public actor Ears: Overhearing {
     /// Real microphone (gated, with echo cancellation on the built-in speakers), ScreenCaptureKit system audio and
     /// either ElevenLabs Scribe or on-device streaming ASR (`LocalStreamingSpeechSession`). `microphone` replaces the
     /// mic, e.g. with `FileAudioSource` for checks without speakers. The mic channel is the open mic's: turn prediction
-    /// with a 1.5 s silence threshold.
+    /// with a 1.15 s silence threshold (`ScribeConfig.openMicSilence`).
     public static func live(
         keys: KeyStore = KeyStore(),
         settings: ServiceSettings = ServiceSettings(),
@@ -165,7 +165,7 @@ public actor Ears: Overhearing {
         localModels: LocalSpeechModelManager = .shared
     ) -> Ears {
         // Talk: a thinking pause ("open Notes … and make a note") must not end the request. Turn prediction commits a
-        // finished one, and 1.5 s of silence the rest (0.5 s split it; measured in open-mic-neon.md). Talk again sends at once.
+        // finished one, and 1.15 s of silence the rest (0.5 s split it; measured in open-mic-neon.md). Talk again sends at once.
         Ears(microphone: microphone, computer: SystemAudioSource(),
              listenConfig: .openMic(model: settings.scribeModel, languageCode: languageCode),
              overhearConfig: ScribeConfig(model: settings.scribeModel, vadSilenceThresholdSecs: 0.8)) { config in
@@ -305,7 +305,7 @@ public actor Ears: Overhearing {
     }
 
     /// After a socket is lost, what was being said is dropped up to a pause of this many chunks (1.3 s from the gate's
-    /// report, about 1.5 s of silence, where Scribe ends a turn anyway): "Don't … send it" is one utterance.
+    /// report, about 1.5 s of silence, by when Scribe has ended the turn anyway): "Don't … send it" is one utterance.
     static let lostPauseChunks = 33
     /// ... and never more than this many chunks (5 s) past the loss, so speech that holds the gate open on and on (a TV
     /// talking, a colleague nearby) can't keep the open mic deaf: a later "stop" gets through.

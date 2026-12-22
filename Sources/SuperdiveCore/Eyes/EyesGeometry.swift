@@ -11,9 +11,9 @@ public enum EyesLimits {
     public static let defaultQuality: Float = 0.68
     /// Default ScreenCaptureKit queue depth.
     public static let defaultQueueDepth: Int = 4
-    /// Default settle quiet interval (~2 frames at 24 fps).
+    /// Default settle quiet interval, whatever the frame rate (about 5 frames at 60 fps, 2 at 24).
     public static let defaultQuietDuration: Duration = .milliseconds(85)
-    /// Shorter settle quiet interval used by `SpeedPreset.fastest` (~1 frame at 24 fps).
+    /// Shorter settle quiet interval used by `SpeedPreset.fastest` (about 2 frames at 60 fps, 1 at 24).
     public static let fastestQuietDuration: Duration = .milliseconds(40)
     /// Default fraction of 64×40 cells that must change to count as a settle-resetting change (0.5%).
     public static let defaultSettleChangeFraction: Double = 0.005

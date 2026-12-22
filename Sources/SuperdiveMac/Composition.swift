@@ -244,12 +244,13 @@ public final class Services: Sendable {
                       eyes: (any Eyes)? = nil, hands: (any Hands)? = nil,
                       onFocusStolen: (@Sendable (FocusTheft) -> Void)? = nil,
                       backgroundHands: MacStage.BackgroundHandsFactory? = nil) -> MacStage {
-        let initialSensitive = sensitiveApps ?? settings().sensitiveApps
+        // The saved list may be from before an app was built in.
+        let initialSensitive = (sensitiveApps ?? settings().sensitiveApps) + PilotSettings.builtInSensitiveApps
         let targetFinder = TargetFinder()
         let brake = self.brake
         let selfTest = self.backgroundClickSelfTest
         let factory: MacStage.BackgroundHandsFactory = backgroundHands ?? { target, scoped, windowEyes in
-            let liveSensitive = sensitiveApps ?? settings().sensitiveApps
+            let liveSensitive = (sensitiveApps ?? settings().sensitiveApps) + PilotSettings.builtInSensitiveApps
             let appClass = AppClassifier.appClass(of: target.app, sensitiveApps: liveSensitive)
             let userPIDs: @Sendable () async -> Set<Int32> = { await targetFinder.userPIDs() }
             let simulatedClick = SimulatedBackgroundClick(
