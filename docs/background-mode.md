@@ -6,25 +6,25 @@ This page is for people who work on Superdive. It says when a task runs behind y
 
 ## In short
 
-- **Works behind your windows:** pressing buttons, typing, plain keys such as Return and Tab, Select All and Copy, and ⌘ shortcuts whose menu command is enabled. This holds for ordinary Mac apps, and for buttons and text fields on pages in Safari.
-- **Asks to bring the app forward:** right-click, double-click, drag, scroll, anything that opens a menu, menu commands named by their path, Undo, Save, Close, Print, and opening another app.
+- **Works behind your windows:** pressing buttons, typing, plain keys such as Return and Tab, Select All and Copy, menu commands named by their path ("View > RPN Mode"), and ⌘ shortcuts whose menu command is enabled. This holds for ordinary Mac apps, and for buttons and text fields on pages in Safari.
+- **Asks to bring the app forward:** right-click, double-click, drag, scroll, anything that opens a menu or a window, drawing on the screen, Undo, Save, Close, Print, and opening another app.
 - **Always runs in front:** Chrome and its relatives, Electron apps, iPad apps on the Mac, games, Screen Sharing, sensitive apps, and the app you are in.
 
 With **Never ask (fully automatic)** on, Superdive brings the app forward without asking, and risky steps run without a card. Tasks from a coding agent, a schedule or a watch ask even then.
 
-Once a task works in the background, the Brain and Jev see only that app's window. Before that they may already have got a picture of your screen: Superdive starts planning while you are still speaking, and while it is still finding out which app you mean.
+While a task works in the background, the Brain and Jev see only that app's window, and no picture of your screen is sent before it starts there. So with background mode on, Superdive plans nothing while you are still speaking. When your words don't name the app, the model that sorts requests, which gets only text, answers before anyone gets a picture.
 
 ## When a task runs behind your windows
 
 All of these must hold. If one doesn't, the task runs in front.
 
 1. **Work in the background when possible** is on. A task from a coding agent that names an app doesn't need this setting.
-2. The request names an app: "in Calculator …", "… in Calculator", "open Calculator and …". These word rules are in English only. When they find no app, the model that sorts requests (Jev, unless you chose another) may name one, but it isn't asked about a request in several parts. So "ava Kalkulaator ja arvuta 12 korda 7" runs in front. So do a bare "open Calculator", a request with the word "this", and "show me …", "how do I …" or "where is …".
+2. The request names an app: "in Calculator …", "… in Calculator", "open Calculator and …". In Estonian: "ava Kalkulaator ja …", "arvuta Kalkulaatoris …", "kasuta kalkulaatorit, et …". When these word rules find no app, the model that sorts requests (Jev, unless you chose another) may name one, but it isn't asked about a request in several parts. A bare "open Calculator" runs in front. So do a request with the word "this" ("see", "seda", "sellele"), and "show me …", "how do I …" or "where is …".
 3. The app is running and has a window that isn't minimized. Superdive takes its main window if it can. It doesn't start an app or open a window in the background.
 4. You aren't in the app: it isn't in front, and it doesn't have your keyboard.
 5. The app isn't sensitive, isn't one you hid from Superdive, isn't in your **Always in front** list, and is of a kind that works in the background (see [What works, by app class](#what-works-by-app-class)).
 
-With background mode on, words you have only half said never open an app or move the pointer. So "open Calculator and …" said aloud can still run behind your windows. When a coding agent names an app that can't work behind your windows, that app is brought to the front without a card.
+With background mode on, words you have only half said never open an app or move the pointer, and nothing is planned on them. So "open Calculator and …" said aloud can still run behind your windows. When a coding agent names an app that can't work behind your windows, that app is brought to the front without a card.
 
 A task whose app was brought to the front stays there to its end.
 
@@ -32,30 +32,30 @@ The limits are the same as in front (see [Limits](safety.md#limits)).
 
 ## Per step
 
-`BackgroundPolicy` holds most of these rules in code, and `BackgroundPolicyTests` tests them row by row. The two rows where the app does something else say so. "Asks" means the card described under [Bringing the app forward](#bringing-the-app-forward). Keys, shortcuts, menu commands and clicks sent to the app need the window to be the front one of its own app. If it isn't, they ask. Text for a plain field still goes in through Accessibility.
+`BackgroundPolicy` holds most of these rules in code, and `BackgroundPolicyTests` tests them row by row. "Asks" means the card described under [Bringing the app forward](#bringing-the-app-forward). Keys, shortcuts, menu commands and clicks sent to the app need the window to be the front one of its own app. If it isn't, they ask. Text for a plain field still goes in through Accessibility.
 
 | Step | How it is done in the background | Asks when |
 |---|---|---|
 | Click on a control Accessibility can press | Accessibility presses it | it is a pop-up, a menu button or a menu item; it is a native control that also offers a menu; it is greyed out; or it closes, zooms or minimizes the window |
 | Click on a native control Accessibility can't press | a click sent only to that app, if you turned on **Use private event routing for clicks** | the setting is off, its self-test failed, or nothing changed within 100 ms |
 | Click on such an element in a web page | not possible | always |
-| A menu command named by its path ("View > RPN Mode") | not possible. The rules allow it, without opening the menu, but the code that presses refuses every menu item | always |
+| A menu command named by its path ("View > RPN Mode") | Accessibility presses it once, without opening the menu. A mode that is on already is left on | see the list below. A risky one shows a review card, as a click on it would |
 | A plain key (Return, Tab, arrows, letters) | sent only to that app | Superdive can't tell what has the focus there, or a password field, a menu button or a window button has it |
 | ⌘A and ⌘C | done through Accessibility. The copy stays with the task and never reaches your clipboard | nothing has the focus |
 | ⌘X and ⌘V | through Accessibility, in plain text fields | in a document or a web page |
 | Another ⌘ shortcut | presses the menu command that has this shortcut, if it is enabled | see the list below |
-| Typing in a plain text field | sets the focus, then sends one character at a time. If the text doesn't arrive, it is put in through Accessibility | the field can't be found or takes no text |
+| Typing in a plain text field | sets the focus, then sends one character at a time. If nothing arrives within 1 second, the text is put in through Accessibility | the field can't be found or takes no text |
 | Typing in a document or a web page | sets the focus, then sends one character at a time | the field can't get the focus |
 | Typing in a password field | never | always, and in front it isn't typed either |
 | Scroll, drag, double-click, right-click, pointing at a control | not possible | always |
-| Drawing circles, arrows and notes on the screen | drawn as in front, so a drawing can lie over your own windows | never. The rules say it should ask, but nothing checks them for this step |
+| Drawing circles, arrows and notes on the screen | not possible: it would lie over your own windows | always |
 | Opening another app, or a web page the Brain chose | not possible | always |
 | Wait, reply | nothing to press in the app | never |
 | Sound, calendar and window commands | run as they do in front | only for the reasons that hold in front |
 
-⌘ shortcuts that always ask:
+⌘ shortcuts, and menu commands, that always ask:
 
-- Undo, Save, Close and Print (⌘Z, ⌘S, ⌘W, ⌘P).
+- Undo, Save, Close and Print (⌘Z, ⌘S, ⌘W, ⌘P). As menu commands also Cut, Copy and Paste, which would use your clipboard.
 - Settings (⌘,).
 - Hide, Quit, Minimize, full screen, and going to the next window (⌘H, ⌘Q, ⌘M, ⌃⌘F, ⌘\`), and every shortcut with the globe key.
 - New and Open (⌘N, ⌘O), and any command whose title ends in "…", because they open a window over yours.
@@ -64,7 +64,7 @@ The limits are the same as in front (see [Limits](safety.md#limits)).
 
 When a step pastes and the task hasn't copied anything itself, Superdive pastes the text on your clipboard. It never writes to your clipboard.
 
-When a step says what should show after a press, Superdive looks for it. If it doesn't show, and nothing changed at the control or in the focus, Superdive presses a native control once more. It never does that on a web page or after a step that needed your OK. A menu command whose effect doesn't show within 1 second is never pressed again: the Brain is told that it isn't known whether it worked.
+When a step says what should show after a press, Superdive looks for it. If it doesn't show, Superdive never presses again, since the press may have worked all the same: the Brain looks at the window and decides. For a menu command it already does so when no effect shows within 1 second.
 
 ## Bringing the app forward
 

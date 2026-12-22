@@ -226,8 +226,34 @@ public final class ScopedAccessibility: Accessibility, @unchecked Sendable {
         return await onQueue { self.findLabelled(match, near: near) }
     }
 
+    public func menuCommand(path: [String]) async -> FoundMenuCommand? {
+        guard let item = await menuItem(path: path) else { return nil }
+        return FoundMenuCommand(element: item.element, command: item.command, inKeyWindow: await isKeyWindow() == true,
+                                isChecked: item.markChar != nil)
+    }
+
     public func windowOwner(at point: CGPoint) async -> String? {
         target.app.bundleID
+    }
+
+    /// Of the target's own draft: nil while another window of its app is the front one.
+    public func recipientFieldValue() async -> String? {
+        guard await isKeyWindow() == true else { return nil }
+        return await RecipientField.readAsync(pid: target.app.pid).recipient
+    }
+
+    public func selectedItemCount() async -> Int? {
+        await onQueue {
+            guard var element = self.targetFocusedElement() else { return nil }
+            for _ in 0..<2 {
+                for name in ["AXSelectedRows", "AXSelectedChildren"] {
+                    if let items = self.reader.attribute(element, name) as? [AnyObject] { return items.count }
+                }
+                guard let parent = AX.element(self.reader.attribute(element, AX.parent)) else { return nil }
+                element = parent
+            }
+            return nil
+        }
     }
 
     public func focusedWindowTitle() async -> String? {

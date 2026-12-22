@@ -546,12 +546,9 @@ public struct LaunchedApp: Sendable, Equatable {
 }
 
 /// Launches an app bundle through LaunchServices with `activates = false` (safety rule 4: never `Process`, which
-/// activated a helper and stole focus for ~29 s in probes).
-public protocol BackgroundAppLauncher: Sendable {
-    func launch(at bundleURL: URL, opening documents: [URL]) async throws -> LaunchedApp
-}
-
-public struct LiveBackgroundAppLauncher: BackgroundAppLauncher {
+/// activated a helper and stole focus for ~29 s in probes). For the live checks: a task never launches an app behind
+/// the user's windows.
+public struct LiveBackgroundAppLauncher: Sendable {
     public init() {}
 
     public func launch(at bundleURL: URL, opening documents: [URL] = []) async throws -> LaunchedApp {

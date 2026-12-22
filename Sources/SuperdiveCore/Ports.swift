@@ -60,6 +60,9 @@ public protocol Accessibility: Sendable {
     /// On-screen elements whose label fits `target` (menu bar, menu-bar extras and the focused window), nearest
     /// to `near` first. Bounded to about 60 ms. Finds tiny controls Jev's box can't place (e.g. the Apple menu).
     func labelled(_ target: String, near: CGPoint?) async -> [UIElement]
+    /// The command at `path` in the menus of a background task's app ("View > RPN Mode"), read without opening a menu. Nil
+    /// when there is none, and for the app in front, whose menus are opened on the screen.
+    func menuCommand(path: [String]) async -> FoundMenuCommand?
     /// The bundle ID of the app whose window is on top at `point` (global points), from the window server rather than
     /// Accessibility: what a synthetic click there lands on, whichever app is in front and whether or not an element
     /// was found there. Superdive's own windows don't count. Nil when unknown. About 1 ms, no message to any app.
@@ -97,6 +100,24 @@ public protocol Accessibility: Sendable {
     func deselectDictated(_ piece: DictatedPiece) async
 }
 
+/// A menu command as it is now (`Accessibility.menuCommand`).
+public struct FoundMenuCommand: Sendable, Equatable {
+    /// Pressed by its path, which is its label: "View > RPN Mode".
+    public var element: UIElement
+    public var command: MenuCommand
+    /// The task's window is its app's front one, which menu commands act on.
+    public var inKeyWindow: Bool
+    /// It has a mark in the menu: a mode that is on, or the one chosen of several.
+    public var isChecked: Bool
+
+    public init(element: UIElement, command: MenuCommand, inKeyWindow: Bool, isChecked: Bool = false) {
+        self.element = element
+        self.command = command
+        self.inKeyWindow = inKeyWindow
+        self.isChecked = isChecked
+    }
+}
+
 /// The focused element, as far as dictation needs to know it (`Accessibility.dictationTarget`).
 public struct DictationTarget: Sendable, Equatable {
     public enum Caret: Sendable, Equatable {
@@ -130,6 +151,7 @@ public struct DictationTarget: Sendable, Equatable {
 
 extension Accessibility {
     public func labelled(_ target: String, near: CGPoint?) async -> [UIElement] { [] }
+    public func menuCommand(path: [String]) async -> FoundMenuCommand? { nil }
     public func windowOwner(at point: CGPoint) async -> String? { nil }
     public func focusedWindowTitle() async -> String? { nil }
     public func focusedWindowFrame() async -> CGRect? { nil }

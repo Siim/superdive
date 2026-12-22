@@ -155,6 +155,14 @@ final class FakeAccessibility: Accessibility, @unchecked Sendable {
         return await labelledAnswer.get()(target, near)
     }
 
+    /// Answers `menuCommand(path:)`.
+    let menuAnswer = Locked<@Sendable ([String]) -> FoundMenuCommand?>({ _ in nil })
+    func menuCommand(path: [String]) async -> FoundMenuCommand? { menuAnswer.get()(path) }
+
+    /// How many items the focused list has selected.
+    let selectedCount = Locked<Int?>(nil)
+    func selectedItemCount() async -> Int? { selectedCount.get() }
+
     /// Answers `windowOwner(at:)`: the bundle ID of the app whose window is on top at a point. Every point asked is
     /// recorded in `windowOwnerCalls`.
     let windowOwnerAnswer = Locked<@Sendable (CGPoint) -> String?>({ _ in nil })
