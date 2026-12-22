@@ -4219,9 +4219,12 @@ public actor Pilot {
             // Asked for before anything else about it is (`CGEventHands` refuses to open one too).
             if let hidden = await hiddenApp(called: app) { throw HiddenAppInTheWay(app: hidden, wanted: true) }
             let front = await accessibility.frontmostApp()
+            // By the app it would open: a step may give only part of a name.
+            var opening = step
+            opening.app = AppMatcher.match(app, in: await ports.apps.appNames()) ?? step.app
             // "The hidden app" opens nothing: Hands ask about the one in front.
             let drift = app == AppInfo.hiddenAppName ? nil
-                : ScopeGuard.check(step, scope: requestScope, app: front, initialApp: initialApp,
+                : ScopeGuard.check(opening, scope: requestScope, app: front, initialApp: initialApp,
                                    sensitiveApps: allSensitiveApps, userDirected: userDirected)
             // Don't re-run a leading `open_app` that already completed speculatively if that app is still in front.
             if !step.risky, drift == nil,
