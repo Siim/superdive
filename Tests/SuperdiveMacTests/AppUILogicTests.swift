@@ -290,10 +290,31 @@ import Testing
                                   ("Saadetud", "Click"), ("Kustutatud", "Click"), ("Kinnita", "Click")] {
             #expect(ReviewSummary.make(step: Step(kind: .click, target: target), plan: nil, index: nil, app: nil).approve == approve)
         }
+        // A menu's own name is no verb.
+        for (target, approve) in [("Share > Refresh", "Click"), ("Edit > Delete Note", "Delete")] {
+            #expect(ReviewSummary.make(step: Step(kind: .click, target: target), plan: nil, index: nil, app: nil).approve == approve)
+        }
         let typed = Step(kind: .type, target: "the comment box", text: "please send me the report", risky: true)
         #expect(ReviewSummary.make(step: typed, plan: nil, index: nil, app: nil).approve != "Send")
         let post = Step(kind: .click, target: "the blue Post button", risky: true)
         #expect(ReviewSummary.make(step: post, plan: nil, index: nil, app: "X").approve == "Post")
+    }
+
+    /// By key too it says what it does, and what it may cost.
+    @Test func endingTheSessionSaysSoAndWarns() {
+        let cases: [(Step, SessionEnd, String)] = [
+            (Step(kind: .key, keys: "cmd+shift+q"), .logOut, "Log Out"), (Step(kind: .click, target: "the Install and Restart button"), .restart, "Restart"),
+            (Step(kind: .key, keys: "return"), .shutDown, "Shut Down"),
+        ]
+        for (step, end, approve) in cases {
+            var step = step
+            step.sessionEnd = end
+            let summary = ReviewSummary.make(step: step, plan: nil, index: nil, app: "Finder")
+            #expect(summary.approve == approve && summary.title == "\(approve)?")
+            #expect(summary.rows.first == .init(label: "Careful", value: "Unsaved work may be lost.", emphasized: true))
+        }
+        let other = ReviewSummary.make(step: Step(kind: .click, target: "the Delete button", risky: true), plan: nil, index: nil, app: nil)
+        #expect(!other.rows.contains { $0.emphasized })
     }
 
     @Test func showsTheTotalPrice() {

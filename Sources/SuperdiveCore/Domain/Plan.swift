@@ -78,6 +78,9 @@ public struct Step: Codable, Sendable, Equatable {
     public var display: Int?
     /// Sensitive data findings attached by the Pilot when presenting a step for review; never holds raw secrets.
     public var sensitiveFindings: [SensitiveDataScanner.Finding]
+    /// The step restarts or shuts down the Mac or logs out, as the Pilot says when presenting it for review. Never part of a
+    /// plan.
+    public var sessionEnd: SessionEnd?
 
     public init(kind: StepKind, target: String? = nil, text: String? = nil, keys: String? = nil, app: String? = nil,
                 direction: ScrollDirection? = nil, doneWhen: String? = nil, risky: Bool = false, unless: [Contingency] = [],

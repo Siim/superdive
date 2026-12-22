@@ -227,11 +227,14 @@ public final class Services: Sendable {
                       recipes: (any RecipeStoring)? = nil, mac: (any MacControl)? = MacController(),
                       hiddenApps: HiddenApps = .shared,
                       canMovePointerSpeculatively: (@Sendable () -> Bool)? = nil) -> Pilot {
-        Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
+        // From the start: music the user paused by hand a moment ago looks as if it still played, and the first "pause the
+        // music" would start it.
+        if mac != nil { PlayMemory.shared.listen(.live) }
+        return Pilot(ports: PilotPorts(eyes: eyes ?? self.eyes, accessibility: accessibility, reflexes: reflexes, brain: brain,
                                 hands: hands ?? self.hands, guardian: guardian, apps: apps, overhearing: overhearing,
                                 memory: memory, diagnostics: diagnostics, classifyApp: Self.classifyApp, stage: stage,
                                 ocr: service.localVision.visionOCREnabled ? ocr : nil, recipes: recipes, mac: mac,
-                                hiddenApps: hiddenApps,
+                                sessionDialog: MacSessionDialog(), hiddenApps: hiddenApps,
                                 canMovePointerSpeculatively: canMovePointerSpeculatively),
               settings: service.effectivePilotSettings(from: settings))
     }

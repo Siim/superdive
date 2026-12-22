@@ -267,7 +267,7 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
         let reflexes = ScriptedReflexes { _, obs, _ in Verdict.found(obs, x: 0.5, y: 0.47) }
         let rig = PilotRig(reflexes: reflexes, plans: [
             Plan(steps: [
-                Step(kind: .openApp, app: "Notes"),
+                Step(kind: .scroll, direction: .down),
                 Step(kind: .click, target: "the Compose button"),
                 Step(kind: .type, text: "hello after focus"),
                 Step(kind: .key, keys: "cmd+s"),
@@ -281,9 +281,9 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
         rig.eyes.app.set(notes)
 
         await rig.pilot.setHUDFocused(true)
-        let runTask = Task { await rig.run("Open Notes, click Compose, type hello and save") }
+        let runTask = Task { await rig.run("Scroll down in the note, click Compose, type hello and save") }
 
-        // Both non-typing steps (`open_app` and `click`) must run while HUD holds focus.
+        // Both steps that leave the keyboard where it is (`scroll`, and a `click` in the app in front) must run while HUD holds focus.
         let nonTypingRan = await waitUntil { rig.hands.actions.get().count >= 2 }
         #expect(nonTypingRan)
         // Give the Pilot plenty of time to reach step 2 (`type`); it must hold without firing or pausing.
@@ -306,7 +306,7 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
     @Test func steeringWhileKeyboardStepIsHeldDropsStaleTypingAndReplansCleanly() async {
         let rig = PilotRig(plans: [
             Plan(steps: [
-                Step(kind: .openApp, app: "Notes"),
+                Step(kind: .scroll, direction: .down),
                 Step(kind: .type, text: "stale text"),
             ]),
             Plan(steps: [
@@ -320,26 +320,26 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
         rig.eyes.app.set(notes)
 
         await rig.pilot.setHUDFocused(true)
-        let runTask = Task { await rig.run("Open Notes and type a draft") }
+        let runTask = Task { await rig.run("Scroll down and type a draft") }
 
-        // Step 0 (`open_app`) runs while HUD has focus; step 1 (`type "stale text"`) holds.
+        // Step 0 (`scroll`) runs while HUD has focus; step 1 (`type "stale text"`) holds.
         let opened = await waitUntil { rig.hands.actions.get().count == 1 }
         #expect(opened)
         try? await Task.sleep(for: .milliseconds(60))
-        #expect(rig.hands.actions.get() == [.openApp("Notes")], "stale type step is held")
+        #expect(rig.hands.actions.get().count == 1, "stale type step is held")
 
         // Steer BEFORE releasing HUD focus (matching HUDModel.submitDraft order).
         #expect(await rig.pilot.steer("type corrected text instead"))
         // Wait briefly to confirm the new type step also waits until HUD actually yields focus.
         try? await Task.sleep(for: .milliseconds(50))
-        #expect(rig.hands.actions.get() == [.openApp("Notes")],
+        #expect(rig.hands.actions.get().count == 1,
                 "new plan's type step waits until HUD yields focus back to target app")
 
         await rig.pilot.setHUDFocused(false)
         let outcome = await runTask.value
         #expect(outcome == .done(nil))
         #expect(pausedEvents(in: rig.events.get()).isEmpty)
-        #expect(rig.hands.actions.get() == [.openApp("Notes"), .type("corrected text", into: nil)],
+        #expect(Array(rig.hands.actions.get().dropFirst()) == [.type("corrected text", into: nil)],
                 "zero keystroke crossover and stale typing never fires")
     }
 

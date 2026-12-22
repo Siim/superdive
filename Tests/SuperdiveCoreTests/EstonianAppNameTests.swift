@@ -32,6 +32,13 @@ import Testing
         ("vaata T3 Code'is, kas build läks läbi", "T3 Code (Nightly)"), ("pööra pilti rakenduses Preview", "Preview"),
         ("pööra pilti Preview rakenduses", "Preview"), ("kirjuta Notesi äpis tere", "Notes"),
         ("think hard: arvuta Kalkulaatoris 12 korda 7", "Calculator"),
+        // One app, and words that only look like another's: the topic, not a place.
+        ("kirjuta Notesisse meeldetuletus piima kohta", "Notes"), ("lisa Notesisse Maili aadress", "Notes"), ("otsi Mail'is kiri koosoleku kohta", "Mail"),
+        ("kirjuta Notesisse kolm lauset muusikast", "Notes"), ("lisa Notesisse uus rida ja salvesta", "Notes"), ("kirjuta Wordis kiri klientidele", "Microsoft Word"),
+        ("ava Notes ja kirjuta sinna fotode nimekiri", "Notes"), ("otsi Safaris kaardid ja hinnad", "Safari"),
+        // Another app as what it is about, or as who sent it.
+        ("kirjuta Notesisse Safari kohta", "Notes"), ("lisa Notesisse Safari nippide nimekiri", "Notes"), ("vasta Mailis Safari kirjale", "Mail"),
+        ("in Mail find the email from Safari", "Mail"), ("in Mail reply to the message from Notes", "Mail"),
     ])
     func theAppAnEstonianRequestNamesIsFound(request: String, app: String) {
         #expect(named(request) == app)
@@ -54,7 +61,13 @@ import Testing
         "tee kaardile märge", "mängi muusikat", "kas meil on homme koosolek", "vaata kalendrist, millal ma vaba olen",
         "kirjuta: ava Kalkulaator ja arvuta", "kirjuta \"Notesis on tere\"",
         // Two apps: which one is worked in isn't said.
-        "kopeeri Safaris aadress ja kleebi Notesisse",
+        "kopeeri Safaris aadress ja kleebi Notesisse", "kopeeri Safarist lehe aadress Notesisse", "kopeeri Mailist Anna aadress Notesisse", "võta Safarist aadress ja pane Notesisse",
+        "võta Mailist aadress ja pane Notesisse", "kopeeri aadress Safarist Notesisse", "kopeeri Safari lehelt tekst ja kleebi see Notesisse",
+        "tõsta tekst Notesilt TextEditile", "vii pilt Photosist Previewsse", "saada tabel Wordist Maili", "kopeeri Google Chrome'ist link Notesisse", "too Notesist tekst Wordi",
+        "kopeeri märkmetest nimekiri Maili", "kopeeri kalendrist sündmus märkmetesse", "tõsta fotodest pilt Notesisse", "lisa kontaktidest Anna number kalendrisse",
+        "võta Safari aadress ja pane Notesisse", "kopeeri Safari link Notesisse", "in Notes write down the address from Safari", "copy the email from Mail to Notes",
+        "copy the page address from Safari to Notes", "copy the address from Safari and paste it in Notes", "take the total from Calculator and put it in Notes", "in Notes paste the link from Safari",
+        "move the text from Notes to TextEdit",
         // English that only looks like an ending.
         "find cheap safaris in Kenya", "book two safaris", "read my mails", "compare the previews", "what are photos",
         "make the notes bigger", "find safaris",

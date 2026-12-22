@@ -173,7 +173,7 @@ public enum LaterGrammar {
     }
 
     /// Verbs an instruction may start with.
-    private static let verbs = englishVerbs.union(estonianVerbs)
+    static let verbs = englishVerbs.union(estonianVerbs)
     private static let englishVerbs = Set("""
         do open launch start run play pause stop close quit restart relaunch refresh reload check read summarize summarise show \
         send write draft reply respond answer email mail message text post publish share upload download export import save print \
@@ -188,7 +188,7 @@ public enum LaterGrammar {
         tee ava käivita alusta jooksuta mängi peata lõpeta sulge pane taaskäivita värskenda kontrolli vaata loe näita saada \
         kirjuta vasta postita avalda jaga laadi ekspordi impordi salvesta prindi trüki kopeeri kleebi liiguta nimeta sorteeri \
         korrasta puhasta tühjenda kustuta eemalda arhiveeri varunda sünkrooni uuenda paigalda lülita keera vaigista lukusta loo \
-        koosta valmista genereeri ehita testi mine klõpsa kliki vajuta otsi leia võta anna ütle küsi helista liitu lahku täida \
+        koosta valmista genereeri ehita testi mine klõpsa kliki vajuta puuduta otsi leia võta anna ütle küsi helista liitu lahku täida \
         logi telli osta maksa võrdle tõlgi loetle arvuta kogu lisa too peida jätka analüüsi külasta muuda vorminda edasta märgi \
         skaneeri kuula planeeri broneeri kutsu tühista
         """.split(separator: " ").map(String.init))
@@ -216,11 +216,12 @@ public enum LaterGrammar {
     private static let timedVerbs: Set<String> = [
         "do", "open", "launch", "start", "run", "play", "pause", "stop", "close", "quit", "restart", "relaunch", "refresh", "reload",
         "turn", "switch", "mute", "unmute", "lock", "join", "download", "upload", "export", "back", "empty", "send", "print", "save",
-        "sync", "update", "publish", "archive", "put", "generate", "build", "deploy", "push", "resume", "hide", "clean", "press", "click",
-        "shut", "eject", "dim",
+        "sync", "update", "publish", "archive", "put", "generate", "build", "deploy", "push", "resume", "hide", "clean", "press", "click", "tap",
+        "shut", "eject", "dim", "vajuta", "kliki", "klõpsa", "puuduta",
         "tee", "ava", "käivita", "alusta", "sulge", "mängi", "peata", "pane", "lülita", "keera", "vaigista", "lukusta", "taaskäivita",
         "värskenda", "laadi", "ekspordi", "salvesta", "prindi", "saada", "uuenda", "sünkrooni", "tühjenda", "varunda", "liitu", "avalda",
     ]
+    private static let clickVerbs: Set<String> = ["click", "tap", "press", "vajuta", "kliki", "klõpsa", "puuduta"]
     /// "Check the build in 20 minutes" says when; "check the trains tomorrow at 8" doesn't.
     private static let delayedVerbs: Set<String> = ["check", "read", "kontrolli", "vaata", "loe"]
     /// With "every …" at the end, only these are about something else: "search for yoga every Friday at six".
@@ -285,6 +286,10 @@ public enum LaterGrammar {
         let start = skipFillers(timed.rest, from: 0)
         if start > 0 { timed.rest = LaterWords(timed.rest.text(from: start)) }
         guard let verb = timed.rest.keys.first, verbs.contains(verb), !notToDo.contains(where: { timed.rest.has($0, at: 0) }) else { return nil }
+        // "Tap every day", "vajuta tuleta meelde tunni pärast", "kliki koosolekule kell üheksa": the time is in what is clicked.
+        // Said first, it is when to click: "homme kell üheksa kliki koosolekule".
+        if clickVerbs.contains(verb), timed.rest.count == 1
+            || leading == nil && (SpokenTime.remindButtons.contains(timed.rest.keys[1]) || timed.rest.keys.last.map(SpokenTime.appointments.contains) == true) { return nil }
         let isLeading = leading != nil
         if isLeading, hasAnotherTime(timed.rest, now: now, calendar: calendar) { return nil }
         if case .every = timed.when, hasALimit(timed.rest) || isAboutStopping(timed.rest) { return nil }

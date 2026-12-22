@@ -144,6 +144,10 @@ struct ReviewSummary: Equatable, Sendable {
         if let warning, !warning.isEmpty {
             rows.insert(Row(label: "Warning", value: warning), at: 0)
         }
+        if step.sessionEnd != nil {
+            // Not "Warning": that is for what nobody asked for, and takes a click (`SpokenReview`).
+            rows.insert(Row(label: "Careful", value: SessionEnd.warning, emphasized: true), at: 0)
+        }
 
         let conciseGenericTitle = Self.preview(displayStep.summary, limit: Self.genericTitleLimit)
         let title: String
@@ -214,7 +218,11 @@ struct ReviewSummary: Equatable, Sendable {
         static func classify(step: Step, app: String?, isPaymentPage: Bool = false) -> Verb {
             // Only the control's description and the keys say what the action does. Typed text doesn't
             // ("send me the report" in a message body is not a Send button).
-            let words = [step.target, step.keys].compactMap { $0 }.joined(separator: " ").lowercased()
+            if let end = step.sessionEnd {
+                return Verb(approve: end.button, progressive: end.progressive, takesRecipient: false, isGeneric: false)
+            }
+            // A menu's own name says nothing of its commands: "Share > Refresh" posts nothing.
+            let words = [step.target.map(MenuPath.command(in:)), step.keys].compactMap { $0 }.joined(separator: " ").lowercased()
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
             let phrase = " " + words.joined(separator: " ") + " "
             // Whole words and phrases only, so "unsubscribe" is not "subscribe" and "postcode" is not "post".

@@ -42,10 +42,10 @@ public enum ScrollAmount {
     static func phrase(_ text: String) -> Command? {
         guard let said = Said(text) else { return nil }
         if let direction = said.direction { return .scroll(direction, pages: said.pages) }
-        // "Scroll again" and "scroll back a bit" go by the last scroll (`again`). Without one, only "back two pages" says
-        // which way: up, to what was read before.
+        // "Scroll again" and "scroll back a bit" go by the last scroll (`again`), which is asked first. Without one, "back two
+        // pages" is up, to what was read before, and "back a bit" may be either way. "More" is down: people read on.
         if said.isBack { return said.pages.map { .scroll(.up, pages: $0) } }
-        return said.isAgain ? nil : .scroll(.down, pages: said.pages)
+        return .scroll(.down, pages: said.pages)
     }
 
     /// The scroll `text` asks for just after `last`: the same again, a bit more of it, or a bit back.
@@ -85,7 +85,7 @@ public enum ScrollAmount {
                     guard direction == nil else { return nil }
                     direction = way
                     words.removeFirst()
-                } else if dropped.contains(word) {
+                } else if dropped.contains(word) || word == "some" && words.dropFirst().first.map(more.contains) == true {
                     words.removeFirst()
                 } else if backwards.contains(word) {
                     isBack = true
@@ -130,7 +130,7 @@ public enum ScrollAmount {
     private static let directions: [Substring: ScrollDirection] = [
         "up": .up, "down": .down, "üles": .up, "ülespoole": .up, "alla": .down, "allapoole": .down,
     ]
-    private static let dropped: Set<Substring> = ["a", "an", "the", "by", "just", "whole", "full", "terve", "võrra", "of"]
+    private static let dropped: Set<Substring> = ["a", "an", "the", "by", "just", "whole", "full", "once", "terve", "võrra", "of", "kord", "korra"]
     private static let backwards: Set<Substring> = ["back", "tagasi"]
     private static let bits: Set<Substring> = ["bit", "little", "slightly", "tad", "natuke", "natukene", "veidi", "veidike", "pisut"]
     private static let more: Set<Substring> = ["again", "more", "further", "another", "veel", "uuesti", "edasi"]

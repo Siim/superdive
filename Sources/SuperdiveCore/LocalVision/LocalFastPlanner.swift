@@ -82,6 +82,10 @@ public enum LocalFastPlannerPolicy: Sendable {
         if complexKeywords.contains(where: { loweredTask.contains($0) }) {
             return false
         }
+        // "Click publish next Friday at nine": a small model clicks it now.
+        if Grammar.clicksLater(trimmedTask) {
+            return false
+        }
         // The saved list may be from before an app was built in.
         let sensitive = sensitiveApps + PilotSettings.builtInSensitiveApps
         return ![observation.app?.bundleID, observation.app?.ownerBundleID].contains { AppClass.isSensitive($0, in: sensitive) }
@@ -122,7 +126,8 @@ enum LocalFastPlannerPrompt {
     - the task needs more than 3 steps,
     - you are unsure which control or app to act on,
     - the target is not clearly visible on screen,
-    - the task needs complex reasoning, coding, research, long writing, or multi-step navigation.
+    - the task needs complex reasoning, coding, research, long writing, or multi-step navigation,
+    - the task says to do something at another time than now, or when something has happened.
 
     ALLOWED STEP KINDS (include only the fields needed by that kind):
     - open_app: {"kind": "open_app", "app": "<exact app name>", "doneWhen": "<visible condition or null>"}

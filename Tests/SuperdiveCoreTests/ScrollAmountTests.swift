@@ -56,11 +56,27 @@ import Testing
         "keri natuke tagasi", "keri tagasi natuke", "keri tagasi", "keri veel", "keri uuesti", "keri natuke veel", "keri veel natuke", "keri edasi", "skrolli tagasi",
     ])
     func withoutADirectionTheLastScrollDecides(said: String) {
-        #expect(Grammar.parse(said, apps: Self.apps) == nil)
         for (last, onward, back) in [(ScrollDirection.down, ScrollDirection.down, ScrollDirection.up), (.up, .up, .down)] {
             guard case .scroll(let direction, _)? = ScrollAmount.again(Grammar.normalize(said), after: .scroll(last, pages: 0.5)) else { Issue.record("\(said) isn't read"); return }
             #expect(direction == (said.contains("back") || said.contains("tagasi") ? back : onward), "\(said) after \(last)")
         }
+    }
+
+    /// Without a last scroll "back" may go either way, and "more" is down: people read on. That is instant too.
+    @Test(arguments: [
+        ("scroll again", nil), ("scroll further", nil), ("scroll more", nil), ("scroll a bit more", nil), ("scroll a little more", nil), ("scroll another page", 1.0), ("scroll two more pages", 2),
+        ("Superdive, scroll a bit more please", nil),
+        ("scroll once more", nil), ("scroll some more", nil), ("keri veel kord", nil), ("keri veel korra", nil),
+        ("keri veel", nil), ("keri uuesti", nil), ("keri natuke veel", nil), ("keri veel natuke", nil), ("keri edasi", nil), ("keri veel üks leht", 1), ("skrolli edasi", nil), ("palun keri veel", nil),
+    ] as [(String, Double?)])
+    func moreIsDown(said: String, pages: Double?) {
+        #expect(Grammar.parse(said, apps: Self.apps) == .scroll(.down, pages: pages))
+        #expect(Grammar.isFastCommand(said))
+    }
+
+    @Test(arguments: ["scroll back a bit", "scroll back", "scroll back just a little", "keri natuke tagasi", "keri tagasi natuke", "keri tagasi", "skrolli tagasi"])
+    func backAloneIsNotKnown(said: String) {
+        #expect(Grammar.parse(said, apps: Self.apps) == nil)
     }
 
     @Test(arguments: [("scroll back a page", 1.0), ("scroll back two pages", 2), ("scroll back half a page", 0.5), ("scroll a page back", 1),
@@ -128,6 +144,21 @@ import Testing
         #expect(await rig.pilot.scrollAgain("again") == .scroll(.up, pages: 0.2))
         #expect(await rig.run("press escape") == .done(nil))
         #expect(await rig.pilot.scrollAgain("again") == nil, "something else came after it")
+    }
+
+    /// Twenty seconds of reading, or a scroll by hand, and there is no last scroll to go by: still at once, without a model.
+    @Test(arguments: ["keri veel", "keri edasi", "scroll a bit more", "scroll further", "scroll again"])
+    func moreIsInstantLongAfterTheLastScroll(said: String) async {
+        for first in ["scroll down", nil] {
+            let rig = PilotRig(reflexes: ScriptedReflexes { _, obs, _ in .done(obs) }, plans: [])
+            rig.ax.windowFrame.set(CGRect(x: 100, y: 100, width: 800, height: 600))
+            if let first { #expect(await rig.run(first) == .done(nil)) }
+            rig.advance(by: .seconds(20))
+            #expect(await rig.run(said) == .done(nil))
+            let directions = rig.hands.actions.get().compactMap { if case .scroll(let direction, _, _) = $0 { direction } else { nil } }
+            #expect(directions == Array(repeating: .down, count: first == nil ? 1 : 2))
+            #expect(rig.reflexes.routeCalls.get() == 0 && rig.brain.requests.get().isEmpty)
+        }
     }
 
     /// The Grammar reads some of these too, and doesn't know which way the page went.

@@ -392,11 +392,8 @@ public enum ScopeGuard {
             return ScopeDrift(impact: .delete, reason: "deleting wasn't requested")
         }
         if !scope.authorized.contains(.send) {
-            let riskySendChord = !isDeleteChord && (
-                SafetyRules.isRisky(chord, app: app?.bundleID)
-                    || SafetyRules.isRisky(chord, app: focusOwner)
-                    || owners.contains { SafetyRules.isRisky(chord, app: $0) }
-            )
+            // Only what sends: Log Out is a risky chord too.
+            let riskySendChord = ([app?.bundleID, focusOwner] + owners).contains { SafetyRules.isSendChord(chord, app: $0) }
             let offScopeSend: Bool
             if sends && scope.isReadOnly {
                 offScopeSend = true
@@ -494,7 +491,7 @@ public enum ScopeGuard {
         guard !userDirected || scope.isReadOnly else { return nil }
         guard !scope.authorized.isSuperset(of: allControlImpacts) else { return nil }
 
-        let targetCandidate: String? = step.kind == .drag ? step.target : step.target.map(Grounding.head(of:))
+        let targetCandidate: String? = step.kind == .drag ? step.target : step.target.map { Grounding.head(of: MenuPath.command(in: $0)) }
         var candidateTokens: [[String]] = []
         candidateTokens.reserveCapacity(3)
 

@@ -84,6 +84,12 @@ public enum MenuPath {
 
     /// "File > New".
     public static func text(_ path: [String]) -> String { path.joined(separator: " > ") }
+
+    /// What a command does by its own name, for the rules that go by words: "Checklist" of "Format > Checklist", "Refresh" of
+    /// "Share > Refresh". The menu it is in says nothing of it. Anything that is no path stays as it is.
+    public static func command(in target: String) -> String {
+        parse(target).map { $0.dropFirst().joined(separator: " ") } ?? target
+    }
 }
 
 /// A menu item as Accessibility reads it, without opening its menu.
