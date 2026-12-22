@@ -38,11 +38,8 @@ struct EarsLiveTests {
             try file.read(into: buffer)
             chunks += chunker.append(resampler.convert(buffer))
         }
-        if var last = chunker.flush() {
-            last.append(Data(count: PCMChunker.bytesPerChunk - last.count))
-            chunks.append(last)
-        }
-        return chunks
+        // Silence fills up the last one.
+        return chunks + chunker.append(Data(count: PCMChunker.bytesPerChunk - 2))
     }
 
     struct Run {

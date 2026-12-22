@@ -30,11 +30,6 @@ enum ScreenGeometry {
         CGPoint(x: point.x - screen.minX, y: point.y - screen.minY)
     }
 
-    /// Indexes of the screens (global frames) that `rect` overlaps.
-    static func screens(touching rect: CGRect, in screens: [CGRect]) -> [Int] {
-        screens.indices.filter { screens[$0].intersects(rect) }
-    }
-
     /// The screen that holds the centre of `rect`, else the one it overlaps most.
     static func screen(holding rect: CGRect, in screens: [CGRect]) -> Int? {
         let center = CGPoint(x: rect.midX, y: rect.midY)
@@ -132,14 +127,6 @@ enum HUDPlacement {
             }
         }
         return clamp(CGRect(x: x, y: y, width: size.width, height: size.height), into: visible)
-    }
-
-    /// The frame after the content changes size. It grows away from its edge (upward at the bottom,
-    /// downward at the top) and never sideways: the centre stays put.
-    static func resized(_ frame: CGRect, to size: CGSize, edge: Edge, visible: CGRect) -> CGRect {
-        let y = edge == .bottom ? frame.minY : frame.maxY - size.height
-        let resized = CGRect(x: frame.midX - size.width / 2, y: y, width: size.width, height: size.height)
-        return clamp(resized, into: visible)
     }
 
     /// True when the HUD hides the target (with a little room so the outline stays clear).

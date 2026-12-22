@@ -1248,15 +1248,6 @@ public enum Grammar {
         firstCompoundJoinerIndex(in: text[...]) != nil
     }
 
-    static func strip(_ text: String, prefixes: [String]) -> String? {
-        let sub = text[...]
-        for prefix in prefixes where sub.hasPrefix(prefix) {
-            let rest = trimHorizontalWhitespace(sub.dropFirst(prefix.count))
-            return rest.isEmpty ? nil : String(rest)
-        }
-        return nil
-    }
-
     /// The original-case spelling of a lowercased suffix of the request.
     static func restoreCase(_ lowered: String, from original: String) -> String {
         guard let range = original.range(of: lowered, options: [.caseInsensitive, .backwards]) else { return lowered }
@@ -1266,10 +1257,6 @@ public enum Grammar {
     private static func restoreCaseSlice(_ lowered: Substring, from original: Substring) -> Substring {
         guard let range = original.range(of: lowered, options: [.caseInsensitive, .backwards]) else { return lowered }
         return original[range]
-    }
-
-    static func target(_ rest: String) -> String? {
-        targetSlice(rest[...])
     }
 
     private static func targetSlice(_ rest: Substring) -> String? {
@@ -1374,10 +1361,6 @@ public enum Grammar {
         ("space bar", "space"),
         ("back space", "delete"),
     ]
-
-    static func chord(_ rest: String) -> KeyChord? {
-        chordSlice(rest[...])
-    }
 
     private static func chordSlice(_ rest: Substring) -> KeyChord? {
         var slice = rest
@@ -1551,10 +1534,6 @@ public enum Grammar {
         "erase drawings", "erase the drawings", "erase all drawings", "erase all the drawings",
         "dismiss drawings", "dismiss the drawings", "dismiss all drawings",
     ]
-
-    static func isClearDrawings(_ text: String) -> Bool {
-        clearDrawingsPhrases.contains(text)
-    }
 
     // MARK: - On-screen text restyle
 
@@ -2932,16 +2911,8 @@ public enum Grammar {
         return nil
     }
 
-    static func unquote(_ text: String) -> String {
-        quotedOnly(text) ?? text
-    }
-
     private static func unquoteSlice(_ text: Substring) -> Substring {
         quotedOnlySlice(text) ?? text
-    }
-
-    static func quotedOnly(_ text: String) -> String? {
-        quotedOnlySlice(text[...]).map(String.init)
     }
 
     private static func quotedOnlySlice(_ text: Substring) -> Substring? {
@@ -4074,10 +4045,6 @@ public enum AppMatcher {
     }
 
     /// Full cleaned names plus unambiguous edition-stripped base names for `Grammar.namedApp`, sorted longest-first.
-    static func venueCandidates(for apps: [String]) -> [(name: String, clean: String)] {
-        venueCandidates(from: buildEntries(for: apps))
-    }
-
     static func venueCandidates(from entries: [LightEntry]) -> [(name: String, clean: String)] {
         var fullSet: Set<String> = []
         fullSet.reserveCapacity(entries.count)

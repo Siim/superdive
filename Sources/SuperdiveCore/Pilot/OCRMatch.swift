@@ -154,24 +154,6 @@ public enum OCRMatch: Sendable {
         return .ambiguous(tied.map(\.line))
     }
 
-    /// Formats the top non-empty text lines with normalized `[x,y]` center coordinates
-    /// for the Tier 1.5 Local Fast Planner prompt.
-    public static func compactSummary(of lines: [ScreenTextLine], maxLines: Int = 40) -> String {
-        compactSummary(of: lines, referenceFrame: nil, maxLines: maxLines)
-    }
-
-    /// Formats the top non-empty text lines with `[x,y]` center coordinates normalized against `displayFrame`.
-    public static func compactSummary(
-        of lines: [ScreenTextLine],
-        in displayFrame: CGRect,
-        maxLines: Int = 40
-    ) -> String {
-        let validDisplay = (!displayFrame.isNull && !displayFrame.isInfinite && displayFrame.width > 0 && displayFrame.height > 0)
-            ? displayFrame
-            : nil
-        return compactSummary(of: lines, referenceFrame: validDisplay, maxLines: maxLines)
-    }
-
     // MARK: - Scoring
 
     private static func score(
@@ -432,86 +414,5 @@ public enum OCRMatch: Sendable {
 
     private static func centerDistance(_ frame: CGRect, _ point: CGPoint) -> CGFloat {
         hypot(frame.midX - point.x, frame.midY - point.y)
-    }
-
-    // MARK: - Compact Summary
-
-    private static func compactSummary(
-        of lines: [ScreenTextLine],
-        referenceFrame: CGRect?,
-        maxLines: Int
-    ) -> String {
-        guard maxLines > 0 else { return "" }
-
-        let cleaned: [(text: String, frame: CGRect)] = lines.compactMap { line in
-            guard !line.frame.isNull, !line.frame.isInfinite else { return nil }
-            let collapsed = line.text
-                .split(whereSeparator: \.isWhitespace)
-                .joined(separator: " ")
-            guard !collapsed.isEmpty else { return nil }
-            let clipped = collapsed.count > maxLineLength
-                ? String(collapsed.prefix(maxLineLength - 3)) + "..."
-                : collapsed
-            return (text: clipped, frame: line.frame)
-        }
-        guard !cleaned.isEmpty else { return "" }
-
-        let bounds = referenceFrame ?? inferredBounds(for: cleaned.map(\.frame))
-        let width = max(bounds.width, 1)
-        let height = max(bounds.height, 1)
-
-        var entries: [(nx: Double, ny: Double, band: Int, text: String)] = cleaned.map { item in
-            let nx = clampUnit(Double((item.frame.midX - bounds.minX) / width))
-            let ny = clampUnit(Double((item.frame.midY - bounds.minY) / height))
-            let band = Int((ny * 50.0).rounded())
-            return (nx: nx, ny: ny, band: band, text: item.text)
-        }
-
-        entries.sort { lhs, rhs in
-            if lhs.band != rhs.band { return lhs.band < rhs.band }
-            if lhs.nx != rhs.nx { return lhs.nx < rhs.nx }
-            if lhs.ny != rhs.ny { return lhs.ny < rhs.ny }
-            return lhs.text < rhs.text
-        }
-
-        return entries
-            .prefix(maxLines)
-            .map { "[\(formatUnit($0.nx)),\(formatUnit($0.ny))] \($0.text)" }
-            .joined(separator: "\n")
-    }
-
-    private static func inferredBounds(for frames: [CGRect]) -> CGRect {
-        var minX = CGFloat.greatestFiniteMagnitude
-        var minY = CGFloat.greatestFiniteMagnitude
-        var maxX = -CGFloat.greatestFiniteMagnitude
-        var maxY = -CGFloat.greatestFiniteMagnitude
-
-        for frame in frames {
-            minX = min(minX, frame.minX)
-            minY = min(minY, frame.minY)
-            maxX = max(maxX, frame.maxX)
-            maxY = max(maxY, frame.maxY)
-        }
-
-        if minX >= 0, minY >= 0, maxX <= 1, maxY <= 1 {
-            return CGRect(x: 0, y: 0, width: 1, height: 1)
-        }
-        if minX >= 0, minY >= 0 {
-            return CGRect(x: 0, y: 0, width: max(maxX, 1), height: max(maxY, 1))
-        }
-        return CGRect(x: minX, y: minY, width: max(maxX - minX, 1), height: max(maxY - minY, 1))
-    }
-
-    private static func clampUnit(_ value: Double) -> Double {
-        guard value.isFinite else { return 0 }
-        return min(max(value, 0), 1)
-    }
-
-    private static func formatUnit(_ value: Double) -> String {
-        let clamped = clampUnit(value)
-        let hundredths = Int((clamped * 100.0).rounded())
-        let whole = hundredths / 100
-        let frac = hundredths % 100
-        return frac < 10 ? "\(whole).0\(frac)" : "\(whole).\(frac)"
     }
 }

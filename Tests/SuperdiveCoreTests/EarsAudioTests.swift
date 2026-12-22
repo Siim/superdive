@@ -21,8 +21,13 @@ import Testing
         let many = chunker.append(pcm(Array(repeating: 3, count: 640 * 3)))
         #expect(many.count == 3)
         #expect(many.allSatisfy { $0.count == 1280 })
-        #expect(chunker.flush()?.count == 60 * 2)
-        #expect(chunker.flush() == nil)
+        // Sixty wait: 580 more make one chunk, theirs first, and nothing is left.
+        let last = chunker.append(pcm(Array(repeating: 4, count: 580)))
+        #expect(last.count == 1 && last[0].withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }[58...61] == [3, 3, 4, 4])
+        #expect(chunker.held.bytes == 0)
+        _ = chunker.append(pcm([5, 5]))
+        chunker.reset()
+        #expect(chunker.held.bytes == 0, "what was said before a pause isn't sent after it")
     }
 
     @Test func chunkerStorageStaysSmallWhenAPartialChunkIsAlwaysLeft() {
@@ -31,10 +36,9 @@ import Testing
         var emitted = 0
         for _ in 0..<2_000 { emitted += chunker.append(pcm(Array(repeating: 7, count: 517))).count }
         #expect(emitted == 2_000 * 517 / 640)
-        let layout = chunker.pendingLayout
-        #expect(layout.count == (2_000 * 517 % 640) * 2)
-        // Measured live: the old removeFirst kept every streamed byte behind startIndex (+221 MB over two hours).
-        #expect(layout.startIndex == 0)
+        #expect(chunker.held.bytes == (2_000 * 517 % 640) * 2)
+        // Measured live: an old version kept every streamed byte (+221 MB over two hours).
+        #expect(chunker.held.storage == PCMChunker.bytesPerChunk)
     }
 
     @Test func rmsOfKnownSignals() {

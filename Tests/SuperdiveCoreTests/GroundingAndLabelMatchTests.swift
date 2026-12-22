@@ -24,21 +24,12 @@ import Testing
 
     // MARK: Trailing shortcut, badge & parenthetical stripping
 
-    @Test func namesStripTrailingParentheticalsShortcutsAndBadges() {
-        #expect(LabelMatch.names(label: "Send (⌘↩)", identifier: nil) == ["Send (⌘↩)", "Send"])
-        #expect(LabelMatch.names(label: "Send message (⌘↩)", identifier: nil) == ["Send message (⌘↩)", "Send message"])
-        #expect(LabelMatch.names(label: "Close tab (⌘W)", identifier: nil) == ["Close tab (⌘W)", "Close tab"])
-        #expect(LabelMatch.names(label: "Comments (3)", identifier: nil) == ["Comments (3)", "Comments"])
-        #expect(LabelMatch.names(label: "New Thread · ⌘N", identifier: nil) == ["New Thread · ⌘N", "New Thread"])
-        #expect(LabelMatch.names(label: "Toggle sidebar ⌘B", identifier: nil) == ["Toggle sidebar ⌘B", "Toggle sidebar"])
-        #expect(LabelMatch.names(label: "New Thread ⇧⌘N", identifier: nil) == ["New Thread ⇧⌘N", "New Thread"])
-        #expect(LabelMatch.names(label: "Comments (3), unread", identifier: nil).contains("Comments"))
-        // Non-hint suffixes stay intact.
-        #expect(LabelMatch.names(label: "Inbox — Gmail", identifier: nil) == ["Inbox — Gmail"])
-        #expect(LabelMatch.names(label: "Edit · Delete", identifier: nil) == ["Edit · Delete"])
-        // Existing comma + menu-extra identifier behavior is unchanged.
-        #expect(LabelMatch.names(label: "Wi\u{2011}Fi, connected, 3 bars", identifier: "com.apple.menuextra.wifi")
-            == ["Wi\u{2011}Fi, connected, 3 bars", "Wi\u{2011}Fi", "Wi-Fi"])
+    @Test func aSecondNameIsNoShortcutOrBadge() {
+        // Both name the control, so the target's own words are only a part of what it is.
+        for (target, label) in [("the Inbox button", "Inbox — Gmail"), ("the Edit button", "Edit · Delete")] {
+            let score = LabelMatch(target).score(label: label)
+            #expect(score > 0 && score < 0.95, "\(target) ← \(label): \(score)")
+        }
     }
 
     // MARK: Electron aria-label & superset scoring

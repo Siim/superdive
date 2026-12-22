@@ -10,8 +10,6 @@ import enum SuperdiveCore.SpeculationPrefix
 /// Pure: time is passed in, as in `StatusDebouncer`, so tests drive it without a clock.
 struct SpeculationTimer {
     static let window: Duration = .milliseconds(160)
-    /// General partials need three words; 2-word open-app and safe click prefixes are also eligible (`SpeculationPrefix`).
-    static let minimumWords = SpeculationPrefix.minimumWords
 
     /// The partial waiting out the window, and when it may go.
     private(set) var pending: String?

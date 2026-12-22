@@ -38,10 +38,9 @@ import Testing
         #expect(ScreenGeometry.local(target, inScreen: screen) == CGRect(x: 72, y: 63, width: 50, height: 20))
     }
 
-    @Test func findsTheScreensARectTouches() {
+    @Test func findsTheScreenThatHoldsARect() {
         let screens = [CGRect(x: 0, y: 0, width: 1728, height: 1117), CGRect(x: 1728, y: 37, width: 1920, height: 1080)]
         let straddling = CGRect(x: 1700, y: 200, width: 60, height: 20)
-        #expect(ScreenGeometry.screens(touching: straddling, in: screens) == [0, 1])
         #expect(ScreenGeometry.screen(holding: straddling, in: screens) == 1)
         #expect(ScreenGeometry.screen(holding: CGRect(x: 5000, y: 0, width: 1, height: 1), in: screens) == nil)
     }
@@ -62,11 +61,11 @@ import Testing
 
     @Test func growsUpwardAtTheBottomAndNeverSideways() {
         let strip = HUDPlacement.frame(size: CGSize(width: 340, height: 44), visible: visible, edge: .bottom)
-        let card = HUDPlacement.resized(strip, to: CGSize(width: 400, height: 300), edge: .bottom, visible: visible)
+        let card = HUDPlacement.frame(size: CGSize(width: 400, height: 300), visible: visible, edge: .bottom)
         #expect(card.minY == strip.minY)
         #expect(card.midX == strip.midX)
         let fromTop = HUDPlacement.frame(size: CGSize(width: 340, height: 44), visible: visible, edge: .top)
-        let grownDown = HUDPlacement.resized(fromTop, to: CGSize(width: 340, height: 200), edge: .top, visible: visible)
+        let grownDown = HUDPlacement.frame(size: CGSize(width: 340, height: 200), visible: visible, edge: .top)
         #expect(grownDown.maxY == fromTop.maxY)
     }
 

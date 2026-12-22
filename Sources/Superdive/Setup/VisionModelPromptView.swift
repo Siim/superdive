@@ -9,6 +9,7 @@ import struct SuperdiveCore.LocalVisionModelPreset
 import struct SuperdiveCore.LocalVisionModelProgress
 import struct SuperdiveCore.LocalVisionSettings
 import enum SuperdiveCore.ReflexBackend
+import enum SuperdiveCore.StartupVisionPromptPolicy
 
 /// Live observable state for on-device Apple Silicon (MLX) vision models and local Ollama detection.
 ///
@@ -463,8 +464,8 @@ struct VisionModelPromptView: View {
 
                 ProfileOptionCard(
                     title: "Dual-Model Turbo",
-                    badgeText: systemRAMGB >= 24 ? "Great fit for your \(systemRAMGB) GB Mac" : "Best with 24 GB+ RAM",
-                    badgeTone: systemRAMGB >= 24 ? .positive : .neutral,
+                    badgeText: StartupVisionPromptPolicy.dualTurboNote(systemRAMGB: systemRAMGB),
+                    badgeTone: StartupVisionPromptPolicy.fitsDualTurbo(systemRAMGB: systemRAMGB) ? .positive : .neutral,
                     specText: "\(LocalVisionModelPreset.gemma4E2B.shortName) + \(LocalVisionModelPreset.qwen3VL4B.shortName) · \(dualTurboSizeLabel)",
                     description: "A small model for quick screen checks plus a larger one for finding controls.",
                     isSelected: selectedProfile == .dualTurbo,

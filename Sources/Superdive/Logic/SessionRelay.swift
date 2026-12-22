@@ -122,8 +122,6 @@ struct SessionRelay {
 /// It starts with "Task:", which no Grammar command starts with, so "type …" in the original is never typed literally
 /// with the correction appended.
 enum Correction {
-    /// At most this many done steps are listed, the newest ones.
-    static let doneLimit = TaskCorrection.doneLimit
 
     static func request(original: String, corrections: [String], done: [String] = []) -> String {
         TaskCorrection.request(original: original, corrections: corrections, done: done)

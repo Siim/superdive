@@ -146,16 +146,6 @@ public struct TranscriptLog: Sendable {
         return result
     }
 
-    static func age(_ duration: Duration) -> String {
-        let seconds = max(0, Int(duration.components.seconds))
-        if seconds < 60 {
-            return "\(seconds)s ago"
-        }
-        let minutes = seconds / 60
-        let remainder = seconds % 60
-        return remainder < 10 ? "\(minutes)m0\(remainder)s ago" : "\(minutes)m\(remainder)s ago"
-    }
-
     private static func flattenWhitespace(_ text: String) -> String {
         guard !text.isEmpty else { return "" }
         var needsNormalization = false

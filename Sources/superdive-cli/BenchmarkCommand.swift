@@ -510,12 +510,12 @@ private extension BenchmarkCommand {
             consume(box?.centerX ?? 0)
         })
 
-        // 9. OCRMatch.match + compactSummary over realistic ScreenTextLine set
+        // 9. OCRMatch.match over realistic ScreenTextLine set
         let syntheticLines = fixture.buttons.map { button in
             ScreenTextLine(text: button.label, frame: button.frame, confidence: 0.98)
         }
         samples.append(PerformanceBenchmark.measure(
-            name: "OCRMatch.match (7 targets) + compactSummary",
+            name: "OCRMatch.match (7 targets)",
             category: "Core / OCR",
             warmup: warmup,
             iterations: fastIters * 2
@@ -526,8 +526,7 @@ private extension BenchmarkCommand {
                     matched += 1
                 }
             }
-            let summary = OCRMatch.compactSummary(of: syntheticLines, in: displayFrame, maxLines: 40)
-            consume((matched, summary.utf8.count))
+            consume(matched)
         })
 
         // 10. PCMChunker + AudioLevel.rms (160 ms of 16 kHz mono Int16 PCM = 4 chunks)

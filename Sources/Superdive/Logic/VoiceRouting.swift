@@ -248,14 +248,6 @@ enum VoiceRouting {
         !sameApp || reviewHeld || reviewWaiting
     }
 
-    /// Whether a task that ended with `outcome` (nil: it never ran) ended by itself, finished or failed, so a sentence
-    /// just after it may carry it on. A stopped task (Stop, Escape twice, a declined review) was ended by the user.
-    static func endedOnItsOwn(_ outcome: Outcome?, stopping: Bool) -> Bool {
-        if stopping { return false }
-        if case .stopped? = outcome { return false }
-        return true
-    }
-
     /// Whether a task that ended with `outcome` can be carried on cleanly as `.continueLast`: only a task that finished
     /// cleanly (`.done`, never `.failed`, `.stopped`, `nil`, or user-stopped), since failed or stopped runs have no warm
     /// Brain session to carry on and should let the next command run fresh on the Grammar/Router fast path.
@@ -660,7 +652,7 @@ struct SpokenInput: Equatable {
     }
 
     /// `stopped`: the user ended it (Stop, Escape twice, a declined review), so nothing carries it on
-    /// (`VoiceRouting.endedOnItsOwn`).
+    /// (`VoiceRouting.canContinue`).
     mutating func taskEnded(at now: ContinuousClock.Instant, stopped: Bool) {
         lastTask = (now, stopped)
     }

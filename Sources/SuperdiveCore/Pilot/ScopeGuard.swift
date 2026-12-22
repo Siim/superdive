@@ -543,8 +543,8 @@ public enum ScopeGuard {
             if scope.namedSensitiveApps.contains(canonical) { return nil }
             // A task that started inside this sensitive app (and isn't a read-only request) stays in its own app.
             if !scope.isReadOnly, let initialID,
-               SafetyRules.matchesBundleOrHelper(bundleID, base: initialID)
-                || SafetyRules.matchesBundleOrHelper(initialID, base: bundleID) {
+               AppClass.isBundleID(bundleID, within: initialID)
+                || AppClass.isBundleID(initialID, within: bundleID) {
                 return nil
             }
             let displayName = app?.bundleID == bundleID ? (app?.name ?? canonical) : canonical

@@ -386,11 +386,6 @@ public struct SoundTriggerEngine: Sendable {
         lastFired = lastFired.filter { validIDs.contains($0.key) }
     }
 
-    /// Clears recorded per-rule cooldown timestamps.
-    public mutating func resetCooldowns() {
-        lastFired.removeAll()
-    }
-
     /// Evaluates one classified sound against the configured standing rules.
     public mutating func evaluate(
         sound: SoundKind,
@@ -462,13 +457,6 @@ public enum StandingRuleCommand: Sendable, Equatable {
     case list
     case remove(sound: SoundKind, appFilter: String?)
     case removeAll
-
-    /// Builds a `StandingRule` when this command is `.add`.
-    public func makeRule(id: UUID = UUID(), minConfidence: Double = StandingRule.defaultMinConfidence) -> StandingRule? {
-        guard case .add(let sound, let command, let appFilter) = self else { return nil }
-        return StandingRule(id: id, sound: sound, command: command, appFilter: appFilter,
-                            isEnabled: true, minConfidence: minConfidence)
-    }
 }
 
 /// Deterministic parser and state applier for standing sound-rule commands such as:

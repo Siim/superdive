@@ -561,10 +561,6 @@ public actor MemoryStore: MemoryStoring {
         return String(collapsed.prefix(maxFactCharacters - 1)).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    static func canonicalKey(_ fact: String) -> String {
-        canonicalKey(fromLowercased: fact.lowercased())
-    }
-
     private static func canonicalKey(fromLowercased lower: String) -> String {
         guard !lower.isEmpty else { return "" }
         // Fast-path: printable ASCII without leading/trailing/repeated spaces or trailing sentence punctuation.

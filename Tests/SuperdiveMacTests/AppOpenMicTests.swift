@@ -243,18 +243,12 @@ import SuperdiveCore
         #expect(request(running: false, review: true) == .newTask)
     }
 
-    @Test func onlyATaskThatEndedByItselfIsCarriedOn() {
-        #expect(VoiceRouting.endedOnItsOwn(.done("Done."), stopping: false))
-        #expect(VoiceRouting.endedOnItsOwn(.failed("No such app."), stopping: false))
-        #expect(!VoiceRouting.endedOnItsOwn(.stopped("Stopped. Nothing sent."), stopping: false),
-                "a declined review stops the run: the user ended it")
-        #expect(!VoiceRouting.endedOnItsOwn(.done("Done."), stopping: true), "Stop")
-        #expect(!VoiceRouting.endedOnItsOwn(nil, stopping: true))
+    @Test func aDeclinedSendDoesNotRunAgain() {
         var spoken = SpokenInput()
         let start = ContinuousClock.now
-        spoken.taskEnded(at: start, stopped: !VoiceRouting.endedOnItsOwn(.stopped("Stopped."), stopping: false))
-        #expect(!spoken.continues("and then we'll go over the numbers", wasCorrection: false, at: start + .seconds(2)),
-                "a declined send doesn't run again")
+        // A declined review stops the run: the user ended it. Which others can be carried on: `AppSpokenRouterTests`.
+        spoken.taskEnded(at: start, stopped: !VoiceRouting.canContinue(after: .stopped("Stopped."), stopping: false))
+        #expect(!spoken.continues("and then we'll go over the numbers", wasCorrection: false, at: start + .seconds(2)))
     }
 
     @Test func pushToTalkRunsWhatWasSaid() {

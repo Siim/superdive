@@ -216,36 +216,7 @@ public enum EyesGeometry {
             : PixelSize(width: shortEven, height: longEven)
     }
 
-    // MARK: - Point <-> Pixel mapping
-
-    /// Maps a point in global CoreGraphics coordinates (origin top-left of main display, y down)
-    /// into continuous pixel coordinates `[0, pixelSize.width] × [0, pixelSize.height]`.
-    public static func pointToPixel(
-        _ point: CGPoint,
-        displayFrame: CGRect,
-        pixelSize: CGSize
-    ) -> CGPoint {
-        guard displayFrame.width > 0, displayFrame.height > 0 else { return .zero }
-        let nx = (point.x - displayFrame.minX) / displayFrame.width
-        let ny = (point.y - displayFrame.minY) / displayFrame.height
-        return CGPoint(x: nx * pixelSize.width, y: ny * pixelSize.height)
-    }
-
-    /// Maps a continuous pixel coordinate `[0, pixelSize.width] × [0, pixelSize.height]`
-    /// back into global CoreGraphics points on `displayFrame`.
-    public static func pixelToPoint(
-        _ pixel: CGPoint,
-        displayFrame: CGRect,
-        pixelSize: CGSize
-    ) -> CGPoint {
-        guard pixelSize.width > 0, pixelSize.height > 0 else { return displayFrame.origin }
-        let nx = pixel.x / pixelSize.width
-        let ny = pixel.y / pixelSize.height
-        return CGPoint(
-            x: displayFrame.minX + nx * displayFrame.width,
-            y: displayFrame.minY + ny * displayFrame.height
-        )
-    }
+    // MARK: - Points <-> pixels
 
     /// Maps a rectangle in global CoreGraphics points into continuous buffer pixel coordinates.
     public static func rectToPixels(
@@ -479,18 +450,6 @@ public enum EyesGeometry {
         return ordered.first(where: { Int($0.id) == target })
     }
 
-    /// Resolves an integer display selector (`target`: 1-based `DisplayInfo.index`, or raw `DisplayInfo.id` fallback).
-    public static func resolveDisplay(
-        target: Int,
-        in displays: [DisplayInfo]
-    ) -> DisplayInfo? {
-        guard target > 0, !displays.isEmpty else { return nil }
-        if let byIndex = displays.first(where: { $0.index == target }) {
-            return byIndex
-        }
-        return displays.first(where: { Int($0.id) == target })
-    }
-
     /// Picks the display overlapping most of `rect` (global CG points), breaking ties by centre containment.
     public static func displayHolding(
         rect: CGRect,
@@ -519,44 +478,6 @@ public enum EyesGeometry {
             return bestDisplay
         }
         return displays.first(where: { $0.frame.contains(center) })
-    }
-
-    /// Picks the `DisplayInfo` overlapping most of `rect` (global CG points), breaking ties by centre containment.
-    public static func displayHolding(
-        rect: CGRect,
-        in displays: [DisplayInfo]
-    ) -> DisplayInfo? {
-        guard !displays.isEmpty else { return nil }
-        let standardized = rect.standardized
-        let center = CGPoint(x: standardized.midX, y: standardized.midY)
-
-        var bestDisplay: DisplayInfo?
-        var bestArea: CGFloat = 0
-
-        for display in displays {
-            let overlap = display.frame.intersection(standardized)
-            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
-            let area = overlap.width * overlap.height
-            if area > bestArea {
-                bestArea = area
-                bestDisplay = display
-            } else if area == bestArea, area > 0, display.frame.contains(center) {
-                bestDisplay = display
-            }
-        }
-
-        if let bestDisplay {
-            return bestDisplay
-        }
-        return displays.first(where: { $0.frame.contains(center) })
-    }
-
-    /// Picks the `DisplayInfo` containing `point` (global CG points), or nil when outside every display.
-    public static func displayContaining(
-        point: CGPoint,
-        in displays: [DisplayInfo]
-    ) -> DisplayInfo? {
-        displays.first(where: { $0.frame.contains(point) })
     }
 
     /// Picks the display holding the topmost normal-layer on-screen window of `frontmostPID`, ignoring `ownPID`.

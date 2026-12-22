@@ -10,8 +10,6 @@ public enum ScribeCodec {
     /// them, but they keep one long name from using up the shared budget.
     public static let maxKeytermLength = 50
     public static let maxKeytermWords = 5
-    /// Characters Scribe refuses inside a keyterm.
-    static let forbiddenKeytermCharacters = Set("<>{}[]\\")
     /// Trailing parenthetical release-channel tags stripped from app names for speech recognition keyterms.
     private static let channelSuffixWords: Set<String> = [
         "nightly", "beta", "canary", "preview", "dev", "alpha", "insiders", "insider", "staging",
@@ -440,10 +438,6 @@ public enum ScribeCodec {
     /// malformed text, so a protocol addition never breaks a session.
     public static func decode(_ text: String) -> TranscriptEvent? {
         decodePayload(text)?.event
-    }
-
-    public static func decode(_ data: Data) -> TranscriptEvent? {
-        decodePayload(data)?.event
     }
 
     /// Every event in one server message: a partial transcript with a `turn_probability` is `.partial` then `.turn`.

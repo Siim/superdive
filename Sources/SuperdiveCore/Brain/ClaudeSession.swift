@@ -772,12 +772,6 @@ public actor ClaudeSession: BrainSession {
         if let error { continuation.finish(throwing: error) } else { continuation.finish() }
     }
 
-    /// Parses a complete Claude `usage` dictionary (`input_tokens`, `cache_read_input_tokens`,
-    /// `cache_creation_input_tokens`, `output_tokens`).
-    static func parseUsage(_ object: [String: Any]?) -> BrainUsage? {
-        mergeUsage(nil, with: object)
-    }
-
     /// Merges a Claude stream or result `usage` object into an earlier partial reading (`message_start` carries
     /// input/cache counts; `message_delta` carries updated `output_tokens`).
     static func mergeUsage(_ existing: BrainUsage?, with object: [String: Any]?) -> BrainUsage? {

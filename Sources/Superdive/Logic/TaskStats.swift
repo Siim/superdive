@@ -69,10 +69,6 @@ struct TaskStats: Equatable, Sendable {
                           cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens)
     }
 
-    mutating func receive(_ event: PilotEvent, at now: ContinuousClock.Instant) {
-        _ = receive(event, now: { now })
-    }
-
     /// Folds `event`, lazily reading `now` only when a stopwatch starts or stops. Returns `true` iff any visible stat
     /// changed so callers (such as `HUDModel`) can avoid invalidating SwiftUI views on stopwatch-only or no-op updates.
     @discardableResult
@@ -134,117 +130,6 @@ struct TaskStats: Equatable, Sendable {
             return next != previous
         default:
             return false
-        }
-    }
-
-    // MARK: Fast formatting helpers
-
-    private static let emptyDecisionLine = "obs – jev – act – ms"
-
-    /// Integer milliseconds truncated toward zero, matching `HUDCopy.milliseconds`.
-    static func milliseconds(_ duration: Duration) -> Int {
-        let parts = duration.components
-        return Int(parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000)
-    }
-
-    /// Formats a non-negative `Duration` as tenths of a second (e.g. `"2.4s"`) using integer arithmetic, without
-    /// `String(format:)`.
-    static func formatDurationSeconds(_ duration: Duration) -> String {
-        guard duration > .zero else { return "0.0s" }
-        let parts = duration.components
-        let tenthAtto: Int64 = 100_000_000_000_000_000
-        let halfTenth: Int64 = 50_000_000_000_000_000
-        var tenths = parts.seconds * 10 + parts.attoseconds / tenthAtto
-        let remainder = parts.attoseconds % tenthAtto
-        if remainder > halfTenth || (remainder == halfTenth && (tenths & 1) == 1) {
-            tenths += 1
-        }
-        var out = String()
-        out.reserveCapacity(8)
-        out.append(String(tenths / 10))
-        out.append(".")
-        out.append(String(tenths % 10))
-        out.append("s")
-        return out
-    }
-
-    /// Formats `timing` directly into a single pre-reserved buffer without intermediate stage arrays.
-    static func formatTiming(_ timing: Timing) -> String {
-        var out = String()
-        out.reserveCapacity(40)
-        appendTiming(timing, to: &out)
-        return out
-    }
-
-    /// First debug-strip row (e.g. `"#3 click · obs 42 jev 286 act 18 ms"`), built without intermediate arrays.
-    var decisionSummary: String {
-        guard let last = decision else { return Self.emptyDecisionLine }
-        var out = String()
-        out.reserveCapacity(56)
-        out.append("#")
-        out.append(String(decisions))
-        out.append(" ")
-        out.append(last.kind.rawValue)
-        out.append(" · ")
-        Self.appendTiming(last, to: &out)
-        return out
-    }
-
-    /// Second debug-strip row (e.g. `"brain 3140 · step 812 ms"`), built into a single pre-reserved buffer.
-    var waitsSummary: String {
-        var out = String()
-        out.reserveCapacity(32)
-        out.append("brain ")
-        if let brain {
-            out.append(String(Self.milliseconds(brain)))
-        } else {
-            out.append("–")
-        }
-        out.append(" · step ")
-        if let step {
-            out.append(String(Self.milliseconds(step)))
-        } else {
-            out.append("–")
-        }
-        out.append(" ms")
-        return out
-    }
-
-    private static func appendTiming(_ timing: Timing, to out: inout String) {
-        if timing.kind == .brain {
-            if timing.carriedSession == true { out.append("warm ") }
-            out.append("first ")
-            if let first = timing.firstStep {
-                out.append(String(milliseconds(first)))
-            } else {
-                out.append("–")
-            }
-            out.append(" end ")
-            if let turn = timing.turn {
-                out.append(String(milliseconds(turn)))
-            } else {
-                out.append("–")
-            }
-            out.append(" ms")
-            return
-        }
-        var wroteStage = false
-        func appendStage(_ label: String, _ duration: Duration) {
-            guard duration > .zero else { return }
-            if wroteStage { out.append(" ") }
-            wroteStage = true
-            out.append(label)
-            out.append(" ")
-            out.append(String(milliseconds(duration)))
-        }
-        appendStage("obs", timing.observe)
-        appendStage("jev", timing.reflex)
-        appendStage("hit", timing.ground)
-        appendStage("act", timing.act)
-        if wroteStage {
-            out.append(" ms")
-        } else {
-            out.append("0 ms")
         }
     }
 }

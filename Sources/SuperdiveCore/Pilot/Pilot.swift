@@ -2149,11 +2149,6 @@ public actor Pilot {
         return Recipe(key: run.key, app: appKey, steps: keptSteps)
     }
 
-    /// Forgets every recipe ("forget everything", or reuse turned off).
-    public func forgetRecipes() async {
-        await ports.recipes?.removeAll()
-    }
-
     /// The scroll "again", "a bit more" or "back a bit" asks for: only just after one, with nothing done in between.
     public func scrollAgain(_ request: String) -> Command? {
         guard let lastScroll, lastScroll.at.duration(to: now()) < ScrollAmount.againWindow else { return nil }

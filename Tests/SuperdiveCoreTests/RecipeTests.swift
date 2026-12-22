@@ -64,7 +64,6 @@ import Testing
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 
         let reopened = RecipeStore(fileURL: url)
-        await reopened.preload()
         #expect(await reopened.recipe(key: "open mail", app: "com.apple.mail")?.steps == recipe.steps)
         #expect(await reopened.recipe(key: "open mail", app: "com.apple.Notes") == nil)
         await reopened.noteUse(key: "open mail", app: "com.apple.mail")

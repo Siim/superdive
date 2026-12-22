@@ -85,12 +85,13 @@ import Testing
 
     // MARK: Names
 
-    @Test func namesIncludeTheNameBeforeTheStateAndTheIdentifier() {
-        #expect(LabelMatch.names(label: "Wi‑Fi, connected, 3 bars", identifier: "com.apple.menuextra.wifi")
-            == ["Wi‑Fi, connected, 3 bars", "Wi‑Fi", "Wi-Fi"])
-        #expect(LabelMatch.names(label: "  ", identifier: nil) == [])
-        #expect(LabelMatch.names(label: "Apple", identifier: nil) == ["Apple"])
-        #expect(LabelMatch.names(label: nil, identifier: "com.apple.menuextra.now-playing") == ["Now Playing"])
+    @Test func aControlGoesByItsNameBeforeTheStateAndByItsIdentifier() {
+        // The whole label is worth 1, a part of it or the identifier 0.95.
+        #expect(LabelMatch("Apple").score(label: "Apple") == 1)
+        #expect(LabelMatch("Wi-Fi").score(label: "Wi‑Fi, connected, 3 bars", identifier: "com.apple.menuextra.wifi") == 0.95)
+        #expect(LabelMatch("Wi-Fi").score(label: "Wi‑Fi, connected, 3 bars") == 0.95)
+        #expect(LabelMatch("Now Playing").score(label: nil, identifier: "com.apple.menuextra.now-playing") == 0.95)
+        #expect(LabelMatch("Apple").score(label: "  ") == 0)
     }
 
     @Test func identifierNames() {

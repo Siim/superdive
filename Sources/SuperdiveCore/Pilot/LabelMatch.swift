@@ -563,40 +563,6 @@ public struct LabelMatch: Sendable, Equatable {
         return Substring(scalars[start..<last])
     }
 
-    /// Names a control goes by: its label, the part of the label before the first comma (status items put their
-    /// state after it), the label with trailing parentheticals, shortcuts or badge counts stripped ("Send (⌘↩)",
-    /// "Comments (3)", "New Thread · ⌘N", "Toggle sidebar ⌘B"), and for Apple menu extras the name in the identifier
-    /// ("com.apple.menuextra.wifi" → "wifi").
-    public static func names(label: String?, identifier: String?) -> [String] {
-        var result: [String] = []
-        result.reserveCapacity(4)
-        if let label, !label.isEmpty {
-            let whole = trimWhitespace(label[...])
-            if !whole.isEmpty {
-                let wholeString = String(whole)
-                result.append(wholeString)
-                if let comma = whole.firstIndex(of: ",") {
-                    let first = trimWhitespace(whole[..<comma])
-                    if !first.isEmpty {
-                        if first != whole {
-                            result.append(String(first))
-                        }
-                        if let strippedFirst = stripTrailingHintsSlice(first) {
-                            let s = String(strippedFirst)
-                            if !result.contains(s) { result.append(s) }
-                        }
-                    }
-                }
-                if let stripped = stripTrailingHintsSlice(whole) {
-                    let s = String(stripped)
-                    if !result.contains(s) { result.append(s) }
-                }
-            }
-        }
-        if let name = identifierName(identifier) { result.append(name) }
-        return result
-    }
-
     /// Strips trailing parenthetical annotations ("Send (⌘↩)", "Comments (3)"), separator-delimited shortcuts or
     /// badge counts ("New Thread · ⌘N", "Comments · 3"), and bare trailing macOS key-glyph shortcuts
     /// ("Toggle sidebar ⌘B", "Send ⌘↩"). Returns `nil` when nothing is stripped or nothing remains.
@@ -1018,12 +984,6 @@ public struct LabelMatch: Sendable, Equatable {
 
     /// Removes dashes between two letters, so "Wi-Fi", "Wi‑Fi" (U+2011) and "e-mail" become one word.
     /// Dashes next to digits or spaces stay: "the - key" still names the minus key.
-    static func joinHyphens(_ text: String) -> String {
-        guard containsPotentialHyphenDash(text[...]) else { return text }
-        let (joined, changed) = joinHyphensWithFlag(text[...])
-        return changed ? joined : text
-    }
-
     private static func joinHyphensWithFlag(_ text: Substring) -> (String, Bool) {
         var result = ""
         var prevIsLetter = false
