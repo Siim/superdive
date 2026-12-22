@@ -858,15 +858,8 @@ import Testing
             let app: NSRunningApplication
         }
 
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        guard let sampleApp = NSWorkspace.shared.runningApplications.first(where: {
-            $0.processIdentifier > 0 && $0.processIdentifier != frontPID && $0.activationPolicy != .regular
-        }) ?? NSWorkspace.shared.runningApplications.first(where: {
-            $0.processIdentifier > 0 && $0.processIdentifier != frontPID
-        }) else {
-            return
-        }
-        let activation = SendableActivation(center: NotificationCenter(), app: sampleApp)
+        // The test's own process never comes to the front, not even when nudged, so only the notification can end the wait.
+        let activation = SendableActivation(center: NotificationCenter(), app: .current)
         let targetPID = activation.app.processIdentifier
         let poster = CapturingPoster(start: .zero)
         let hands = CGEventHands(
@@ -893,8 +886,8 @@ import Testing
         defer { notifier.cancel() }
 
         // The timeout is far past anything a busy machine adds, so waking early can only be the notification.
-        try await hands.waitUntilFrontmost(pid: targetPID, timeout: .seconds(60))
+        try await hands.waitUntilFrontmost(pid: targetPID, timeout: Starved.patience * 2)
         let elapsed = started.duration(to: .now)
-        #expect(elapsed < .seconds(30), "woke on workspace activation notification instead of timing out (\(elapsed))")
+        #expect(elapsed < Starved.patience, "woke on workspace activation notification instead of timing out (\(elapsed))")
     }
 }
