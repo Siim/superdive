@@ -805,8 +805,10 @@ public actor Pilot {
     /// - Requires active screen capture (`brainObservation`): without a frame it plans nothing and never acts.
     /// - Only non-risky leading `open_app` steps (`SpeculationPrefix.isSideEffectFree`) may run before commit, and
     ///   never over a sensitive app, system prompt, or secure input. Nothing that clicks, types, presses keys,
-    ///   scrolls, drags, points, waits, says, or is risky ever runs before commit. It emits no events and never asks
-    ///   the Guard before commit.
+    ///   scrolls, drags, points, waits, says, or is risky ever runs before commit. The pointer may glide to a safe
+    ///   control the words name (`preLocateAndGlide`). It emits no events and never asks the Guard before commit.
+    /// - With background mode on it only plans (`actsAhead`): no app comes to the front and the pointer stays the
+    ///   user's, as the finished request may well run behind their windows.
     /// - A newer partial that extends the current prefix preserves already-completed leading steps; one that
     ///   contradicts or diverges from it drops the previous speculation immediately.
     /// - `run` adopts the speculation on an exact match or a non-contradicting prefix extension (continuing the Brain
@@ -884,7 +886,7 @@ public actor Pilot {
         // Grammar-recognized prefix: only side-effect-free commands (`open_app`) act ahead, without opening a Brain.
         if let command = Grammar.parse(trimmed, apps: apps) {
             let step = command.step
-            guard SpeculationPrefix.isSideEffectFree(step) else { return }
+            guard SpeculationPrefix.isSideEffectFree(step), actsAhead else { return }
             // Speculative execution requires active screen capture.
             guard let (observation, place) = try? await brainObservation(after: nil, detail: .glance) else { return }
             guard !superseded() else { return }
@@ -936,7 +938,7 @@ public actor Pilot {
             let alreadyOpened = carriedOver.contains {
                 $0.step.kind == .openApp && Self.sameApp($0.step.app ?? "", leadingApp)
             }
-            if !alreadyOpened {
+            if !alreadyOpened, actsAhead {
                 // Speculative execution requires active screen capture.
                 guard let observation = try? await ports.eyes.observe(after: nil, detail: .glance) else { return }
                 guard !superseded() else { return }
@@ -1275,7 +1277,7 @@ public actor Pilot {
     private func glideSpeculativePointerIfAllowed(to point: CGPoint, in displayFrame: CGRect, generation: Int) async {
         guard generation == speculationGeneration, current == nil, !taskRunning, !paused, !Task.isCancelled else { return }
         guard displayFrame.contains(point) else { return }
-        guard ports.canMovePointerSpeculatively?() ?? true else { return }
+        guard actsAhead, ports.canMovePointerSpeculatively?() ?? true else { return }
         if let last = lastSpeculativePointerPoint, hypot(last.x - point.x, last.y - point.y) <= 8 {
             return
         }
@@ -1327,9 +1329,13 @@ public actor Pilot {
         }
     }
 
+    /// Whether a half-said request may already open an app or move the pointer. Not with background mode on: which app
+    /// it runs in, and whether that is behind the user's windows, is only decided on the whole sentence.
+    private var actsAhead: Bool { !settings.backgroundMode }
+
     /// Whether `step` may execute speculatively right now without asking the Guard or touching sensitive UI.
     private func canExecuteSpeculatively(_ step: Step, front: AppInfo?) -> Bool {
-        guard SpeculationPrefix.isSideEffectFree(step) else { return false }
+        guard actsAhead, SpeculationPrefix.isSideEffectFree(step) else { return false }
         guard !isSensitive(front, owners: []) else { return false }
         guard !SafetyRules.isSystemPrompt([front?.bundleID]) else { return false }
         guard !ports.accessibility.isSecureInputActive() else { return false }

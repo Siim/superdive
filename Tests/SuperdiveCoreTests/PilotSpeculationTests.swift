@@ -626,6 +626,47 @@ import Testing
         ])
     }
 
+    /// Background mode: half a sentence never brings an app in front or moves the user's pointer. Planning goes on.
+    @Test func withBackgroundModeOnPreparingPlansButNeverOpensAnAppOrMovesThePointer() async {
+        // A whole command, a joiner, and a compound the Brain plans on: each opened the app at once in front.
+        for partial in ["open Numbers", "open Numbers and", "ava Numbers"] {
+            let brain = StreamingBrain([])
+            let rig = PilotRig(reflexes: readyReflexes(), brain: brain) { $0.backgroundMode = true }
+            wireOpenApp(rig)
+            await rig.pilot.prepare(partial)
+            #expect(rig.hands.actions.get().isEmpty, "\(partial)")
+            #expect(brain.opened == 0, "\(partial): nothing for a Brain to plan yet")
+        }
+
+        // The Brain plans ahead, and its own leading open_app waits for the whole sentence too.
+        let brain = StreamingBrain([[
+            .step(Step(kind: .openApp, app: "Numbers")),
+            .step(Step(kind: .click, target: "the Blank template", doneWhen: "blank sheet is open")),
+            .end(reply: "Opened blank sheet."),
+        ]])
+        let rig = PilotRig(reflexes: readyReflexes(), brain: brain) { $0.backgroundMode = true }
+        wireOpenApp(rig)
+        rig.ax.elements.set([button(1, "Blank", CGRect(x: 480, y: 480, width: 40, height: 40))])
+        await speculate(rig, brain, "open Numbers and open a blank sheet")
+        #expect(brain.requests.get().count == 1, "planned while the user speaks")
+        #expect(rig.hands.actions.get().isEmpty)
+        // Without a window to work in behind, the whole sentence runs in front, on that plan.
+        #expect(await rig.run("open Numbers and open a blank sheet") == .done("Opened blank sheet."))
+        #expect(brain.requests.get().count == 1)
+        #expect(rig.hands.actions.get().first == .openApp("Numbers"))
+        #expect(rig.hands.actions.get().count == 2)
+
+        // A control named: found ahead, and the pointer stays where the user has it.
+        let compose = button(1, "Compose", CGRect(x: 200, y: 120, width: 80, height: 32))
+        let click = PilotRig(reflexes: readyReflexes(), brain: StreamingBrain([])) { $0.backgroundMode = true }
+        click.ax.find([compose])
+        await click.pilot.prepare("click Compose")
+        #expect(click.hands.actions.get().isEmpty)
+        #expect(click.ax.labelledCalls.get().count == 1, "still looked up")
+        #expect(await click.run("click Compose") == .done(nil))
+        #expect(click.hands.actions.get() == [.click(at: compose.frame.center, button: .left, count: 1)])
+    }
+
     @Test func midSentencePointerPreGlideRespectsRiskyTargetsSensitiveAppsAndHook() async {
         // 1. Risky target ("click Send") NEVER glides speculatively.
         do {
