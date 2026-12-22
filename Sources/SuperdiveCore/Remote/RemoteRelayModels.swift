@@ -492,17 +492,22 @@ public struct RemotePairingLink: Sendable, Equatable, CustomStringConvertible, C
 
 /// Summary of an action currently waiting for user approval on the paired Mac.
 public struct RemotePendingReview: Codable, Equatable, Sendable {
+    /// Which card this is. The phone sends it back with its answer (`RemoteControlRequest.review`), so the answer never
+    /// lands on a card that took this one's place. Nil from a Mac that doesn't number its cards yet.
+    public var id: String?
     public var summary: String
     public var app: String?
     public var warning: String?
     public var isExplicit: Bool
 
     public init(
+        id: String? = nil,
         summary: String,
         app: String? = nil,
         warning: String? = nil,
         isExplicit: Bool = true
     ) {
+        self.id = id
         self.summary = summary
         self.app = app
         self.warning = warning
@@ -511,6 +516,7 @@ public struct RemotePendingReview: Codable, Equatable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id)
         summary = try container.decode(String.self, forKey: .summary)
         app = try container.decodeIfPresent(String.self, forKey: .app)
         warning = try container.decodeIfPresent(String.self, forKey: .warning)
@@ -665,8 +671,12 @@ public struct RemotePairResponse: Codable, Equatable, Sendable, CustomStringConv
 /// Request body for `POST /api/control`.
 public struct RemoteControlRequest: Codable, Equatable, Sendable {
     public var action: RemoteControlAction
+    /// The card `approve` or `decline` answers: the `RemotePendingReview.id` the phone showed. Without it the Mac takes
+    /// only `decline`.
+    public var review: String?
 
-    public init(action: RemoteControlAction) {
+    public init(action: RemoteControlAction, review: String? = nil) {
         self.action = action
+        self.review = review
     }
 }

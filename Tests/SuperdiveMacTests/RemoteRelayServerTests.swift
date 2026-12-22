@@ -29,7 +29,8 @@ import Testing
     private func makeHandlers(
         allowApproval: LockedBox<Bool> = LockedBox(true),
         recordedCommands: LockedBox<[RemoteCommandRequest]> = LockedBox([]),
-        recordedActions: LockedBox<[RemoteControlAction]> = LockedBox([]),
+        recordedActions: LockedBox<[RemoteControlRequest]> = LockedBox([]),
+        refusal: SuperdiveError? = nil,
         status: RemoteMacStatus? = nil
     ) -> RemoteRelayHandlers {
         let baseStatus = status ?? RemoteMacStatus(
@@ -62,11 +63,12 @@ import Testing
                     status: updated
                 )
             },
-            control: { action in
-                recordedActions.withLock { $0.append(action) }
+            control: { request in
+                recordedActions.withLock { $0.append(request) }
+                if let refusal { throw refusal }
                 var updated = baseStatus
-                updated.state = "action:\(action.rawValue)"
-                if action == .approve || action == .decline {
+                updated.state = "action:\(request.action.rawValue)"
+                if request.action == .approve || request.action == .decline {
                     updated.pendingReview = nil
                 }
                 return updated
@@ -375,7 +377,7 @@ import Testing
     @Test func authenticatedStatusCommandControlApprovalGateAndRevocation() async throws {
         let allowApproval = LockedBox(true)
         let commands = LockedBox<[RemoteCommandRequest]>([])
-        let actions = LockedBox<[RemoteControlAction]>([])
+        let actions = LockedBox<[RemoteControlRequest]>([])
         let store = RemoteRelayTokenStore.inMemory()
         let server = RemoteRelayServer(
             tokenStore: store,
@@ -436,7 +438,7 @@ import Testing
 
         // POST /api/control (.approve) while remote approval is DISABLED -> 403 and handler NOT invoked!
         allowApproval.value = false
-        let approveBody = try RemoteRelayServer.makeJSONEncoder().encode(RemoteControlRequest(action: .approve))
+        let approveBody = try RemoteRelayServer.makeJSONEncoder().encode(RemoteControlRequest(action: .approve, review: "a1-2"))
         let forbiddenApprove = await server.handleRequest(
             RemoteHTTPRequest(method: "POST", path: "/api/control", headers: authHeaders, body: approveBody)
         )
@@ -445,7 +447,7 @@ import Testing
             String(decoding: forbiddenApprove.body, as: UTF8.self)
                 .contains("Approving from the phone is off. Turn it on in Superdive's Settings on your Mac")
         )
-        #expect(actions.value == [.pause])
+        #expect(actions.value == [RemoteControlRequest(action: .pause)])
 
         // POST /api/control (.approve) while remote approval is ENABLED -> 200 and handler invoked!
         allowApproval.value = true
@@ -456,7 +458,7 @@ import Testing
         let approvedStatus = try RemoteRelayServer.makeJSONDecoder().decode(RemoteMacStatus.self, from: allowedApprove.body)
         #expect(approvedStatus.state == "action:approve")
         #expect(approvedStatus.pendingReview == nil)
-        #expect(actions.value == [.pause, .approve])
+        #expect(actions.value == [RemoteControlRequest(action: .pause), RemoteControlRequest(action: .approve, review: "a1-2")])
 
         // Revoke all paired tokens -> previously valid token is immediately rejected with 401!
         try store.revokeAll()
@@ -475,6 +477,30 @@ import Testing
                 RemoteHTTPRequest(method: "POST", path: "/api/control", headers: authHeaders, body: pauseBody)
             ).statusCode == 401
         )
+    }
+
+    /// The phone says "Approved" after any status it gets back, so an answer the Mac didn't take is never one.
+    @Test func anAnswerTheMacDoesNotTakeComesBackAsAConflictInItsOwnWords() async throws {
+        let actions = LockedBox<[RemoteControlRequest]>([])
+        let store = RemoteRelayTokenStore.inMemory()
+        let server = RemoteRelayServer(
+            tokenStore: store,
+            handlers: makeHandlers(recordedActions: actions, refusal: .refused("Your Mac shows another card now.")),
+            machineNameProvider: { "Studio Mac" }
+        )
+        let pairRes = await server.handleRequest(RemoteHTTPRequest(
+            method: "POST", path: "/api/pair",
+            body: try RemoteRelayServer.makeJSONEncoder().encode(
+                RemotePairRequest(token: await server.issuePairingCode(), deviceName: "iPhone"))
+        ))
+        let bearer = try RemoteRelayServer.makeJSONDecoder().decode(RemotePairResponse.self, from: pairRes.body).bearerToken
+        let response = await server.handleRequest(RemoteHTTPRequest(
+            method: "POST", path: "/api/control", headers: ["Authorization": "Bearer \(bearer)"],
+            body: Data(#"{"action":"approve","review":"a1-2"}"#.utf8)
+        ))
+        #expect(response.statusCode == 409 && response.reasonPhrase == "Conflict")
+        #expect(String(decoding: response.body, as: UTF8.self).contains("Your Mac shows another card now."))
+        #expect(actions.value == [RemoteControlRequest(action: .approve, review: "a1-2")])
     }
 
     // MARK: - Live Loopback Socket Integration (NWListener + RemoteRelayClient)

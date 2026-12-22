@@ -16,9 +16,8 @@ import enum SuperdiveCore.PilotState
 import enum SuperdiveCore.ReflexBackend
 import struct SuperdiveCore.RemoteCommandRequest
 import struct SuperdiveCore.RemoteCommandResponse
-import enum SuperdiveCore.RemoteControlAction
+import struct SuperdiveCore.RemoteControlRequest
 import struct SuperdiveCore.RemoteMacStatus
-import struct SuperdiveCore.RemotePendingReview
 import struct SuperdiveCore.RemoteRelaySettings
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.StartupVisionPromptPolicy
@@ -661,9 +660,9 @@ final class AppModel {
                     }
                     return await MainActor.run { self.handleRemoteCommand(request) }
                 },
-                control: { [weak self] action in
+                control: { [weak self] request in
                     guard let self else { return RemoteMacStatus() }
-                    return await MainActor.run { self.handleRemoteControl(action) }
+                    return try await MainActor.run { try self.handleRemoteControl(request) }
                 },
                 allowRemoteApproval: { [weak self] in
                     guard let self else { return false }
@@ -753,21 +752,6 @@ final class AppModel {
         default: nil
         }
 
-        let pendingReview: RemotePendingReview? = hud.review.map { review in
-            let app = review.rows.first(where: { $0.label == "In" })?.value ?? session.reviewPlace?.app
-            let warning = review.rows.first(where: { $0.emphasized })?.value
-            let isExplicit: Bool = switch session.confirmMode {
-            case .explicit: true
-            case .countdown: false
-            }
-            return RemotePendingReview(
-                summary: review.title,
-                app: app,
-                warning: warning,
-                isExplicit: isExplicit
-            )
-        }
-
         return RemoteMacStatus(
             machineName: machineName,
             state: stateLabel,
@@ -775,7 +759,7 @@ final class AppModel {
             activeRequest: session.hasTask ? session.request : nil,
             lastReply: hud.reply,
             lastError: lastError,
-            pendingReview: pendingReview,
+            pendingReview: hud.phoneReview,
             updatedAt: Date(),
             t3CodeConnected: settings.app.t3Code.enabled && T3CodeTokenStore().hasToken
         )
@@ -799,21 +783,8 @@ final class AppModel {
         )
     }
 
-    private func handleRemoteControl(_ action: RemoteControlAction) -> RemoteMacStatus {
-        switch action {
-        case .stop:
-            session.stop()
-        case .pause:
-            session.pause()
-        case .resume:
-            session.resume()
-        case .approve:
-            session.answerConfirm(true)
-        case .decline:
-            session.answerConfirm(false)
-        case .muteVoice:
-            session.stopSpeaking()
-        }
+    private func handleRemoteControl(_ request: RemoteControlRequest) throws -> RemoteMacStatus {
+        try hud.control(fromPhone: request)
         return buildRemoteMacStatus()
     }
 
