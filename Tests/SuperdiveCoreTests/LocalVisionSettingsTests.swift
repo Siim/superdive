@@ -348,11 +348,6 @@ import SuperdiveCore
         #expect(LocalVisionSettings.sanitizedModelDirectoryName(for: LocalVisionModelPreset.qwen3VL4B.id) == "mlx-community--Qwen3-VL-4B-Instruct-4bit")
         #expect(LocalVisionSettings.sanitizedModelDirectoryName(for: LocalVisionModelPreset.uiTars7B.id) == "mlx-community--UI-TARS-1.5-7B-4bit")
 
-        // Forwarding statics on preset & progress return identical results.
-        let sampleID = LocalVisionModelPreset.gemma4E2B.id
-        #expect(LocalVisionModelPreset.sanitizedModelDirectoryName(for: sampleID) == LocalVisionSettings.sanitizedModelDirectoryName(for: sampleID))
-        #expect(LocalVisionModelProgress.sanitizedModelDirectoryName(for: sampleID) == LocalVisionSettings.sanitizedModelDirectoryName(for: sampleID))
-
         let baseDir = URL(fileURLWithPath: "/tmp/superdive-models", isDirectory: true).standardizedFileURL
         let adversarialInputs = [
             "",

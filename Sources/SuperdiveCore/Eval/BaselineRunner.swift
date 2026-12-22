@@ -440,11 +440,8 @@ public enum BaselineRunner {
     }
 
     private static func isSensitive(_ app: AppInfo?, owners: [String?], settings: PilotSettings) -> Bool {
-        let sensitive = Set(settings.sensitiveApps).union(PilotSettings.builtInSensitiveApps)
-        let bundleIDs = ([app?.bundleID, app?.ownerBundleID] + owners).compactMap { $0 }
-        return bundleIDs.contains { id in
-            sensitive.contains { prefix in id == prefix || id.hasPrefix(prefix + ".") }
-        }
+        let sensitive = settings.sensitiveApps + PilotSettings.builtInSensitiveApps
+        return ([app?.bundleID, app?.ownerBundleID] + owners).contains { AppClass.isSensitive($0, in: sensitive) }
     }
 
     private static func runWithDeadline<T: Sendable>(

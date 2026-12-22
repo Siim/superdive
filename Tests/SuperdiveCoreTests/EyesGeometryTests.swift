@@ -61,15 +61,24 @@ import Testing
         #expect(EyesGeometry.encodeSize(sourcePixelSize: portrait, detail: .look, settings: settings) == PixelSize(width: 576, height: 1024))
     }
 
+    // Points go through the rectangles' mapping, the one the app uses.
+    private static func pixel(_ point: CGPoint, displayFrame: CGRect, pixelSize: CGSize) -> CGPoint {
+        EyesGeometry.rectToPixels(CGRect(origin: point, size: .zero), displayFrame: displayFrame, pixelSize: pixelSize).origin
+    }
+
+    private static func point(_ pixel: CGPoint, displayFrame: CGRect, pixelSize: CGSize) -> CGPoint {
+        EyesGeometry.pixelsToRect(CGRect(origin: pixel, size: .zero), displayFrame: displayFrame, pixelSize: pixelSize).origin
+    }
+
     @Test func mapsPointsAndPixelsLinearlyOnRetinaAndNonRetinaAndSecondaryDisplays() {
         // Retina 2x main display (1512x982 pts -> 1568x1018 capture buffer -> 1024x664 look frame)
         let retinaFrame = CGRect(x: 0, y: 0, width: 1512, height: 982)
         let lookPixels = CGSize(width: 1024, height: 664)
         let retinaPt = CGPoint(x: 756, y: 491) // exact centre
-        let retinaPx = EyesGeometry.pointToPixel(retinaPt, displayFrame: retinaFrame, pixelSize: lookPixels)
+        let retinaPx = Self.pixel(retinaPt, displayFrame: retinaFrame, pixelSize: lookPixels)
         #expect(abs(retinaPx.x - 512.0) < 0.001)
         #expect(abs(retinaPx.y - 332.0) < 0.001)
-        let roundTripRetina = EyesGeometry.pixelToPoint(retinaPx, displayFrame: retinaFrame, pixelSize: lookPixels)
+        let roundTripRetina = Self.point(retinaPx, displayFrame: retinaFrame, pixelSize: lookPixels)
         #expect(abs(roundTripRetina.x - retinaPt.x) < 0.001)
         #expect(abs(roundTripRetina.y - retinaPt.y) < 0.001)
 
@@ -77,22 +86,22 @@ import Testing
         let nonRetinaFrame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         let nonRetinaBuf = CGSize(width: 1568, height: 882)
         let pt1x = CGPoint(x: 480, y: 270) // quarter point
-        let px1x = EyesGeometry.pointToPixel(pt1x, displayFrame: nonRetinaFrame, pixelSize: nonRetinaBuf)
+        let px1x = Self.pixel(pt1x, displayFrame: nonRetinaFrame, pixelSize: nonRetinaBuf)
         #expect(abs(px1x.x - 392.0) < 0.001)
         #expect(abs(px1x.y - 220.5) < 0.001)
-        let rt1x = EyesGeometry.pixelToPoint(px1x, displayFrame: nonRetinaFrame, pixelSize: nonRetinaBuf)
+        let rt1x = Self.point(px1x, displayFrame: nonRetinaFrame, pixelSize: nonRetinaBuf)
         #expect(abs(rt1x.x - pt1x.x) < 0.001)
         #expect(abs(rt1x.y - pt1x.y) < 0.001)
 
         // Secondary display positioned to the LEFT and slightly ABOVE main display (negative global origin, y down)
         let secondaryFrame = CGRect(x: -1920, y: -120, width: 1920, height: 1080)
         let secPt = CGPoint(x: -1920, y: -120) // top-left of secondary display
-        let secPx = EyesGeometry.pointToPixel(secPt, displayFrame: secondaryFrame, pixelSize: nonRetinaBuf)
+        let secPx = Self.pixel(secPt, displayFrame: secondaryFrame, pixelSize: nonRetinaBuf)
         #expect(abs(secPx.x - 0.0) < 0.001)
         #expect(abs(secPx.y - 0.0) < 0.001)
 
         let secBottomRight = CGPoint(x: 0, y: 960)
-        let secBRPx = EyesGeometry.pointToPixel(secBottomRight, displayFrame: secondaryFrame, pixelSize: nonRetinaBuf)
+        let secBRPx = Self.pixel(secBottomRight, displayFrame: secondaryFrame, pixelSize: nonRetinaBuf)
         #expect(abs(secBRPx.x - 1568.0) < 0.001)
         #expect(abs(secBRPx.y - 882.0) < 0.001)
 
@@ -125,12 +134,12 @@ import Testing
         #expect(abs(plan.coveredDisplayFrame.midY - smallButton.midY) < 2.0)
 
         // Linear mapping consistency: centre of crop image maps to coveredDisplayFrame centre.
-        let cropCenterPt = EyesGeometry.pixelToPoint(
+        let cropCenterPt = Self.point(
             CGPoint(x: Double(plan.encodedPixelSize.width) / 2.0, y: Double(plan.encodedPixelSize.height) / 2.0),
             displayFrame: plan.coveredDisplayFrame,
             pixelSize: plan.encodedPixelSize.cgSize
         )
-        let fullBufferCenterPt = EyesGeometry.pixelToPoint(
+        let fullBufferCenterPt = Self.point(
             CGPoint(x: plan.sourcePixelRect.midX, y: plan.sourcePixelRect.midY),
             displayFrame: displayFrame,
             pixelSize: bufferSize
@@ -248,8 +257,6 @@ import Testing
         #expect(EyesGeometry.resolveDisplay(target: 0, in: [rightTop, left, primary]) == nil)
         #expect(EyesGeometry.resolveDisplay(target: -2, in: [rightTop, left, primary]) == nil)
         #expect(EyesGeometry.resolveDisplay(target: 99, in: [rightTop, left, primary]) == nil)
-        #expect(EyesGeometry.resolveDisplay(target: 2, in: layout)?.id == 20)
-        #expect(EyesGeometry.resolveDisplay(target: 40, in: layout)?.index == 3)
 
         // Observation.capturedDisplay resolves via isCaptured, then frame.displayID, then frame.displayFrame.
         let frameLeft = Frame(sequence: 1, capturedAt: .now, image: Data(), format: .jpeg,
@@ -308,13 +315,10 @@ import Testing
         #expect(left.frame.contains(refined))
         #expect(Grounding.region(of: CGRect(x: -2400, y: -150, width: 40, height: 20), in: left.frame) == "top left")
 
-        // DisplayInfo hit/overlap queries across mixed positive and negative origins.
-        let layout = EyesGeometry.displayLayout(displays: displays, capturedID: left.id, frontWindowDisplayID: left.id)
-        #expect(EyesGeometry.displayContaining(point: CGPoint(x: -10, y: 0), in: layout)?.id == 2)
-        #expect(EyesGeometry.displayContaining(point: CGPoint(x: 0, y: 0), in: layout)?.id == 1)
-        #expect(EyesGeometry.displayContaining(point: CGPoint(x: 1600, y: -50), in: layout)?.id == 3)
-        #expect(EyesGeometry.displayContaining(point: CGPoint(x: 9999, y: 9999), in: layout) == nil)
-        #expect(EyesGeometry.displayHolding(rect: CGRect(x: -100, y: 100, width: 500, height: 300), in: layout)?.id == 1)
+        // The display that holds most of a rectangle, across positive and negative origins.
+        #expect(EyesGeometry.displayHolding(rect: CGRect(x: -100, y: 100, width: 500, height: 300), in: displays)?.id == 1)
+        #expect(EyesGeometry.displayHolding(rect: CGRect(x: -400, y: 100, width: 500, height: 300), in: displays)?.id == left.id)
+        #expect(EyesGeometry.displayHolding(rect: CGRect(x: 9999, y: 9999, width: 10, height: 10), in: displays) == nil)
     }
 }
 

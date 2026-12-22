@@ -537,11 +537,6 @@ public actor AntigravityBrain: HarnessBrain, UsageReportingBrain {
     static func usage(ofTranscript text: String) -> BrainUsage? { usage(inTranscript: text) }
 
     /// Polls the transcript every `interval` until the reply is done or `deadline` passes.
-    static func pollReply(at url: URL, until deadline: ContinuousClock.Instant, every interval: Duration,
-                          model: String) async throws -> String {
-        try await pollReplyDetailed(at: url, until: deadline, every: interval, model: model).content
-    }
-
     static func pollReplyDetailed(at url: URL, until deadline: ContinuousClock.Instant, every interval: Duration,
                                   model: String) async throws -> (content: String, usage: BrainUsage?) {
         while true {

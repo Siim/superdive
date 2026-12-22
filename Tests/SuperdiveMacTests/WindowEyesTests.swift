@@ -119,8 +119,8 @@ final class MinimizedAnswers: Sendable {
         #expect(observation.frame.pixelSize == CGSize(width: 472, height: 1024))
         // A box in the image maps onto global points by the window's origin: pixel / scale + origin.
         let pixel = CGPoint(x: 236, y: 512)
-        let global = EyesGeometry.pixelToPoint(pixel, displayFrame: observation.frame.displayFrame,
-                                               pixelSize: observation.frame.pixelSize)
+        let global = EyesGeometry.pixelsToRect(CGRect(origin: pixel, size: .zero), displayFrame: observation.frame.displayFrame,
+                                               pixelSize: observation.frame.pixelSize).origin
         #expect(abs(global.x - (163 + 115)) < 0.5 && abs(global.y - (462 + 249)) < 0.5)
         await eyes.stop()
     }

@@ -809,13 +809,6 @@ import Testing
                             direction: .down, doneWhen: "done", risky: false, path: [[0.1, 0.1], [0.2, 0.2]])
             #expect(!SpeculationPrefix.isSideEffectFree(step), "\(kind) must not be side-effect-free")
         }
-
-        let openNumbers = Step(kind: .openApp, app: "Numbers")
-        let clickBlank = Step(kind: .click, target: "Blank")
-        let openNotes = Step(kind: .openApp, app: "Notes")
-        #expect(SpeculationPrefix.leadingSafeSteps(in: [openNumbers, clickBlank, openNotes]) == [openNumbers])
-        #expect(SpeculationPrefix.leadingSafeSteps(in: [clickBlank, openNumbers]) == [])
-        #expect(SpeculationPrefix.leadingSafeSteps(in: [openNumbers, openNotes, clickBlank]) == [openNumbers, openNotes])
     }
 
     @Test func eligiblePartialsIncludeThreeWordPhrasesAndTwoWordOpenAppPrefixes() {

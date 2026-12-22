@@ -189,11 +189,6 @@ public actor RecipeStore: RecipeStoring {
             .appendingPathComponent("recipes.json")
     }
 
-    /// Idempotently pre-loads recipes from disk off the task hot path.
-    public func preload() async {
-        load()
-    }
-
     public func recipe(key: String, app: String) async -> Recipe? {
         load()
         if let exact = index[IndexKey(key: key, app: app)] {

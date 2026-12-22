@@ -1646,7 +1646,7 @@ struct BackgroundHandsLiveTests {
         #expect(session.activations == 0)
     }
 
-    @MainActor @Test func fixtureFocusSentinelCatchesStolenMenuWithin50ms() async throws {
+    @MainActor @Test func fixtureFocusSentinelCatchesStolenMenuWithin100ms() async throws {
         try LiveMac.require()
         let buildDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -1662,21 +1662,26 @@ struct BackgroundHandsLiveTests {
         let app = AppInfo(name: "Superdive Fixture", bundleID: FixtureBundle.bundleID, pid: session.pid)
         let main = TargetWindow(app: app, windowID: session.mainWindow)
         let scoped = ScopedAccessibility(target: main)
-        let hands = BackgroundHands(target: main, accessibility: scoped,
-                                    config: BackgroundHands.Config(sentinelPollInterval: .milliseconds(15)))
+        let hands = BackgroundHands(target: main, accessibility: scoped)
 
         let popup = try #require(await scoped.element(identifier: "fixture.popup"), "the fixture shows no pop-up")
         hands.sentinel.keepWatching(for: .seconds(2))
         defer { hands.sentinel.stopWatching() }
 
         // Open the fixture's pop-up directly through raw AX (BackgroundHands itself refuses AXPopUpButton).
-        let openedAt = ContinuousClock.now
+        session.log.read()
+        let mark = session.log.mark
         _ = await scoped.withLiveElement(popup) { AXUIElementPerformAction($0, AX.press as CFString) }
         let caught = await Starved.eventually(within: .seconds(1)) { hands.isBackgroundEnded }
         #expect(caught, "the pop-up's menu took the keyboard and nobody noticed, or it never took it")
         let theft = try #require(hands.focusTheft)
-        let delay = openedAt.duration(to: theft.detectedAt)
         #expect(theft.cancelSent)
-        #expect(delay < .milliseconds(500), "Sentinel detected menu theft in \(delay)")
+        // From the menu opening, which can be long after the press. The fixture's log has the time since the Mac started.
+        let (opened, _) = try #require(await session.log.wait(after: mark, timeout: .seconds(1)) { $0.name == "menuOpened" })
+        let openedAt = try #require(opened["t"].flatMap(UInt64.init))
+        let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), sinceCaught = theft.detectedAt.duration(to: .now)
+        let delay = Duration.nanoseconds(Int64(uptime) - Int64(openedAt)) - sinceCaught
+        // Two looks 25 ms apart, the reads and the cancel. The fixture's menus close by themselves after 150 ms.
+        #expect(delay > .zero && delay < .milliseconds(100), "caught \(delay) after the menu opened")
     }
 }

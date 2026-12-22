@@ -100,11 +100,20 @@ extension AppClass {
         return category.hasPrefix("public.app-category.") && category.hasSuffix("-games")
     }
 
-    /// Whether `bundleID` is one of `sensitiveApps`, or an app shipped inside one ("com.apple.Passwords.MenuBarExtra"
-    /// under "com.apple.Passwords"), the way the Pilot's sensitive-app gate matches.
+    /// Whether `bundleID` is one of `sensitiveApps`, or an app shipped inside one.
     public static func isSensitive(_ bundleID: String?, in sensitiveApps: [String]) -> Bool {
         guard let bundleID else { return false }
-        return sensitiveApps.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+        return sensitiveApps.contains { isBundleID(bundleID, within: $0) }
+    }
+
+    /// The one rule for the user's lists of apps: `bundleID` is `entry`, or an app shipped inside it
+    /// ("com.apple.Passwords.MenuBarExtra" under "com.apple.Passwords"). In any case, as macOS has it, and with the spaces
+    /// around what somebody typed left out.
+    static func isBundleID(_ bundleID: String, within entry: String) -> Bool {
+        func lowered(_ byte: UInt8) -> UInt8 { (0x41...0x5A).contains(byte) ? byte | 0x20 : byte }
+        let id = bundleID.utf8, entry = entry.trimmingCharacters(in: .whitespacesAndNewlines).utf8, dot = UInt8(ascii: ".")
+        guard !entry.isEmpty, entry.count <= id.count, zip(id, entry).allSatisfy({ lowered($0) == lowered($1) }) else { return false }
+        return entry.count == id.count || id.dropFirst(entry.count).first == dot || entry.last == dot
     }
 
     /// The class of an app, strictest first: sensitive (settings), game (category), remote displays and apps with no

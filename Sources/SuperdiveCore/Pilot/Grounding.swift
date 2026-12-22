@@ -945,7 +945,8 @@ extension CGRect {
     public var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
 
-/// Words that mark a control whose action can't be undone, read from the real control's label.
+/// Words that mark a control whose action can't be undone, read from the real control's label. `EstonianControls` has them
+/// in Estonian.
 public enum RiskWords {
     public static let words = ["send", "delete", "remove", "erase", "trash", "pay", "buy", "purchase", "order", "checkout",
                         "post", "publish", "tweet", "submit", "transfer", "confirm", "sign", "share", "reply all",
@@ -969,7 +970,7 @@ public enum RiskWords {
 
     /// Streams lowercased maximal letter runs, matching `lowercased().components(separatedBy: CharacterSet.letters.inverted)`
     /// without intermediate `[String]` allocations on the ASCII path. Returns `true` if `body` returns `true`.
-    private static func forEachLetterToken(in text: String, body: (String) -> Bool) -> Bool {
+    static func forEachLetterToken(in text: String, body: (String) -> Bool) -> Bool {
         let asciiResult: Bool? = text.utf8.withContiguousStorageIfAvailable { buf -> Bool? in
             let n = buf.count
             var orAll: UInt8 = 0
@@ -1017,19 +1018,20 @@ public enum RiskWords {
     public static func isRisky(_ label: String?) -> Bool {
         guard let label, !label.isEmpty else { return false }
         var prev = ""
-        return forEachLetterToken(in: label) { token in
+        let isEnglish = forEachLetterToken(in: label) { token in
             if singleRiskWordSet.contains(token) { return true }
             if !prev.isEmpty && prev.hasSuffix("reply") && token.hasPrefix("all") { return true }
             if !prev.isEmpty && riskPairEnds.contains(token) && riskWordPairs.contains("\(prev) \(token)") { return true }
             prev = token
             return false
         }
+        return isEnglish || !EstonianControls.acts(in: label).isEmpty
     }
 
     /// Whether `label` (a control's label, or a step's description of it) names a control that sends: "the Post button".
     public static func sends(_ label: String?) -> Bool {
         guard let label, !label.isEmpty else { return false }
-        return forEachLetterToken(in: label) { sendWordSet.contains($0) }
+        return forEachLetterToken(in: label) { sendWordSet.contains($0) } || EstonianControls.acts(in: label).contains(where: \.sends)
     }
 
     /// Whether `doneWhen` describes a send/post/publish/submit result ("the message is sent", never "not sent").

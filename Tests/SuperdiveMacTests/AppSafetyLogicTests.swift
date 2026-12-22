@@ -5,7 +5,7 @@ import Synchronization
 import Testing
 @testable import SuperdiveMac
 
-// StopWatch, TalkShortcut and AutoResume come from the AppUIShared*.swift symlinks (Sources/Superdive/Logic).
+// StopWatch and AutoResume come from the AppUIShared*.swift symlinks (Sources/Superdive/Logic).
 
 @Suite struct AppStopControlsTests {
     private let start = ContinuousClock.now
@@ -93,13 +93,6 @@ import Testing
         #expect(stop.contains("confirmMode = .explicit"))
         #expect(stop.contains("hud?.stopCountdown()"))
         for never in ["answer(", "pause()", "takeOver", "gate."] { #expect(!stop.contains(never), "\(never)") }
-    }
-
-    @Test func theTalkShortcutListensThenSendsAndNeverStopsOrDiscards() {
-        #expect(TalkShortcut.action(micLive: false, taskActive: false) == .listen, "a new request")
-        #expect(TalkShortcut.action(micLive: true, taskActive: false) == .send, "the request being dictated goes at once")
-        #expect(TalkShortcut.action(micLive: false, taskActive: true) == .correct, "the task pauses for a correction")
-        #expect(TalkShortcut.action(micLive: true, taskActive: true) == .send, "the correction goes; the task isn't stopped")
     }
 }
 

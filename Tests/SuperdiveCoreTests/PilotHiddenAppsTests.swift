@@ -95,7 +95,7 @@ private struct HiddenRig {
 @Suite struct PilotHiddenAppsTests {
     /// The readers leave a hidden app out themselves. Should one of them slip (it came to the front between two reads, or a
     /// new reader forgot), the Pilot still doesn't pass it on.
-    @Test func whatAHiddenAppShowsNeverReachesAModel() async {
+    @Test func whatAHiddenAppShowsNeverReachesAModel() async throws {
         let rig = HiddenRig(plans: [Plan(reply: "Nothing to do.", steps: [])])
         rig.bringToFront(signalApp)
         rig.ax.windowTitle.set("\(codeWord) family chat")
@@ -110,14 +110,13 @@ private struct HiddenRig {
                                        ownerBundleID: signal.bundleID + ".helper")])
         _ = await rig.pilot.run("say what is here and then say it again")
 
-        let request = rig.brain.requests.get().first
-        #expect(request != nil)
+        let request = try #require(rig.brain.requests.get().first)
         #expect(!rig.sent.contains(codeWord), "\(rig.sent)")
         #expect(!rig.sent.localizedCaseInsensitiveContains("signal"), "\(rig.sent)")
-        #expect(request?.observation?.app?.isHiddenApp == true)
-        let sections = BrainPrompt.screenSections(request?.observation, missing: "none").joined(separator: "\n")
-        #expect(sections.contains("The user hides the app in front from you."))
-        #expect(!sections.localizedCaseInsensitiveContains("signal"))
+        #expect(request.observation?.app?.isHiddenApp == true)
+        let prompt = BrainPrompt.user(for: request, screenshotAttached: true)
+        #expect(prompt.contains("The user hides the app in front from you."))
+        #expect(!prompt.localizedCaseInsensitiveContains("signal"))
         #expect(rig.reflexes.asks.get().allSatisfy { !String(describing: $0).contains(codeWord) })
     }
 
@@ -159,16 +158,16 @@ private struct HiddenRig {
         #expect(!rig.sent.contains("Signal"))
     }
 
-    @Test func anOrdinaryAppInFrontSaysNothingOfHiddenOnes() async {
+    @Test func anOrdinaryAppInFrontSaysNothingOfHiddenOnes() async throws {
         let rig = HiddenRig(plans: [Plan(reply: "Nothing to do.", steps: [])])
         rig.bringToFront(notesApp)
         rig.ax.windowTitle.set("Groceries")
         _ = await rig.pilot.run("say what is here and then say it again")
-        let request = rig.brain.requests.get().first
-        #expect(request?.observation?.window == "Groceries")
-        #expect(request?.observation?.app == notesApp)
-        let sections = BrainPrompt.screenSections(request?.observation, missing: "none").joined()
-        #expect(!sections.contains("hides the app"))
+        let request = try #require(rig.brain.requests.get().first)
+        #expect(request.observation?.window == "Groceries")
+        #expect(request.observation?.app == notesApp)
+        let prompt = BrainPrompt.user(for: request, screenshotAttached: true)
+        #expect(prompt.contains("Front window: Groceries") && !prompt.contains("hides the app"))
         #expect(!rig.sent.contains("Signal"))
     }
 

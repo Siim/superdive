@@ -7,6 +7,10 @@ struct LaterMenuSection: View {
     let openSettings: () -> Void
 
     var body: some View {
+        if later.isElsewhere {
+            Divider()
+            Text(HUDCopy.otherCopyOpen)
+        }
         let watches = later.book.watches, next = later.nextLine, last = later.book.records.first
         if !watches.isEmpty || next != nil || last != nil {
             Divider()

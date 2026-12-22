@@ -97,14 +97,6 @@ enum ShortcutCheck {
         return isFree() ? nil : "\(shortcut.display) is taken by another app."
     }
 
-    /// Nil when `shortcut` can be used. `other` is the other slot's shortcut and `otherName` its name ("Type"),
-    /// `system` what macOS has on (this Mac's list unless given), and `isFree` whether another app holds it (tried
-    /// last, as it registers it briefly).
-    static func problem(_ shortcut: Shortcut, other: Shortcut, otherName: String,
-                        system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
-        problem(shortcut, others: [(other, otherName)], system: system, isFree: isFree)
-    }
-
     /// The check Setup and Settings run for `slot`: the other slots' keys are `preferences`' own.
     static func problem(_ shortcut: Shortcut, slot: Slot, in preferences: AppPreferences,
                         system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
@@ -117,12 +109,5 @@ enum ShortcutCheck {
             [(preferences.talkShortcut, "Talk"), (preferences.typeShortcut, "Type")]
         }
         return problem(shortcut, others: others, system: system, isFree: isFree)
-    }
-
-    /// The check Setup and Settings run for the Talk shortcut (`talk`) or the Type one: the other slots' keys are
-    /// `preferences`' own.
-    static func problem(_ shortcut: Shortcut, talk: Bool, in preferences: AppPreferences,
-                        system: SystemShortcuts = .current(), isFree: () -> Bool) -> String? {
-        problem(shortcut, slot: talk ? .talk : .type, in: preferences, system: system, isFree: isFree)
     }
 }

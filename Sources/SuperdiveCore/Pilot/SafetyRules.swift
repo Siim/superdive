@@ -126,6 +126,7 @@ public enum SafetyRules {
     public static func deletesSelection(label: String?, target: String?) -> Bool {
         hasLetterWord(in: label, matching: deleteSelectionWords)
             || hasLetterWord(in: target, matching: deleteSelectionWords)
+            || EstonianControls.acts(in: label).contains(.delete) || EstonianControls.acts(in: target).contains(.delete)
     }
 
     // MARK: Refusals
@@ -367,10 +368,6 @@ public enum SafetyRules {
     private static let findExecOptions: Set<String> = ["-exec", "-execdir", "-ok", "-okdir"]
 
     /// `find … -delete`, or `-exec rm` (and `-execdir`, `-ok`, `-okdir`) on what it finds.
-    static func findDeletes(_ arguments: [String]) -> Bool {
-        findDeletesSlice(arguments[...])
-    }
-
     private static func findDeletesSlice(_ arguments: ArraySlice<String>) -> Bool {
         var idx = arguments.startIndex
         let end = arguments.endIndex
@@ -388,10 +385,6 @@ public enum SafetyRules {
 
     /// `su` as a command rather than the word or the name: alone, with a command to run (`-c`), or with options and at
     /// most one user name (`su -`, `su -l admin`, `su root`). "Su Lin will join at 5" and "Su - see you at 5" aren't.
-    static func switchesUser(_ arguments: [String]) -> Bool {
-        switchesUserSlice(arguments[...])
-    }
-
     private static func switchesUserSlice(_ arguments: ArraySlice<String>) -> Bool {
         var operand: String?
         var operandCount = 0
@@ -418,10 +411,6 @@ public enum SafetyRules {
 
     /// Whether `arguments` name files as a shell would: an option, or a path, a wildcard, a variable or a file name
     /// with an extension. "Shred the old bank statements." names none.
-    static func namesFiles(_ arguments: [String]) -> Bool {
-        namesFilesSlice(arguments[...])
-    }
-
     private static func namesFilesSlice(_ arguments: ArraySlice<String>) -> Bool {
         arguments.contains { argument in
             if argument.hasPrefix("-") || argument.hasPrefix("~") { return true }
@@ -480,10 +469,6 @@ public enum SafetyRules {
     ]
 
     /// `diskutil eraseDisk …`, `zeroDisk`, `partitionDisk`, `apfs deleteContainer` and the like.
-    static func isDiskWipe(_ arguments: [String]) -> Bool {
-        isDiskWipeSlice(arguments[...])
-    }
-
     private static func isDiskWipeSlice(_ arguments: ArraySlice<String>) -> Bool {
         guard let first = arguments.first else { return false }
         var verb = lowercasedIfNeeded(first)
@@ -669,7 +654,6 @@ public enum SafetyRules {
     ]
 
     /// Words that disqualify a webmail body label.
-    static let webmailBodyDisallowedWords: Set<String> = ["chat", "search", "find", "send", "submit"]
     private static let webmailBodyDisallowedSubstrings: Set<Substring> = ["chat", "search", "find", "send", "submit"]
 
     /// Explicit compose header labels where plain Return confirms a recipient chip or advances rather than sending.
@@ -684,9 +668,6 @@ public enum SafetyRules {
     ]
 
     /// Words that disqualify a compose header label.
-    static let mailComposeHeaderDisallowedWords: Set<String> = [
-        "search", "find", "from", "send", "submit", "chat", "filter", "password",
-    ]
     private static let mailComposeHeaderDisallowedSubstrings: Set<Substring> = [
         "search", "find", "from", "send", "submit", "chat", "filter", "password",
     ]
@@ -732,28 +713,13 @@ public enum SafetyRules {
         }
     }
 
-    @inline(__always)
-    static func matchesBundleOrHelper(_ candidate: String, base: String) -> Bool {
-        let cUTF8 = candidate.utf8
-        let bUTF8 = base.utf8
-        guard cUTF8.count >= bUTF8.count else { return false }
-        var ci = cUTF8.startIndex
-        var bi = bUTF8.startIndex
-        while bi < bUTF8.endIndex {
-            if cUTF8[ci] != bUTF8[bi] { return false }
-            cUTF8.formIndex(after: &ci)
-            bUTF8.formIndex(after: &bi)
-        }
-        return ci == cUTF8.endIndex || cUTF8[ci] == 0x2E // '.'
-    }
-
     /// Whether `owner` is non-nil and belongs to the browser with normalized bundle ID `browserID` (exact match,
     /// `<browserID>.*` helper, or Safari's WebKit helper `com.apple.webkit` / `com.apple.webkit.*`).
     static func belongsToBrowser(_ owner: String?, browserID: String) -> Bool {
         guard let normalized = normalizedBundleID(owner) else { return false }
-        if matchesBundleOrHelper(normalized, base: browserID) { return true }
+        if AppClass.isBundleID(normalized, within: browserID) { return true }
         if (browserID == "com.apple.safari" || browserID == "com.apple.safaritechnologypreview"),
-           matchesBundleOrHelper(normalized, base: "com.apple.webkit") {
+           AppClass.isBundleID(normalized, within: "com.apple.webkit") {
             return true
         }
         return false
@@ -799,13 +765,6 @@ public enum SafetyRules {
     }
 
     /// Whether `label` explicitly names a webmail compose body field (never nil, arbitrary web inputs or chat boxes).
-    static func isWebmailBodyLabel(_ label: String?) -> Bool {
-        guard let label, !label.isEmpty else { return false }
-        let lowered = lowercasedIfNeeded(label)
-        let words = lowered.split(whereSeparator: { !$0.isLetter })
-        return isWebmailBodyWords(words)
-    }
-
     private static func isWebmailBodyWords(_ words: [Substring]) -> Bool {
         guard !words.isEmpty else { return false }
         if words.contains(where: webmailBodyDisallowedSubstrings.contains) { return false }
@@ -816,13 +775,6 @@ public enum SafetyRules {
 
     /// Whether `label` explicitly names an email compose header field (To, Cc, Bcc, Subject, Recipients), excluding
     /// search, find, from, send and submit controls.
-    static func isMailComposeHeaderLabel(_ label: String?) -> Bool {
-        guard let label, !label.isEmpty else { return false }
-        let lowered = lowercasedIfNeeded(label)
-        let words = lowered.split(whereSeparator: { !$0.isLetter })
-        return isMailComposeHeaderWords(words)
-    }
-
     private static func isMailComposeHeaderWords(_ words: [Substring]) -> Bool {
         guard !words.isEmpty else { return false }
         if words.contains(where: mailComposeHeaderDisallowedSubstrings.contains) { return false }
@@ -844,7 +796,7 @@ public enum SafetyRules {
               let browserID = normalizedBundleID(app.bundleID) else { return false }
         if let appOwner = app.ownerBundleID {
             guard let normalizedOwner = normalizedBundleID(appOwner),
-                  matchesBundleOrHelper(normalizedOwner, base: browserID) else { return false }
+                  AppClass.isBundleID(normalizedOwner, within: browserID) else { return false }
         }
         guard isWebmailWindowTitle(windowTitle) else { return false }
         guard belongsToBrowser(fieldOwner, browserID: browserID),
@@ -923,18 +875,21 @@ public enum SafetyRules {
     private static let nonPaymentControlWords: Set<Substring> = [
         "delete", "trash", "remove", "erase", "cancel", "back", "close", "dismiss", "edit", "change", "help",
         "terms", "privacy", "unsubscribe",
+        "kustuta", "eemalda", "tühista", "loobu", "tagasi", "sulge", "katkesta", "muuda", "abi", "tingimused", "privaatsus",
     ]
 
     /// Words for a button that may confirm a payment when on a payment/checkout page.
     private static let paymentConfirmWords: Set<Substring> = [
         "confirm", "submit", "complete", "continue", "order", "finish", "authorize", "proceed", "agree", "accept",
         "send", "go",
+        "kinnita", "kinnitan", "esita", "esitan", "jätka", "jätkan", "edasi", "lõpeta", "nõustu", "nõustun", "vormista", "saada",
     ]
 
     /// Window-title phrases that identify a checkout or payment page (outside mail/messaging apps and code files).
     static let paymentWindowPhrases = [
         "checkout", "check out", "payment", "pay with", "billing", "order summary", "complete purchase",
         "complete your order", "place your order", "stripe checkout", "paypal", "apple pay",
+        "maksmine", "makse", "kassa", "tellimuse vormistamine", "tellimuse kinnitamine", "vormista tellimus",
     ]
 
     private static let paymentWindowMatcher = PhraseMatcher(paymentWindowPhrases)
@@ -945,6 +900,8 @@ public enum SafetyRules {
         "payment method", "payment details", "order summary", "order total", "grand total", "amount due",
         "total due", "balance due", "place order", "complete purchase", "pay now", "pay with", "checkout",
         "check out", "apple pay", "shop pay",
+        "kaardi number", "kaardinumber", "krediitkaart", "deebetkaart", "pangakaart", "turvakood", "makseviis", "maksmisviis", "arveldusaadress",
+        "tellimuse kokkuvõte", "kokku tasuda", "tasuda kokku", "vormista tellimus",
     ]
 
     private static let paymentElementMatcher = PhraseMatcher(paymentElementPhrases)
@@ -952,11 +909,11 @@ public enum SafetyRules {
     /// Labels introducing the total amount to pay (never "subtotal").
     private static let totalCuePhrases = [
         "grand total", "order total", "total due", "amount due", "balance due", "due today", "you pay", "to pay",
-        "total",
+        "total", "kokku", "kogusumma", "tasuda",
     ]
 
     private static let totalCueMatcher = PhraseMatcher(totalCuePhrases)
-    private static let subtotalMatcher = PhraseMatcher(["subtotal", "sub total"])
+    private static let subtotalMatcher = PhraseMatcher(["subtotal", "sub total", "vahesumma"])
 
     private struct PhraseMatcher: Sendable {
         let singleWords: Set<Substring>
@@ -1018,6 +975,7 @@ public enum SafetyRules {
             alnumTokens.append(contentsOf: t.split(whereSeparator: { !$0.isLetter && !$0.isNumber }))
         }
         if paymentControlMatcher.matches(alnumTokens) { return true }
+        if [label, target].contains(where: { EstonianControls.acts(in: $0).contains(where: \.pays) }) { return true }
 
         let hasPrice = (hasLabel && price(inSingle: label!) != nil)
             || (hasTarget && price(inSingle: target!) != nil)
@@ -1082,7 +1040,7 @@ public enum SafetyRules {
         if SendApps.isBrowser(app.name) { return true }
         if let bundleID = normalizedBundleID(app.bundleID) {
             if nonPaymentPageBundleIDs.contains(bundleID) { return false }
-            for base in nonPaymentPageBundleIDs where matchesBundleOrHelper(bundleID, base: base) {
+            for base in nonPaymentPageBundleIDs where AppClass.isBundleID(bundleID, within: base) {
                 return false
             }
             return true
@@ -1153,22 +1111,6 @@ public enum SafetyRules {
         default:
             return false
         }
-    }
-
-    /// Whether `step` is a payment action (either a payment control directly, or a confirming action on a payment page).
-    /// Payment actions are always risky and always require an explicit OK (never a countdown).
-    public static func isPayment(step: Step, label: String?, window: String?, elements: [UIElement] = [],
-                                 app: String? = nil, flagged: Bool = false) -> Bool {
-        let isControlStep: Bool
-        switch step.kind {
-        case .click, .doubleClick, .rightClick, .drag: isControlStep = true
-        default: isControlStep = false
-        }
-        if isControlStep, isPaymentControl(label: label, target: step.target) {
-            return true
-        }
-        guard isPaymentPage(window: window, elements: elements, app: app) else { return false }
-        return mayConfirmPaymentCore(step: step, label: label, flagged: flagged, checkPaymentControl: !isControlStep)
     }
 
     /// Whether `label` introduces a payment total ("Total", "Order total", "Amount due") and NOT a subtotal.
@@ -1377,23 +1319,8 @@ public enum SafetyRules {
     /// Whether `field` is either an Apple Mail or a verified webmail multi-line compose body.
     public static func isMailComposeBody(app: AppInfo?, windowTitle: String?, field: UIElement?,
                                          focusOwner: String?, owners: [String?] = []) -> Bool {
-        guard let field, field.isEnabled, !field.isSecure,
-              mailComposeBodyRoles.contains(field.role),
-              field.subrole != "AXSearchField", field.subrole != "AXSecureTextField" else { return false }
-        let words: [Substring]
-        if let label = field.label, !label.isEmpty {
-            let lowered = lowercasedIfNeeded(label)
-            words = lowered.split(whereSeparator: { !$0.isLetter })
-            if isNonBodyFieldWords(words) { return false }
-        } else {
-            words = []
-        }
-        if isAppleMailContext(app: app, fieldOwner: field.ownerBundleID, focusOwner: focusOwner, owners: owners) {
-            return true
-        }
-        guard field.inWebArea, !words.isEmpty, isWebmailBodyWords(words) else { return false }
-        return isVerifiedWebmailContext(app: app, windowTitle: windowTitle, fieldOwner: field.ownerBundleID,
-                                        focusOwner: focusOwner, owners: owners)
+        isAppleMailComposeBody(app: app, field: field, focusOwner: focusOwner, owners: owners)
+            || isWebmailComposeBody(app: app, windowTitle: windowTitle, field: field, focusOwner: focusOwner, owners: owners)
     }
 
     /// Whether a plain `Return` press (with NO modifiers — never `cmd+return`, `cmd+shift+d`, `shift+return`, etc.) in
@@ -1446,11 +1373,13 @@ public enum SafetyRules {
     /// Whether a control described by `label` (as read) or `target` (as planned, ahead of landmarks and not negated)
     /// sends, posts, submits, shares or transfers content.
     public static func sendsContent(label: String?, target: String?) -> Bool {
+        if EstonianControls.acts(in: label).contains(where: \.sendsContent) { return true }
         if let label, RiskWords.names(label, anyOf: sendControlWords) {
             if !Grounding.negated(Grounding.words(label)) { return true }
         }
         if let target {
             let head = Grounding.head(of: target)
+            if EstonianControls.acts(in: head).contains(where: \.sendsContent) { return true }
             if RiskWords.names(head, anyOf: sendControlWords) && !Grounding.negated(Grounding.words(head)) {
                 return true
             }
@@ -1598,6 +1527,6 @@ enum TypingPace {
     /// Whether the app with `bundleID` is on the user's slow-typing list (a helper inside it counts as that app).
     static func isSlow(_ bundleID: String?, list: [String]) -> Bool {
         guard let bundleID else { return false }
-        return list.contains { SafetyRules.matchesBundleOrHelper(bundleID, base: $0) }
+        return list.contains { AppClass.isBundleID(bundleID, within: $0) }
     }
 }

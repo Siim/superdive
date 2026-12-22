@@ -132,6 +132,11 @@ public struct LaterCopy: Sendable {
         pick("There are \(LaterBook.maxSchedules) schedules already. Delete one in Settings › Later first.",
              "Ajastusi on juba \(LaterBook.maxSchedules). Kustuta mõni enne: Settings › Later.")
     }
+    /// This copy of Superdive leaves schedules and watches to another one that is open (`SoleCopy`).
+    public var elsewhere: String {
+        pick("Another copy of Superdive is open and keeps your schedules and watches. Quit it first, or tell that one.",
+             "Teine Superdive'i koopia on avatud ning hoiab sinu ajastusi ja jälgimisi. Sulge enne see või ütle sellele.")
+    }
     public var notYours: String { pick("Only you can schedule something.", "Ajastada saad ainult sina ise.") }
     public var notSaved: String {
         pick("It couldn't be saved, so it wasn't started. Is the disk full?", "Seda ei saanud salvestada, seega jäi see tegemata. Kas ketas on täis?")

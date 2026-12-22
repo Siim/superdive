@@ -749,11 +749,13 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         }
     }
 
-    @Test func alwaysInFrontAppsStayForeground() async {
+    /// However the user wrote it in Settings: macOS ignores the case of a bundle ID too.
+    @Test(arguments: ["com.apple.calculator", "com.apple.Calculator", " Calculator ", "CALCULATOR", "com.Apple"])
+    func alwaysInFrontAppsStayForeground(entry: String) async {
         let rig = BackgroundRig(
             reflexes: clickAndDoneReflexes(),
             plans: [Plan(reply: "Done.", steps: [Step(kind: .click, target: "the 7 key", doneWhen: "7 shows")])],
-            configure: { $0.alwaysInFrontApps = ["com.apple.calculator"] }
+            configure: { $0.alwaysInFrontApps = [entry] }
         )
         rig.fgAx.elements.set([button(1, "7", CGRect(x: 480, y: 480, width: 40, height: 40))])
 

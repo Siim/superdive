@@ -442,67 +442,16 @@ import Testing
         )
     }
 
-    // MARK: - recommendedProfile & ramRecommendationNote
+    // MARK: - The Dual-Model Turbo card
 
-    @Test func recommendedProfileAlwaysReturnsUnifiedDefault() {
-        for ramGB in [-8, 0, 8, 16, 24, 36, 48, 64, 128, 512] {
-            #expect(StartupVisionPromptPolicy.recommendedProfile(forSystemRAMGB: ramGB) == .unified)
+    @Test func dualTurboIsAGreatFitFrom24GB() {
+        for ramGB in [24, 36, 128] {
+            #expect(StartupVisionPromptPolicy.fitsDualTurbo(systemRAMGB: ramGB))
+            #expect(StartupVisionPromptPolicy.dualTurboNote(systemRAMGB: ramGB) == "Great fit for your \(ramGB) GB Mac")
         }
-    }
-
-    @Test func ramRecommendationNoteCoversUnifiedDualTurboAndCustomBranches() {
-        // Unified: consistent recommended default copy regardless of RAM.
-        for ramGB in [0, 8, 16, 24, 36, 64] {
-            #expect(
-                StartupVisionPromptPolicy.ramRecommendationNote(for: .unified, systemRAMGB: ramGB)
-                    == "Recommended default — fast and light on memory"
-            )
-        }
-
-        // Dual-Model Turbo at and above the 24 GB threshold.
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: 24)
-                == "Great fit for your 24 GB Mac"
-        )
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: 36)
-                == "Great fit for your 36 GB Mac"
-        )
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: 128)
-                == "Great fit for your 128 GB Mac"
-        )
-
-        // Dual-Model Turbo below 24 GB with positive RAM (including 23 GB boundary).
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: 23)
-                == "Best on Macs with 24 GB+ memory (this Mac has 23 GB)"
-        )
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: 16)
-                == "Best on Macs with 24 GB+ memory (this Mac has 16 GB)"
-        )
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: 8)
-                == "Best on Macs with 24 GB+ memory (this Mac has 8 GB)"
-        )
-
-        // Dual-Model Turbo with unknown / non-positive RAM omits nonsensical "0 GB" text.
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: 0)
-                == "Best on Macs with 24 GB+ memory"
-        )
-        #expect(
-            StartupVisionPromptPolicy.ramRecommendationNote(for: .dualTurbo, systemRAMGB: -16)
-                == "Best on Macs with 24 GB+ memory"
-        )
-
-        // Custom profile note.
-        for ramGB in [0, 16, 36] {
-            #expect(
-                StartupVisionPromptPolicy.ramRecommendationNote(for: .custom, systemRAMGB: ramGB)
-                    == "Uses your chosen reflex and grounding models"
-            )
+        for ramGB in [23, 16, 8, 0, -16] {
+            #expect(!StartupVisionPromptPolicy.fitsDualTurbo(systemRAMGB: ramGB))
+            #expect(StartupVisionPromptPolicy.dualTurboNote(systemRAMGB: ramGB) == "Best with 24 GB+ RAM")
         }
     }
 }

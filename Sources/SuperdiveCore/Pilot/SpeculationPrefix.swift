@@ -180,13 +180,6 @@ public enum SpeculationPrefix: Sendable {
         return result
     }
 
-    /// Normalized word tokens of `text`, applying `Grammar.normalize` and trimming edge punctuation per word.
-    public static func tokens(of text: String) -> [String] {
-        let normalized = Grammar.normalize(text)
-        guard !normalized.isEmpty else { return [] }
-        return tokenSlices(of: normalized).map(String.init)
-    }
-
     /// Compares a stable speech `prefix` against a `committed` (or newer partial) transcript.
     public static func relation(prefix: String, committed: String) -> Relation {
         let normalizedPrefix = Grammar.normalize(prefix)
@@ -232,14 +225,6 @@ public enum SpeculationPrefix: Sendable {
               let app = step.app,
               app.contains(where: { !$0.isWhitespace }) else { return false }
         return true
-    }
-
-    /// The contiguous leading steps of `steps` eligible to run before commit.
-    /// Stops at the first ineligible step so nothing ever skips ahead past a click, type, key, scroll, drag, or
-    /// risky step.
-    public static func leadingSafeSteps(in steps: [Step]) -> [Step] {
-        guard let first = steps.first, isSideEffectFree(first) else { return [] }
-        return Array(steps.prefix(while: isSideEffectFree))
     }
 
     /// Whether `partial` is substantial enough to plan ahead: at least 3 words (as before), a 2-word app-opening

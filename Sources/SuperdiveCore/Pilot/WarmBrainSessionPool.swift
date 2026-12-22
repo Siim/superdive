@@ -81,21 +81,6 @@ public final class WarmBrainSessionPool: Sendable {
         }
     }
 
-    /// Whether an unexpired, open warm session matching `key` is currently held, without taking or evicting it.
-    public func matches(_ key: WarmBrainSessionKey) async -> Bool {
-        guard let entry = await liveEntry() else { return false }
-        return Self.keysMatch(entry, with: key)
-    }
-
-    /// The parked session's `taskEffort` if an unexpired, open session matching `brain` and `instructions` is held,
-    /// without taking or evicting it. Sessions with `supportsPerTurnEffort == true` always report `nil`.
-    public func matchingEffort(brain: BrainSessionFingerprint, instructions: String?) async -> String?? {
-        guard let entry = await liveEntry(),
-              entry.key.brain == brain,
-              entry.key.instructions == instructions else { return nil }
-        return .some(entry.supportsPerTurnEffort ? nil : entry.key.taskEffort)
-    }
-
     /// The parked session's effective `taskEffort` and per-turn effort capability if an unexpired, open session matching
     /// `brain` and `instructions` is held, without taking or evicting it.
     public func matchingSession(brain: BrainSessionFingerprint,
@@ -172,11 +157,6 @@ public final class WarmBrainSessionPool: Sendable {
             return nil
         }
         return taken.entry.session
-    }
-
-    /// Closes and discards the parked session if its idle TTL has elapsed or it is no longer open.
-    public func prune() async {
-        _ = await liveEntry()
     }
 
     /// Immediately closes and discards any parked warm session.

@@ -219,6 +219,7 @@ struct ReviewSummary: Equatable, Sendable {
             let phrase = " " + words.joined(separator: " ") + " "
             // Whole words and phrases only, so "unsubscribe" is not "subscribe" and "postcode" is not "post".
             func has(_ candidates: String...) -> Bool { candidates.contains { phrase.contains(" \($0) ") } }
+            let estonian = step.target.flatMap(EstonianControls.act(of:))
             let appName = (app ?? "").lowercased()
             let noun: String? = mailApps.contains(where: appName.contains) ? "email"
                 : messagingApps.contains(where: appName.contains) ? "message" : nil
@@ -227,7 +228,7 @@ struct ReviewSummary: Equatable, Sendable {
             if step.kind == .key, let chord = step.keys.flatMap(KeyChord.init(parsing:)), SafetyRules.deletes(chord) {
                 return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
             }
-            if has("delete", "trash", "remove", "erase") {
+            if has("delete", "trash", "remove", "erase") || estonian == .delete {
                 return Verb(approve: "Delete", progressive: "Deleting", takesRecipient: false, isGeneric: false)
             }
             // Payment controls (Pay, Buy, Place order, Checkout, currency button) or confirming actions on a payment page.
@@ -244,22 +245,22 @@ struct ReviewSummary: Equatable, Sendable {
                 }
                 return Verb(approve: "Send \(noun)", progressive: "Sending", takesRecipient: true, isGeneric: false)
             }
-            if has("send") {
+            if has("send") || estonian == .send {
                 return Verb(approve: noun.map { "Send \($0)" } ?? "Send", progressive: "Sending", takesRecipient: true, isGeneric: false)
             }
-            if has("post", "publish", "tweet", "share") {
+            if has("post", "publish", "tweet", "share") || estonian == .post || estonian == .share {
                 return Verb(approve: "Post", progressive: "Posting", takesRecipient: true, isGeneric: false)
             }
-            if has("submit") {
+            if has("submit") || estonian == .submit {
                 return Verb(approve: "Submit", progressive: "Submitting", takesRecipient: true, isGeneric: false)
             }
             if has("shut down") {
                 return Verb(approve: "Shut Down", progressive: "Shutting down", takesRecipient: false, isGeneric: false)
             }
-            if has("restart", "reboot") {
+            if has("restart", "reboot") || estonian == .restart {
                 return Verb(approve: "Restart", progressive: "Restarting", takesRecipient: false, isGeneric: false)
             }
-            if has("log out") {
+            if has("log out") || estonian == .logOut {
                 return Verb(approve: "Log Out", progressive: "Logging out", takesRecipient: false, isGeneric: false)
             }
             let verb: String = switch step.kind {

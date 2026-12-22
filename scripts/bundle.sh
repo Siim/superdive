@@ -23,6 +23,8 @@ for arg in "$@"; do
     esac
 done
 APP="dist/Superdive.app"
+CLI="dist/superdive"
+CLI_ID="com.haugas.superdive.cli"
 ICNS="assets/icons/macos/AppIcon.icns"
 DMG_OUT="dist/Superdive.dmg"
 DMG_BG="assets/dmg/dmg-background.png"
@@ -75,7 +77,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Framewor
 cp "$BIN/Superdive" "$APP/Contents/MacOS/Superdive"
 cp "Sources/Superdive/Info.plist" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-cp "$BIN/superdive-cli" "dist/superdive"
+cp "$BIN/superdive-cli" "$CLI"
 
 # Sparkle (automatic updates). Its XPC services are only for sandboxed apps, which Superdive can't be; headers and
 # module maps are only for building.
@@ -120,6 +122,7 @@ if [[ "$IDENTITY" == "-" ]]; then
     for nested in "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE" "$APP"; do
         codesign --force --sign - "$nested" >/dev/null
     done
+    codesign --force --identifier "$CLI_ID" --sign - "$CLI" >/dev/null
     echo "Signed ad-hoc: macOS asks for the permissions again after each rebuild."
 else
     # The hardened runtime (notarization requires it) refuses the microphone without its entitlement.
@@ -131,9 +134,15 @@ else
     done
     codesign --force --options runtime "$TIMESTAMP" --entitlements "Sources/Superdive/Superdive.entitlements" \
         --sign "$IDENTITY" "$APP" >/dev/null
+    # The command line runs the same code, so it gets the same signature and entitlements (microphone, calendars). It
+    # needs no others: MLX makes no code at run time, every library but macOS's own is linked in, and the Apple events of
+    # `superdive eval` are osascript's.
+    codesign --force --options runtime "$TIMESTAMP" --entitlements "Sources/Superdive/Superdive.entitlements" \
+        --identifier "$CLI_ID" --sign "$IDENTITY" "$CLI" >/dev/null
     echo "Signed with $(codesign -dvv "$APP" 2>&1 | awk -F= '/^Authority=/ {print $2; exit}')"
 fi
 codesign --verify --deep --strict "$APP"
+codesign --verify --strict "$CLI"
 
 # The test app `superdive bgcheck` launches without activation (LaunchServices launches only bundles).
 FIXTURE="dist/BackgroundFixture.app"

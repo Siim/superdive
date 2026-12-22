@@ -600,9 +600,8 @@ struct BG11SafariDeclineTakeoverLiveTests {
             #expect(!safari.isActive, "Safari must remain inactive")
             #expect(NSWorkspace.shared.frontmostApplication?.processIdentifier != safariPID,
                     "Safari must not become frontmost")
-            if tapsLive.session {
-                #expect(taps.counts.session == 0, "Expected 0 tagged events at session tap, saw \(taps.counts.session)")
-            }
+            #expect(tapsLive.session, "macOS gave no event tap, so nobody looked whether events reached the user's session")
+            #expect(taps.counts.session == 0, "Expected 0 tagged events at session tap, saw \(taps.counts.session)")
 
             print("[BG11c] Safari local form passed: focus=\(Self.formatMS(focusDuration)) "
                   + "postKeys=\(Self.formatMS(keysDuration)) axPress=\(Self.formatMS(pressDuration)) "

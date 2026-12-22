@@ -162,6 +162,10 @@ private final class Endpoint: KeyTestTransport {
     }
 }
 
+extension TaskStats {
+    mutating func receive(_ event: PilotEvent, at now: ContinuousClock.Instant) { receive(event, now: { now }) }
+}
+
 @Suite struct TaskStatsTests {
     let start = ContinuousClock.now
 

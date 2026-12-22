@@ -84,6 +84,9 @@ final class AppModel {
     private(set) var updater: Updater?
     /// Schedules and watches (`AppModel+Later`). Nil in the demo.
     private(set) var later: LaterCenter?
+    /// Held by the one copy of Superdive that runs schedules and has the shortcuts.
+    @ObservationIgnored private let place = SoleCopy()
+    @ObservationIgnored private var hasPlace = false
 
     @ObservationIgnored let mlxManager = Services.sharedMLXManager
     @ObservationIgnored private(set) var hudController: HUDController?
@@ -157,6 +160,9 @@ final class AppModel {
         }
         keys.onKeyChanged = { [weak self] _ in self?.session.keysChanged() }
         later = makeLater()
+        // The demo runs no schedules, and shows its shortcuts whatever else is open.
+        hasPlace = options.demo || place.take()
+        if hasPlace { later?.start() } else { waitForPlace() }
 
         let events = session.events
         let trace = options.trace
@@ -270,6 +276,29 @@ final class AppModel {
         }
         if let request = options.run { session.submit(request, origin: .cli) }
         startUpdates(after: update)
+    }
+
+    // MARK: Another copy of Superdive
+
+    /// Another copy is open (a new download, say): it keeps schedules, watches and shortcuts, and this one says so and has
+    /// them once that one quits. Its sockets (coding agents, the phone) are taken too, which Settings says at each.
+    private func waitForPlace() {
+        later?.standBy()
+        place.whenFree { Task { @MainActor [weak self] in self?.gotPlace() } }
+        Task { [weak self] in
+            // One that is just quitting (an update, Quit & Reopen) is no second copy.
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !self.hasPlace else { return }
+            (self.session as? LiveSessionController)?.tell(HUDCopy.otherCopy)
+        }
+    }
+
+    private func gotPlace() {
+        hasPlace = true
+        later?.start()
+        registerShortcuts()
+        if settings.app.codingAgents.enabled { syncCodingAgents(enabled: true) }
+        if settings.app.remoteRelay.enabled, !remoteRelayState.isRunning { syncRemoteRelayServer() }
     }
 
     // MARK: Updates
@@ -861,6 +890,8 @@ final class AppModel {
     }
 
     private func registerShortcuts() {
+        // macOS tells every app that has a shortcut: two copies would both open.
+        guard hasPlace else { return }
         let center = HotKeyCenter.shared
         center.register(.talk, shortcut: settings.app.talkShortcut, action: { [weak self] in self?.hud.talkPressed() },
                         onRelease: { [weak self] in self?.hud.talkReleased() })
@@ -887,7 +918,7 @@ final class AppModel {
     /// time, and a Command-D the Pilot presses reaches its app.
     private func registerSwitchShortcut(_ wanted: Bool) {
         let center = HotKeyCenter.shared
-        if wanted {
+        if wanted, hasPlace {
             center.register(.switchMode, shortcut: VoiceKeys.switchShortcut) { [weak self] in self?.switchVoiceAndTyping() }
         } else {
             center.unregister(.switchMode)

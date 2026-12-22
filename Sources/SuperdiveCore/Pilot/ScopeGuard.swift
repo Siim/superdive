@@ -145,20 +145,6 @@ public enum ScopeGuard {
 
     private static let builtInSensitiveAppSet: Set<String> = Set(PilotSettings.builtInSensitiveApps)
 
-    private static let builtInSensitiveBundleExact: [String: String] = {
-        var map: [String: String] = [:]
-        for entry in builtInSensitiveCatalog {
-            for id in entry.bundleIDs where map[id] == nil {
-                map[id] = entry.canonical
-            }
-        }
-        return map
-    }()
-
-    private static let builtInSensitiveBundlePrefixes: [SensitivePrefixEntry] = builtInSensitiveCatalog.flatMap { entry in
-        entry.bundleIDs.map { SensitivePrefixEntry(prefix: $0 + ".", canonical: entry.canonical) }
-    }
-
     private static let builtInSensitiveAliasExact: [String: String] = {
         var map: [String: String] = [:]
         for entry in builtInSensitiveCatalog {
@@ -557,8 +543,8 @@ public enum ScopeGuard {
             if scope.namedSensitiveApps.contains(canonical) { return nil }
             // A task that started inside this sensitive app (and isn't a read-only request) stays in its own app.
             if !scope.isReadOnly, let initialID,
-               SafetyRules.matchesBundleOrHelper(bundleID, base: initialID)
-                || SafetyRules.matchesBundleOrHelper(initialID, base: bundleID) {
+               AppClass.isBundleID(bundleID, within: initialID)
+                || AppClass.isBundleID(initialID, within: bundleID) {
                 return nil
             }
             let displayName = app?.bundleID == bundleID ? (app?.name ?? canonical) : canonical
@@ -936,16 +922,9 @@ public enum ScopeGuard {
     }
 
     static func sensitiveCanonical(forBundleID bundleID: String, sensitiveApps: [String]) -> String? {
-        if let exact = builtInSensitiveBundleExact[bundleID] { return exact }
-        for entry in builtInSensitiveBundlePrefixes {
-            if bundleID.hasPrefix(entry.prefix) { return entry.canonical }
-        }
-        for listed in sensitiveApps where !builtInSensitiveAppSet.contains(listed) {
-            if SafetyRules.matchesBundleOrHelper(bundleID, base: listed) {
-                return AppMatcher.clean(String(listed.split(separator: ".").last ?? Substring(listed)))
-            }
-        }
-        return nil
+        if let known = builtInSensitiveCatalog.first(where: { AppClass.isSensitive(bundleID, in: $0.bundleIDs) }) { return known.canonical }
+        return sensitiveApps.first { AppClass.isBundleID(bundleID, within: $0) }
+            .map { AppMatcher.clean(String($0.split(separator: ".").last ?? Substring($0))) }
     }
 
     @inline(__always)

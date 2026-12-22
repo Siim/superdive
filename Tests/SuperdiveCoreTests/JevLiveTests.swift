@@ -14,27 +14,31 @@ struct JevLiveTests {
         return env["JEV_API_KEY"] ?? env["TYPESAFE_API_KEY"]
     }
 
+    private func key() throws -> String {
+        guard let apiKey, !apiKey.isEmpty else { try skipLive("no Jev key: set JEV_API_KEY") }
+        return apiKey
+    }
+
     private func ms(_ duration: Duration) -> String {
         String(format: "%.0f ms", Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15)
     }
 
     @Test func modelsAndPinnedModel() async throws {
+        let key = try key()
         let transport = URLSessionTransport()
-        let latest = JevClient(apiKey: apiKey, model: "jev-latest", transport: transport)
-        print("[live] models:", try await latest.models())
-        for model in ["jev-1.14.0", "jev-latest"] {
-            let client = JevClient(apiKey: apiKey, model: model, transport: transport)
-            do {
-                let reply = try await client.ask(state: ["request": "open safari"],
-                                                 questions: [JevNamedQuestion("single", .noul(instructions: "Does `request` ask for one action?"))])
-                print("[live] model \(model) accepted, resolved to \(reply.model ?? "?"), \(ms(reply.latency))")
-            } catch {
-                print("[live] model \(model) rejected: \(error)")
-            }
+        print("[live] models:", try await JevClient(apiKey: key, model: "jev-latest", transport: transport).models())
+        // The one a new Superdive asks, and the newest.
+        for model in [ServiceSettings().jevModel, "jev-latest"] {
+            let client = JevClient(apiKey: key, model: model, transport: transport)
+            let reply = try await client.ask(state: ["request": "open safari"],
+                                             questions: [JevNamedQuestion("single", .noul(instructions: "Does `request` ask for one action?"))])
+            print("[live] model \(model) resolved to \(reply.model ?? "?"), \(ms(reply.latency))")
+            #expect(reply.answers["single"] != nil, "\(model) didn't answer")
         }
     }
 
     @Test func verdictOnRealScreenshot() async throws {
+        let key = try key()
         let directory = FileManager.default.temporaryDirectory.appending(path: "superdive-live-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -50,7 +54,7 @@ struct JevLiveTests {
 
         let frame = Frame(sequence: 1, capturedAt: .now, image: data, format: .jpeg,
                           pixelSize: CGSize(width: width, height: height), displayFrame: CGRect(x: 0, y: 0, width: width, height: height))
-        let client = JevClient(apiKey: apiKey, model: "jev-1.14.0", transport: URLSessionTransport())
+        let client = JevClient(apiKey: key, model: ServiceSettings().jevModel, transport: URLSessionTransport())
         await client.prewarm()
         let reflexes = JevReflexes(client: client)
         let ask = ReflexAsk(target: "the Apple logo menu at the top-left corner of the screen", screen: true)
@@ -65,7 +69,7 @@ struct JevLiveTests {
     }
 
     @Test func routes() async throws {
-        let client = JevClient(apiKey: apiKey, model: "jev-1.14.0", transport: URLSessionTransport())
+        let client = JevClient(apiKey: try key(), model: ServiceSettings().jevModel, transport: URLSessionTransport())
         await client.prewarm()
         let reflexes = JevReflexes(client: client)
         let apps = ["Safari", "Mail", "Messages", "Notes", "Finder", "Google Chrome", "Slack", "Calendar", "Music", "Terminal"]

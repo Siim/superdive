@@ -1,7 +1,7 @@
 import SuperdiveMac
 
 /// Stop works at every moment: the Stop button, and Escape twice within a second. Nothing else stops: not the Talk
-/// shortcut (`TalkShortcut`), nor Type.
+/// shortcut (`VoiceRouting.talk`), nor Type.
 ///
 /// Escape twice is heard by the takeover tap (`TakeoverMonitor`), which runs whenever there is something to stop: while a
 /// task runs (planning, acting, waiting on a review, paused, and while the user types a correction in the HUD, where one
@@ -94,27 +94,5 @@ struct ComposeEscape: Equatable, Sendable {
     /// Any non-Escape input or leaving the field breaks a pending Escape pair.
     mutating func disarm() {
         armedAt = nil
-    }
-}
-
-/// What the Talk shortcut does (push to talk). Decision (#22, #23): Talk never stops a task and never discards what
-/// was said. With the mic off it starts listening: for a new request, or during a task for a correction by voice, which
-/// pauses the task as the HUD's mic button does. Pressed again, it sends what was said at once: the words still in
-/// flight are committed first (`SessionController.stopListening`). Stop is Escape twice or the HUD's Stop button.
-///
-/// The Type shortcut never stops anything either: it opens the HUD's text field and, pressed again, closes it. During a
-/// task that is for a correction: the task goes on meanwhile, except with Keep focus off, when it pauses
-/// (`KeepFocusMode`).
-enum TalkShortcut: Equatable {
-    /// Open the mic for a new request.
-    case listen
-    /// Pause the task and open the mic for a correction (`HUDModel.correctByVoice`).
-    case correct
-    /// Close the mic and send what was said.
-    case send
-
-    static func action(micLive: Bool, taskActive: Bool) -> TalkShortcut {
-        if micLive { return .send }
-        return taskActive ? .correct : .listen
     }
 }

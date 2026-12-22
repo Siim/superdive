@@ -5,9 +5,6 @@ import Testing
 @Suite struct VoiceReplySettingsTests {
     @Test func curatedVoicesIncludeGeorgeDefaultAndAllSixMultilingualPresets() {
         #expect(VoicePreset.curated.count == 6)
-        #expect(VoicePreset.default.id == "JBFqnCBsd6RMkjVDRZzb")
-        #expect(VoicePreset.default.name == "George")
-        #expect(VoicePreset.default.note == "Warm, clear multilingual")
 
         let expected: [(String, String, String)] = [
             ("JBFqnCBsd6RMkjVDRZzb", "George", "Warm, clear multilingual"),
@@ -27,7 +24,6 @@ import Testing
 
     @Test func curatedModelsDefaultToElevenV4TurboWithEstonianSupport() {
         #expect(VoiceReplySettings.defaultModelID == "eleven_v4_turbo")
-        #expect(VoiceModelPreset.default.id == "eleven_v4_turbo")
         #expect(VoiceModelPreset.curated.map(\.id) == [
             "eleven_v4_turbo",
             "eleven_v4",
@@ -60,8 +56,8 @@ import Testing
         #expect(defaults.modelID == "eleven_v4_turbo")
         #expect(defaults.speed == 1.0)
         #expect(defaults.speakReplies == true)
-        #expect(defaults.selectedVoicePreset?.name == "George")
-        #expect(defaults.selectedModelPreset?.id == "eleven_v4_turbo")
+        #expect(VoicePreset.find(id: defaults.effectiveVoiceID)?.name == "George")
+        #expect(VoiceModelPreset.find(id: defaults.effectiveModelID)?.id == "eleven_v4_turbo")
 
         let custom = VoiceReplySettings(
             enabled: true,

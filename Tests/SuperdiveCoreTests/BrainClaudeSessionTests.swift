@@ -76,7 +76,7 @@ import Testing
         #expect(assembler.append(sentinel + "D83Dz") == [])
         #expect(assembler.flush() == "\u{FFFD}z")
         #expect(assembler.flush() == nil)
-        let object = try #require(HarnessJSON.objectAllowingLoneSurrogates(#"{"t":"a\ud83d","u":"\\ud83d 😀"}"#))
+        let object = try #require(BrainStreamIO.withUTF8Bytes(#"{"t":"a\ud83d","u":"\\ud83d 😀"}"#, BrainStreamIO.jsonObjectAllowingLoneSurrogates))
         #expect(object["t"] as? String == "a" + sentinel + "D83D")
         #expect(object["u"] as? String == "\\ud83d 😀") // an escaped backslash and a whole pair stay as they are
     }

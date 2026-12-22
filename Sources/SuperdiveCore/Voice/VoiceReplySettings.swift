@@ -25,9 +25,6 @@ public struct VoicePreset: Identifiable, Sendable, Equatable, Hashable {
         VoicePreset(id: "CwhRBWXzGAHq8TQ4Fs17", name: "Roger", note: "Deep, steady"),
     ]
 
-    public static let all: [VoicePreset] = curated
-    public static let `default`: VoicePreset = curated[0]
-
     public static func find(id: String) -> VoicePreset? {
         curated.first { $0.id == id }
     }
@@ -95,7 +92,6 @@ public struct VoiceModelPreset: Identifiable, Sendable, Equatable, Hashable {
     ]
 
     public static let all: [VoiceModelPreset] = curated
-    public static let `default`: VoiceModelPreset = curated[0]
 
     public static func find(id: String) -> VoiceModelPreset? {
         curated.first { $0.id == id }
@@ -121,8 +117,6 @@ public struct VoiceReplySettings: Codable, Equatable, Sendable {
     public static let richModelID = "eleven_multilingual_v2"
     public static let speedRange: ClosedRange<Double> = 0.7...1.2
     public static let defaultSpeed: Double = 1.0
-    public static let presets: [VoicePreset] = VoicePreset.curated
-    public static let modelPresets: [VoiceModelPreset] = VoiceModelPreset.curated
 
     public var enabled: Bool = false
     public var voiceID: String = Self.defaultVoiceID
@@ -252,14 +246,6 @@ public struct VoiceReplySettings: Codable, Equatable, Sendable {
     public var effectiveModelID: String {
         let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? Self.defaultModelID : trimmed
-    }
-
-    public var selectedVoicePreset: VoicePreset? {
-        VoicePreset.find(id: effectiveVoiceID)
-    }
-
-    public var selectedModelPreset: VoiceModelPreset? {
-        VoiceModelPreset.find(id: effectiveModelID)
     }
 }
 

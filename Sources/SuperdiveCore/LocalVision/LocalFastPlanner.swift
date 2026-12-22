@@ -83,35 +83,8 @@ public enum LocalFastPlannerPolicy: Sendable {
             return false
         }
         // The saved list may be from before an app was built in.
-        if isSensitiveApp(observation.app, sensitiveApps: sensitiveApps + PilotSettings.builtInSensitiveApps) {
-            return false
-        }
-        return true
-    }
-
-    /// Whether `app` (by `bundleID` or `ownerBundleID`) matches any entry in `sensitiveApps` by exact ID or dot-prefix.
-    public static func isSensitiveApp(
-        _ app: AppInfo?,
-        sensitiveApps: [String] = PilotSettings.builtInSensitiveApps
-    ) -> Bool {
-        guard let app else { return false }
-        let candidates = [app.bundleID, app.ownerBundleID]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !candidates.isEmpty else { return false }
-        for rawEntry in sensitiveApps {
-            let entry = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !entry.isEmpty else { continue }
-            for candidate in candidates {
-                let lowered = candidate.lowercased()
-                if entry.hasSuffix(".") {
-                    if lowered.hasPrefix(entry) { return true }
-                } else if lowered == entry || lowered.hasPrefix(entry + ".") {
-                    return true
-                }
-            }
-        }
-        return false
+        let sensitive = sensitiveApps + PilotSettings.builtInSensitiveApps
+        return ![observation.app?.bundleID, observation.app?.ownerBundleID].contains { AppClass.isSensitive($0, in: sensitive) }
     }
 
     private static func startsWithDeepPrefix(_ loweredTask: String) -> Bool {

@@ -38,6 +38,9 @@ import Testing
         ("steps", ["app": "A", "steps": [["action": "type"]]], "Step 1: `text` is missing"),
         ("steps", ["app": "A", "steps": [["action": "type", "text": 5]]], "Step 1: `text` must be text"),
         ("steps", ["app": "A", "steps": [["action": "wait"]]], "say what to wait for"),
+        // Blank is missing too, and steps are counted from 1 as everywhere.
+        ("steps", ["app": "A", "steps": [["action": "scroll"], ["action": "wait", "expect": " "]]], "Step 2: `expect` is missing"),
+        ("steps", ["app": "A", "steps": [["action": "click", "target": "\n"]]], "Step 1: `target` is missing"),
         ("steps", ["app": "A", "steps": [["action": "scroll", "direction": "sideways"]]], "up, down, top or bottom"),
         ("do", [:], "`task` is missing"), ("do", ["task": "  "], "`task` is missing"), ("do", ["task": 5], "`task` must be text"),
         ("do", ["task": "x", "expect": ["y"]], "`expect` needs `app`"),
@@ -109,13 +112,30 @@ import Testing
         #expect(throws: AgentProblem.self) { try AgentAppMatch.find(query, in: Self.running) }
     }
 
-    @Test func saysHowToStartOneAndWhatRuns() {
-        let byPath = #expect(throws: AgentProblem.self) { try AgentAppMatch.find("/tmp/my build/Other.app", in: Self.running) }
-        #expect(byPath?.message.contains("open -g '/tmp/my build/Other.app'") == true)
-        let byName = #expect(throws: AgentProblem.self) { try AgentAppMatch.find("Safari", in: Self.running) }
-        #expect(byName?.message.contains("open -g -a Safari") == true && byName?.message.contains("Xcode") == true)
+    /// The whole sentence: an agent acts on it, and "is running" for one that isn't sends it the wrong way.
+    @Test(arguments: [
+        ("Safari", "\"Safari\" isn't running. Start it first, for example `open -g -a Safari`, then try again."),
+        ("My Other App", "\"My Other App\" isn't running. Start it first, for example `open -g -a 'My Other App'`, then try again."),
+        ("com.example.other", "\"com.example.other\" isn't running. Start it first, for example `open -g -b com.example.other`, then try again."),
+        ("/tmp/my build/Other.app", "Nothing from /tmp/my build/Other.app is running. Start it first, for example `open -g '/tmp/my build/Other.app'`, then try again."),
+        ("build/Other.app/Contents/MacOS/Other", "Nothing from build/Other.app/Contents/MacOS/Other is running. Start it first, for example `open -g build/Other.app`, then try again."),
+        // `open` shows a folder in Finder and runs a program in Terminal: neither is how to start these.
+        ("/tmp/other/.build/debug", "Nothing from /tmp/other/.build/debug is running. Start it first, then try again."),
+    ])
+    func saysThatItIsNotRunningAndHowToStartIt(query: String, sentence: String) {
+        let problem = #expect(throws: AgentProblem.self) { try AgentAppMatch.find(query, in: Self.running) }
+        #expect(problem?.message == "\(sentence) Running now: MyApp, MyApp, Märkmed, Xcode, Xcode Helper Tool, swift-gui.")
+    }
+
+    @Test func aHomeFolderIsWrittenOutSoTheShellFindsIt() {
+        let problem = #expect(throws: AgentProblem.self) { try AgentAppMatch.find("~/build/Other.app", in: []) }
+        #expect(problem?.message == "Nothing from ~/build/Other.app is running. Start it first, for example "
+                + "`open -g \(CodingAgentSetup.shellQuoted(NSHomeDirectory() + "/build/Other.app"))`, then try again. Running now: no apps.")
+    }
+
+    @Test func aNameOfSeveralAppsAsksWhich() {
         let vague = #expect(throws: AgentProblem.self) { try AgentAppMatch.find("/Applications", in: Self.running) }
-        #expect(vague?.message.contains("several apps") == true)
+        #expect(vague?.message == "\"/Applications\" could be several apps: MyApp (pid:1), Xcode (pid:6). Say which.")
     }
 
     // MARK: Checks

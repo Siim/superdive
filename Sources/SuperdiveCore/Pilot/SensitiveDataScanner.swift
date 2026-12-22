@@ -631,32 +631,7 @@ public enum SensitiveDataScanner {
         return Match(finding: finding, range: range)
     }
 
-    /// Standard Luhn (mod 10) checksum validation.
-    static func passesLuhn(_ digits: [Int]) -> Bool {
-        guard (13...19).contains(digits.count) else { return false }
-        var sum = 0
-        var double = false
-        for digit in digits.reversed() {
-            var value = digit
-            if double {
-                value *= 2
-                if value > 9 { value -= 9 }
-            }
-            sum += value
-            double.toggle()
-        }
-        return sum % 10 == 0
-    }
-
     /// Known payment network BIN prefix and exact valid PAN length checks.
-    static func isValidCardBIN(_ digits: [Int]) -> Bool {
-        let count = digits.count
-        guard (13...19).contains(count) else { return false }
-        let prefix6 = digits[0] * 100_000 + digits[1] * 10_000 + digits[2] * 1_000
-            + digits[3] * 100 + digits[4] * 10 + digits[5]
-        return isValidCardBIN(prefix6: prefix6, count: count)
-    }
-
     @inline(__always)
     private static func isValidCardBIN(prefix6 d6: Int, count: Int) -> Bool {
         let d4 = d6 / 100
@@ -967,24 +942,6 @@ public enum SensitiveDataScanner {
             matches.append(Match(finding: finding, range: index..<cursor))
             index = cursor
         }
-    }
-
-    /// ISO 7064 mod-97-10 validation on uppercased ASCII bytes (`CCdd` + BBAN). Valid iff remainder == 1.
-    static func passesIBANMod97(_ bytes: [UInt8]) -> Bool {
-        guard (15...34).contains(bytes.count) else { return false }
-        var remainder = 0
-        for index in 0..<bytes.count {
-            let byte = bytes[(index + 4) % bytes.count]
-            if byte >= 48 && byte <= 57 {
-                remainder = (remainder * 10 + Int(byte - 48)) % 97
-            } else if byte >= 65 && byte <= 90 {
-                let value = Int(byte - 55) // 'A' (65) -> 10, 'Z' (90) -> 35
-                remainder = (remainder * 100 + value) % 97
-            } else {
-                return false
-            }
-        }
-        return remainder == 1
     }
 
     // MARK: - 3. API Keys, Tokens, JWTs & PEM Private Keys
@@ -1393,14 +1350,6 @@ public enum SensitiveDataScanner {
 
     /// Official Estonian `isikukood` (EVS 585:2007) validator: century/sex digit 1–6, valid calendar date,
     /// serial 001–999, and two-stage modulo-11 check digit.
-    static func isValidEstonianPersonalID(_ digits: [Int]) -> Bool {
-        guard digits.count == 11 else { return false }
-        return validateEstonianPersonalID(
-            digits[0], digits[1], digits[2], digits[3], digits[4], digits[5],
-            digits[6], digits[7], digits[8], digits[9], digits[10]
-        )
-    }
-
     @inline(__always)
     private static func validateEstonianPersonalID(_ d0: Int, _ d1: Int, _ d2: Int, _ d3: Int, _ d4: Int, _ d5: Int,
                                                    _ d6: Int, _ d7: Int, _ d8: Int, _ d9: Int, _ d10: Int) -> Bool {

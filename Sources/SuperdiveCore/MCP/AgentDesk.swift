@@ -272,7 +272,8 @@ public actor AgentDesk {
         } else if let current {
             let mine = current.link == link
             // Another agent's words are not this one's to read.
-            who = mine ? "Your task is running: \(current.words.prefix(200)). \(current.lastMessage)." : "\(current.client) has a task running."
+            who = mine ? "Your task is running: \(Self.sentence(current.words.prefix(200))) \(Self.sentence(current.lastMessage))"
+                : "\(current.client) has a task running."
             state = mine ? "yours" : "busy"
         } else {
             (state, who) = ("free", "Superdive is free.")
@@ -284,6 +285,10 @@ public actor AgentDesk {
             text += " But it can't act yet: \(problem)"
         }
         return AgentAnswer(text, fields: .object(fields))
+    }
+
+    private static func sentence(_ text: some StringProtocol) -> String {
+        text.last.map { ".!?…".contains($0) } == true ? String(text) : text + "."
     }
 
     private func stop(link: UUID) async -> AgentAnswer {

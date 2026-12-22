@@ -174,3 +174,21 @@ import Testing
         #expect(bundle.contains("3) echo \"Going on without the update feed.\""))
     }
 }
+
+@Suite struct BundleScriptTests {
+    /// The command line runs the app's code: with another signature after each build macOS would ask for the Keychain
+    /// again, and without the entitlements the hardened runtime refuses it the microphone.
+    @Test func theCommandLineIsSignedAsTheAppIs() throws {
+        let script = try String(contentsOf: DocsTests.root.appending(path: "scripts/bundle.sh"), encoding: .utf8)
+            .replacing("\\\n", with: " ").split(separator: "\n").map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        func signing(_ what: String) -> [String] { script.filter { $0.hasPrefix("codesign --force") && $0.contains("\"\(what)\" >/dev/null") } }
+        let app = signing("$APP"), cli = signing("$CLI")
+        #expect(cli.count == 2 && cli.allSatisfy { $0.contains("--identifier \"$CLI_ID\"") }, "by a Developer ID, and ad hoc without one")
+        let signed = try #require(app.first), cliSigned = try #require(cli.first { $0.contains("$IDENTITY") })
+        for option in ["--options runtime", "\"$TIMESTAMP\"", "--entitlements \"Sources/Superdive/Superdive.entitlements\"", "--sign \"$IDENTITY\""] {
+            #expect(signed.contains(option) && cliSigned.contains(option), "\(option)")
+        }
+        let copied = try #require(script.firstIndex { $0.hasPrefix("cp ") && $0.hasSuffix("\"$CLI\"") })
+        #expect(try #require(script.firstIndex(of: cliSigned)) > copied && script.contains("codesign --verify --strict \"$CLI\""))
+    }
+}

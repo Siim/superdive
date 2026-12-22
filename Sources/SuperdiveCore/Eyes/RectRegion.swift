@@ -72,33 +72,6 @@ public enum RectRegion {
         }
     }
 
-    /// `rect` minus `hole`: up to four disjoint rectangles (the bands above and below the overlap, then left and right
-    /// of it). `[rect]` when they don't overlap; empty when `hole` covers it.
-    public static func subtract(_ hole: CGRect, from rect: CGRect) -> [CGRect] {
-        guard let base = standardizedNonEmpty(rect) else { return [] }
-        guard let h = standardizedNonEmpty(hole) else { return [base] }
-        let hx0 = h.origin.x
-        let hy0 = h.origin.y
-        let hx1 = hx0 + h.size.width
-        let hy1 = hy0 + h.size.height
-        let bx0 = base.origin.x
-        let by0 = base.origin.y
-        let bx1 = bx0 + base.size.width
-        let by1 = by0 + base.size.height
-
-        if bx1 <= hx0 || hx1 <= bx0 || by1 <= hy0 || hy1 <= by0 {
-            return [base]
-        }
-        if hx0 <= bx0 && hy0 <= by0 && hx1 >= bx1 && hy1 >= by1 {
-            return []
-        }
-
-        var result: [CGRect] = []
-        result.reserveCapacity(4)
-        appendSubtracting(hx0: hx0, hy0: hy0, hx1: hx1, hy1: hy1, from: base, into: &result)
-        return result
-    }
-
     /// `rects` (disjoint) minus every hole. The pieces stay disjoint.
     public static func subtract(_ holes: [CGRect], from rects: [CGRect]) -> [CGRect] {
         var region: [CGRect] = []

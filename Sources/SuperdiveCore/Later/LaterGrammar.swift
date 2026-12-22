@@ -12,6 +12,15 @@ public enum LaterCommand: Sendable, Equatable {
     /// "Stop all schedules": off, not deleted. "Start all schedules" turns them on again.
     case turnAll(on: Bool, estonian: Bool)
     case stopWatching(estonian: Bool)
+
+    /// Said in Estonian: the answer is too.
+    public var isEstonian: Bool {
+        switch self {
+        case .watch(let request): request.estonian
+        case .schedule(_, _, let estonian), .list(let estonian), .cancel(_, _, let estonian), .whichOne(_, let estonian),
+             .turnAll(_, let estonian), .stopWatching(let estonian): estonian
+        }
+    }
 }
 
 /// "Tell me when the export finishes", "when the build is done, open the log".
