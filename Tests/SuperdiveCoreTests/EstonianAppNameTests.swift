@@ -67,7 +67,7 @@ import Testing
         "kopeeri märkmetest nimekiri Maili", "kopeeri kalendrist sündmus märkmetesse", "tõsta fotodest pilt Notesisse", "lisa kontaktidest Anna number kalendrisse",
         "võta Safari aadress ja pane Notesisse", "kopeeri Safari link Notesisse", "in Notes write down the address from Safari", "copy the email from Mail to Notes",
         "copy the page address from Safari to Notes", "copy the address from Safari and paste it in Notes", "take the total from Calculator and put it in Notes", "in Notes paste the link from Safari",
-        "move the text from Notes to TextEdit",
+        "move the text from Notes to TextEdit", "in Calculator copy the total from calculator to notes",
         // English that only looks like an ending.
         "find cheap safaris in Kenya", "book two safaris", "read my mails", "compare the previews", "what are photos",
         "make the notes bigger", "find safaris",

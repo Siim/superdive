@@ -2339,7 +2339,7 @@ public actor Pilot {
                             notePath(.brain)
                             taskRouteContext = route?.context
                             taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
-                            if let route, await maybePromoteToBackground(request: request, route: route) {
+                            if let route, await maybePromoteToBackground(request: request, route: route, apps: apps) {
                                 first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
                                                             effort: taskEffort, turnReason: .initial,
                                                             allowWarmCarryOver: false)
@@ -2368,7 +2368,7 @@ public actor Pilot {
                             }
                         }
                     }
-                } else if turns < settings.maxTurns, !mayRunBehind(request), await canRaceRouter() {
+                } else if turns < settings.maxTurns, !mayRunBehind(request, apps: apps), await canRaceRouter() {
                     // Streaming Brain (cold or matching warm session): race Turn 1 concurrently with the Jev Router at t ≈ 0.
                     first = try await raceRouterAndBrain(request: request, task: task, deep: deep, apps: apps)
                 } else {
@@ -2384,7 +2384,7 @@ public actor Pilot {
                         notePath(.brain)
                         taskRouteContext = route?.context
                         taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
-                        if let route { _ = await maybePromoteToBackground(request: request, route: route) }
+                        if let route { _ = await maybePromoteToBackground(request: request, route: route, apps: apps) }
                         first = try await startTurn(task: task, reason: nil, detail: settings.locateDetail,
                                                     effort: taskEffort, turnReason: .initial,
                                                     allowWarmCarryOver: venue == .foreground)
@@ -2613,10 +2613,12 @@ public actor Pilot {
     }
 
     /// Whether the Router may still place `request` behind the user's windows (`maybePromoteToBackground`). Until it has
-    /// answered, nobody gets a picture of the user's screen.
-    private func mayRunBehind(_ request: String) -> Bool {
+    /// answered, nobody gets a picture of the user's screen. Never what takes something from one app to another: behind the
+    /// windows only one of them can be seen (`Grammar.namedApp`).
+    private func mayRunBehind(_ request: String, apps: [String]) -> Bool {
         settings.backgroundMode && ports.stage != nil
             && !Grammar.isTeachRequest(request) && !Grammar.refersToUserScreen(request)
+            && !Grammar.namesTwoApps(in: request, apps: apps)
     }
 
     /// Whether Turn 1 may race concurrently with the Jev Router: requires a streaming Brain and either no parked
@@ -2669,12 +2671,13 @@ public actor Pilot {
     }
 
     /// When background mode is on and the Jev Router named an eligible non-open/non-teach app, switches into that
-    /// app's background venue before the Brain starts planning.
+    /// app's background venue before the Brain starts planning. Not when the request names another one as well.
     @discardableResult
-    private func maybePromoteToBackground(request: String, route: Route) async -> Bool {
-        guard venue == .foreground, mayRunBehind(request), let stage = ports.stage,
+    private func maybePromoteToBackground(request: String, route: Route, apps: [String]) async -> Bool {
+        guard venue == .foreground, mayRunBehind(request, apps: apps), let stage = ports.stage,
               route.intent != .openApp, route.intent != .point,
               let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold,
+              !Grammar.namesAnotherApp(than: app, in: request, apps: apps),
               let chosen = await resolveBackgroundVenue(appName: app, stage: stage) else {
             return false
         }
@@ -2987,7 +2990,7 @@ public actor Pilot {
         taskRouteContext = route?.context
         taskEffort = Self.resolvedEffort(route: route, deep: deep, deepEffort: settings.deepEffort)
 
-        if let route, await maybePromoteToBackground(request: request, route: route) {
+        if let route, await maybePromoteToBackground(request: request, route: route, apps: apps) {
             brainTask.cancel()
             trackDetachedClose(Task {
                 if let spec = await brainTask.value {

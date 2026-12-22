@@ -2976,8 +2976,22 @@ public enum Grammar {
     /// "kopeeri Safarist aadress Notesisse"): behind the windows only one of them can be seen.
     public static func namedApp(in request: String, apps: [String]) -> String? {
         guard let app = firstNamedApp(in: request, apps: apps) else { return nil }
+        return namesAnotherApp(than: app, in: request, apps: apps) ? nil : app
+    }
+
+    /// Whether `request` takes something from one app to another, and one of them isn't `app`: the Router's choice for a
+    /// request in which `namedApp` finds none ("copy the total from Calculator to Notes").
+    static func namesAnotherApp(than app: String, in request: String, apps: [String]) -> Bool {
         let (unquoted, _) = stripQuotedSlice(request[...])
-        return namesAnotherApp(than: app, in: unquoted, entries: AppMatcher.buildEntries(for: apps)) ? nil : app
+        return otherApp(than: app, in: unquoted, entries: AppMatcher.buildEntries(for: apps)) != nil
+    }
+
+    /// Whether `request` takes something from one app to another, whichever of them would be worked in.
+    static func namesTwoApps(in request: String, apps: [String]) -> Bool {
+        let (unquoted, _) = stripQuotedSlice(request[...])
+        let entries = AppMatcher.buildEntries(for: apps)
+        guard let one = otherApp(than: nil, in: unquoted, entries: entries) else { return false }
+        return otherApp(than: one, in: unquoted, entries: entries) != nil
     }
 
     private static func firstNamedApp(in request: String, apps: [String]) -> String? {
@@ -3161,14 +3175,16 @@ public enum Grammar {
         "leia", "otsi", "vaata", "loe",
     ]
 
-    /// Whether `request` names an app besides `app` as where something comes from or goes: "from Safari", "to Notes",
+    /// The first app besides `app` that `request` names as where something comes from or goes: "from Safari", "to Notes",
     /// "Safarist", "Notesilt", "kalendrist". Everyday words that are apps too ("messages", "mail") count when they are
-    /// written as names, or, in Estonian, with a verb that takes something from there.
-    private static func namesAnotherApp(than app: String, in request: Substring, entries: [AppMatcher.LightEntry]) -> Bool {
+    /// written as names, after another app it comes from ("from calculator to notes"), or, in Estonian, with a verb that
+    /// takes something from there.
+    private static func otherApp(than app: String?, in request: Substring, entries: [AppMatcher.LightEntry]) -> String? {
         let words = request.split(whereSeparator: \.isWhitespace)
         let lowered = words.map { $0.lowercased().trimmingCharacters(in: estonianClauseMarks)[...] }
         let moves = lowered.contains(where: movingVerbs.contains)
         func said(_ range: Range<Int>) -> String { words[range].joined(separator: " ").trimmingCharacters(in: nameMarks) }
+        var comesFromAnApp = false
         for index in words.indices where moves && ["from", "to", "into", "in", "inside"].contains(lowered[index])
             // "The email from Slack" is who sent it, wherever it is read.
             || lowered[index] == "from" && !(index > 0 && sentThings.contains(lowered[index - 1])) {
@@ -3176,21 +3192,23 @@ public enum Grammar {
             for count in stride(from: min(4, words.count - start), to: 0, by: -1) {
                 let name = said(start..<start + count)
                 guard let other = AppMatcher.matchNamed(name, entries: entries) else { continue }
-                if other != app, name.first?.isUppercase == true || !AppMatcher.isEverydayWord(name) { return true }
+                let isNamed = name.first?.isUppercase == true || !AppMatcher.isEverydayWord(name)
+                if other != app, isNamed || comesFromAnApp { return other }
+                if isNamed, lowered[index] == "from" { comesFromAnApp = true }
                 break
             }
         }
-        guard speaksEstonian(lowered) else { return false }
+        guard speaksEstonian(lowered) else { return nil }
         // "Kopeeri Safari aadress": what is taken is there. In "lisa Spotify lugude nimekiri" it is only what it is about.
         let takes = lowered.contains(where: takingVerbs.contains)
         for index in words.indices {
             for count in stride(from: min(4, index + 1), to: 0, by: -1) {
                 guard let other = AppMatcher.mentionedInEstonian(said(index + 1 - count..<index + 1).lowercased(), moves: moves, next: takes ? nil : index + 1 < lowered.count ? lowered[index + 1] : "", entries: entries) else { continue }
-                if other != app { return true }
+                if other != app { return other }
                 break
             }
         }
-        return false
+        return nil
     }
 
     private static let takingVerbs: Set<Substring> = ["kopeeri", "võta", "lõika", "tõsta", "liiguta", "vii", "too", "kanna", "impordi", "ekspordi"]

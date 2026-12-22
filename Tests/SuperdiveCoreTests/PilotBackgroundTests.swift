@@ -937,6 +937,42 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         #expect(rig.stage.broughtForward.get().isEmpty)
     }
 
+    /// Behind the windows only one of the two can be seen, whichever of them the Router names. What the words name twice, or
+    /// one app alone, still goes there.
+    @Test(arguments: [
+        ("copy the total from Calculator to Notes", "Calculator", false), ("copy the total from Calculator to Notes", "Notes", false),
+        ("copy the total from calculator to notes", "Calculator", false),
+        ("kopeeri summa Kalkulaatorist Notesisse", "Calculator", false), ("kopeeri summa Kalkulaatorist Notesisse", "Notes", false),
+        ("tõsta kalkulaatorist summa märkmetesse", "Calculator", false), ("send the total from Calculator", "Notes", false),
+        ("add the total to Notes", "Notes", true), ("lisa Notesisse summa", "Notes", true), ("copy the total from Calculator", "Calculator", true),
+        ("find the email from Safari", "Mail", true),
+    ])
+    func aRequestThatTakesFromOneAppToAnotherStaysInFront(request: String, routed: String, behind: Bool) async {
+        let reflexes = clickAndDoneReflexes()
+        reflexes.routeResult.set(Route(intent: .task, probability: 0.95, confidence: 0.95, app: routed, appProbability: 0.95, single: 0.1))
+        let rig = BackgroundRig(reflexes: reflexes, plans: [Plan(reply: "Done.", steps: [])])
+        #expect(await rig.run(request) == .done("Done."))
+        #expect(rig.venues.contains { $0 != .foreground } == behind)
+        #expect(rig.brain.requests.get().map { $0.observation?.frame.displayFrame == testDisplay } == [!behind])
+    }
+
+    /// It runs in front whatever the Router says, so the Brain needn't wait for it.
+    @Test(arguments: ["copy the total from Calculator to Notes", "kopeeri summa Kalkulaatorist Notesisse"])
+    func aRequestThatNamesTwoAppsStartsPlanningAtOnce(request: String) async {
+        let routerRelease = Gate(), brainStarted = Gate()
+        let reflexes = clickAndDoneReflexes()
+        reflexes.routeHandler.set { _, _ in
+            await routerRelease.wait()
+            return Route(intent: .task, probability: 0.95, confidence: 0.95, app: "Calculator", appProbability: 0.95, single: 0.1)
+        }
+        let rig = BackgroundRig(reflexes: reflexes, brain: StreamingBrain([[.mark(brainStarted), .end(reply: "Done.")]]))
+        let running = Task { await rig.run(request) }
+        #expect(await Starved.eventually { brainStarted.isOpen })
+        routerRelease.open()
+        #expect(await running.value == .done("Done."))
+        #expect(rig.venues == [.foreground])
+    }
+
     // MARK: 11. Additional edge cases (Pilot.init override, Policy-blocked keys/controls, bringForward false, risky key preview)
 
     @Test func pilotInitBackgroundModeOverrideEnablesBackgroundVenue() async {
