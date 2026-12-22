@@ -494,22 +494,13 @@ public struct PilotSettings: Sendable, Equatable, Codable {
 
     public init() {}
 
-    /// Whether `app` is on the user's "Always in front" list (matching its bundle ID, a bundle ID prefix for bundled
-    /// helpers, or its display name, case-insensitively).
+    /// Whether `app` is on the user's "Always in front" list, by its bundle ID (`AppClass.isBundleID`) or its display name.
     public func keepsInFront(_ app: AppInfo) -> Bool {
-        for raw in alwaysInFrontApps {
-            let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !entry.isEmpty else { continue }
-            if let bundleID = app.bundleID,
-               bundleID.caseInsensitiveCompare(entry) == .orderedSame
-               || bundleID.lowercased().hasPrefix(entry.lowercased() + ".") {
-                return true
-            }
-            if app.name.caseInsensitiveCompare(entry) == .orderedSame {
-                return true
-            }
+        alwaysInFrontApps.contains { entry in
+            if let bundleID = app.bundleID, AppClass.isBundleID(bundleID, within: entry) { return true }
+            let name = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !name.isEmpty && app.name.caseInsensitiveCompare(name) == .orderedSame
         }
-        return false
     }
 }
 

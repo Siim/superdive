@@ -2780,21 +2780,13 @@ public actor Pilot {
     private func resolveBackgroundVenue(app candidate: AppInfo, stage: any Stage) async -> (target: TargetWindow, appClass: AppClass)? {
         let userPIDs = await stage.userPIDs()
         if candidate.pid != 0, userPIDs.contains(candidate.pid) { return nil }
-        if isSensitive(candidate, owners: []) || isAlwaysInFront(candidate) { return nil }
+        if isSensitive(candidate, owners: []) || settings.keepsInFront(candidate) { return nil }
         guard let target = await stage.target(in: candidate) else { return nil }
         if target.app.pid != 0, userPIDs.contains(target.app.pid) { return nil }
-        if isSensitive(target.app, owners: []) || isAlwaysInFront(target.app) { return nil }
+        if isSensitive(target.app, owners: []) || settings.keepsInFront(target.app) { return nil }
         let appClass = await stage.appClass(in: target)
         if AppClass.frontOnly.contains(appClass) || AppClass.unmeasured.contains(appClass) { return nil }
         return (target, appClass)
-    }
-
-    private func isAlwaysInFront(_ app: AppInfo?) -> Bool {
-        guard let app else { return false }
-        return settings.alwaysInFrontApps.contains { entry in
-            if let bundleID = app.bundleID, bundleID == entry || bundleID.hasPrefix(entry + ".") { return true }
-            return entry.caseInsensitiveCompare(app.name) == .orderedSame
-        }
     }
 
     private func enterBackground(_ target: TargetWindow, appClass: AppClass, stage: any Stage) async {
@@ -7822,11 +7814,7 @@ public actor Pilot {
     }
 
     private static func isSensitive(_ app: AppInfo?, owners: [String?], sensitiveApps: [String]) -> Bool {
-        func matches(_ bundleID: String?) -> Bool {
-            guard let bundleID else { return false }
-            return sensitiveApps.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
-        }
-        return matches(app?.bundleID) || owners.contains(where: matches)
+        AppClass.isSensitive(app?.bundleID, in: sensitiveApps) || owners.contains { AppClass.isSensitive($0, in: sensitiveApps) }
     }
 
     /// Several selected items a delete would take at once: how many, when the view says.

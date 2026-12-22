@@ -694,6 +694,23 @@ import Testing
         #expect(rig.guardian.modes.get() == [.explicit])
     }
 
+    /// Settings › Hidden apps shows "Always ask" on for an app whatever the case of its bundle ID in the list, and macOS
+    /// opens it so too: the gate goes by the same rule.
+    @Test(arguments: [("com.example.vault", true), ("COM.Example.Vault", true), (" com.example.Vault ", true), ("com.example.vaults", false), ("", false)])
+    func anAppOnTheUsersListAsksHoweverItsBundleIDIsWritten(entry: String, asks: Bool) async {
+        for bundleID in ["com.example.Vault", "com.example.vault.Helper"] {
+            let rig = PilotRig(reflexes: readyReflexes()) { $0.sensitiveApps = [entry] }
+            let vault = AppInfo(name: "Vault", bundleID: bundleID, pid: 5)
+            rig.eyes.app.set(vault)
+            rig.ax.front.set(vault)
+            _ = await rig.run("click the new tab button")
+            #expect(rig.guardian.modes.get() == (asks ? [.explicit] : []), "\(bundleID)")
+            #expect((ScopeGuard.sensitiveCanonical(forBundleID: bundleID, sensitiveApps: [entry]) != nil) == asks)
+            #expect((AgentAccess.refusal(for: vault, sensitiveApps: [entry]) != nil) == asks)
+            #expect(TypingPace.isSlow(bundleID, list: [entry]) == asks)
+        }
+    }
+
     @Test(arguments: [("press return", "Messages", nil), ("press cmd+return", "Mail", nil),
                       ("type: on my way\nsee you", "Messages", nil), ("press return", "Google Chrome", "general - Acme - Slack")]
           as [(String, String, String?)])

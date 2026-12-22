@@ -1598,6 +1598,6 @@ enum TypingPace {
     /// Whether the app with `bundleID` is on the user's slow-typing list (a helper inside it counts as that app).
     static func isSlow(_ bundleID: String?, list: [String]) -> Bool {
         guard let bundleID else { return false }
-        return list.contains { SafetyRules.matchesBundleOrHelper(bundleID, base: $0) }
+        return list.contains { AppClass.isBundleID(bundleID, within: $0) }
     }
 }
