@@ -311,6 +311,25 @@ private struct Harness: @unchecked Sendable {
         #expect(CFEqual(tree.performedActions.first?.element, rpn.raw))
     }
 
+    /// On a busy Mac the first look can outlast the time there is for the effect. What it saw is old by then: the command
+    /// worked, and "outcome unknown" would have the task done over.
+    @Test func axMenuItemLooksOnceMoreWhenItsFirstLookOutlastedTheTime() async throws {
+        let h = Harness(config: Harness.fastConfig(menuEffectTimeout: .milliseconds(20)))
+        h.calculator.tree.onAction = { _, _ in .success }
+        let looks = Mutex(0)
+        try await h.hands.pressMenuItem(path: ["View", "RPN Mode"], verify: {
+            if looks.withLock({ $0 += 1; return $0 }) > 1 { return true }
+            try? await Task.sleep(for: .milliseconds(60))
+            return false
+        })
+        #expect(looks.withLock { $0 } == 2)
+        #expect(h.calculator.tree.performedActions.count == 1, "pressed exactly once")
+        // An effect that never comes is still not waited for.
+        await #expect(throws: OutcomeUnknown(technique: .axMenuItem)) {
+            try await h.hands.pressMenuItem(path: ["View", "RPN Mode"], verify: { false })
+        }
+    }
+
     @Test func axMenuItemWorksByCommandShortcutViaHandsPerform() async throws {
         let h = Harness()
         let tree = h.calculator.tree
@@ -1128,6 +1147,22 @@ private struct Harness: @unchecked Sendable {
             try await h.hands.pressMenuItem(path: ["View", "Popup Command"])
         }
         #expect(h.calculator.tree.performedActions.contains { CFEqual($0.element, popupMenu) && $0.action == AX.cancel })
+        #expect(h.hands.isBackgroundEnded)
+    }
+
+    /// Kept from looking until the time is over (a busy Mac), it looks once more before it says that nothing happened.
+    @Test func rule3TheLastLookIsNeverOlderThanTheTimeToWatch() async throws {
+        let h = Harness()
+        let tree = h.calculator.tree
+        let waits = Mutex(0)
+        let theft = await h.hands.sentinel.watch(for: .milliseconds(20), stopWhen: {
+            if waits.withLock({ $0 += 1; return $0 }) == 1 {
+                try? await Task.sleep(for: .milliseconds(60))
+                tree.focusedApplication = FakeCalculator.pid
+            }
+            return false
+        })
+        #expect(theft?.targetPID == FakeCalculator.pid)
         #expect(h.hands.isBackgroundEnded)
     }
 
