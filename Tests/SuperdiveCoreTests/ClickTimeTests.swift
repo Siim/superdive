@@ -83,7 +83,7 @@ import Testing
     @Test(arguments: [
         ("click send in half an hour", "click send"), ("tap send in half an hour", "tap send"), ("click publish tomorrow at nine", "click publish"), ("press send at five in the afternoon", "press send"),
         ("vajuta saada poole tunni pärast", "vajuta saada"), ("kliki avalda homme kell üheksa", "kliki avalda"), ("klõpsa saada kell viis õhtul", "klõpsa saada"),
-        ("puuduta avalda kümne minuti pärast", "puuduta avalda"), ("homme kell üheksa vajuta saada", "vajuta saada"),
+        ("puuduta avalda kümne minuti pärast", "puuduta avalda"), ("homme kell üheksa vajuta saada", "vajuta saada"), ("tomorrow at nine click remind me", "click remind me"),
     ])
     func aTimeThatIsClearMakesItASchedule(request: String, does: String) {
         guard case .schedule(let found, _, _)? = LaterFixture.parse(request) else { Issue.record("no schedule: \(request)"); return }

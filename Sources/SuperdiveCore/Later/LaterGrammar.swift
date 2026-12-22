@@ -279,7 +279,9 @@ public enum LaterGrammar {
         if start > 0 { timed.rest = LaterWords(timed.rest.text(from: start)) }
         guard let verb = timed.rest.keys.first, verbs.contains(verb), !notToDo.contains(where: { timed.rest.has($0, at: 0) }) else { return nil }
         // "Tap every day", "vajuta tuleta meelde tunni pärast", "kliki koosolekule kell üheksa": the time is in what is clicked.
-        if clickVerbs.contains(verb), timed.rest.count == 1 || SpokenTime.remindButtons.contains(timed.rest.keys[1]) || leading == nil && timed.rest.keys.last.map(SpokenTime.appointments.contains) == true { return nil }
+        // Said first, it is when to click: "homme kell üheksa kliki koosolekule".
+        if clickVerbs.contains(verb), timed.rest.count == 1
+            || leading == nil && (SpokenTime.remindButtons.contains(timed.rest.keys[1]) || timed.rest.keys.last.map(SpokenTime.appointments.contains) == true) { return nil }
         let isLeading = leading != nil
         if isLeading, hasAnotherTime(timed.rest, now: now, calendar: calendar) { return nil }
         if case .every = timed.when, hasALimit(timed.rest) || isAboutStopping(timed.rest) { return nil }
