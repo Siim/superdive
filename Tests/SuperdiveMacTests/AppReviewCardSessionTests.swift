@@ -478,8 +478,7 @@ private struct Unlocked: SuiteTrait, TestTrait, TestScoping {
         let rig = try await pausedToTalk()
         defer { rig.end() }
         rig.hud.beginComposing()
-        try await Task.sleep(for: .milliseconds(40))
-        #expect(rig.session.monitor.hudFocused)
+        #expect(await Starved.eventually { rig.session.monitor.hudFocused })
         rig.hud.cancelComposing()
         // The session has let go of the field.
         #expect(await Starved.eventually { !rig.session.monitor.hudFocused })

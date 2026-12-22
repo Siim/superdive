@@ -63,7 +63,7 @@ private final class FakeDesk: WebDesk {
             state.opened.append("\(app?.name ?? "-") \(url.isFileURL ? url.path(percentEncoded: false) : url.absoluteString)")
             return (state.failure, state.answers)
         }
-        if !answers { try await Task.sleep(for: .seconds(60)) }
+        if !answers { try await Task.sleep(for: Starved.never) }
         if let failure { throw failure }
         return app ?? Self.finder
     }
@@ -151,7 +151,7 @@ private final class FakeDesk: WebDesk {
         let clock = ContinuousClock(), began = clock.now
         #expect(await refusal("open https://example.com", on: desk, openTimeout: .milliseconds(50))
                 == "Safari didn't answer, so the page may not have opened.")
-        #expect(clock.now - began < .seconds(40), "the fake takes 60 s")
+        #expect(clock.now - began < Starved.hang, "the fake takes 90 s")
     }
 
     /// Asked before a coding agent's page opens: the app that would get it, without opening anything.

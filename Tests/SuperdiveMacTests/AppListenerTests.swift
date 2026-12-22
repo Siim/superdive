@@ -140,24 +140,19 @@ private final class Heard {
 
 @MainActor
 private func soon(_ condition: () async -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + Starved.patience
-    while ContinuousClock.now < deadline {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return await condition()
+    await Starved.eventually(condition)
 }
 
 @MainActor
 @Suite(.serialized) struct OpenMicListenerTests {
     private let mic = FedMicrophone()
-    /// Where this test's Mac tells of sleep and the lock.
-    private let signals = MacSignals.quiet
     private let sockets = ScriptedSockets()
     private let store: SettingsStore
     private let ears: Ears
     private let listener: Listener
     private let heard = Heard()
+    /// Where this test's Mac tells of sleep and the lock.
+    private let signals = MacSignals.quiet
 
     init() {
         store = SettingsStore(defaults: MemoryDefaults(suiteName: "superdive.tests.listener.\(UUID().uuidString)")!)
@@ -372,10 +367,12 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
     private func speak(_ chunks: Int = 20, stops: Bool = true) async {
         let handled = await ears.chunksHandled
         await mic.signal(.speechStarted(at: .now))
+        // The voice comes by a stream of its own, and goes on to the listener by another.
+        #expect(await soon { await ears.hearsVoice })
         await mic.feed(chunks)
         if stops { await mic.signal(.speechStopped(at: .now)) }
         #expect(await soon { await ears.chunksHandled >= handled + chunks })
-        // The voice comes by a stream of its own.
+        #expect(await soon { await ears.hearsVoice != stops })
         try? await Task.sleep(for: .milliseconds(30))
     }
 
@@ -788,6 +785,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         listener.openMicIdle = Starved.lag
         let socket = try await openAndConnect()
         // A TV talks on: words keep coming, none of them said to Superdive.
+        listener.openMicIdle = .seconds(1)
         var index = 0
         let closed = await soon {
             if !listener.micLive { return true }
@@ -802,6 +800,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
 
         // Said to Superdive now and then: it stays open.
         heard.ends = 0
+        listener.openMicIdle = Starved.lag
         let second = try await openAndConnectAgain()
         let keepUntil = ContinuousClock.now + listener.openMicIdle + .milliseconds(300)
         while ContinuousClock.now < keepUntil {
@@ -810,6 +809,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(listener.micLive, "something was said to Superdive within each idle time")
+        listener.openMicIdle = .seconds(1)
         #expect(await soon { !listener.micLive }, "then nothing: it closes")
     }
 
@@ -830,6 +830,7 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         listener.isBusy = { true }
         listener.keepsOpen = { false }
         _ = try await openAndConnect()
+        listener.openMicIdle = .milliseconds(200)
         #expect(await soon { !listener.micLive })
         #expect(await soon { await !ears.isListening })
         #expect(!VoiceRouting.taskKeepsMicOpen(taskRunning: true, paused: true, reviewWaiting: false))
@@ -872,13 +873,12 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         #expect(await !ears.isListening)
         #expect(sockets.all.count == 1, "nothing opened again")
 
-        // The observers are wired: the Mac going to sleep (posted in this process only) closes it too.
+        // The observers are wired: the Mac going to sleep, or its screen locking, closes it too. (Posted where only this
+        // test's listener hears it: in the Mac's own center it closed the microphones of the tests next to it.)
         _ = try await openAndConnectAgain()
         signals.workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
         #expect(await soon { !listener.micLive })
         #expect(heard.systemStops == 2)
-    }
-
         _ = try await openAndConnectAgain()
         signals.distributed.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         #expect(await soon { !listener.micLive })
@@ -887,6 +887,8 @@ private func soon(_ condition: () async -> Bool) async -> Bool {
         let real = MacSignals.real
         #expect(real.workspace === NSWorkspace.shared.notificationCenter && real.distributed === DistributedNotificationCenter.default())
         #expect(real.hearsInput)
+    }
+
     @Test func lockingOrSleepingNotifiesSystemStopEvenWhenMicIsClosed() {
         #expect(!listener.micLive)
         listener.system(.screenLocked)

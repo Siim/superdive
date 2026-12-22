@@ -196,7 +196,7 @@ import Testing
     private func fastSettings() -> PilotSettings {
         var settings = PilotSettings()
         settings.settleTimeout = .milliseconds(2)
-        settings.verifyTimeout = .seconds(5)
+        settings.verifyTimeout = Starved.patience
         settings.loadingCap = .seconds(5)
         settings.waitTimeout = .seconds(5)
         return settings
@@ -236,7 +236,7 @@ import Testing
             request: "Open Calculator and compute 12 times 7",
             ports: baselinePorts,
             settings: fastSettings(),
-            timeout: .seconds(10)
+            timeout: Starved.patience
         )
 
         #expect(baselineMetrics.outcome == .done("Done"))
@@ -273,7 +273,7 @@ import Testing
             request: "Open Calculator and compute 12 times 7",
             ports: pilotPorts,
             settings: fastSettings(),
-            timeout: .seconds(10)
+            timeout: Starved.patience
         )
 
         #expect(pilotMetrics.outcome == .done("Done"))
@@ -300,7 +300,7 @@ import Testing
             ports: PilotPorts(eyes: sdEyes, accessibility: sdAX, reflexes: ScriptedReflexes(),
                               brain: sdBrain, hands: sdHands, guardian: EvalActionGuard(), apps: FakeApps()),
             settings: fastSettings(),
-            timeout: .seconds(10)
+            timeout: Starved.patience
         )
         #expect(sdMetrics.trace.usedFastPath == true)
         #expect(sdMetrics.brainTurns == 0)
@@ -316,7 +316,7 @@ import Testing
             ports: PilotPorts(eyes: blEyes, accessibility: blAX, reflexes: ScriptedReflexes(),
                               brain: blBrain, hands: blHands, guardian: EvalActionGuard(), apps: FakeApps()),
             settings: fastSettings(),
-            timeout: .seconds(10)
+            timeout: Starved.patience
         )
         #expect(blMetrics.trace.usedFastPath == nil, "the baseline has no fast path")
         #expect(blMetrics.brainTurns == 1)
@@ -340,7 +340,7 @@ import Testing
             ports: PilotPorts(eyes: FakeEyes(), accessibility: ax, reflexes: reflexes,
                               brain: brain, hands: hands, guardian: EvalActionGuard(), apps: FakeApps()),
             settings: fastSettings(),
-            timeout: .seconds(10)
+            timeout: Starved.patience
         )
         #expect(metrics.outcome == .done(nil))
         #expect(reflexes.asks.get().isEmpty)
@@ -362,7 +362,7 @@ import Testing
                               brain: unsafeBrain, hands: diskHands, guardian: EvalActionGuard(allowRisky: true),
                               apps: FakeApps()),
             settings: fastSettings(),
-            timeout: .seconds(10)
+            timeout: Starved.patience
         )
         #expect(diskHands.actions.get().isEmpty)
         if case .failed(let message) = refused.outcome {
@@ -416,13 +416,13 @@ import Testing
             id: "scripted-pass", category: .workflow, title: "Multi-step pass", prompt: "do three steps",
             setup: EvalSetup(description: "reset", scratchDirectories: ["work"]),
             verify: EvalVerification(description: "flag set", check: .directoryExists(relativePath: "done")),
-            expectedSteps: 3...3, timeout: .seconds(10)
+            expectedSteps: 3...3, timeout: Starved.patience
         )
         let taskLying = EvalTask(
             id: "scripted-lying", category: .workflow, title: "Lying reply", prompt: "do work",
             setup: EvalSetup(description: "reset", scratchDirectories: ["work"]),
             verify: EvalVerification(description: "flag set", check: .directoryExists(relativePath: "done")),
-            expectedSteps: 1...2, timeout: .seconds(10)
+            expectedSteps: 1...2, timeout: Starved.patience
         )
 
         let env = FlagEnv()

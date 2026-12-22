@@ -778,8 +778,8 @@ private final class FakeEvalMac: ProcessRunner, EvalScreen, @unchecked Sendable 
     @Test func anArrowMarksItsEnd() async throws {
         let arrow = Step(kind: .draw, at: [0.1, 0.1], shape: .arrow, toAt: [0.8, 0.6], label: "Clear")
         let pilot = await EvalRunner.runSuperdive(request: "arrange the quarterly things nicely", ports: ports(ScriptedBrain([Plan(steps: [arrow])])),
-                                                  timeout: .seconds(10))
-        let baseline = await BaselineRunner.run(request: "where is it", ports: ports(ScriptedBrain([Plan(steps: [arrow])])), timeout: .seconds(10))
+                                                  timeout: Starved.patience)
+        let baseline = await BaselineRunner.run(request: "where is it", ports: ports(ScriptedBrain([Plan(steps: [arrow])])), timeout: Starved.patience)
         for metrics in [pilot, baseline] {
             let mark = try #require(metrics.trace.marks.first, "\(metrics.outcome)")
             #expect(mark.isOn(CGRect(x: 796, y: 596, width: 8, height: 8)), "\(mark)")
@@ -877,7 +877,7 @@ private final class FakeEvalMac: ProcessRunner, EvalScreen, @unchecked Sendable 
     /// It did nothing, so it isn't done.
     @Test func theBaselineDoesntCallAMacStepDone() async {
         let brain = ScriptedBrain(Array(repeating: Plan(reply: "Done", steps: [Step(kind: .mac, text: "volume 30")]), count: 5))
-        let metrics = await BaselineRunner.run(request: "set the volume", ports: ports(brain), timeout: .seconds(10))
+        let metrics = await BaselineRunner.run(request: "set the volume", ports: ports(brain), timeout: Starved.patience)
         if case .failed = metrics.outcome {} else { Issue.record("\(metrics.outcome)") }
         #expect(metrics.stepCount == 0)
     }

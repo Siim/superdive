@@ -762,13 +762,15 @@ import Testing
         let scripted = ScriptedReflexes(Self.findsAndVerifies)
         let hybrid = HybridReflexes(scripted: scripted, jev: jev)
 
+        // A clock of its own: the age Jev is told is exact.
+        let clock = FakeClock()
         let rig = PilotRig(reflexes: scripted, reflexesPort: hybrid, plans: [
             Plan(reply: "Drafted the email.", steps: [
                 Step(kind: .type, target: "the To field", text: "anna@example.com", doneWhen: "To filled"),
                 Step(kind: .type, target: "the Subject field", text: "Q3 Budget", doneWhen: "Subject filled"),
             ]),
             Plan(reply: "Should never call Brain.", steps: []),
-        ])
+        ], clock: clock)
         rig.eyes.app.set(Self.mail)
         rig.ax.front.set(Self.mail)
         rig.ax.windowTitle.set("Q3 Budget")
@@ -792,7 +794,7 @@ import Testing
         let routeBefore = scripted.routeCalls.get()
         rig.events.set([])
 
-        rig.advance(by: .seconds(35))
+        clock.advance(by: .seconds(35))
         let outcome = await rig.run("what's the subject?")
 
         #expect(outcome == .done("Subject: Q3 Budget"))

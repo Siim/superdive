@@ -64,11 +64,7 @@ import Testing
     }
 
     private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
-        for _ in 0..<200 {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return false
+        await Starved.eventually(condition)
     }
 
     // MARK: - Type-safety and defaults
@@ -198,10 +194,7 @@ import Testing
         // The takeover cuts the action off, and the tap's own pause, with its cause, comes a moment later. What the user
         // does while it is paused is no cause of it.
         let records = try await loggedRun(cut: ActionInterrupted(partial: false)) { pilot in
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.pause(cause: .clicked)
             await pilot.pause(cause: .key)
             await pilot.pause(cause: nil)
@@ -212,10 +205,7 @@ import Testing
 
     @Test func aDragLetGoOfForANudgeSaysTheMouseMoved() async throws {
         let records = try await loggedRun(cut: ActionInterrupted(partial: false, handMoved: true)) { pilot in
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.resume()
         }
         #expect(records.compactMap(\.pauseCause) == [.moved])
@@ -223,10 +213,7 @@ import Testing
 
     @Test func aPauseNobodyExplainedIsOther() async throws {
         let records = try await loggedRun(cut: ActionInterrupted(partial: false)) { pilot in
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.resume()
         }
         #expect(records.compactMap(\.pauseCause) == [.other])
@@ -377,7 +364,7 @@ import Testing
         let runner = SessionRunner(runner: FakeRunner(), process: process)
         let brain = ClaudeCodeBrain(model: "claude-sonnet-5-5", effort: "low", runner: runner,
                                     executable: URL(fileURLWithPath: "/opt/fake/bin/claude"),
-                                    timeout: .seconds(5), keepsWarmSpare: false)
+                                    timeout: Starved.never, keepsWarmSpare: false)
         let session = try await brain.openSession()
         let (events, error) = await brainCollect(session.turn(BrainRequest(task: "x")))
         #expect(error == nil)
@@ -410,7 +397,7 @@ import Testing
         let runner = CodexServerRunner(process)
         let brain = CodexBrain(model: "gpt-6-sol", effort: "low", runner: runner,
                                executable: URL(fileURLWithPath: "/opt/fake/bin/codex"),
-                               timeout: .seconds(5), maxSteps: PlanSchema.maxSteps,
+                               timeout: Starved.never, maxSteps: PlanSchema.maxSteps,
                                home: FileManager.default.homeDirectoryForCurrentUser,
                                transport: .appServer, server: nil, keepsWarmSpare: true,
                                refillDelay: .seconds(60))

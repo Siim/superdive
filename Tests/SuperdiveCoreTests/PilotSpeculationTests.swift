@@ -505,8 +505,7 @@ import Testing
             await rig.pilot.pause()
             #expect(await !rig.pilot.isSpeculating)
             gate.open()
-            try? await Task.sleep(for: .milliseconds(20))
-            #expect(brain.sessions.get().first?.isClosed == true)
+            #expect(await Starved.eventually { brain.sessions.get().first?.isClosed == true })
             #expect(rig.hands.actions.get().isEmpty, "takeover cancelled speculative leading step")
         }
 

@@ -116,7 +116,7 @@ public actor Pilot {
     /// the HUD or pausing the task. All of a coding agent's steps do (`shouldHoldKeyboardFocus`).
     private var hudFocused = false
     private var focusWaiters: [CheckedContinuation<Void, Never>] = []
-    private var waitingForHUDFocus = false
+    private(set) var waitingForHUDFocus = false
 
     // Per task.
     private var startedAt: ContinuousClock.Instant

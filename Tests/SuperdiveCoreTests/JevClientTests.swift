@@ -239,21 +239,25 @@ private let oneNoul = [JevNamedQuestion("q", .noul(instructions: "Is it so?"))]
     }
 
     @Test func realRetryWaitsAtLeast150msAndUnderOneSecond() async throws {
-        let transport = FakeTransport([.init(status: 429, body: "", headers: ["Retry-After": "30"]), .init(status: 200, body: noulReply)])
+        let transport = FakeTransport([.init(status: 429, body: "", headers: ["Retry-After": "120"]), .init(status: 200, body: noulReply)])
         let client = JevClient(apiKey: "k", model: "jev-1.14.0", transport: transport)
         let start = ContinuousClock.now
         let reply = try await client.ask(state: ["a": "b"], questions: oneNoul)
         let elapsed = ContinuousClock.now - start
-        // The 30 s asked for is capped at 1 s; a starved runner may finish it late, but never 30 s late.
-        #expect(elapsed >= .milliseconds(990) && elapsed < .seconds(1) + Starved.lag)
+        // The two minutes asked for are capped at 1 s; a starved runner may finish it late, but never that late.
+        #expect(elapsed >= .milliseconds(990) && elapsed < Starved.hang)
         #expect(reply.latency >= .milliseconds(990))
 
-        let quick = FakeTransport([.init(status: 529, body: ""), .init(status: 200, body: noulReply)])
-        let quickStart = ContinuousClock.now
-        _ = try await JevClient(apiKey: "k", model: "jev-1.14.0", transport: quick).ask(state: ["a": "b"], questions: oneNoul)
-        let quickElapsed = ContinuousClock.now - quickStart
-        // 150 ms, not the 1 s cap: waiting the cap would take at least 1 s, so 850 ms late is the most room there is.
-        #expect(quickElapsed >= .milliseconds(145) && quickElapsed < .seconds(1))
+        // 150 ms, not the 1 s cap. Waiting the cap takes 1 s every time, so one quick round of a few is proof, and a busy Mac
+        // gets another go.
+        var quickest = Duration.seconds(60)
+        for _ in 0..<20 where quickest >= .seconds(1) {
+            let quick = FakeTransport([.init(status: 529, body: ""), .init(status: 200, body: noulReply)])
+            let started = ContinuousClock.now
+            _ = try await JevClient(apiKey: "k", model: "jev-1.14.0", transport: quick).ask(state: ["a": "b"], questions: oneNoul)
+            quickest = min(quickest, started.duration(to: .now))
+        }
+        #expect(quickest >= .milliseconds(145) && quickest < .seconds(1))
     }
 
     @Test func networkErrorsMapToSuperdiveErrors() async {

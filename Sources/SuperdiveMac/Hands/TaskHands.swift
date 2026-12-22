@@ -55,6 +55,13 @@ public final class TaskHands: Hands, Sendable {
     /// True while a keyboard action (`.type` or `.keys`) is being performed.
     public var isKeyboardActing: Bool { state.withLock { $0.keyboardInFlight > 0 } }
 
+    /// How many calls of `idle` and `idleKeyboard` are parked until the action in flight ends. For tests: nobody polls.
+    var parked: Int {
+        state.withLock { state in
+            (Array(state.allWaiters.values) + state.keyboardWaiters.values).count { if case .waiting = $0 { true } else { false } }
+        }
+    }
+
     private static func isKeyboard(_ action: Action) -> Bool {
         switch action {
         case .type, .keys: true

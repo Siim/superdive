@@ -179,16 +179,19 @@ import Testing
 
     @Test func tasksOfOneClientRunInTheOrderSent() async throws {
         var timing = AgentDesk.Timing.quick
-        timing.patience = .seconds(10)
+        timing.patience = Starved.patience
         host.onRun.set { _, _ in
             try? await Task.sleep(for: .milliseconds(10))
             return .ended(.done(nil))
         }
         let client = await connect(timing)
         for id in 1...4 {
-            await client.call("do", ["task": .string("task \(id)")], id: .int(Int64(id)))
-            // Sent one after another, as a client does; each waits for the ones before.
-            try await Task.sleep(for: .milliseconds(5))
+            await client.call("do", ["task": .string("task \(id)")], id: .int(Int64(id)), progressToken: .int(Int64(id)))
+            // Sent one after another, as a client does: the next goes once this one runs or stands in line.
+            #expect(await soon {
+                host.runs.get().contains { $0.task.words == "task \(id)" }
+                    || client.messages.contains { $0["params"]?["progressToken"] == .int(Int64(id)) }
+            })
         }
         for id in 1...4 { #expect(await client.answer(to: .int(Int64(id))) != nil) }
         #expect(host.runs.get().map(\.task.words) == ["task 1", "task 2", "task 3", "task 4"])
@@ -209,7 +212,10 @@ import Testing
 
     @Test func cancellingACallStopsItsTaskAndFreesSuperdive() async throws {
         host.runsUntilStopped()
-        let client = await connect()
+        // The next waits its turn until the first is gone, however long that takes here; were it never freed, it gets no turn.
+        var timing = AgentDesk.Timing.quick
+        timing.patience = Starved.patience
+        let client = await connect(timing)
         await client.call("do", ["task": "x"], id: 1)
         #expect(await soon { host.runs.get().count == 1 })
         await client.send(["jsonrpc": "2.0", "method": "notifications/cancelled", "params": ["requestId": 1]])
@@ -275,13 +281,11 @@ import Testing
     @Test func aUserWhoTypedForAWhileHasNotUsedUpTheTime() async throws {
         host.onRun.set { _, send in
             send(.note(Pilot.heldForTypingNote))
-            try? await Task.sleep(for: .milliseconds(20))
             send(.note(Pilot.typingOverNote))
             // Longer than a user is waited for.
             try? await Task.sleep(for: Starved.lag + .milliseconds(150))
             return Task.isCancelled ? .cancelled : .ended(.done(nil))
         }
-        // The 20 ms above count against it, and on a busy Mac they last longer.
         var timing = AgentDesk.Timing.quick
         timing.userLimit = Starved.lag
         let client = await connect(timing)

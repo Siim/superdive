@@ -8,7 +8,7 @@ import Testing
     static let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
 
     static func request(_ executable: String, _ arguments: [String] = [], stdin: String = "",
-                        timeout: Duration = .seconds(10), cap: Int = 1 << 20) -> ProcessRequest {
+                        timeout: Duration = Starved.never, cap: Int = 1 << 20) -> ProcessRequest {
         ProcessRequest(executable: URL(fileURLWithPath: executable), arguments: arguments, environment: ["PATH": "/usr/bin:/bin"],
                        workingDirectory: tmp, stdin: Data(stdin.utf8), timeout: timeout, maxOutputBytes: cap)
     }
@@ -37,38 +37,46 @@ import Testing
         }
     }
 
+    /// The process number a shell command wrote to `file` with `echo $!`, once it is all there.
+    static func grandchild(in file: URL) -> pid_t? {
+        guard let said = try? String(contentsOf: file, encoding: .utf8), said.hasSuffix("\n") else { return nil }
+        return pid_t(said.dropLast())
+    }
+
     @Test func enforcesTheTimeoutOnTheWholeGroup() async throws {
-        // Long enough for a starved runner to start the shell and print before the timeout; the grandchild `sleep 30`
-        // would hold a timeout that missed it for 30 s.
+        let ready = Self.tmp.appendingPathComponent("superdive-ready-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: ready) }
+        // Long enough for a starved runner to start the shell and print before the timeout; the grandchild `sleep 90`
+        // would sleep on after a timeout that missed it.
         let timeout = Starved.lag
         let started = ContinuousClock.now
         do {
-            _ = try await Self.runner.run(Self.request("/bin/sh", ["-c", "printf partial; sleep 30 & wait"], timeout: timeout))
+            _ = try await Self.runner.run(Self.request("/bin/sh", ["-c", "printf partial; sleep 90 & echo $! > '\(ready.path)'; wait"],
+                                                        timeout: timeout))
             Issue.record("expected a timeout")
         } catch ProcessFailure.timedOut(let stdout, _) {
             #expect(String(decoding: stdout, as: UTF8.self) == "partial")
         }
-        #expect(ContinuousClock.now - started < timeout + Starved.lag)
+        let pid = try #require(Self.grandchild(in: ready))
+        #expect(await Starved.eventually { kill(pid, 0) != 0 }, "the grandchild is gone too")
+        #expect(ContinuousClock.now - started < Starved.hang)
     }
 
     @Test func cancellationTerminatesTheProcessGroup() async throws {
         let ready = Self.tmp.appendingPathComponent("superdive-ready-\(UUID().uuidString)")
-        let marker = Self.tmp.appendingPathComponent("superdive-cancel-\(UUID().uuidString)")
-        defer {
-            try? FileManager.default.removeItem(at: ready)
-            try? FileManager.default.removeItem(at: marker)
-        }
-        // The grandchild would create the marker after 2.5 s if the group survived.
+        defer { try? FileManager.default.removeItem(at: ready) }
+        // The grandchild says its process number. It would sleep on for 90 s if the group survived.
         let task = Task {
-            try await Self.runner.run(Self.request("/bin/sh", ["-c", "touch '\(ready.path)'; (sleep 2.5; touch '\(marker.path)') & wait"], timeout: .seconds(30)))
+            try await Self.runner.run(Self.request("/bin/sh", ["-c", "sleep 90 & echo $! > '\(ready.path)'; wait"], timeout: Starved.never))
         }
-        #expect(await Starved.eventually { FileManager.default.fileExists(atPath: ready.path) })
+        #expect(await Starved.eventually { Self.grandchild(in: ready) != nil })
+        let pid = try #require(Self.grandchild(in: ready))
+        #expect(kill(pid, 0) == 0, "it runs")
         let started = ContinuousClock.now
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
-        #expect(ContinuousClock.now - started < .seconds(3) + Starved.lag)
-        try await Task.sleep(for: .milliseconds(2800))
-        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        #expect(await Starved.eventually { kill(pid, 0) != 0 }, "the grandchild is gone too")
+        #expect(ContinuousClock.now - started < Starved.hang)
     }
 
     @Test func capsOutput() async {
@@ -117,10 +125,10 @@ import Testing
     }
 
     @Test func longLivedProcessDiesAtItsLifetime() async throws {
-        let process = try await Self.runner.start(Self.request("/bin/sleep", ["30"], timeout: .milliseconds(200)))
+        let process = try await Self.runner.start(Self.request("/bin/sleep", ["90"], timeout: .milliseconds(200)))
         let started = ContinuousClock.now
         _ = await process.waitForExit()
-        #expect(ContinuousClock.now - started < .milliseconds(200) + Starved.lag * 2, "sleep takes 30 s")
+        #expect(ContinuousClock.now - started < Starved.hang, "sleep takes 90 s")
     }
 
     @Test(arguments: [

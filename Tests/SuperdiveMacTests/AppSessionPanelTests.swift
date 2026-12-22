@@ -598,10 +598,7 @@ private func settled() async {
         hud.minimize()
         #expect(!hud.isComposing)
         #expect(hud.showsOrb)
-        for _ in 0..<200 where !session.calls.contains("endTyping true") {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(session.calls.contains("endTyping true"), "the keyboard goes back to the user's app")
+        #expect(await Starved.eventually { session.calls.contains("endTyping true") }, "the keyboard goes back to the user's app")
     }
 
     @Test func closingTheOrbEndsTheSessionOnlyWithNothingGoingOn() {

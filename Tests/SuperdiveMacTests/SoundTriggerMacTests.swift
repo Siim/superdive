@@ -92,21 +92,13 @@ private final class SoundManualClock: Sendable {
     func advance(_ duration: Duration) { instant.withLock { $0 += duration } }
 }
 
-private func eventually(checks: Int = 200, _ condition: @Sendable () async -> Bool) async -> Bool {
-    for _ in 0..<checks {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return false
+private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
+    await Starved.eventually(condition)
 }
 
 @MainActor
-private func eventuallyMain(checks: Int = 200, _ condition: () async -> Bool) async -> Bool {
-    for _ in 0..<checks {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return false
+private func eventuallyMain(_ condition: () async -> Bool) async -> Bool {
+    await Starved.eventually(condition)
 }
 
 private func makeSilenceBuffer(sampleRate: Double = 16_000, frames: AVAudioFrameCount = 4096) -> AVAudioPCMBuffer {
@@ -218,7 +210,7 @@ private func makeSilenceBuffer(sampleRate: Double = 16_000, frames: AVAudioFrame
 
         // 2. Active speech -> isSpeechActive is true.
         await mic.signal(.speechStarted(at: clock.now))
-        try await Task.sleep(for: .milliseconds(20))
+        #expect(await eventually { await ears.hearsVoice })
         let snap2 = SoundDetection(sound: .fingerSnap, confidence: 0.94, timestamp: .seconds(2))
         await mic.emitSound(snap2)
         #expect(await eventually { received.withLock { $0.count == 2 } })
@@ -226,7 +218,7 @@ private func makeSilenceBuffer(sampleRate: Double = 16_000, frames: AVAudioFrame
 
         // 3. Within speechQuietGrace right after speech stops -> still suppressed.
         await mic.signal(.speechStopped(at: clock.now))
-        try await Task.sleep(for: .milliseconds(20))
+        #expect(await eventually { await !ears.hearsVoice })
         clock.advance(.milliseconds(200))
         let snap3 = SoundDetection(sound: .fingerSnap, confidence: 0.94, timestamp: .seconds(3))
         await mic.emitSound(snap3)

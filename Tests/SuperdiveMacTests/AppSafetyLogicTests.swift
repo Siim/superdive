@@ -377,8 +377,7 @@ import Testing
         let watch = ScreenLockWatch.start(every: .milliseconds(2), isLocked: {
             states.withLock { list in list.count > 1 ? list.removeFirst() : list[0] }
         }, onLock: { heard.withLock { $0 += 1 } })
-        for _ in 0..<200 where states.withLock({ $0.count }) > 1 { try? await Task.sleep(for: .milliseconds(5)) }
-        try? await Task.sleep(for: .milliseconds(20))
+        _ = await Starved.eventually { heard.withLock { $0 } == 2 }
         watch.cancel()
         #expect(heard.withLock { $0 } == 2)
     }

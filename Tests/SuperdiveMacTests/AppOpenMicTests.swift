@@ -423,10 +423,7 @@ import SuperdiveCore
 
 @MainActor
 private func until(_ condition: () -> Bool) async {
-    for _ in 0..<200 {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+    _ = await Starved.eventually(condition)
 }
 
 @MainActor
@@ -842,12 +839,7 @@ private actor KeytermSocketRecorder {
 
 @Suite struct EarsDynamicKeytermsTests {
     private func waitUntil(_ condition: () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + Starved.patience
-        while ContinuousClock.now < deadline {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return await condition()
+        await Starved.eventually(condition)
     }
 
     @Test func updateKeytermsReplacesUnusedSpareAndAppliesToReconnect() async throws {
@@ -925,12 +917,7 @@ private struct SpeechStartNoApps: AppCatalog {
 @MainActor
 @Suite struct Wave2BOpenMicRegressionTests {
     private func waitUntil(_ condition: () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + Starved.patience
-        while ContinuousClock.now < deadline {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        return await condition()
+        await Starved.eventually(condition)
     }
 
     @Test func listenerOnSpeechStartFiresOnArmedToStreamingTransition() async throws {

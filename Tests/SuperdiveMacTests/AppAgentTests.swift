@@ -24,9 +24,7 @@ private final class NoSecrets: SecretStore {
 /// Whether `condition` holds in the end. For what should happen, never to decide that something didn't.
 @MainActor
 private func eventually(_ condition: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(10)
-    while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(3)) }
-    return condition()
+    await Starved.eventually(condition)
 }
 
 /// A coding agent's tasks in the app's own session. Without a key no task gets as far as the screen, on any Mac.

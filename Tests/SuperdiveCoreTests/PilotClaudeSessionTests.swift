@@ -61,10 +61,8 @@ private func run(_ rig: PilotRig, within limit: Duration = Starved.patience) asy
 }
 
 /// Polls `condition` until it holds or `limit` passes. Waits for something to happen; never decides an outcome.
-private func eventually(within limit: Duration = .seconds(2), _ condition: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + limit
-    while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(1)) }
-    return condition()
+private func eventually(within limit: Duration = Starved.patience, _ condition: () -> Bool) async -> Bool {
+    await Starved.eventually(within: limit, condition)
 }
 
 /// A Brain whose sessions are real `ClaudeSession`s, wired as `ClaudeCodeBrain.openSession` wires them, each over
@@ -82,7 +80,7 @@ final class ClaudeProcessBrain: Brain, @unchecked Sendable {
     let terminatedAtOpen = Locked<[[Bool]]>([])
     private let timeout: Duration
 
-    init(_ processes: [SessionProcess], timeout: Duration = .seconds(10)) {
+    init(_ processes: [SessionProcess], timeout: Duration = Starved.never) {
         self.processes = processes
         self.timeout = timeout
     }

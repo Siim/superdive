@@ -109,9 +109,7 @@ import struct SuperdiveCore.TypedTexts
         model.apply(.drawing(persistent))
         #expect(model.drawings.count == 2)
 
-        for _ in 0..<40 where model.drawings.count > 1 {
-            try? await Task.sleep(for: .milliseconds(15))
-        }
+        _ = await Starved.eventually { model.drawings.count <= 1 }
         #expect(model.drawings.count == 1)
         #expect(model.drawings[0].drawing == persistent)
     }

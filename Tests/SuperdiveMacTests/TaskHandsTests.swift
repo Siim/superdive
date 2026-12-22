@@ -36,10 +36,7 @@ private final class FakeHands: Hands {
 }
 
 private func until(_ condition: () -> Bool) async {
-    for _ in 0..<200 {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+    _ = await Starved.eventually(condition)
 }
 
 @Suite struct TaskHandsTests {
@@ -86,10 +83,10 @@ private func until(_ condition: () -> Bool) async {
 
     @Test func theWayIsClearedBeforeTheActionAndAStopInBetweenCancelsIt() async {
         let fake = FakeHands()
-        let cleared = Mutex<[Action]>([])
+        let cleared = Mutex<[Action]>([]), isClear = Mutex(true)
         let hands = TaskHands(fake) { action in
             cleared.withLock { $0.append(action) }
-            try? await Task.sleep(for: .milliseconds(50))
+            while !isClear.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(2)) }
             return true
         }
         let click = Action.click(at: CGPoint(x: 700, y: 870), button: .left, count: 1)
@@ -97,9 +94,11 @@ private func until(_ condition: () -> Bool) async {
         #expect(cleared.withLock { $0 } == [click])
         #expect(fake.log.count == 1)
 
+        isClear.withLock { $0 = false }
         let stopped = Task { try await hands.perform(click) }
-        try? await Task.sleep(for: .milliseconds(10))
+        await until { cleared.withLock { $0.count } == 2 }
         stopped.cancel()
+        isClear.withLock { $0 = true }
         await #expect(throws: CancellationError.self) { try await stopped.value }
         #expect(fake.log.count == 1, "the Pilot was stopped while the HUD moved: no click")
     }
@@ -190,36 +189,25 @@ private func until(_ condition: () -> Bool) async {
         #expect(await hands.idle())
     }
 
-    @Test func idleAndIdleKeyboardWakeImmediatelyViaContinuationsAndHandleCancellation() async {
-        // One round can be late on a busy machine (a CI runner), so the typical round counts: a 10 ms poll would answer
-        // after 5 ms on average, a continuation in microseconds.
-        var latencies: [Duration] = []
-        for round in 1...21 {
-            let fake = FakeHands()
-            let hands = TaskHands(fake)
-            fake.hold()
-            let typing = Task { try await hands.perform(.type("burst", into: nil)) }
-            await until { hands.isKeyboardActing }
+    /// Told by what each call waits on, not by a stopwatch: a poll would answer up to its interval late, which a busy Mac hides.
+    @Test func idleAndIdleKeyboardWakeImmediatelyViaContinuationsAndHandleCancellation() async throws {
+        let fake = FakeHands()
+        let hands = TaskHands(fake)
+        fake.hold()
+        let typing = Task { try await hands.perform(.type("burst", into: nil)) }
+        await until { hands.isKeyboardActing }
 
-            // Spawn multiple concurrent waiters + one cancelled waiter.
-            let waiter1 = Task { await hands.idle(timeout: .seconds(30)) }
-            let waiter2 = Task { await hands.idle(timeout: .seconds(30)) }
-            let kbWaiter = Task { await hands.idleKeyboard(timeout: .seconds(30)) }
-            let cancelled = Task { await hands.idle(timeout: .seconds(30)) }
-            try? await Task.sleep(for: .milliseconds(5))
-            cancelled.cancel()
-            #expect(await cancelled.value == false)
+        let waiters = [Task { await hands.idle(timeout: Starved.never) }, Task { await hands.idle(timeout: Starved.never) },
+                       Task { await hands.idleKeyboard(timeout: Starved.never) }]
+        let cancelled = Task { await hands.idle(timeout: Starved.never) }
+        #expect(await Starved.eventually { hands.parked == 4 }, "each waits for the action itself")
+        cancelled.cancel()
+        #expect(await cancelled.value == false)
+        #expect(hands.parked == 3, "the others wait on")
 
-            let releasedAt = ContinuousClock.now
-            fake.release()
-            let r1 = await waiter1.value
-            let r2 = await waiter2.value
-            let rKB = await kbWaiter.value
-            latencies.append(releasedAt.duration(to: .now))
-            try? await typing.value
-            #expect(r1 && r2 && rKB, "round \(round)")
-        }
-        let typical = latencies.sorted()[latencies.count / 2]
-        #expect(typical < .milliseconds(3), "continuation wakeup avoids 10 ms polling delay (\(typical))")
+        fake.release()
+        try await typing.value
+        #expect(hands.parked == 0, "woken as the action ends, not at a later look")
+        for waiter in waiters { #expect(await waiter.value) }
     }
 }

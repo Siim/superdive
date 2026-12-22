@@ -69,11 +69,7 @@ private final class LaunchSpy: Sendable {
 }
 
 private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async -> Bool {
-    for _ in 0..<200 {
-        if await MainActor.run(body: condition) { return true }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-    return await MainActor.run(body: condition)
+    await Starved.eventually { await MainActor.run(body: condition) }
 }
 
 @MainActor

@@ -18,7 +18,21 @@ private final class FakeSessionDialog: SessionDialog, @unchecked Sendable {
         return open.get()
     }
 
+    /// Runs before each try to answer, with its number.
+    let onAnswer = Locked<@Sendable (Int) async -> Void>({ _ in })
+    private let tries = Locked(0)
+
+    /// The question comes up for the first look after `gate` opens that isn't the one made at once with the no.
+    func opensLate(_ end: SessionEnd, after gate: Gate) {
+        onAnswer.set { [open] number in
+            guard number == 2 else { return }
+            await gate.wait()
+            open.set(end)
+        }
+    }
+
     func answer(_ yes: Bool) async -> Bool {
+        await onAnswer.get()(tries.mutate { $0 += 1; return $0 })
         guard open.get() != nil else { return false }
         answers.mutate { $0.append(yes) }
         open.set(nil)
@@ -130,7 +144,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
     @Test func stoppingOrCorrectingCancelsTheQuestion() async {
         for corrects in [true, false] {
             let rig = EndRig([click("Restart… in the Apple menu"), Step(kind: .wait, text: "the Mac restarts")], label: "Restart…",
-                             further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = .seconds(20) }
+                             further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = Starved.patience }
             let task = Task { await rig.run("restart my Mac") }
             #expect(await Starved.eventually { rig.dialog.looks.get() >= 2 })
             if corrects {
@@ -151,13 +165,15 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
     @Test func aQuestionThatComesUpAfterTheNoIsCancelledToo() async {
         for corrects in [true, false] {
             let rig = EndRig([click("Restart… in the Apple menu"), Step(kind: .wait, text: "the Mac restarts")], label: "Restart…",
-                             further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = .seconds(20) }
+                             further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = Starved.patience }
+            let over = Gate()
+            rig.dialog.opensLate(.restart, after: over)
             let task = Task { await rig.run("restart my Mac") }
             #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
             if corrects { #expect(await rig.pilot.steer("no, don't", origin: .typed)) } else { await rig.pilot.stop() }
             _ = await task.value
             #expect(rig.dialog.answers.get().isEmpty)
-            rig.dialog.open.set(.restart)
+            over.open()
             #expect(await Starved.eventually { rig.dialog.answers.get() == [false] }, "corrects: \(corrects)")
         }
     }
@@ -167,16 +183,18 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
         let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…")
         rig.hands.cuts.set([ActionInterrupted(partial: true)])
         rig.hands.onPerform.set { [pilot = rig.pilot] _ in Task { await pilot.stop() } }
+        let over = Gate()
+        rig.dialog.opensLate(.restart, after: over)
         _ = await rig.run("restart my Mac")
         #expect(rig.hands.actions.get().count == 1)
-        rig.dialog.open.set(.restart)
+        over.open()
         #expect(await Starved.eventually { rig.dialog.answers.get() == [false] })
     }
 
     /// Stop, a takeover or a correction just as the question is found: it isn't answered with yes any more.
     @Test func aNoWhileItLooksIsInTime() async {
         for how in ["stop", "pause", "steer"] {
-            let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", asks: .restart, further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = .seconds(20) }
+            let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", asks: .restart, further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = Starved.patience }
             rig.dialog.onLook.set { [pilot = rig.pilot] in
                 switch how {
                 case "stop": await pilot.stop()
@@ -199,7 +217,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
 
     /// Asked for again right after a Stop, the new question is one the user wants.
     @Test func aNewRestartIsNotCancelledForTheLastNo() async {
-        let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", further: [Plan(steps: [click("Restart… in the Apple menu")])]) { $0.verifyTimeout = .seconds(20) }
+        let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", further: [Plan(steps: [click("Restart… in the Apple menu")])]) { $0.verifyTimeout = Starved.patience }
         let first = Task { await rig.run("restart my Mac") }
         #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
         await rig.pilot.stop()
@@ -216,7 +234,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
     /// are done.
     @Test func typingToSuperdiveHoldsTheAnswer() async {
         for corrects in [true, false] {
-            let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = .seconds(20) }
+            let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…", further: [Plan(reply: "OK.", steps: [])]) { $0.verifyTimeout = Starved.patience }
             let task = Task { await rig.run("restart my Mac") }
             #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
             await rig.pilot.setHUDFocused(true)
@@ -233,7 +251,7 @@ private func click(_ target: String) -> Step { Step(kind: .click, target: target
 
     /// While the user has the controls Superdive answers nothing for them.
     @Test func aTakeoverLeavesTheQuestionToTheUser() async {
-        let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…") { $0.verifyTimeout = .seconds(20) }
+        let rig = EndRig([click("Restart… in the Apple menu")], label: "Restart…") { $0.verifyTimeout = Starved.patience }
         let task = Task { await rig.run("restart my Mac") }
         #expect(await Starved.eventually { rig.dialog.looks.get() >= 1 })
         await rig.pilot.pause()

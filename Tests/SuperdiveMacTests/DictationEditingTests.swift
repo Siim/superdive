@@ -375,12 +375,7 @@ private struct NoSecrets: SecretStore {
     }
 
     private func waitUntil(_ condition: () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + Starved.patience
-        while ContinuousClock.now < deadline {
-            if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        return await condition()
+        await Starved.eventually(condition)
     }
 
     private func run(_ prepare: (SettingsStore) -> Void = { _ in },

@@ -323,25 +323,33 @@ private func countChunks(_ chunks: AsyncStream<Data>) async -> Int {
                                        retries: [.milliseconds(10), .milliseconds(20), .milliseconds(30)])
 
     @Test func aBurstOfChangesRebuildsOnce() async throws {
-        // A debounce long against the burst's gaps, so a loaded machine's late wake-ups can't split the burst.
-        let restarter = EngineRestarter(debounce: .milliseconds(400), retries: [.milliseconds(10)])
-        let counter = Counter(succeedOn: 1)
-        let start = ContinuousClock.now
-        var lastChange = start
-        for _ in 0..<4 {
-            await restarter.changed(rebuild: { counter.rebuild() }, gaveUp: { counter.gaveUp.withLock { $0 += 1 } })
-            lastChange = .now
-            try await Task.sleep(for: .milliseconds(5))
+        // A debounce long against the burst's gaps. A starved runner can still be so late between two changes that they are
+        // two bursts: that round says nothing, and the next one is tried.
+        let debounce = Duration.milliseconds(400)
+        for _ in 0..<20 {
+            let restarter = EngineRestarter(debounce: debounce, retries: [.milliseconds(10)])
+            let counter = Counter(succeedOn: 1)
+            let start = ContinuousClock.now
+            var lastChange = start, widestGap = Duration.zero
+            for _ in 0..<4 {
+                let before = lastChange
+                lastChange = .now
+                await restarter.changed(rebuild: { counter.rebuild() }, gaveUp: { counter.gaveUp.withLock { $0 += 1 } })
+                widestGap = max(widestGap, before.duration(to: .now))
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard widestGap < debounce else { continue }
+            try await Task.sleep(for: .milliseconds(50))
+            let settling = counter.rebuilds.withLock { $0 }
+            if start.duration(to: .now) < .milliseconds(350) { #expect(settling == 0, "still settling") }
+            #expect(await Starved.eventually { counter.rebuilds.withLock { $0 } > 0 })
+            #expect(ContinuousClock.now - lastChange >= debounce, "the debounce runs from the last change")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(counter.rebuilds.withLock { $0 } == 1, "once for the whole burst")
+            #expect(counter.gaveUp.withLock { $0 } == 0)
+            return
         }
-        try await Task.sleep(for: .milliseconds(50))
-        if ContinuousClock.now - start < .milliseconds(350) {
-            #expect(counter.rebuilds.withLock { $0 } == 0, "still settling")
-        }
-        #expect(await Starved.eventually { counter.rebuilds.withLock { $0 } > 0 })
-        #expect(ContinuousClock.now - lastChange >= .milliseconds(400), "the debounce runs from the last change")
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(counter.rebuilds.withLock { $0 } == 1, "once for the whole burst")
-        #expect(counter.gaveUp.withLock { $0 } == 0)
+        Issue.record("No burst came through whole in 20 rounds")
     }
 
     @Test func aDeviceThatIsntReadyIsTriedThreeMoreTimes() async throws {

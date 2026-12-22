@@ -252,8 +252,9 @@ private struct BackgroundRig {
     }
 
     func run(_ request: String, origin: RequestOrigin = .openMic, agent: AgentScope? = nil) async -> Outcome {
+        let before = events.get().count
         let outcome = await pilot.run(request, origin: origin, agent: agent)
-        try? await Task.sleep(for: .milliseconds(15))
+        await events.ended(after: before)
         return outcome
     }
 

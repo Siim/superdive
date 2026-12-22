@@ -211,10 +211,7 @@ import Testing
         rig.hands.cuts.set([ActionInterrupted(partial: true)])
         let pilot = rig.pilot
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.resume()
         }
         #expect(await rig.run(Self.request) == .done("Left it."))

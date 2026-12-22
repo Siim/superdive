@@ -83,12 +83,7 @@ private func pcmChunk(bytes: Int, amplitude: Int16) -> Data {
 
 @MainActor
 private func waitUntil(_ condition: () async -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + Starved.patience
-    while ContinuousClock.now < deadline {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return await condition()
+    await Starved.eventually(condition)
 }
 
 @MainActor

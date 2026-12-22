@@ -147,10 +147,7 @@ final class HUDTestSession: SessionController {
 
 @MainActor
 private func until(_ condition: () -> Bool) async {
-    for _ in 0..<200 {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
+    _ = await Starved.eventually(condition)
 }
 
 @MainActor
@@ -424,7 +421,7 @@ private func until(_ condition: () -> Bool) async {
         session.micLive = true
         session.micStaysOpen = true
         #expect(hud.voiceLag == .milliseconds(300))
-        hud.voiceLag = .seconds(3)
+        hud.voiceLag = Starved.never
         review(1, countdown: .milliseconds(50))
         try? await Task.sleep(for: .milliseconds(300))
         #expect(session.calls.isEmpty, "it ran out, and waits for the voice to be reported")

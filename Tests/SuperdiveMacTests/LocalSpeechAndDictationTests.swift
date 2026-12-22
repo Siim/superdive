@@ -202,7 +202,7 @@ struct LocalSpeechAndDictationTests {
             return list
         })
         manager.download(old)
-        for _ in 0..<500 where manager.isDownloading(old.id) { try await Task.sleep(for: .milliseconds(10)) }
+        _ = await Starved.eventually { !manager.isDownloading(old.id) }
         #expect(manager.lastErrorSnapshot() == nil)
         #expect(manager.isInstalled(old.id))
         #expect(asked.withLock { $0 } == 1)

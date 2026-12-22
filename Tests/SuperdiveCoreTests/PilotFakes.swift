@@ -345,6 +345,18 @@ struct FakeApps: AppCatalog {
     func app(toOpen name: String) async -> AppInfo? { opens[name] }
 }
 
+/// The Pilot's events, read off its stream by another task: a test that looks at them waits until the run's last one is in.
+extension Locked where Value == [PilotEvent] {
+    /// Waits for the end of a run that started when `before` events were there: its outcome, and the state after it.
+    func ended(after before: Int) async {
+        _ = await Starved.eventually {
+            let events = self.get().dropFirst(before)
+            guard let outcome = events.lastIndex(where: { if case .outcome = $0 { true } else { false } }) else { return false }
+            return events[outcome...].contains { [.state(.done), .state(.failed), .state(.stopped)].contains($0) }
+        }
+    }
+}
+
 /// Builds a Pilot over fakes with fast timeouts.
 struct PilotRig {
     let eyes: FakeEyes
@@ -409,9 +421,23 @@ struct PilotRig {
     }
 
     func run(_ request: String, origin: RequestOrigin = .openMic, isContinuation: Bool = false) async -> Outcome {
+        let before = events.get().count
         let outcome = await pilot.run(request, origin: origin, isContinuation: isContinuation)
-        try? await Task.sleep(for: .milliseconds(10))
+        await events.ended(after: before)
         return outcome
+    }
+
+    /// The screen settles only once the whole of the first plan is in. A one-shot Brain's steps come through a stream too, and
+    /// the look after step 1 asks about step 2 only when it knows it. An app the request names first is opened before the
+    /// Brain is even asked, so that settling has no plan to wait for.
+    func settlesOnceThePlanIsIn() {
+        let events = self.events, requests = brain.requests, steps = brain.plans.get().first?.steps.count ?? 0
+        eyes.onSettle.set {
+            guard !requests.get().isEmpty else { return }
+            _ = await Starved.eventually {
+                events.get().contains { if case .plan(let plan) = $0 { plan.steps.count >= steps } else { false } }
+            }
+        }
     }
 
     /// Waits until step `index` is finished, for what comes between two steps: a pause while the step still acts is

@@ -11,10 +11,7 @@ import Testing
         rig.ax.secureInput.set(true)
         let pilot = rig.pilot, ax = rig.ax
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             meanwhile()
             ax.secureInput.set(false)
             await pilot.resume()
@@ -32,10 +29,7 @@ import Testing
             guard !armed.mutate({ was -> Bool in defer { was = true }; return was }) else { return }
             ax.secureInput.set(true)
             Task {
-                for _ in 0..<400 {
-                    if await pilot.isPaused { break }
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
+                _ = await Starved.eventually { await pilot.isPaused }
                 meanwhile()
                 ax.secureInput.set(false)
                 await pilot.resume()
@@ -483,11 +477,9 @@ import Testing
 
     // MARK: Steps decided before a pause that started earlier
 
-    /// Polls `condition` for up to two seconds.
+    /// Polls `condition` until it holds, or `Starved.patience` has passed.
     private func until(_ condition: () -> Bool) async {
-        for _ in 0..<400 where !condition() {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        _ = await Starved.eventually(condition)
     }
 
     /// Runs `request` on a Brain whose only step is held back until the user has taken over: the step arrives while
@@ -704,10 +696,7 @@ import Testing
         rig.hands.holds.set(1)
         let pilot = rig.pilot
         Task {
-            for _ in 0..<400 {
-                if await pilot.isPaused { break }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
+            _ = await Starved.eventually { await pilot.isPaused }
             await pilot.resume()
         }
         let outcome = await rig.run("click the OK button")

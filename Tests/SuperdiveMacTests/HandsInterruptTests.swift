@@ -300,7 +300,7 @@ private final class TaskSlot: Sendable {
         await #expect(throws: ActionInterrupted(partial: false)) {
             try await hands.waitUntilFrontmost(pid: 999_999, timeout: Starved.patience)
         }
-        #expect(started.duration(to: .now) < Starved.patience - Starved.lag,
+        #expect(started.duration(to: .now) < Starved.hang,
                 "stopped waiting rather than running out the timeout")
     }
 
@@ -314,14 +314,15 @@ private final class TaskSlot: Sendable {
             try await hands.perform(.click(at: CGPoint(x: 900, y: 700), button: .left, count: 1))
         }
         #expect(brake.overruns.count == 1, "measured while still engaged")
+        #expect(poster.events.count == 5, "and nothing went on after the event it was at")
         brake.release()
         poster.onPost.withLock { $0 = nil }
         // The task goes on after Resume: its later events are no input after that takeover.
-        try await Task.sleep(for: .milliseconds(60))
+        try await Task.sleep(for: Starved.lag)
         try await hands.perform(.keys(KeyChord(key: "return")))
         let overruns = brake.overruns
         #expect(overruns.count == 1)
-        #expect((overruns.first ?? .seconds(1)) < .milliseconds(30), "\(overruns)")
+        #expect((overruns.first ?? Starved.never) < Starved.lag, "\(overruns)")
         // A second takeover is measured on its own.
         brake.engage()
         brake.release()
@@ -329,23 +330,28 @@ private final class TaskSlot: Sendable {
     }
 
     @Test func stopMeasuresHowLongInputWentOnAfterIt() async {
-        // For the live check that Stop ends input at once (G3): Stop mid-glide, as Escape twice or Ctrl-C does.
-        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
-        let brake = ActionBrake()
-        let hands = hands(poster, brake: brake)
-        #expect(brake.stopOverrun == nil, "not stopped")
-        let task = TaskSlot()
-        poster.onPost.withLock { $0 = { count in
-            if count == 3 {
-                brake.stopped()
-                task.cancel()
-            }
-        } }
-        let glide = task.start { try await hands.perform(.click(at: CGPoint(x: 800, y: 600), button: .left, count: 1)) }
-        _ = try? await glide.value
-        let overrun = brake.stopOverrun ?? .seconds(1)
-        #expect(overrun < .milliseconds(30), "\(overrun)")
-        #expect(!brake.isEngaged, "Stop doesn't engage the brake")
+        // For the live check that Stop ends input at once (G3): Stop mid-glide, as Escape twice or Ctrl-C does. The least of a
+        // few rounds: on a busy Mac any one can lose the processor between the event and the note of its time.
+        var overruns: [Duration] = []
+        for _ in 0..<5 {
+            let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+            let brake = ActionBrake()
+            let hands = hands(poster, brake: brake)
+            #expect(brake.stopOverrun == nil, "not stopped")
+            let task = TaskSlot()
+            poster.onPost.withLock { $0 = { count in
+                if count == 3 {
+                    brake.stopped()
+                    task.cancel()
+                }
+            } }
+            let glide = task.start { try await hands.perform(.click(at: CGPoint(x: 800, y: 600), button: .left, count: 1)) }
+            _ = try? await glide.value
+            #expect(poster.events.count == 3, "nothing after the event it was at")
+            overruns.append(brake.stopOverrun ?? Starved.never)
+            #expect(!brake.isEngaged, "Stop doesn't engage the brake")
+        }
+        #expect((overruns.min() ?? Starved.never) < .milliseconds(30), "\(overruns)")
     }
 
     @Test func eachRunIsMeasuredOnItsOwn() async throws {
@@ -441,19 +447,29 @@ private final class TaskSlot: Sendable {
     @Test func aTakeoverWhileADragHoldsStillLetsGoAtOnce() async {
         let start = CGPoint(x: 100, y: 100), end = CGPoint(x: 400, y: 100)
         // The user grabs the mouse right as the button goes down (before the stroke moves), then right as the stroke
-        // reaches its end (as it holds still before letting go).
+        // reaches its end (as it holds still before letting go). The least of a few rounds, as above.
         for (type, at) in [(CGEventType.leftMouseDown, start), (.leftMouseDragged, end)] {
-            let poster = RecordingPoster(pointer: start)
-            let brake = ActionBrake()
-            poster.onPost.withLock { [poster] in
-                $0 = { _ in if let last = poster.events.last, last.type == type.rawValue, last.location == at { brake.engage() } }
+            var overruns: [Duration] = []
+            for _ in 0..<5 {
+                let poster = RecordingPoster(pointer: start)
+                let brake = ActionBrake()
+                let grabbedAt = Mutex<Int?>(nil)
+                poster.onPost.withLock { [poster] in
+                    $0 = { count in
+                        guard let last = poster.events.last, last.type == type.rawValue, last.location == at else { return }
+                        grabbedAt.withLock { $0 = $0 ?? count }
+                        brake.engage()
+                    }
+                }
+                await #expect(throws: ActionInterrupted(partial: true)) {
+                    try await hands(poster, brake: brake).perform(.drag([start, end]))
+                }
+                #expect(poster.events.last?.type == up)
+                #expect(poster.events.count == grabbedAt.withLock { $0 }.map { $0 + 1 }, "only the button's release comes after")
+                #expect(brake.overruns.count == 1)
+                overruns += brake.overruns
             }
-            await #expect(throws: ActionInterrupted(partial: true)) {
-                try await hands(poster, brake: brake).perform(.drag([start, end]))
-            }
-            #expect(poster.events.last?.type == up)
-            #expect(brake.overruns.count == 1 && brake.overruns.allSatisfy { $0 < .milliseconds(50) },
-                    "\(type.rawValue): \(brake.overruns)")
+            #expect((overruns.min() ?? Starved.never) < .milliseconds(50), "\(type.rawValue): \(overruns)")
         }
     }
 

@@ -3,14 +3,9 @@ import Foundation
 import Testing
 @testable import SuperdiveCore
 
-/// Polls `condition` for up to `Starved.patience` (10 seconds).
+/// Polls `condition` until it holds, or `Starved.patience` has passed.
 private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + Starved.patience
-    while ContinuousClock.now < deadline {
-        if await condition() { return true }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-    return await condition()
+    await Starved.eventually(condition)
 }
 
 @Suite struct PilotSteerTests {
@@ -385,7 +380,7 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
     }
 
     @Test func hudFocusHoldTimeDoesNotCountAgainstTimeLimit() async {
-        let limit = Starved.lag
+        let limit = Starved.never
         let rig = PilotRig(plans: [
             Plan(steps: [Step(kind: .type, text: "still in time")]),
         ]) { settings in
@@ -398,12 +393,9 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
 
         await rig.pilot.setHUDFocused(true)
         let runTask = Task { await rig.run("Compose a quick line") }
-        let reachedStep = await waitUntil {
-            rig.events.get().contains { if case .step(0, _) = $0 { true } else { false } }
-        }
-        #expect(reachedStep)
-        // Wait longer than `timeLimit` while HUD holds focus.
-        try? await Task.sleep(for: limit + .milliseconds(250))
+        #expect(await Starved.eventually { await rig.pilot.waitingForHUDFocus })
+        // Longer than `timeLimit`, while the HUD holds the focus.
+        rig.advance(by: limit + .milliseconds(250))
         await rig.pilot.setHUDFocused(false)
         let outcome = await runTask.value
         #expect(outcome == .done(nil))

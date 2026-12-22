@@ -43,7 +43,7 @@ private final class PipedClient: Sendable {
     var messages: [MCPValue] { received.get() }
 
     func answer(to id: MCPValue) async -> MCPValue? {
-        _ = await soon(within: .seconds(10)) { self.messages.contains { $0["id"] == id && $0["method"] == nil } }
+        _ = await soon { self.messages.contains { $0["id"] == id && $0["method"] == nil } }
         return messages.first { $0["id"] == id && $0["method"] == nil }
     }
 

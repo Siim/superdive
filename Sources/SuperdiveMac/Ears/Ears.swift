@@ -705,6 +705,9 @@ public actor Ears: Overhearing {
     /// What the indicator says now; `.off` while not listening.
     var micActivity: MicActivity { listening?.activity ?? .off }
 
+    /// The gate hears a voice right now. For tests: it comes by a stream of its own.
+    var hearsVoice: Bool { listening?.isSpeaking ?? false }
+
     /// The open mic socket, opening one when there is none. Nil while backing off after a failure, or once listening
     /// has moved on; chunk `index`, which wanted it, is then lost, and so is the rest of its stretch.
     private func micSession(id: Int, index: Int) async -> (any SpeechSession)? {

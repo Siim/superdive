@@ -143,10 +143,10 @@ enum LaterFrames {
         var rings = 0
         alarm.onRing = { rings += 1 }
         alarm.set(.now + 0.05)
-        for _ in 0..<200 where rings == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        _ = await Starved.eventually { rings > 0 }
         #expect(rings == 1)
         alarm.set(.now - 100)
-        for _ in 0..<200 where rings == 1 { try? await Task.sleep(for: .milliseconds(10)) }
+        _ = await Starved.eventually { rings > 1 }
         #expect(rings == 2)
         alarm.set(.now + 0.05)
         alarm.set(nil)
