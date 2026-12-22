@@ -6,18 +6,19 @@ import SuperdiveCore
 struct MacSessionDialog: SessionDialog {
     /// Its buttons that can be pressed, by title. Behind a seam for tests.
     var buttons: @Sendable () -> [String: @Sendable () -> Bool] = Self.readButtons
+    var titles: Titles = .macOS
 
     private static let queue = DispatchQueue(label: "com.superdive.session-dialog", qos: .userInitiated)
 
     func asks() async -> SessionEnd? {
-        await onQueue { Self.end(in: Set(buttons().keys)) }
+        await onQueue { titles.end(in: Set(buttons().keys)) }
     }
 
     func answer(_ yes: Bool) async -> Bool {
         await onQueue {
             let buttons = buttons()
-            guard let end = Self.end(in: Set(buttons.keys)) else { return false }
-            return buttons[yes ? end.button : Self.cancel]?() ?? false
+            guard let end = titles.end(in: Set(buttons.keys)) else { return false }
+            return buttons.first { yes ? titles.ends[$0.key] == end : titles.cancels.contains($0.key) }?.value() ?? false
         }
     }
 
@@ -25,13 +26,29 @@ struct MacSessionDialog: SessionDialog {
         await withCheckedContinuation { continuation in Self.queue.async { continuation.resume(returning: body()) } }
     }
 
-    static let cancel = "Cancel"
+    /// What its buttons are called, in every language macOS has: loginwindow speaks the user's, which Superdive may not.
+    struct Titles: Sendable {
+        private(set) var ends: [String: SessionEnd] = Dictionary(uniqueKeysWithValues: SessionEnd.allCases.map { ($0.button, $0) })
+        private(set) var cancels: Set<String> = ["Cancel"]
 
-    /// What a window with buttons of these titles asks about: only a question has a Cancel too, and only one of the three. The
-    /// lock screen has Restart and Shut Down side by side.
-    static func end(in titles: Set<String>) -> SessionEnd? {
-        let named = SessionEnd.allCases.filter { titles.contains($0.button) }
-        return titles.contains(cancel) && named.count == 1 ? named[0] : nil
+        /// loginwindow's own words, by language and key.
+        init(_ languages: [String: Any] = [:]) {
+            for case let words as [String: Any] in languages.values {
+                for (key, end) in ["RESTART_BUTTON": SessionEnd.restart, "SHUTDOWN_BUTTON": .shutDown, "LOGOUT_BUTTON": .logOut] {
+                    if let title = words[key] as? String { ends[title] = end }
+                }
+                if let title = words["CANCEL_BUTTON"] as? String { cancels.insert(title) }
+            }
+        }
+
+        static let macOS = Titles(NSDictionary(contentsOfFile: "/System/Library/CoreServices/loginwindow.app/Contents/Resources/loginwindow.loctable") as? [String: Any] ?? [:])
+
+        /// What a window with buttons of these titles asks about: only a question has a Cancel too, and only one of the three.
+        /// The lock screen has Restart and Shut Down side by side.
+        func end(in titles: Set<String>) -> SessionEnd? {
+            let named = Set(titles.compactMap { ends[$0] })
+            return named.count == 1 && !titles.isDisjoint(with: cancels) ? named.first : nil
+        }
     }
 
     private static let maxButtons = 12

@@ -4268,9 +4268,9 @@ public enum AppMatcher {
     /// Names of apps that are everyday words too: "open messages in Slack" is not about Messages.
     private static let everydayWords: Set<String> = estonianNames.union([
         "messages", "notes", "mail", "music", "photos", "maps", "calendar", "contacts", "reminders", "books", "news", "home", "pages", "numbers", "stocks",
-        "weather", "clock", "shortcuts", "preview", "settings", "preferences", "system settings", "system preferences", "podcasts", "tv", "files", "word", "teams",
+        "weather", "clock", "shortcuts", "preview", "settings", "preferences", "podcasts", "tv", "files", "word", "teams",
         "games", "journal", "passwords", "tips", "dictionary", "phone", "translate", "things", "drafts", "linear", "bear", "craft", "signal", "arc", "spark",
-        "sketch", "warp", "cursor", "zoom", "notion", "compass", "stickies", "console", "terminal", "voice memos", "tasks", "documents",
+        "sketch", "warp", "cursor", "zoom", "notion", "compass", "stickies", "console", "terminal", "tasks", "documents",
     ])
     /// Those that people have in several apps and on several sites: "open Messages in Slack", "open Calendar in Google". A
     /// capital letter says nothing there.

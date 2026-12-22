@@ -12,7 +12,25 @@ import Testing
         (["Restart", "Shut Down", "Sleep", "Cancel"], nil), (["Restart"], nil), (["Cancel"], nil), (["Cancel", "Force Quit"], nil), (["Neustart", "Abbrechen"], nil), ([], nil),
     ] as [([String], SessionEnd?)])
     func theQuestionIsKnownByItsButtons(titles: [String], end: SessionEnd?) {
-        #expect(MacSessionDialog.end(in: Set(titles)) == end)
+        #expect(MacSessionDialog.Titles().end(in: Set(titles)) == end)
+    }
+
+    /// loginwindow speaks the user's language. Its own list of words says what the buttons are called there.
+    @Test func inTheUsersLanguageToo() async {
+        let titles = MacSessionDialog.Titles([
+            "de": ["RESTART_BUTTON": "Neu starten", "SHUTDOWN_BUTTON": "Ausschalten", "LOGOUT_BUTTON": "Abmelden", "CANCEL_BUTTON": "Abbrechen", "OTHER": 3], "LocProvenance": "x",
+        ])
+        #expect(titles.end(in: ["Neu starten", "Abbrechen"]) == .restart)
+        #expect(titles.end(in: ["Abmelden", "Abbrechen"]) == .logOut)
+        #expect(titles.end(in: ["Neu starten", "Ausschalten", "Abbrechen"]) == nil)
+        #expect(titles.end(in: ["Shut Down", "Cancel"]) == .shutDown, "English always")
+        let pressed = Mutex<[String]>([])
+        func button(_ title: String) -> @Sendable () -> Bool { { pressed.withLock { $0.append(title) }; return true } }
+        let dialog = MacSessionDialog(buttons: { ["Ausschalten": button("Ausschalten"), "Abbrechen": button("Abbrechen")] }, titles: titles)
+        #expect(await dialog.asks() == .shutDown)
+        #expect(await dialog.answer(true))
+        #expect(await dialog.answer(false))
+        #expect(pressed.withLock { $0 } == ["Ausschalten", "Abbrechen"])
     }
 
     @Test func pressesTheButtonForTheAnswerAndNoOther() async {

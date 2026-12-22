@@ -519,7 +519,9 @@ public enum SpeculationPrefix: Sendable {
                 if AppMatcher.goesOn(after: name, than: app, entries: entries) { return false }
                 let isEveryday = speaksEstonian ? AppMatcher.isEverydayEstonian(name)
                     : AppMatcher.isContentWord(name) || AppMatcher.isEverydayWord(name) && name.first?.isUppercase != true
-                return !isEveryday || isFollowedByAVerb(words, from: start + count)
+                // "Open the notes app" can't be about anything else.
+                let isCalledAnApp = start + count < words.count && ["app", "application", "äpp", "rakendus"].contains(trimEdgePunctuation(words[start + count].lowercased()[...]))
+                return !isEveryday || isCalledAnApp || isFollowedByAVerb(words, from: start + count)
             }
         }
         return false

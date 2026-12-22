@@ -60,6 +60,8 @@ import Testing
         ("open Safari Technology Preview", "Safari Technology Preview"),
         // What people call them, without the maker, the year and the kind.
         ("open photoshop", "Adobe Photoshop 2026"), ("open outlook", "Microsoft Outlook"), ("open quicktime", "QuickTime Player"), ("ava photoshop", "Adobe Photoshop 2026"),
+        // Everyday words, and still nothing else.
+        ("open the notes app", "Notes"), ("open calendar app", "Calendar"), ("open system settings", "System Settings"),
     ])
     func aNameOpensAhead(partial: String, app: String) async {
         #expect(await Rig().openedAhead(partial) == [app])
