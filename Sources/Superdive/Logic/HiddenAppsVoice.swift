@@ -67,7 +67,8 @@ enum HiddenAppsAnswer: Equatable {
 
 extension HiddenAppsCommand {
     /// Whether the answer may be read aloud, which gives it to the voice service: not with a name in it that the service
-    /// hasn't heard, because the request was typed, or only said "this app".
+    /// hasn't heard, because the request was typed or was heard by a model on this Mac, or only said "this app".
+    /// `saidAloud`: said to the voice service (`LiveSessionController.voiceServiceHeard`).
     func mayReadAnswerAloud(saidAloud: Bool) -> Bool {
         switch self {
         case .hide(nil, _): false

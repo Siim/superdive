@@ -745,38 +745,12 @@ final class AppModel {
         let customLabel = settings.app.remoteRelay.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let machineName = customLabel.isEmpty ? RemoteRelayServer.defaultMachineName() : customLabel
 
-        let stateLabel: String = switch hud.pilotState {
-        case .idle: "idle"
-        case .routing, .planning: "planning"
-        case .acting: "acting"
-        case .waiting: "waiting"
-        case .confirming: "confirming"
-        case .paused: "paused"
-        case .done: "done"
-        case .failed: "failed"
-        case .stopped: "stopped"
-        }
-
         // Not `hud.appName`, the app a step last opened: with a hidden app in front, that is where its name would come from.
         let frontmostApp = session.frontApp
             ?? HiddenApps.shared.outsideTask.shownName(of: NSWorkspace.shared.frontmostApplication)
 
-        let lastError: String? = switch hud.outcome {
-        case .failed(let message): message
-        default: nil
-        }
-
-        return RemoteMacStatus(
-            machineName: machineName,
-            state: stateLabel,
-            frontmostApp: frontmostApp,
-            activeRequest: session.hasTask ? session.request : nil,
-            lastReply: hud.reply,
-            lastError: lastError,
-            pendingReview: hud.phoneReview,
-            updatedAt: Date(),
-            t3CodeConnected: (session as? LiveSessionController)?.t3CodeConnected ?? false
-        ).leavingOut(settings.app.hiddenApps, showedHiddenApp: session.showedHiddenApp)
+        return hud.phoneStatus(machineName: machineName, frontmostApp: frontmostApp,
+                               t3CodeConnected: (session as? LiveSessionController)?.t3CodeConnected ?? false)
     }
 
     private func handleRemoteCommand(_ request: RemoteCommandRequest) -> RemoteCommandResponse {
@@ -830,12 +804,13 @@ final class AppModel {
         hud.toggleVoiceAndTyping()
     }
 
-    /// Type: opens the HUD text field (a correction while a task runs), or closes it. It never stops anything.
+    /// Type: opens the HUD text field (a correction while a task runs), or closes it, keeping what is in it for the next
+    /// time. It never stops anything.
     func type() {
         ShortcutRecording.end()
         session.prewarm()
         if hud.isComposing {
-            hud.cancelComposing()
+            hud.closeField()
         } else {
             if hud.isTaskActive { hud.planExpanded = true }
             hud.beginComposing()

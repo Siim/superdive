@@ -195,7 +195,6 @@ final class LiveSessionController: SessionController {
     private(set) var foregroundRequest: ForegroundRequest?
     private(set) var pauseReason: String?
     var frontApp: String? { hiddenApps.outsideTask.shownName(of: userApp) }
-    var showedHiddenApp: Bool { taskShownHiddenApp == tasksStarted }
     private(set) var notice: String?
 
     /// Floating overlay model attached by `AppModel` for Skydive-style subtitles and live text-style feedback.
@@ -237,13 +236,14 @@ final class LiveSessionController: SessionController {
     @ObservationIgnored private let diagnostics: (any DiagnosticSink)?
     /// The apps the user hides from Superdive, as every reader of the screen asks them; follows Settings.
     @ObservationIgnored private let hiddenApps: HiddenApps
-    /// The task (`tasksStarted`) that the user last let see a hidden app.
-    @ObservationIgnored private var taskShownHiddenApp: Int?
+    @ObservationIgnored private(set) var taskShownHiddenApp: Int?
     @ObservationIgnored private let forgetSavedSteps: @Sendable ([HiddenApp]) async -> Void
     /// What captures the screen instead of the real capture, and what does a `mac` command (beside the task in the app with
     /// this pid, when there is one): the tests put in ones that do nothing here.
     @ObservationIgnored private let capture: (any CapturingEyes)?
     @ObservationIgnored private let makeMac: @Sendable (Int32?) -> any MacControl
+    /// Brings an app to the front.
+    @ObservationIgnored private let activate: (NSRunningApplication) -> Void
     @ObservationIgnored private let gate = ReviewGate()
     /// Not private, as the tests feed it: input given on this Mac to test it would be real.
     @ObservationIgnored let monitor = TakeoverMonitor()
@@ -278,7 +278,12 @@ final class LiveSessionController: SessionController {
     /// The countdown review whose card the HUD shows. A takeover holds it as `review` for an explicit answer.
     @ObservationIgnored private var countdownReview: ShownReview?
     /// The user took over while `review` waited: the task is paused and the card comes back on Resume.
-    @ObservationIgnored private var reviewHeld = false
+    @ObservationIgnored private var reviewHeld = false {
+        didSet { if reviewHeld, !oldValue { reviewHeldAt = .now } }
+    }
+    @ObservationIgnored private var reviewHeldAt = ContinuousClock.now
+    /// The user went to do something else, which is why the card is away, or have gone to another app since.
+    @ObservationIgnored private var steppedAwayFromReview = false
     /// The Guard request of a card shown again after Resume. The Pilot stays paused until it is answered.
     @ObservationIgnored private var reviewReshown: Int?
     /// The user took over, or a pause was asked for, while the Pilot couldn't be paused yet (its run doesn't exist: the
@@ -290,6 +295,13 @@ final class LiveSessionController: SessionController {
     /// The app the task acts in: the one in front when its run started, and any app that came to the front while it
     /// acted. Followed only while the task runs unpaused, so the app the user goes to after taking over isn't it.
     @ObservationIgnored private var taskApp: NSRunningApplication?
+    /// It works behind the user's windows, or is a coding agent's whose place isn't known yet: no pause and no Resume brings
+    /// it to the front. Kept over a correction, whose run finds its own place only after Resume.
+    @ObservationIgnored private var taskAppIsBehind = false
+    /// Resumes under way: the app is on its way back, and the Pilot still paused.
+    @ObservationIgnored private var resumes = 0
+    /// A window that opens once the user has finished typing to Superdive, as it would take the keyboard.
+    @ObservationIgnored private var opensOnceTyped: (() -> Void)?
     @ObservationIgnored private var noticeTimer: Task<Void, Never>?
     /// A partial has been handed to the Pilot to plan ahead, and no request has taken it up yet.
     @ObservationIgnored private var planningAhead = false
@@ -539,6 +551,7 @@ final class LiveSessionController: SessionController {
          screenIsLocked: @escaping () -> Bool = { ScreenLock.isLocked() },
          capture: (any CapturingEyes)? = nil,
          makeMac: @escaping @Sendable (Int32?) -> any MacControl = { MacController(besideTaskIn: $0) },
+         activate: @escaping (NSRunningApplication) -> Void = { $0.activate() },
          ears customEars: Ears? = nil,
          dictationField: any DictationTyping = DictatingField()) {
         self.settings = settings
@@ -548,6 +561,7 @@ final class LiveSessionController: SessionController {
         self.forgetSavedSteps = forgetSavedSteps
         self.capture = capture
         self.makeMac = makeMac
+        self.activate = activate
         self.pilotSettingsBox = PilotSettingsBox(settings.pilot)
         let speechEngineBox = SpeechEngineBox(Self.speechEngineSnapshot(from: settings.app))
         self.speechEngineBox = speechEngineBox
@@ -595,7 +609,7 @@ final class LiveSessionController: SessionController {
             )
         listener = Listener(ears: ears, keys: keys, settings: settings)
         (events, continuation) = AsyncStream.makeStream(of: PilotEvent.self)
-        dictation = Dictation(field: dictationField) { [weak self] in await self?.makeDictationRewriter() }
+        dictation = Dictation(field: HUDDictationField(elsewhere: dictationField) { [weak self] in self?.hud }) { [weak self] in await self?.makeDictationRewriter() }
         voice.host = self
         listener.isBusy = { [weak self] in self?.runner != nil }
         listener.keepsOpen = { [weak self] in self?.taskActing ?? false }
@@ -813,8 +827,9 @@ final class LiveSessionController: SessionController {
             handleVoiceReplyCommand(voiceCommand, utterance: text)
             return carryOn()
         }
-        if handleHiddenApps(text, saidAloud: origin == .openMic || origin == .pushToTalk) { return carryOn() }
+        if handleHiddenApps(text, saidAloud: voiceServiceHeard(origin)) { return carryOn() }
         if takeLater(text, origin: origin) { return carryOn() }
+        if declinesUnseenCard(text, origin: origin) { return }
         if let t3Command = T3CodeVoiceCommand.parse(text) {
             if runner == nil || stopping {
                 handleT3CodeCommand(t3Command, requested: text, origin: origin)
@@ -986,6 +1001,18 @@ final class LiveSessionController: SessionController {
         syncStopWatch()
     }
 
+    /// Whether the voice service has heard a request that came this way: said aloud, with none of it typed, while ElevenLabs
+    /// listens and not a model on this Mac.
+    private func voiceServiceHeard(_ origin: RequestOrigin) -> Bool {
+        (origin == .openMic || origin == .pushToTalk) && voice.typedPart.isEmpty && speechEngine == .elevenLabs
+    }
+
+    /// What turns speech into text now.
+    private var speechEngine: SpeechEngine {
+        settings.app.effectiveSpeechEngine(hasElevenLabsKey: keys.key(.elevenLabs) != nil,
+                                           hasInstalledLocalModel: LocalSpeechModelManager.shared.hasAnyInstalledModel())
+    }
+
     private func showSubtitle(_ text: String) {
         syncSubtitleAnchor()
         overlay?.showSubtitle(text, kind: .reply, autoHide: .seconds(8))
@@ -1143,6 +1170,8 @@ final class LiveSessionController: SessionController {
             voice.dropDraft()
             return voiceFailed(problem)
         }
+        // Push to talk pressed just as the task was to go on: it waits for what they say after all.
+        if resumes > 0, !listener.staysOpen { pauseToCorrect() }
     }
 
     func holdTalk(_ held: Bool) {
@@ -1192,6 +1221,7 @@ final class LiveSessionController: SessionController {
             dictationOwesOpenMic = false
             let dictated = dictationRunActive
             prewarmedT3ThisUtterance = false
+            giveBackTyping()
             voice.cutOff()
             recentLifecycle.micMuted()
             clearListeningSubtitle()
@@ -1223,6 +1253,12 @@ final class LiveSessionController: SessionController {
         voice.carry(draft)
     }
 
+    /// The microphone goes before anything was said to go with what the user had typed: that is the text field's again.
+    private func giveBackTyping() {
+        let typed = voice.takeDraft()
+        if !typed.isEmpty { onDraftReturned?(typed) }
+    }
+
     /// Talk again, or the HUD's mic button: what is still being said is committed and runs.
     func stopListening() {
         listener.finish()
@@ -1250,7 +1286,7 @@ final class LiveSessionController: SessionController {
     /// Dictated words go into the app in front. A task that types and clicks there waits until they are in (`carryOn`), and a
     /// card that waits there is shown again then, with the window and recipient as they are after them.
     private func pauseToDictate() {
-        guard canPause, usesScreen, !taskPaused,
+        guard canPause, usesScreen, !taskPaused, hud?.takesDictation != true,
               VoiceRouting.dictationGoesIntoTask(at: watch.venue, front: frontmostUserApp()?.processIdentifier) else { return }
         guard reviewing != nil else { return pauseToCorrect() }
         pausedToCorrect = true
@@ -1273,6 +1309,15 @@ final class LiveSessionController: SessionController {
             dictationOwesOpenMic = false
         }
         syncStopWatch()
+        if !composing, let open = opensOnceTyped {
+            opensOnceTyped = nil
+            open()
+        }
+    }
+
+    /// Opens Setup or another window of Superdive's own, but not under the user's typing: then as they finish.
+    private func openWindow(_ open: @escaping () -> Void) {
+        if composing { opensOnceTyped = open } else { open() }
     }
 
     func stop() {
@@ -1340,7 +1385,9 @@ final class LiveSessionController: SessionController {
         // first: resuming the Pilot now would take its card away while the Guard still waits.
         let waiting = review.flatMap { gate.isPending(request: $0.number) ? $0 : nil }
         updateMonitor()
+        resumes += 1
         Task {
+            defer { resumes -= 1 }
             if let waiting, waiting.app?.isTerminated == true {
                 // The app the review was about has quit: the step can't go ahead there.
                 gate.decline(request: waiting.number)
@@ -1350,8 +1397,10 @@ final class LiveSessionController: SessionController {
             // The app the task was acting in comes back first: the user may have gone elsewhere (or opened Setup or
             // Settings) meanwhile, and a key or scroll the Pilot was about to post would land there. A waiting review
             // is answered in the app it was about.
+            // A task behind the user's windows acts there, wherever they are, and its card is answered from there too. The
+            // Pilot goes on in front only when they have brought its app there themselves.
             let target = waiting?.app ?? taskApp
-            let inFront = await bringBack(target)
+            let inFront = taskAppIsBehind ? true : await bringBack(target)
             guard self.runner == runner, !self.stopping else { return }
             if !inFront {
                 // The task's app didn't come to the front (activation was refused or slow) or has quit, or Superdive's
@@ -1632,6 +1681,7 @@ final class LiveSessionController: SessionController {
         dropDictation(forgets: true)
         stopSpeaking()
         clearListeningSubtitle()
+        giveBackTyping()
         voice.cutOff()
         invalidateWarmSession()
     }
@@ -1827,8 +1877,8 @@ final class LiveSessionController: SessionController {
             // takeovers and Stop are measured on their own (`ActionBrake.measurements`).
             engine.services.brake.runStarted()
             let pilot = engine.pilot
-            // The field may have opened before there was a Pilot to tell: an agent's waits for it from the start.
-            if agent != nil, hudFocusHeld { await pilot.setHUDFocused(true) }
+            // The field may have opened before there was a Pilot to tell: what takes the keyboard waits for it.
+            if hudFocusHeld { await pilot.setHUDFocused(true) }
             // A correction's run is for the task it corrects: one task for the next tasks' Brain (`Pilot.run`).
             let task = tasksStarted
             async let outcome = pilot.run(text, asked: asked, task: task, origin: origin,
@@ -1989,7 +2039,7 @@ final class LiveSessionController: SessionController {
         if let problem = visionProblem(jevKey: jevKey, groqKey: groqKey) {
             let backend = settings.service.localVision.backend
             fail(problem, setup: backend == .jev, fresh: !continuing)
-            if backend == .localMLX, agent == nil { onNeedsVisionDownload() }
+            if backend == .localMLX, agent == nil { openWindow(onNeedsVisionDownload) }
             return nil
         }
         // Reuse the engine only when its config still matches; if Settings or keys changed (even while paused),
@@ -2018,6 +2068,7 @@ final class LiveSessionController: SessionController {
                 return nil
             }
             taskApp = agent.app.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? frontmostUserApp()
+            taskAppIsBehind = agent.app != nil
         }
         let needsBringBack = agent == nil && !(staysPaused && taskApp != nil)
         let pilot = engine.pilot
@@ -2048,6 +2099,7 @@ final class LiveSessionController: SessionController {
                 return nil
             }
             taskApp = frontmostUserApp()
+            taskAppIsBehind = false
             return engine
         }
 
@@ -2087,6 +2139,7 @@ final class LiveSessionController: SessionController {
             return nil
         }
         taskApp = frontmostUserApp()
+        taskAppIsBehind = false
         return engine
     }
 
@@ -2128,6 +2181,7 @@ final class LiveSessionController: SessionController {
         screenObserved = false
         watch.reset()
         taskApp = nil
+        taskAppIsBehind = false
         clearNotice()
         endReview()
     }
@@ -2168,7 +2222,7 @@ final class LiveSessionController: SessionController {
     private func fail(_ reason: String, setup: Bool, fresh: Bool) {
         report(.failed(reason), fresh: fresh)
         // A coding agent is told; Setup doesn't open over what the user is doing.
-        if setup, !agentTaskRunning { onNeedsSetup() }
+        if setup, !agentTaskRunning { openWindow(onNeedsSetup) }
     }
 
     /// Ends a task the Pilot never ran, in the order the HUD reads: the state, then the outcome. A fresh task passes
@@ -2284,6 +2338,7 @@ final class LiveSessionController: SessionController {
         countdownReview = nil
         foregroundRequest = nil
         reviewHeld = false
+        steppedAwayFromReview = false
         reviewReshown = nil
         updateMonitor()
     }
@@ -2298,6 +2353,7 @@ final class LiveSessionController: SessionController {
         review = ShownReview(number: number, step: request.step, app: nil, foreground: request)
         countdownReview = nil
         reviewHeld = false
+        steppedAwayFromReview = false
         reviewReshown = nil
         updateMonitor()
         continuation.yield(.state(.confirming))
@@ -2321,6 +2377,7 @@ final class LiveSessionController: SessionController {
         // No task to pause: going elsewhere is a no.
         if let asked = review, asked.foreground?.kind == .showAgain { return gate.decline(request: asked.number) }
         guard reviewing != nil, let engine else { return }
+        steppedAwayFromReview = true
         if putCardAway() { return }
         updateMonitor()
         let pilot = engine.pilot, cause = monitor.lastTakeover?.cause ?? .appActivated
@@ -2370,6 +2427,7 @@ final class LiveSessionController: SessionController {
     /// pause it again after the answer: the card has the user's attention.
     private func reshow(_ held: ShownReview) {
         reviewHeld = false
+        steppedAwayFromReview = false
         reviewReshown = held.number
         pausePending = false
         confirmMode = .explicit
@@ -2522,6 +2580,13 @@ final class LiveSessionController: SessionController {
         listener.staysOpen && !speakersMayEcho && (!listener.partialTranscript.isEmpty || voice.checking)
     }
 
+    /// The user is talking, typing to Superdive, or waiting for the last words they dictated to go in. Nothing goes on by
+    /// itself under that, whatever it was paused for: not after an aside, a dictation or an answered card (`carryOn`), nor
+    /// when the countdown after a takeover runs out.
+    private var userIsAtIt: Bool {
+        composing || isFinishingDictation || (listener.micLive && !listener.staysOpen) || openMicHearsUser
+    }
+
     /// Shows the countdown on the paused HUD once the user has let go, and resumes when it is over. Input the takeover
     /// doesn't report (moves over the HUD) counts too: any input while the countdown shows cancels it (`AutoResume`).
     private func countDownToResume() async {
@@ -2532,7 +2597,7 @@ final class LiveSessionController: SessionController {
             let now = ContinuousClock.now
             // Keys typed under secure input (a password field, Secure Keyboard Entry) never reach the takeover tap: the
             // user may be typing, so the wait holds until it ends. So does a button or modifier held still (a drag).
-            if AXAccessibility.shared.isSecureInputActive() || Self.userHoldsInput() || openMicHearsUser {
+            if AXAccessibility.shared.isSecureInputActive() || Self.userHoldsInput() || userIsAtIt {
                 autoResume.hold(at: now)
             }
             guard autoResume.isWaiting, mayAutoResume() else { return endCountdown() }
@@ -2719,8 +2784,9 @@ final class LiveSessionController: SessionController {
 
     // MARK: Events
 
-    /// Forwards one Pilot event to the HUD, after doing what it means for capture, takeover and the review card.
-    private func forward(_ event: PilotEvent) async {
+    /// Forwards one Pilot event to the HUD, after doing what it means for capture, takeover and the review card. Not
+    /// private, as the tests feed it what a task on the real screen would say.
+    func forward(_ event: PilotEvent) async {
         let isAgents = agentJob?.runs.contains(relay.eventRun) == true
         if isAgents, let agentJob {
             agentJob.onEvent(event)
@@ -2746,6 +2812,9 @@ final class LiveSessionController: SessionController {
         switch event {
         case .venue(.background(let target)):
             if let app = NSRunningApplication(processIdentifier: target.app.pid) { taskApp = app }
+            taskAppIsBehind = true
+        case .venue(.foreground):
+            taskAppIsBehind = false
         case .confirm(let step):
             let confirmIndex = relay.confirms
             let resolved = await confirmRequest(confirmIndex)
@@ -2765,14 +2834,16 @@ final class LiveSessionController: SessionController {
             } else {
                 reviewPlace = place
                 let paymentExplicit = place?.isPaymentPage == true && SafetyRules.mayConfirmPayment(step: step, label: nil)
+                // One that waits for the user to finish typing is seen only then: it doesn't count down before.
                 let shown = ReviewGate.shownMode(mode, paused: watch.paused,
                                                  corrected: !corrections.isEmpty,
-                                                 forceExplicit: paymentExplicit)
+                                                 forceExplicit: paymentExplicit || composing)
                 confirmMode = shown
                 let asked = ShownReview(number: number, step: step, app: front)
                 review = shown == .explicit ? asked : nil
                 countdownReview = shown == .explicit ? nil : asked
                 reviewHeld = false
+                steppedAwayFromReview = false
                 reviewReshown = nil
             }
         case .note(Pilot.secureInputNote):
@@ -2965,9 +3036,10 @@ final class LiveSessionController: SessionController {
         } else {
             return nil
         }
+        let cardIsAway = cardIsAway
         return { context in
             guard let probability = try? await reflexes.addressed(context).probability else { return nil }
-            if context.activeTask != nil,
+            if context.activeTask != nil, !(cardIsAway && SpokenReview.refuses(context.utterance)),
                !LiveSessionController.allowsActiveTaskOpenMicUtterance(context.utterance, probability: probability) {
                 return 0
             }
@@ -3074,7 +3146,7 @@ final class LiveSessionController: SessionController {
         } else {
             show(problem.message)
         }
-        if problem.needsSetup { onNeedsSetup() }
+        if problem.needsSetup { openWindow(onNeedsSetup) }
     }
 
     // MARK: Engine
@@ -3274,6 +3346,8 @@ final class LiveSessionController: SessionController {
                     // Another app came to the front while an explicit review waited (Cmd-Tab, the Dock): the user took
                     // over, like any other step away from it.
                     self.leftReview()
+                } else if self.reviewHeld, app.processIdentifier != self.review?.app?.processIdentifier {
+                    self.steppedAwayFromReview = true
                 } else if self.runner != nil, !self.watch.paused, !self.pausePending, !self.reviewHeld {
                     // While the task acts unpaused, an app coming to the front is the task's doing (opening an app).
                     self.taskApp = app
@@ -3299,7 +3373,7 @@ final class LiveSessionController: SessionController {
         if let target {
             // Cooperative activation: Superdive hands over its own activation (when it has it) to the app first.
             NSApp.yieldActivation(to: target)
-            target.activate()
+            activate(target)
         } else {
             NSApp.deactivate()
         }
@@ -3561,9 +3635,7 @@ final class LiveSessionController: SessionController {
     private func updateDictationTarget() {
         let app = settings.app
         let wanted = DictationLanguage(code: app.dictationLanguage)
-        let engine = app.effectiveSpeechEngine(hasElevenLabsKey: keys.key(.elevenLabs) != nil,
-                                               hasInstalledLocalModel: LocalSpeechModelManager.shared.hasAnyInstalledModel())
-        let onlyLanguage = engine == .elevenLabs && VoiceRouting.secondaryLanguages(
+        let onlyLanguage = speechEngine == .elevenLabs && VoiceRouting.secondaryLanguages(
             primarySetting: app.voiceLanguage, secondarySetting: app.secondaryVoiceLanguage).isEmpty
             ? VoiceRouting.languageCode(setting: app.voiceLanguage) : nil
         dictationTarget = wanted?.code == onlyLanguage ? nil : wanted
@@ -4054,10 +4126,11 @@ final class LiveSessionController: SessionController {
         return true
     }
 
-    /// Goes on with a task paused only for the user to say or type something that turned out not to be about it. Not while
-    /// they type to it, nor once they have clicked or typed elsewhere meanwhile: the Mac is theirs then, until Resume.
+    /// Goes on with a task paused only for the user to say, type or dictate something that turned out not to be about it.
+    /// Not while they are at it still or again (`userIsAtIt`): the pause is then for that, and ends with it. Nor once they
+    /// have clicked or typed elsewhere meanwhile: the Mac is theirs then, until Resume.
     private func carryOn() {
-        guard pausedToCorrect, !composing else { return }
+        guard pausedToCorrect, !userIsAtIt else { return }
         if let acted = monitor.actedElsewhereAt, acted > pausedToCorrectAt { return }
         resume(byUser: true, keepsNotice: true)
     }
@@ -4419,6 +4492,28 @@ extension LiveSessionController: SpokenRouterHost {
     var reviewRequest: Int? { (review ?? countdownReview)?.number }
     var reviewIsAway: Bool { reviewHeld }
 
+    /// A pause has put a card away that still waits.
+    private var cardIsAway: Bool { reviewHeld && review.map { gate.isPending(request: $0.number) } == true }
+
+    /// Not for a task behind the user's windows, nor one that is carried out without the screen: what they do in their own
+    /// apps isn't watched then.
+    var escapeDeclinesAwayCard: Bool {
+        guard cardIsAway, !steppedAwayFromReview, !taskAppIsBehind, !monitor.escapeOnly else { return false }
+        return monitor.actedElsewhereAt.map { $0 <= reviewHeldAt } ?? true
+    }
+
+    /// "No" while a card waits that isn't on screen: a pause has put it away, or it waited for the user to finish typing. It
+    /// declines the step, as it does on screen, and isn't a change of plan. By the open mic it gets here only once it was
+    /// taken as said to Superdive, as any sentence is. False for all other words, and with no such card.
+    private func declinesUnseenCard(_ words: String, origin: RequestOrigin) -> Bool {
+        guard !origin.alwaysAsks, let number = reviewRequest, gate.isPending(request: number), reviewHeld || origin == .typed,
+              SpokenControl.parse(words) == nil, SpokenReview.refuses(words) else { return false }
+        dropUnusedPlanAhead()
+        clearListeningSubtitle()
+        if let hud, hud.activeReview != nil { hud.answer(false) } else { answerConfirm(false) }
+        return true
+    }
+
     /// The Pilot's reason, or that the task isn't one the user started just now, which goes for every card of it.
     var reviewHand: ReviewHand? {
         reviewRequest.flatMap(gate.hand(ofRequest:)) ?? (taskOrigin.alwaysAsks ? .askedForYou : nil)
@@ -4458,8 +4553,9 @@ extension LiveSessionController: SpokenRouterHost {
 
     /// The sentence reads as an answer to the waiting card: it isn't filler, however short ("no").
     private func isForCard(_ sentence: String) -> Bool {
-        guard let card = spokenReview else { return false }
-        switch SpokenReview.reading(of: WakePhrase.request(in: sentence) ?? sentence, verb: card.verb) {
+        let words = WakePhrase.request(in: sentence) ?? sentence
+        guard let card = spokenReview else { return cardIsAway && SpokenReview.refuses(words) }
+        switch SpokenReview.reading(of: words, verb: card.verb) {
         case .approval, .refusal, .nearly: return true
         case .against:
             stopCountdown()
@@ -4489,7 +4585,8 @@ extension LiveSessionController: SpokenRouterHost {
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin) {
         let plannedAhead = planningAhead
         planningAhead = false
-        defer { correctionOver() }
+        // Talk pressed again already: the pause goes on for what they say now.
+        defer { if !listener.micLive || listener.staysOpen { correctionOver() } }
         // `submit` asks everything below, and starts a task of the user's own in place of an agent's.
         if agentTaskRunning {
             switch run {
@@ -4501,6 +4598,8 @@ extension LiveSessionController: SpokenRouterHost {
         if case .newTask = run {} else if takeLater(run.words, origin: origin) {
             if plannedAhead, runner == nil { abandonPlanAhead() }
             return carryOn(after: run)
+        } else if declinesUnseenCard(run.words, origin: origin) {
+            return
         }
         switch run {
         case .newTask(let words), .correct(let words), .correctPaused(let words), .continueLast(let words):
@@ -4516,7 +4615,7 @@ extension LiveSessionController: SpokenRouterHost {
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
                 carryOn()
-            } else if handleHiddenApps(trimmed, saidAloud: true) {
+            } else if handleHiddenApps(trimmed, saidAloud: voiceServiceHeard(origin)) {
                 carryOn()
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
                 carryOn()
@@ -4533,7 +4632,7 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
-            } else if handleHiddenApps(trimmed, saidAloud: true) {
+            } else if handleHiddenApps(trimmed, saidAloud: voiceServiceHeard(origin)) {
                 break
             } else if let t3Command = T3CodeVoiceCommand.parse(trimmed), runT3CodeAlongside(t3Command) {
                 break
@@ -4552,7 +4651,7 @@ extension LiveSessionController: SpokenRouterHost {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             if let voiceCommand = VoiceReplyCommand.parse(trimmed) {
                 handleVoiceReplyCommand(voiceCommand, utterance: trimmed)
-            } else if handleHiddenApps(trimmed, saidAloud: true) {
+            } else if handleHiddenApps(trimmed, saidAloud: voiceServiceHeard(origin)) {
                 break
             } else if (runner == nil || stopping), let t3Command = T3CodeVoiceCommand.parse(trimmed) {
                 handleT3CodeCommand(t3Command, requested: trimmed, origin: origin)

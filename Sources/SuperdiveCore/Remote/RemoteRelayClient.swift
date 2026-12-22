@@ -142,18 +142,20 @@ public actor RemoteRelayClient {
     }
 
     /// Sends a control action (`stop`, `pause`, `resume`, `approve`, `decline`, `mute_voice`) via `POST /api/control`.
-    /// `review` is the card `approve` or `decline` answers (`RemotePendingReview.id`). Throws the Mac's own words when it
-    /// didn't take the answer, because that card has gone for one.
+    /// `review` is the card `approve` or `decline` answers (`RemotePendingReview.id`), and `spoken` says that the answer
+    /// was in words and not a tap. Throws the Mac's own words when it didn't take the answer, because that card has gone
+    /// for one.
     public func sendControl(
         _ action: RemoteControlAction,
         review: String? = nil,
+        spoken: Bool? = nil,
         serverURL: URL,
         bearerToken: String
     ) async throws -> RemoteMacStatus {
         let baseURL = try Self.validatedBaseURL(serverURL)
         let token = try Self.validatedBearerToken(bearerToken)
         let controlURL = try Self.endpointURL(baseURL: baseURL, pathSuffix: "/api/control")
-        let body = try Self.makeJSONEncoder().encode(RemoteControlRequest(action: action, review: review))
+        let body = try Self.makeJSONEncoder().encode(RemoteControlRequest(action: action, review: review, spoken: spoken))
         let request = Self.makeJSONRequest(url: controlURL, method: "POST", bearerToken: token, body: body, timeout: 15)
         let (data, response) = try await performHTTP(request, secretsToRedact: [token])
 

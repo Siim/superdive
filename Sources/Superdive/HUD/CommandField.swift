@@ -41,6 +41,8 @@ struct CommandField: NSViewRepresentable {
         context.coordinator.parent = self
         if field.stringValue != text {
             field.stringValue = text
+            // Dictated in, or given back by voice: what is typed next goes after it.
+            GrowingTextField.placeCaretAtEnd(of: field)
             field.invalidateIntrinsicContentSize()
         }
         apply(field)
@@ -48,8 +50,7 @@ struct CommandField: NSViewRepresentable {
             context.coordinator.focusToken = focusToken
             DispatchQueue.main.async {
                 guard let window = field.window else { return }
-                window.makeFirstResponder(field)
-                GrowingTextField.placeCaretAtEnd(of: field)
+                GrowingTextField.takeOver(field, in: window)
             }
         }
     }
@@ -129,6 +130,16 @@ final class GrowingTextField: NSTextField {
     static func placeCaretAtEnd(of field: NSTextField) {
         guard let editor = field.currentEditor() else { return }
         editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+    }
+
+    /// `field` takes the keyboard. In place of the one the user is typing in (the strip's and the card's change places as a
+    /// task ends or starts under them), the caret stays where it was in the text.
+    static func takeOver(_ field: NSTextField, in window: NSWindow) {
+        let typing = (window.firstResponder as? NSTextView).flatMap { editor in
+            editor.delegate is GrowingTextField && editor.string == field.stringValue ? editor.selectedRange() : nil
+        }
+        window.makeFirstResponder(field)
+        if let typing { field.currentEditor()?.selectedRange = typing } else { placeCaretAtEnd(of: field) }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

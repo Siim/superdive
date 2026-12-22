@@ -164,6 +164,8 @@ final class SpokenRouter {
 
     /// Typing carried into voice, shown in front of the words being said.
     var draft: String { spoken.draft }
+    /// The typed part of the request that ran last (`runSpoken`): nobody has heard that.
+    @ObservationIgnored private(set) var typedPart = ""
     /// Sentences are still being checked.
     var checking: Bool { spoken.checking }
 
@@ -329,6 +331,7 @@ final class SpokenRouter {
         if decision == .holdForReview { return holdForReview() }
         ignored = nil
         forgotten = false
+        typedPart = spoken.draft
         let words = spoken.request(saying: text)
         host.heardAddressed()
         lastCommand = now()

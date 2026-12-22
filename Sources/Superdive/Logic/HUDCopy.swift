@@ -95,6 +95,8 @@ enum HUDCopy {
     }
 
     static let showReview = "Show review"
+    /// The strip, while the user types and the task's card waits for them to finish.
+    static func waitingForAnswer(_ title: String) -> String { "Waiting for your answer: \(title)" }
     static let correctionPrompt = "What should change?"
     static let correctionPlaceholder = "Type a correction…"
     static let requestPlaceholder = "What should Superdive do?"

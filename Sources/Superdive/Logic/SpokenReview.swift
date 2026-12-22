@@ -207,6 +207,9 @@ struct SpokenReview: Equatable, Sendable {
         case other
     }
 
+    /// Whether `text` is a no and nothing else, to whichever card.
+    static func refuses(_ text: String) -> Bool { reading(of: text, verb: .other) == .refusal }
+
     /// What `text` says to a card for `verb`, whole sentence only.
     static func reading(of text: String, verb: Verb) -> Reading {
         // A sound tag ("(laughs)") is no word, but only a no may come with one.
