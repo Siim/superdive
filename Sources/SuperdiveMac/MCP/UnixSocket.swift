@@ -66,7 +66,8 @@ enum UnixSocket {
         do {
             guard try bound.get() == 0 else { throw Failure.system("bind", code) }
             guard chmod(path, 0o600) == 0 else { throw Failure.system("chmod", errno) }
-            guard Darwin.listen(descriptor, 16) == 0 else { throw Failure.system("listen", errno) }
+            // Every open session of a coding agent may connect at the same moment: the queue is as long as macOS lets it be.
+            guard Darwin.listen(descriptor, SOMAXCONN) == 0 else { throw Failure.system("listen", errno) }
         } catch {
             Darwin.close(descriptor)
             throw error

@@ -229,6 +229,50 @@ extension AgentApp {
         #expect(await link.call(.status, [:], client: "Codex") { _ in } == .off)
     }
 
+    private func link() -> AgentLinkClient {
+        AgentLinkClient { [path] _ in UnixSocket.connect(path: path).map { .connected($0) } ?? .unreachable(.off) }
+    }
+
+    /// Every open session of a coding agent holds a connection, most of them idle for days.
+    @Test func anyNumberOfOpenSessionsCanCallAndTheIdleOnesMakeRoom() async throws {
+        let clients = Locked<[[String]]>([])
+        let server = AgentServer(desk: AgentDesk(host: host, timing: .quick), path: path) { names in clients.mutate { $0.append(names) } }
+        try server.start()
+        defer { server.stop() }
+        let sessions = (0..<AgentServer.maxLinks + 6).map { _ in link() }
+        for session in sessions { await session.hello("Claude Code") }
+        for session in sessions.reversed() {
+            #expect(await session.call(.status, [:], client: "Claude Code") { _ in }.fields?["state"] == "free")
+        }
+        // The one let go of longest ago, and one that never had a place, as if nothing had happened.
+        #expect(await sessions[0].call(.see, ["app": "MyApp"], client: "Claude Code") { _ in }.picture != nil)
+        #expect(clients.get().allSatisfy { $0.count <= AgentServer.maxLinks })
+        for session in sessions { await session.close() }
+        #expect(await soon { clients.get().last == [] })
+    }
+
+    @Test func withEveryConnectionWorkingTheNextIsToldSo() async throws {
+        host.runsUntilStopped()
+        var timing = AgentDesk.Timing.quick
+        timing.patience = .seconds(60)
+        let server = AgentServer(desk: AgentDesk(host: host, timing: timing), path: path)
+        try server.start()
+        defer { server.stop() }
+        let working = (0..<AgentServer.maxLinks).map { _ in link() }
+        let started = Locked(0)
+        let calls = working.map { session in
+            Task { await session.call(.do, ["task": "x"], client: "Codex") { _ in started.mutate { $0 += 1 } } }
+        }
+        #expect(await soon { host.runs.get().count == 1 && started.get() >= AgentServer.maxLinks - 1 })
+        for _ in 0..<2 {
+            let answer = await link().call(.status, [:], client: "Claude Code") { _ in }
+            #expect(answer == AgentLinkClient.full, "\(answer.text)")
+        }
+        host.released.set(true)
+        for call in calls { #expect(await call.value.fields?["outcome"] == "done") }
+        #expect(await link().call(.status, [:], client: "Claude Code") { _ in }.fields?["state"] == "free")
+    }
+
     @Test func anEndThatStopsReadingIsHungUpOnNotSentHalfLines() async throws {
         var ends: [Int32] = [0, 0]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0)

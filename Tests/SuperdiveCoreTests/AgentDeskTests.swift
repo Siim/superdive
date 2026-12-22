@@ -259,6 +259,67 @@ import Testing
 
     // MARK: The app at the other end
 
+    @Test func aConnectionLetGoOfIsOpenedAgainAndNothingIsLost() async throws {
+        let sessions = Locked<[AgentLinkSession]>([])
+        let desk = AgentDesk(host: host, timing: .quick)
+        let link = AgentLinkClient { _ in
+            let (app, agent) = joinedWires()
+            let session = AgentLinkSession(desk: desk, wire: app)
+            sessions.mutate { $0.append(session) }
+            Task { await session.serve() }
+            return .connected(agent)
+        }
+        host.runsUntilStopped()
+        async let working = link.call(.do, ["task": "x"], client: "Codex") { _ in }
+        #expect(await soon { host.runs.get().count == 1 })
+        let first = try #require(sessions.get().first)
+        #expect(await !first.letGo(), "not while something runs on it")
+        host.released.set(true)
+        #expect(await working.fields?["outcome"] == "done")
+        #expect(await soon { await first.letGo() })
+        #expect(await !first.letGo(), "only once")
+        #expect(await link.call(.status, [:], client: "Codex") { _ in }.fields?["state"] == "free")
+        #expect(sessions.get().count == 2)
+    }
+
+    @Test func aCallOnItsWayAsTheConnectionEndsGoesOutAgain() async throws {
+        let connections = Locked(0)
+        let desk = AgentDesk(host: host, timing: .quick)
+        let link = AgentLinkClient { _ in
+            let (app, agent) = joinedWires()
+            if connections.mutate({ $0 += 1; return $0 }) == 1 {
+                // It lets go just as the call comes in, unread.
+                Task {
+                    for await _ in app.lines { break }
+                    _ = app.send(AgentLinkMessage.bye(full: false).line)
+                    app.close()
+                }
+            } else {
+                let session = AgentLinkSession(desk: desk, wire: app)
+                Task { await session.serve() }
+            }
+            return .connected(agent)
+        }
+        #expect(await link.call(.do, ["task": "x"], client: "Codex") { _ in }.fields?["outcome"] == "done")
+        #expect(host.runs.get().count == 1 && connections.get() == 2)
+    }
+
+    @Test func noRoomIsSaidAsSuch() async throws {
+        let link = AgentLinkClient { _ in
+            let (app, agent) = joinedWires()
+            Task { await AgentLinkSession.turnAway(app) }
+            return .connected(agent)
+        }
+        for _ in 0..<2 {
+            let answer = await link.call(.check, ["app": "MyApp", "statements": ["a"]], client: "Codex") { _ in }
+            #expect(answer == AgentLinkClient.full && answer.fields?["outcome"] == "busy" && !answer.text.contains("quit or restarted"))
+        }
+        // One that doesn't know the word is hung up on all the same.
+        let (app, agent) = joinedWires()
+        await AgentLinkSession.turnAway(app, patience: .milliseconds(20))
+        #expect(!agent.send(Data("{}".utf8)))
+    }
+
     @Test func offSaysHowToTurnItOnAndToolsAreStillListed() async throws {
         let link = AgentLinkClient { _ in .unreachable(.off) }
         let client = ScriptedClient(call: { await link.call($0, $1, client: $2, progress: $3) },

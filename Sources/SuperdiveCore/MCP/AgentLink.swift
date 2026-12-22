@@ -29,6 +29,9 @@ enum AgentLinkMessage: Sendable, Equatable {
     case cancel(id: Int)
     case progress(id: Int, message: String)
     case answer(id: Int, AgentAnswer)
+    /// The app hangs up. An idle connection makes room for another agent's and is opened again when it is needed; `full`:
+    /// this one found no room, as everyone else is working. An older `superdive mcp` only sees the connection end.
+    case bye(full: Bool)
 
     var line: Data {
         let value: MCPValue = switch self {
@@ -38,6 +41,7 @@ enum AgentLinkMessage: Sendable, Equatable {
         case .cancel(let id): ["type": "cancel", "id": .int(Int64(id))]
         case .progress(let id, let message): ["type": "progress", "id": .int(Int64(id)), "message": .string(message)]
         case .answer(let id, let answer): ["type": "answer", "id": .int(Int64(id)), "answer": answer.value]
+        case .bye(let full): ["type": "bye", "full": .bool(full)]
         }
         return value.line
     }
@@ -59,6 +63,7 @@ enum AgentLinkMessage: Sendable, Equatable {
         case "answer":
             guard let id, let answer = AgentAnswer(value["answer"]) else { return nil }
             self = .answer(id: id, answer)
+        case "bye": self = .bye(full: value["full"]?.bool ?? false)
         default: return nil
         }
     }
@@ -71,6 +76,7 @@ public actor AgentLinkSession {
     private let wire: AgentWire
     private let onClient: @Sendable (String) -> Void
     private var calls: [Int: Task<Void, Never>] = [:]
+    private var gone = false
     /// One client can't pile up more than this at once.
     static let maxCalls = 32
 
@@ -83,13 +89,38 @@ public actor AgentLinkSession {
     /// Serves the connection until the other end is gone, and returns once everything it started has stopped.
     public func serve() async {
         for await line in wire.lines { receive(line) }
+        gone = true
         let left = calls.values
         for call in left { call.cancel() }
         for call in left { await call.value }
         wire.close()
     }
 
+    /// Hangs up to make room for another agent, unless something runs here. The other end connects again, and sends once
+    /// more what it had sent just before. False when it is busy, or gone already.
+    public func letGo() -> Bool {
+        guard calls.isEmpty, !gone else { return false }
+        gone = true
+        _ = wire.send(AgentLinkMessage.bye(full: false).line)
+        wire.close()
+        return true
+    }
+
+    /// Tells an agent that there is no room for it. It hangs up when it has read that; one that doesn't know the word is
+    /// hung up on.
+    public static func turnAway(_ wire: AgentWire, patience: Duration = .seconds(2)) async {
+        _ = wire.send(AgentLinkMessage.bye(full: true).line)
+        let limit = Task {
+            try? await Task.sleep(for: patience)
+            wire.close()
+        }
+        for await _ in wire.lines {}
+        limit.cancel()
+        wire.close()
+    }
+
     private func receive(_ line: LineBuffer.Line) {
+        guard !gone else { return }
         switch AgentLinkMessage(line) {
         case .hello(let client):
             onClient(AgentName.clean(name: client))
@@ -112,7 +143,7 @@ public actor AgentLinkSession {
             }
         case .cancel(let id):
             calls[id]?.cancel()
-        case .progress, .answer, nil:
+        case .progress, .answer, .bye, nil:
             break
         }
     }
@@ -136,13 +167,16 @@ public actor AgentLinkClient {
     }
 
     private struct Pending {
-        var answer: CheckedContinuation<AgentAnswer, Never>
+        /// Nil: the call never reached anyone who took it, so it can go out again.
+        var answer: CheckedContinuation<AgentAnswer?, Never>
         var progress: @Sendable (String) -> Void
     }
 
     private let connect: @Sendable (_ mayStartApp: Bool) async -> Reach
     private var wire: AgentWire?
     private var wireNumber = 0
+    /// The connection the app had no room for, which a call may still be about to use.
+    private var turnedAway: Int?
     private var connecting: Task<Reach, Never>?
     private var pending: [Int: Pending] = [:]
     private var nextID = 0
@@ -151,6 +185,10 @@ public actor AgentLinkClient {
         Superdive quit or restarted while it worked on this, so how it ended isn't known. Look with `see` or `check` \
         before you try again.
         """, outcome: "unknown")
+    static let full = AgentAnswer.problem("""
+        Busy: too many coding agents are connected to Superdive, and all of them are using it. Nothing was done. Try \
+        again in a minute, or ask the user to close some.
+        """, outcome: "busy")
 
     public init(connect: @escaping @Sendable (_ mayStartApp: Bool) async -> Reach) { self.connect = connect }
 
@@ -163,28 +201,33 @@ public actor AgentLinkClient {
 
     public func call(_ tool: AgentTool, _ arguments: [String: MCPValue], client: String,
                      progress: @escaping @Sendable (String) -> Void) async -> AgentAnswer {
-        let wire: AgentWire
-        switch await reach(mayStartApp: true) {
-        case .connected(let open): wire = open
-        case .unreachable(let answer): return answer
-        }
         nextID += 1
         let id = nextID
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                pending[id] = Pending(answer: continuation, progress: progress)
-                let sent = wire.send(AgentLinkMessage.call(id: id, tool: tool.rawValue, arguments: arguments, client: client).line)
-                if !sent { finish(id, Self.lost) }
+        let line = AgentLinkMessage.call(id: id, tool: tool.rawValue, arguments: arguments, client: client).line
+        // Twice at most: once more when the app had just let go of an idle connection, or quit.
+        for _ in 0..<2 {
+            let wire: AgentWire
+            switch await reach(mayStartApp: true) {
+            case .connected(let open): wire = open
+            case .unreachable(let answer): return answer
             }
-        } onCancel: {
-            Task { await self.cancel(id) }
+            let number = wireNumber
+            let answer = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    pending[id] = Pending(answer: continuation, progress: progress)
+                    guard !wire.send(line) else { return }
+                    finish(id, turnedAway == number ? Self.full : nil)
+                    dropped(number)
+                }
+            } onCancel: {
+                Task { await self.cancel(id) }
+            }
+            if let answer { return answer }
         }
+        return Self.lost
     }
 
-    public func close() {
-        wire?.close()
-        wire = nil
-    }
+    public func close() { hangUp() }
 
     private func reach(mayStartApp: Bool) async -> Reach {
         if let wire { return .connected(wire) }
@@ -214,20 +257,32 @@ public actor AgentLinkClient {
         wireNumber += 1
         let number = wireNumber
         Task {
-            for await line in fresh.lines { self.receive(line) }
+            for await line in fresh.lines { self.receive(line, on: number) }
             self.dropped(number)
         }
     }
 
-    private func receive(_ line: LineBuffer.Line) {
+    private func receive(_ line: LineBuffer.Line, on number: Int) {
         switch AgentLinkMessage(line) {
         case .progress(let id, let message): pending[id]?.progress(message)
         case .answer(let id, let answer): finish(id, answer)
+        case .bye(let full):
+            guard number == wireNumber, wire != nil else { return }
+            hangUp()
+            if full { turnedAway = number }
+            // The app reads nothing after that: none of it was begun.
+            for id in Array(pending.keys) { finish(id, full ? Self.full : nil) }
         default: break
         }
     }
 
-    private func finish(_ id: Int, _ answer: AgentAnswer) {
+    /// Forgets the connection, so that the next call opens another.
+    private func hangUp() {
+        wire?.close()
+        wire = nil
+    }
+
+    private func finish(_ id: Int, _ answer: AgentAnswer?) {
         pending.removeValue(forKey: id)?.answer.resume(returning: answer)
     }
 
@@ -238,9 +293,9 @@ public actor AgentLinkClient {
     }
 
     private func dropped(_ number: Int) {
-        guard number == wireNumber else { return }
-        wire?.close()
-        wire = nil
+        // Not when it said goodbye: what waits now waits for the next one.
+        guard number == wireNumber, wire != nil else { return }
+        hangUp()
         for id in Array(pending.keys) { finish(id, Self.lost) }
     }
 }
