@@ -37,6 +37,9 @@ struct AppPreferences: Codable, Equatable, Sendable {
     var autoResume = false
     /// How long the user must leave the mouse and keyboard alone before it goes on.
     var autoResumeSeconds = AutoResume.defaultSeconds
+    /// Review cards can be answered by voice (`SpokenReview`). On: a card that waits for a click breaks hands-free use, a
+    /// spoken "no" works at once, and "send it" goes ahead only said to a card that shows it.
+    var voiceReviews = true
     /// How the microphone listens. Open mic by default; wake phrase and push to talk are for calls and noisy rooms.
     var voiceMode: VoiceMode = .openMic
     /// Open mic only: ask Jev whether each utterance was said to Superdive before acting. Turn off when working solo
@@ -84,7 +87,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         /// Legacy key from builds before `ActionSpeed`: migrated on decode when `actionSpeed` is absent.
         case cursorSpeed
         case listenToComputerAudio, talkShortcut, typeShortcut, dictateShortcut, showDebugStrip
-        case autoResume, autoResumeSeconds, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
+        case autoResume, autoResumeSeconds, voiceReviews, voiceMode, filterSideTalk, voiceLanguage, secondaryVoiceLanguage
         case speechEngine, localSpeechModelID
         case customInstructions, showInDock, panelAnchor, panelPosition, textStyle
         case voiceReply, subtitlesEnabled, t3Code, remoteRelay, webSites
@@ -112,6 +115,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         showDebugStrip = try container.decodeIfPresent(Bool.self, forKey: .showDebugStrip) ?? defaults.showDebugStrip
         autoResume = try container.decodeIfPresent(Bool.self, forKey: .autoResume) ?? defaults.autoResume
         autoResumeSeconds = try container.decodeIfPresent(Int.self, forKey: .autoResumeSeconds) ?? defaults.autoResumeSeconds
+        voiceReviews = (try? container.decodeIfPresent(Bool.self, forKey: .voiceReviews)) ?? defaults.voiceReviews
         // An unknown mode (from a newer build) falls back to the default rather than losing every preference.
         voiceMode = (try? container.decodeIfPresent(VoiceMode.self, forKey: .voiceMode)) ?? defaults.voiceMode
         filterSideTalk = try container.decodeIfPresent(Bool.self, forKey: .filterSideTalk) ?? defaults.filterSideTalk
@@ -149,6 +153,7 @@ struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(showDebugStrip, forKey: .showDebugStrip)
         try container.encode(autoResume, forKey: .autoResume)
         try container.encode(autoResumeSeconds, forKey: .autoResumeSeconds)
+        try container.encode(voiceReviews, forKey: .voiceReviews)
         try container.encode(voiceMode, forKey: .voiceMode)
         try container.encode(filterSideTalk, forKey: .filterSideTalk)
         try container.encode(voiceLanguage, forKey: .voiceLanguage)

@@ -23,6 +23,10 @@ private final class RecordingPoster: EventPoster {
 
     let posted = Mutex<[Posted]>([])
     let onPost = Mutex<(@Sendable (Int) -> Void)?>(nil)
+    /// Where the user's hand moved the pointer since the last event, if it did.
+    let handAt = Mutex<CGPoint?>(nil)
+    /// Whether events move the pointer. False for an app that holds it (a game).
+    let pointerFollows = Mutex(true)
     private let start: CGPoint
 
     init(pointer start: CGPoint) {
@@ -42,6 +46,8 @@ private final class RecordingPoster: EventPoster {
                             clickState: event.getIntegerValueField(.mouseEventClickState),
                             delta: CGPoint(x: Double(event.getIntegerValueField(.mouseEventDeltaX)),
                                            y: Double(event.getIntegerValueField(.mouseEventDeltaY))))
+        let moves: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged]
+        if moves.contains(event.type) { handAt.withLock { $0 = nil } }
         let count = posted.withLock { list -> Int in
             list.append(record)
             return list.count
@@ -53,6 +59,8 @@ private final class RecordingPoster: EventPoster {
 
     /// Where the pointer is: where the last mouse event put it.
     var pointer: CGPoint {
+        if let hand = handAt.withLock({ $0 }) { return hand }
+        guard pointerFollows.withLock({ $0 }) else { return start }
         let mouse: Set<UInt32> = [CGEventType.mouseMoved.rawValue, CGEventType.leftMouseDown.rawValue,
                                   CGEventType.leftMouseUp.rawValue]
         return events.last { mouse.contains($0.type) }?.location ?? start
@@ -764,5 +772,230 @@ private final class VirtualClock: Sendable {
         }
         #expect(clock.slept.count == 2, "stopped at the first poll after takeover")
         #expect(poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.isEmpty, "nothing typed after takeover")
+    }
+}
+
+/// A nudge of the mouse in the middle of an action (`ActionBrake.handMoved`): Superdive lets go at once, waits for the
+/// hand to rest, and never presses anything where the hand left the pointer.
+@Suite struct HandsNudgeTests {
+    private let target = CGPoint(x: 900, y: 700)
+
+    private func hands(_ poster: RecordingPoster, brake: ActionBrake?, speed: CursorSpeed = .slow) -> CGEventHands {
+        CGEventHands(accessibility: .shared, apps: InstalledApps.shared, speed: speed, brake: brake, poster: poster,
+                     pointer: { poster.pointer }, secureFocus: { false }, unaimedScroll: { poster.pointer },
+                     scrollPane: { _ in nil })
+    }
+
+    private func presses(_ poster: RecordingPoster) -> [RecordingPoster.Posted] {
+        poster.events.filter { $0.type == CGEventType.leftMouseDown.rawValue }
+    }
+
+    @Test func aNudgeOnTheWayDropsTheClickAndLooksAgain() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        poster.onPost.withLock { $0 = { [poster] count in
+            if count == 5 {
+                poster.handAt.withLock { $0 = CGPoint(x: 200, y: 90) }
+                brake.handMoved()
+            }
+        } }
+        let began = ContinuousClock.now
+        await #expect(throws: ActionHeld(handMoved: true)) {
+            try await hands(poster, brake: brake).perform(.click(at: target, button: .left, count: 1))
+        }
+        #expect(poster.events.count == 5, "it lets go at the very next event, as for a takeover")
+        #expect(presses(poster).isEmpty)
+        #expect(ContinuousClock.now - began >= ActionBrake.handRest, "and doesn't look again until the hand rests")
+        #expect(!brake.isEngaged)
+    }
+
+    @Test func aNudgeThatBecomesATakeoverPausesAtOnce() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 10, y: 10))
+        let brake = ActionBrake()
+        poster.onPost.withLock { $0 = { count in if count == 5 { brake.handMoved() } } }
+        let acting = Task { [target] in
+            try await hands(poster, brake: brake).perform(.click(at: target, button: .left, count: 1))
+        }
+        while brake.nudges == 0 { try? await Task.sleep(for: .milliseconds(2)) }
+        brake.engage()
+        await #expect(throws: ActionInterrupted(partial: false)) { try await acting.value }
+        #expect(poster.events.count == 5)
+    }
+
+    @Test func nothingStartsWhileTheHandMoves() async throws {
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake, speed: .instant)
+        brake.handMoved()
+        await #expect(throws: ActionHeld(handMoved: true)) {
+            try await hands.perform(.click(at: target, button: .left, count: 1))
+        }
+        brake.handMoved()
+        await #expect(throws: ActionHeld(handMoved: true)) { try await hands.perform(.scroll(.down, at: nil)) }
+        #expect(poster.events.isEmpty)
+        // Keys don't use the pointer: they wait for the hand, then go.
+        brake.handMoved()
+        let began = ContinuousClock.now
+        try await hands.perform(.keys(KeyChord(key: "return")))
+        #expect(ContinuousClock.now - began >= ActionBrake.handRest)
+        #expect(poster.events.count == 2)
+        // And with the hand at rest, a click goes through as ever.
+        try await hands.perform(.click(at: target, button: .left, count: 1))
+        #expect(presses(poster).map(\.location) == [target])
+    }
+
+    @Test func typingWaitsForTheHandAndGoesOnWhereItWas() async throws {
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        poster.onPost.withLock { $0 = { count in if count == 6 { brake.handMoved() } } }
+        let began = ContinuousClock.now
+        try await hands(poster, brake: brake).perform(.type("hello there!", into: nil))
+        #expect(ContinuousClock.now - began >= ActionBrake.handRest)
+        let typed = poster.events.filter { $0.type == CGEventType.keyDown.rawValue }.map(\.text).joined()
+        #expect(typed == "hello there!", "every character once")
+    }
+
+    @Test func thePointerIsCheckedRightBeforeTheButtonGoesDown() async {
+        // The hand moved it just after the last glide step, and the event tap hasn't said so yet.
+        let poster = RecordingPoster(pointer: CGPoint(x: 880, y: 700))
+        poster.onPost.withLock { $0 = { [poster] _ in
+            if poster.events.last?.location == CGPoint(x: 900, y: 700) {
+                poster.handAt.withLock { $0 = CGPoint(x: 960, y: 640) }
+            }
+        } }
+        for brake in [ActionBrake(), nil] {
+            await #expect(throws: ActionHeld(handMoved: true)) {
+                try await hands(poster, brake: brake).perform(.click(at: target, button: .left, count: 1))
+            }
+            await #expect(throws: ActionHeld(handMoved: true)) {
+                try await hands(poster, brake: brake).perform(.drag([CGPoint(x: 900, y: 700), CGPoint(x: 100, y: 100)]))
+            }
+        }
+        #expect(presses(poster).isEmpty, "no click where a hand has the pointer")
+    }
+
+    @Test func aRestingHandsTremorIsPutRight() async throws {
+        let poster = RecordingPoster(pointer: CGPoint(x: 880, y: 700))
+        poster.onPost.withLock { $0 = { [poster] count in
+            if poster.events.last?.location == CGPoint(x: 900, y: 700), poster.count(of: .leftMouseDown) == 0, count < 100 {
+                poster.handAt.withLock { $0 = CGPoint(x: 904, y: 703) }
+            }
+        } }
+        try await hands(poster, brake: ActionBrake()).perform(.click(at: target, button: .left, count: 1))
+        #expect(presses(poster).map(\.location) == [target])
+        let before = poster.events.prefix { $0.type != CGEventType.leftMouseDown.rawValue }
+        #expect(before.last?.type == CGEventType.mouseMoved.rawValue && before.last?.location == target, "aimed again first")
+    }
+
+    @Test func aPointerThatNeverComesIsPressedOnTheSecondTry() async throws {
+        // A game holds the pointer in the middle of its window: looking again once is right, for ever is not.
+        let poster = RecordingPoster(pointer: CGPoint(x: 400, y: 300))
+        poster.pointerFollows.withLock { $0 = false }
+        let hands = hands(poster, brake: ActionBrake(), speed: .instant)
+        await #expect(throws: ActionHeld(handMoved: true)) {
+            try await hands.perform(.click(at: target, button: .left, count: 1))
+        }
+        #expect(presses(poster).isEmpty)
+        try await hands.perform(.click(at: target, button: .left, count: 1))
+        #expect(presses(poster).map(\.location) == [target])
+    }
+
+    @Test func aDoubleClicksSecondHalfIsAimedAgain() async throws {
+        let poster = RecordingPoster(pointer: CGPoint(x: 880, y: 700))
+        let brake = ActionBrake()
+        poster.onPost.withLock { $0 = { [poster] _ in
+            if poster.count(of: .leftMouseUp) == 1, poster.events.last?.type == CGEventType.leftMouseUp.rawValue {
+                poster.handAt.withLock { $0 = CGPoint(x: 915, y: 690) }
+                brake.handMoved()
+            }
+        } }
+        try await hands(poster, brake: brake).perform(.click(at: target, button: .left, count: 2))
+        #expect(presses(poster).map(\.location) == [target, target])
+        #expect(presses(poster).map(\.clickState) == [1, 2])
+        let second = poster.events.lastIndex { $0.type == CGEventType.leftMouseDown.rawValue }!
+        #expect(poster.events[second - 1].type == CGEventType.mouseMoved.rawValue)
+        #expect(poster.events[second - 1].location == target)
+    }
+
+    @Test func aNudgeDuringADragLetsGoAndPauses() async {
+        let poster = RecordingPoster(pointer: CGPoint(x: 100, y: 100))
+        let brake = ActionBrake()
+        poster.onPost.withLock { $0 = { [poster] _ in
+            if poster.count(of: .leftMouseDragged) == 3 { brake.handMoved() }
+        } }
+        await #expect(throws: ActionInterrupted(partial: true, handMoved: true)) {
+            try await hands(poster, brake: brake).perform(.drag([CGPoint(x: 100, y: 100), CGPoint(x: 700, y: 500)]))
+        }
+        #expect(poster.count(of: .leftMouseDragged) == 3)
+        #expect(poster.events.last?.type == CGEventType.leftMouseUp.rawValue, "the button never stays down")
+        #expect(poster.events.last?.location == poster.events.dropLast().last?.location, "where the drag got to")
+    }
+
+    @Test func aScrollEndsItsGestureAndGoesOnOnceTheHandRests() async throws {
+        let undisturbed = RecordingPoster(pointer: CGPoint(x: 300, y: 300))
+        try await hands(undisturbed, brake: ActionBrake()).perform(.scroll(.down, at: nil))
+        let ticks = undisturbed.events.filter { $0.scrollDelta != 0 }.count
+        let poster = RecordingPoster(pointer: CGPoint(x: 300, y: 300))
+        let brake = ActionBrake()
+        poster.onPost.withLock { $0 = { [poster] count in
+            if count == 3 {
+                poster.handAt.withLock { $0 = CGPoint(x: 340, y: 300) }
+                brake.handMoved()
+            }
+        } }
+        try await hands(poster, brake: brake).perform(.scroll(.down, at: nil))
+        let wheel = poster.events.filter { $0.type == CGEventType.scrollWheel.rawValue }
+        #expect(wheel.prefix(5).map(\.scrollPhase) == [1, 2, 2, 4, 1], "the gesture ends, and another begins")
+        #expect(wheel.last?.scrollPhase == 4)
+        #expect(wheel.filter { $0.scrollDelta != 0 }.count == ticks, "as far in all as with no nudge")
+        #expect(wheel.allSatisfy { $0.location == CGPoint(x: 300, y: 300) }, "all of it where it was aimed")
+        let move = poster.events.first { $0.type == CGEventType.mouseMoved.rawValue }
+        #expect(move?.location == CGPoint(x: 300, y: 300), "the pointer is back before it goes on")
+    }
+
+    @Test func stopDuringTheWaitEndsItAtOnce() async {
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        brake.handMoved(at: .now + .seconds(60))
+        let acting = Task { try await hands(poster, brake: brake).perform(.keys(KeyChord(key: "return"))) }
+        try? await Task.sleep(for: .milliseconds(30))
+        acting.cancel()
+        await #expect(throws: CancellationError.self) { try await acting.value }
+        #expect(poster.events.isEmpty)
+    }
+
+    @Test func tenClicksWithANudgeInEachAllLandOnTheirTargets() async throws {
+        // The live check, without the screen: whoever drives Hands aims again after each hold, as the Pilot does.
+        let poster = RecordingPoster(pointer: .zero)
+        let brake = ActionBrake()
+        let hands = hands(poster, brake: brake, speed: .fast)
+        let nudged = Mutex(Set<Int>())
+        let current = Mutex(0)
+        poster.onPost.withLock { $0 = { [poster] _ in
+            let index = current.withLock { $0 }
+            guard poster.events.last?.type == CGEventType.mouseMoved.rawValue, nudged.withLock({ $0.insert(index).inserted })
+            else { return }
+            poster.handAt.withLock { $0 = CGPoint(x: 5 + index * 3, y: 700) }
+            brake.handMoved()
+        } }
+        let targets: [CGPoint] = (0..<10).map { index in
+            let row = index % 3
+            return CGPoint(x: 100 + index * 90, y: 120 + row * 200)
+        }
+        var holds = 0
+        for (index, point) in targets.enumerated() {
+            current.withLock { $0 = index }
+            while true {
+                do {
+                    try await hands.perform(.click(at: point, button: .left, count: 1))
+                    break
+                } catch is ActionHeld {
+                    holds += 1
+                }
+            }
+        }
+        #expect(holds == 10)
+        #expect(presses(poster).map(\.location) == targets)
+        #expect(!brake.isEngaged, "never paused")
     }
 }

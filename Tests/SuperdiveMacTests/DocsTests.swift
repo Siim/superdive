@@ -161,6 +161,53 @@ import Testing
         #expect(window == decided)
     }
 
+    /// A nudge of the mouse is waited out; the limits the safety page gives are `HandMotion`'s, and the guide says both
+    /// that a bump doesn't stop the work and that taking the mouse does.
+    @Test func thePagesSayWhatANudgeIs() throws {
+        let safety = try read("docs/safety.md")
+        #expect(HandMotion.smallReach == 40 && HandMotion.briefTime == 0.25)
+        #expect(HandMotion.steadyTime == 0.5 && HandMotion.farReach == 120 && HandMotion.longest == 1)
+        #expect(safety.contains("Going on past 40 points for a quarter of a second, moving steadily for half a second, 120 points "
+            + "in all, shaking the pointer, or never quite resting for a second is you taking the mouse, and pauses."))
+        #expect(ActionBrake.handRest == .milliseconds(150))
+        #expect(safety.contains("waits until the mouse has been still for 0.15 seconds, looks at the screen again and goes on"))
+        #expect(safety.contains("Right before every press Superdive checks that the pointer is where it aimed"))
+        let guide = try read("docs/user-guide.md")
+        #expect(guide.contains("**A bumped mouse doesn't stop the work.**"))
+        let reason = try #require(HUDCopy.pauseReason(.clicked, app: "Mail"))
+        for page in [safety, guide] { #expect(page.contains("\"Paused: \(reason)\"")) }
+    }
+
+    /// Review cards by voice: the words, the limits and the click-only list are the code's, and the pages say honestly
+    /// what it can't tell.
+    @MainActor @Test func thePagesSayHowACardIsAnsweredByVoice() throws {
+        let safety = try read("docs/safety.md"), guide = try read("docs/user-guide.md")
+        #expect(SpokenReview.readTime == .milliseconds(700) && safety.contains("at least 0.7 seconds after the card came up"))
+        #expect(HUDModel.countdownAfterSpeech == 2 && safety.contains("runs for at least 2 seconds after they finish"))
+        #expect(AppPreferences().voiceReviews && safety.contains("**Settings › Answering by voice** (on by default)"))
+        #expect(guide.contains("| Answering by voice | Answer review cards by voice, such as \"send it\" or \"no\" (on by default) |"))
+        let shown = ContinuousClock.now
+        func answer(_ words: String, _ verb: SpokenReview.Verb = .send, hand: ReviewHand? = nil) -> SpokenReview.Answer {
+            SpokenReview(request: 1, verb: verb, hand: hand, shownAt: shown)
+                .answer(to: words, heard: .init(said: .init(began: shown + .seconds(2), alone: true)))
+        }
+        for (words, verb) in [("send it", SpokenReview.Verb.send), ("post it", .post), ("delete it", .delete),
+                              ("bring it forward", .bringForward), ("saada ära", .send), ("postita", .post),
+                              ("kustuta ära", .delete), ("too ette", .bringForward), ("approve", .send), ("kinnita", .send)] {
+            #expect(safety.contains("\"\(words)\"") && answer(words, verb) == .approve, "\(words)")
+        }
+        for words in ["Yes", "ok", "go ahead", "send it?"] {
+            #expect(safety.contains("\"\(words)\"") && answer(words) != .approve, "\(words)")
+        }
+        for words in ["cancel", "don't send it yet", "not now", "ei", "ära saada", "tühista"] {
+            #expect(safety.contains("\"\(words)\"") && answer(words) == .decline, "\(words)")
+        }
+        #expect(safety.contains("These need a click however you say it: payments, deleting several items, calls, sensitive data, "))
+        #expect(safety.contains("everything asked for by a coding agent or a schedule. \"No\" still cancels them."))
+        #expect(safety.contains("Superdive doesn't know whose voice it hears."))
+        #expect(try read("docs/privacy.md").contains("Answering a review card by voice sends nothing more than listening does"))
+    }
+
     /// CodexBrain falls back to `codex exec`, which needs the screenshot in a file, whenever the app-server check says
     /// no or can't tell; Antigravity keeps its conversations on disk. The pages say what touches disk by mechanism.
     @Test func thePagesSayWhatTouchesDisk() throws {

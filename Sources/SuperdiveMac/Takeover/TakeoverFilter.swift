@@ -111,6 +111,9 @@ public struct TakeoverFilter: Sendable {
 
     public enum Decision: Sendable, Equatable {
         case ignore
+        /// The user's hand nudged the mouse: Superdive lets go of the pointer now, waits for the hand to rest and looks
+        /// again before it goes on. The task doesn't pause (`HandMotion`).
+        case hold
         case takeover
         case doubleEscape
         /// While `reviewing`: the user clicked, scrolled or typed somewhere other than the HUD, so the screen the
@@ -160,6 +163,12 @@ public struct TakeoverFilter: Sendable {
     /// keys in the HUD are ignored instead of triggering takeover, while Escape twice still stops and mouse input
     /// outside the HUD still triggers takeover. Ignored while `reviewing`.
     public var hudFocused = false
+    /// The Talk shortcut while a review card can be answered by voice: pressed while `reviewing`, it is the way to the
+    /// answer, not away from the card.
+    public var answerShortcut: ShortcutMatch?
+    /// Whether a small or brief move is only held for (`.hold`). Off, every move beyond the jitter is a takeover: with
+    /// nothing to hold back, or paused already, when it is the user's input as any other.
+    public var holdsNudges = true
     /// Global shortcuts (such as Type and Push-to-Talk) whose non-Shift modifier prefix and triggering keyDown are
     /// ignored instead of triggering takeover. Ignored while `reviewing`.
     public var ignoredShortcuts: [ShortcutMatch] = []
@@ -182,6 +191,8 @@ public struct TakeoverFilter: Sendable {
     public private(set) var lastUserInput: Double?
     /// The same for input that does something: a click, a scroll, a drag or a key, not moving the pointer or a modifier.
     public private(set) var lastUserAct: Double?
+    /// What the last takeover (or leaving a review) was.
+    public private(set) var lastCause: DiagnosticPauseCause?
     /// Where the pointer was at the last user input or Superdive move: the reference for `lastUserInput`'s jitter.
     private var inputAnchor: CGPoint?
     private var lastInputSubJitter: (location: CGPoint, time: Double)?
@@ -189,8 +200,13 @@ public struct TakeoverFilter: Sendable {
     /// Where the pointer was last seen: the reference for jitter.
     public private(set) var anchor: CGPoint?
     private var lastSubJitter: (location: CGPoint, time: Double)?
+    /// Where any mouse event last put the pointer: what a user's move is measured from for `hand`.
+    private var pointer: CGPoint?
+    /// The user's hand on the mouse while Superdive acts.
+    private var hand = HandMotion()
     private var lastModifiers: CGEventFlags = []
-    private var lastSyntheticPointer: (point: CGPoint, at: ContinuousClock.Instant)?
+    /// Superdive's latest move, and the one before it when that was just before (one glide).
+    private var lastSyntheticPointer: (point: CGPoint, at: ContinuousClock.Instant, from: CGPoint?)?
     private var firstEscapeAt: Double?
     /// The last move of the current trip back from the HUD, and whether that trip is over.
     private var lastTripMove: Double?
@@ -231,6 +247,8 @@ public struct TakeoverFilter: Sendable {
     public mutating func reset(anchor: CGPoint?, modifiers: CGEventFlags = []) {
         self.anchor = anchor
         inputAnchor = anchor
+        pointer = anchor
+        hand.reset()
         lastSubJitter = nil
         lastInputSubJitter = nil
         lastModifiers = CGEventFlags(rawValue: modifiers.rawValue & ShortcutMatch.modifierMask.rawValue)
@@ -239,9 +257,15 @@ public struct TakeoverFilter: Sendable {
 
     /// Records the target of an outgoing synthetic pointer event so an untagged `.mouseMoved` coalesced by
     /// WindowServer within `syntheticPointerGrace` (40 ms) and `syntheticPointerRadius` (3 pt) is absorbed as
-    /// synthetic jitter rather than firing a false takeover between `move()` and `mouseDown`.
+    /// synthetic jitter rather than firing a false takeover between `move()` and `mouseDown`. Within a glide that goes
+    /// for the step before it too, which the tap may still be on: what the hand adds is summed up over a glide
+    /// (`HandMotion`), and such leftovers must not add up to a hand.
     public mutating func noteSyntheticPointer(at point: CGPoint, at now: ContinuousClock.Instant = .now) {
-        lastSyntheticPointer = (point, now)
+        let previous = lastSyntheticPointer.flatMap { last -> CGPoint? in
+            let age = last.at.duration(to: now)
+            return age >= .zero && age <= Self.syntheticPointerGrace ? last.point : nil
+        }
+        lastSyntheticPointer = (point, now, previous)
     }
 
     public mutating func handle(_ input: Input, now: ContinuousClock.Instant = .now) -> Decision {
@@ -332,6 +356,10 @@ public struct TakeoverFilter: Sendable {
     }
 
     private mutating func handleKeyDown(keyCode: Int64, isRepeat: Bool, input: Input) -> Decision {
+        if reviewing, !escapeOnly, answerShortcut?.matchesKey(keyCode: keyCode, flags: input.flags) == true {
+            firstEscapeAt = nil
+            return .ignore
+        }
         if case .background(let targetPID, _) = scope {
             let onTarget = targetPID > 0 && input.frontPID == targetPID
             guard keyCode == Self.escapeKeyCode else {
@@ -341,7 +369,7 @@ public struct TakeoverFilter: Sendable {
                     firstEscapeAt = nil
                     return .ignore
                 }
-                if onTarget { return takeover(at: input.time, changesScreen: true) }
+                if onTarget { return takeover(at: input.time, by: .key) }
                 // Typing in the focused HUD disarms a pending first Escape without taking over.
                 if input.hudFocused { firstEscapeAt = nil }
                 return .ignore
@@ -359,7 +387,7 @@ public struct TakeoverFilter: Sendable {
                 firstEscapeAt = nil
                 return .ignore
             }
-            return takeover(at: input.time, changesScreen: true)
+            return takeover(at: input.time, by: .key)
         }
         return handleEscape(at: input.time, isRepeat: isRepeat)
     }
@@ -394,7 +422,7 @@ public struct TakeoverFilter: Sendable {
             firstEscapeAt = nil
             return .ignore
         }
-        return takeover(at: input.time, changesScreen: false)
+        return takeover(at: input.time, by: .modifier)
     }
 
     private mutating func handleAppActivated(pid: Int32, input: Input) -> Decision {
@@ -405,24 +433,32 @@ public struct TakeoverFilter: Sendable {
             return .ignore
         }
         lastUserInput = input.time
-        return takeover(at: input.time, changesScreen: true)
+        return takeover(at: input.time, by: .appActivated)
     }
 
-    /// A takeover, unless the user is meant to act (remembered when it `changesScreen`: a click, scroll or key), or only
-    /// moved the pointer between a lesson's steps. Either way a stray key disarms a pending first Escape.
+    /// A takeover, unless the user is meant to act (remembered when it changes the screen: a click, scroll or key, not a
+    /// move or a modifier alone), or only moved the pointer between a lesson's steps. Either way a stray key disarms a
+    /// pending first Escape.
     @inline(__always)
-    private mutating func takeover(at time: Double, changesScreen: Bool, isMove: Bool = false) -> Decision {
+    private mutating func takeover(at time: Double, by cause: DiagnosticPauseCause) -> Decision {
         firstEscapeAt = nil
         if escapeOnly { return .ignore }
-        if reviewing { return .leftReview }
+        if reviewing {
+            lastCause = cause
+            return .leftReview
+        }
         if passive {
-            if changesScreen { lastPassiveInput = time }
+            if cause != .moved, cause != .modifier { lastPassiveInput = time }
             return .ignore
         }
-        return pointerFree && isMove ? .ignore : .takeover
+        if pointerFree, cause == .moved { return .ignore }
+        lastCause = cause
+        return .takeover
     }
 
     private mutating func handleMouseMoved(_ input: Input, now: ContinuousClock.Instant) -> Decision {
+        let from = pointer
+        pointer = input.location
         if input.isSynthetic {
             anchor = input.location
             inputAnchor = input.location
@@ -432,9 +468,11 @@ public struct TakeoverFilter: Sendable {
         }
         if let synthetic = lastSyntheticPointer {
             let age = synthetic.at.duration(to: now)
+            func isLeft(near point: CGPoint) -> Bool {
+                Self.isWithinDistanceSquared(input.location, point, maxSquared: Self.syntheticPointerRadiusSquared)
+            }
             if age >= .zero, age <= Self.syntheticPointerGrace,
-               Self.isWithinDistanceSquared(input.location, synthetic.point,
-                                            maxSquared: Self.syntheticPointerRadiusSquared) {
+               isLeft(near: synthetic.point) || synthetic.from.map(isLeft) == true {
                 anchor = input.location
                 inputAnchor = input.location
                 lastSubJitter = nil
@@ -452,12 +490,14 @@ public struct TakeoverFilter: Sendable {
         if escapeOnly {
             anchor = input.location
             lastSubJitter = nil
+            hand.reset()
             return .ignore
         }
         if case .background = scope {
             // Background mode (BG8): pointer travel never pauses; keep anchor synced for scope switches.
             anchor = input.location
             lastSubJitter = nil
+            hand.reset()
             return .ignore
         }
         // The HUD, a review and travel back from the HUD still move the pointer: follow them so the next user move is
@@ -466,8 +506,14 @@ public struct TakeoverFilter: Sendable {
         if ours || reviewing || continuesTrip(input) {
             anchor = input.location
             lastSubJitter = nil
+            hand.reset()
             return .ignore
         }
+        // Superdive acts, and may be moving the pointer itself: the hand is read from what it adds.
+        if holdsNudges, !passive, !pointerFree, let from {
+            return judgeHand(input, from: from)
+        }
+        hand.reset()
         guard var reference = anchor else {
             anchor = input.location
             lastSubJitter = nil
@@ -492,21 +538,46 @@ public struct TakeoverFilter: Sendable {
         }
         anchor = input.location
         lastSubJitter = nil
-        return takeover(at: input.time, changesScreen: false, isMove: true)
+        return takeover(at: input.time, by: .moved)
+    }
+
+    /// A move of the user's while Superdive acts: a resting hand's jitter, a nudge to wait out, or a takeover.
+    private mutating func judgeHand(_ input: Input, from: CGPoint) -> Decision {
+        let delta = CGVector(dx: input.location.x - from.x, dy: input.location.y - from.y)
+        switch hand.moved(by: delta, at: input.time, jitter: jitter, stillRest: idleAnchorResetGap) {
+        case .still:
+            // A pause from here on measures the user's moves from where the pointer is.
+            anchor = input.location
+            lastSubJitter = nil
+            return .ignore
+        case .nudge:
+            // Not a takeover, so an Escape pressed with it still counts towards a stop.
+            anchor = input.location
+            lastSubJitter = nil
+            return .hold
+        case .grab:
+            hand.reset()
+            anchor = input.location
+            lastSubJitter = nil
+            return takeover(at: input.time, by: .moved)
+        }
     }
 
     private mutating func handleNonMoveMouse(_ input: Input, isDrag: Bool) -> Decision {
         anchor = input.location
+        pointer = input.location
         lastSubJitter = nil
+        if !input.isSynthetic { hand.reset() }
+        let cause: DiagnosticPauseCause = isDrag ? .dragged : input.kind == .scroll ? .scrolled : .clicked
         if input.isSynthetic || escapeOnly { return .ignore }
         if case .background(let targetPID, _) = scope {
             if isDrag || input.isExcluded { return .ignore }
             guard targetPID > 0, input.windowPID == targetPID else { return .ignore }
             if isInExcludedRects(input.location) { return .ignore }
-            return takeover(at: input.time, changesScreen: true, isMove: false)
+            return takeover(at: input.time, by: cause)
         }
         if input.isExcluded || isInExcludedRects(input.location) { return stopsCountdown() ? .stoppedCountdown : .ignore }
-        return takeover(at: input.time, changesScreen: true, isMove: false)
+        return takeover(at: input.time, by: cause)
     }
 
     /// Whether the user's hand on the mouse stops a countdown now: one shows, and nobody has stopped it yet.

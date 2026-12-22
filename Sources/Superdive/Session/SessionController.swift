@@ -91,6 +91,16 @@ protocol SessionController: AnyObject {
     var reviewPlace: ReviewPlace? { get }
     /// A pending bring-forward request (`ActionGuard.allowForeground`) shown as an explicit card. Nil otherwise.
     var foregroundRequest: ForegroundRequest? { get }
+    /// The Guard's number for the card about to show, and why only a click may approve it. Read when the card shows, so
+    /// that an answer by voice goes to that card and no other. Nil when cards can't be answered by voice.
+    var reviewRequest: Int? { get }
+    var reviewHand: ReviewHand? { get }
+    /// Someone is talking to the open microphone, or was just now and it isn't clear yet what they said: a review's
+    /// countdown waits for it.
+    var hearsSpeech: Bool { get }
+    /// What paused the task, as the HUD says it after "Paused: " ("you clicked in Mail"). Nil when there is nothing to
+    /// say, and while no task is paused.
+    var pauseReason: String? { get }
     /// The app the task is working in, when known (for "Waiting for <app> to load…").
     var frontApp: String? { get }
     /// A short message the paused HUD shows for a few seconds in place of "You're in control.": why a spoken correction
@@ -133,6 +143,10 @@ extension SessionController {
 
     var reviewPlace: ReviewPlace? { nil }
     var foregroundRequest: ForegroundRequest? { nil }
+    var reviewRequest: Int? { nil }
+    var reviewHand: ReviewHand? { nil }
+    var hearsSpeech: Bool { false }
+    var pauseReason: String? { nil }
     var micStaysOpen: Bool { false }
     var micStreaming: Bool { false }
     var isDictating: Bool { false }

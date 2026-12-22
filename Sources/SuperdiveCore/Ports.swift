@@ -413,15 +413,39 @@ public enum ConfirmMode: Sendable, Equatable {
     case countdown(Duration)
 }
 
+/// Why the OK for a reviewed step has to be a click, however else a card may be answered (by voice): what a wrong yes
+/// would cost can't be taken back, or the words weren't the user's own.
+public enum ReviewHand: Sendable, Equatable, CaseIterable {
+    case payment
+    /// Deletes several items at once.
+    case severalItems
+    /// In a sensitive app or an editor's terminal.
+    case sensitiveApp
+    /// Beyond what the user asked for (`ScopeGuard`).
+    case offScope
+    /// Types or sends something flagged as sensitive data.
+    case secret
+    /// Calls someone.
+    case call
+    /// A coding agent or a schedule asked for the task (`RequestOrigin.alwaysAsks`).
+    case askedForYou
+}
+
 /// Review gate for risky steps. Returns true to go ahead.
 public protocol ActionGuard: Sendable {
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool
+    /// `hand`: why only a click may approve it, nil when another way to answer may too. Defaults to leaving that out.
+    func confirm(_ step: Step, mode: ConfirmMode, hand: ReviewHand?) async -> Bool
     /// A background step needs `app` in front (`reason` completes "This step needs <app> in front: …"). Only an
     /// explicit yes brings it forward: no countdown, and no answer means no. Defaults to false.
     func allowForeground(_ step: Step, app: String, reason: String) async -> Bool
 }
 
 extension ActionGuard {
+    public func confirm(_ step: Step, mode: ConfirmMode, hand: ReviewHand?) async -> Bool {
+        await confirm(step, mode: mode)
+    }
+
     /// Never moves a background task to the front unless the gate asks the user and they say yes.
     public func allowForeground(_ step: Step, app: String, reason: String) async -> Bool { false }
 }

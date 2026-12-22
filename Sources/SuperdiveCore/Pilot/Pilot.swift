@@ -97,6 +97,9 @@ public actor Pilot {
     private var runTicket = 0
     private var paused = false
     private var pauseCount = 0
+    /// The current pause's cause, once known, and whether the diagnostic log has it (`notePauseCause`).
+    private var pauseCause: DiagnosticPauseCause?
+    private var pauseCauseNoted = false
     private var inReview = false
     /// When the current excluded stretch (paused or waiting on a review) began.
     private var excludedSince: ContinuousClock.Instant?
@@ -747,8 +750,9 @@ public actor Pilot {
     }
 
     /// Takeover: freeze before the next action. Never resumes on its own. The Brain turn keeps streaming meanwhile.
-    /// With no task running, takeover cancels any speculative work immediately.
-    public func pause() {
+    /// With no task running, takeover cancels any speculative work immediately. `cause` goes to the diagnostic log, also
+    /// when it comes after the pause (an action cut off by the takeover pauses first, `fire`).
+    public func pause(cause: DiagnosticPauseCause? = nil) {
         speculativePreLocate = nil
         lastSpeculativePointerPoint = nil
         guard current != nil else {
@@ -757,17 +761,29 @@ public actor Pilot {
             }
             return
         }
-        guard !paused else { return }
+        guard !paused else { return notePauseCause(cause) }
         paused = true
+        pauseCause = nil
+        pauseCauseNoted = false
         resumedFromPause = false
         markStale()
         freezeTime()
         emit(.state(.paused))
+        notePauseCause(cause)
+    }
+
+    /// Logs what paused the task, once for each pause: the first cause given for it, or once its run exists.
+    private func notePauseCause(_ next: DiagnosticPauseCause? = nil) {
+        pauseCause = pauseCause ?? next
+        guard let cause = pauseCause, !pauseCauseNoted, diagnosticsRun != nil else { return }
+        pauseCauseNoted = true
+        diagnosticsRun?.recordPause(cause, stepIndex: currentStepIndex)
     }
 
     /// Resume after a takeover. The step re-observes the screen before acting.
     public func resume() {
         guard paused else { return }
+        notePauseCause(.other)
         paused = false
         resumedFromPause = true
         unfreezeTime()
@@ -778,6 +794,7 @@ public actor Pilot {
     /// Ends a pause without counting it: its task is over or being stopped. A pause left behind would count against
     /// every later task's time as a fixed negative amount, which turns the time limit off.
     private func endPause() {
+        if paused { notePauseCause(.other) }
         paused = false
         inReview = false
         excludedSince = nil
@@ -1964,12 +1981,14 @@ public actor Pilot {
         diagnosticsRun?.emitStart(appClass: classify(taskApp), approval: settings.approval)
         if paused {
             diagnosticsRun?.transition(to: .paused, appClass: classify(taskApp))
+            notePauseCause()
         }
         let outcome = await plan(request, isCorrection: isCorrection, isContinuation: isContinuation, preset: preset)
         taskRunning = false
         cancelReminder()
         await finishConversation(outcome: outcome)
         var diagnosticsToFlush: (any DiagnosticSink)?
+        if paused { notePauseCause(.other) }
         if var run = diagnosticsRun {
             var excludedTotal = excluded
             if let excludedSince { excludedTotal += excludedSince.duration(to: clockNow()) }
@@ -3947,6 +3966,8 @@ public actor Pilot {
     }
 
     static let waitingForPlanNote = "Waiting for the whole plan before asking"
+    /// Said as secure input pauses the task.
+    public static let secureInputNote = "Paused while a password field has secure input."
 
     /// A contingency runs only when Jev is at least this sure its condition holds.
     static let contingencyThreshold = 0.8
@@ -4367,6 +4388,7 @@ public actor Pilot {
                 if hasSensitive { emit(.note(Self.sensitiveNote(sensitiveFindings))) }
                 guard try await approve(asked, risky: risky, app: front, owners: [place.owner],
                                         sensitiveContext: editorTerminal || hasSensitive, explicitly: explicitly,
+                                        hand: payment ? .payment : many != nil ? .severalItems : nil,
                                         drift: drift, explicitOnly: explicitOnly,
                                         previewRegion: focused?.frame) else {
                     if let sendRecord { recordSendBlocked(sendRecord) }
@@ -4617,6 +4639,7 @@ public actor Pilot {
                     let preview = Grounding.refineRegion(around: rect, display: located.observation.frame.displayFrame)
                     guard try await approve(asked, risky: risky, app: app, owners: owners,
                                             sensitiveContext: hasSensitive, explicitly: explicitly,
+                                            hand: payment ? .payment : many != nil ? .severalItems : nil,
                                             drift: drift, explicitOnly: explicitOnly, previewRegion: preview) else {
                         if let sendRecord { recordSendBlocked(sendRecord) }
                         return .declined
@@ -5071,7 +5094,8 @@ public actor Pilot {
                     var single = Self.asFound(singleCheck, label: label, owners: guardOwners, app: currentApp ?? app)
                     if let many { single.target = "\(single.target ?? item.target) (\(many.deleting))" }
                     guard try await approve(single, risky: risky, app: currentApp ?? app, owners: guardOwners,
-                                            explicitly: many != nil || payment || drift != nil, drift: drift,
+                                            explicitly: many != nil || payment || drift != nil,
+                                            hand: payment ? .payment : many != nil ? .severalItems : nil, drift: drift,
                                             explicitOnly: explicitOnly,
                                             previewRegion: item.located.element?.frame ?? item.located.box) else {
                         return .declined
@@ -5313,6 +5337,7 @@ public actor Pilot {
                     var asked = Self.asFound(step, label: shown, owners: owners, app: app)
                     if let many { asked.target = "\(asked.target ?? target) (\(many.deleting))" }
                     guard try await approve(asked, risky: risky, app: app, owners: owners, explicitly: explicitly,
+                                            hand: payment ? .payment : many != nil ? .severalItems : nil,
                                             drift: drift, explicitOnly: explicitOnly) else {
                         return .declined
                     }
@@ -5599,6 +5624,7 @@ public actor Pilot {
         guard try await approve(asked, risky: risky, app: app, owners: owners,
                                 sensitiveContext: editorTerminal || hasSensitive,
                                 explicitly: payment || newRecipient || editorTerminal || hasSensitive || drift != nil,
+                                hand: payment ? .payment : nil,
                                 drift: drift, explicitOnly: explicitOnly, previewRegion: previewRegion) else {
             if let sendRecord { recordSendBlocked(sendRecord) }
             return .declined
@@ -7123,7 +7149,9 @@ public actor Pilot {
     /// of them being a sensitive app (or `sensitiveContext`, an editor's terminal or sensitive data) makes the step
     /// sensitive. `explicitly` (payments, new recipients, several items deleted at once, sensitive data, an editor's
     /// terminal) or an off-scope `drift` (`ScopeGuard`) forces an explicit OK regardless of the approval mode, and
-    /// `drift` emits its `"Off-scope action: <reason>"` warning before asking.
+    /// `drift` emits its `"Off-scope action: <reason>"` warning before asking. `hand` (a payment, several items deleted)
+    /// is why the OK has to be a click; the reasons known here (whose task it is, an off-scope step, sensitive data, a
+    /// sensitive app) are added to it.
     ///
     /// Fast streamed review card (G11): shows the card immediately once grounded, without waiting for the Brain turn's
     /// trailer. While the turn is still streaming, it watches the turn concurrently:
@@ -7132,7 +7160,7 @@ public actor Pilot {
     /// - If the user approves before the trailer arrives, it waits for trailer verification before returning; if the
     ///   step was mutated, dropped or failed before `.end`, `.confirmWithdrawn` is emitted and the step never fires.
     private func approve(_ step: Step, risky: Bool, app: AppInfo?, owners: [String?] = [],
-                         sensitiveContext: Bool = false, explicitly: Bool = false,
+                         sensitiveContext: Bool = false, explicitly: Bool = false, hand: ReviewHand? = nil,
                          drift: ScopeDrift? = nil, explicitOnly: Bool, previewRegion: CGRect? = nil) async throws -> Bool {
         let offScope = drift != nil
         let sensitive = sensitiveContext || offScope || isSensitive(app, owners: owners)
@@ -7154,6 +7182,11 @@ public actor Pilot {
         }
         if let drift { emit(.note(drift.warning)) }
         let mode = confirmMode(sensitive: sensitive || explicitly, explicitOnly: explicitOnly || offScope)
+        let hand: ReviewHand? = hand
+            ?? (offScope ? .offScope
+                : !step.sensitiveFindings.isEmpty ? .secret
+                : sensitive ? .sensitiveApp
+                : runOrigin.alwaysAsks ? .askedForYou : nil)
         if venue != .foreground, let preview = await previewFrame(around: previewRegion) {
             emit(.preview(preview))
         }
@@ -7181,7 +7214,7 @@ public actor Pilot {
             var measuredWait: Duration?
             try await withThrowingTaskGroup(of: ConfirmRace.self) { group in
                 group.addTask {
-                    .answered(await guardian.confirm(step, mode: mode))
+                    .answered(await guardian.confirm(step, mode: mode, hand: hand))
                 }
                 group.addTask {
                     .turn(try await self.waitOn(feed, { try await feed.watchStep(at: stepRef.index, id: stepRef.id, until: $0) }))
@@ -7243,7 +7276,7 @@ public actor Pilot {
             }
             approved = answer ?? false
         } else {
-            approved = await ports.guardian.confirm(step, mode: mode)
+            approved = await ports.guardian.confirm(step, mode: mode, hand: hand)
             let measuredWait = finishReview(reschedule: approved) ?? reviewStarted.duration(to: clockNow())
             let reviewResult: DiagnosticReviewResult = Task.isCancelled ? .cancelled : (approved ? .approved : .declined)
             diagnosticsRun?.recordReview(stepKind: step.kind, stepIndex: currentStepIndex, mode: mode,
@@ -7486,8 +7519,8 @@ public actor Pilot {
         let keyboard = Self.isKeyboardAction(action)
         repeat {
             if accessibility.isSecureInputActive(), !paused {
-                pause()
-                emit(.note("Paused while a password field has secure input."))
+                pause(cause: .passwordField)
+                emit(.note(Self.secureInputNote))
             }
             try await waitIfPaused()
             if keyboard, try await waitForKeyboardFocus() {
@@ -7508,7 +7541,7 @@ public actor Pilot {
                     throw Interrupted()
                 }
                 if !paused {
-                    pause()
+                    pause(cause: .appActivated)
                     emit(.note("\(target.app.name) came to the front."))
                 }
                 try await waitIfPaused()
@@ -7556,8 +7589,11 @@ public actor Pilot {
             if let pending = sendInFlight { recordSendFired(pending) }
             if riskyInFlight { firedRisky = true }
             throw ending
-        } catch is ActionHeld {
+        } catch let held as ActionHeld {
             // Nothing happened. What the step was decided on is stale, as after a pause: it looks again first.
+            if held.handMoved {
+                diagnosticsRun?.recordHold(.handMoving, duration: started.duration(to: now()), stepIndex: currentStepIndex)
+            }
             markStale()
             throw Interrupted()
         } catch let cut as ActionInterrupted {
@@ -7574,7 +7610,7 @@ public actor Pilot {
             try Task.checkCancellation()
             // User input wins: the task is theirs until Resume, which looks again before acting. A takeover's own
             // pause may not have arrived yet; a locked screen's never does.
-            if !paused { pause() }
+            if !paused { pause(cause: cut.handMoved ? .moved : nil) }
             if pauseMark == pauseCount { markStale() }
             let summary = stepInFlight.map { Self.forDisplay($0).summary } ?? "the step"
             emit(.note("Interrupted: \(summary)"))

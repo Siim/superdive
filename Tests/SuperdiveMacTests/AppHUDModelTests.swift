@@ -6,10 +6,12 @@ import SwiftUI
 import Testing
 // Selective: SuperdiveCore's `Observation` struct would shadow the module @Observable expands into.
 import enum SuperdiveCore.ConfirmMode
+import enum SuperdiveCore.DiagnosticPauseCause
 import enum SuperdiveCore.KeepFocusMode
 import enum SuperdiveCore.PilotEvent
 import enum SuperdiveCore.PilotState
 import struct SuperdiveCore.Plan
+import enum SuperdiveCore.ReviewHand
 import enum SuperdiveCore.ScopeGuard
 import struct SuperdiveCore.Step
 import struct SuperdiveCore.TargetWindow
@@ -38,6 +40,10 @@ final class HUDTestSession: SessionController {
     var checkingSentences = false
     var reviewPlace: ReviewPlace?
     var foregroundRequest: ForegroundRequest?
+    var reviewRequest: Int?
+    var reviewHand: ReviewHand?
+    var hearsSpeech = false
+    var pauseReason: String?
     var frontApp: String?
     var notice: String?
     @ObservationIgnored var calls: [String] = []
@@ -245,6 +251,168 @@ private func until(_ condition: () -> Bool) async {
         apply(.confirm(send), .state(.confirming))
         hud.stopCountdown()
         #expect(!hud.countdownStopped, "it says nothing about a countdown there never was")
+    }
+
+    @Test func thePausedStripSaysWhatPausedIt() {
+        apply(.state(.routing), .state(.acting))
+        session.pauseReason = HUDCopy.pauseReason(.clicked, app: "Mail")
+        apply(.state(.paused))
+        #expect(hud.showsPauseReason)
+        #expect(hud.stripText == "you clicked in Mail", "after \"Paused:\"")
+        #expect(HUDCopy.paused(session.pauseReason) == "Paused: you clicked in Mail.")
+        // A notice, or a card that waits, says more.
+        session.notice = "Can't reach ElevenLabs."
+        #expect(!hud.showsPauseReason && hud.stripText == "Can't reach ElevenLabs.")
+        session.notice = nil
+        session.pauseReason = nil
+        #expect(!hud.showsPauseReason && hud.stripText == HUDCopy.paused)
+        #expect(HUDCopy.paused(nil) == "Paused. You're in control.")
+    }
+
+    @Test func everyPauseHasAPlainReasonOrNone() {
+        let reasons: [(DiagnosticPauseCause, String?, String?)] = [
+            (.moved, "Mail", "you moved the mouse"), (.clicked, nil, "you clicked"), (.clicked, "Mail", "you clicked in Mail"),
+            (.dragged, "Finder", "you dragged something in Finder"), (.scrolled, "Safari", "you scrolled in Safari"),
+            (.key, nil, "you pressed a key"), (.key, "Notes", "you typed in Notes"), (.modifier, "Notes", "you pressed a key in Notes"),
+            (.appActivated, "Notes", "you went to Notes"), (.asked, nil, "you asked it to wait"),
+            (.passwordField, nil, "a password field is open"), (.correcting, nil, nil), (.locked, nil, nil), (.other, nil, nil),
+            (.clicked, "  ", "you clicked"),
+        ]
+        for (cause, app, reason) in reasons { #expect(HUDCopy.pauseReason(cause, app: app) == reason, "\(cause)") }
+    }
+
+    // MARK: Review cards by voice
+
+    private func review(_ request: Int, countdown: Duration? = nil, hand: ReviewHand? = nil, target: String = "the Send button") {
+        session.reviewRequest = request
+        session.reviewHand = hand
+        session.confirmMode = countdown.map(ConfirmMode.countdown) ?? .explicit
+        apply(.state(.routing), .state(.acting), .confirm(Step(kind: .click, target: target, risky: true)), .state(.confirming))
+    }
+
+    @Test func aCardSaysHowToAnswerItByVoice() {
+        session.micLive = true
+        session.micStaysOpen = true
+        review(3)
+        #expect(hud.spokenReview?.request == 3)
+        #expect(hud.spokenReview?.verb == .send)
+        #expect(hud.reviewVoiceLine == "Say “send it” or “no”")
+        session.partialTranscript = "send"
+        #expect(hud.reviewVoiceLine == "“send”", "what is heard shows on the card")
+        session.partialTranscript = ""
+        // Muted: nothing to say it to.
+        session.micLive = false
+        #expect(hud.reviewVoiceLine == nil)
+        store.app.voiceMode = .pushToTalk
+        #expect(hud.reviewVoiceLine == "Press Talk and say “send it” or “no”")
+        store.app.voiceReviews = false
+        #expect(hud.reviewVoiceLine == nil, "turned off in Settings")
+        store.app.voiceReviews = true
+        hud.answer(true)
+        #expect(hud.spokenReview == nil)
+    }
+
+    @Test func aCardThatNeedsAClickSaysSo() {
+        session.micLive = true
+        session.micStaysOpen = true
+        review(1, hand: .askedForYou)
+        #expect(hud.reviewVoiceLine == "This task wasn't started by you just now, so it needs a click. Say “no” to cancel.")
+    }
+
+    @Test func aBringForwardCardTakesItsOwnWords() {
+        session.micLive = true
+        session.micStaysOpen = true
+        session.reviewRequest = 9
+        session.foregroundRequest = ForegroundRequest(step: export, app: "Preview", reason: "it can't be done behind")
+        apply(.state(.routing), .state(.acting), .state(.confirming))
+        #expect(hud.spokenReview?.request == 9)
+        #expect(hud.reviewVoiceLine == "Say “bring it forward” or “not now”")
+        hud.answer(false)
+        #expect(hud.spokenReview == nil)
+    }
+
+    @Test func aSessionWithNoNumberForItsCardTakesNoSpokenAnswer() {
+        session.micLive = true
+        session.micStaysOpen = true
+        apply(.state(.routing), .state(.acting), .confirm(Step(kind: .click, target: "Send", risky: true)), .state(.confirming))
+        #expect(hud.spokenReview == nil && hud.reviewVoiceLine == nil)
+    }
+
+    @Test func pushToTalkDuringAReviewKeepsTheCardUp() {
+        store.app.voiceMode = .pushToTalk
+        review(1)
+        session.micLive = true
+        #expect(hud.phase == .needsYou, "the card is what is being answered")
+        #expect(hud.reviewVoiceLine == "Listening… Say “send it” or “no”")
+        store.app.voiceReviews = false
+        #expect(hud.phase == .listening, "as before, when cards aren't answered by voice")
+    }
+
+    @Test func talkDuringAReviewListensForTheAnswerWithoutPausing() {
+        store.app.voiceMode = .pushToTalk
+        review(1)
+        hud.talkPressed()
+        #expect(session.calls == ["startListening"], "a pause would take the card away")
+        #expect(hud.phase == .needsYou && hud.spokenReview != nil)
+    }
+
+    @Test func talkingHoldsTheCountdown() async {
+        session.micLive = true
+        session.micStaysOpen = true
+        review(1, countdown: .milliseconds(400))
+        #expect(hud.countdown != nil && hud.countdownLeft == nil)
+        hud.holdCountdown(true)
+        #expect((hud.countdownLeft ?? 9) <= 0.4)
+        try? await Task.sleep(for: .milliseconds(900))
+        #expect(session.calls.isEmpty, "it doesn't run out while someone talks")
+        hud.holdCountdown(false)
+        #expect(hud.countdownLeft == nil)
+        #expect((hud.countdown?.deadline.timeIntervalSinceNow ?? 0) > HUDModel.countdownAfterSpeech - 0.5,
+                "and leaves time after it, to say more or click")
+        hud.answer(false)
+        #expect(session.calls == ["answer false"])
+    }
+
+    @Test func aCardThatComesUpWhileSomeoneTalksWaitsForThem() async {
+        session.micLive = true
+        session.micStaysOpen = true
+        session.hearsSpeech = true
+        review(1, countdown: .milliseconds(100))
+        #expect(hud.countdownLeft != nil)
+        try? await Task.sleep(for: .milliseconds(600))
+        #expect(session.calls.isEmpty)
+    }
+
+    @Test func aStoppedCountdownNeverComesBack() async {
+        session.micLive = true
+        session.micStaysOpen = true
+        review(1, countdown: .milliseconds(200))
+        hud.holdCountdown(true)
+        hud.stopCountdown()
+        hud.holdCountdown(false)
+        try? await Task.sleep(for: .milliseconds(700))
+        #expect(hud.countdown == nil && session.calls.isEmpty)
+        #expect(hud.review != nil, "the card waits for an answer")
+    }
+
+    @Test func aCountdownWithNobodyTalkingRunsOutAsBefore() async {
+        review(1, countdown: .milliseconds(100))
+        await until { !session.calls.isEmpty }
+        #expect(session.calls == ["answer true"])
+    }
+
+    @Test func aVoiceThatBeganAsItRanOutIsWaitedFor() async {
+        // The mic's gate reports a voice a moment after it began: one that beat the countdown is never beaten by it.
+        session.micLive = true
+        session.micStaysOpen = true
+        #expect(hud.voiceLag == .milliseconds(300))
+        hud.voiceLag = .seconds(3)
+        review(1, countdown: .milliseconds(50))
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(session.calls.isEmpty, "it ran out, and waits for the voice to be reported")
+        hud.holdCountdown(true)
+        try? await Task.sleep(for: .milliseconds(500))
+        #expect(session.calls.isEmpty)
     }
 
     @Test func withdrawingAReviewCardClearsTheReviewAndStopsItsCountdown() {

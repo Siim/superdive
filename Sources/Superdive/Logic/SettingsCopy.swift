@@ -59,8 +59,8 @@ enum SettingsCopy {
             } else if hasJevKey {
                 ", and Jev reads each sentence to tell whether it was said to Superdive."
             } else {
-                ". Telling whether a sentence was said to Superdive needs a Jev key: until you add one, every sentence is "
-                    + "acted on."
+                ". Telling whether a sentence was said to Superdive needs a Jev key: until you add one, only sentences that "
+                    + "start with “Superdive”, and direct follow-ups to what it showed, are acted on."
             }
             return "The mic stays open while you work. \(hears(engine))\(check) \(micCloses)"
         case .wakePhrase:
@@ -68,7 +68,7 @@ enum SettingsCopy {
                 ? "ElevenLabs still gets everything the open mic hears, to find the name in it."
                 : "What the mic hears becomes text on this Mac."
             return "The mic stays open, but Superdive takes only requests that start with “Superdive”. During a task, "
-                + "“stop”, “wait” and “continue” work without the name. \(speech) Good for calls."
+                + "“stop” and “wait” work without the name. \(speech) Good for calls."
         case .pushToTalk:
             return "Talk opens the mic for one request: press it again to send, or hold it while you speak and let go. "
                 + "Good for noisy rooms."
@@ -76,8 +76,8 @@ enum SettingsCopy {
     }
 
     static let sideTalkHelp = "On: Jev gets the text of each sentence the open mic hears, and only those said to Superdive "
-        + "are acted on. Needs a Jev key: without one, every sentence is acted on. Off: every sentence is acted on, and "
-        + "nothing is sent for this check."
+        + "are acted on. Needs a Jev key: without one, only sentences that start with “Superdive”, and direct follow-ups to "
+        + "what it showed, are acted on. Off: every sentence is acted on, and nothing is sent for this check."
 
     static func computerAudio(_ engine: SpeechEngine) -> String {
         "Lets you say “reply to what she just said”. While this is on, what your Mac plays is turned into text "
@@ -106,9 +106,10 @@ enum SettingsCopy {
         case .explicit:
             "Superdive shows what it's about to do and waits for you. Return never approves."
         case .countdown:
-            "Escape or Cancel declines the step. A click, scroll or key outside the card stops the countdown and pauses the "
-                + "task; moving the mouse doesn't. Payments, new recipients, sensitive data, off-scope actions, deleting "
-                + "several files, Terminal, password managers and System Settings always ask."
+            "Escape or Cancel declines the step. Touching the mouse stops the countdown, and the card waits for your answer. "
+                + "A click, scroll or key outside the card also pauses the task. Payments, new recipients, "
+                + "sensitive data, off-scope actions, deleting several files, Terminal, password managers and System "
+                + "Settings always ask."
         case .automatic:
             "Superdive acts at once, with no review cards, also in Terminal and for sending, paying and deleting. What a "
                 + "coding agent or a schedule asks for still waits for you. Catastrophic shell wipes and macOS password "

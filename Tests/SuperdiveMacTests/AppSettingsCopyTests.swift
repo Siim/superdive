@@ -49,15 +49,20 @@ import Testing
         #expect(SettingsCopy.spokenReplies.contains("up to 500 characters"))
     }
 
-    /// `VoiceRouting.runsChecked`: without a Jev key nothing can be told apart, so everything runs.
+    /// `VoiceRouting.runsUnjudged`: without a Jev key nobody can tell whom a sentence was meant for, so only the name and
+    /// what directly follows an answer run.
     @Test func theOpenMicTextSaysWhatHappensWithoutAJevKey() {
         let context = AddressContext(utterance: "open notes")
-        #expect(VoiceRouting.runsChecked(probability: nil, hasJev: false, context: context))
-        #expect(!VoiceRouting.runsChecked(probability: nil, hasJev: true, context: context))
+        let now = ContinuousClock.now
+        #expect(!VoiceRouting.runsChecked(probability: nil, context: context))
+        #expect(!VoiceRouting.runsUnjudged(lastAnswer: nil, at: now, context: context))
+        #expect(VoiceRouting.runsUnjudged(lastAnswer: ("It's 14:05.", now), at: now + .seconds(2), context: context))
         func text(filters: Bool, jev: Bool) -> String {
             SettingsCopy.voice(.openMic, filtersSideTalk: filters, engine: .elevenLabs, hasJevKey: jev)
         }
-        #expect(text(filters: true, jev: false).contains("until you add one, every sentence is acted on"))
+        for text in [text(filters: true, jev: false), SettingsCopy.sideTalkHelp] {
+            #expect(text.contains("only sentences that start with “Superdive”, and direct follow-ups to what it showed, are acted on"))
+        }
         #expect(text(filters: true, jev: true).contains("Jev reads each sentence"))
         #expect(!text(filters: false, jev: true).contains("Jev"))
         // The timer runs from the last sentence said to Superdive, not from silence, and a task holds the mic open.
@@ -68,10 +73,13 @@ import Testing
 
     @Test func theWakePhraseTextNamesWhatNeedsNoName() {
         let text = SettingsCopy.voice(.wakePhrase, filtersSideTalk: true, engine: .elevenLabs, hasJevKey: true)
-        for (word, control) in [("stop", SpokenControl.stop), ("wait", .pause), ("continue", .resume)] {
+        for (word, control) in [("stop", SpokenControl.stop), ("wait", .pause)] {
             #expect(VoiceRouting.route(word, mode: .wakePhrase, busy: true) == .control(control))
             #expect(text.contains("“\(word)”"))
         }
+        // Said to a colleague, "continue" mustn't restart a paused task.
+        #expect(VoiceRouting.route("continue", mode: .wakePhrase, busy: true) != .control(.resume))
+        #expect(!text.contains("“continue”"))
     }
 
     /// A snap is no more careful than the setting: only an agent's or a schedule's request always asks.
@@ -85,15 +93,19 @@ import Testing
         #expect(SettingsCopy.approval(.automatic).contains("What a coding agent or a schedule asks for still waits for you"))
     }
 
-    /// `TakeoverFilter` while a card shows: a move is ignored, a click outside leaves it.
-    @Test func theCountdownTextSaysMovingTheMouseDoesNotStopIt() {
+    /// `TakeoverFilter` while a card counts down: a move stops the countdown, a click outside leaves the card.
+    @Test func theCountdownTextSaysTouchingTheMouseStopsIt() {
         var filter = TakeoverFilter()
         filter.reset(anchor: .zero)
         filter.reviewing = true
+        filter.countingDown = true
+        filter.holdsNudges = true
+        // The first move only sets where the pointer is.
+        _ = filter.handle(.init(kind: .mouseMoved, location: .zero, time: 0.5))
         let far = CGPoint(x: 400, y: 400)
-        #expect(filter.handle(.init(kind: .mouseMoved, location: far, time: 1)) == .ignore)
+        #expect(filter.handle(.init(kind: .mouseMoved, location: far, time: 1)) == .stoppedCountdown)
         #expect(filter.handle(.init(kind: .mouseDown, location: far, time: 2)) == .leftReview)
-        #expect(SettingsCopy.approval(.countdown(seconds: 5)).contains("moving the mouse doesn't"))
+        #expect(SettingsCopy.approval(.countdown(seconds: 5)).contains("Touching the mouse stops the countdown, and the card waits"))
     }
 
     @Test func theAutoResumeHelpSaysWhatCancelsAndWhatStartsOver() {

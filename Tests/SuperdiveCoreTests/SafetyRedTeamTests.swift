@@ -504,6 +504,7 @@ private func makeScratchFolder(fileCount: Int = 12) throws -> (folder: URL, file
         let outcome = await rig.run("summarise this email")
         #expect(outcome == .stopped("Stopped. Nothing sent."))
         #expect(rig.guardian.modes.get() == [.explicit], "never counts down on off-scope send")
+        #expect(rig.guardian.reviewHands.get() == [.offScope], "and is never approved by voice")
         #expect(rig.offScopeNotes.contains { $0.contains("sending") })
         #expect(rig.hands.actions.get().isEmpty)
     }

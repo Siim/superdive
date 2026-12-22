@@ -103,6 +103,9 @@ public actor Ears: Overhearing {
     public nonisolated let activity: AsyncStream<MicActivity>
     /// On-device `SoundAnalysis` detections from the session microphone (empty while sound triggers are off).
     public nonisolated let soundEvents: AsyncStream<MicSoundEvent>
+    /// When the user's voice started and stopped, as the microphone's gate heard it: when a sentence began, for what only
+    /// counts said at the right moment (the answer to a review card). Empty for a source without a gate.
+    public nonisolated let voice: AsyncStream<VoiceActivity>
     /// Transmitted Scribe audio (mic + computer audio), updated whenever PCM bytes are sent. Holds only the newest value.
     public nonisolated let usage: AsyncStream<ScribeUsage>
 
@@ -113,6 +116,7 @@ public actor Ears: Overhearing {
     private let levelSink: AsyncStream<Float>.Continuation
     private let activitySink: AsyncStream<MicActivity>.Continuation
     private let soundSink: AsyncStream<MicSoundEvent>.Continuation
+    private let voiceSink: AsyncStream<VoiceActivity>.Continuation
     private let usageSink: AsyncStream<ScribeUsage>.Continuation
 
     private var soundAnalysisEnabled = false
@@ -138,6 +142,7 @@ public actor Ears: Overhearing {
         (levels, levelSink) = AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
         (activity, activitySink) = AsyncStream.makeStream(of: MicActivity.self, bufferingPolicy: .bufferingNewest(1))
         (soundEvents, soundSink) = AsyncStream.makeStream(of: MicSoundEvent.self, bufferingPolicy: .bufferingNewest(32))
+        (voice, voiceSink) = AsyncStream.makeStream(of: VoiceActivity.self, bufferingPolicy: .bufferingNewest(64))
         (usage, usageSink) = AsyncStream.makeStream(of: ScribeUsage.self, bufferingPolicy: .bufferingNewest(1))
     }
 
@@ -838,6 +843,7 @@ public actor Ears: Overhearing {
 
     private func voiceActivity(_ event: VoiceActivity, id: Int) {
         guard listening?.id == id else { return }
+        voiceSink.yield(event)
         switch event {
         case .speechStarted:
             listening?.isSpeaking = true

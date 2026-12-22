@@ -28,6 +28,23 @@ private func until(_ condition: () -> Bool) async {
         #expect(!gate.isPending)
     }
 
+    @Test func aRequestKeepsWhyItNeedsAClick() async {
+        let gate = ReviewGate()
+        let pay = Task { await gate.confirm(send, mode: .explicit, hand: .payment) }
+        await until { gate.isPending(request: 1) }
+        #expect(gate.hand(ofRequest: 1) == .payment)
+        gate.answer(false, request: 1)
+        _ = await pay.value
+        let plain = Task { await gate.confirm(send, mode: .explicit) }
+        await until { gate.isPending(request: 2) }
+        #expect(gate.hand(ofRequest: 2) == nil, "the last one's reason isn't this one's")
+        // An answer for a card that is gone answers nothing.
+        gate.answer(true, request: 1)
+        #expect(gate.isPending(request: 2))
+        gate.answer(false, request: 2)
+        #expect(await plain.value == false)
+    }
+
     @Test func cancelDeclines() async {
         let gate = ReviewGate()
         let review = Task { await gate.confirm(send, mode: .explicit) }

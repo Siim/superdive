@@ -636,6 +636,32 @@ import Testing
         #expect(rig.reflexes.asks.get().filter(Self.isLook).count == 1)
     }
 
+    @Test func anApprovedClickNudgedOnItsWayIsntAskedAboutTwice() async {
+        // Approve, and the hand is still on the mouse as the pointer sets off: the OK holds for the same control.
+        let rig = PilotRig(reflexes: readyReflexes(), plans: [Plan(steps: [
+            Step(kind: .click, target: "the Post button", risky: true),
+        ])])
+        rig.hands.holds.set(2)
+        rig.hands.holdsForHand.set(true)
+        #expect(await rig.run("post the update and stop") == .done(nil))
+        #expect(rig.guardian.modes.get().count == 1)
+        #expect(rig.hands.held.get().count == 2)
+        #expect(rig.hands.actions.get().count == 1)
+    }
+
+    @Test func tenNudgesInARowNeverPauseOrLoseTheClick() async {
+        // The live check's worst case: the mouse is nudged on the way to the same click again and again.
+        let rig = PilotRig(reflexes: readyReflexes())
+        rig.hands.holds.set(10)
+        rig.hands.holdsForHand.set(true)
+        #expect(await rig.run("click the OK button") == .done(nil))
+        #expect(rig.hands.held.get().count == 10)
+        #expect(rig.hands.actions.get().count == 1, "once, on a fresh look")
+        #expect(!rig.events.get().contains(.state(.paused)))
+        #expect(rig.reflexes.asks.get().filter { $0.target == "the OK button" }.count == 11)
+        #expect(rig.brain.requests.get().isEmpty, "looking again is enough: no new plan")
+    }
+
     @Test func aHeldKeyReplansWhenTheUsersInputMovedTheFocus() async {
         let rig = PilotRig(reflexes: readyReflexes())
         rig.hands.holds.set(1)

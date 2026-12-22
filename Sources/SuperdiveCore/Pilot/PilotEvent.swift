@@ -72,10 +72,15 @@ public struct Timing: Sendable, Equatable {
 
 /// Hands may throw this instead of acting: the user was busy at the screen (during their turn in a teach step, which
 /// doesn't pause the task) after the Pilot last looked at it, so the action would have been decided blind to what they
-/// did. Nothing happened. The Pilot doesn't pause: what the step was decided on is stale, as after a pause, so the step
-/// looks at the screen again before it acts.
+/// did; or a bump of the mouse moved the pointer on its way (`handMoved`). Nothing happened. The Pilot doesn't pause:
+/// what the step was decided on is stale, as after a pause, so the step looks at the screen again before it acts.
 public struct ActionHeld: Error, Sendable, Equatable {
-    public init() {}
+    /// The user's hand nudged the mouse; it rests again by now.
+    public var handMoved: Bool
+
+    public init(handMoved: Bool = false) {
+        self.handMoved = handMoved
+    }
 }
 
 /// Everything the UI and the CLI show. Emitted in order on `Pilot.events`.

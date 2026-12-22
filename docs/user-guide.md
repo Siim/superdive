@@ -207,7 +207,7 @@ The HUD is a small panel at the top of the screen, in the centre until you drag 
 | Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain re-planned. |
 | Waiting | "Waiting for Safari to load…": the screen is still loading. |
 | Needs you | A review card. See below. |
-| Paused | "You're in control." Nothing happens until you press **Resume** (or, with "Go on by itself after I let go of the mouse" on, until its countdown ends). |
+| Paused | What paused it, such as "Paused: you clicked in Mail", or "You're in control." Nothing happens until you press **Resume** (or, with "Go on by itself after I let go of the mouse" on, until its countdown ends). |
 | Your turn | Teach mode: do the step shown. |
 | Done | The result, or an answer with **Copy**. A plain Done hides after 6 seconds; answers and pointing stay until you dismiss them. |
 | Failed | "Couldn't finish: …" with the reason, and **Try again**. |
@@ -241,9 +241,24 @@ The third choice, **Never ask (fully automatic)**, shows no review cards at all:
 
 A review card never grows past the screen: long content, such as a whole script for Terminal, is shortened in the title and scrolls inside the card, and **Cancel** and the action button stay visible below it.
 
+### Answer a card by voice
+
+The card says what to say, such as "Say “send it” or “no”".
+
+- **To go ahead**, say just the words on the card, or "approve". In Estonian: "saada ära", "postita", "kustuta ära" or "kinnita". "Yes", "ok" and longer sentences don't count, so nothing is sent because you said "okay" to someone else.
+- **To cancel**, say "no", "cancel", "don't send it" or "not now", or "ei", "ära saada" or "tühista".
+- **While you talk, the countdown waits.** If you say something else to the open mic, the card stays up until you answer it. With push to talk or the wake phrase, anything else you say corrects the task, as it always does.
+- With push to talk, press Talk and say it. With the wake phrase, start with "Superdive" to go ahead; "no" works without it.
+- Payments, deleting several items, calls, sensitive data, Terminal, password managers, System Settings, steps you didn't ask for, and anything a coding agent or a schedule asked for need a click to go ahead. You can still say "no".
+- On a call, only "no" works by voice, unless you press Talk first.
+
+Turn it off in **Settings… › Answering by voice**. See [Safety](safety.md#answering-a-card-by-voice) for the exact rules.
+
 ## Taking over and stopping
 
-- **Move the mouse, click, scroll or press a key** (any key but a single Escape) and Superdive pauses at once: "You're in control." While it is still thinking, before it acts, only a click, scroll or key pauses it: you can move the mouse. It doesn't resume by itself unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default): then, once you let go, the HUD counts down. A click, scroll or key cancels the countdown, moving the mouse starts it over, and so does talking. After you say "wait" it goes on only when you say so. **Resume** looks at the screen again before it continues, and brings back the app the task was working in first.
+- **Take the mouse, click, scroll or press a key** (any key but a single Escape) and Superdive pauses at once. The HUD says why: "Paused: you clicked in Mail".
+- **A bumped mouse doesn't stop the work.** After a small or brief move, Superdive lets go of the pointer, waits until the mouse is still, looks at the screen again and goes on. Keep moving, or move further, and it pauses.
+- While it is still thinking, before it acts, only a click, scroll or key pauses it: you can move the mouse. A paused task doesn't resume by itself unless you turn on "Go on by itself after I let go of the mouse" (Settings › Staying in control, off by default): then, once you let go, the HUD counts down. A click, scroll or key cancels the countdown, moving the mouse starts it over, and so does talking. After you say "wait" it goes on only when you say so. **Resume** looks at the screen again before it continues, and brings back the app the task was working in first.
 - **Stop** on the HUD ends the task, at any moment, also while Superdive is listening. Stopping a running task leaves the open mic on and drops what you were saying.
 - **Escape twice** (within 1.0 seconds) stops from anywhere, at any moment, also while Superdive is listening or while you are typing in the HUD. One Escape alone does nothing to the task, except that it cancels a waiting review card and clears a non-empty draft in the HUD field.
 - **Talk and Type never stop anything.** Talk mutes or unmutes the open mic, or with push to talk starts listening or sends what you said; Type opens the text field.
@@ -268,7 +283,7 @@ Background mode is optional and off by default (**Settings… › Background mod
 
 While a task runs, click **Type a correction…** or press the Type shortcut. The task pauses and the HUD asks "What should change?". Type the correction and press Return. The task starts again with your original request, the steps already done and your corrections, so it doesn't repeat what worked. A corrected run's review cards always wait for your answer.
 
-With the open mic, just say the correction: the task doesn't pause, and goes on with it. If a task seems stuck, say "keep going" (or repeat the request): when it has shown nothing new for 10 seconds, it plans again from where it is, and if a second nudge a few seconds later still changes nothing, the task restarts with what it has already done. While it is visibly working, the HUD just says "Still working on that…". A task you paused stays paused until you press **Resume**. While a review waits for your explicit answer, spoken corrections are dropped: answer it first. "Stop" and "wait" still work. The HUD's microphone button mutes or unmutes.
+With the open mic, just say the correction: the task doesn't pause, and goes on with it. If a task seems stuck, say "keep going" (or repeat the request): when it has shown nothing new for 10 seconds, it plans again from where it is, and if a second nudge a few seconds later still changes nothing, the task restarts with what it has already done. While it is visibly working, the HUD just says "Still working on that…". A task you paused stays paused until you press **Resume**. While a review waits for your explicit answer, spoken corrections are dropped: answer it first, by voice or with a click (see [Review cards](#review-cards)), then say the correction again. "Stop" and "wait" still work. The HUD's microphone button mutes or unmutes.
 
 With push to talk, click the HUD's microphone or press Talk: the task pauses while you say the correction. Pressing Talk while you are saying it sends it at once: it doesn't stop the task. To stop the task, press Stop or Escape twice.
 
@@ -327,6 +342,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Speed | Speed preset (Default, Fastest or Custom); Action speed (Deliberate, Balanced or Fast; Balanced by default); Pointer (Superdive, Sky or Mac pointer; Superdive by default, see [Taking over and stopping](#taking-over-and-stopping)). Applies to the next task |
 | Vision & Reflexes | The engine (Jev by default, Groq, Local MLX or Ollama, see [above](#vision--reflexes)) and its model, key or server; Tier 0 Apple Vision OCR (on by default); the Instant Local Fast Planner; screen frames per second (60 by default); local model downloads, warm-up and deletion |
 | Staying in control | Before sending, deleting, paying or posting: **Ask me every time**, **Count down, then go ahead** (5 s by default) or **Never ask (fully automatic)**; Keep focus in Superdive; go on by itself after you let go of the mouse (off by default) |
+| Answering by voice | Answer review cards by voice, such as "send it" or "no" (on by default) |
 | Background mode | Work in the background when possible (off by default); use private event routing for clicks (off by default); apps that always stay in front |
 | Listening | Voice: open mic (the default), push to talk or wake phrase; **Ignore background & side talk** (open mic only, on by default; turn off when working alone so every sentence is taken); primary **Language** (Mac default, specific language, or **Detect automatically**, which enables Scribe v3 Live automatic multilingual code-switching via `multilang_mode`); **Secondary language** (e.g. Estonian + English) to constrain Scribe v3 Live to two languages for faster mid-sentence code-switching; listen to computer audio, so you can say "reply to what she just said" (kept in memory for 5 minutes only). |
 | Voice replies & Subtitles | Optional ElevenLabs v4 streaming TTS (`eleven_v4_turbo` by default, off by default): enable or disable spoken answers, pick a voice, model and speed; also toggleable by voice or the HUD speaker button |
@@ -380,4 +396,4 @@ The menu-bar mark shows a dot while the microphone is live or the screen is bein
 | An answer appears in the HUD but you hear nothing | Spoken replies are off by default. Say "turn on voice replies" or turn them on in **Settings… › Voice replies & Subtitles**. |
 | Every step feels slow, or steps fail to see what's on screen | Check **Settings… › Vision & Reflexes**: Jev is the fastest engine, and Local MLX's Dual-Model Turbo profile often misreads the screen (use Unified). Check the Brain's effort too: high and extra-high make every Brain turn take several seconds. |
 
-The `superdive` command-line tool runs the same engine without the HUD, which helps when something only fails in the app: `superdive run "<request>"`, `superdive point "<thing>"`, `superdive listen`, `superdive bench` and `superdive benchmark` (vision engines head to head). It reads the same keys as the app. The local diagnostic log at `~/Library/Logs/Superdive/superdive.log` (numbers and enums only) shows time per state, Brain and Reflex times and, for the open mic, a `voice_gate` record for each sentence with its addressee score and the threshold it had to pass, and a `hold` record for any wait of half a second or more that nothing else records (the zero-VLM label and text lookup, a speculative plan winding down, a step held while Superdive's text field has the keyboard, a Brain turn that went quiet), so a stall names its cause.
+The `superdive` command-line tool runs the same engine without the HUD, which helps when something only fails in the app: `superdive run "<request>"`, `superdive point "<thing>"`, `superdive listen`, `superdive bench` and `superdive benchmark` (vision engines head to head). It reads the same keys as the app. The local diagnostic log at `~/Library/Logs/Superdive/superdive.log` (numbers and enums only) shows time per state, Brain and Reflex times and, for the open mic, a `voice_gate` record for each sentence with its addressee score and the threshold it had to pass, a `pause` record with what paused the task (`pause_cause`), a `hold` record of the kind `hand_moving` for each nudge of the mouse it waited out, and a `hold` record for any wait of half a second or more that nothing else records (the zero-VLM label and text lookup, a speculative plan winding down, a step held while Superdive's text field has the keyboard, a Brain turn that went quiet), so a stall names its cause.

@@ -22,13 +22,13 @@ import Testing
         #expect(filter.handle(move(102, 101)) == .ignore)
         #expect(filter.handle(move(105, 104)) == .ignore)
         #expect(filter.handle(move(108, 100)) == .ignore, "exactly 8 pt is still jitter")
-        #expect(filter.handle(move(108.1, 100)) == .takeover)
+        #expect(filter.handle(move(108.1, 100)) == .hold, "a real move: Superdive lets go of the pointer at once")
 
         // Custom jitter remains configurable.
         var tight = TakeoverFilter(jitter: 3)
         tight.reset(anchor: CGPoint(x: 100, y: 100))
         #expect(tight.handle(move(103, 100)) == .ignore)
-        #expect(tight.handle(move(103.1, 100)) == .takeover)
+        #expect(tight.handle(move(103.1, 100)) == .hold)
     }
 
     @Test func slowDriftAddsUp() {
@@ -37,13 +37,37 @@ import Testing
         #expect(filter.handle(move(3, 0, at: 1.00)) == .ignore)
         #expect(filter.handle(move(6, 0, at: 1.02)) == .ignore)
         #expect(filter.handle(move(8, 0, at: 1.04)) == .ignore)
-        #expect(filter.handle(move(9, 0, at: 1.06)) == .takeover)
+        #expect(filter.handle(move(9, 0, at: 1.06)) == .hold, "held from the same move that paused before")
+        // It goes on, slowly: a hand steering, not a bump.
+        var decision = TakeoverFilter.Decision.hold
+        var time = 1.06
+        while decision == .hold, time < 3 {
+            time += 0.02
+            decision = filter.handle(move(9 + 60 * (time - 1.06), 0, at: time))
+        }
+        #expect(decision == .takeover)
+        #expect(time < 1.65)
+        #expect(filter.lastCause == .moved)
+    }
+
+    @Test func withNothingToHoldEveryRealMoveIsATakeover() {
+        // Paused already, or no brake to hold with (`TakeoverMonitor`): the rule from before nudges were told apart.
+        var filter = TakeoverFilter()
+        filter.holdsNudges = false
+        filter.reset(anchor: CGPoint(x: 100, y: 100))
+        #expect(filter.handle(move(108, 100)) == .ignore)
+        #expect(filter.handle(move(108.1, 100)) == .takeover)
+        filter.reset(anchor: .zero)
+        #expect(filter.handle(move(3, 0, at: 1.00)) == .ignore)
+        #expect(filter.handle(move(8, 0, at: 1.04)) == .ignore)
+        #expect(filter.handle(move(9, 0, at: 1.06)) == .takeover, "slow drift adds up")
     }
 
     @Test func firstMoveWithoutAnchorOnlySetsIt() {
         var filter = TakeoverFilter()
         #expect(filter.handle(move(500, 500)) == .ignore)
-        #expect(filter.handle(move(510, 500)) == .takeover)
+        #expect(filter.handle(move(510, 500)) == .hold)
+        #expect(filter.handle(move(700, 500)) == .takeover)
     }
 
     @Test func syntheticEventsAreIgnoredAndMoveTheAnchor() {
@@ -55,7 +79,8 @@ import Testing
         #expect(filter.handle(.init(kind: .flagsChanged, time: 0, isSynthetic: true)) == .ignore)
         // The user's hand barely moved relative to where we left the pointer.
         #expect(filter.handle(move(801, 401)) == .ignore)
-        #expect(filter.handle(move(820, 400)) == .takeover)
+        #expect(filter.handle(move(820, 400)) == .hold)
+        #expect(filter.handle(move(940, 400)) == .takeover)
     }
 
     @Test func syntheticDragsAreIgnoredAndMoveTheAnchor() {
@@ -65,7 +90,8 @@ import Testing
                 == .ignore)
         // The user's hand barely moved relative to where our drag left the pointer.
         #expect(filter.handle(move(801, 401)) == .ignore)
-        #expect(filter.handle(move(820, 400)) == .takeover)
+        #expect(filter.handle(move(820, 400)) == .hold)
+        #expect(filter.handle(move(940, 400)) == .takeover)
     }
 
     @Test func excludedRectsAreNotATakeover() {
@@ -161,7 +187,8 @@ import Testing
         #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 600, y: 800), time: 0, isExcluded: true)) == .ignore)
         // The anchor followed the pointer onto the HUD, so leaving it is measured from there.
         #expect(filter.handle(move(602, 801)) == .ignore)
-        #expect(filter.handle(move(620, 801)) == .takeover)
+        #expect(filter.handle(move(620, 801)) == .hold)
+        #expect(filter.handle(move(740, 801)) == .takeover)
     }
 
     @Test func passiveIgnoresTheUsersInputButStillStopsOnDoubleEscape() {
@@ -179,7 +206,8 @@ import Testing
         // Back to active: the pointer is measured from where the user left it, not where the step began.
         filter.passive = false
         #expect(filter.handle(move(401, 301)) == .ignore)
-        #expect(filter.handle(move(420, 300)) == .takeover)
+        #expect(filter.handle(move(420, 300)) == .hold)
+        #expect(filter.handle(move(540, 300)) == .takeover)
     }
 
     @Test func aDragChangesTheScreenLikeAClick() {
@@ -293,12 +321,19 @@ import Testing
         #expect(filter.handle(key(48, at: 1.0)) == .leftReview, "Cmd-Tab's Tab")
         #expect(filter.handle(key(escape, at: 2.0)) == .ignore)
         #expect(filter.handle(key(escape, at: 2.2)) == .doubleEscape)
+        // The Talk shortcut is how the card is answered by voice; any other key still leaves it.
+        filter.answerShortcut = .init(keyCode: 49, modifiers: [.maskAlternate])
+        #expect(filter.handle(.init(kind: .flagsChanged, time: 3.0, flags: [.maskAlternate])) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 3.1, flags: [.maskAlternate])) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: true), time: 3.6, flags: [.maskAlternate])) == .ignore)
+        #expect(filter.handle(.init(kind: .keyDown(keyCode: 49, isRepeat: false), time: 3.7)) == .leftReview, "a plain Space")
 
         // Answered: back to watching, measured from where the pointer is now.
         filter.reviewing = false
         filter.passive = false
         #expect(filter.handle(move(601, 501)) == .ignore)
-        #expect(filter.handle(move(640, 500)) == .takeover)
+        #expect(filter.handle(move(640, 500)) == .hold)
+        #expect(filter.handle(move(740, 500)) == .takeover)
     }
 
     /// Audit item 0: a card that counts down stops doing so at the user's first touch of the mouse, and waits for a click.
@@ -352,9 +387,10 @@ import Testing
         #expect(filter.handle(.init(kind: .mouseDown, location: CGPoint(x: 400, y: 300), time: 0, inPointerGrace: true))
                 == .takeover)
         #expect(filter.handle(.init(kind: .keyDown(keyCode: 0, isRepeat: false), time: 0, inPointerGrace: true)) == .takeover)
-        // Once the grace is over, moving on from where the pointer came to rest is a takeover again.
+        // Once the grace is over, moving on from where the pointer came to rest is the user's hand again.
         #expect(filter.handle(move(402, 301)) == .ignore)
-        #expect(filter.handle(move(430, 300)) == .takeover)
+        #expect(filter.handle(move(430, 300)) == .hold)
+        #expect(filter.handle(move(540, 300)) == .takeover)
     }
 
     @Test func theGraceCoversOneContinuousTripBackFromTheHUD() {
@@ -368,9 +404,9 @@ import Testing
         #expect(filter.handle(graced(650, 780, at: 10.00)) == .ignore)
         #expect(filter.handle(graced(560, 640, at: 10.01)) == .ignore)
         #expect(filter.handle(graced(480, 520, at: 10.03)) == .ignore)
-        // The pointer rests, then moves again while the grace still runs: a new gesture, so a takeover.
-        #expect(filter.handle(graced(520, 520, at: 10.40)) == .takeover)
-        #expect(filter.handle(graced(560, 520, at: 10.41)) == .takeover, "the trip stays over")
+        // The pointer rests, then moves again while the grace still runs: a new gesture, read as any other.
+        #expect(filter.handle(graced(520, 520, at: 10.40)) == .hold)
+        #expect(filter.handle(graced(610, 520, at: 10.41)) == .takeover, "the trip stays over")
         // A new grace (the next Approve) starts a new trip.
         filter.startTrip()
         #expect(filter.handle(graced(300, 300, at: 12.00)) == .ignore)
@@ -438,6 +474,11 @@ import Testing
         // Double-Escape still stops immediately even while HUD holds focus.
         #expect(filter.handle(key(escape, at: 2.0)) == .ignore)
         #expect(filter.handle(key(escape, at: 2.3)) == .doubleEscape)
+
+        // A nudge isn't one: an Escape pressed with it still counts.
+        #expect(filter.handle(key(escape, at: 2.5)) == .ignore)
+        #expect(filter.handle(move(112, 300, at: 2.55)) == .hold)
+        #expect(filter.handle(key(escape, at: 2.7)) == .doubleEscape)
 
         // A waiting review card takes precedence over hudFocused.
         filter.reviewing = true
@@ -536,8 +577,9 @@ import Testing
         #expect(filter.anchor == CGPoint(x: 502, y: 501))
         #expect(filter.lastUserInput == nil, "coalesced synthetic jitter does not count as user input")
 
-        // A real move afterward from the updated anchor still triggers takeover.
-        #expect(filter.handle(move(520, 501, at: 1.03), now: t0 + .milliseconds(30)) == .takeover)
+        // A real move afterward is the user's hand.
+        #expect(filter.handle(move(520, 501, at: 1.03), now: t0 + .milliseconds(30)) == .hold)
+        #expect(filter.handle(move(640, 501, at: 1.04), now: t0 + .milliseconds(40)) == .takeover)
 
         // Beyond 3 pt radius -> not absorbed.
         var radiusFilter = TakeoverFilter()
@@ -573,8 +615,8 @@ import Testing
         #expect(filter.anchor == CGPoint(x: 16, y: 0))
         #expect(filter.lastUserInput == nil, "resting vibrations never bump lastUserInput")
 
-        // A real move (> 8 pt from resting position) after an idle gap still triggers takeover on the first event.
-        #expect(filter.handle(move(30, 0, at: 2.30)) == .takeover)
+        // A real move (> 8 pt from resting position) after an idle gap still stops Superdive on the first event.
+        #expect(filter.handle(move(30, 0, at: 2.30)) == .hold)
         #expect(filter.lastUserInput == 2.30)
     }
 }
@@ -692,7 +734,8 @@ import Testing
         // Switching back to foreground keeps the anchor where the pointer actually is, so jitter doesn't pause.
         filter.scope = .foreground
         #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 1351, y: 751), time: 2.1)) == .ignore)
-        #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 1380, y: 750), time: 2.2)) == .takeover)
+        #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 1380, y: 750), time: 2.2)) == .hold)
+        #expect(filter.handle(.init(kind: .mouseMoved, location: CGPoint(x: 1500, y: 750), time: 2.21)) == .takeover)
     }
 
     @Test func clicksAndScrollsInUsersAppNeverPause() {
@@ -1129,7 +1172,7 @@ private final class CountingWindowServer: WindowServerReads, @unchecked Sendable
         monitor.scope = .foreground
         monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: 501, y: 501), time: 1.3))
         #expect(takeovers.withLock { $0 } == 0, "within jitter of where background left the pointer")
-        monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: 530, y: 500), time: 1.4))
+        monitor.handle(type: .mouseMoved, event: mouse(.mouseMoved, at: CGPoint(x: 700, y: 500), time: 1.4))
         #expect(brake.isEngaged)
         #expect(takeovers.withLock { $0 } == 1)
     }

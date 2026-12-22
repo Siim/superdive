@@ -28,6 +28,7 @@ import class SuperdiveCore.DiagnosticLog
 import struct SuperdiveCore.DiagnosticRecord
 import enum SuperdiveCore.DiagnosticSessionKind
 import protocol SuperdiveCore.DiagnosticSink
+import enum SuperdiveCore.DiagnosticPauseCause
 import enum SuperdiveCore.DiagnosticVoiceGateResult
 import protocol SuperdiveCore.HarnessBrain
 import enum SuperdiveCore.KeepFocusMode
@@ -59,6 +60,7 @@ import struct SuperdiveCore.Step
 import class SuperdiveCore.T3CodeClient
 import struct SuperdiveCore.T3CodeProject
 import enum SuperdiveCore.T3CodeReplyText
+import enum SuperdiveCore.ReviewHand
 import struct SuperdiveCore.T3CodeSettings
 import struct SuperdiveCore.T3CodeSnapshot
 import struct SuperdiveCore.T3CodeThread
@@ -81,8 +83,9 @@ import enum SuperdiveCore.WindowMemory
 /// - Takeover runs while a task does. Input over the HUD and during the user's turn in a teach or point step (from the
 ///   circle on, `TaskWatch.teaching`) is the user's own and never pauses, and so are pointer moves while a lesson looks
 ///   for its next point (`TaskWatch.pointerFree`); anything else pauses ("You're in control"),
-///   and Escape twice stops, straight from the event tap. An action the Pilot decided on a look at the screen taken
-///   before a click, scroll or key the user gave during their turn is held back (`beforeAction`), and the Pilot looks
+///   and Escape twice stops, straight from the event tap. A nudge of the mouse only holds the action in flight until the
+///   hand rests (`HandMotion`), and the paused HUD says what paused it (`pauseReason`). An action the Pilot decided on
+///   a look at the screen taken before a click, scroll or key the user gave during their turn is held back (`beforeAction`), and the Pilot looks
 ///   again first; the task doesn't pause, as the user only did what they were shown. A
 ///   takeover, or a pause asked for on the HUD, before the Pilot's run exists (the task still starting, or a correction
 ///   restarting it) pauses the run as soon as it does. While a review waits, moving the pointer
@@ -128,10 +131,12 @@ import enum SuperdiveCore.WindowMemory
 ///   only what starts with the name or directly follows an answer runs (`SpokenRouter`). "Stop" or "wait"
 ///   during a task, or while a sentence is still being checked, acts at once without the check (with no task, it only
 ///   cancels the checks; the mic stays open); "resume" is checked, unless it names Superdive. While a task runs, a
-///   sentence is a correction and goes in without pausing; while the user has it paused, the corrected run stays paused until Resume, which brings back the task's
-///   app; while a review card waits, a sentence is neither its answer nor a correction (that would decline the step):
-///   it is dropped with a notice. Just after a task ended on its own (not stopped or declined), one starting "and" or
-///   "then" (or a correction checked while it ran) carries it on; otherwise it starts a new task. Words that go without
+///   sentence is a correction and goes in without pausing; while the user has it paused, the corrected run stays paused
+///   until Resume, which brings back the task's app; while a review card waits, a sentence is its answer when it says the
+///   card's own words (`SpokenReview`, by card number) and never a correction (that would decline the step): anything
+///   else is dropped with a notice. A card's countdown stands still while anyone talks. Just after a task ended on its
+///   own (not stopped or declined), one starting "and" or "then" (or a correction checked while it ran) carries it on;
+///   otherwise it starts a new task. Words that go without
 ///   a commit (echo, a lost socket) drop the plan made ahead for them. What Talk again ("Stop listening and send")
 ///   commits runs without the check. Talk mutes and unmutes, and Stop stops the task but leaves the mic open, dropping
 ///   what was being said. Stop, mute, the screen locking and switching to typing cancel the checks under way, so
@@ -167,6 +172,7 @@ final class LiveSessionController: SessionController {
     var computerAudioProblem: String? { listener.computerAudioProblem }
     @ObservationIgnored private(set) var reviewPlace: ReviewPlace?
     private(set) var foregroundRequest: ForegroundRequest?
+    private(set) var pauseReason: String?
     var frontApp: String? { userApp?.localizedName }
     private(set) var notice: String?
 
@@ -267,6 +273,10 @@ final class LiveSessionController: SessionController {
     /// Opt-in: going on by itself once the user lets go after taking over.
     @ObservationIgnored private var autoResume = AutoResume()
     @ObservationIgnored private var autoResumeTimer: Task<Void, Never>?
+    /// The pause under way has its reason (`pauseReason`), if there is one to say; and since when a takeover is one of this
+    /// pause's, not of an earlier one.
+    @ObservationIgnored private var pauseExplained = false
+    @ObservationIgnored private var unpausedSince = ContinuousClock.now
     /// The countdown the paused HUD shows, while it does.
     @ObservationIgnored private var countdownNotice: String?
     /// The user is correcting the paused task in the HUD's text field: it doesn't go on by itself meanwhile.
@@ -512,20 +522,23 @@ final class LiveSessionController: SessionController {
             if mode.staysOpen, !explicit,
                VoiceBargeInPolicy.isSelfEcho(sentence, spokenReply: self.activeOrRecentSpokenReply) {
                 // Superdive's own reply heard back: the check asked ahead and any plan made ahead for it go too.
+                self.holdCardAfterLosing(sentence)
                 self.voice.wordsLost()
                 return
             }
-            if self.taskRunning, mode.staysOpen, !explicit,
+            if self.taskRunning, mode.staysOpen, !explicit, !self.isForCard(sentence),
                !Self.allowsActiveTaskOpenMicSentence(sentence, filterSideTalk: self.settings.app.filterSideTalk) {
                 self.recordVoiceGate(result: .droppedSideTalk, probability: nil, context: self.addressContext(sentence))
                 self.voice.wordsLost()
                 return
             }
-            self.voice.heard(sentence, explicit: explicit, mode: mode)
+            self.voice.heard(sentence, explicit: explicit, mode: mode, said: self.listener.said)
         }
         listener.onWordsLost = { [weak self] in
-            self?.prewarmedT3ThisUtterance = false
-            self?.voice.wordsLost()
+            guard let self else { return }
+            self.prewarmedT3ThisUtterance = false
+            self.holdCardAfterLosing(self.listener.lostWords)
+            self.voice.wordsLost()
         }
         listener.onSpeechStart = { [weak self] in
             guard let self else { return }
@@ -632,6 +645,15 @@ final class LiveSessionController: SessionController {
             guard let self else { return }
             _ = self.listener.micLive
             self.syncStopWatch()
+        }
+        // A review's countdown stands still while someone talks: a spoken "no" is never beaten by it.
+        var heldForSpeech = false
+        observeChanges { [weak self] in
+            guard let self else { return }
+            let hears = self.hearsSpeech
+            guard hears != heldForSpeech else { return }
+            heldForSpeech = hears
+            self.hud?.holdCountdown(hears)
         }
         // Any Brain harness, model, effort or custom-instructions change immediately closes a carried warm session.
         var lastWarmConfig = currentWarmConfig()
@@ -813,6 +835,7 @@ final class LiveSessionController: SessionController {
         pausedByLock = false
         pausedOnRequest = false
         pausedToCorrect = false
+        if !staysPaused { forgetPause() }
         clearNotice()
         updateMonitor()
         // The HUD moves on to the corrected run now (its card, Paused and Resume go), as the replaced run's last
@@ -928,7 +951,8 @@ final class LiveSessionController: SessionController {
         guard runner != nil, !stopping else { return }
         // Asked for on the HUD (a correction): the action in flight stops at its next event too.
         engine?.services.brake.engage()
-        pauseSoon()
+        explainPause(pausedOnRequest ? .asked : .correcting)
+        pauseSoon(pausedOnRequest ? .asked : .correcting)
     }
 
     func pauseToCorrect() {
@@ -994,6 +1018,7 @@ final class LiveSessionController: SessionController {
         pausedOnRequest = false
         pausedToCorrect = false
         correcting = false
+        forgetPause()
         clearNotice()
         // Clicked on the HUD, the pointer's trip back isn't a takeover. Not after a countdown: nothing was clicked, and
         // the user's hand may be on the mouse (over the HUD, where moves don't take over), so any move is theirs.
@@ -1087,7 +1112,8 @@ final class LiveSessionController: SessionController {
         cancelAutoResume()
         // Before the run exists there is nothing to pause yet: it is paused as soon as it does.
         if !watch.paused { pausePending = true }
-        await engine.pilot.pause()
+        explainPause(.correcting)
+        await engine.pilot.pause(cause: .correcting)
         // An action that got past the Pilot's pause check is on its way to Hands: give it a moment to arrive.
         try? await Task.sleep(for: .milliseconds(20))
         await engine.hands.idle()
@@ -1518,13 +1544,13 @@ final class LiveSessionController: SessionController {
             if await pilot.isRunning { break }
             await Task.yield()
         }
-        if pausePending { await pilot.pause() }
+        if pausePending { await pilot.pause(cause: monitor.lastTakeover?.cause) }
     }
 
     /// Pauses the Pilot; when it can't be yet (its run doesn't exist), the run as soon as it does.
-    private func pauseSoon() {
+    private func pauseSoon(_ cause: DiagnosticPauseCause) {
         if !watch.paused { pausePending = true }
-        if let pilot = engine?.pilot { Task { await pilot.pause() } }
+        if let pilot = engine?.pilot { Task { await pilot.pause(cause: cause) } }
     }
 
     /// Keeps the task paused though Resume was pressed, or pauses it again, when the Pilot is paused already and so
@@ -1703,6 +1729,7 @@ final class LiveSessionController: SessionController {
         pausedOnRequest = false
         pausedToCorrect = false
         usesScreen = false
+        forgetPause()
         hudFocusGeneration += 1
         hudFocusHeld = false
         pendingSteerTask = nil
@@ -1825,12 +1852,13 @@ final class LiveSessionController: SessionController {
             return holdPaused(notice: nil)
         }
         updateMonitor()
-        let pilot = engine.pilot
-        Task { await pilot.pause() }
+        let pilot = engine.pilot, cause = monitor.lastTakeover?.cause ?? .appActivated
+        Task { await pilot.pause(cause: cause) }
     }
 
     /// The card that counts down doesn't go ahead by itself any more: it stays up as an explicit review, and the task goes
-    /// on waiting for its answer. Neither an approval nor a "no", and no pause. The user's hand on the mouse does this.
+    /// on waiting for its answer. Neither an approval nor a "no", and no pause. The user's hand on the mouse does this, and
+    /// so do words that may have been a "no".
     func stopCountdown() {
         guard let held = countdownReview, review == nil else { return }
         countdownReview = nil
@@ -1869,8 +1897,46 @@ final class LiveSessionController: SessionController {
             dropUnusedPlanAhead()
             return
         }
+        explainTakeover()
         guard !watch.paused else { return }
         pausePending = true
+    }
+
+    // MARK: What paused it
+
+    /// Says what took over, once for a pause: the first input is what paused it, and what the user does afterwards isn't.
+    private func explainTakeover() {
+        guard !pauseExplained else { return }
+        guard let takeover = monitor.lastTakeover, takeover.at >= unpausedSince else {
+            // A nudge in the middle of a drag: no takeover, but the drag was let go of (`ActionInterrupted.handMoved`).
+            if engine?.services.brake.isHandMoving() == true { explainPause(.moved) }
+            return
+        }
+        explainPause(takeover.cause)
+        // Which app it was in takes a look at the window list: off the main thread, and a moment later.
+        let monitor = monitor, bare = pauseReason
+        Task { [weak self] in
+            let pid = await Task.detached(priority: .userInitiated) { monitor.app(of: takeover) }.value
+            guard let self, self.pauseReason == bare, let pid,
+                  let name = NSRunningApplication(processIdentifier: pid)?.localizedName else { return }
+            // A click in Superdive's own Settings or Setup, over that app, wasn't in it.
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            else { return }
+            self.pauseReason = HUDCopy.pauseReason(takeover.cause, app: name)
+        }
+    }
+
+    private func explainPause(_ cause: DiagnosticPauseCause) {
+        guard !pauseExplained else { return }
+        pauseExplained = true
+        pauseReason = HUDCopy.pauseReason(cause)
+    }
+
+    /// The task goes on, or is over: the next pause has its own reason.
+    private func forgetPause() {
+        pauseExplained = false
+        unpausedSince = .now
+        if pauseReason != nil { pauseReason = nil }
     }
 
     // MARK: Stop, lock and auto-resume
@@ -1909,7 +1975,8 @@ final class LiveSessionController: SessionController {
         engine.services.brake.engage()
         pausedByLock = true
         cancelAutoResume()
-        pauseSoon()
+        explainPause(.locked)
+        pauseSoon(.locked)
         keepNotice(ScreenLock.pausedMessage)
     }
 
@@ -2048,6 +2115,8 @@ final class LiveSessionController: SessionController {
         monitor.reviewing = reviewing != nil
         monitor.countingDown = reviewing != nil && countdownReview != nil
         monitor.hudFocused = hudFocusHeld
+        // Pressing Talk while a card waits is how push to talk (or a muted open mic) answers it, not a step away from it.
+        monitor.answerShortcut = settings.app.voiceReviews ? Self.shortcutMatch(for: settings.app.talkShortcut) : nil
         var ignored: [TakeoverFilter.ShortcutMatch] = []
         if settings.pilot.keepFocus == .automatic {
             ignored.append(Self.shortcutMatch(for: settings.app.typeShortcut))
@@ -2187,6 +2256,8 @@ final class LiveSessionController: SessionController {
                 reviewHeld = false
                 reviewReshown = nil
             }
+        case .note(Pilot.secureInputNote):
+            explainPause(.passwordField)
         case .confirmWithdrawn:
             clearReview()
             if passes {
@@ -2198,6 +2269,7 @@ final class LiveSessionController: SessionController {
             pausePending = false
             engine?.eyes.pause()
             screenObserved = false
+            explainTakeover()
             // A takeover during a countdown (Talk's own modifier among them) stops it but never declines the step,
             // which would end the task: it waits as a review the user left, shown again after Resume for an explicit
             // answer.
@@ -2610,14 +2682,17 @@ final class LiveSessionController: SessionController {
         let pilot = fresh.pilot, gate = gate, brake = fresh.services.brake
         let agentPointer = self.agentPointer
         // Superdive's pointer follows this engine's pointer events, and never takes over while the brake holds.
-        agentPointer.isBlocked = { [brake] in brake.isEngaged }
+        agentPointer.isBlocked = { [brake] in brake.isEngaged || brake.isHandMoving() }
         fresh.services.hands.onPointerEvent = { [agentPointer] event in agentPointer.note(event) }
         // User input wins: a takeover engages the brake right on the tap's thread, so the action in flight stops at its
         // next event, before any of the hops below.
         monitor.brake = fresh.services.brake
-        monitor.onTakeover = { [weak self] in
+        // A nudge: the pointer is the user's until the hand rests, and nothing pauses.
+        monitor.onNudge = { agentPointer.userTookOver() }
+        monitor.onTakeover = { [weak self, weak monitor] in
             agentPointer.userTookOver()
-            Task { await pilot.pause() }
+            let cause = monitor?.lastTakeover?.cause
+            Task { await pilot.pause(cause: cause) }
             Task { @MainActor in self?.tookOver() }
         }
         monitor.onDoubleEscape = { [weak self] in
@@ -3514,6 +3589,7 @@ extension LiveSessionController: SpokenRouterHost {
     /// while `computerAudioOn` is active, `Ears` already runs `EchoFilter` against the live computer-audio transcript
     /// so speaker bleed is dropped while the user can still speak commands over music, videos, or notifications.
     var speakersMayEcho: Bool { listener.ears.mayHearSpeakers && !listener.computerAudioOn }
+    var speakersUnprotected: Bool { listener.ears.mayHearSpeakers }
     var filtersSideTalk: Bool { settings.app.filterSideTalk }
     var lastRequest: String? { request }
     /// Read out, it counts from when the voice has finished.
@@ -3544,6 +3620,54 @@ extension LiveSessionController: SpokenRouterHost {
             record.appClass = DiagnosticAppClass(Services.classifyApp(info, sensitiveApps: settings.pilot.sensitiveApps))
         }
         diagnostics.record(record)
+    }
+
+    // MARK: Review cards by voice
+
+    var reviewRequest: Int? { (review ?? countdownReview)?.number }
+
+    /// The Pilot's reason, or that the task isn't one the user started just now, which goes for every card of it.
+    var reviewHand: ReviewHand? {
+        reviewRequest.flatMap(gate.hand(ofRequest:)) ?? (taskOrigin.alwaysAsks ? .askedForYou : nil)
+    }
+
+    /// The card the HUD shows, while it is the one that waits.
+    var spokenReview: SpokenReview? {
+        guard settings.app.voiceReviews, reviewWaiting, let card = hud?.spokenReview, card.request == reviewRequest
+        else { return nil }
+        return card
+    }
+
+    var hearsSpeech: Bool {
+        guard settings.app.voiceReviews, listener.micLive else { return false }
+        // Push to talk (and Dictate) is open only while the user talks.
+        return !listener.staysOpen || listener.streaming || !listener.partialTranscript.isEmpty || voice.checking
+    }
+
+    func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool {
+        isSpeakingReply || lastSpokenReplyEndedAt.map { $0 >= began } ?? false
+    }
+
+    func answerReview(_ approved: Bool, request: Int) {
+        guard let hud, spokenReview?.request == request else { return }
+        hud.answer(approved)
+    }
+
+    /// The sentence reads as an answer to the waiting card: it isn't filler, however short ("no").
+    private func isForCard(_ sentence: String) -> Bool {
+        guard let card = spokenReview else { return false }
+        switch SpokenReview.reading(of: WakePhrase.request(in: sentence) ?? sentence, verb: card.verb) {
+        case .approval, .refusal, .nearly: return true
+        case .against:
+            stopCountdown()
+            return false
+        case .other: return false
+        }
+    }
+
+    /// Words heard while a card waited went (an echo, a lost socket). They may have been the user's "no" all the same.
+    private func holdCardAfterLosing(_ words: String) {
+        if spokenReview != nil, SpokenReview.mayRefuse(words) { stopCountdown() }
     }
 
     func stopTask() { stop() }

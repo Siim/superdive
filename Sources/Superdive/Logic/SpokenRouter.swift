@@ -35,6 +35,13 @@ protocol SpokenRouterHost: AnyObject {
     var taskPaused: Bool { get }
     /// An explicit review card waits for its answer.
     var reviewWaiting: Bool { get }
+    /// That card, when it can be answered by voice (Settings › Staying in control). Nil otherwise, and with no card.
+    var spokenReview: SpokenReview? { get }
+    /// Whether Superdive has been talking since `began`, or is now.
+    func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool
+    /// Another app's sound played on speakers lately with nothing cancelling it on the mic, whether or not the computer's
+    /// audio is transcribed: too much doubt for an answer to a card, where `speakersMayEcho` is about a request.
+    var speakersUnprotected: Bool { get }
     /// The speakers played lately with nothing cancelling them on the mic: what the open mic heard may be theirs.
     var speakersMayEcho: Bool { get }
     /// The last task's request, kept after it ended (for Try again, and to carry it on).
@@ -63,6 +70,10 @@ protocol SpokenRouterHost: AnyObject {
     /// (`VoiceRouting.ActiveRepeat`).
     func nudgeTask(origin: RequestOrigin)
     func runSpoken(_ run: SpokenRun, origin: RequestOrigin)
+    /// The answer to the review card with the Guard's `request` number; nothing for one that no longer waits.
+    func answerReview(_ approved: Bool, request: Int)
+    /// The waiting card doesn't go ahead by itself any more: its countdown ends, and it waits for an answer.
+    func stopCountdown()
     /// Something was said to Superdive: the open mic's idle minute starts again.
     func heardAddressed()
     /// Drops what is being said and keeps the open mic listening.
@@ -80,6 +91,11 @@ protocol SpokenRouterHost: AnyObject {
 extension SpokenRouterHost {
     var filtersSideTalk: Bool { true }
     var lastAnswer: VoiceRouting.ShownAnswer? { nil }
+    var spokenReview: SpokenReview? { nil }
+    var speakersUnprotected: Bool { speakersMayEcho }
+    func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool { false }
+    func answerReview(_ approved: Bool, request: Int) {}
+    func stopCountdown() {}
     func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {}
 }
 
@@ -94,9 +110,10 @@ extension SpokenRouterHost {
 /// - Without a Jev key there is nobody to ask: the open mic takes what starts with the name, stop, wait and resume during
 ///   a task, and what directly follows an answer or question it showed (`takeUnjudged`). The HUD says why, once.
 /// - A sentence that runs becomes a new task, a correction (paused or not), or the last task carried on
-///   (`VoiceRouting.spokenRequest`); a sentence said while a review card waits is dropped with a notice, also when the
-///   card is answered before Jev is. While the speakers play with nothing cancelling them on the mic
-///   (`speakersMayEcho`), the open mic takes nothing on its own: only what the user sends runs.
+///   (`VoiceRouting.spokenRequest`); a sentence said while a review card waits is first read as its answer
+///   (`SpokenReview`), in every voice mode; one that is none is dropped with a notice, also when the card is answered
+///   before Jev is, and the card doesn't go ahead by itself any more. While the speakers play with nothing cancelling
+///   them on the mic (`speakersMayEcho`), the open mic takes nothing on its own: only what the user sends runs.
 /// - A steady partial is planned ahead: at once (push to talk, the wake phrase), or only once Jev says it was said to
 ///   Superdive (the open mic), so side talk never starts screen capture or a Brain call.
 /// - Stop drops sentences still being checked, and a sentence committed just after it (said before it). With a task to
@@ -137,10 +154,12 @@ final class SpokenRouter {
     // MARK: Sentences
 
     /// A committed sentence from a session in `mode`. `explicit`: Talk again or "Stop listening and send" committed it.
-    func heard(_ sentence: String, explicit: Bool, mode: VoiceMode) {
+    /// `said`: when it was begun, for a review card's answer.
+    func heard(_ sentence: String, explicit: Bool, mode: VoiceMode, said: SentenceClock.Said = SentenceClock.Said()) {
         guard let host else { return }
         // Committed right after Stop: said before it (Ears dropped what was still in flight; this was on its way).
         if spoken.saidBeforeStop(committedAt: now()) { return host.dropUnusedPlanAhead() }
+        if answersReview(sentence, explicit: explicit, mode: mode, said: said) { return }
         let origin = VoiceRouting.origin(for: mode)
         if mode == .openMic, WakePhrase.isNameAlone(sentence), let words = takeIgnored(), !host.speakersMayEcho {
             host.dropUnusedPlanAhead()
@@ -215,6 +234,55 @@ final class SpokenRouter {
         host?.resumeTask()
     }
 
+    /// Reads a sentence as the answer to the review card that waits, before anything else is made of it. False when it is
+    /// none: it goes the way it does with no card to answer by voice.
+    private func answersReview(_ sentence: String, explicit: Bool, mode: VoiceMode, said: SentenceClock.Said) -> Bool {
+        guard let host, let card = host.spokenReview else { return false }
+        let context = context(for: sentence)
+        let hearing = SpokenReview.Hearing(
+            mode: mode, explicit: explicit, said: said,
+            superdiveSpoke: said.began.map(host.superdiveSpoke(since:)) ?? false,
+            speakersMayEcho: host.speakersUnprotected,
+            inCall: context.inCall || AddressPolicy.isCallApp(context.frontmostBundleID),
+            hasMore: spoken.checking || !spoken.draft.isEmpty)
+        switch card.answer(to: sentence, heard: hearing) {
+        case .approve:
+            host.recordVoiceGate(result: .approvedReview, probability: nil, context: context)
+            answered(card, approved: true)
+        case .decline:
+            host.recordVoiceGate(result: .declinedReview, probability: nil, context: context)
+            answered(card, approved: false)
+        case .ask(let notice, let holds):
+            host.recordVoiceGate(result: .uncountedAnswer, probability: nil, context: context)
+            if holds { host.stopCountdown() }
+            host.dropUnusedPlanAhead()
+            host.heardAddressed()
+            host.showNotice(notice)
+        case .none(let holds):
+            if holds { host.stopCountdown() }
+            return false
+        }
+        return true
+    }
+
+    private func answered(_ card: SpokenReview, approved: Bool) {
+        // The check asked ahead on its words goes; it needs none.
+        addressAhead?.answer.cancel()
+        addressAhead = nil
+        host?.dropUnusedPlanAhead()
+        host?.heardAddressed()
+        host?.answerReview(approved, request: card.request)
+    }
+
+    /// The sentence can't be taken while the card waits: it says so, and the card waits for its answer from here on. The
+    /// user is talking to Superdive about something, so nothing goes ahead by itself.
+    private func holdForReview() {
+        let notice = host?.spokenReview.map(HUDCopy.answerFirst) ?? VoiceRouting.reviewWaitingNotice
+        host?.stopCountdown()
+        host?.dropUnusedPlanAhead()
+        host?.showNotice(notice)
+    }
+
     /// Runs a spoken request, with a draft carried from typing in front of it. `wasCorrection`: it was checked while a
     /// task ran. `heardOnItsOwn`: the open mic took it as said to Superdive, with no Talk pressed.
     private func run(_ text: String, origin: RequestOrigin, wasCorrection: Bool = false, heardOnItsOwn: Bool = false) {
@@ -226,10 +294,7 @@ final class SpokenRouter {
             continues: host.noTask && host.lastRequest != nil && !repeatedLast
                 && spoken.continues(candidate, wasCorrection: wasCorrection, at: now()),
             heardOnItsOwn: heardOnItsOwn)
-        if decision == .holdForReview {
-            host.dropUnusedPlanAhead()
-            return host.showNotice(VoiceRouting.reviewWaitingNotice)
-        }
+        if decision == .holdForReview { return holdForReview() }
         ignored = nil
         forgotten = false
         let words = spoken.request(saying: text)
@@ -313,8 +378,7 @@ final class SpokenRouter {
             let runs = VoiceRouting.runsChecked(probability: probability, context: context)
             if runs, duringReview {
                 self.host?.recordVoiceGate(result: .droppedReview, probability: probability, context: context)
-                self.host?.dropUnusedPlanAhead()
-                self.host?.showNotice(VoiceRouting.reviewWaitingNotice)
+                self.holdForReview()
             } else if runs {
                 self.host?.recordVoiceGate(result: .accepted, probability: probability, context: context)
                 self.run(text, origin: origin, wasCorrection: context.activeTask != nil, heardOnItsOwn: true)
@@ -340,8 +404,9 @@ final class SpokenRouter {
             guard context.resumesTask else { return }
         }
         if !duringReview { ignored = (text, now()) }
-        host?.showNotice(duringReview && host?.reviewWaiting == true ? VoiceRouting.reviewWaitingNotice
-                                                                    : VoiceRouting.notAddressedNotice)
+        host?.showNotice(duringReview && host?.reviewWaiting == true
+            ? host?.spokenReview.map(HUDCopy.answerFirst) ?? VoiceRouting.reviewWaitingNotice
+            : VoiceRouting.notAddressedNotice)
     }
 
     /// "Resume", "continue" or "go ahead" heard by the open mic, without the name, while the task is paused: said to a

@@ -276,6 +276,8 @@ final class RecordingHands: Hands, @unchecked Sendable {
     /// The next this many actions are held back (`ActionHeld`) instead of performed, as TaskHands does when the user was
     /// busy after the Pilot last looked.
     let holds = Locked(0)
+    /// What holds them back: true for a nudge of the mouse.
+    let holdsForHand = Locked(false)
     /// Every action held back, in order.
     let held = Locked<[Action]>([])
     /// The next actions are cut off with these after they are recorded, as `CGEventHands` does when the user takes over
@@ -289,7 +291,7 @@ final class RecordingHands: Hands, @unchecked Sendable {
             return true
         }) {
             held.mutate { $0.append(action) }
-            throw ActionHeld()
+            throw ActionHeld(handMoved: holdsForHand.get())
         }
         actions.mutate { $0.append(action) }
         onPerform.get()(action)
@@ -301,10 +303,17 @@ final class FakeGuard: ActionGuard, @unchecked Sendable {
     let answer = Locked(true)
     let modes = Locked<[ConfirmMode]>([])
     let steps = Locked<[Step]>([])
+    /// Why each card's OK had to be a click (`ReviewHand`), nil for one voice may give too.
+    let reviewHands = Locked<[ReviewHand?]>([])
     let onConfirm = Locked<@Sendable (Step) -> Void>({ _ in })
     let waitBeforeConfirm = Locked<(@Sendable (Step) async -> Void)?>(nil)
     /// Optional async handler for tests that hold a review card open or observe cancellation.
     let handler = Locked<(@Sendable (Step, ConfirmMode) async -> Bool)?>(nil)
+
+    func confirm(_ step: Step, mode: ConfirmMode, hand: ReviewHand?) async -> Bool {
+        reviewHands.mutate { $0.append(hand) }
+        return await confirm(step, mode: mode)
+    }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         modes.mutate { $0.append(mode) }
