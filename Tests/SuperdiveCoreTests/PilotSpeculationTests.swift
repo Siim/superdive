@@ -626,8 +626,9 @@ import Testing
         ])
     }
 
-    /// Background mode: half a sentence never brings an app in front or moves the user's pointer. Planning goes on.
-    @Test func withBackgroundModeOnPreparingPlansButNeverOpensAnAppOrMovesThePointer() async {
+    /// Background mode: half a sentence never brings an app in front or moves the user's pointer. Nor is anything planned on
+    /// it (`noPictureOfTheUsersScreenIsSentForATaskItsWordsPlaceBehind`), unless there is no working behind the windows.
+    @Test func withBackgroundModeOnPreparingNeverOpensAnAppOrMovesThePointer() async {
         // A whole command, a joiner, and a compound the Brain plans on: each opened the app at once in front.
         for partial in ["open Numbers", "open Numbers and", "ava Numbers"] {
             let brain = StreamingBrain([])
@@ -638,7 +639,8 @@ import Testing
             #expect(brain.opened == 0, "\(partial): nothing for a Brain to plan yet")
         }
 
-        // The Brain plans ahead, and its own leading open_app waits for the whole sentence too.
+        // With no stage every task runs in front: the Brain plans ahead, and its own leading open_app waits for the whole
+        // sentence too.
         let brain = StreamingBrain([[
             .step(Step(kind: .openApp, app: "Numbers")),
             .step(Step(kind: .click, target: "the Blank template", doneWhen: "blank sheet is open")),
@@ -650,7 +652,6 @@ import Testing
         await speculate(rig, brain, "open Numbers and open a blank sheet")
         #expect(brain.requests.get().count == 1, "planned while the user speaks")
         #expect(rig.hands.actions.get().isEmpty)
-        // Without a window to work in behind, the whole sentence runs in front, on that plan.
         #expect(await rig.run("open Numbers and open a blank sheet") == .done("Opened blank sheet."))
         #expect(brain.requests.get().count == 1)
         #expect(rig.hands.actions.get().first == .openApp("Numbers"))

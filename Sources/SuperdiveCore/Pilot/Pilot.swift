@@ -827,8 +827,8 @@ public actor Pilot {
     ///   never over a sensitive app, system prompt, or secure input. Nothing that clicks, types, presses keys,
     ///   scrolls, drags, points, waits, says, or is risky ever runs before commit. The pointer may glide to a safe
     ///   control the words name (`preLocateAndGlide`). It emits no events and never asks the Guard before commit.
-    /// - With background mode on it only plans (`actsAhead`): no app comes to the front and the pointer stays the
-    ///   user's, as the finished request may well run behind their windows.
+    /// - With background mode on it plans nothing and does nothing (`actsAhead`): the finished request may well run
+    ///   behind the user's windows, and then no picture of theirs is sent. It only looks a named control up, on this Mac.
     /// - A newer partial that extends the current prefix preserves already-completed leading steps; one that
     ///   contradicts or diverges from it drops the previous speculation immediately.
     /// - `run` adopts the speculation on an exact match or a non-contradicting prefix extension (continuing the Brain
@@ -1006,6 +1006,9 @@ public actor Pilot {
             // Trailing joiner after a locked click clause ("click Compose and"): pre-located & glided; wait for remainder.
             return
         }
+
+        // Only the finished request says where it runs, and what the Brain gets to see (`mayRunBehind`).
+        if settings.backgroundMode, ports.stage != nil { return }
 
         // Brain-planned partial: requires at least `minimumWords` (3) words.
         guard trimmed.split(whereSeparator: \.isWhitespace).count >= SpeculationPrefix.minimumWords else { return }
@@ -2313,11 +2316,12 @@ public actor Pilot {
                             }
                         }
                     }
-                } else if turns < settings.maxTurns, await canRaceRouter() {
+                } else if turns < settings.maxTurns, !mayRunBehind(request), await canRaceRouter() {
                     // Streaming Brain (cold or matching warm session): race Turn 1 concurrently with the Jev Router at t ≈ 0.
                     first = try await raceRouterAndBrain(request: request, task: task, deep: deep, apps: apps)
                 } else {
-                    // One-shot Brain, carried warm session, or maxTurns == 0: run Router first, then Turn 1.
+                    // One-shot Brain, carried warm session, maxTurns == 0, or a task the Router may still place behind
+                    // the user's windows: run Router first, then Turn 1.
                     let (route, elapsed) = await callRouter(request, apps: apps)
                     try Task.checkCancellation()
                     if let route { recordRoute(route, elapsed: elapsed) }
@@ -2555,6 +2559,13 @@ public actor Pilot {
         return outcome
     }
 
+    /// Whether the Router may still place `request` behind the user's windows (`maybePromoteToBackground`). Until it has
+    /// answered, nobody gets a picture of the user's screen.
+    private func mayRunBehind(_ request: String) -> Bool {
+        settings.backgroundMode && ports.stage != nil
+            && !Grammar.isTeachRequest(request) && !Grammar.refersToUserScreen(request)
+    }
+
     /// Whether Turn 1 may race concurrently with the Jev Router: requires a streaming Brain and either no parked
     /// warm session or one matching the current Brain/instructions that supports per-turn effort or is at default
     /// (`low`) or `medium` effort.
@@ -2607,9 +2618,8 @@ public actor Pilot {
     /// app's background venue before the Brain starts planning.
     @discardableResult
     private func maybePromoteToBackground(request: String, route: Route) async -> Bool {
-        guard venue == .foreground, settings.backgroundMode, let stage = ports.stage,
+        guard venue == .foreground, mayRunBehind(request), let stage = ports.stage,
               route.intent != .openApp, route.intent != .point,
-              !Grammar.isTeachRequest(request), !Grammar.refersToUserScreen(request),
               let app = route.app, (route.appProbability ?? 0) >= settings.routeThreshold,
               let chosen = await resolveBackgroundVenue(appName: app, stage: stage) else {
             return false
