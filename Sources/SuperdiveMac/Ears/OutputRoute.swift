@@ -46,6 +46,20 @@ public enum OutputRouteReader {
         return false
     }
 
+    /// The bundle IDs of the other processes running audio output now. macOS's own have none, or belong to it.
+    static func playingApps() -> [String] {
+        let own = ProcessInfo.processInfo.processIdentifier
+        return objects(kAudioHardwarePropertyProcessObjectList).compactMap { process in
+            guard let pid: pid_t = property(process, kAudioProcessPropertyPID, scope: kAudioObjectPropertyScopeGlobal), pid != own,
+                  let running: UInt32 = property(process, kAudioProcessPropertyIsRunningOutput,
+                                                 scope: kAudioObjectPropertyScopeGlobal), running != 0 else { return nil }
+            return bundleID(of: process)
+        }
+    }
+
+    /// The device's name, as System Settings › Sound shows it.
+    static func name(of device: AudioObjectID) -> String? { string(kAudioObjectPropertyName, of: device) }
+
     private struct MicHoldersCache {
         var holders: [String] = []
         var updatedAt: ContinuousClock.Instant?
@@ -137,23 +151,24 @@ public enum OutputRouteReader {
         }
     }
 
-    private static func bundleID(of process: AudioObjectID) -> String? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyBundleID,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
+    private static func bundleID(of process: AudioObjectID) -> String? { string(kAudioProcessPropertyBundleID, of: process) }
+
+    private static func string(_ selector: AudioObjectPropertySelector, of object: AudioObjectID) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectHasProperty(process, &address) else { return nil }
+        guard AudioObjectHasProperty(object, &address) else { return nil }
         var value: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(process, &address, 0, nil, &size, &value) == noErr,
-              let id = value?.takeRetainedValue() as String?, !id.isEmpty else { return nil }
-        return id
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr,
+              let string = value?.takeRetainedValue() as String?, !string.isEmpty else { return nil }
+        return string
     }
 
     static func fourCC(_ code: String) -> UInt32 {
         code.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
     }
 
-    private static func defaultOutputDevice() -> AudioObjectID? {
+    static func defaultOutputDevice() -> AudioObjectID? {
         let device: AudioObjectID? = property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice,
                                               scope: kAudioObjectPropertyScopeGlobal)
         return device == kAudioObjectUnknown ? nil : device
