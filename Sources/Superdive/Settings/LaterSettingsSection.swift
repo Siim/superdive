@@ -54,9 +54,9 @@ struct LaterSettingsSection: View {
                     }
                 }
             }
-            if !later.book.records.isEmpty {
+            if !later.book.records.isEmpty || later.keepsUnreadable {
                 Button("Clear results") { later.forgetResults() }
-                    .help("Deletes what is kept about how the last ones went")
+                    .help("Deletes what is kept about how the last ones went, and schedules Superdive couldn't read")
             }
         } header: {
             Text("Later")

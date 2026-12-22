@@ -3,6 +3,7 @@ import Observation
 import struct SuperdiveCore.AddressContext
 import enum SuperdiveCore.AddressPolicy
 import enum SuperdiveCore.DiagnosticVoiceGateResult
+import enum SuperdiveCore.LaterAnswer
 import enum SuperdiveCore.Outcome
 import enum SuperdiveCore.RequestOrigin
 import enum SuperdiveCore.SpeculationPrefix
@@ -82,6 +83,8 @@ protocol SpokenRouterHost: AnyObject {
     var scheduleStarts: Bool { get }
     /// Skips that schedule, and says so.
     func skipSchedule()
+    /// Puts it off as `words` ask ("wait", "not now, in an hour"), and says so.
+    func putOffSchedule(_ words: String)
     /// The answer to the review card with the Guard's `request` number; nothing for one that no longer waits.
     func answerReview(_ approved: Bool, request: Int)
     /// The waiting card doesn't go ahead by itself any more: its countdown ends, and it waits for an answer.
@@ -108,6 +111,7 @@ extension SpokenRouterHost {
     var speakersUnprotected: Bool { speakersMayEcho }
     var scheduleStarts: Bool { false }
     func skipSchedule() {}
+    func putOffSchedule(_ words: String) {}
     func superdiveSpoke(since began: ContinuousClock.Instant) -> Bool { false }
     func answerReview(_ approved: Bool, request: Int) {}
     func stopCountdown() {}
@@ -122,7 +126,7 @@ extension SpokenRouterHost {
 ///   sentences keep their order; a sentence sent with Talk again runs without the check, but still after the sentences
 ///   being checked before it. So is a bare "resume" or "go ahead" to a paused task (`checkResume`), unless it names
 ///   Superdive.
-/// - While a schedule counts down, "stop", "wait" and "no" skip it at once, in every mode (`skipsSchedule`).
+/// - While a schedule counts down, "stop" and "no" skip it and "wait" puts it off, at once, in every mode (`skipsSchedule`).
 /// - Without a Jev key there is nobody to ask: the open mic takes what starts with the name, stop, wait and resume during
 ///   a task, and what directly follows an answer or question it showed (`takeUnjudged`). The HUD says why, once.
 /// - A sentence that runs becomes a new task, a correction (paused or not), or the last task carried on
@@ -251,10 +255,10 @@ final class SpokenRouter {
         host?.resumeTask()
     }
 
-    /// "Stop", "wait" or "no" while a schedule is about to start and no task runs: it is skipped, as "stop" ends a task, at
-    /// once and without the name or Jev. "No" and "skip" that may be the speakers' go on to the notice that says so.
+    /// "Stop", "wait" or "no" while a schedule is about to start and no task runs: it is skipped or put off, as "stop" ends a
+    /// task, at once and without the name or Jev. "No" and "skip" that may be the speakers' go on to the notice that says so.
     private func skipsSchedule(_ sentence: String, explicit: Bool, mode: VoiceMode) -> Bool {
-        guard let host, !host.taskRunning, host.scheduleStarts, spoken.draft.isEmpty, LaterCenter.answer(sentence) == false else { return false }
+        guard let host, !host.taskRunning, host.scheduleStarts, spoken.draft.isEmpty, let answer = LaterAnswer(sentence), answer != .start else { return false }
         let named = WakePhrase.request(in: sentence)
         let stops = SpokenControl.parse(named ?? sentence) != nil
         if host.speakersMayEcho, !stops, named == nil, !explicit, mode != .pushToTalk { return false }
@@ -262,7 +266,7 @@ final class SpokenRouter {
         if stops, spoken.checking { cancelChecks() }
         wordsLost()
         host.heardAddressed()
-        host.skipSchedule()
+        if case .later = answer { host.putOffSchedule(sentence) } else { host.skipSchedule() }
         return true
     }
 

@@ -132,6 +132,10 @@ enum LaterFixture {
         ("send the report to Mrs. Smith tomorrow at nine", .once(date(12, 23, 9), timed: true), "send the report to Mrs. Smith"),
         ("ava Mail reede õhtul kell kaheksa", .once(date(12, 25, 20), timed: true), "ava Mail"),
         ("esmaspäeva hommikul ava Kalender", .once(date(12, 28, 9), timed: true), "ava Kalender"),
+        // A day of the year by its month.
+        ("send the report on January 5 at nine", .once(LaterFixture.date(1, 5, 9, year: 2027), timed: true), "send the report"),
+        ("saada aruanne 5. jaanuaril kell üheksa", .once(LaterFixture.date(1, 5, 9, year: 2027), timed: true), "saada aruanne"),
+        ("mängi muusikat 5. jaanuari õhtul kell kaheksa", .once(LaterFixture.date(1, 5, 20, year: 2027), timed: true), "mängi muusikat"),
     ])
     func theWholeTimeCounts(text: String, when: SpokenTime.When, request: String) {
         guard case .schedule(let found, let time, _) = LaterFixture.parse(text) else {
@@ -158,17 +162,17 @@ enum LaterFixture {
     /// Only the end of what says when can be read: a schedule for that would run at a time nobody asked for.
     @Test(arguments: [
         "do my weekly report every other Friday at four", "do my weekly report every second Friday at four", "send the report Monday and Thursday at ten",
-        "send the report on January 5 at nine", "send the report on the 5th at nine", "send the report on 24/12 at nine", "open Mail today at nine",
+        "send the report on the 5th at nine", "send the report on 24/12 at nine", "open Mail today at nine",
         "send the report next Friday at four", "send the report tonight at four", "open Mail later at nine", "send the report weekly at nine",
         "turn off the music tomorrow at midnight", "every Friday at midnight back up my notes", "in the evening open Music", "send the report the Friday after next at nine",
         "send the report by Friday at five", "send the report no later than Friday at five", "tomorrow find a train at eight", "tomorrow tell Anna dinner at seven",
         "tomorrow book a table at seven",
-        "tee nädala aruanne igal teisel reedel kell neli", "saada aruanne 5. jaanuaril kell üheksa", "saada aruanne 24.12 kell 9", "saada aruanne hiljemalt reedel kell viis",
+        "tee nädala aruanne igal teisel reedel kell neli", "saada aruanne 24.12 kell 9", "saada aruanne hiljemalt reedel kell viis",
         "saada aruanne esmaspäeval ja neljapäeval kell kümme", "sulge Safari paari tunni pärast", "sulge Safari mõne minuti pärast", "sulge Safari saja kahekümne minuti pärast",
         "ava Mail täna kell üheksa", "õhtul ava Music", "saada aruanne üle nädala reedel kell neli", "homme otsi rong kell kaheksa", "homme ütle Annale õhtusöök kell seitse",
         "ava Mail pärast lõunat kell kaks", "saada aruanne reedeks kell viieks",
         "start the backup on 25.12 at nine", "start the backup on Christmas at nine", "play jazz on my birthday at nine", "play jazz on New Year's Eve at nine",
-        "tee varukoopia jõuludel kell üheksa", "mängi muusikat 5. jaanuari õhtul kell kaheksa", "tee varukoopia 1,5 tunni pärast", "saada aruanne ja ütle, et me tuleme kell üheksa",
+        "tee varukoopia jõuludel kell üheksa", "tee varukoopia 1,5 tunni pärast", "saada aruanne ja ütle, et me tuleme kell üheksa",
         // Two times, or one that is only a limit.
         "at 9 open Mail and at 10 open Slack", "open Mail at 9 and Slack at 10", "every Friday at four do my weekly report and every Monday open Slack", "send the report before Friday at five",
         "send the report before lunch at nine", "tomorrow at 8 open Mail, then at nine open Slack",

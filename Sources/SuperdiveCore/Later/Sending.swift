@@ -1,0 +1,141 @@
+import Foundation
+
+/// What "send" sends, and to whom. A time after it says when to send only when that is all there is: "send the report to
+/// Anna | tomorrow at nine", "saada kiri Annale | kell viis". With more after the recipient it may be what the message says:
+/// "saada kiri Annale, kohtume | homme kell üheksa", "send a message to Mark new time | tomorrow at ten".
+enum Sending {
+    /// Whether `request` is a thing, and at most who gets it.
+    static func isAll(_ request: LaterWords) -> Bool {
+        guard let sent = Sent(request) else { return false }
+        return sent.hasAThing && !sent.hasMore
+    }
+
+    /// Whether it is a message with its words after it.
+    static func hasItsWords(_ request: LaterWords) -> Bool { Sent(request).map { $0.isAMessage && $0.hasMore } ?? false }
+
+    static func isAMessage(_ request: LaterWords) -> Bool { Sent(request)?.isAMessage ?? false }
+
+    private struct Sent {
+        /// A letter, a message: it has words of its own. A report has them already.
+        var isAMessage = false
+        /// What is sent was said in a way that can't be a part of the message ("the slides", "aruanne").
+        var hasAThing = false
+        /// Something follows that is neither.
+        var hasMore = false
+
+        init?(_ request: LaterWords) {
+            guard let verb = request.keys.first, ["send", "saada"].contains(verb) else { return nil }
+            let request = Sending.withoutItsWay(request)
+            if verb == "send" { readEnglish(request) } else { readEstonian(request) }
+        }
+
+        // MARK: English
+
+        private mutating func readEnglish(_ words: LaterWords) {
+            let keys = words.keys
+            guard keys.count > 1 else { return }
+            hasAThing = determiners.contains(keys[1])
+            let to = keys.firstIndex(of: "to") ?? keys.count
+            // "The message draft" is a draft.
+            let letter = keys[1..<to].indices.first { letters.contains(keys[$0]) && !($0 + 1 < to && copies.contains(keys[$0 + 1])) }
+            isAMessage = letter != nil
+            if let letter, letter + 1 < to, keys[letter + 1] != "with" { hasMore = true }
+            // "The report, the slides and the invoice" is a list.
+            if (1..<to).contains(where: { words.pauses[$0] && $0 + 1 < keys.count && keys[$0 + 1] != "to" && !determiners.contains(keys[$0 + 1]) && !LaterGrammar.joiners.contains(keys[$0 + 1]) }) { hasMore = true }
+            guard to < keys.count else { return }
+            hasMore = hasMore || !isARecipient(words, from: to + 1)
+        }
+
+        /// "Anna", "Anna Tamm", "my new boss", "Anna and Mark". Said about a message, a second word has to be a part of the
+        /// name: "Mark free" is Mark, and what to tell him.
+        private func isARecipient(_ words: LaterWords, from start: Int) -> Bool {
+            let keys = words.keys[start...]
+            guard (1...5).contains(keys.count), !keys.contains(where: notInARecipient.contains),
+                  !keys.dropFirst().contains(where: { ["her", "him", "them", "me", "us", "you"].contains($0) }) else { return false }
+            for index in keys.indices.dropFirst() {
+                if words.pauses[index - 1], !words.isName(index) { return false }
+                if LaterGrammar.verbs.contains(keys[index]), !words.isName(index) { return false }
+            }
+            let isNamed = ["the", "my", "our", "all", "everyone"].contains(keys[start])
+            guard isAMessage else { return isNamed || keys.count <= 2 || keys.indices.dropFirst().allSatisfy { words.isName($0) || LaterGrammar.joiners.contains(keys[$0]) } }
+            if isNamed, keys.count <= 2 || keys.count == 3 && groups.contains(keys[start + 2]) { return true }
+            return keys.indices.dropFirst().allSatisfy { words.isName($0) || LaterGrammar.joiners.contains(keys[$0]) || LaterGrammar.joiners.contains(keys[$0 - 1]) }
+        }
+
+        // MARK: Estonian
+
+        private mutating func readEstonian(_ words: LaterWords) {
+            let keys = words.keys
+            var end = keys.count
+            // "Saada kiri ära"
+            while end > 2, ["ära", "edasi", "teele", "uuesti", "välja"].contains(keys[end - 1]) { end -= 1 }
+            guard end > 1 else { return }
+            let letter = keys[1..<end].firstIndex(where: estonianLetters.contains)
+            isAMessage = letter != nil
+            hasMore = (1..<end - 1).contains { words.pauses[$0] && !LaterGrammar.joiners.contains(keys[$0 + 1]) && !isAThing([keys[$0 + 1]]) }
+            guard let first = (1..<end).first(where: { isARecipient(keys[$0]) }) else {
+                hasAThing = letter != nil || isAThing(keys[1..<end])
+                if let letter { hasMore = hasMore || letter + 1 < end } else { hasMore = hasMore || end > 6 }
+                return
+            }
+            let last = lastRecipient(keys[..<end], from: first)
+            if first == 1 || last + 1 < end, letter.map({ $0 > last }) ?? !isAThing(keys[1..<first]) {
+                // "Saada Annale kiri", "saada Karinile nädala aruanne"
+                let thing = keys[(last + 1)..<end]
+                hasAThing = !thing.isEmpty && (letter != nil || isAThing(thing.suffix(1)))
+                hasMore = hasMore || thing.count > 4 || letter.map { $0 + 1 < end } ?? false
+            } else {
+                // "Saada kiri Annale", "saada see meie tiimile"
+                hasAThing = letter != nil || isAThing(keys[1..<first])
+                hasMore = hasMore || last + 1 < end || first > 6
+                    || letter.map { ($0 + 1..<max(first, $0 + 1)).contains { !words.isName($0) && !ownersInEstonian.contains(keys[$0]) } } ?? false
+            }
+        }
+
+        private func isARecipient(_ key: String) -> Bool { key.count > 3 && key.hasSuffix("le") && !["selle", "peale", "alle", "tule", "ütle", "mõtle", "kuule"].contains(key) }
+
+        /// "Annale ja Karinile", "Anna Tammele".
+        private func lastRecipient(_ keys: ArraySlice<String>, from first: Int) -> Int {
+            var last = first
+            while last + 1 < keys.endIndex {
+                if isARecipient(keys[last + 1]) { last += 1; continue }
+                guard LaterGrammar.joiners.contains(keys[last + 1]), let next = keys[(last + 2)...].prefix(2).firstIndex(where: isARecipient) else { break }
+                last = next
+            }
+            return last
+        }
+
+        private func isAThing(_ keys: ArraySlice<String>) -> Bool {
+            keys.first.map(determinersInEstonian.contains) == true || keys.contains { key in estonianThings.contains(where: key.hasPrefix) }
+        }
+    }
+
+    /// "By email", "on WhatsApp", "Slackis", "meiliga" say how, and leave the rest as it is.
+    private static func withoutItsWay(_ request: LaterWords) -> LaterWords {
+        guard request.count > 3, let last = request.keys.last else { return request }
+        if ways.contains(last), ["by", "via", "in", "on", "over", "with", "through", "using"].contains(request.keys[request.count - 2]) { return LaterWords(request.text(0..<request.count - 2)) }
+        if ["is", "ga"].contains(where: last.hasSuffix), ways.contains(where: last.hasPrefix) { return LaterWords(request.text(0..<request.count - 1)) }
+        return request
+    }
+
+    private static let ways: Set<String> = [
+        "email", "e-mail", "mail", "gmail", "outlook", "slack", "whatsapp", "teams", "messages", "messenger", "signal", "telegram", "imessage", "sms", "text", "meili", "e-kirja", "teamsi",
+    ]
+    private static let determiners: Set<String> = ["the", "my", "this", "it", "a", "an", "our", "these", "those", "all"]
+    private static let letters: Set<String> = ["message", "email", "e-mail", "mail", "text", "note", "letter", "reply", "sms", "dm", "answer", "response"]
+    private static let copies: Set<String> = ["draft", "drafts", "attachment", "attachments", "template", "thread", "list", "export"]
+    private static let groups: Set<String> = ["team", "group", "boss", "manager", "class", "channel", "family", "board", "department", "list", "client", "clients", "customer", "customers"]
+    private static let notInARecipient: Set<String> = [
+        "to", "for", "with", "about", "regarding", "at", "in", "on", "by", "if", "so", "but", "because", "when", "no", "not",
+    ]
+    private static let estonianLetters: Set<String> = [
+        "kiri", "kirja", "sõnum", "sõnumi", "sõnumit", "meil", "meili", "e-kiri", "e-kirja", "email", "emaili", "teade", "teate", "vastus", "vastuse", "sms", "tekst",
+    ]
+    private static let determinersInEstonian: Set<String> = ["see", "seda", "selle", "need", "neid", "nende", "minu", "mu", "meie", "kõik"]
+    private static let ownersInEstonian: Set<String> = ["minu", "mu", "meie", "oma", "kogu", "terve", "kõigile"]
+    private static let estonianThings = [
+        "aruan", "aruand", "nädalaaruan", "kuuaruan", "raport", "fail", "arve", "link", "lingi", "pilt", "pildi", "foto", "video", "leping", "pakkumi", "slaid", "dokument", "tabel", "esitlus", "märkme",
+        "protokoll", "kokkuvõt", "nimekir", "kaust", "mustand", "salvesti", "plaan", "eelarve", "ettekan", "kviitung", "pilet", "materjal", "andme", "ülevaa", "statistika", "ekraanipil", "tulemus",
+        "numbrid", "kirjad", "logi",
+    ]
+}

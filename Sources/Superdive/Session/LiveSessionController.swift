@@ -1002,7 +1002,7 @@ final class LiveSessionController: SessionController {
             case .stop, .pause:
                 if !taskRunning {
                     if voice.checking { voice.cancelChecks() }
-                    if scheduleStarts { skipSchedule() }
+                    if scheduleStarts { if control == .stop { skipSchedule() } else { putOffSchedule(command) } }
                 } else if control == .stop { stop() } else { pause() }
             case .resume:
                 if taskRunning, (watch.paused || pausePending), !reviewWaiting { resume() }
@@ -4447,6 +4447,12 @@ extension LiveSessionController: SpokenRouterHost {
         stopSpeaking()
         clearListeningSubtitle()
         later?.skipAloud()
+    }
+
+    func putOffSchedule(_ words: String) {
+        stopSpeaking()
+        clearListeningSubtitle()
+        later?.answerAloud(words)
     }
 
     func answerReview(_ approved: Bool, request: Int) {

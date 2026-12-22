@@ -110,6 +110,40 @@ import Testing
         #expect(find(text)?.when == .once(day, timed: false), "\(text)")
     }
 
+    /// A day of the year by its month, with its weekday when that is right. The next one that comes.
+    @Test(arguments: [
+        ("open Mail on 5 January at nine", date(1, 5, 9, year: 2027)), ("open Mail on January 5th at nine", date(1, 5, 9, year: 2027)), ("open Mail on the 5th of January at nine", date(1, 5, 9, year: 2027)),
+        ("open Mail Friday, 25 December at 16:00", date(12, 25, 16)), ("on Friday 25 December at four open Mail", date(12, 25, 16)), ("open Mail on 22 December at 16:00", date(12, 22, 16)),
+        ("open Mail at nine on 5 January", date(1, 5, 9, year: 2027)), ("on 5 January 2028 at nine open Mail", date(1, 5, 9, year: 2028)), ("open Mail on 1 March in the evening at eight", date(3, 1, 20, year: 2027)),
+        ("ava Mail 5. jaanuaril kell üheksa", date(1, 5, 9, year: 2027)), ("reedel, 25. detsembril kell 16:00 ava Mail", date(12, 25, 16)), ("5. mail kell 9 ava Mail", date(5, 5, 9, year: 2027)),
+        ("kell 9 5. jaanuaril ava Mail", date(1, 5, 9, year: 2027)), ("ava Mail 24. veebruari hommikul", date(2, 24, 9, year: 2027)), ("open Mail tomorrow at 12:00 AM", date(12, 23)),
+    ])
+    func aDayByItsMonth(text: String, date: Date) {
+        #expect(find(text)?.when == .once(date, timed: true), "\(text)")
+        #expect(["open Mail", "ava Mail"].contains(find(text)?.rest), "\(text)")
+    }
+
+    /// One that was just over, one that doesn't exist, and a weekday that is another.
+    @Test(arguments: [
+        "open Mail on 20 December at nine", "open Mail on 31 February at nine", "open Mail on Monday, 25 December at nine", "open the 5 May report", "open Mail on 5 January to 10 January",
+        "ava Mail 20. detsembril kell üheksa", "ava Mail esmaspäeval, 25. detsembril kell üheksa", "every 5 January at nine open Mail", "open Mail last January", "open Mail in January",
+    ])
+    func whatIsNoDayAhead(text: String) { #expect(find(text) == nil, "\(text): \(String(describing: find(text)))") }
+
+    /// How often, in the words people use for it.
+    @Test(arguments: [
+        ("iga 30 minuti järel", 30), ("iga kahe tunni tagant", 120), ("iga poole tunni tagant", 30), ("iga tunni järel", 60), ("iga tunni aja tagant", 60), ("iga pooleteise tunni järel", 90),
+        ("iga veerand tunni tagant", 15), ("iga kahe ja poole tunni järel", 150), ("iga kahekümne viie minuti järel", 25), ("iga pooltund", 30), ("iga pool tundi", 30), ("iga kaks tundi", 120), ("iga tund", 60),
+        ("every half hour", 30), ("every half an hour", 30), ("every hour and a half", 90), ("every two and a half hours", 150), ("every twenty five minutes", 25), ("every quarter of an hour", 15), ("every 2 hours", 120),
+    ])
+    func howOften(text: String, minutes: Int) {
+        #expect(find(text + " ava Mail")?.when == .every(.interval(minutes: minutes)), "\(text)")
+        #expect(find("open Mail " + text)?.rest == "open Mail", "\(text)")
+    }
+
+    @Test(arguments: ["iga kahe päeva tagant ava Mail", "iga paari tunni tagant ava Mail", "every couple of hours open Mail", "every other hour open Mail", "every few minutes open Mail", "iga teise tunni järel ava Mail"])
+    func howOftenItIsNotSure(text: String) { #expect(find(text) == nil, "\(text)") }
+
     /// Now is Friday, 25 December 2026, 10:00.
     @Test func nextFridayOnAFridayIsAWeekLater() {
         let friday = Self.date(12, 25, 10)
@@ -221,12 +255,14 @@ import Testing
     @Test func whatIsLeftMaySayMoreAboutWhen() {
         for left in ["send the report this evening", "send the report in two weeks", "do my report every other", "send it weekly", "send the report on january 5", "send it on the 5th",
                      "do my report every second", "open mail today", "send the report friday", "clean up once a week", "turn it off on friday night",
-                     "saada aruanne täna", "tee aruanne igal teisel", "saada aruanne reedel", "ava mail pärast lõunat", "saada see hommikul", "saada aruanne jaanuaril"] {
+                     "saada aruanne täna", "tee aruanne igal teisel", "saada aruanne reedel", "ava mail pärast lõunat", "saada see hommikul", "saada aruanne jaanuaril", "call mum in a bit", "change the tyres in spring", "renew it next summer", "call mum half six", "call mum six ish", "call mum sixish",
+                     "pay the rent on the fifth", "maksa arve viiendal", "mine jaama viieks", "mine poole viieks", "helista viie paiku", "vaheta rehvid kevadel", "osta kinke vana-aastaõhtul"] {
             #expect(SpokenTime.saysMore(left.split(separator: " ").map(String.init)), "\(left)")
         }
         for left in ["send the friday report", "do my weekly report", "play my morning playlist", "play music for 20 minutes", "start the 25 minute timer", "open the evening news", "open mail",
                      "send this", "open the january report", "search in mail", "reply to every email", "open the draft in mail", "archive the last 30 days",
-                     "tee nädala aruanne", "ava reede aruanne", "saada see", "ava kahe kuu aruanne", "mängi muusikat 20 minutit"] {
+                     "tee nädala aruanne", "ava reede aruanne", "saada see", "ava kahe kuu aruanne", "mängi muusikat 20 minutit", "open the spring collection", "open it in a second window", "open the fifth chapter", "rendi auto kaheks päevaks", "mine teisel korrusel",
+                     "eat half a cake", "publish the polish version"] {
             #expect(!SpokenTime.saysMore(left.split(separator: " ").map(String.init)), "\(left)")
         }
     }

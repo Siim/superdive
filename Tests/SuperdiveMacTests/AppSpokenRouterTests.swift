@@ -87,6 +87,10 @@ private final class FakeHost: SpokenRouterHost {
         calls.append("skipSchedule")
         scheduleStarts = false
     }
+    func putOffSchedule(_ words: String) {
+        calls.append("putOffSchedule \(words)")
+        scheduleStarts = false
+    }
 
     func stopTask() { calls.append("stopTask") }
     func pauseTask() { calls.append("pauseTask") }
@@ -276,13 +280,20 @@ private func until(_ condition: () async -> Bool) async {
 
     /// No task runs yet, so there is nothing to stop but the schedule: at once, in every mode, with a Jev key and without.
     @Test func stopAndNoSkipAScheduleThatCountsDown() async {
-        let words = ["Stop.", "Cancel", "Wait", "No.", "Not now.", "Skip", "Superdive, stop", "peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele"]
+        let words = ["Stop.", "Cancel", "No.", "Skip", "Superdive, stop", "Don't do that.", "peata", "tühista", "ei", "Ei, ära tee.", "jäta vahele"]
+        let later = ["Wait", "Not now.", "Not right now.", "oota", "mitte praegu", "Superdive, not now", "Not now, in an hour."]
         for mode in [VoiceMode.openMic, .wakePhrase, .pushToTalk] {
             for word in words {
                 host.scheduleStarts = true
                 host.calls = []
                 await say(word, mode: mode)
                 #expect(host.calls.contains("skipSchedule") && host.calls.contains("addressed"), "\(word) in \(mode)")
+            }
+            for word in later {
+                host.scheduleStarts = true
+                host.calls = []
+                await say(word, mode: mode)
+                #expect(host.calls.contains("putOffSchedule \(word)") && !host.calls.contains("skipSchedule"), "\(word) in \(mode)")
             }
         }
         #expect(host.runs.isEmpty)
