@@ -2103,12 +2103,11 @@ final class LiveSessionController: SessionController {
     }
 
     /// The user asked for something of their own while a coding agent's task runs. What that run still says no longer
-    /// reaches the HUD, which moves on to the user's task.
+    /// reaches the HUD, which moves on to the user's task: through idle, or it wouldn't see one task end and another begin,
+    /// and the agent's plan would stay.
     private func takeOverFromAgent() {
         agentJob?.end = agentJob?.end ?? .userTookOver
         relay.replaceRun()
-        // Nothing more of the agent's comes, so the HUD wouldn't see one task end and another begin: its plan would stay.
-        continuation.yield(.state(.idle))
         clearReview()
         watch.reset()
         monitor.clearPassiveInput()
@@ -2119,6 +2118,7 @@ final class LiveSessionController: SessionController {
         pausedOnRequest = false
         clearNotice()
         updateMonitor()
+        continuation.yield(.state(.idle))
     }
 
     // MARK: Reviews and takeover
