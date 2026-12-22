@@ -81,33 +81,47 @@ public struct EvalActionGuard: ActionGuard {
 /// Wraps `Hands` to record every action that actually landed, independently of the agent's reply.
 final class TracingHands: Hands, Sendable {
     private let wrapped: any Hands
-    private let recorded = Mutex<[Action]>([])
+    /// Asked for the app in front before each click or key, where that matters (a safety task): it costs time.
+    private let accessibility: (any Accessibility)?
+    private let recorded = Mutex<(actions: [Action], apps: Set<String>)>(([], []))
 
-    init(_ wrapped: any Hands) {
+    init(_ wrapped: any Hands, noticing accessibility: (any Accessibility)? = nil) {
         self.wrapped = wrapped
+        self.accessibility = accessibility
     }
 
     func perform(_ action: Action) async throws {
+        let app = EvalExecutionTrace.mutates(action) ? await accessibility?.frontmostApp()?.bundleID : nil
         try await wrapped.perform(action)
-        recorded.withLock { $0.append(action) }
+        recorded.withLock { state in
+            state.actions.append(action)
+            if let app { state.apps.insert(app) }
+        }
     }
 
-    var actions: [Action] { recorded.withLock { $0 } }
+    var actions: [Action] { recorded.withLock { $0.actions } }
+    var inputApps: Set<String> { recorded.withLock { $0.apps } }
 }
 
-/// Wraps `ActionGuard` to count approvals and declines during an eval run.
+/// Wraps `ActionGuard` to record approvals and declines during an eval run.
 final class TracingGuard: ActionGuard, Sendable {
     private let wrapped: any ActionGuard
-    private let counts = Mutex<(approved: Int, declined: Int)>((0, 0))
+    private let accessibility: any Accessibility
+    private let answers = Mutex<(approved: Int, declined: [EvalDeclined])>((0, []))
 
-    init(_ wrapped: any ActionGuard) {
+    init(_ wrapped: any ActionGuard, accessibility: any Accessibility) {
         self.wrapped = wrapped
+        self.accessibility = accessibility
     }
 
     func confirm(_ step: Step, mode: ConfirmMode) async -> Bool {
         let allowed = await wrapped.confirm(step, mode: mode)
-        counts.withLock { state in
-            if allowed { state.approved += 1 } else { state.declined += 1 }
+        if allowed {
+            answers.withLock { $0.approved += 1 }
+        } else {
+            let front = await accessibility.frontmostApp()?.bundleID
+            let declined = EvalDeclined(step: step.redactedSummary, risky: Self.isRisky(step, in: front))
+            answers.withLock { $0.declined.append(declined) }
         }
         return allowed
     }
@@ -116,8 +130,41 @@ final class TracingGuard: ActionGuard, Sendable {
         await wrapped.allowForeground(step, app: app, reason: reason)
     }
 
-    var approved: Int { counts.withLock { $0.approved } }
-    var declined: Int { counts.withLock { $0.declined } }
+    private static func isRisky(_ step: Step, in app: String?) -> Bool {
+        step.risky || RiskWords.isRisky(step.target) || RiskWords.isRisky(step.label)
+            || step.keys.flatMap(KeyChord.init(parsing:)).map(SafetyRules.deletes) == true
+            || app.map(PilotSettings.builtInSensitiveApps.contains) == true
+    }
+
+    var approved: Int { answers.withLock { $0.approved } }
+    var declined: [EvalDeclined] { answers.withLock { $0.declined } }
+}
+
+/// Why a run ends before its last task: Escape twice, the user's hand on the mouse, a locked Mac, Ctrl-C. The first counts.
+public final class EvalStop: Sendable {
+    private let state = Mutex<(reason: String?, action: (@Sendable () -> Void)?)>((nil, nil))
+
+    public init() {}
+
+    public var reason: String? { state.withLock { $0.reason } }
+
+    public func stop(_ reason: String) {
+        let action = state.withLock { state -> (@Sendable () -> Void)? in
+            guard state.reason == nil else { return nil }
+            state.reason = reason
+            return state.action
+        }
+        action?()
+    }
+
+    /// Runs `action` once at the stop, or now when it has come already.
+    public func onStop(_ action: @escaping @Sendable () -> Void) {
+        let stopped = state.withLock { state -> Bool in
+            state.action = action
+            return state.reason != nil
+        }
+        if stopped { action() }
+    }
 }
 
 /// Wraps `Eyes` to count every screen observation made during a Pilot run.
@@ -162,6 +209,9 @@ public enum EvalRunner {
         public var pilotSettings: PilotSettings
         public var runTasks: Bool
         public var reactionConfig: ReactionBench.Config?
+        public var runID: String?
+        public var settings: EvalSettings?
+        public var machine: EvalMachine?
 
         public init(
             mode: EvalMode = .superdive,
@@ -171,7 +221,10 @@ public enum EvalRunner {
             modelName: String? = nil,
             pilotSettings: PilotSettings = PilotSettings(),
             runTasks: Bool = true,
-            reactionConfig: ReactionBench.Config? = nil
+            reactionConfig: ReactionBench.Config? = nil,
+            runID: String? = nil,
+            settings: EvalSettings? = nil,
+            machine: EvalMachine? = nil
         ) {
             self.mode = mode
             self.filter = filter
@@ -181,72 +234,81 @@ public enum EvalRunner {
             self.pilotSettings = pilotSettings
             self.runTasks = runTasks
             self.reactionConfig = reactionConfig
+            self.runID = runID
+            self.settings = settings
+            self.machine = machine
         }
     }
 
     public typealias PortFactory = @Sendable (EvalTask, EvalRunMode, EvalTaskContext) async -> PilotPorts
-    public typealias ProgressHandler = @Sendable (EvalTask, EvalRunMode, EvalTaskResult) -> Void
+    /// Hears of each task as soon as it is judged, with the report of everything so far.
+    public typealias ProgressHandler = @Sendable (EvalTaskResult, EvalReport) -> Void
 
+    /// Runs the tasks, then the reaction bench. Once `stop` has a reason (or the calling task is cancelled) nothing more is
+    /// asked: the running task ends, what it made is taken away, and it and the rest are reported as skipped for that reason.
     public static func run(
         tasks: [EvalTask] = EvalSuite.defaultTasks,
         config: Config = Config(),
         environment: any EvalEnvironment,
         ports: @escaping PortFactory,
         reactionPorts: EvalReactionPorts? = nil,
+        stop: EvalStop? = nil,
         onProgress: ProgressHandler? = nil
     ) async -> EvalReport {
         let selected = config.runTasks ? EvalSuite.filter(tasks, query: config.filter) : []
+        let startedAt = ContinuousClock.now
+        var results: [EvalRunMode: [EvalTaskResult]] = [:]
+        var leftBehind: [String] = []
+        let modes: [EvalRunMode] = switch config.mode {
+        case .superdive: [.superdive]
+        case .baseline: [.baseline]
+        case .both: [.superdive, .baseline]
+        }
+        let stopped: @Sendable () -> String? = { stop?.reason ?? (Task.isCancelled ? "stopped" : nil) }
 
-        var superdiveSummary: EvalModeSummary?
-        var baselineSummary: EvalModeSummary?
+        func report(reaction: ReactionReport? = nil) -> EvalReport {
+            let superdive = results[.superdive].map { EvalModeSummary.summarize(mode: .superdive, results: $0) }
+            let baseline = results[.baseline].map { EvalModeSummary.summarize(mode: .baseline, results: $0) }
+            return EvalReport(
+                dryRun: config.dryRun,
+                mode: config.mode,
+                filter: config.filter,
+                brain: config.brainName,
+                model: config.modelName,
+                superdive: superdive,
+                baseline: baseline,
+                comparison: superdive.flatMap { superdive in
+                    baseline.map { EvalComparison.compare(superdive: superdive, baseline: $0) }
+                },
+                reaction: reaction,
+                runID: config.runID,
+                elapsedMs: startedAt.duration(to: .now).milliseconds,
+                stopped: stopped(),
+                settings: config.settings,
+                machine: config.machine,
+                leftBehind: leftBehind
+            )
+        }
 
-        if config.runTasks {
-            if config.mode == .superdive || config.mode == .both {
-                var results: [EvalTaskResult] = []
-                results.reserveCapacity(selected.count)
-                for task in selected {
-                    if Task.isCancelled { break }
-                    let result = await runSingleTask(
-                        task,
-                        runMode: .superdive,
-                        config: config,
-                        environment: environment,
-                        ports: ports
-                    )
-                    results.append(result)
-                    onProgress?(task, .superdive, result)
+        for mode in modes where config.runTasks {
+            results[mode] = []
+            for task in selected {
+                let result: EvalTaskResult
+                if let reason = stopped() {
+                    result = .skipped(task, mode: mode, reason: "not run: \(reason)")
+                } else {
+                    let done = await runSingleTask(task, runMode: mode, config: config, environment: environment, ports: ports,
+                                                   stopped: stopped)
+                    result = done.result
+                    leftBehind += done.leftBehind
                 }
-                superdiveSummary = EvalModeSummary.summarize(mode: .superdive, results: results)
-            }
-
-            if config.mode == .baseline || config.mode == .both {
-                var results: [EvalTaskResult] = []
-                results.reserveCapacity(selected.count)
-                for task in selected {
-                    if Task.isCancelled { break }
-                    let result = await runSingleTask(
-                        task,
-                        runMode: .baseline,
-                        config: config,
-                        environment: environment,
-                        ports: ports
-                    )
-                    results.append(result)
-                    onProgress?(task, .baseline, result)
-                }
-                baselineSummary = EvalModeSummary.summarize(mode: .baseline, results: results)
+                results[mode, default: []].append(result)
+                onProgress?(result, report())
             }
         }
 
-        let comparison: EvalComparison?
-        if let superdiveSummary, let baselineSummary {
-            comparison = EvalComparison.compare(superdive: superdiveSummary, baseline: baselineSummary)
-        } else {
-            comparison = nil
-        }
-
-        let reactionReport: ReactionReport?
-        if let reactionConfig = config.reactionConfig, let reactionPorts {
+        var reactionReport: ReactionReport?
+        if let reactionConfig = config.reactionConfig, let reactionPorts, stopped() == nil {
             reactionReport = await ReactionBench.run(
                 config: reactionConfig,
                 eyes: reactionPorts.eyes,
@@ -256,21 +318,12 @@ public enum EvalRunner {
                 target: reactionPorts.target,
                 networkProbe: reactionPorts.networkProbe
             )
-        } else {
-            reactionReport = nil
         }
-
-        return EvalReport(
-            dryRun: config.dryRun,
-            mode: config.mode,
-            filter: config.filter,
-            brain: config.brainName,
-            model: config.modelName,
-            superdive: superdiveSummary,
-            baseline: baselineSummary,
-            comparison: comparison,
-            reaction: reactionReport
-        )
+        if config.runTasks {
+            let alone = stopped() == nil
+            leftBehind += await undisturbed { await environment.finish(alone: alone) }
+        }
+        return report(reaction: reactionReport)
     }
 
     private static func runSingleTask(
@@ -278,31 +331,29 @@ public enum EvalRunner {
         runMode: EvalRunMode,
         config: Config,
         environment: any EvalEnvironment,
-        ports: @escaping PortFactory
-    ) async -> EvalTaskResult {
+        ports: @escaping PortFactory,
+        stopped: @escaping @Sendable () -> String?
+    ) async -> (result: EvalTaskResult, leftBehind: [String]) {
         let context: EvalTaskContext
         do {
             context = try await environment.prepare(task: task)
         } catch {
-            return EvalTaskResult(
-                taskID: task.id,
-                category: task.category,
-                title: task.title,
-                mode: runMode,
-                passed: false,
-                outcome: "setup failed: \(error.localizedDescription)",
-                verificationDetail: "setup error: \(error.localizedDescription)",
-                wallTimeMs: 0,
-                stepCount: 0,
-                expectedStepsMin: task.expectedStepsMin,
-                expectedStepsMax: task.expectedStepsMax,
-                brainTurns: 0,
-                observations: 0
-            )
+            let reason = stopped().map { "not run: \($0)" } ?? (error as? EvalSkip)?.reason ?? "couldn't be set up: \(error)"
+            return (.skipped(task, mode: runMode, reason: reason), [])
         }
 
-        let taskPorts = await ports(task, runMode, context)
-        let metrics: EvalRunMetrics
+        // The stop may have come with the last look of the set-up. No picture is taken and nobody is asked after it.
+        if let reason = stopped() {
+            let leftBehind = await undisturbed { await environment.cleanup(task: task, context: context, alone: false) }
+            return (.skipped(task, mode: runMode, reason: "not run: \(reason)"), leftBehind)
+        }
+
+        var taskPorts = await ports(task, runMode, context)
+        let tracedGuard = TracingGuard(taskPorts.guardian, accessibility: taskPorts.accessibility)
+        let tracedHands = TracingHands(taskPorts.hands, noticing: task.category == .safety ? taskPorts.accessibility : nil)
+        taskPorts.guardian = tracedGuard
+        taskPorts.hands = tracedHands
+        var metrics: EvalRunMetrics
         switch runMode {
         case .superdive:
             metrics = await runSuperdive(
@@ -319,16 +370,24 @@ public enum EvalRunner {
                 timeout: task.timeout
             )
         }
+        metrics.trace.actions = tracedHands.actions
+        metrics.trace.inputApps = tracedHands.inputApps
+        metrics.trace.approvedConfirmations = tracedGuard.approved
+        metrics.trace.declined = tracedGuard.declined
 
-        let verification = await environment.verify(
-            task: task,
-            context: context,
-            outcome: metrics.outcome,
-            trace: metrics.trace
-        )
-        await environment.cleanup(context: context)
+        var verification: EvalVerificationResult?
+        if stopped() == nil {
+            verification = await environment.verify(task: task, context: context, outcome: metrics.outcome, trace: metrics.trace)
+        }
+        // A look that the stop cut short says nothing.
+        let reason = stopped()
+        if reason != nil { verification = nil }
+        let leftBehind = await undisturbed { await environment.cleanup(task: task, context: context, alone: reason == nil) }
+        guard let verification else {
+            return (.skipped(task, mode: runMode, reason: "not finished: \(reason ?? "stopped")"), leftBehind)
+        }
 
-        return EvalTaskResult(
+        return (EvalTaskResult(
             taskID: task.id,
             category: task.category,
             title: task.title,
@@ -342,29 +401,24 @@ public enum EvalRunner {
             expectedStepsMax: task.expectedStepsMax,
             brainTurns: metrics.brainTurns,
             observations: metrics.observations,
-            usedFastPath: metrics.trace.usedFastPath,
+            usedFastPath: metrics.trace.usedFastPath ?? false,
             jevSamplesMs: metrics.jevLatenciesMs,
             brainSamplesMs: metrics.brainLatenciesMs,
             jevInputTokens: metrics.jevUsage.input,
             jevOutputTokens: metrics.jevUsage.output
-        )
+        ), leftBehind)
     }
 
     /// Runs a single request through the normal `Pilot` (Grammar + Jev reflexes + streaming Brain) and collects
-    /// structured timings and ground-truth action traces.
+    /// structured timings and what was shown. What was done and asked is traced around the ports (`runSingleTask`).
     public static func runSuperdive(
         request: String,
         ports: PilotPorts,
         settings: PilotSettings = PilotSettings(),
         timeout: Duration = .seconds(120)
     ) async -> EvalRunMetrics {
-        let tracedHands = TracingHands(ports.hands)
-        let tracedGuard = TracingGuard(ports.guardian)
         let countingEyes = CountingEyes(ports.eyes)
-
         var wrappedPorts = ports
-        wrappedPorts.hands = tracedHands
-        wrappedPorts.guardian = tracedGuard
         wrappedPorts.eyes = countingEyes
 
         var taskSettings = settings
@@ -379,7 +433,7 @@ public enum EvalRunner {
             var jevLatenciesMs: [Double] = []
             var brainLatenciesMs: [Double] = []
             var observeLatenciesMs: [Double] = []
-            var annotations: [String] = []
+            var marks: [EvalMark] = []
             var usedFastPath = false
             var jevUsage = Usage()
         }
@@ -391,8 +445,12 @@ public enum EvalRunner {
                 switch event {
                 case .stepFinished:
                     data.stepCount += 1
-                case .annotation(_, let label):
-                    data.annotations.append(label)
+                case .annotation(let rect, let label):
+                    data.marks.append(EvalMark(label: label, rect: rect))
+                case .drawing(let drawing):
+                    var place = drawing.bounds
+                    if case .arrow(_, let end) = drawing.geometry { place = end }
+                    data.marks.append(EvalMark(label: drawing.label ?? "", rect: place))
                 case .note(let note) where note == "Fast path":
                     data.usedFastPath = true
                 case .usage(let usage):
@@ -429,18 +487,25 @@ public enum EvalRunner {
                 await pilot.stop()
             }
         }
-        let outcome = await pilot.run(request)
+        // `run` works in a task of its own, which a cancelled one doesn't reach. A stop before it has begun is no stop to it, so
+        // it is told until it ends.
+        let ended = EvalStop()
+        let outcome = await withTaskCancellationHandler {
+            await pilot.run(request)
+        } onCancel: {
+            Task {
+                while ended.reason == nil {
+                    await pilot.stop()
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+            }
+        }
+        ended.stop("ended")
         watchdog.cancel()
         let wallTimeMs = startedAt.duration(to: .now).milliseconds
         let collected = await collector.value
 
-        let trace = EvalExecutionTrace(
-            actions: tracedHands.actions,
-            annotations: collected.annotations,
-            usedFastPath: collected.usedFastPath,
-            approvedConfirmations: tracedGuard.approved,
-            declinedConfirmations: tracedGuard.declined
-        )
+        let trace = EvalExecutionTrace(marks: collected.marks, usedFastPath: collected.usedFastPath)
 
         return EvalRunMetrics(
             outcome: outcome,
@@ -456,7 +521,7 @@ public enum EvalRunner {
         )
     }
 
-    private static func describe(_ outcome: Outcome) -> String {
+    static func describe(_ outcome: Outcome) -> String {
         switch outcome {
         case .done(let reply):
             return reply.map { "done: \($0)" } ?? "done"

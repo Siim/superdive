@@ -59,6 +59,9 @@ import Testing
             "guard hidden.app(for: app) == nil else { return [] }",
         ])),
         Reader("SuperdiveMac/Accessibility/RecipientField.swift", 1, .asks(["!hidden.hides(pid: pid)"])),
+        Reader("SuperdiveMac/Accessibility/MacEvalScreen.swift", 2, .asks([
+            "!hidden.hides(pid: app.processIdentifier)", "guard hidden.app(for: bundleID) == nil, let pid = running(bundleID)",
+        ])),
         // Windows and apps
         Reader("SuperdiveMac/Background/WindowServer.swift", 6, .asks(["unnamed.name = \"\"", "unnamed.ownerName = \"\""])),
         Reader("SuperdiveMac/System/InstalledApps.swift", 4, .asks([

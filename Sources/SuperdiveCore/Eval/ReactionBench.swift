@@ -73,8 +73,12 @@ public struct ReactionSample: Sendable, Equatable, Codable {
 /// Aggregated statistics for the live reaction-time benchmark, recording Jev and network p50 separately.
 public struct ReactionReport: Sendable, Equatable, Codable {
     public static let defaultTargetP50Ms: Double = 450.0
+    /// The middle time says little when it is that of the lucky clicks: 9 of 10 must land.
+    public static let requiredHitRate: Double = 0.9
 
     public var targetP50Ms: Double
+    /// How many clicks were to be made. A run that was stopped has fewer `samples`, and doesn't meet the goal.
+    public var askedSamples: Int
     public var samples: [ReactionSample]
     public var networkProbeMs: [Double]
     public var totalP50Ms: Double
@@ -96,6 +100,7 @@ public struct ReactionReport: Sendable, Equatable, Codable {
 
     public init(
         targetP50Ms: Double = defaultTargetP50Ms,
+        askedSamples: Int? = nil,
         samples: [ReactionSample],
         networkProbeMs: [Double],
         totalP50Ms: Double,
@@ -116,6 +121,7 @@ public struct ReactionReport: Sendable, Equatable, Codable {
         meetsTarget: Bool
     ) {
         self.targetP50Ms = targetP50Ms
+        self.askedSamples = askedSamples ?? samples.count
         self.samples = samples
         self.networkProbeMs = networkProbeMs
         self.totalP50Ms = totalP50Ms
@@ -136,11 +142,13 @@ public struct ReactionReport: Sendable, Equatable, Codable {
         self.meetsTarget = meetsTarget
     }
 
-    /// Computes stage-by-stage p50/p95, separate Jev & network p50/p95, hit rate, and whether p50 < `targetP50Ms`.
+    /// Computes stage-by-stage p50/p95, separate Jev & network p50/p95, hit rate, and whether p50 < `targetP50Ms` with
+    /// enough of the clicks landed (`requiredHitRate`).
     public static func summarize(
         samples: [ReactionSample],
         networkProbes: [Double] = [],
-        targetP50Ms: Double = defaultTargetP50Ms
+        targetP50Ms: Double = defaultTargetP50Ms,
+        asked: Int? = nil
     ) -> ReactionReport {
         let landed = samples.filter(\.hitTarget)
         let timed = landed.isEmpty ? samples.filter(\.targetFound) : landed
@@ -162,10 +170,12 @@ public struct ReactionReport: Sendable, Equatable, Codable {
         let clickP95 = EvalStats.percentile(landed.map(\.clickMs), 0.95)
 
         let hitRate = samples.isEmpty ? 0 : Double(landed.count) / Double(samples.count)
-        let meetsTarget = !landed.isEmpty && hitRate >= 0.5 && totalP50 < targetP50Ms
+        let meetsTarget = !landed.isEmpty && samples.count >= asked ?? samples.count && hitRate >= requiredHitRate
+            && totalP50 < targetP50Ms
 
         return ReactionReport(
             targetP50Ms: targetP50Ms,
+            askedSamples: asked,
             samples: samples,
             networkProbeMs: allNetwork,
             totalP50Ms: totalP50,
@@ -253,7 +263,8 @@ public enum ReactionBench {
         return ReactionReport.summarize(
             samples: samples,
             networkProbes: networkProbes,
-            targetP50Ms: config.targetP50Ms
+            targetP50Ms: config.targetP50Ms,
+            asked: config.samples
         )
     }
 
