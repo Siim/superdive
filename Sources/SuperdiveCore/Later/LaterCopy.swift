@@ -283,12 +283,18 @@ public struct LaterCopy: Sendable {
                        "macOS ei luba Superdive'il allalaadimiste kausta näha. Luba see: System Settings › Privacy & Security › Files and Folders.")
         case .appHidden:
             return pick("Stopped watching: that app is hidden from Superdive now.", "Jälgimine lõppes: see rakendus on nüüd Superdive'i eest peidetud.")
+        case .appSensitive:
+            return pick("Stopped watching \(place): it is on the list of sensitive apps now.", "Jälgimine lõppes (\(place)): see on nüüd tundlike rakenduste nimekirjas.")
         case .expired:
-            let hours = max(1, Int((watch.until.timeIntervalSince(watch.startedAt) / 3600).rounded()))
-            return pick("Stopped watching \(place) after \(self.hours(hours)). It hasn't happened: \(echoed(watch.condition)).",
-                        "Jälgimine lõppes (\(place), \(self.hours(hours))). Seda ei juhtunud: \(echoed(watch.condition)).")
+            return pick("Stopped watching \(place) after \(lasted(watch)). It hasn't happened: \(echoed(watch.condition)).",
+                        "Jälgimine lõppes (\(place), \(lasted(watch))). Seda ei juhtunud: \(echoed(watch.condition)).")
+        case .unseen:
+            return pick("Stopped watching \(place) after \(lasted(watch)). Superdive couldn't look at the end, so it may have happened: \(echoed(watch.condition)).",
+                        "Jälgimine lõppes (\(place), \(lasted(watch))). Superdive ei saanud lõpus vaadata, seega võis see juhtuda: \(echoed(watch.condition)).")
         }
     }
+
+    private func lasted(_ watch: Watch) -> String { hours(max(1, Int((watch.until.timeIntervalSince(watch.startedAt) / 3600).rounded()))) }
 
     public func watchNews(_ watch: Watch, _ news: WatchNews) -> String {
         let place = place(watch.place)

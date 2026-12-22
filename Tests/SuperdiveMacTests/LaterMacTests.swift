@@ -92,6 +92,20 @@ enum LaterFrames {
         await eyes.stop()
     }
 
+    /// Put on the Always ask list while it is watched: no picture is taken any more, and the watch ends.
+    @Test func makingTheAppSensitiveEndsTheWatch() async throws {
+        let source = FakeWindowSource(), list = Mutex<[String]>([])
+        let window = WindowEyes(target: target, source: source, minimized: { false }, settle: SettleConfig()), app = target.app
+        let eyes = WindowWatchEyes(eyes: window, exists: { true }, isSensitive: { WatchWindowPicker.isSensitive(app, in: list.withLock { $0 }) })
+        _ = try await eyes.glance()
+        list.withLock { $0 = ["com.apple.calculator"] }
+        let shots = source.shots.load(ordering: .relaxed)
+        await #expect(throws: WatchBlind.appSensitive) { _ = try await eyes.glance() }
+        await #expect(throws: WatchBlind.appSensitive) { _ = try await eyes.look() }
+        #expect(source.shots.load(ordering: .relaxed) == shots)
+        await eyes.stop()
+    }
+
     @Test func whyAWindowCannotBeSeen() async throws {
         let source = FakeWindowSource(), minimized = MinimizedFlag()
         let eyes = eyes(source, minimized)

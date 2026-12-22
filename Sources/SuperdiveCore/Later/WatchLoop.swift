@@ -8,6 +8,8 @@ public enum WatchBlind: Error, Sendable, Equatable {
     case notAllowed
     /// The user hides the app from Superdive now (`HiddenApps`).
     case appHidden
+    /// The app is on the list of sensitive apps now.
+    case appSensitive
     case failed
 }
 
@@ -40,7 +42,11 @@ public enum WatchEnd: Sendable, Equatable {
     case closed
     case notAllowed
     case appHidden
+    case appSensitive
+    /// The time is up, and it hasn't happened.
     case expired
+    /// The time is up, but the last look failed: nobody knows whether it happened.
+    case unseen
 }
 
 /// Watches one window until what the user waits for has happened: a small picture every second and a half, the text in it
@@ -50,6 +56,11 @@ public struct WatchLoop: Sendable {
     /// Something is changing: looking again soon tells when it has settled.
     static let soon: Duration = .milliseconds(500)
     static let whileHidden: Duration = .seconds(5)
+    /// How many looks in a row may fail before a watch whose time is up says that it couldn't look. Wi-Fi takes a while to
+    /// come back after sleep.
+    static let lastTries = 4
+    /// And how many it takes at most then, whatever they show.
+    static let lastLooks = 6
 
     /// The probabilities that it happened and that it is stuck.
     public typealias Ask = @Sendable (WatchQuestion, Observation) async throws -> (isTrue: Double, isStuck: Double)
@@ -92,17 +103,26 @@ public struct WatchLoop: Sendable {
         var already = true
         let began = now()
         var wait = Self.every
-        /// The screen was locked: what happened meanwhile is looked at once before the time is up.
-        var owesLook = false
+        /// A look that was answered is still missing, and comes before the time is up: at the start (Superdive may have been
+        /// closed until now), after a locked screen, and when the model didn't answer.
+        var owesLook = true
+        var lateLooks = 0
 
         while !Task.isCancelled {
             if isLocked() {
                 owesLook = true
+                // Whatever failed before was before: it gets its tries again.
+                (failures, blinks) = (0, 0)
                 guard (try? await sleep(Self.whileHidden)) != nil else { break }
                 continue
             }
             if owesLook, !mustAsk { mustAsk = true }
-            if now() >= until, !owesLook { return .expired }
+            if now() >= until {
+                if !owesLook || failures + blinks >= Self.lastTries || lateLooks >= Self.lastLooks {
+                    return owesLook || blinks > 0 || isHidden ? .unseen : .expired
+                }
+                lateLooks += 1
+            }
             wait = Self.every
             do {
                 let grid = try await eyes.glance()
@@ -133,6 +153,7 @@ public struct WatchLoop: Sendable {
                                 pace.refused(news: isNews)
                             case .again:
                                 mustAsk = true
+                                owesLook = true
                                 wait = .milliseconds(Int(WatchVerdict.apart * 1000))
                             case .stuck:
                                 already = false
@@ -146,7 +167,7 @@ public struct WatchLoop: Sendable {
                         } catch {
                             // No network for a moment: the change still has to be asked about.
                             failures += 1
-                            owesLook = false
+                            owesLook = true
                             mustAsk = true
                             wait = .seconds(min(60, 3 << min(failures, 5)))
                             if failures == 4, !toldUnanswered {
@@ -159,12 +180,14 @@ public struct WatchLoop: Sendable {
             } catch is CancellationError {
                 break
             } catch let blind as WatchBlind {
-                owesLook = false
                 switch blind {
                 case .closed: return .closed
                 case .notAllowed: return .notAllowed
                 case .appHidden: return .appHidden
+                case .appSensitive: return .appSensitive
                 case .minimized:
+                    // Trying again shows nothing until the user opens it.
+                    owesLook = false
                     wait = Self.whileHidden
                     if !isHidden { await news(.hidden) }
                     isHidden = true
@@ -175,6 +198,7 @@ public struct WatchLoop: Sendable {
                     if blinks == 12 { await news(.hidden) }
                 }
             } catch {
+                blinks += 1
                 wait = Self.whileHidden
             }
             guard (try? await sleep(wait)) != nil else { break }

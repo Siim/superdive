@@ -12,7 +12,7 @@ extension AppModel {
         let watching = LaterActivity(keepsDisplayOn: false, reason: "Watching a window the user asked about")
 
         var ports = LaterPorts(
-            eyes: { WindowWatchEyes(target: $0, settings: settings.service) },
+            eyes: { WindowWatchEyes(target: $0, settings: settings.service, sensitiveApps: { await settings.pilot.sensitiveApps }) },
             ask: WatchLoop.asking { [weak live] in await live?.watchReflexes() },
             downloads: DownloadsFolder())
         ports.hold = { [weak live] in

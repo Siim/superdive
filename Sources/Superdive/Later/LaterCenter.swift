@@ -446,7 +446,7 @@ final class LaterCenter {
             case .downloads:
                 result = await DownloadsLoop(until: watch.until, folder: ports.downloads,
                                              waitsForAll: WatchRequest(condition: watch.condition).waitsForAllDownloads,
-                                             now: ports.now, sleep: ports.sleep).run(resumed: resumed)
+                                             now: ports.now, sleep: ports.sleep).run(since: resumed ? watch.startedAt : nil)
             case .window(let app, let bundleID, let pid, let windowID):
                 let target = TargetWindow(app: AppInfo(name: app, bundleID: bundleID, pid: pid), windowID: windowID)
                 let end = await WatchLoop(question: WatchQuestion(condition: watch.condition), until: watch.until, eyes: ports.eyes(target), ask: ports.ask,
