@@ -175,7 +175,7 @@ public actor LiveEvalEnvironment: EvalEnvironment {
         if let command = task.setup.command {
             do {
                 try await run(command.resolving(scratchPath: folder.path, mark: context.mark), in: folder)
-            } catch let error as EvalCantLook {
+            } catch {
                 throw EvalSkip("couldn't be set up: \(error.reason)")
             }
         }

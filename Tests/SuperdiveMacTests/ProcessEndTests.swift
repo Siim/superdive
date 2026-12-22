@@ -61,7 +61,7 @@ private let canLook: Bool = {
     func quittingWhileTheSpeechModelLoadsIsNoCrash(_: Int) async {
         await #expect(processExitsWith: .exitCode(0)) {
             guard let model = englishModel else { exit(9) }
-            Task.detached { try await LocalStreamingSpeechSession(model: model).connect() }
+            Task.detached { try? await LocalStreamingSpeechSession(model: model).connect() }
             await ProcessEndTests.aMoment(within: 0...1.2)
             await ProcessEndTests.quit()
         }

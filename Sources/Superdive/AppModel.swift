@@ -285,7 +285,7 @@ final class AppModel {
     /// them once that one quits. Its sockets (coding agents, the phone) are taken too, which Settings says at each.
     private func waitForPlace() {
         later?.standBy()
-        place.whenFree { Task { @MainActor [weak self] in self?.gotPlace() } }
+        place.whenFree { [weak self] in Task { @MainActor [weak self] in self?.gotPlace() } }
         Task { [weak self] in
             // One that is just quitting (an update, Quit & Reopen) is no second copy.
             try? await Task.sleep(for: .seconds(2))
