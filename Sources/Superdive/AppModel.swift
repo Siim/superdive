@@ -78,6 +78,9 @@ final class AppModel {
     let localVisionState = LocalVisionUIState()
     @ObservationIgnored let localSpeechState = LocalSpeechUIState()
 
+    /// Automatic updates. Nil in the demo and outside an app bundle.
+    private(set) var updater: Updater?
+
     @ObservationIgnored let mlxManager = Services.sharedMLXManager
     @ObservationIgnored private(set) var hudController: HUDController?
     @ObservationIgnored private var overlayController: OverlayController?
@@ -225,9 +228,11 @@ final class AppModel {
         case "settings": showSettings()
         default: break
         }
+        // Just updated, by itself: the user may be in another app, so no window opens over it.
+        let update = options.demo ? nil : UpdateHandoff.take(from: .standard, version: Updater.version, now: .now)
         if let demo = session as? DemoSessionController {
             demo.start()
-        } else if options.show == nil, options.run == nil {
+        } else if options.show == nil, options.run == nil, update == nil {
             let visionReady = StartupVisionPromptPolicy.isVisionReady(
                 settings: settings.service.localVision,
                 installedModelIDs: localVisionState.installedModelIDs,
@@ -249,10 +254,44 @@ final class AppModel {
             }
         }
         if let request = options.run { session.submit(request, origin: .cli) }
+        startUpdates(after: update)
+    }
+
+    // MARK: Updates
+
+    private func startUpdates(after note: UpdateHandoff?) {
+        guard !options.demo else { return }
+        if let note {
+            if note.sessionOpen { hud.openSession(minimized: note.minimized) }
+            if note.micOpen, hud.openMic, !session.micLive { hud.toggleListening() }
+            (session as? LiveSessionController)?.tell(UpdateCopy.updated(to: note.version))
+        }
+        updater = Updater(quiet: options.updateQuiet ?? UpdateClock.defaultQuiet) { [weak self] in
+            self?.updateMoment ?? UpdateMoment()
+        } willRelaunch: { [weak self] version in
+            guard let self else { return }
+            UpdateHandoff(version: version, sessionOpen: self.hud.sessionOpen, minimized: self.hud.minimized,
+                          micOpen: self.session.micStaysOpen && self.session.micLive, savedAt: .now).save(to: .standard)
+        }
+    }
+
+    private var updateMoment: UpdateMoment {
+        UpdateMoment(
+            hasTask: session.hasTask || hud.isTaskActive,
+            hearing: session.isDictating || session.micStreaming || session.checkingSentences
+                || !session.partialTranscript.isEmpty || (session.micLive && !session.micStaysOpen),
+            composing: hud.isComposing,
+            speaking: session.isSpeakingReply,
+            downloading: visionBatchTask != nil || !localVisionState.activeDownloadOrder.isEmpty || localSpeechState.isDownloadingAny,
+            windowOpen: settingsWindow?.isVisible == true || setupWindow?.isVisible == true,
+            tasksStarted: session.tasksStarted,
+            idleSeconds: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!)
+        )
     }
 
     /// Shuts down any live engine and warm Brain subprocesses as the app quits.
     func shutdown() {
+        updater?.stop()
         voiceTestTask?.cancel()
         voiceTestTask = nil
         visionBatchTask?.cancel()
@@ -1078,7 +1117,8 @@ final class AppModel {
                                     onWarmUpVision: { [weak self] in self?.warmUpLocalVisionModels() },
                                     onDetectOllama: { [weak self] in self?.detectOllamaModels() },
                                     onOpenVisionDownloadAssistant: { [weak self] in self?.showVisionModelPrompt() },
-                                    speechState: localSpeechState)
+                                    speechState: localSpeechState,
+                                    updater: updater)
             settingsWindow = makeWindow(title: "Superdive Settings", content: view, size: CGSize(width: 520, height: 700),
                                         autosave: "SuperdiveSettings")
             // SwiftUI's onDisappear isn't reliable for a kept-alive window: end any recording on close.

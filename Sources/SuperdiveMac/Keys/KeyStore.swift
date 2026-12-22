@@ -50,9 +50,12 @@ public struct ResolvedKey: Sendable, Equatable, CustomStringConvertible, CustomD
 /// `~/.config/superdive/dev.env` and the older `~/.config/skyclone/dev.env` (`KEY=VALUE` lines).
 /// `save` and `delete` change only the Keychain.
 public struct KeyStore: Sendable {
-    public static let service = "com.haugas.superdive"
+    public static let service = copyID ?? "com.haugas.superdive"
     /// Read only, so keys saved before the rename keep working.
-    public static let legacyService = "com.haugas.skyclone"
+    public static let legacyService = copyID.map { "\($0).legacy" } ?? "com.haugas.skyclone"
+    /// A copy of the app under its own bundle ID (scripts/test-update.sh makes one) keeps its own keys: reading the
+    /// app's would make macOS ask the user for them.
+    private static let copyID = Bundle.main.bundleIdentifier.flatMap { $0.hasPrefix("com.haugas.superdive.") ? $0 : nil }
     public static var defaultDevFile: URL { home.appending(path: ".config/superdive/dev.env") }
     public static var legacyDevFile: URL { home.appending(path: ".config/skyclone/dev.env") }
     private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }

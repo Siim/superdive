@@ -1682,6 +1682,9 @@ final class LiveSessionController: SessionController {
         endReview()
     }
 
+    /// A short message from outside the session (an update just installed), shown the same way.
+    func tell(_ message: String) { show(message) }
+
     /// Shows `message` on the HUD for `duration` seconds, and announces it.
     private func show(_ message: String, for duration: Duration = noticeDuration) {
         notice = message

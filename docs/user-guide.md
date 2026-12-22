@@ -258,8 +258,19 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | On-screen text | Text colour, background and size for replies, callouts and floating subtitles (WCAG AA 4.5:1 contrast checked; also adjustable by voice in English or Estonian) |
 | Shortcuts | Talk and Type |
 | Dock | Show in Dock (off by default) |
+| Updates | The version you have and what's new in it; **Look for new versions** and **Install them automatically** (both on by default, see [Updates](#updates)); **Check for Updates…** |
 | Advanced thresholds | How sure Jev must be before acting, the step budget (100), the time limit (600 s), the number of re-plans (5) and Brain turns (20) |
 | Debug strip | Shows each decision's observe, Jev and act times, the Brain's wait for its first step, and the task's Jev tokens |
+
+### Updates
+
+Once a day, Superdive asks GitHub whether there is a new version. A new one downloads in the background and waits for a quiet moment: nothing running, no window of Superdive's open, nothing being said or typed, and the mouse and keyboard untouched for five minutes. Then Superdive closes, installs it and opens again as you left it, with the session panel and the open mic as they were. Your permissions, keys and settings stay.
+
+- **Don't want to wait?** Choose **Update to … and Reopen** in the menu bar. It only waits for a running task to finish.
+- **Prefer to be asked?** Turn off **Install them automatically** in Settings › Updates. The menu bar then says when a new version is available, and nothing is downloaded until you choose it.
+- **Prefer to do it yourself?** Turn off **Look for new versions**. **Check for Updates…** in the menu bar still works.
+
+Every update must carry two signatures, Superdive's own update key and Apple's Developer ID, and the list of versions is signed too. Anything else is refused. Versions before 0.3.0 can't update themselves: download the new one once from the [latest release](https://github.com/Siim/superdive/releases/latest).
 
 ## What Superdive is sensing
 

@@ -19,6 +19,8 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
         // On-device streaming speech recognition (Zipformer transducer models — Kroko, TalTech ET/EN, Vosk).
         .package(url: "https://github.com/k2-fsa/sherpa-onnx", exact: "1.13.7"),
+        // Automatic updates. scripts/bundle.sh embeds and signs Sparkle.framework.
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.0"),
     ],
     targets: [
         // Domain, Pilot engine, Jev client, Brain harnesses, Scribe codec. No AppKit or external deps.
@@ -39,12 +41,14 @@ let package = Package(
         ),
         // Menu bar app: HUD, overlay, settings, onboarding.
         .executableTarget(
-            name: "Superdive", dependencies: ["SuperdiveCore", "SuperdiveMac"],
+            name: "Superdive",
+            dependencies: ["SuperdiveCore", "SuperdiveMac", .product(name: "Sparkle", package: "Sparkle")],
             // The icon source is rendered into AppIcon.icns by scripts/bundle.sh, not loaded at runtime.
             exclude: ["Info.plist", "Superdive.entitlements", "Resources/AppIcon.svg"],
             swiftSettings: strict,
             linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
-                                           "-Xlinker", "Sources/Superdive/Info.plist"])]
+                                           "-Xlinker", "Sources/Superdive/Info.plist",
+                                           "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
         // Headless runner over the same Pilot: run, point, listen, bench, bgcheck, eval.
         .executableTarget(name: "superdive-cli", dependencies: ["SuperdiveCore", "SuperdiveMac"], swiftSettings: strict),

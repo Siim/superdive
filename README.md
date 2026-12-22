@@ -34,6 +34,8 @@ A blazing-fast, native macOS Liquid Glass approximation of OpenAI's Skydive — 
 2. Open `Superdive.dmg` and drag **Superdive** into **Applications**.
 3. Launch Superdive — the Liquid Glass setup assistant walks through Screen Recording and Accessibility permissions and lets you paste your keys into the Keychain.
 
+From then on it keeps itself up to date: new versions are signed, download in the background, and install only when nothing is running and you've been away for five minutes ([Updates](docs/user-guide.md#updates)).
+
 ---
 
 ## See It in Action
@@ -102,10 +104,11 @@ Requires macOS 26 or later on Apple silicon, and Xcode 27 (Swift 6.2 or later).
 swift build && swift test
 scripts/bundle.sh              # dist/Superdive.app, dist/superdive (CLI) and mlx.metallib
 scripts/bundle.sh --dmg        # signed dist/Superdive.dmg with drag-to-Applications layout
-scripts/bundle.sh --release    # signed, Apple-notarized & stapled dist/Superdive.dmg + .zip
+scripts/bundle.sh --release    # signed, Apple-notarized & stapled dist/Superdive.dmg + .zip, and the signed update feed
+scripts/test-update.sh         # proves automatic updates end to end on a test copy of the built app
 ```
 
-`bundle.sh` signs with your Developer ID when you have one, so macOS keeps Superdive's permissions across rebuilds; at launch Superdive asks for each missing one, Screen Recording first, then Accessibility. It also builds `mlx.metallib` (cached under `.build/mlx-metallib-cache/`) and places it inside the app, so the local MLX backend works without extra setup. Pass `--release` (or `--notarize --dmg`) with your `notarytool` keychain profile (`NOTARY_PROFILE`, default `superscribe-notarize-2`) to produce a Gatekeeper-verified, notarized and stapled `dist/Superdive.dmg`.
+`bundle.sh` signs with your Developer ID when you have one, so macOS keeps Superdive's permissions across rebuilds; at launch Superdive asks for each missing one, Screen Recording first, then Accessibility. It also builds `mlx.metallib` (cached under `.build/mlx-metallib-cache/`) and places it inside the app, so the local MLX backend works without extra setup. Pass `--release` (or `--notarize --dmg`) with your `notarytool` keychain profile (`SUPERDIVE_NOTARY_PROFILE`, default `superscribe-notarize-2`) to produce a Gatekeeper-verified, notarized and stapled `dist/Superdive.dmg`.
 
 Keys are never stored in this repository. Paste them in Superdive's Setup window or Settings (saved in the Keychain, where the CLI reads them too), or set `JEV_API_KEY`, `ELEVENLABS_API_KEY` and, only for the Groq backend, `GROQ_API_KEY`, or put them in `~/.config/superdive/dev.env`. Keys saved under the old Skyclone names (`com.haugas.skyclone`, `~/.config/skyclone/dev.env`) still work. The first time the CLI reads a key the app saved, macOS asks whether it may; choose Always Allow. An ad-hoc signed build asks again after each rebuild.
 
@@ -131,3 +134,7 @@ superdive eval --dry-run                               # the 26-task macOS eval 
 ## How it's built
 
 The spec is in [issue #1](https://github.com/Siim/superdive/issues/1). The engine (`SuperdiveCore`) depends only on ports (Eyes, Accessibility, Reflexes, Brain, Hands, Guard). It is tested through one seam with scripted fakes; live checks run with `SUPERDIVE_LIVE=1`.
+
+## License
+
+[MIT](LICENSE). The licenses of the open-source software inside the app are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

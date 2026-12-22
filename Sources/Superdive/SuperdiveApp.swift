@@ -95,6 +95,9 @@ struct MenuContent: View {
             .keyboardShortcut(",")
         Button("Setup…") { app.showSetup() }
         Button(AppMenuItem.sendFeedback.title) { app.sendFeedback() }
+        if let updater = app.updater {
+            Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { updater.checkOrInstall() }
+        }
         Divider()
         Button(AppMenuItem.quit.title) { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")

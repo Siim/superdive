@@ -34,6 +34,8 @@ struct LaunchOptions: Equatable {
     var panel: Panel?
     /// `--reminder-seconds <seconds>` (debug): overrides the 30-minute long-session listening reminder threshold.
     var reminderThreshold: Duration?
+    /// `--update-quiet-seconds <seconds>` (debug): how long everything must be quiet before an update installs itself.
+    var updateQuiet: Double?
 
     enum Panel: String, Equatable {
         case open, orb
@@ -62,6 +64,9 @@ struct LaunchOptions: Equatable {
         }
         if let secondsText = value("--reminder-seconds"), let seconds = Double(secondsText), seconds > 0, seconds.isFinite {
             reminderThreshold = .seconds(seconds)
+        }
+        if let secondsText = value("--update-quiet-seconds"), let seconds = Double(secondsText), seconds >= 0, seconds.isFinite {
+            updateQuiet = seconds
         }
         switch value("--brain") {
         case "none": brain = .off

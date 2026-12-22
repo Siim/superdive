@@ -30,6 +30,8 @@ struct SettingsView: View {
     var onOpenVisionDownloadAssistant: @MainActor () -> Void = {}
     /// Live observable state for on-device speech recognition models (Superscribe Lite / sherpa-onnx).
     var speechState = LocalSpeechUIState()
+    /// Automatic updates. Nil in the demo and outside an app bundle.
+    var updater: Updater? = nil
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var advanced = false
     @State private var newRuleSound: SoundKind = .fingerSnap
@@ -59,6 +61,7 @@ struct SettingsView: View {
             onScreenTextSection
             shortcutsSection
             appSection
+            if let updater { UpdatesSection(updater: updater) }
             Section {
                 DisclosureGroup("Advanced thresholds", isExpanded: $advanced) {
                     ThresholdsView(settings: settings)
@@ -992,6 +995,30 @@ struct SettingsView: View {
             Text("Dock")
         } footer: {
             Text("Click the Dock icon to start talking. Its menu has Talk, Type, Send Feedback… and Settings. Off, Superdive lives in the menu bar only.")
+        }
+    }
+}
+
+/// Settings › Updates: the version, the two switches and a look right now.
+struct UpdatesSection: View {
+    @Bindable var updater: Updater
+
+    var body: some View {
+        Section {
+            LabeledContent("Version") {
+                HStack(spacing: 8) {
+                    Text("\(Updater.version) (\(Updater.build))").monospacedDigit()
+                    if let notes = UpdateCopy.releaseNotes(for: Updater.version) { Link("What's new", destination: notes) }
+                }
+            }
+            Toggle("Look for new versions", isOn: $updater.checksAutomatically)
+            Toggle("Install them automatically", isOn: $updater.installsAutomatically)
+                .disabled(!updater.checksAutomatically)
+            Button(UpdateCopy.menuTitle(ready: updater.ready, available: updater.available)) { updater.checkOrInstall() }
+        } header: {
+            Text("Updates")
+        } footer: {
+            Text(UpdateCopy.footer)
         }
     }
 }

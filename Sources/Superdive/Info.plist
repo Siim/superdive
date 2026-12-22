@@ -28,6 +28,24 @@
 	<string>Superdive watches the screen while a task runs, so it can find what to click.</string>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>Superdive clicks and types for you, and reads control names to aim precisely.</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/Siim/superdive/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>YLx2gGTrFvCw7C5Tgc+lX3TkBOOgfqIPvhJfSaEF5iE=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SUAllowsPackageUpdates</key>
+	<false/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

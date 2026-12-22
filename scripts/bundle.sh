@@ -4,7 +4,8 @@
 #   scripts/bundle.sh debug          debug build
 #   scripts/bundle.sh --notarize     release build, notarized and stapled, zipped to dist/Superdive.zip
 #   scripts/bundle.sh --dmg          release build packaged into dist/Superdive.dmg
-#   scripts/bundle.sh --release      shorthand for --notarize --dmg (notarized, stapled .app, .zip, and .dmg)
+#   scripts/bundle.sh --release      shorthand for --notarize --dmg (notarized, stapled .app, .zip, and .dmg), and the
+#                                    signed dist/appcast.xml that installed copies update from (scripts/appcast.sh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -57,11 +58,23 @@ swift build -c "$CONFIG" --product BackgroundFixture
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN/Superdive" "$APP/Contents/MacOS/Superdive"
 cp "Sources/Superdive/Info.plist" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$BIN/superdive-cli" "dist/superdive"
+
+# Sparkle (automatic updates). Its XPC services are only for sandboxed apps, which Superdive can't be; headers and
+# module maps are only for building.
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+ditto .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework "$SPARKLE"
+for extra in XPCServices Headers PrivateHeaders Modules; do
+    rm -rf "$SPARKLE/Versions/B/$extra" "$SPARKLE/$extra"
+done
+
+# The licenses of everything inside the app.
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+cp THIRD-PARTY-NOTICES.txt "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 
 # App icon: the committed .icns (Ink variant, Apple margins, hand-tuned 16/32 px slots).
 # Regenerate it with `python3 -I tools/icons/make_icons.py`.
@@ -91,12 +104,18 @@ if [[ -z "$IDENTITY" ]]; then
 fi
 if [[ "$IDENTITY" == "-" ]]; then
     [[ "$NOTARIZE" == false ]] || { echo "Notarizing needs a Developer ID identity." >&2; exit 1; }
-    codesign --force --sign - "$APP" >/dev/null
+    for nested in "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE" "$APP"; do
+        codesign --force --sign - "$nested" >/dev/null
+    done
     echo "Signed ad-hoc: macOS asks for the permissions again after each rebuild."
 else
     # The hardened runtime (notarization requires it) refuses the microphone without its entitlement.
     TIMESTAMP="--timestamp=none"
     [[ "$NOTARIZE" == false ]] || TIMESTAMP="--timestamp"
+    # Nested code first, each with the hardened runtime and this team: updates check that the team stays the same.
+    for nested in "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE"; do
+        codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$nested" >/dev/null
+    done
     codesign --force --options runtime "$TIMESTAMP" --entitlements "Sources/Superdive/Superdive.entitlements" \
         --sign "$IDENTITY" "$APP" >/dev/null
     echo "Signed with $(codesign -dvv "$APP" 2>&1 | awk -F= '/^Authority=/ {print $2; exit}')"
@@ -180,6 +199,10 @@ if [[ "$DMG" == true ]]; then
     else
         echo "Packaged DMG: $DMG_OUT"
     fi
+fi
+
+if [[ "$NOTARIZE" == true && "$DMG" == true ]]; then
+    scripts/appcast.sh
 fi
 
 echo "Built $APP, $FIXTURE, dist/superdive and dist/mlx.metallib"
