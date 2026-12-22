@@ -26,33 +26,19 @@ private final class BG11CoveringWindow: NSWindow {
 struct BG11CalculatorAndFixtureLiveTests {
     // MARK: - BG11(a): Calculator 12 × 7 while covered
 
-    @MainActor @Test func bg11a_calculator12Times7CoveredRestoresStateWithZeroUserImpact() async throws {
-        let blocker = CheckEnvironment.screenBlocker()
-        #expect(blocker == nil, "Live checks require an unlocked screen with an active display (blocker: \(blocker ?? "none"))")
-        #expect(AXIsProcessTrusted(), "Live checks require Accessibility permission")
-        guard blocker == nil, AXIsProcessTrusted() else { return }
+    @MainActor @Test func bg11a_calculator12Times7CoveredWithZeroUserImpact() async throws {
+        try LiveMac.require()
+        try await LiveMac.requireCalculatorIsNotOpen()
 
-        let bundleID = "com.apple.calculator"
-        let alreadyRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
-        let running: NSRunningApplication
-        let launchedByTest: Bool
-        if let existing = alreadyRunning {
-            running = existing
-            launchedByTest = false
-        } else {
-            let appURL = try #require(
-                NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-                "Calculator.app is not installed"
-            )
-            let launched = try await LiveBackgroundAppLauncher().launch(at: appURL, opening: [])
-            #expect(!launched.activated, "Calculator must launch in the background without activation")
-            running = try #require(NSRunningApplication(processIdentifier: launched.pid))
-            launchedByTest = true
+        let bundleID = LiveMac.calculator
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            try skipLive("Calculator isn't installed")
         }
+        let launched = try await LiveBackgroundAppLauncher().launch(at: appURL, opening: [])
+        #expect(!launched.activated, "Calculator must launch in the background without activation")
+        let running = try #require(NSRunningApplication(processIdentifier: launched.pid))
         defer {
-            if launchedByTest && !running.isActive && !running.isTerminated {
-                running.terminate()
-            }
+            if !running.isActive && !running.isTerminated { running.terminate() }
         }
 
         let finder = TargetFinder()
@@ -195,7 +181,7 @@ struct BG11CalculatorAndFixtureLiveTests {
             throw error
         }
 
-        // Restore Calculator's display state via AllClear/Clear.
+        // The test's own sum doesn't stay behind in it.
         await Self.clearCalculator(scoped: scoped, hands: hands)
         var restoredDisplay = ""
         let restoreDeadline = ContinuousClock.now + .milliseconds(600)
@@ -204,7 +190,7 @@ struct BG11CalculatorAndFixtureLiveTests {
             if !restoredDisplay.contains("84") { break }
             try? await Task.sleep(for: .milliseconds(25))
         }
-        #expect(!restoredDisplay.contains("84"), "Expected Calculator display to be restored after clear, saw: \(restoredDisplay)")
+        #expect(!restoredDisplay.contains("84"), "Expected Calculator to be cleared, saw: \(restoredDisplay)")
 
         try? await Task.sleep(for: .milliseconds(50))
         let afterSnapshot = UserImpact.snapshot(targetPID: target.app.pid, targetWindow: target.windowID)
@@ -232,10 +218,7 @@ struct BG11CalculatorAndFixtureLiveTests {
     // MARK: - BG11(b): Fixture text view two sentences typed, zero activations, nothing written to disk
 
     @MainActor @Test func bg11b_fixtureTextViewTwoSentencesTypedZeroActivationsNothingOnDisk() async throws {
-        let blocker = CheckEnvironment.screenBlocker()
-        #expect(blocker == nil, "Live checks require an unlocked screen with an active display (blocker: \(blocker ?? "none"))")
-        #expect(AXIsProcessTrusted(), "Live checks require Accessibility permission")
-        guard blocker == nil, AXIsProcessTrusted() else { return }
+        try LiveMac.require()
 
         let bundle = try Self.locateFixtureBundle()
 

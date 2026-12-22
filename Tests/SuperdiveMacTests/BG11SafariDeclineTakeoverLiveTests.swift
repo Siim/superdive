@@ -392,8 +392,7 @@ struct BG11SafariDeclineTakeoverLiveTests {
 
     @MainActor
     @Test func bg11c_safariLocalFormAXFocusKeysAndAXPressSubmitWithZeroMouseEvents() async throws {
-        try #require(CheckEnvironment.screenBlocker() == nil, "BG11c requires an unlocked desktop with an active display")
-        try #require(AXIsProcessTrusted(), "BG11c requires Accessibility permission")
+        try LiveMac.require()
 
         let safariBundleID = "com.apple.Safari"
         let safariURL = try #require(
@@ -406,10 +405,9 @@ struct BG11SafariDeclineTakeoverLiveTests {
         if let existingSafari {
             MainRunLoop.pump(0.02)
             let userPIDs = await finder.userPIDs()
-            try #require(
-                !existingSafari.isActive && !userPIDs.contains(existingSafari.processIdentifier),
-                "Safari is currently the user's active app; switch away from Safari before running BG11c"
-            )
+            guard !existingSafari.isActive, !userPIDs.contains(existingSafari.processIdentifier) else {
+                try skipLive("the user is in Safari")
+            }
         }
 
         let token = String(UUID().uuidString.prefix(8))
@@ -650,8 +648,7 @@ struct BG11SafariDeclineTakeoverLiveTests {
 
     @MainActor
     @Test func bg11d_rightClickStepDeclinedNotNowLeavesFrontAppUnchanged() async throws {
-        try #require(CheckEnvironment.screenBlocker() == nil, "BG11d requires an unlocked desktop with an active display")
-        try #require(AXIsProcessTrusted(), "BG11d requires Accessibility permission")
+        try LiveMac.require()
 
         let (bundleURL, fixtureTempDir) = try Self.locateFixtureBundle()
         defer { if let fixtureTempDir { try? FileManager.default.removeItem(at: fixtureTempDir) } }
@@ -800,8 +797,7 @@ struct BG11SafariDeclineTakeoverLiveTests {
 
     @MainActor
     @Test func bg11e_clickOnTargetTriggersBackgroundTakeoverWithinOneEvent() async throws {
-        try #require(CheckEnvironment.screenBlocker() == nil, "BG11e requires an unlocked desktop with an active display")
-        try #require(AXIsProcessTrusted(), "BG11e requires Accessibility permission")
+        try LiveMac.require()
 
         let (bundleURL, fixtureTempDir) = try Self.locateFixtureBundle()
         defer { if let fixtureTempDir { try? FileManager.default.removeItem(at: fixtureTempDir) } }
