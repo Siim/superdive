@@ -247,11 +247,32 @@ struct PlayerAnnouncements: Sendable {
     ]
 
     static let live = PlayerAnnouncements { hear in
-        for (name, player) in names {
-            DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: nil) { note in
-                guard let state = note.userInfo?["Player State"] as? String else { return }
-                hear(player, state == "Playing")
-            }
+        let ear = Ear(hear: hear)
+        for name in names.keys {
+            // macOS holds these back while an app isn't the active one, which Superdive hardly ever is, unless asked not to.
+            DistributedNotificationCenter.default().addObserver(ear, selector: #selector(Ear.heard(_:)), name: Notification.Name(name), object: nil,
+                                                                suspensionBehavior: .deliverImmediately)
+        }
+        ears.withLock { $0.append(ear) }
+    }
+
+    /// The center doesn't keep its observers.
+    private static let ears = Mutex<[Ear]>([])
+
+    /// What a notification says of its player: whose it is, and whether that plays now. Nil when it says neither.
+    static func read(name: String, state: Any?) -> (player: String, plays: Bool)? {
+        guard let player = names[name], let state = state as? String else { return nil }
+        return (player, state == "Playing")
+    }
+
+    private final class Ear: NSObject, Sendable {
+        private let hear: @Sendable (String, Bool) -> Void
+
+        init(hear: @escaping @Sendable (String, Bool) -> Void) { self.hear = hear }
+
+        @objc func heard(_ note: Notification) {
+            guard let said = PlayerAnnouncements.read(name: note.name.rawValue, state: note.userInfo?["Player State"]) else { return }
+            hear(said.player, said.plays)
         }
     }
 }

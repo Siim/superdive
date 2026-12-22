@@ -278,6 +278,14 @@ private final class CapturedEvents: EventPoster, Sendable {
         #expect(events.keys.withLock { $0.count } == 4)
     }
 
+    @Test func whatANotificationSays() {
+        #expect(PlayerAnnouncements.read(name: "com.spotify.client.PlaybackStateChanged", state: "Playing")! == ("com.spotify.client", true))
+        #expect(PlayerAnnouncements.read(name: "com.apple.iTunes.playerInfo", state: "Paused")! == ("com.apple.music", false))
+        #expect(PlayerAnnouncements.read(name: "com.apple.Music.playerInfo", state: "Stopped")! == ("com.apple.music", false))
+        #expect(PlayerAnnouncements.read(name: "com.apple.Music.playerInfo", state: nil) == nil)
+        #expect(PlayerAnnouncements.read(name: "com.example.playerInfo", state: "Playing") == nil)
+    }
+
     /// One plays and one is silent: the key goes to what plays, as before.
     @Test func whatAPlayerSaysIsOnlyAboutItself() {
         let memory = PlayMemory()
