@@ -92,6 +92,12 @@ public enum SpokenTime {
         return best?.match
     }
 
+    /// "17.30", written like a date or a version, and an hour all the same: there is no thirtieth month.
+    static func isWrittenHour(_ word: String) -> Bool {
+        guard let match = word.wholeMatch(of: /([0-9]{1,2})\.([0-9]{2})/), let hour = Int(match.1), let minute = Int(match.2) else { return false }
+        return hour < 24 && (13...59).contains(minute)
+    }
+
     /// The time `text` is, when all of it is one.
     static func whole(_ text: String, now: Date = .now, calendar: Calendar = .current) -> When? {
         let words = Word.split(text)
@@ -315,7 +321,7 @@ public enum SpokenTime {
         "jaanuaris", "veebruaris", "märtsis", "aprillis", "maikuus", "juunis", "juulis", "augustis", "septembris", "oktoobris", "novembris", "detsembris",
     ]
     private static let englishUnits: Set<String> = [
-        "minute", "minutes", "min", "mins", "hour", "hours", "day", "days", "week", "weeks", "fortnight", "month", "months", "year", "years",
+        "minute", "minutes", "min", "mins", "hour", "hours", "hr", "hrs", "day", "days", "week", "weeks", "fortnight", "month", "months", "year", "years",
     ]
     private static let cadences: Set<String> = ["daily", "weekly", "monthly", "yearly", "hourly", "nightly", "annually", "regularly"]
     private static let counted: Set<String> = ["other", "second", "third", "fourth", "few", "couple", "half", "quarter", "teine", "kolmas", "neljas", "poole", "pool"]
@@ -878,7 +884,7 @@ public enum SpokenTime {
     private enum Units {
         static let minutes: [String: Int] = [
             "minute": 1, "minutes": 1, "min": 1, "mins": 1, "minut": 1, "minutit": 1, "minuti": 1,
-            "hour": 60, "hours": 60, "tund": 60, "tundi": 60, "tunni": 60,
+            "hour": 60, "hours": 60, "hr": 60, "hrs": 60, "tund": 60, "tundi": 60, "tunni": 60,
         ]
         static let days: [String: (Calendar.Component, Int)] = [
             "day": (.day, 1), "days": (.day, 1), "päev": (.day, 1), "päeva": (.day, 1),

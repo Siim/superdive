@@ -43,6 +43,12 @@ enum Sending {
             // "The report, the slides and the invoice" is a list.
             if (1..<to).contains(where: { words.pauses[$0] && $0 + 1 < keys.count && keys[$0 + 1] != "to" && !determiners.contains(keys[$0 + 1]) && !LaterGrammar.joiners.contains(keys[$0 + 1]) }) { hasMore = true }
             guard to < keys.count else { return }
+            // "Send an email to Karin | with the report"
+            var words = words
+            if let with = keys[to...].firstIndex(of: "with"), with > to + 1, with + 2 < keys.count, keys.count - with <= 4, determiners.contains(keys[with + 1]),
+               !keys[(with + 1)...].contains(where: notInARecipient.contains) {
+                words = LaterWords(words.text(0..<with))
+            }
             hasMore = hasMore || !isARecipient(words, from: to + 1)
         }
 

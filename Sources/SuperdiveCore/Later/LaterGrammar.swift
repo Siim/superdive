@@ -302,6 +302,8 @@ public enum LaterGrammar {
     /// knows which: "every Thursday at four send the agenda to Karin | on Monday". Nil then.
     private static func withItsEnd(_ timed: Timed, now: Date, calendar: Calendar) -> Timed? {
         guard let end = lastTime(timed.rest, now: now, calendar: calendar) else { return timed }
+        // "Play Manic | Monday"
+        if SpokenTime.isBareDay(end.said), ["play", "mängi"].contains(end.rest.keys.first) { return timed }
         if let front = SpokenTime.said(timed.said, now: now, calendar: calendar), let back = SpokenTime.said(end.said, now: now, calendar: calendar), front.isCompleted(by: back) {
             if let when = SpokenTime.whole(timed.said + " " + end.said, now: now, calendar: calendar) {
                 let both = Timed(when: when, said: end.said, rest: end.rest)
@@ -327,7 +329,7 @@ public enum LaterGrammar {
             for count in stride(from: min(more.count, 8), through: 1, by: -1) {
                 guard let said = SpokenTime.said(more.text(0..<count), now: now, calendar: calendar) else { continue }
                 // "The Monday report and Friday report"
-                if count == 1, SpokenTime.isBareDay(more.keys[0]), more.count > count, !verbs.contains(more.keys[count]) { return false }
+                if count == 1, SpokenTime.isBareDay(more.keys[0]) { return more.count > count && verbs.contains(more.keys[count]) }
                 return more.count > count || said.hour || said.isLength || !tellers.contains(request.keys[0])
             }
             return false
@@ -436,7 +438,7 @@ public enum LaterGrammar {
         let end = LaterWords(timed.said)
         if ["at", "kell", "kl"].contains(end.keys.first), end.count == 2, let word = request.keys.last {
             // "Turn the brightness at 20" is how bright, and "play the video at 2:45" where in it. "Open Zoom at two" is an app.
-            if levels.contains(word) || word == "zoom" && adjusting.contains(verb) { return false }
+            if levels.contains(word) && !opening.contains(verb) || word == "zoom" && adjusting.contains(verb) { return false }
             let isPlayed = recordings.contains(word) || ["play", "mängi"].contains(verb) && ["it", "this", "see", "seda"].contains(word)
             if isPlayed, end.text.contains(where: { ":.".contains($0) }) { return false }
         }
@@ -531,6 +533,7 @@ public enum LaterGrammar {
     private static let estonianPostpositions: Set<String> = ["jaoks", "kohta", "ajaks", "ajal", "eel", "järel", "juurde", "juures"]
     /// These say how much of something there is.
     private static let adjusting: Set<String> = ["turn", "switch", "set", "put", "pane", "keera", "change"]
+    private static let opening: Set<String> = ["open", "launch", "close", "quit", "print", "send", "ava", "sulge", "prindi", "saada"]
     /// They tell or show something about a time: "the weather today and tomorrow".
     private static let tellers: Set<String> = ["tell", "show", "read", "give", "check", "find", "get", "list", "ütle", "näita", "loe", "vaata", "kontrolli", "otsi", "leia"]
     /// With one of these at the end the request isn't whole: what follows belongs to it.
@@ -552,7 +555,7 @@ public enum LaterGrammar {
     private static let placeWords: Set<String> = [
         "to", "on", "off", "in", "into", "onto", "away", "back", "up", "down", "left", "right", "asleep", "out", "full", "next",
     ]
-    private static let pushed: Set<String> = ["branch", "code", "commit", "commits", "change", "changes", "repo", "repository", "tag", "tags", "build", "fix", "it", "everything", "update"]
+    private static let pushed: Set<String> = ["branch", "code", "commit", "commits", "change", "changes", "repo", "repository", "tag", "tags", "build", "fix", "it", "everything", "update", "button"]
     /// "At 20" after one of these is how much.
     private static let levels: Set<String> = [
         "volume", "brightness", "opacity", "size", "speed", "temperature", "heating", "thermostat", "contrast", "level", "scale", "width", "height",
@@ -597,7 +600,7 @@ public enum LaterGrammar {
         guard !words.keys.isEmpty, mayOpenTime(words, at: 0) || hasDelay(words) else { return nil }
         // The longest time at the start. It is read on its own, so the words after it can't confuse it.
         // "17.30 ava Mail": at the very start a number like that is the hour.
-        let isWritten = words.keys[0].wholeMatch(of: /[0-9]{1,2}\.[0-9]{2}/) != nil
+        let isWritten = SpokenTime.isWrittenHour(words.keys[0])
         for count in stride(from: min(words.count, 12), through: 1, by: -1) {
             let said = (isWritten ? "at " : "") + words.text(0..<count)
             guard let when = SpokenTime.whole(said, now: now, calendar: calendar) else { continue }

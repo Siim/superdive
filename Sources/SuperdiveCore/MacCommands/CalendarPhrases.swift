@@ -239,7 +239,7 @@ extension CalendarCommand {
 
         /// The words `SpokenTime` reads as a time at the start or the end of `words`, and the ones it leaves.
         private func cut(_ words: [Word]) -> (rest: [Word], cut: [Word], atStart: Bool)? {
-            let text = Self.text(words)
+            let text = Self.timeText(words)
             guard let match = SpokenTime.find(in: text, now: now, calendar: calendar) else { return nil }
             let kept = match.rest.split(separator: " ").count
             guard kept > 0, kept < words.count else { return nil }
@@ -249,10 +249,21 @@ extension CalendarCommand {
 
         /// `words` when all of them are one time.
         private func time(_ words: [Word]) -> SpokenTime.When? {
-            SpokenTime.whole(Self.text(words), now: now, calendar: calendar)
+            SpokenTime.whole(Self.timeText(words), now: now, calendar: calendar)
         }
 
-        private static func text(_ words: [Word]) -> String { words.map(\.said).joined(separator: " ") }
+        /// The words with "at" before a written hour that stands there without it: "call mum 17:30", "17.30 jaama minna". A
+        /// verse and the size of a picture look the same: "read John 3:16".
+        private static func timeText(_ words: [Word]) -> String {
+            let text = text(words)
+            if let first = words.first, SpokenTime.isWrittenHour(first.key) { return "at " + text }
+            guard words.count > 1, let last = words.last, last.key.wholeMatch(of: /[0-9]{1,2}:[0-5][0-9]/) != nil, !readers.contains(words[0].key),
+                  words[words.count - 2].key.first?.isLetter == true, !["at", "kell", "kella", "kl"].contains(words[words.count - 2].key) else { return text }
+            return Self.text(words.dropLast()) + " at " + last.said
+        }
+        private static let readers: Set<String> = ["read", "study", "learn", "watch", "play", "open", "export", "crop", "loe", "lugeda", "vaata", "vaadata", "ava", "avada", "õppida"]
+
+        private static func text(_ words: some Sequence<Word>) -> String { words.map(\.said).joined(separator: " ") }
 
         /// The title these words make, or nil when they may say more than what to call it: a time that wasn't read, a
         /// condition, a second sentence, or something only the screen explains ("this").

@@ -228,7 +228,7 @@ Superdive reads and adds to the calendar and reminders on your Mac directly. No 
 - "At four" means 16:00: from one to six it takes the afternoon, from seven to eleven the morning. "Tonight at twelve" is midnight. "Next Friday" said on a Friday is a week later.
 - An event lasts an hour unless you say otherwise. A day without a time makes it all day.
 - New ones go to your default calendar and reminders list. Name another ("in my Work calendar") and the Brain puts it there.
-- What it can't read with certainty goes to the Brain, which can set places, notes, alerts and repeats too: "remind me about this email when I'm back on Monday", or a day that may be two, such as "next Friday" said on a Tuesday.
+- What it can't read with certainty goes to the Brain, which can set places, notes, alerts and repeats too: "remind me about this email when I'm back on Monday", a time that is only roughly said ("around five", "kella viie paiku", "in spring"), or a day that may be two, such as "next Friday" said on a Tuesday.
 - It only reads and adds this way. To change, move or delete an event, or to invite someone, ask as usual: Superdive does that in the app, on screen.
 
 The first time you ask, macOS asks whether Superdive may use your calendar, and separately your reminders. It asks for full access because Superdive reads back what it added. With **Add Only Access** it can still add events, but it says "Saved" instead of "Added" and can't see overlaps or choose a calendar. If you refuse, Superdive tells you where to change it.
@@ -243,13 +243,16 @@ Superdive can do something at a time you say, or when something happens on scree
 
 - "every Friday at four, do my weekly report", "every weekday at 9 open Calendar"
 - "tomorrow at 8 open Mail and reply to Anna", "in 20 minutes check the build"
-- "igal reedel kell neli tee nädala aruanne", "homme kell 8 ava Mail"
+- "every night at ten turn on Do Not Disturb until seven", "open the budget on 5 January at nine"
+- "igal reedel kell neli tee nädala aruanne", "homme kell 8 ava Mail", "iga 30 minuti järel kontrolli ehitust"
 
 Superdive says back what it understood, with the next time. "At four" means 16:00 and "at nine" means 9:00. Say "4 am" or "9 in the evening" for the other one. Without an hour, "every Friday" means 9:00, and so does "tomorrow" at the start of the sentence. "Every evening" means 19:00 and "every night" 22:00. Every 5 minutes is the most often.
 
-Only something to *do* becomes a schedule: "add a meeting every Friday" and "remind me to call mum" don't. Neither does a time that belongs to the message or the appointment: an email that invites Anna to dinner on Friday at seven is written now, and the dentist on Friday at ten goes into your calendar now. Superdive also doesn't schedule a time it can't read whole, such as every other Friday, 5 January, or every morning until June.
+Only something to *do* becomes a schedule: "add a meeting every Friday" and "remind me to call mum" don't. Neither does a time that belongs to the message or the appointment: an email that invites Anna to dinner on Friday at seven is written now, and the dentist on Friday at ten goes into your calendar now. Superdive also doesn't schedule a time it can't read whole or can't keep to, such as every other Friday, every morning until June, every weekday but not on Friday, or two times in one sentence.
 
-When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press **Start now** or **Skip**, or say or type "start now" or "skip". Escape skips it too, and so do "stop", "cancel", "wait", "no" and "not now" ("peata", "tühista", "oota", "ei", "mitte praegu", "jäta vahele"). A schedule that repeats comes up again at its next time. A one-time one is gone. While loudspeakers play, use "stop" or start with "Superdive", as a "no" may have come from them.
+When the time comes, the HUD counts down: "Weekly report starts in 10 s". Press **Start now** or **Skip**, or say or type "start now" or "skip". Escape skips it too, and so do "stop", "cancel", "no" and "don't do that" ("peata", "tühista", "ei", "ära tee", "jäta vahele"). A schedule that repeats comes up again at its next time. A one-time one is gone, and Superdive says so: "Skipped. It won't run."
+
+"Wait", "not now" and "later" ("oota", "mitte praegu", "hiljem") put a one-time schedule off by 10 minutes: "Put off until 14:20." One that repeats skips this time. You can also say when: "not now, in an hour". While loudspeakers play, use "stop" or "wait", or start with "Superdive", as a "no" may have come from them.
 
 The countdown waits while you type or talk and while another task runs. Several at the same time run one after another. Anything that sends, deletes, pays or posts then waits for your click, whatever you chose in **Settings › Staying in control**. Only a message to [T3 Code](#t3-code) goes at once. If you are away, you get one notification for each card, and meanwhile the display may turn off and the Mac lock.
 
@@ -563,7 +566,7 @@ Open **Settings…** from the menu bar. Changes are saved as you make them.
 | Custom instructions | How you like things done: preferences the Brain uses when it plans |
 | Memory | **Remember facts across sessions** (off by default): keeps the facts you ask Superdive to remember. You can see and delete each one, or **Reset memory** |
 | Repeated tasks | **Reuse steps for repeated tasks** (on by default) and **Forget saved steps** (see [Repeated tasks](#repeated-tasks)) |
-| Later | Your schedules, each with a switch and a delete button. What is being watched, with **Stop**. **Stop watching after** 1, 2, 4 or 8 hours (2 by default). **Open at login** (off by default). How the last ones went (done, or why not), with **Clear results** |
+| Later | Your schedules, each with a switch and a delete button. What is being watched, with **Stop**. **Stop watching after** 1, 2, 4 or 8 hours (2 by default). **Open at login** (off by default). How the last ones went (done, or why not), with **Clear results**, which also deletes schedules Superdive couldn't read |
 | Brain | Claude Code, Codex or Antigravity, the model, and the effort (for Antigravity, only with its `agy` tool). **Speed tier**: Standard, Fast or Ultrafast for Codex, Standard or Fast for Claude Code, not used by Antigravity. **Recent tasks**, which you can make it forget |
 | T3 Code | **Enable T3 Code control** (off by default), pairing, **Default project** and **Default thread** (see [T3 Code](#t3-code)) |
 | Coding agents | **Let coding agents use Superdive** (off by default), who is connected, and what to copy for each agent (see [Coding agents](#coding-agents)) |
