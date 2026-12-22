@@ -50,6 +50,7 @@ private final class FakeHost: SpokenRouterHost {
     var filtersSideTalk = true
     var inCall = false
     var lastRequest: String?
+    var lastAnswer: VoiceRouting.ShownAnswer?
     var micStaysOpen = true
     var wordsShowing = ""
     var addressee: (@Sendable (AddressContext) async -> Double?)?
@@ -144,10 +145,223 @@ private func until(_ condition: () async -> Bool) async {
         await say("Something Jev never heard of.")
         #expect(host.runs.isEmpty)
         #expect(host.calls.contains("notice \(VoiceRouting.uncheckedNotice)"))
-        // Without a Jev key there is nothing to ask: it runs, and the task says the key is missing.
+        #expect(!host.calls.contains("notice \(VoiceRouting.needsNameNotice)"), "with a key, nothing says it is missing")
+    }
+
+    // MARK: Without a Jev key
+
+    /// Nobody can say whether it was meant for Superdive: what a room says mustn't run. Commands are in here too, as
+    /// nothing tells one meant for a colleague, or said by a video, from one meant for Superdive.
+    @Test func withoutAJevKeyNothingSaidInTheRoomRuns() async {
         host.addressee = nil
-        await say("Something Jev never heard of.")
-        #expect(host.runs == [.newTask("Something Jev never heard of.")])
+        let room = [
+            "What time is dinner?", "Press command W.", "Open Notes.", "we should ship this on friday", "close the door",
+            "send it to Anna tomorrow", "delete that file", "go ahead and open Mail", "can you scroll down", "yes",
+            "yes approve", "okay", "no, the other one", "I like Superdive", "the superdiver came up", "super, dive in",
+            "I told Superdive to do it", "Paneme koosoleku kinni", "ava uks", "mis kell on", "jah", "ei, teine",
+            "saada see Annale", "kustuta see ära", "kerime alla", "and then we went home", "actually make it about snow",
+            "stop the car", "wait for me outside", "continue to checkout", "resume the video",
+        ]
+        for sentence in room {
+            await say(sentence)
+            #expect(host.runs.isEmpty, "\(sentence)")
+            host.runs = []
+        }
+        #expect(host.calls.filter { $0 == "notice \(VoiceRouting.needsNameNotice)" }.count == 1, "says why, once")
+        #expect(host.calls.filter { $0.hasPrefix("notice") }.count == 1)
+        #expect(host.gateEvents.map(\.result) == Array(repeating: .droppedUnchecked, count: room.count))
+        #expect(await jev.asked.isEmpty)
+
+        // The next time the mic opens, it says so again.
+        router.stopPressed()
+        clock.advance(.seconds(2))
+        await say("Press command W.")
+        #expect(host.calls.filter { $0 == "notice \(VoiceRouting.needsNameNotice)" }.count == 2)
+    }
+
+    @Test func withoutAJevKeyTheNameStopWaitAndResumeStillWork() async {
+        host.addressee = nil
+        await say("Superdive, open Notes")
+        #expect(host.runs == [.newTask("open Notes")])
+        #expect(!host.calls.contains { $0.hasPrefix("notice") })
+        await say("wait")
+        #expect(host.calls.contains("pauseTask"))
+        host.taskPaused = true
+        await say("jätka")
+        #expect(host.calls.filter { $0 == "resumeTask" }.count == 1)
+        await say("continue")
+        #expect(host.calls.filter { $0 == "resumeTask" }.count == 2)
+        await say("stop")
+        #expect(host.calls.contains("stopTask"))
+        #expect(host.runs.count == 1)
+
+        // Told that the name is needed, the name alone runs what it was about.
+        host.taskDone()
+        host.taskPaused = false
+        await say("close this tab")
+        #expect(host.runs.count == 1)
+        await say("Superdive.")
+        #expect(host.runs.last == .newTask("close this tab"))
+        // What the user sends with Talk again runs as before.
+        host.taskDone()
+        await say("scroll down", explicit: true)
+        #expect(host.runs.last == .newTask("scroll down"))
+    }
+
+    @Test func withoutAJevKeyAFollowUpToWhatWasJustShownRuns() async {
+        host.addressee = nil
+        host.lastAnswer = ("It is 21 degrees.", clock.now)
+        clock.advance(.seconds(4))
+        await say("And in Fahrenheit?")
+        #expect(host.runs == [.newTask("And in Fahrenheit?")])
+        #expect(host.gateEvents.last?.result == .accepted)
+        #expect(host.gateEvents.last?.probability == nil)
+        host.taskDone()
+
+        clock.advance(.seconds(30))
+        await say("And tomorrow?")
+        #expect(host.runs.count == 1, "long after, it may be about anything")
+
+        host.lastAnswer = ("Which Anna do you mean?", clock.now)
+        clock.advance(.seconds(15))
+        await say("Anna Tamm")
+        #expect(host.runs.last == .newTask("Anna Tamm"))
+        host.taskDone()
+
+        host.lastAnswer = ("Which Anna do you mean?", clock.now)
+        host.inCall = true
+        await say("the other one")
+        #expect(host.runs.count == 2, "never on a call")
+        host.inCall = false
+        host.speakersMayEcho = true
+        await say("the other one")
+        #expect(host.runs.count == 2, "nor while a video may be saying it")
+    }
+
+    @Test func withoutAJevKeyNothingIsPlannedAheadForTheRoom() async {
+        host.addressee = nil
+        host.wordsShowing = "open safari and go to apple.com"
+        router.steady("open safari and go to apple.com", mode: .openMic)
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(!host.calls.contains { $0.hasPrefix("prepare") }, "no capture and no Brain for words nobody checked")
+        // With the check turned off everything is planned and run, as with a key.
+        host.filtersSideTalk = false
+        router.steady("open safari and go to apple.com", mode: .openMic)
+        #expect(host.calls.contains("prepare open safari and go to apple.com"))
+        await say("open safari and go to apple.com")
+        #expect(host.runs == [.newTask("open safari and go to apple.com")])
+    }
+
+    // MARK: "Resume" to a paused task
+
+    /// A paused task in open-mic mode, with a Jev that scores the resume words as given.
+    private func paused(_ scores: [String: Double]) async -> (host: FakeHost, router: SpokenRouter, jev: FakeJev) {
+        let jev = FakeJev(scores)
+        let host = FakeHost(jev: jev)
+        host.taskRunning = true
+        host.noTask = false
+        host.taskPaused = true
+        host.lastRequest = "reply to Anna"
+        let router = SpokenRouter(now: { [clock] in clock.now })
+        router.host = host
+        return (host, router, jev)
+    }
+
+    @Test func aColleaguesGoAheadDoesntRestartThePausedTask() async {
+        let (host, router, jev) = await paused(["go ahead": 0.1, "continue": 0.4, "resume": 0.9, "jätka": 0.95])
+        func say(_ words: String) async {
+            router.heard(words, explicit: false, mode: .openMic)
+            await router.settled()
+        }
+        await say("go ahead")
+        #expect(!host.calls.contains("resumeTask"))
+        #expect(host.calls.contains("notice \(VoiceRouting.notAddressedNotice)"), "the user may be waiting for it")
+        await say("continue")
+        await say("carry on") // Jev couldn't answer.
+        #expect(!host.calls.contains("resumeTask"))
+        #expect(host.calls.contains("notice \(VoiceRouting.uncheckedNotice)"))
+        #expect(host.runs.isEmpty, "and none of them becomes a correction")
+
+        // Said to Superdive it goes on. Jev was told which task waits.
+        clock.advance(AddressPolicy.conversationWindow + .seconds(1))
+        await say("resume")
+        await say("jätka")
+        #expect(host.calls.filter { $0 == "resumeTask" }.count == 2)
+        let contexts = await jev.contexts
+        #expect(contexts.map(\.utterance) == ["go ahead", "continue", "carry on", "resume", "jätka"])
+        #expect(contexts.allSatisfy { $0.activeTask == "reply to Anna" && $0.resumesTask })
+        #expect(contexts.map(\.amidSideTalk) == [false, true, true, false, false])
+    }
+
+    @Test func amidAConversationABareResumeNeedsACertainJev() async {
+        let (host, router, _) = await paused(["what time is dinner": 0.05, "go ahead": 0.7, "jätka": 0.95])
+        func say(_ words: String) async {
+            router.heard(words, explicit: false, mode: .openMic)
+            await router.settled()
+        }
+        await say("what time is dinner")
+        clock.advance(.seconds(5))
+        await say("go ahead")
+        #expect(!host.calls.contains("resumeTask"))
+        await say("jätka")
+        #expect(host.calls.filter { $0 == "resumeTask" }.count == 1)
+        clock.advance(AddressPolicy.conversationWindow + .seconds(1))
+        await say("go ahead")
+        #expect(host.calls.filter { $0 == "resumeTask" }.count == 2, "the conversation is over")
+    }
+
+    @Test func withTheNameOrSentByTheUserResumeIsInstant() async {
+        for (words, explicit, mode) in [("Superdive, continue", false, VoiceMode.openMic), ("Superdive, jätka", false, .openMic),
+                                        ("continue", true, .openMic), ("continue", false, .pushToTalk),
+                                        ("jätka", false, .pushToTalk), ("Superdive, go ahead", false, .wakePhrase)] {
+            let (host, router, jev) = await paused([:])
+            router.heard(words, explicit: explicit, mode: mode)
+            #expect(host.calls.contains("resumeTask"), "\(words): before anything is awaited")
+            #expect(await jev.asked.isEmpty, "\(words)")
+        }
+        // Dropped, the name alone resumes; it never runs "go ahead" as a request.
+        let (host, router, _) = await paused(["go ahead": 0.3])
+        router.heard("go ahead", explicit: false, mode: .openMic)
+        await router.settled()
+        #expect(!host.calls.contains("resumeTask"))
+        router.heard("Superdive.", explicit: false, mode: .openMic)
+        #expect(host.calls.contains("resumeTask"))
+        #expect(host.runs.isEmpty)
+    }
+
+    @Test func whatHappensWhileJevIsAskedAboutAResumeWins() async {
+        func asked(_ meanwhile: (FakeHost, SpokenRouter) -> Void) async -> FakeHost {
+            let (host, router, jev) = await paused(["resume": 0.95])
+            await jev.hold()
+            router.heard("resume", explicit: false, mode: .openMic)
+            await until { await jev.asked.count == 1 }
+            #expect(!host.calls.contains("resumeTask"))
+            meanwhile(host, router)
+            await jev.release()
+            await router.settled()
+            try? await Task.sleep(for: .milliseconds(10))
+            return host
+        }
+        #expect(await asked { _, _ in }.calls.contains("resumeTask"))
+        #expect(await !asked { _, router in router.heard("wait", explicit: false, mode: .openMic) }.calls.contains("resumeTask"))
+        #expect(await !asked { _, router in router.stopPressed() }.calls.contains("resumeTask"))
+        #expect(await !asked { host, _ in host.reviewWaiting = true }.calls.contains("resumeTask"))
+        #expect(await !asked { host, _ in host.taskDone() }.calls.contains("resumeTask"))
+        #expect(await !asked { host, _ in host.taskPaused = false }.calls.contains("resumeTask"), "resumed already")
+    }
+
+    @Test func aResumeIsNotTakenFromTheSpeakersAndNeedsNoCheckWithTheFilterOff() async {
+        let (host, router, jev) = await paused(["resume": 0.95])
+        host.speakersMayEcho = true
+        router.heard("resume", explicit: false, mode: .openMic)
+        await router.settled()
+        #expect(!host.calls.contains("resumeTask"))
+        #expect(host.calls.contains("notice \(VoiceRouting.speakersNotice)"))
+        host.speakersMayEcho = false
+        host.filtersSideTalk = false
+        router.heard("resume", explicit: false, mode: .openMic)
+        #expect(host.calls.contains("resumeTask"))
+        #expect(await jev.asked.isEmpty)
     }
 
     @Test func aFollowUpDuringATaskCorrectsItAndKeepsTheRequest() async {
@@ -621,8 +835,15 @@ private func until(_ condition: () async -> Bool) async {
     @Test func spokenResumeRoutesOnlyWhenPausedAndNoReviewWaits() async {
         // Pure VoiceRouting.heard checks across modes and states.
         #expect(VoiceRouting.heard("resume", mode: .openMic, taskRunning: true, checking: false,
+                                   taskPaused: true, reviewWaiting: false) == .checkResume("resume"),
+                "it may have been said to someone in the room")
+        #expect(VoiceRouting.heard("Superdive, resume", mode: .openMic, taskRunning: true, checking: false,
                                    taskPaused: true, reviewWaiting: false) == .resumeTask)
+        #expect(VoiceRouting.heard("resume", mode: .openMic, taskRunning: true, checking: false,
+                                   explicit: true, taskPaused: true, reviewWaiting: false) == .resumeTask)
         #expect(VoiceRouting.heard("go ahead", mode: .wakePhrase, taskRunning: true, checking: false,
+                                   taskPaused: true, reviewWaiting: false) == .ignore, "this mode needs the name")
+        #expect(VoiceRouting.heard("Superdive, go ahead", mode: .wakePhrase, taskRunning: true, checking: false,
                                    taskPaused: true, reviewWaiting: false) == .resumeTask)
         #expect(VoiceRouting.heard("continue", mode: .pushToTalk, taskRunning: true, checking: false,
                                    taskPaused: true, reviewWaiting: false) == .resumeTask)
@@ -638,8 +859,8 @@ private func until(_ condition: () async -> Bool) async {
                                    taskPaused: false, reviewWaiting: false) == .ignore,
                 "never cancels pending checks when idle")
 
-        // End-to-end through SpokenRouter: skips Jev and calls resumeTask() only when paused without a waiting review.
-        let localJev = FakeJev(["Open Notes.": 0.92, "continue to checkout": 0.91])
+        // End-to-end through SpokenRouter: calls resumeTask() only when paused without a waiting review.
+        let localJev = FakeJev(["Open Notes.": 0.92, "continue to checkout": 0.91, "go ahead": 0.9])
         let localHost = FakeHost(jev: localJev)
         let localRouter = SpokenRouter(now: { [clock] in clock.now })
         localRouter.host = localHost
@@ -657,13 +878,13 @@ private func until(_ condition: () async -> Bool) async {
         #expect(localHost.runs == [.newTask("Open Notes.")])
         #expect(await localJev.asked.count == askedAfterStart)
 
-        // While paused with no waiting review, "go ahead" calls resumeTask() directly without asking Jev.
+        // While paused with no waiting review, "go ahead" said to Superdive calls resumeTask().
         localHost.taskPaused = true
         localRouter.heard("go ahead", explicit: false, mode: .openMic)
         await localRouter.settled()
         #expect(localHost.calls.contains("resumeTask"))
         #expect(localHost.runs == [.newTask("Open Notes.")], "resumes instead of spawning a correction")
-        #expect(await localJev.asked.count == askedAfterStart)
+        #expect(await localJev.asked.count == askedAfterStart + 1)
 
         // While a review card is visible, "resume" / "go ahead" never calls resumeTask().
         localHost.calls.removeAll()

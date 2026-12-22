@@ -70,7 +70,10 @@ enum VoiceRouting {
             if busy, let control = SpokenControl.parse(text) { return .control(control) }
             return .run(text)
         case .wakePhrase:
-            if busy, let control = SpokenControl.parse(text) { return .control(control) }
+            // Stop and wait are safe whoever says them; starting work again needs the name, as everything else here.
+            if busy, let control = SpokenControl.parse(text), control != .resume || WakePhrase.isNamed(in: text) {
+                return .control(control)
+            }
             guard let request = WakePhrase.request(in: text) ?? (explicit ? text : nil) else { return .ignore }
             if let control = SpokenControl.parse(request) { return busy ? .control(control) : .ignore }
             return .run(request)
@@ -92,6 +95,9 @@ enum VoiceRouting {
         case pauseTask
         /// "Resume" / "continue" / "go ahead" while a task is paused and no review card is showing.
         case resumeTask
+        /// The same heard by the open mic without the name: it resumes the task once it was said to Superdive, not to
+        /// someone in the room.
+        case checkResume(String)
         /// "Continue" / "keep going" / "go ahead" while a task runs unpaused with no review card showing: the user wants
         /// it to get on with it. A task that has shown nothing new for `stalledAfter` is nudged to re-plan; one making
         /// progress says it is still working (`ActiveRepeat`). Before, this was ignored without a word.
@@ -111,7 +117,15 @@ enum VoiceRouting {
         case .control(.stop): taskRunning ? .stopTask : .cancelChecks
         case .control(.pause): taskRunning ? .pauseTask : .cancelChecks
         case .control(.resume):
-            if !taskRunning || reviewWaiting { .ignore } else if taskPaused { .resumeTask } else { .nudgeTask }
+            if !taskRunning || reviewWaiting {
+                .ignore
+            } else if !taskPaused {
+                .nudgeTask
+            } else if mode == .openMic, !explicit, !WakePhrase.isNamed(in: sentence) {
+                .checkResume(sentence)
+            } else {
+                .resumeTask
+            }
         case .run(let text): .run(text)
         case .check(let text): .check(text)
         case .ignore: .ignore
@@ -385,13 +399,38 @@ extension VoiceRouting {
         }
     }
 
-    /// Whether an open-mic sentence runs, given the addressee check's answer (nil when Jev couldn't answer). Without a Jev
-    /// key it runs, and the task says the key is missing. With one, no answer means nobody knows whether it was said to
-    /// Superdive: it doesn't run (a video saying "press command W" mustn't act because Jev was slow for a moment).
-    static func runsChecked(probability: Double?, hasJev: Bool, context: AddressContext) -> Bool {
-        guard let probability else { return !hasJev }
+    /// Whether an open-mic sentence runs, given the addressee check's answer (nil when Jev couldn't answer). No answer
+    /// means nobody knows whether it was said to Superdive: it doesn't run (a video saying "press command W" mustn't act
+    /// because Jev was slow for a moment). Without a Jev key nobody is asked: `runsUnjudged`.
+    static func runsChecked(probability: Double?, context: AddressContext) -> Bool {
+        guard let probability else { return false }
         return AddressPolicy.isAddressed(probability, context: context)
     }
+
+    /// What Superdive last answered or asked on screen, and when it was done (shown, or read out).
+    typealias ShownAnswer = (text: String, at: ContinuousClock.Instant)
+
+    /// How long after an answer the next sentence counts as its follow-up, with no Jev key to ask: as long as a sentence
+    /// may carry the last task on. A question waits a little longer for its reply.
+    static let answerFollowUpWindow = continuationWindow
+    static let questionFollowUpWindow: Duration = .seconds(20)
+
+    /// Whether an open-mic sentence without the name runs although there is no Jev key, so nobody can say whom it was
+    /// meant for: only right after Superdive answered or asked something, and never on a call.
+    static func runsUnjudged(lastAnswer: ShownAnswer?, at now: ContinuousClock.Instant, context: AddressContext) -> Bool {
+        guard let lastAnswer, !context.inCall, !AddressPolicy.isCallApp(context.frontmostBundleID) else { return false }
+        let window = asksBack(lastAnswer.text) ? questionFollowUpWindow : answerFollowUpWindow
+        return lastAnswer.at.duration(to: now) <= window
+    }
+
+    /// The answer ends in a question ("Which Anna do you mean?").
+    static func asksBack(_ answer: String) -> Bool {
+        let closing = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'”’»)*_"))
+        return answer.trimmingCharacters(in: closing).hasSuffix("?")
+    }
+
+    /// Said once each time the mic opens, when a sentence without the name is dropped for want of a Jev key.
+    static let needsNameNotice = "Start with \"Superdive\": without a Jev key I can't tell what's meant for me."
 
     /// Said when the addressee check couldn't be answered and the sentence was dropped.
     static let uncheckedNotice = "Didn't catch whether that was for me. Say \"Superdive\" to run it."
@@ -400,7 +439,7 @@ extension VoiceRouting {
     static let borderlineAddressFloor = 0.25
     /// Said when an open-mic sentence scored borderline on the addressee check and was dropped.
     static let notAddressedNotice = "Ignored as side talk. Say \"Superdive\" to run it."
-    /// How long after one of those notices "Superdive" on its own runs the sentence it was about.
+    /// How long after one of these notices "Superdive" on its own runs the sentence it was about.
     static let ignoredSentenceWindow: Duration = .seconds(12)
     /// Said when dictated words reached no text field.
     static let dictationCopiedNotice = "No text field took that. It's copied: press ⌘V to paste."

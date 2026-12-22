@@ -122,10 +122,11 @@ import enum SuperdiveCore.WakePhrase
 /// - What a committed sentence does is `SpokenRouter`'s; this controller is its host.
 /// - The open mic (G7): each committed sentence is first checked with Jev for whether it was said to Superdive
 ///   (`AddressPolicy`, higher in call apps; asked ahead on a steady partial, so usually already answered at commit). Side
-///   talk, calls and videos are dropped, and so is a sentence Jev couldn't answer for (with a notice). "Stop" or "wait"
+///   talk, calls and videos are dropped, and so is a sentence Jev couldn't answer for (with a notice). Without a Jev key,
+///   only what starts with the name or directly follows an answer runs (`SpokenRouter`). "Stop" or "wait"
 ///   during a task, or while a sentence is still being checked, acts at once without the check (with no task, it only
-///   cancels the checks; the mic stays open). While a task runs, a sentence is a correction and goes in without
-///   pausing; while the user has it paused, the corrected run stays paused until Resume, which brings back the task's
+///   cancels the checks; the mic stays open); "resume" is checked, unless it names Superdive. While a task runs, a
+///   sentence is a correction and goes in without pausing; while the user has it paused, the corrected run stays paused until Resume, which brings back the task's
 ///   app; while a review card waits, a sentence is neither its answer nor a correction (that would decline the step):
 ///   it is dropped with a notice. Just after a task ended on its own (not stopped or declined), one starting "and" or
 ///   "then" (or a correction checked while it ran) carries it on; otherwise it starts a new task. Words that go without
@@ -428,6 +429,8 @@ final class LiveSessionController: SessionController {
     /// so speaker bleed never triggers a false barge-in or executes Superdive's own reply as a command.
     @ObservationIgnored private var lastSpokenReplyText: String?
     @ObservationIgnored private(set) var lastSpokenReplyEndedAt: ContinuousClock.Instant?
+    /// The answer or question shown last, and when, until a new run begins (`lastAnswer`).
+    @ObservationIgnored private var shownAnswer: VoiceRouting.ShownAnswer?
 
     private struct ShownReview {
         let number: Int
@@ -1337,6 +1340,7 @@ final class LiveSessionController: SessionController {
         // doesn't, so a correction never finds a run it didn't know to replace.
         previous?.cancel()
         runnerID += 1
+        shownAnswer = nil
         let id = runnerID
         hasTask = true
         stopping = false
@@ -2999,6 +3003,7 @@ final class LiveSessionController: SessionController {
         }
         lastPresentedReplyRunID = runnerID
         lastPresentedReplyText = sanitized
+        shownAnswer = (sanitized, .now)
 
         let willSpeak = (forceSpeak || shouldSpeakReplies) && canActuallySpeak(sanitized)
         showingListeningSubtitle = false
@@ -3072,6 +3077,7 @@ final class LiveSessionController: SessionController {
         let previous = runner
         previous?.cancel()
         runnerID += 1
+        shownAnswer = nil
         let id = runnerID
         request = requested
         corrections = []
@@ -3450,6 +3456,12 @@ extension LiveSessionController: SpokenRouterHost {
     var speakersMayEcho: Bool { listener.ears.mayHearSpeakers && !listener.computerAudioOn }
     var filtersSideTalk: Bool { settings.app.filterSideTalk }
     var lastRequest: String? { request }
+    /// Read out, it counts from when the voice has finished.
+    var lastAnswer: VoiceRouting.ShownAnswer? {
+        guard let shownAnswer else { return nil }
+        if isSpeakingReply { return (shownAnswer.text, .now) }
+        return (shownAnswer.text, max(shownAnswer.at, lastSpokenReplyEndedAt ?? shownAnswer.at))
+    }
     var wordsShowing: String { listener.partialTranscript }
 
     func recordVoiceGate(result: DiagnosticVoiceGateResult, probability: Double?, context: AddressContext) {
