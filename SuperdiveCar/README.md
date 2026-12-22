@@ -4,7 +4,7 @@ Native iOS and CarPlay companion app for [Superdive](../README.md). Talk in Engl
 
 ## Prerequisites
 
-- macOS with Xcode 27.2+ and an iOS 18.0+ Simulator runtime
+- macOS with Xcode 27.2+ and an iOS 18.4+ Simulator runtime
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 - Optional: [Tailscale](https://tailscale.com) on both your Mac and iPhone so you can control your Mac and T3 Code from the road over cellular
 
@@ -22,7 +22,7 @@ Re-run `xcodegen generate` whenever source files are added or removed under `Sup
 
 ## 2. Run in iOS Simulator + CarPlay Simulator
 
-1. In Xcode, select the **SuperdiveCar** scheme and an iPhone Simulator (iOS 18.0 or later), then press **Run** (`⌘R`).
+1. In Xcode, select the **SuperdiveCar** scheme and an iPhone Simulator (iOS 18.4 or later), then press **Run** (`⌘R`).
 2. In the **Simulator** app menu bar, open the CarPlay display:
    **I/O → External Displays → CarPlay**
 3. Superdive Car appears on the CarPlay home screen automatically because [`Resources/SuperdiveCar.entitlements`](Resources/SuperdiveCar.entitlements) includes `com.apple.developer.carplay-communication` and [`Resources/Info.plist`](Resources/Info.plist) registers `CPTemplateApplicationScene`.
