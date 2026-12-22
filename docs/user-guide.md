@@ -289,7 +289,7 @@ Press Dictate (⌥D) and your words go into the text field you are in, sentence 
 Your words go in only where you said them. They go on the clipboard instead, in place of what was there, and the HUD says so, when:
 
 - no text field takes them
-- you have gone to another app or field, or selected something, before they are ready. When they take longer, as a translation does, moving the cursor counts too, except in a terminal
+- you have gone to another app or field, or selected something, before they are ready. When they take longer, as a translation does, moving the cursor counts too. In a terminal, only another app or field counts
 - they weren't heard to the end, as when the connection drops, or sounded like your Mac's own speakers
 
 Press ⌘V where you want them. If more words land there before you copy something else, they go after the first ones. They stay on this Mac: Universal Clipboard doesn't pass them on. Otherwise your clipboard is left as it was. If something you said never showed as words, there is nothing to paste, and the HUD says that some of it is missing. Some apps don't tell macOS which field you are in: there, Superdive notices only that you went to another app.
@@ -334,7 +334,7 @@ The HUD is a small panel at the top of the screen. Drag it where you like. It mo
 | Listening… | The microphone is on. Your words show as you speak. |
 | Planning | "Planning your request…": the request is being read or the Brain is planning. |
 | Acting | The step under way, with "2 of 5" for longer plans. The chevron shows the whole plan. "Plan updated" means the Brain planned again. "Reusing last time's steps" means it does a [task you asked before](#repeated-tasks) with its saved steps. |
-| Waiting | "Waiting for Safari to load…": the screen is still loading. |
+| Waiting | "Waiting for Safari to load…": the screen is still loading. "Waiting for your answer: …": a review card waits until you have finished typing. |
 | Needs you | A [review card](#review-cards). |
 | Paused | What paused it, such as "Paused: you clicked in Mail", or "You're in control." See [going on after a pause](#going-on-after-a-pause). |
 | Your turn | Superdive is [showing you how](#showing-you-how): do the step shown. |
@@ -373,7 +373,7 @@ By default a card counts down (3 to 30 seconds, 5 by default). It says "Sending 
 
 A card never counts down, but waits for your answer:
 
-- for restarting or shutting down the Mac and for logging out: the card says that unsaved work may be lost. Your yes also answers macOS's own question about it, and if you stop or correct the task on the way, Superdive cancels that question
+- for restarting or shutting down the Mac, or logging out of it: the card says that unsaved work may be lost. Your yes also answers macOS's own question about it, and if you stop or correct the task on the way, Superdive cancels that question
 - in sensitive apps or an editor's terminal
 - for payments
 - for sending to a new or unverified recipient
@@ -386,7 +386,7 @@ A card never counts down, but waits for your answer:
 In **Settings › Staying in control** you can change the seconds or choose another way:
 
 - **Ask me every time**: every card waits for your answer.
-- **Never ask (fully automatic)**: your own tasks show no review cards. Superdive sends, deletes, pays and types in Terminal without asking. It still asks in tasks a coding agent, a schedule or a watch started, and before it uses an app you hide. What it [never does](safety.md#what-superdive-will-and-wont-do) stays the same, and you can still [stop it](#taking-over-and-stopping).
+- **Never ask (fully automatic)**: your own tasks show no review cards. Superdive sends, deletes, pays, restarts the Mac and types in Terminal without asking. It still asks in tasks a coding agent, a schedule or a watch started, and before it uses an app you hide. What it [never does](safety.md#what-superdive-will-and-wont-do) stays the same, and you can still [stop it](#taking-over-and-stopping).
 
 ### Answer a card by voice
 
@@ -534,7 +534,8 @@ With [Superdive Car](../SuperdiveCar/README.md) on your iPhone, you can start, p
 2. Scan the QR code it shows with the phone. A code works once, for 10 minutes.
 
 - A paired phone sees your Mac's name, the app in front, the current request, the last reply or error, and what a waiting review card asks. It isn't told the name of an app you hide, unless the request itself has it, nor the answer of a task that you let see one.
-- The phone can always decline the review card it shows. It can approve it only after you turn on **Allow approving review cards from the phone** (off by default): with a tap, or by saying "approve" or "kinnita" for what doesn't need a click on the Mac. "Yes" isn't enough. The card says which coding agent asked. What you say or type to a T3 Code thread goes to that thread, also while a card waits. Cards about a hidden app, or about bringing an app forward, are answered at the Mac. With **Never ask**, the phone's tasks run without a card.
+- The phone can always decline the review card it shows. It can approve it only after you turn on **Allow approving review cards from the phone** (off by default): with a tap, or by saying "approve" or "kinnita" for what doesn't need a click on the Mac. "Yes" isn't enough. The card says which coding agent asked. Cards about a hidden app, or about bringing an app forward, are answered at the Mac. With **Never ask**, the phone's tasks run without a card.
+- What you say or type to a T3 Code thread goes to that thread, also while a card waits. With **T3 Code** as the phone's target and no thread chosen, "approve", "kinnita" and "decline" still answer the card.
 - While this is on, Superdive listens on port 3842 (you can change it) on every network your Mac is on, without encryption. Use it on a network you trust, or over Tailscale.
 
 A paired phone keeps its access until you click **Revoke Paired Devices**.
