@@ -2980,17 +2980,19 @@ public enum Grammar {
     }
 
     /// Whether `request` takes something from one app to another, and one of them isn't `app`: the Router's choice for a
-    /// request in which `namedApp` finds none ("copy the total from Calculator to Notes").
+    /// request in which `namedApp` finds none ("copy the total from Calculator to Notes"). Or it is to be done in another one
+    /// ("use Calculator to add up the list in Notes").
     static func namesAnotherApp(than app: String, in request: String, apps: [String]) -> Bool {
         let (unquoted, _) = stripQuotedSlice(request[...])
-        return otherApp(than: app, in: unquoted, entries: AppMatcher.buildEntries(for: apps)) != nil
+        if otherApp(than: app, in: unquoted, entries: AppMatcher.buildEntries(for: apps)) != nil { return true }
+        return firstNamedApp(in: request, apps: apps).map { $0 != app } ?? false
     }
 
     /// Whether `request` takes something from one app to another, whichever of them would be worked in.
     static func namesTwoApps(in request: String, apps: [String]) -> Bool {
         let (unquoted, _) = stripQuotedSlice(request[...])
         let entries = AppMatcher.buildEntries(for: apps)
-        guard let one = otherApp(than: nil, in: unquoted, entries: entries) else { return false }
+        guard let one = firstNamedApp(in: request, apps: apps) ?? otherApp(than: nil, in: unquoted, entries: entries) else { return false }
         return otherApp(than: one, in: unquoted, entries: entries) != nil
     }
 
@@ -3177,37 +3179,60 @@ public enum Grammar {
 
     /// The first app besides `app` that `request` names as where something comes from or goes: "from Safari", "to Notes",
     /// "Safarist", "Notesilt", "kalendrist". Everyday words that are apps too ("messages", "mail") count when they are
-    /// written as names, after another app it comes from ("from calculator to notes"), or, in Estonian, with a verb that
-    /// takes something from there.
+    /// written as names, when something comes from one app and goes to another ("from notes to reminders", "to notes the total
+    /// from calculator"), or, in Estonian, with a verb that takes something from there.
     private static func otherApp(than app: String?, in request: Substring, entries: [AppMatcher.LightEntry]) -> String? {
         let words = request.split(whereSeparator: \.isWhitespace)
         let lowered = words.map { $0.lowercased().trimmingCharacters(in: estonianClauseMarks)[...] }
         let moves = lowered.contains(where: movingVerbs.contains)
         func said(_ range: Range<Int>) -> String { words[range].joined(separator: " ").trimmingCharacters(in: nameMarks) }
-        var comesFromAnApp = false
-        for index in words.indices where moves && ["from", "to", "into", "in", "inside"].contains(lowered[index])
-            // "The email from Slack" is who sent it, wherever it is read.
-            || lowered[index] == "from" && !(index > 0 && sentThings.contains(lowered[index - 1])) {
+        /// "To the Notes folder", "kausta Notes": a folder with an app's name is somewhere in the app.
+        func isFolder(_ range: Range<Int>) -> Bool {
+            let next = range.upperBound < lowered.count ? lowered[range.upperBound] : ""
+            return next.hasPrefix("folder") || next.hasPrefix("kaust") || range.lowerBound > 0 && lowered[range.lowerBound - 1].hasPrefix("kaust")
+        }
+        /// The app after the word at `index`, and whether it can only be meant as one.
+        func place(after index: Int) -> (app: String, isNamed: Bool)? {
             let start = index + 1 < words.count && lowered[index + 1] == "the" ? index + 2 : index + 1
             for count in stride(from: min(4, words.count - start), to: 0, by: -1) {
                 let name = said(start..<start + count)
-                guard let other = AppMatcher.matchNamed(name, entries: entries) else { continue }
-                let isNamed = name.first?.isUppercase == true || !AppMatcher.isEverydayWord(name)
-                if other != app, isNamed || comesFromAnApp { return other }
-                if isNamed, lowered[index] == "from" { comesFromAnApp = true }
-                break
+                guard !isFolder(start..<start + count), let found = AppMatcher.matchNamed(name, entries: entries) else { continue }
+                return (found, name.first?.isUppercase == true || !AppMatcher.isEverydayWord(name))
+            }
+            return nil
+        }
+        // "The email from Slack" is who sent it, wherever it is read.
+        let sources = words.indices.filter { lowered[$0] == "from" && (moves || !($0 > 0 && sentThings.contains(lowered[$0 - 1]))) }
+        let comesFromAnApp = sources.contains { source in
+            guard let from = place(after: source) else { return false }
+            return from.isNamed || moves && words.indices.contains { index in
+                ["to", "into"].contains(lowered[index]) && place(after: index).map { $0.app != from.app } == true
             }
         }
+        for index in words.indices where sources.contains(index)
+            || (moves || comesFromAnApp) && ["to", "into", "in", "inside"].contains(lowered[index]) {
+            if let other = place(after: index), other.app != app, other.isNamed || comesFromAnApp { return other.app }
+        }
         guard speaksEstonian(lowered) else { return nil }
+        func inEstonian(_ index: Int, moves: Bool, next: Substring?) -> String? {
+            for count in stride(from: min(4, index + 1), to: 0, by: -1) where !isFolder(index + 1 - count..<index + 1) {
+                if let found = AppMatcher.mentionedInEstonian(said(index + 1 - count..<index + 1).lowercased(), moves: moves, next: next, entries: entries) { return found }
+            }
+            return nil
+        }
+        // "Kirjuta summa kalkulaatorist märkmetesse": it is taken from there, whatever the verb.
+        let isTaken = moves || words.indices.contains { index in
+            let word = said(index..<index + 1)
+            return (word.hasSuffix("st") || word.hasSuffix("lt")) && inEstonian(index, moves: false, next: "") != nil
+        }
         // "Kopeeri Safari aadress": what is taken is there. In "lisa Spotify lugude nimekiri" it is only what it is about.
         let takes = lowered.contains(where: takingVerbs.contains)
         for index in words.indices {
-            for count in stride(from: min(4, index + 1), to: 0, by: -1) {
-                guard let other = AppMatcher.mentionedInEstonian(said(index + 1 - count..<index + 1).lowercased(), moves: moves, next: takes ? nil : index + 1 < lowered.count ? lowered[index + 1] : "", entries: entries) else { continue }
-                if other != app { return other }
-                break
-            }
+            if let other = inEstonian(index, moves: isTaken, next: takes ? nil : index + 1 < lowered.count ? lowered[index + 1] : ""), other != app { return other }
         }
+        // "Kopeeri märkmetest nimekiri Maili": with a word after it, it would be "Maili aadress".
+        if isTaken, let last = words.indices.last, said(last..<last + 1).lowercased() == "maili",
+           let mail = AppMatcher.matchNamed("mail", entries: entries), mail != app { return mail }
         return nil
     }
 
@@ -3231,7 +3256,9 @@ public enum Grammar {
     ]
 
     static func speaksEstonian(_ words: [Substring]) -> Bool {
-        words.contains { word in
+        // "Too" and "vii" say so only as the first word: "too Notesist tekst Wordi".
+        if let first = words.first, takingVerbs.contains(first) { return true }
+        return words.contains { word in
             if word.contains(where: { "õäöü".contains($0) }) { return true }
             return estonianWords.contains(word.last.map { ",;:".contains($0) } == true ? word.dropLast() : word)
         }

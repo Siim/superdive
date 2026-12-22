@@ -944,6 +944,13 @@ private func clickAndDoneReflexes(risk: Double = 0.05) -> ScriptedReflexes {
         ("copy the total from calculator to notes", "Calculator", false),
         ("kopeeri summa Kalkulaatorist Notesisse", "Calculator", false), ("kopeeri summa Kalkulaatorist Notesisse", "Notes", false),
         ("tõsta kalkulaatorist summa märkmetesse", "Calculator", false), ("send the total from Calculator", "Notes", false),
+        // Whatever the verb, the order and the capital letters.
+        ("write the total from Calculator to Notes", "Calculator", false), ("in Notes write the total from Calculator", "Calculator", false),
+        ("copy to notes the total from calculator", "Calculator", false), ("copy the email from mail to notes", "Mail", false),
+        ("use Calculator to add up the list in Notes", "Notes", false), ("open Calculator to copy the total to Notes", "Notes", false),
+        ("kirjuta summa kalkulaatorist märkmetesse", "Calculator", false), ("too Notesist tekst Maili", "Notes", false), ("vii Safarist link Notesisse", "Safari", false),
+        // A folder with an app's name is in the app.
+        ("move the email to the Notes folder", "Mail", true), ("vii kiri kausta Notes", "Mail", true), ("lisa Maili aadress Annale", "Notes", true), ("kirjuta märkmetesse nimekiri", "Notes", true),
         ("add the total to Notes", "Notes", true), ("lisa Notesisse summa", "Notes", true), ("copy the total from Calculator", "Calculator", true),
         ("find the email from Safari", "Mail", true),
     ])
