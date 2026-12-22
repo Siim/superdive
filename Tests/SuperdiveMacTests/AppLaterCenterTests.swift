@@ -347,6 +347,53 @@ private final class BusyWindow: WatchEyes {
         #expect(rig.posted.isEmpty && rig.center.book.records.map(\.text) == rig.told)
     }
 
+    /// A new download is opened while the old copy still runs. One of them has the schedules; the other says so, and never
+    /// writes over the file. It has them once the first is gone, without doing again what was done.
+    @Test func ofTwoCopiesOnlyOneRunsASchedule() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "superdive-later-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: "later.json"), lock = folder.appending(path: "open.lock")
+        let old = LaterRig(file: file), new = LaterRig(file: file)
+        var oldPlace: SoleCopy? = SoleCopy(fileURL: lock)
+        let newPlace = SoleCopy(fileURL: lock)
+        #expect(oldPlace?.take() == true)
+        await old.launch()
+        _ = await old.ask("every weekday at 9 open Calendar")
+
+        // As `AppModel.start` does it.
+        #expect(!newPlace.take())
+        new.center.standBy()
+        newPlace.whenFree { Task { @MainActor in new.center.start() } }
+        #expect(new.center.isElsewhere && !old.center.isElsewhere)
+        #expect(await new.ask("every Friday at four, do my weekly report")
+                == "Another copy of Superdive is open and keeps your schedules and watches. Quit it first, or tell that one.")
+        #expect(await new.ask("iga päev kell 8 ava Mail")?.hasPrefix("Teine Superdive'i koopia on avatud") == true)
+        #expect(await new.ask("open Mail") == nil, "anything else is a request as always")
+        let saved = try Data(contentsOf: file)
+        new.center.setWatchHours(8)
+        new.center.forgetResults()
+        await new.pass(1)
+        #expect(try Data(contentsOf: file) == saved, "the file is the other's")
+
+        for rig in [old, new] { rig.set(Self.at(23, 9)) }
+        for rig in [old, new] { await rig.pass(12) }
+        #expect(await old.until { old.submitted == ["open Calendar"] })
+        #expect(new.submitted.isEmpty && new.center.banner == nil)
+        old.finish(.done(nil))
+        #expect(await old.until { (try? String(contentsOf: file, encoding: .utf8))?.contains("\"Done.\"") == true })
+        old.center.shutdown()
+        oldPlace = nil
+
+        #expect(await new.until { !new.center.isElsewhere })
+        await new.center.untilLoaded()
+        #expect(new.center.book.schedules.map(\.request) == ["open Calendar"])
+        await new.pass(30)
+        #expect(new.submitted.isEmpty, "once per due time, whichever copy")
+        new.set(Self.at(24, 9))
+        await new.pass(12)
+        #expect(await new.until { new.submitted == ["open Calendar"] })
+    }
+
     /// The user's own request came in while the due time was being written down: the schedule waits for it, and never
     /// becomes a correction of it.
     @Test(arguments: ["every weekday at 9 open Calendar", "tomorrow at 9 open Calendar"])

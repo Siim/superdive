@@ -3,7 +3,8 @@ import SuperdiveCore
 import SuperdiveMac
 
 extension AppModel {
-    /// Schedules and watches over the real Mac: what `LaterCenter` asks for, from the session, the HUD and macOS.
+    /// Schedules and watches over the real Mac: what `LaterCenter` asks for, from the session, the HUD and macOS. Started by
+    /// the one copy of Superdive that has the place (`SoleCopy`).
     func makeLater() -> LaterCenter? {
         guard let live = session as? LiveSessionController else { return nil }
         let hud = hud, settings = settings
@@ -60,7 +61,6 @@ extension AppModel {
         notifier.start()
         live.later = later
         hud.later = later
-        later.start()
         return later
     }
 }

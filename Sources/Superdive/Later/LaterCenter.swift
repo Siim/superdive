@@ -101,6 +101,8 @@ final class LaterCenter {
     /// Moves every minute while something is watched, for "Watching Xcode, 12 min".
     private var minutes = 0
     private(set) var loginState: LoginItem.State
+    /// Another copy of Superdive is open and has the schedules and watches: this one runs, shows and saves none.
+    private(set) var isElsewhere = false
 
     @ObservationIgnored private var ports: LaterPorts
     @ObservationIgnored private let store: LaterStore
@@ -214,8 +216,12 @@ final class LaterCenter {
 
     // MARK: Launch
 
+    /// Instead of `start`, while another copy of Superdive has the place (`SoleCopy`).
+    func standBy() { isElsewhere = true }
+
     func start() {
         guard loading == nil else { return }
+        isElsewhere = false
         loading = Task { [weak self] in
             guard let self else { return }
             let read = await store.load()
@@ -271,6 +277,10 @@ final class LaterCenter {
         // Its words would come back later as the user's own.
         guard origin != .agent else {
             let refusal = copy(false).notYours
+            return { refusal }
+        }
+        guard !isElsewhere else {
+            let refusal = copy(command.isEstonian).elsewhere
             return { refusal }
         }
         return { [weak self] in
@@ -657,6 +667,8 @@ final class LaterCenter {
     }
 
     private func save() async -> Bool {
+        // The file is the other copy's.
+        guard !isElsewhere else { return false }
         revision += 1
         return await store.save(book, revision: revision)
     }

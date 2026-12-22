@@ -7,7 +7,9 @@ struct LaterSettingsSection: View {
 
     var body: some View {
         Section {
-            if later.book.schedules.isEmpty {
+            if later.isElsewhere {
+                Label(HUDCopy.otherCopy, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            } else if later.book.schedules.isEmpty {
                 Text("Nothing is scheduled. Say or type “every weekday at 9 open Calendar”.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -39,6 +41,7 @@ struct LaterSettingsSection: View {
             Picker("Stop watching after", selection: Binding(get: { later.book.watchHours }, set: { later.setWatchHours($0) })) {
                 ForEach(LaterBook.watchHourChoices, id: \.self) { Text($0 == 1 ? "1 hour" : "\($0) hours").tag($0) }
             }
+            .disabled(later.isElsewhere)
             Toggle("Open at login", isOn: Binding(get: { later.loginState == .on }, set: { later.setLogin($0) }))
                 .disabled(later.loginState == .unavailable)
             if later.loginState == .needsApproval {

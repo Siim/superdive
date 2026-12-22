@@ -110,6 +110,10 @@ enum HUDCopy {
     /// Brief confirmation shown after the user chooses "Forget recent tasks".
     static let forgotRecentTasks = "Recent tasks forgotten."
 
+    /// Two copies of Superdive are open, and this is the later one (`SoleCopy`). Said once, and in Settings › Later.
+    static let otherCopy = "\(otherCopyOpen). It has your schedules and shortcuts. Quit one of the two, or both may act on what you say."
+    static let otherCopyOpen = "Another copy of Superdive is open"
+
     /// The paused strip while auto-resume waits for the user to let go.
     static func resuming(in seconds: Int) -> String {
         "Going on in \(max(seconds, 1)) s. Click or press a key to stay in control."
